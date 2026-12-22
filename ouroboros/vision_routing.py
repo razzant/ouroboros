@@ -771,7 +771,7 @@ def _caption_for_block(
     if TIMEOUT_REPEAT_KEY in accumulated_usage:
         return "", failure or "no new caption is generated for a timeout repeat"
     if getattr(ctx, "cached_captions_only", False):
-        return "", "no new caption is generated while resuming an unresolved round"
+        return "", "no new caption is generated for this single-send request"
     call_id = new_call_id("vision_caption")
     task_attempt = getattr(ctx, "task_attempt", None)
     prompt_ref = {}

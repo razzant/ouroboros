@@ -1040,6 +1040,7 @@ def _prepare_main_messages(
     local_consideration: bool = False,
     round_idx: int | None = None,
     fresh_attempt: bool = False,
+    provisional_return: bool = False,
 ) -> List[Dict[str, Any]]:
     from ouroboros import vision_routing
 
@@ -1060,7 +1061,7 @@ def _prepare_main_messages(
                 model=model, llm=llm, accumulated_usage=accumulated_usage,
                 drive_root=drive_root, task_id=task_id, event_queue=event_queue,
                 use_local=use_local, task_attempt=task_attempt, deadline_ts=deadline_ts,
-                model_role=model_role, model_account_override=model_account_override, cached_captions_only=cached_only,
+                model_role=model_role, model_account_override=model_account_override, cached_captions_only=cached_only or provisional_return,
             ),
         )
     except Exception as error:  # a failed projection never falls back to the canonical pixels
@@ -1147,14 +1148,14 @@ def _take_response_facts(usage: Dict[str, Any], msg: Dict[str, Any], accumulated
 
 def _rejected_return_cut(call, usage, msg, later_output_limit) -> bool:
     """Stamp this response before persistence, independently of any later model choice."""
-    from ouroboros.loop_output_exhaustion import requires_whole_reply, return_cut
+    from ouroboros.loop_output_exhaustion import return_cut
 
     finish = response_finish_reason(usage, msg)[1]
     # A provider terminal can reject visible prose without a finish label. The
     # existing usability decision leaves ordinary output-limit recovery intact.
     if usage_reply_usability(usage, msg) == "unusable":
         return True
-    return bool(return_cut(finish, later_output_limit, msg)) if requires_whole_reply(call) else finish == "incomplete"
+    return bool(return_cut(finish, later_output_limit, msg)) if call.whole_reply_required else finish == "incomplete"
 
 
 def _own_capture(capture: Any, prior_attempt_id: Optional[str]) -> Any:
@@ -1286,10 +1287,8 @@ def call_llm_with_retry(
     tools: Optional[List[Dict[str, Any]]], effort: str, max_retries: int,
     drive_logs: pathlib.Path, task_id: str, round_idx: int, event_queue: Optional[queue.Queue],
     accumulated_usage: Dict[str, Any], task_type: str = "", use_local: bool = False,
-    deadline_ts: Optional[float] = None,
-    attempt_cap: Optional[int] = None,
-    allow_server_web_search: bool = False,
-    physical_context: Optional[PhysicalAttemptContext] = None,
+    deadline_ts: Optional[float] = None, attempt_cap: Optional[int] = None,
+    allow_server_web_search: bool = False, physical_context: Optional[PhysicalAttemptContext] = None,
     candidate_predicate: Optional[Callable[[Any], Any]] = None,
     task_attempt: Any = None, response_meta_out: Optional[Dict[str, Any]] = None,
     transport_reserve_sec: Optional[float] = None,
@@ -1364,6 +1363,7 @@ def call_llm_with_retry(
                     llm=llm, accumulated_usage=accumulated_usage, drive_root=drive_root, task_id=task_id,
                     event_queue=event_queue, use_local=use_local, task_attempt=task_attempt, deadline_ts=deadline_ts,
                     round_idx=round_idx, fresh_attempt=attempt > first_attempt,
+                    **({"provisional_return": True} if overload_trial else {}),
                     **({"local_consideration": True} if local_consideration else {}),
                 )
             if letter and letter.frame:

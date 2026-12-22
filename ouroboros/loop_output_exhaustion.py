@@ -650,16 +650,17 @@ def _overload_origin(ctx):
     return primary_overload(owner, getattr(ctx, "fallback_entry_failure", None) or {})
 
 
-def requires_whole_reply(ctx):
-    """The return and the recovery of an already rejected spare both need a whole reply.
-    The latter carries no permission to try the primary, even when the next cut changes type.
-    """
-    return bool(returning(ctx) or (ctx.accumulated_usage.get(KEY) or {}).get("overload_recovery") or _overload_origin(ctx))
-
-
 def return_context(ctx):
-    """The response writer runs before adoption, including on the very first spare."""
-    if requires_whole_reply(ctx) or (getattr(ctx.tools._ctx, "route_choice", None) or {}).get("overload_return"):
+    """Freeze this request's admission before dispatch. Later settings govern future returns only."""
+    from ouroboros.primary_route_observation import _overload_enabled
+
+    owner = ctx.tools._ctx
+    ctx.overload_origin = _overload_origin(ctx)
+    ctx.whole_reply_required = bool(returning(ctx) or ctx.overload_origin
+                                    or (ctx.accumulated_usage.get(KEY) or {}).get("overload_recovery"))
+    entry = getattr(ctx, "fallback_entry_failure", None) or {}
+    if (ctx.whole_reply_required or (getattr(owner, "route_choice", None) or {}).get("overload_return")
+            or (entry.get("overload_role") and _overload_enabled(owner))):
         return ctx
     return None
 
@@ -764,7 +765,7 @@ def call(ctx: Any, ordinary_call: Any) -> tuple:
         usage[KEY] = {"stage": stage, "owner_revision": _owner_revision(ctx),
                       "tried": [trial["primary"] if trial else binding(ctx)], "first": dict(usage.get("_last_llm_output_exhausted") or {}),
                       "first_call": {name: first_call.get(name) for name in ("llm_call_id", "physical_attempt_id")}}
-        if not trial and ((overloaded := _overload_origin(ctx)) or usage[KEY]["first"].get("trial_cut")):
+        if not trial and ((overloaded := getattr(ctx, "overload_origin", None)) or usage[KEY]["first"].get("trial_cut")):
             # Remember the origin, not the shape of the first reply. Even an
             # empty length cut can start recovery after an undated overload.
             usage[KEY]["overload_recovery"] = True
@@ -774,6 +775,8 @@ def call(ctx: Any, ordinary_call: Any) -> tuple:
             _loop()._append_or_merge_user_message(ctx.messages, _loop()._output_exhausted_notice(usage[KEY]["first"]))
             _save_step(ctx)
         return msg, cost, mode
+    if (usage.get("_last_llm_output_exhausted") or {}).get("trial_cut"):
+        record["overload_recovery"] = True  # a non-limit rejection can follow ordinary empty length recovery
     if fallback or record.get("overload_recovery"):
         # Another rejected reply is not evidence that a smaller input would help.
         record["stage"] = "fallback"

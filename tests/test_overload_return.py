@@ -1032,26 +1032,85 @@ def test_incomplete_first_spare_cannot_supply_a_solve_or_switch(main_call, monke
         assert "unfinished" not in run.text
 
 
-def test_established_spare_keeps_ordinary_output_recovery_before_deadline(main_call, monkeypatch, clock):
+@pytest.mark.parametrize("mixed", [False, True])
+def test_established_spare_keeps_ordinary_output_recovery_before_deadline(main_call, monkeypatch, clock, mixed):
     from ouroboros.context_budget import bound_host_row
     from ouroboros.loop_messages import CONTEXT_FACTS_NAME
 
     main_call[0].messages.extend([bound_host_row(CONTEXT_FACTS_NAME, "old " * 10000),
                                   bound_host_row(CONTEXT_FACTS_NAME, "current")])
-    run = _scripted_round(main_call, monkeypatch, [SIBLING], {
-        A: [_overload()], B: [_step(clock, 10), _cut, _cut, _says("smaller")]})
+    row, state = _cut()
+    row["problem"]["context"] = {}
+    row["message"]["content"] = "rejected mixed reply"
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD], {
+        A: [_overload()], B: [_step(clock, 10), _cut, (row, state) if mixed else _cut, _says("smaller")],
+        C: [_says("alternative")]})
+    if mixed:
+        # The new author's final may require confirmation on C; no extra send to A or B.
+        assert run.models[:5] == [A, B, B, B, C] and set(run.models[4:]) == {C} and run.text == "alternative", (run.models, run.text)
+        assert "rejected mixed reply" not in str(run.uploads[-1][0]["messages"])
+        return
     assert run.models == [A, B, B, B, B] and run.text == "smaller"
     assert len(str(run.uploads[-1][0]["messages"])) < len(str(run.uploads[-2][0]["messages"]))
 
 
-def test_spare_overload_alone_preserves_ordinary_length_progress(main_call, monkeypatch, clock):
+@pytest.mark.parametrize("nonlimit", [False, True])
+def test_spare_overload_alone_preserves_ordinary_length_progress(main_call, monkeypatch, clock, nonlimit):
     limited, state = _cut()
     limited["message"]["content"] = "kept progress"
+    if nonlimit:
+        limited["problem"]["context"] = {}
+        limited["message"]["tool_calls"] = _step(clock, 20, arguments='{"primary":"return"}')()[0]["message"]["tool_calls"]
     run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD], {
         A: [_BAD], B: [_step(clock, 10), _overload(None)], C: [(limited, state), _says("whole")]})
     assert run.models[-2:] == [C, C] and run.text == "whole"
-    assert "kept progress" in str(run.uploads[-1][0]["messages"])
+    assert ("kept progress" in str(run.uploads[-1][0]["messages"])) is not nonlimit
+    if nonlimit:
+        first = run.models.index(C)
+        assert not run.usage["llm_call_refs"][first].get("usable_solve_response")
+        assert "NOT STARTED" in str(run.uploads[first + 1][0]["messages"])
     assert not run.usage.get("primary_return_results")
+
+
+def test_fallback_admission_is_fixed_before_pin_change(main_call, monkeypatch, clock):
+    from ouroboros.observability import latest_llm_response_text
+
+    def moved():
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "new-pin", "fallback": ["account-b"]}))
+        row, state = _cut()
+        row["message"]["content"] = "old pin fragment"
+        return row, state
+
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {A: [_overload()], B: [moved, _says("whole")]})
+    assert run.models == [A, B, B] and run.text == "whole"
+    assert not run.usage["llm_call_refs"][1].get("usable_solve_response")
+    assert "old pin fragment" not in str(run.uploads[-1][0]["messages"])
+    assert latest_llm_response_text(main_call[0].drive_root, "task-one", for_answer=True) == "whole"
+
+
+def test_withheld_primary_does_not_buy_a_caption(main_call, monkeypatch, clock):
+    from ouroboros import vision_routing as vr
+
+    prepare, markers = vr.prepare_messages_for_send, []
+    monkeypatch.setattr(vr, "prepare_caption_image", lambda block, *_: (
+        "fixture-vision", vr._image_url_from_block(block), vr._image_digest(block), "", ""))
+    monkeypatch.setattr(main_call[0].llm, "vision_query", lambda *a, **k: pytest.fail("speculative caption"))
+
+    def project(messages, *, routing):
+        if routing.model_role == "main" and clock[0] == 400:
+            with monkeypatch.context() as mode:
+                mode.setenv("OUROBOROS_IMAGE_INPUT_MODE", "caption")
+                image = {"type": "image_url", "image_url": {"url": "https://fixture.invalid/fresh.png"}}
+                view = prepare([*messages, {"role": "user", "content": [image]}], routing=routing)
+            markers.append(view[-1])
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "new-pin", "fallback": ["account-b"]}))
+            return view
+        return prepare(messages, routing=routing)
+
+    monkeypatch.setattr(vr, "prepare_messages_for_send", project)
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {A: [_overload()], B: [_step(clock, 400), _says("stayed")]})
+    assert "no new caption" in str(markers)
+    assert run.models == [A, B, B] and run.text == "stayed"
 
 
 @pytest.mark.parametrize("reason", ["content_filter", None, "max_output_tokens"])
