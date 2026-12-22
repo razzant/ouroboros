@@ -329,6 +329,7 @@ def setting_effect(key: str) -> str:
         "OUROBOROS_NETWORK_PASSWORD",  # server_auth.NetworkAuthGate: every request
         "OUROBOROS_FINALIZATION_GRACE_SEC",  # queue.refresh_timeouts_from_settings -> queue_timeouts
         "OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS",  # config._settings_flag_enabled: disk on every read
+        "OUROBOROS_ENGINE_SILENT_PERIODS",  # remote_session_policy: a remote start reads disk; begun ones keep theirs
     }:
         return "now"
     if (key in ROUTE_SETTING_KEYS and key != MODEL_CONTEXT_WINDOWS_KEY) or key == LOCAL_FALLBACK_ONLY_KEY:  # it moves the chain

@@ -108,6 +108,9 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     # The store each trusted engine proved when the owner confirmed it {name: store} (remote_engines.trust_store):
     # beside the rows, so an older body that reads the rows strictly still reads them.
     "OUROBOROS_ENGINE_TRUST": "{}",
+    # The owner's longer silent period for a trusted engine's new sessions {name: {period_sec, subject}}, bound to
+    # the subject trusted then; absent is 15 min (remote_session_policy). Beside the trust map for the same reason.
+    "OUROBOROS_ENGINE_SILENT_PERIODS": "{}",
     # What the owner consented may go to a server engine's recipient beyond its sessions: [{engine, ssh_host,
     # engine_home, store, source, scope}], minted by the settings writers' own judgement, never by a request
     # (remote_recipients).
@@ -587,15 +590,19 @@ _DISK_AUTHORED_SETTINGS = ("OUROBOROS_CONTEXT_MODE", "OUROBOROS_CONTEXT_MODE_AUT
 # ENDPOINT-AUTHORED, DISK-ONLY: install-time facts POST /api/onboarding/complete alone writes, and the Main chat's own
 # model and tier, which its composer's writers alone save. The ratchets above are
 # disk-authored yet DO project once the file carries them; these never leave disk in EITHER direction — an env timestamp alone closed the onboarding window on a fresh install, and an env marker was then persisted by a save.
+# Each trusted engine's silent period is one too: its own endpoint alone writes it (remote_session_policy).
 ENDPOINT_AUTHORED_SETTINGS = frozenset({"OUROBOROS_SUBSCRIPTION_PRESET_VERSION", "OUROBOROS_SUBAGENT_PRESET_RECEIPT",
                                         "OUROBOROS_ONBOARDING_COMPLETED_AT", "OUROBOROS_ONBOARDING_ATTEMPT_ID",
                                         "OUROBOROS_ONBOARDING_CONSCIOUSNESS", "OUROBOROS_ONBOARDING_RESET_STARTERS",
-                                        "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING"})
+                                        "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING",
+                                        "OUROBOROS_ENGINE_SILENT_PERIODS"})
 # ENDPOINT-WRITTEN, PROJECTED: one endpoint owns the write (the generic save skips the key and names the writer in
 # `ignored_keys`, so a language change always creates the memory header, fires the hooks and broadcasts), yet the value
 # projects to the environment like any setting: a restart, the worker and the Telegram bridge read it (the disk-only set above lost it).
-ENDPOINT_WRITTEN_SETTINGS = frozenset({"OUROBOROS_UI_LANGUAGE"})
-ENDPOINT_WRITERS = {"OUROBOROS_UI_LANGUAGE": "POST /api/ui/i18n/language"}
+# A disk-only key above may also name its writer here; it stays disk-only (the silent periods).
+ENDPOINT_WRITTEN_SETTINGS = frozenset({"OUROBOROS_UI_LANGUAGE", "OUROBOROS_ENGINE_SILENT_PERIODS"})
+ENDPOINT_WRITERS = {"OUROBOROS_UI_LANGUAGE": "POST /api/ui/i18n/language",
+                    "OUROBOROS_ENGINE_SILENT_PERIODS": "POST /api/engine-connections/{name}/silent-period"}
 
 
 # Settings keys deliberately NOT projected into the environment. Everything else in SETTINGS_DEFAULTS IS

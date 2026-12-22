@@ -86,7 +86,10 @@ def test_an_unreadable_panic_input_is_a_proven_no_send_never_a_panic_or_a_bare_e
         causes.append(cause)
         cause = cause.__cause__
     assert error in causes
-    assert 'Nothing was sent' in str(failure) and 'stopped' not in str(failure) and 'Panic pressed' not in str(failure)
+    # The gateway reports that no run request left. Staging may already have transferred inputs.
+    detail = str(failure)
+    assert ('permission was not confirmed saved' if when == 'staging' else 'could not be read') in detail
+    assert all(claim not in detail for claim in ('Nothing was sent', 'stopped', 'Panic pressed'))
     assert bool(deadline.read('i', tmp_path).get('posted')) is (when == 'posting')
     assert deadline.start_proven_unrun(failure)
     assert deadline.note_unsent(engine, 'i', failure, root=tmp_path) is True

@@ -25,12 +25,14 @@ import { runTestSession, testSessionHtml, testSessionWords, testable } from './c
 import { openConfirmDialog } from './confirm_dialog.js';
 import { installHtml } from './engine_install_card.js';
 import { harnessPresentation } from './harness_presentation.js';
+import { fmtInto } from './i18n.js';
 import { bindModelChoosers, modelChooserHtml, updateModelChooser } from './model_chooser.js';
 import { controlIcon } from './page_icons.js';
 import { CONFIRMATION_FIELD, confirmRecipients, recipientsOf } from './recipient_disclosure.js';
 import { connectionNameFor } from './settings_connections.js';
 import { commitSetting, landed, outcomeLine, readSettings, setButtonBusy, writeConsent, writeEntry } from './settings_controls.js';
 import { HAND_WRITTEN } from './settings_rows.js';
+import { createSilentPeriod } from './silent_period.js';
 import { errorWords, setResult } from './ui_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
@@ -471,7 +473,8 @@ const HOST_HELP = 'This computer must already connect to it over SSH: a host fro
 /**
  * A computer's page (`engines/<name>`) or Add computer (`engines/new`). `ctx` is the shell's
  * (`readSettings`, `ask`); `left(note, added, warning)` is called after a computer was connected or removed, with the
- * sentence for the list. Answers `{ ready, unsaved, unmount }`: `ready` settles once the first read drew the page.
+ * sentence for the list. Returns `{ ready, unsaved, unmount }` before loading; `ready` observes the initial load,
+ * while `ctx.setLiteralTitle` names the engine when a read draws its page.
  */
 export function mountEnginePage(container, { path, ctx = {}, left = () => {}, api = apiClient } = {}) {
     const page = parseEnginePath(path) || { name: '', fresh: true };
@@ -485,12 +488,14 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
     let name = page.name;   // Add computer names its computer at its first Check
     let settings = null;
     let asRead = '';        // the stored entry this form was drawn from: a Save over a newer one is refused
+    let drawnLabel = '';    // the committed name of the form, even when a replacement leaves its draft apart
     let status = null;      // this Mac's last observation: `{ observation, owed_stops }` of the status read
     let check = null;
     let checkedRow = '';    // the exact saved row Check answered for
     let catalog = null;     // a connected engine's catalog: who is signed in there
     let hosts = [];         // ~/.ssh/config's hosts, Add computer's suggestions
     let dirty = false;
+    let draftDetached = false;  // a changed/removed destination must never inherit the open Connection draft
     let busy = false;
     let gone = false;
     let said = null;
@@ -503,6 +508,9 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
     const say = (line) => { said = line; setResult(find('[data-editor-result]'), line || {}); };
     const typed = (key) => String(find(`[data-engine-field="${key}"]`)?.value || '').trim();
     const labelOf = (row = stored()) => row?.label || name;
+    const destination = (row) => [row.ssh_host, row.engine_home || DEFAULT_ENGINE_HOME];
+    const subject = (source = settings, row = stored(source)) => row
+        ? JSON.stringify([row.name, ...destination(row), savedEngineTrust(source, row)]) : null;
     const observedStore = (row) => check?.ok && checkedRow === JSON.stringify(row) ? check.store
         : status?.observation?.state === 'connected' ? status.observation.store : '';
     const trustChanged = (row) => {  // 'store' or 'principal': what this engine proves now unlike the pair trusted
@@ -512,6 +520,11 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         return !bound ? '' : seen && seen !== bound.store ? 'store' : reached && reached !== bound.principal ? 'principal' : '';
     };
     const needsTrust = (row) => Boolean(adding || !savedEngineStore(settings, row) || trustChanged(row));
+    // "If this computer goes silent" for new sessions: written on press from the settings read on screen (silent_period.js).
+    const silent = createSilentPeriod({ api, page: { id: uid, root: () => container, name: () => name, label: () => labelOf(),
+        subject, settings: () => settings, trusted: () => Boolean(!adding && !draftDetached && stored() && !needsTrust(stored())),
+        busy: () => busy, gone: () => gone, paint, reread: rereadSettings } });
+    const working = () => busy || silent.pending();
     const proof = (row = stored()) => !dirty && row && (!adding || typed('ssh_host') === row.ssh_host)
         && checkedRow === JSON.stringify(row) && check?.ok === true && check.name === name && check.store
         && check.target?.user && check.target?.hostname && check.target?.principal
@@ -557,21 +570,22 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         const row = stored();
         asRead = JSON.stringify(row);
         if (!row) {
-            container.innerHTML = '<p class="settings-page-lead">This computer is no longer saved.</p>';
+            container.innerHTML = '<p class="settings-page-lead" data-engine-lead tabindex="-1">This computer is no longer saved.</p>';
             return;
         }
-        NAMES.set(row.name, labelOf(row));
+        drawnLabel = labelOf(row);
+        NAMES.set(row.name, drawnLabel);
+        ctx.setLiteralTitle?.(drawnLabel);
         const on = row.enabled !== false;
-        const label = escapeHtml(labelOf(row));
-        container.innerHTML = `<p class="settings-page-lead" data-engine-lead><span class="computer-mark-glyph" aria-hidden="true">${controlIcon('server', 14)}</span>
+        container.innerHTML = `<p class="settings-page-lead" data-engine-lead tabindex="-1"><span class="computer-mark-glyph" aria-hidden="true">${controlIcon('server', 14)}</span>
                 <span data-engine-lead-text></span></p>
             <p class="settings-card-note" data-engine-owed data-tone="warn" hidden></p>
             <section class="ui-card settings-card" data-computer-use>
                 <h3 class="settings-card-title">In use</h3>
                 <div class="settings-rows"><div class="ui-row settings-row" data-kind="switch">
                     <p class="ui-row-title" id="${uid}-accepts">Accepts new sessions</p>
-                    <div class="ui-row-meta"><span id="${uid}-accepts-meta">Off: nothing new starts on ${label}, even where it is chosen. Running sessions finish.</span></div>
-                    <div class="ui-row-actions">${switchHtml(`data-engine-accepts aria-labelledby="${uid}-accepts" aria-describedby="${uid}-accepts-meta"`, on)}</div></div></div>
+                    <div class="ui-row-meta"><span id="${uid}-accepts-meta"></span></div>
+                    <div class="ui-row-actions">${switchHtml(`data-engine-accepts aria-labelledby="${uid}-accepts" aria-describedby="${uid}-accepts-meta"`, on)}</div></div>${silent.rowHtml()}</div>
                 <p class="settings-card-note computer-reach"><span class="ui-status" data-engine-status></span> <span data-engine-meta></span>
                     <button type="button" class="btn btn-ghost btn-sm" data-engine-check>Check</button>
                     <span class="ui-result" data-check-result role="status" aria-live="polite"></span></p>
@@ -580,7 +594,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
             <section class="ui-card settings-card" data-engine-install-card hidden></section>
             <section class="ui-card settings-card" data-computer-accounts-card>
                 <h3 class="settings-card-title">Accounts there</h3>
-                <p class="settings-card-lead">Accounts belong to ${label}; nothing is copied from ${escapeHtml(MAC_NAME)}.</p>
+                <p class="settings-card-lead" data-engine-accounts-lead></p>
                 <div class="settings-rows" data-computer-accounts></div>
             </section>
             <section class="ui-card settings-card" data-computer-sends${row.trusted === true ? '' : ' hidden'}>
@@ -596,6 +610,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
                 <div class="ui-action-row">
                     <button type="button" class="btn btn-save" data-editor-save>Save</button>
                     <button type="button" class="btn btn-default" data-engine-disconnect>Disconnect</button>
+                    <button type="button" class="btn btn-default" data-editor-discard hidden>Discard changes</button>
                     <span class="ui-result" data-editor-result role="status" aria-live="polite"></span>
                 </div>
                 <p class="settings-card-note">Check reads the running engine over SSH; Disconnect closes this computer's tunnel to it. Neither starts or stops anything there.</p>
@@ -606,27 +621,55 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         if (said) setResult(find('[data-editor-result]'), said);
     }
 
+    // Translation sees English templates only. The SSH destination, home and names are filled in after lookup,
+    // and fmtInto keeps the resulting text out of the DOM overlay, whose misses also feed translation.
+    function paintConnectionCopy(row, renewal) {
+        const lead = find('[data-engine-lead-text]');
+        if (!lead) return;
+        const address = row ? destination(row).join(' · ') : '';
+        if (draftDetached) {
+            if (row) fmtInto(lead, 'The saved connection or its trust changed ({destination}).', { destination: address });
+            else fmtInto(lead, 'This computer is no longer saved.');
+        } else if (row) {
+            const values = { destination: address, label: labelOf(row) };
+            if (renewal === 'store') fmtInto(lead, '{destination}. {label} now answers with a different engine store. Check it and confirm your trust for that store.', values);
+            else if (renewal) fmtInto(lead, '{destination}. {label} now answers from another computer or SSH login. Check it and confirm your trust again.', values);
+            else if (needsTrust(row)) fmtInto(lead, '{destination}. {label} is saved but needs your trust: Check it, then review what it receives.', values);
+            else fmtInto(lead, '{destination}. {label} is an engine on a server over SSH. Its logins live there; {local} sends it work and reads the results.', { ...values, local: MAC_NAME });
+        }
+        fmtInto(find(`#${uid}-accepts-meta`), 'Off: nothing new starts on {label}, even where it is chosen. Running sessions finish.', { label: drawnLabel });
+        fmtInto(find('[data-engine-accounts-lead]'), 'Accounts belong to {label}; nothing is copied from {local}.', { label: drawnLabel, local: MAC_NAME });
+    }
+
     // The state line, the owed stops, what Check read and who is signed in there, and what the controls may do now.
     // With unsaved edits the line still says what the last Check found of the SAVED computer.
     function paint() {
         const row = stored();
         const mark = find('[data-engine-status]');
-        if (!mark || (!adding && !row)) return;
+        if (!mark) return;
+        const renewal = row && trustChanged(row);
+        paintConnectionCopy(row, renewal);
+        if (draftDetached) {
+            for (const card of container.querySelectorAll('[data-computer-use], [data-computer-accounts-card], [data-computer-sends], [data-computer-consent], [data-engine-install-card], [data-engine-owed]')) card.hidden = true;
+            for (const control of container.querySelectorAll('button, [data-engine-accepts]')) control.disabled = true;
+            const discard = find('[data-editor-discard]');
+            discard.hidden = false;
+            silent.paint();  // first: an interval write it takes up here rests the page's actions in this same paint
+            discard.disabled = working();
+            setResult(find('[data-editor-result]'), { text: 'Your unsaved edits are still here. Discard them to see what is saved now.', tone: 'warn' });
+            return;
+        }
+        if (!adding && !row) return;
+        silent.paint();  // first: an interval write it takes up here rests the page's actions in this same paint
+        const blocked = working();
         const facts = engineRowFacts({ draft: adding && !row, dirty, enabled: row?.enabled !== false,
             observation: status?.observation || {}, check, owed: status ? status.owed_stops : undefined });
-        const renewal = trustChanged(row);
         if (!dirty && renewal && facts.tone !== 'error') {
             Object.assign(facts, { label: 'Trust needs renewal', tone: 'warn',
                 meta: `${renewal === 'store' ? 'Engine store' : 'SSH computer or login'} changed. Nothing new is sent until you trust it again.` });
         }
         mark.textContent = facts.label;
         mark.dataset.tone = facts.tone === 'error' ? 'danger' : facts.tone;
-        const lead = find('[data-engine-lead-text]');
-        if (lead) lead.textContent = renewal === 'store'
-            ? `${labelOf(row)} now answers with a different engine store. Check it and confirm your trust for that store.`
-            : renewal ? `${labelOf(row)} now answers from another computer or SSH login. Check it and confirm your trust again.`
-                : needsTrust(row) ? `${labelOf(row)} is saved but needs your trust: Check it, then review what it receives.`
-                    : `${labelOf(row)} is an engine on a server over SSH. Its logins live there; ${MAC_NAME} sends it work and reads the results.`;
         const sends = find('[data-computer-sends]');
         if (sends) sends.hidden = needsTrust(row);
         if (adding) mark.hidden = !check;
@@ -699,19 +742,24 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         const connect = find('[data-computer-connect]');
         if (connect) connect.disabled = busy || !mayConnect(check, approved(), answered());
         const checkButton = find('[data-engine-check]');
-        if (checkButton) checkButton.disabled = busy || dirty;
+        if (checkButton) checkButton.disabled = blocked || dirty;
         const disconnect = find('[data-engine-disconnect]');
-        if (disconnect) disconnect.disabled = busy;
+        if (disconnect) disconnect.disabled = blocked;
         const add = find('[data-engine-add]');
         if (add) add.disabled = busy;
+        const accepts = find('[data-engine-accepts]');
+        if (accepts) {
+            accepts.checked = row.enabled !== false;
+            accepts.setAttribute('aria-checked', String(accepts.checked));
+        }
         for (const control of container.querySelectorAll('[data-engine-field], [data-editor-save], [data-editor-remove], [data-engine-accepts], [data-computer-sends-review]')) {
-            control.disabled = busy;
+            control.disabled = control.matches('[data-engine-field]') ? busy : blocked;
         }
     }
 
     // The computer's status (no host contact) and, while it is connected, its catalog through the open tunnel.
     async function readStatus(asked) {
-        if (!name) return;
+        if (!name || (!adding && (draftDetached || !stored()))) return;
         try {
             const answer = adoptListing(await api.engineConnections());
             if (gone || asked !== generation) return;
@@ -738,18 +786,56 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         }
     }
 
-    async function reload({ keep = false } = {}) {
+    // Adopt a saved destination and its write tokens together. A draft stays mounted, but cannot act on a replacement.
+    function adoptSettings(next, { keep = false } = {}) {
+        const changed = JSON.stringify(stored()) !== JSON.stringify(stored(next));
+        const replaced = !adding && subject() !== subject(next);
+        settings = next;
+        if (changed || replaced) { status = null; preflight = lastInstall = null; }
+        if (!keep || changed || replaced) clearCheck();
+        if (keep && dirty) {
+            draftDetached ||= replaced;
+            paint();
+        } else if (keep && !changed && !replaced && find('[data-engine-status]')) paint();
+        else { draftDetached = false; draw(); }
+        return changed || replaced;
+    }
+
+    async function reload({ keep = false, discard = false } = {}) {
         const asked = generation += 1;
         let next;
-        try { next = await read(); } catch { return; }  // the form keeps what it shows
-        if (gone || asked !== generation) return;
-        const changed = JSON.stringify(stored()) !== JSON.stringify(stored(next));
-        settings = next;
-        if (changed) { status = null; preflight = lastInstall = null; }
-        if (!keep || changed) clearCheck();
-        if (keep && dirty) paint();
-        else draw();
+        try { next = await read(); } catch { return false; }  // the form keeps what it shows
+        if (gone || asked !== generation || silent.pending()) return false;
+        if (discard) dirty = false;
+        adoptSettings(next, { keep });
+        if (discard) find('[data-engine-lead]')?.focus({ preventScroll: true });
         await readStatus(asked);
+        return true;
+    }
+
+    async function discardDraft() {
+        busy = true;
+        let refreshed = false;
+        try { paint(); refreshed = await reload({ discard: true }); }
+        finally {
+            busy = false;
+            if (!gone) {
+                paint();
+                if (!refreshed) setResult(find('[data-editor-result]'), { text: 'Could not read the saved connection. Your unsaved edits are still here.', tone: 'warn' });
+            }
+        }
+    }
+
+    // The write reads Settings once. A changed saved computer needs its own passive status read, and so does a page whose
+    // first status read this reread overtook (a page opened while its interval write was out).
+    async function rereadSettings() {
+        generation += 1;
+        let next;
+        try { next = await read(); } catch { return false; }
+        // Only field edits can advance the generation during this press; they do not invalidate a saved-settings read.
+        if (gone) return false;
+        if (adoptSettings(next, { keep: true }) || !status) void readStatus(generation);
+        return true;
     }
 
     async function readHosts() {
@@ -988,7 +1074,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
     // Accepts new sessions acts at once; unsaved fields are kept as typed, and the form's base moves with this page's
     // own write when only the switch changed, so a later Save of the draft is not refused as changed elsewhere.
     async function accept(input) {
-        if (busy) return;
+        if (working()) return;
         const before = stored();
         const on = Boolean(input.checked);
         busy = true;
@@ -1001,16 +1087,10 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
             busy = false;
             if (!gone) paint();
         }
-        if (gone) return;
+        if (gone || draftDetached) return;
         const after = stored();
         const rest = (row) => JSON.stringify({ ...row, enabled: undefined });
         if (dirty && after && landed(outcome) && rest(after) === rest(before)) asRead = JSON.stringify(after);
-        const current = find('[data-engine-accepts]');
-        if (current) {
-            current.disabled = false;
-            current.checked = after?.enabled !== false;
-            current.setAttribute('aria-checked', String(after?.enabled !== false));
-        }
         say(engineSaveWords(outcome, on ? 'Accepts new sessions' : 'Takes no new sessions'));
     }
 
@@ -1121,8 +1201,9 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
     }
 
     const onClick = (event) => {
-        if (gone || busy) return;
+        if (gone || working() || !container.contains(event.target)) return;
         const hit = (selector) => event.target?.closest?.(selector);
+        if (draftDetached) { if (hit('[data-editor-discard]')) void discardDraft(); return; }
         if (hit('[data-engine-install]')) { void install(hit('[data-engine-install]')); return; }
         if (hit('[data-engine-preflight]')) { void checkInstallAgain(hit('[data-engine-preflight]')); return; }
         if (hit('[data-engine-recheck]')) { void runCheck(hit('[data-engine-recheck]')); return; }
@@ -1133,6 +1214,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         else if (hit('[data-computer-test-run]')) void testSession(hit('[data-computer-test-run]'));
         else if (hit('[data-engine-disconnect]')) void disconnect(hit('[data-engine-disconnect]'));
         else if (hit('[data-editor-remove]')) void remove(hit('[data-editor-remove]'));
+        else if (hit('[data-silent-period]')) void silent.press(hit('[data-silent-period]'));  // it says its own failures
         else if (hit('[data-computer-sends-review]')) {
             const button = hit('[data-computer-sends-review]');
             setButtonBusy(button, true);
@@ -1143,6 +1225,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         }
     };
     const onChange = (event) => {
+        if (draftDetached || !container.contains(event.target)) return;
         if (event.target?.matches?.('[data-engine-accepts]')) void accept(event.target);
         else if (event.target?.matches?.('[data-computer-trust]')) { tested = null; paint(); }
         else if (event.target?.matches?.('[data-computer-test-harness]')) {
@@ -1166,14 +1249,26 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         paint();
     };
     // Shown again (a return, a reconnect): the read follows, and typed fields stay as typed.
-    const onShown = (event) => { if (!busy && event.detail?.path === path) void reload({ keep: true }); };
+    const onShown = (event) => { if (!working() && event.detail?.path === path) void reload({ keep: true }); };
+    const onLanguageChanged = () => {
+        if (gone) return;
+        const row = stored();
+        paintConnectionCopy(row, row && trustChanged(row));
+        silent.paint();  // its title and price are composed with the computers' names: fmt says them again
+    };
     container.addEventListener('click', onClick);
     container.addEventListener('change', onChange);
     container.addEventListener('input', onInput);
     globalThis.window?.addEventListener?.('ouro:settings-page-shown', onShown);
+    globalThis.window?.addEventListener?.('ouro:language-changed', onLanguageChanged);
+    if (!adding) ctx.setLiteralTitle?.(engineTitle(path));
     container.innerHTML = `<p class="settings-page-lead">${adding ? 'Reading…' : 'Reading the computer…'}</p>`;
     // Add computer offers ~/.ssh/config's hosts from its first paint; a failed read offers none, and typing still works.
-    const ready = adding ? readHosts().then(() => reload()) : reload();
+    const ready = (adding ? readHosts().then(() => reload()) : reload()).catch((error) => {
+        if (gone) return;
+        container.innerHTML = '<p class="ui-result" role="status"></p>';
+        setResult(find('.ui-result'), { text: 'This page could not be shown.', tone: 'danger', details: String(error) });
+    });
     return { ready, unsaved: () => dirty, unmount() {
         gone = true;
         unbindChoosers();
@@ -1181,5 +1276,6 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         container.removeEventListener('change', onChange);
         container.removeEventListener('input', onInput);
         globalThis.window?.removeEventListener?.('ouro:settings-page-shown', onShown);
+        globalThis.window?.removeEventListener?.('ouro:language-changed', onLanguageChanged);
     } };
 }

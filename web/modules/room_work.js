@@ -327,7 +327,7 @@ export function createRoomWork({
     const disposers = [];
     disposers.push(bindScrollFade(scroll), noticesBelow(surface));  // the page's notices stand below the open list
     // Helper sessions on another computer: their cards' facts and the outage line under this room's bar.
-    const remote = createRemoteSessions({ page, records, latest: () => stateSnapshots?.latest?.() });
+    const remote = createRemoteSessions({ page, records, ws: ws?.socket ?? ws, latest: () => stateSnapshots?.latest?.() });
     disposers.push(() => remote.destroy());
     const listen = (target, type, fn, options) => {
         if (!target?.addEventListener) return;

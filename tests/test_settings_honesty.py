@@ -776,6 +776,7 @@ def test_owner_safety_save_receipt_matches_get_before_and_after(isolated_setting
 def test_metadata_covers_added_settings_but_never_tokens_a_new_secret(isolated_settings, monkeypatch):
     from ouroboros import config
     from ouroboros.gateway import settings
+    from ouroboros.remote_session_policy import SILENT_PERIODS_KEY
     from ouroboros.settings_setup_contract import SECRET_SETTING_KEYS
     from ouroboros.settings_scales import LOCAL_FALLBACK_ONLY_KEY, OWNER_CAP_KEY, setting_effect
 
@@ -791,11 +792,15 @@ def test_metadata_covers_added_settings_but_never_tokens_a_new_secret(isolated_s
     assert response.status_code == 200, response.text
     shown = response.json()
     meta = shown.pop("_meta")
-    assert set(config.SETTINGS_DEFAULTS) <= shown.keys()
+    # The silent periods' raw subject bindings are not shown; their effective seconds are (`engine_silent_periods`),
+    # and the key keeps its token and effect for its own writer.
+    assert SILENT_PERIODS_KEY not in shown and isinstance(meta["engine_silent_periods"], dict)
+    listed = {**shown, SILENT_PERIODS_KEY: None}
+    assert set(config.SETTINGS_DEFAULTS) <= listed.keys()
     # And the local-only Fallback choice, which a Models Save may write before the document holds it.
-    assert meta["effects"] == {key: setting_effect(key) for key in (*shown, LOCAL_FALLBACK_ONLY_KEY)}
+    assert meta["effects"] == {key: setting_effect(key) for key in (*listed, LOCAL_FALLBACK_ONLY_KEY)}
     assert LOCAL_FALLBACK_ONLY_KEY not in shown and meta["effects"][LOCAL_FALLBACK_ONLY_KEY] == "next_call"
-    assert set(meta["tokens"]) == shown.keys() - set(SECRET_SETTING_KEYS) - {secret}
+    assert set(meta["tokens"]) == listed.keys() - set(SECRET_SETTING_KEYS) - {secret}
     assert shown[added] == 7 and meta["effects"][added] == "next_task" and meta["tokens"][added]
     assert meta["effects"][OWNER_CAP_KEY] == "now" and meta["tokens"][OWNER_CAP_KEY]
     assert secret in meta["effects"] and secret not in meta["tokens"]

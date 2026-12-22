@@ -683,7 +683,7 @@ def _run_retrieving_review(
     from ouroboros.observability import persist_call
     from ouroboros.review_execution import ReviewAssignment, _review_route_executor
     from ouroboros.review_native_episode import review_native_transcript_bound
-    from ouroboros.review_session_preparation import review_first_start_window
+    from ouroboros.review_session_preparation import first_start_closes_at, review_first_start_window
     from ouroboros.review_substrate import ReviewRequest
     from ouroboros.reviewer_window import reviewer_window_binding
     from ouroboros.usage_accounting import UsageScope, current_usage_scope, usage_scope
@@ -719,8 +719,12 @@ def _run_retrieving_review(
     # The logical window: what truly bounds either retrieving delivery — an explicit review
     # window, the owner deadline less the grace, the task's finite execution window — the
     # clock the coordinator gives a slot; ``None`` when none exists, never a socket timeout.
-    window = review_operation_timeout_sec(retrieves=True, deadline_at=deadline_at,
-                                          reserve_sec=get_finalization_grace_sec())
+    # It opens before those clocks are read: checking preparation below spends it, never extends it.
+    # The same deadline less the same grace and the task's execution window, measured now as one instant
+    # (``closes_at``), cap the end a remote START records: a Mac asleep through the checks gives neither back.
+    opened_at, calendar = time.monotonic(), {"deadline_at": deadline_at, "reserve_sec": get_finalization_grace_sec()}
+    closes_at = first_start_closes_at(calendar)
+    window = review_operation_timeout_sec(retrieves=True, **calendar)
     from ouroboros.config import review_model_uses_local
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.review_substrate import ReviewSlot
@@ -755,7 +759,6 @@ def _run_retrieving_review(
         from ouroboros.review_native_episode import NativeToolRoundReviewExecutor
 
         executor = NativeToolRoundReviewExecutor(assignment, llm=llm)
-    opened_at = time.monotonic()
     executor._logical_deadline_monotonic = None if window is None else opened_at + window
     delivery = "agent_session" if row.is_session else "native_tool_rounds"
     emit_progress(
@@ -787,7 +790,7 @@ def _run_retrieving_review(
     try:
         # Start and project the wire window on the same clock; the host's
         # existing execution, polling and cancellation clocks are unchanged.
-        with usage_scope(scope), review_first_start_window(window, opened_at, time.monotonic):
+        with usage_scope(scope), review_first_start_window(window, opened_at, time.monotonic, closes_at=closes_at):
             attempt = executor.execute()
         settled = "finished"
     except Exception as exc:

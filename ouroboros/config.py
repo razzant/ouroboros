@@ -539,6 +539,9 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
 
     prepared = _deployment_policy.prepare_write(
         settings, lambda: normalize_settings_raw(stored) if stored is not None else {}, finalize=finalize)
+    from ouroboros.remote_session_policy import prune_silent_periods  # no engine's choice outlives its trust
+
+    prepared = prune_silent_periods(prepared, stored, unset)
     if judge is not None:
         judge(prepared)
     from ouroboros.review_pool_receipts import persist_write_receipts

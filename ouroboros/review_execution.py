@@ -68,7 +68,7 @@ from ouroboros.review_session_custody import (
     retire_orphaned_review_registration as _retire_orphaned_review_registration,
 )
 from ouroboros.review_session_preparation import (
-    effective_route_carries_schema, prepare_review_session_request, prepare_review_transfer,
+    effective_route_carries_schema, first_start_slot, prepare_review_session_request, prepare_review_transfer,
     render_review_session_prompt, review_poll_window, review_rejoin_prompt, review_route_capabilities,
     sent_review_output_schema, staged_start_options,
 )
@@ -642,8 +642,8 @@ def _complete_review_observation(gateway: Any, run_id: str, detail: Dict[str, An
     return late, complete_terminal_facts(gateway, run_id, detail)
 
 
-def _submit_review_wire(gateway, thread_id, request, token, replay, transfer, delivery_facts, *, scope=None):
-    """Keep a remote result's prepared transfer and wire measurement on its own non-thread start."""
+def _submit_review_wire(gateway, thread_id, request, token, replay, transfer, delivery_facts, *, scope=None, start=None):
+    """Keep a remote result's prepared transfer, wire measurement and first-send end on its own non-thread start."""
     from copy import deepcopy
     from functools import partial
 
@@ -655,7 +655,7 @@ def _submit_review_wire(gateway, thread_id, request, token, replay, transfer, de
         drive, workspace = scope
         before_create(token, create_check=partial(read_review_scope_trust, gateway, drive, request, workspace))
     if thread_id is None and (options := staged_start_options(
-            gateway, delivery_facts, recovering=replay, prepared_transfer=transfer)):
+            gateway, delivery_facts, recovering=replay, prepared_transfer=transfer, start=start)):
         before_posting = deepcopy(delivery_facts) if "posting" in options else None
         try:
             return gateway.start_run(request, idempotency_key=token, **options)
@@ -812,13 +812,14 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             # The cap the stored body itself sends (a replay keeps its bytes); absence = clock off, 0.
             seconds = (bounded_seconds(run_request["maxSeconds"], default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
                        if "maxSeconds" in run_request else 0)
+            slot = {} if recovering else first_start_slot(gateway)  # a remote slot's exact end rides its START row
             claim_mode, claimed = start_claim_policy(gateway, first=not recovering, record=record)
             with ordinary_sender(custody_drive, invocation_id, task_id, claim_mode) as (sender, claim_fields), staging:
                 try:  # the paid stamp follows the start row, before any POST: a refusal proven unsent spends no wave
                     requested = custody.record_start_requested(  # an adopted registration is held while it lands
                         custody_drive, gateway=gateway, registration_resolution=registration_resolution,
                         run_id="", task_id=task_id, idempotency_key=key, invocation_id=invocation_id,
-                        operation_id=str(invocation.operation_id or ""), max_seconds=seconds, request=run_request,
+                        operation_id=str(invocation.operation_id or ""), max_seconds=seconds, request=run_request, **slot,
                         project_id=project_id, project_owned=bool(project_id) and not existing_project,
                         **({"project_persistent": use_thread or persistent} if registration_resolution is not None else {}),
                         route=route.route_id, surface=surface, slot_id=slot_id,
@@ -854,8 +855,8 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 def submit(first_handoff=False):
                     nonlocal start_attempted
                     start_attempted = True  # Admission and preparation are not a POST.
-                    return _submit_review_wire(gateway, thread_id if use_thread else None, run_request, invocation_id,
-                        recovering and not first_handoff, transfer, delivery_facts, scope=(custody_drive, checking.get("custody", {}).get("execution_root")))
+                    return _submit_review_wire(gateway, thread_id if use_thread else None, run_request, invocation_id, recovering and not first_handoff,
+                        transfer, delivery_facts, scope=(custody_drive, checking.get("custody", {}).get("execution_root")), start=record or slot)
 
                 try:
                     handle = run_operation(launch_source, review_start_submission(invocation, generation_end, custody_drive,
