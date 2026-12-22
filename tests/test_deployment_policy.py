@@ -581,6 +581,29 @@ COMPATIBLE = "openai-compatible::organization-checker"
 LOCAL = "organization-checker (local)"
 
 
+@pytest.mark.parametrize("managed", [True, False])
+def test_queue_peers_do_not_change_a_connection_revision_or_a_named_checker(install, monkeypatch, managed):
+    from ouroboros.gateway.owner_settings import connection_revision
+
+    name = "openai-compatible@safety"
+    checker = {"kind": "openai-compatible", "name": "safety", "base_url": "http://127.0.0.1:8080/v1"}
+    document = {"OUROBOROS_CONNECTIONS": [checker], "TOTAL_BUDGET": 50}
+    write_document(install, document)
+    if managed:
+        manage(install, monkeypatch, {"version": 1, "safety": {"checker": {"model": name + "::organization-checker"}}})
+    peers = [checker, dict(checker, name="mine")]
+    before = connection_revision(document, name)
+    with TestClient(_settings_app(install, monkeypatch)) as client:
+        shown = client.get("/api/settings").json()["_meta"]["policy_state"].get("deployment")
+        added = client.post("/api/settings", json={"OUROBOROS_CONNECTIONS": peers})
+        same = before == connection_revision({**document, "OUROBOROS_CONNECTIONS": peers}, name)
+        changed = [dict(checker, base_url="http://127.0.0.1:8081/v1"), peers[1]]
+        moved = client.post("/api/settings", json={"OUROBOROS_CONNECTIONS": changed})
+    assert (added.status_code, same, shown["checker"]["fields"] if managed else []) == (200, True, [])
+    assert moved.status_code == (403 if managed else 200)
+    assert (connection_revision(stored(install), name) == before) is managed
+
+
 @pytest.fixture
 def booted(monkeypatch):
     """Project the saved settings into this process's environment as a server's boot does (pytest restores it)."""

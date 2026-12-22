@@ -96,6 +96,21 @@ def target_account(target: Mapping[str, Any]) -> dict:
     return target_credentials(target) | (target.get("sdk_account") or {})
 
 
+def capacity_account(target: Mapping[str, Any]) -> dict:
+    """Credentials that can affect the send, for the queue's private digest. Keep recipient evidence unchanged.
+
+    GigaChat uses the supplied bearer first, and on refresh the SDK chooses the authorization key and scope
+    ahead of password auth. Keep both the bearer and its possible refresh credentials, excluding inactive fields.
+    """
+    account = target_account(target)
+    if target.get("provider") == "gigachat":
+        if not account["api_key"]:
+            account["scope"] = ""  # password auth does not send it
+        if account["api_key"] or not (account["user"] and account["password"]):
+            account["user"] = account["password"] = ""
+    return account
+
+
 def gigachat_auth_ready(target: Mapping[str, Any]) -> bool:
     """Whether a GigaChat ``target`` carries an auth the library can use: an authorization key, a complete user and
     password pair, or a non-blank effective access token (``gigachat_effective_access_token``). Readiness asks the
@@ -117,5 +132,5 @@ def require_gigachat_auth(target: Mapping[str, Any]) -> None:
                                 str(target.get("resolved_model") or target.get("requested_model") or ""))
 
 
-__all__ = ["CredentialMissing", "gigachat_auth_ready", "gigachat_effective_access_token", "require_endpoint",
+__all__ = ["CredentialMissing", "capacity_account", "gigachat_auth_ready", "gigachat_effective_access_token", "require_endpoint",
            "require_gigachat_auth", "require_key", "target_account", "target_credentials"]
