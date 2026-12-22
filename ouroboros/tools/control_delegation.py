@@ -884,7 +884,7 @@ def _move_to_project(ctx: ToolContext, project_name: str = "", project_id: str =
     lineage = contract.get("lineage") or {}
     if str(meta.get("delegation_role") or lineage.get("delegation_role") or "") == "subagent":
         return "⚠️ TOOL_ERROR (move_to_project): subagents inherit the parent's project scope."
-    from ouroboros.project_facts import explicit_project_id_ok, project_id_from_display_name
+    from ouroboros.project_facts import explicit_project_id_ok
     from ouroboros.project_naming import clean_model_title
     from ouroboros.project_dialogue import AGENT_RECEIPT_ID_PREFIX
     from ouroboros.tools.control import _attach_origin_from_metadata, _emit_and_wait_for_routing
@@ -893,8 +893,7 @@ def _move_to_project(ctx: ToolContext, project_name: str = "", project_id: str =
     pid = str(project_id or "").strip()
     if pid and not explicit_project_id_ok(pid):
         return "⚠️ TOOL_ARG_ERROR (move_to_project): project_id must be filesystem-clean."
-    pid = pid or project_id_from_display_name(name)
-    if not name and not str(project_id or "").strip():
+    if not name and not pid:
         return "⚠️ TOOL_ARG_ERROR (move_to_project): provide project_name or project_id."
     tid = str(getattr(ctx, "task_id", "") or "")
     if not tid:
@@ -903,7 +902,8 @@ def _move_to_project(ctx: ToolContext, project_name: str = "", project_id: str =
     from ouroboros.tool_access import canonical_data_root
 
     try:
-        basis = placement_basis(canonical_data_root(ctx), tid, pid)
+        basis = placement_basis(canonical_data_root(ctx), tid, pid, name=name)
+        pid = pid or basis["project_id"]
     except Exception as exc:
         return f"⚠️ SCOPE_REJECTED: placement could not be prepared ({type(exc).__name__}: {exc})."
     token = uuid.uuid4().hex

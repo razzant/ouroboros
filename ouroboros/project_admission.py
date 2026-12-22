@@ -12,9 +12,9 @@ from contextlib import contextmanager
 from typing import Any, Optional
 
 from ouroboros.contracts.chat_id_policy import project_chat_id
-from ouroboros.project_facts import sanitize_project_id
+from ouroboros.project_facts import project_display_name, project_id_from_display_name, sanitize_project_id
 from ouroboros.project_registry_recovery import (
-    PROJECT_ACTIVE, could_be_first_registry, read_document, registry_path, routing_row as _routing_row,
+    PROJECT_ACTIVE, PROJECT_TOMBSTONED, could_be_first_registry, read_document, registry_path, routing_row as _routing_row,
     validated_registry,
 )
 
@@ -412,6 +412,44 @@ def project_admission_basis(project_id: str, project: Optional[dict], *, frozen:
             "id", "chat_id", "lifecycle", "routing_generation", "working_dir",
             "routing_incarnation", "created_at",
         )}, "frozen": frozen}
+
+
+def named_project_view(drive_root: Any, name: str) -> dict:
+    """Resolve a fresh display-name request, never an explicit id, binding or replayed admission.
+
+    A tombstone reserves its id and chat, not the name. Probe the same sequence on
+    retries, so a live replacement retains ordinary duplicate semantics. ``--``
+    never occurs in a normal slug; the digest includes even a truncated tail.
+    """
+    import hashlib
+    from itertools import count
+
+    base = project_id_from_display_name(name)
+    if not base:
+        raise ValueError("A project name is required")
+    data, present = _strict_admission_snapshot(drive_root, allow_missing=True, identity_only=True)
+    rooms = {row["id"]: row for row in data["projects"]}
+    chats = {row["chat_id"] for row in rooms.values()}
+    pid = base
+    for generation in count(1):
+        if pid in rooms:
+            row = _routing_row(rooms[pid])
+            # An unrelated explicit id can occupy a generated slot. Never
+            # attach to it. A deletion in progress still fences creation.
+            if row["lifecycle"] == PROJECT_ACTIVE:
+                # Source promotion stores the id itself for an overlong title.
+                unnamed = row.get("origin") == "promote_chat_to_task" and row.get("name") == pid
+                if pid == base or unnamed or project_id_from_display_name(row.get("name")) == base:
+                    break
+            elif row["lifecycle"] != PROJECT_TOMBSTONED:
+                break
+        elif project_chat_id(pid) not in chats:
+            row = None
+            break
+        suffix = hashlib.sha256(f"{base}:{generation}".encode()).hexdigest()[:12]
+        # A hash-only id must still look unnamed if a source drops an overlong title.
+        pid = f"{base[:50]}--{suffix}" if project_display_name(base, base) else f"proj_{suffix}"
+    return {**project_admission_basis(pid, row), "registry_present": present}
 
 
 def project_admission_view(drive_root: Any, project_id: str, *,

@@ -139,11 +139,16 @@ def conversion_destination(task_id: str, requested: str = "", *, named: bool = F
     return (default if own else requested), own
 
 
-def placement_basis(drive_root: Any, task_id: str, project_id: str, *, episodes: tuple[str, ...] = ()) -> dict:
+def placement_basis(drive_root: Any, task_id: str, project_id: str, *, episodes: tuple[str, ...] = (),
+                    name: str = "") -> dict:
     """Capture the destination before transport or asynchronous project naming."""
     from ouroboros.projects_registry import project_admission_view
 
     bound = _work_binding(drive_root, task_id, episodes).get("project_id")
+    if not bound and not project_id and name:
+        from ouroboros.project_admission import named_project_view
+
+        return named_project_view(drive_root, name)
     return project_admission_view(drive_root, bound or project_id, allow_unregistered=not bound)
 
 

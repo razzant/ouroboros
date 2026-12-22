@@ -527,7 +527,8 @@ def _result_path_note(metadata: Any, tid: str) -> str:
 def _start_rooms(ctx: ToolContext, project_id: Any, display_name: str, source: Any, *,
                  private: bool) -> tuple[str, str, str]:
     """``(the event's project id, the room the work will live in, refusal)`` of a start, before any authority reads it."""
-    from ouroboros.project_facts import explicit_project_id_ok, project_id_from_display_name, sanitize_project_id
+    from ouroboros.project_admission import named_project_view
+    from ouroboros.project_facts import explicit_project_id_ok, sanitize_project_id
 
     if str(project_id or "").strip():
         if not explicit_project_id_ok(project_id):
@@ -537,15 +538,13 @@ def _start_rooms(ctx: ToolContext, project_id: Any, display_name: str, source: A
             )
         pid = sanitize_project_id(project_id)
     elif display_name:
-        # LLM-first "create a NAMED project and work there": derive a filesystem
-        # id from the display name. A non-ASCII name (e.g. a Cyrillic "динозавры")
-        # falls back to a deterministic hash id so the project is still created —
-        # the human-readable name rides project_name on the registry.
-        pid = project_id_from_display_name(display_name)
+        # Pin the same id for model choice and the durable intent, before source preparation.
+        try:
+            pid = named_project_view(canonical_data_root(ctx), display_name)["project_id"]
+        except (OSError, ValueError) as exc:
+            return "", "", f"⚠️ PROMOTE_REJECTED: project lookup failed ({type(exc).__name__}: {exc}). Nothing was scheduled."
     elif private:
-        # A private owner start must not silently inherit the Presence project's room.
-        # Without an explicit owner project, ordinary owner work starts in Main;
-        # a selected project is still honored above.
+        # A private owner start without a selection starts in Main, never in the Presence room.
         pid = ""
     else:
         # The caller's own room supplies the default, never a sibling's origin.

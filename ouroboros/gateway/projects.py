@@ -229,15 +229,11 @@ async def api_projects_create(request: Request) -> JSONResponse:
     try:
         import asyncio
 
-        from ouroboros.project_facts import (
-            explicit_project_id_ok,
-            project_id_from_display_name,
-            sanitize_project_id,
-        )
+        from ouroboros.project_admission import named_project_view
+        from ouroboros.project_facts import explicit_project_id_ok
         from ouroboros.projects_registry import (
             PROJECT_NAME_MAX,
             create_project,
-            get_project,
             project_admission_view,
             update_project,
         )
@@ -270,11 +266,7 @@ async def api_projects_create(request: Request) -> JSONResponse:
                 {"error": f"id {raw_id!r} is not filesystem-clean (lowercase alphanumeric/_/-/., <=64 chars)"},
                 status_code=400,
             )
-        if not raw_id:
-            # Name-only creation (the New Project dialog): derive a clean id; a
-            # non-ASCII display name falls back to a deterministic hash id.
-            raw_id = project_id_from_display_name(name)
-        if not raw_id:
+        if not raw_id and not name:
             return JSONResponse({"error": "id or name is required"}, status_code=400)
         attach_path = str(body.get("path") or "")
         init_git = body.get("init_git") is True
@@ -289,7 +281,12 @@ async def api_projects_create(request: Request) -> JSONResponse:
             )
         drive_root = request_drive_root(request)
         repo_dir = request_repo_dir(request)
-        pid = sanitize_project_id(raw_id)
+        # Choose the identity before preparing any source. Only a name can move past a tombstone.
+        if raw_id:
+            view = await run_in_threadpool(project_admission_view, drive_root, raw_id, allow_unregistered=True)
+        else:
+            view = await run_in_threadpool(named_project_view, drive_root, name)
+        pid, existing = view["project_id"], view["project"]
 
         def _project_exists(prepared: str = "") -> JSONResponse:
             return JSONResponse(
@@ -304,15 +301,14 @@ async def api_projects_create(request: Request) -> JSONResponse:
                 status_code=409,
             )
 
-        creation_basis = None
-        if source_count:
-            # Observe reservations before preparing a source, then compare under the registry writer lock.
-            creation_basis = await run_in_threadpool(project_admission_view, drive_root, pid, allow_unregistered=True)
-            if creation_basis["project"] is not None:  # deleting and tombstoned ids are reserved too
-                return _project_exists()
-            existing = None
-        else:
-            existing = await run_in_threadpool(get_project, drive_root, pid, strict=True)
+        if existing and existing["lifecycle"] != "active":
+            message = ("This project is being deleted. Try the name again when deletion finishes."
+                       if existing["lifecycle"] == "deleting" else
+                       "This deleted project's ID is reserved. Use a name without an ID to create a new project.")
+            return JSONResponse({"error": message, "error_code": "project_exists"}, status_code=409)
+        if existing and source_count:
+            return _project_exists()
+        creation_basis = view if source_count else None  # compare under the registry writer lock
         settings = None if existing else await _new_room_settings()
         if isinstance(settings, JSONResponse):
             return settings
@@ -358,7 +354,7 @@ async def api_projects_create(request: Request) -> JSONResponse:
             from ouroboros.project_sources import clone_project_repo
 
             cloned, code, detail = await asyncio.to_thread(
-                clone_project_repo, git_url, raw_id, drive_root=drive_root, system_repo_dir=repo_dir,
+                clone_project_repo, git_url, pid, drive_root=drive_root, system_repo_dir=repo_dir,
             )
             if code:
                 status = 401 if code == "auth_required" else 400

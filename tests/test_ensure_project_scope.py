@@ -22,6 +22,39 @@ def test_deferred_move_keeps_scope_until_durable_binding(tmp_path):
     assert event["project_id"] == "room" and event["_project_admission"]["project"] is None
 
 
+def test_named_start_and_move_pin_the_replacement_before_transport(tmp_path):
+    from ouroboros import projects_registry as registry
+    from ouroboros.project_admission import named_project_view
+    from ouroboros.tools.control_routing import _start_rooms
+
+    registry.create_project(tmp_path, "room", name="Room")
+    registry.begin_project_deletion(tmp_path, "room")
+    registry.complete_project_deletion(tmp_path, "room")
+    occupied = named_project_view(tmp_path, "Room")["project_id"]
+    registry.create_project(tmp_path, occupied, name="Another room")
+    ctx = context(tmp_path)
+    assert _move_to_project(ctx, project_name="Room").startswith("SCOPE_UNCONFIRMED")
+    [event] = ctx.pending_events
+    pid = event["project_id"]
+    assert pid not in {"room", occupied} and pid == event["_project_admission"]["project_id"]
+    assert event["_project_admission"]["project"] is None
+    assert _start_rooms(ctx, "", "Room", "https://example.invalid/repo.git", private=False) == (pid, pid, "")
+    assert _start_rooms(ctx, "room", "Room", "", private=False) == ("room", "room", "")
+    registry.create_project(tmp_path, pid, name="Room", admission_basis=event["_project_admission"])
+    assert _start_rooms(ctx, "", "Room", "", private=False) == (pid, pid, "")
+
+    # A source promotion keeps its id as the name when the title is too long.
+    title = "a" * (registry.PROJECT_NAME_MAX + 1)
+    base = named_project_view(tmp_path, title)["project_id"]
+    registry.create_project(tmp_path, base)
+    registry.begin_project_deletion(tmp_path, base)
+    registry.complete_project_deletion(tmp_path, base)
+    replacement = named_project_view(tmp_path, title)["project_id"]
+    registry.create_project(tmp_path, replacement, origin="promote_chat_to_task")
+    assert _start_rooms(ctx, "", title, "https://example.invalid/repo.git", private=False) == (
+        replacement, replacement, "")
+
+
 def test_subagent_and_empty_arguments_emit_nothing(tmp_path):
     ctx = context(tmp_path)
     assert "TOOL_ARG_ERROR" in _move_to_project(ctx, project_name="", project_id="")
