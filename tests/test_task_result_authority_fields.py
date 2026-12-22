@@ -89,6 +89,38 @@ def test_exact_values_and_index_include_every_unknown_or_malformed_field(tmp_pat
     assert page["authority_source"]["complete_sha256"] == future["complete_sha256"]
 
 
+@pytest.mark.parametrize("view", ["answer", "summary", "evidence"])
+def test_a_short_view_and_exact_fields_come_from_one_read(tmp_path, view):
+    """The pair needs one call: the view is what it is alone, the selection what it is alone, under its own key, with
+    its own digest and range contracts. ``source_only`` asks to leave bodies out, so it still excludes a view."""
+    from ouroboros.child_result_handoff import WHOLE_CHILD_CANDIDATE
+
+    ctx = _ctx(tmp_path)
+    _write(ctx, task_contract={"objective": "exact"}, delegation_role="subagent")
+    alone, short = _read(ctx, view=view)
+    asked = {"authority_fields": ["task_contract", "missing"]}
+    _, selection = _read(ctx, **asked)
+    for extra in ({}, {"include_authority": True}):  # an explicit list is already a selection
+        both, combined = _read(ctx, view=view, **asked, **extra)
+        assert both.status == "ok" and combined.pop("authority_selection") == selection and combined == short
+        assert both.meta.get(WHOLE_CHILD_CANDIDATE) == alone.meta.get(WHOLE_CHILD_CANDIDATE)
+    assert selection["authority"]["task_contract"]["objective"] == "exact" and selection["absent_fields"] == ["missing"]
+    assert bool(alone.meta.get(WHOLE_CHILD_CANDIDATE)) == (view == "answer")  # the whole answer is still credited
+
+    _, drifted = _read(ctx, view=view, **asked, authority_projection_sha256="0" * 64)
+    stale = drifted["authority_selection"]
+    assert stale["reason"] == "authority_identity_mismatch" and "authority" not in stale
+    assert drifted["answer_sha256"] == short["answer_sha256"]
+    _, page = _read(ctx, view=view, **asked, source_start_char=0, source_end_char=9)
+    assert len(page["authority_selection"]["authority_source"]["text"]) == 9 and "authority" not in page["authority_selection"]
+    refused, value = _read(ctx, view=view, **asked, source_start_char=9, source_end_char=9)
+    assert (refused.status, refused.code) == ("error", "TOOL_ARG_ERROR")
+    assert value["authority_source"]["reason"] == "source_range_invalid"
+    for mixture in ({**asked, "source_only": True}, {"include_authority": True}, {"include_work_order_source": True}):
+        refused, _ = _read(ctx, view=view, **mixture)
+        assert refused.code == "TOOL_ARG_ERROR" and f"view={view} is incompatible with authority/source selectors" in refused.text
+
+
 def test_huge_constraint_tail_reads_one_unicode_serialization_without_the_dossier(tmp_path):
     ctx = _ctx(tmp_path)
     contract = {"objective": "small", "constraints": "🌒é漢" * 60000 + "FINAL CONSTRAINT: never publish"}
