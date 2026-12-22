@@ -2300,9 +2300,9 @@ def test_reference_only_relay_quotes_one_read_of_the_askers_store(tmp_path, monk
            "late_answer": {"task_id": asker, "quiz_id": quiz}, "_owner_source_root": str(source_drive)}
     original, reads = owner_quiz.quiz_states, []
 
-    def alternating(drive, task):
+    def alternating(drive, task, **kwargs):
         reads.append((str(drive), task))
-        return original(drive, task) if (len(reads) == 1) == first_available else {}
+        return original(drive, task, **kwargs) if (len(reads) == 1) == first_available else {}
 
     monkeypatch.setattr(owner_quiz, "quiz_states", alternating)
     quote = owner_quote(tmp_path / "recipient", row)
