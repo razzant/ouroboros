@@ -114,19 +114,33 @@ def _queue_once(monkeypatch, tmp_path, during):
     return queued
 
 
-def test_a_settings_test_reports_the_decision_its_physical_send_was_made_by(install_http, monkeypatch, tmp_path):
+@pytest.mark.parametrize("expired", [False, True], ids=["sent", "deadline-during-reread"])
+def test_a_settings_test_reports_the_decision_its_physical_send_was_made_by(
+        install_http, monkeypatch, tmp_path, expired):
     """llama.cpp names itself to the Test's read, then stops answering its metadata while the Test waits for its
     slot: the read after the wait finds no program, the draft's consent admits the send, and the answer says so."""
     import ouroboros.gateway.models as provider_api
     from ouroboros.llm_ollama_guard import CHECKS, PRIOR_ROUTES, TEST_CAUTION, TOLD
 
     cpp, gateway, closed = LlamaCppHTTP(), GatewayHTTP(), []
-    install_http(lambda request: (gateway if closed else cpp)(request))
+    def handle(request):
+        if expired and closed and request.url.path == "/api/version":
+            assert queued[0].acquired, "the deadline passes during the post-slot read, not while waiting"
+            queued[0].until = float("-inf")
+        return (gateway if closed else cpp)(request)
+
+    install_http(handle)
     queued = _queue_once(monkeypatch, tmp_path, lambda: closed.append(True))
     result = provider_api._run_provider_test_with_settings("openai-compatible", _test_settings(
         OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED="http://draft.lan/v1"))
-    assert queued and result == {"ok": True, "caution": TEST_CAUTION}, result
-    assert gateway.chats == ["/v1/chat/completions"] and ("POST", "/v1/chat/completions") not in cpp.paths
+    if expired:
+        assert not result["ok"] and "The request was not sent." in result["error"], result
+        assert "after a slot was acquired" in result["error"], result
+        assert "caution" not in result and not gateway.chats, result
+    else:
+        assert queued and result == {"ok": True, "caution": TEST_CAUTION}, result
+        assert gateway.chats == ["/v1/chat/completions"]
+    assert ("POST", "/v1/chat/completions") not in cpp.paths
     assert not {PRIOR_ROUTES, CHECKS, TOLD} & set(_store()), "the Test admitted and recorded nothing"
 
 
@@ -547,7 +561,7 @@ def test_an_accounting_wait_outlives_the_prepared_verdict_and_the_send_reads_aga
     from ouroboros.llm_ollama_guard import UnidentifiedRouteWithheld
     from ouroboros.llm_routing import resolve_target
 
-    monkeypatch.setattr(model_concurrency, "limit_physical_send", lambda route, send, after_wait=None: send)
+    monkeypatch.setattr(model_concurrency, "_cap", lambda _local: 0)
     monkeypatch.setattr(_usage_wait, "_PRESEND_WAIT_GENERATION", 0)
     world.settings["OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED"] = GATEWAY
     server = install_http(GatewayHTTP())
@@ -584,7 +598,7 @@ def test_prepared_verdict_follows_accounting_wait_order_with_equal_clock_ticks(m
     monkeypatch.setattr(_usage_wait, "time", clock)
     monkeypatch.setattr(llm_ollama, "time", clock)
     monkeypatch.setattr(_usage_wait, "_PRESEND_WAIT_GENERATION", 0)
-    monkeypatch.setattr(model_concurrency, "limit_physical_send", lambda route, send, after_wait=None: send)
+    monkeypatch.setattr(model_concurrency, "_cap", lambda _local: 0)
     calls = []
     monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: calls.append("check"))
 
@@ -617,9 +631,51 @@ def test_prepared_verdict_follows_accounting_wait_order_with_equal_clock_ticks(m
     assert (asyncio.run(dispatch()) if asynchronous else dispatch()) == "answer"
     expected = ["off-loop"] if asynchronous and wait_entries else []
     if wait_entries:
-        expected.extend(["read", "check"])
-    assert calls == [*expected, "send"]
+        expected.append("read")
+    assert calls == [*expected, "check", "send"]
     assert target["route_caution"] == ("fresh" if wait_entries else "prepared")
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_stale_compatible_verdict_must_be_refreshed_inside_the_admission_deadline(monkeypatch, tmp_path, asynchronous):
+    from types import SimpleNamespace
+
+    from ouroboros import _usage_wait, llm_attempt, llm_ollama
+    from ouroboros import model_concurrency as slots
+
+    clock = [42.0]
+    queue_root = tmp_path / "slots"
+    monkeypatch.setattr(slots, "time", SimpleNamespace(time=lambda: clock[0], monotonic=lambda: clock[0]))
+    monkeypatch.setattr(slots, "_queue_root", lambda: queue_root)
+    monkeypatch.setattr(slots, "_cap", lambda _local: 1)
+    monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
+    monkeypatch.setattr(_usage_wait, "_PRESEND_WAIT_GENERATION", 0)
+
+    def reread(*_):
+        # Acquisition was immediate; the refreshed metadata arrives too late.
+        assert len(list(queue_root.glob("*/*.slot"))) == 1
+        clock[0] = 44.0
+        return "allowed on the refreshed route", "test"
+
+    def send():
+        pytest.fail("the stale verdict was refreshed too late, but the sender began")
+
+    async def send_async():
+        send()
+
+    monkeypatch.setattr(llm_ollama, "_read_verdict", reread)
+    target = {"provider": "openai-compatible", "base_url": "http://gateway.lan/v1", "resolved_model": "fixture",
+              "ollama_probe_no_proxy": True}
+    llm_ollama._set_verdict(target, ("original caution", "test"))
+    dispatch = llm_ollama.limit_compatible_send(target, send_async if asynchronous else send)
+    _usage_wait._note_presend_wait()
+    with slots.model_call_scope("test", deadline_ts=43.0), pytest.raises(slots.ModelSlotTimeout) as expired:
+        if asynchronous:
+            asyncio.run(dispatch())
+        else:
+            dispatch()
+    assert expired.value.slot_acquired and "route_caution" not in target
+    assert not list(queue_root.glob("*/*.slot")) and not list(queue_root.glob("*/*.ticket"))
 
 
 @pytest.mark.parametrize("phase, prior_state", [
@@ -639,7 +695,7 @@ def test_cancelled_compatible_presend_read_keeps_exact_attempt_custody(root, mon
 
     @asynccontextmanager
     async def slot(*args, **kwargs):
-        yield (lambda: None) if phase == "queued-read" else None
+        yield phase == "queued-read", None
 
     monkeypatch.setattr(model_concurrency, "model_call_slot_async", slot)
 

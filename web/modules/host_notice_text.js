@@ -47,7 +47,8 @@ export const HOST_NOTICE_PREFIXES = new Map(Object.entries({
     task_scheduled: ['🗓️ Scheduled subagent ', '🗓️ Scheduled task '],
     skill_review: ['✅ Skill review round ', '⚠️ Skill review round ', '❌ Skill review round ', '⏳ Skill review round '],
     host_progress: ['🌐 Connection restored ', '🌐 The new attempt could not reach the provider ',
-        '🌐 Provider connection ', '🌐 The primary provider temporarily refused ', '🌐 No local model slot was free',
+        '🌐 Provider connection ', '🌐 The primary provider temporarily refused ', '🌐 This request is waiting in the model queue ',
+        '🌐 The model queue could not start ',
         '🌐 The local Claudexor engine ', '🌐 The request did not reach the provider ', '🌐 Primary provider answered after ',
         '🌐 Model response received after ', '🌐 Stopped waiting for ', '🌐 Still waiting for ', '⚡ Fallback: ',
         '📐 Plan: ', '✅ PR #', '⚠️ PR #',
@@ -85,7 +86,7 @@ export const RETIRED_HOST_NOTICE_PREFIXES = new Map(Object.entries({
     evolution_notice: ['🛑 Cancelled evolution task(s): ', '🧬⚠️ Evolution paused: ', '💸 Evolution stopped: ',
         '🧬 Evolution paused: '],
     host_progress: ['🌐 Could not establish a provider connection ', '📐 Plan review:', '📐 Plan review so far:',
-        '🌐 The local Claudexor engine answered again after '],
+        '🌐 The local Claudexor engine answered again after ', '🌐 No local model slot was free', '🌐 No local model slot is free'],
 }));
 
 const prefixFor = (text, type) => [...(HOST_NOTICE_PREFIXES.get(String(type || '')) || []),
