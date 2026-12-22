@@ -18,6 +18,12 @@ killed Git command leaves would end every collection: a lock on one ref, on whic
 again without its steps on refs and reflogs, and the row names the lock, which stays: nobody knows its owner is gone),
 and a list of packs (``multi-pack-index``, a cache) that names a half-removed one (it goes first).
 
+Git writes the new packs whole before the old ones go. Without that much room it would fill the disk and leave it full:
+the pack an ended or failed command was writing (``tmp_pack_*``) stays, up to the size of the store, and Git's own sweep
+takes it after two weeks, in a marked store never. So a collection starts only with about the room it needs, a pass that
+had none comes back once there is (a marked store is completed meanwhile), and such a file goes once nobody has written
+it for an hour.
+
 Then a marked store is made whole: what any commit it holds needs and it lacks is brought from the remotes that promised
 it, and the mark goes once nothing is missing but what nothing in use needs and no remote that answers has. In that
 order, since ``git gc`` in an unmarked store fails on the first missing object, and a commit that lost its promise
@@ -40,6 +46,8 @@ import hashlib
 import os
 import pathlib
 import re
+import shutil
+import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from ouroboros import maintenance_jobs
@@ -48,6 +56,8 @@ NAME = "body_git"
 # Git's own thresholds for ``gc --auto`` (gc.autoPackLimit; gc.auto spread over the 256 fan-out folders). They say when
 # this job looks closer; Git then decides by the repository's configuration.
 PACKS, LOOSE_IN_ONE_FOLDER = 50, 27
+_ABANDONED_SEC = 3600.0  # nobody writes it any more (a physical bound, as for the product's other leftovers)
+_INDEX_ROW = 40  # bytes an object takes in a pack's index, reverse index and list of ages
 _WORDS = 300  # of the reasons Git gave, kept on the row: the last ones, where it stopped
 _MARK_KEYS = r"^(remote\..*\.(promisor|partialclonefilter)|extensions\.partialclone|core\.partialclonefilter)$"
 
@@ -77,10 +87,14 @@ def _managed() -> Tuple[pathlib.Path, Dict[str, Any]]:
 
 
 def _pressing() -> Dict[str, Any]:
-    """What a look sees of a managed store with a mark or more than Git's thresholds; ``{}`` for any other."""
+    """What a look sees of a managed store with a mark, a leftover or more than Git's thresholds; ``{}`` for any other."""
     repo, record = _managed()
     seen = _seen(repo) if record else {}
-    return seen if seen and (seen["marked"] or seen["packs"] > PACKS or seen["loose"] > LOOSE_IN_ONE_FOLDER) else {}
+    return seen if seen and (seen["marked"] or seen["abandoned"] or _crowded(seen)) else {}
+
+
+def _crowded(seen: Dict[str, Any]) -> bool:
+    return seen["packs"] > PACKS or seen["loose"] > LOOSE_IN_ONE_FOLDER
 
 
 def _packs(repo: pathlib.Path) -> pathlib.Path:
@@ -89,8 +103,15 @@ def _packs(repo: pathlib.Path) -> pathlib.Path:
 
 def _seen(repo: pathlib.Path) -> Dict[str, Any]:
     """What a look reads, no process started: how many packs no ``.keep`` holds and which they are (a digest of their
-    names), one fan-out folder's loose objects, and whether a filtered fetch has landed (``marked``)."""
+    names), one fan-out folder's loose objects, whether a filtered fetch has landed (``marked``), and the files ended
+    commands left half written (``abandoned``)."""
     names = os.listdir(_packs(repo))
+
+    def untouched(name: str) -> bool:
+        try:
+            return time.time() - (_packs(repo) / name).stat().st_mtime > _ABANDONED_SEC
+        except FileNotFoundError:
+            return False
     kept = {name[:-5] for name in names if name.endswith(".keep")}
     packs = sorted(name for name in names if name.endswith(".pack") and name[:-5] not in kept)
     try:
@@ -98,7 +119,8 @@ def _seen(repo: pathlib.Path) -> Dict[str, Any]:
     except FileNotFoundError:
         loose = 0
     return {"packs": len(packs), "which": hashlib.sha256("".join(packs).encode("utf-8")).hexdigest()[:16], "loose": loose,
-            "marked": any(name.startswith("pack-") and name.endswith(".promisor") for name in names)}
+            "marked": any(name.startswith("pack-") and name.endswith(".promisor") for name in names),
+            "abandoned": sorted(name for name in names if name.startswith("tmp_") and untouched(name))}
 
 
 def backlog(root: Any) -> bool:
@@ -107,11 +129,19 @@ def backlog(root: Any) -> bool:
 
 
 def due(root: pathlib.Path, row: Dict[str, Any], facts: Dict[str, Any], child: bool) -> bool:
+    """What a pass is for (``_owed``), or a leftover the last one did not meet."""
+    seen = _pressing()
+    left_over = seen.get("abandoned") or []
+    return bool(seen) and (left_over not in ([], (row.get("left") or {}).get("abandoned")) or _owed(seen, row))
+
+
+def _owed(seen: Dict[str, Any], row: Dict[str, Any]) -> bool:
     """A mark, or more than Git's thresholds since what the last pass left. After a failed pass a mark waits for other
-    packs (a store that gains none is not growing, and neither the walk nor the repack is free), never for a clock."""
-    seen, left = _pressing(), row.get("left") or {}
-    if not seen:
-        return False
+    packs (a store that gains none is not growing, and neither the walk nor the repack is free), never for a clock; a
+    collection that had no room waits for the room."""
+    left = row.get("left") or {}
+    if left.get("needs") and shutil.disk_usage(_managed()[0]).free > left["needs"]:
+        return True
     if seen["marked"] and (row.get("state") != "failed" or seen["which"] != left.get("which")):
         return True
 
@@ -127,16 +157,22 @@ def run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[str, Any]:
     from supervisor.git_ops_updates import managed_update_remote_url
 
     repo, record = _managed()
-    before, incomplete = _seen(repo)["packs"], ""
-    collected, refused = _collect(repo)  # first: completing reads every pack, and most of a marked store's are repeats
-    if not collected or _seen(repo)["marked"]:
+    before, incomplete, row = _seen(repo)["packs"], "", maintenance_jobs.job(root, NAME) or {}
+    _sweep(repo)
+    if not _owed(_seen(repo), row):  # only a leftover woke it: the collection that failed and left it is not tried again
+        state = row.get("state") or "done"
+        maintenance_jobs.record(root, NAME, state=state, left={**(row.get("left") or {}), "abandoned": _seen(repo)["abandoned"]})
+        return {"state": state, "items": 0}
+    collected, refused, needs = _collect(repo)  # first: completing reads every pack, and most of a marked store's are repeats
+    if not (collected or needs) or _seen(repo)["marked"]:
         try:
             brought, incomplete = _complete(repo, managed_update_remote_url(record))
         except GitRefused as exc:
             brought, incomplete = False, str(exc)
         if brought:  # what it lacked may be why Git refused, and what came may crowd it: Git decides again
-            collected, refused = _collect(repo)
-    left, problems = _seen(repo), [problem for problem in (incomplete, refused) if problem]
+            collected, refused, needs = _collect(repo)
+    _sweep(repo)  # again: what a pass ended by an update was writing may be an hour old by now
+    left, problems = {**_seen(repo), "needs": needs}, [problem for problem in (incomplete, refused) if problem]
     state, released = "done" if collected and not incomplete else "failed", max(0, before - left["packs"])
     # What a failed pass left is recorded too: the next one waits past it.
     maintenance_jobs.record(root, NAME, state=state, left=left, **maintenance_jobs.pass_report(released, (), problems))
@@ -172,28 +208,54 @@ def _remove(path: pathlib.Path) -> bool:
     return not path.exists()
 
 
-def _collect(repo: pathlib.Path) -> Tuple[bool, str]:
-    """``git gc --auto``: whether it collected, and what it refused. Before it go the packs a killed repack had finished
-    but not put in place: Git names them by its process (``.tmp-<pid>-pack-*``) and never removes another's, though each
-    can be a whole copy of the store."""
+def _sweep(repo: pathlib.Path) -> None:
+    """Take away what ended Git commands left in the packs' folder: the pack one was writing, and the packs a repack had
+    finished but not put in place (``.tmp-<pid>-pack-*``; Git never removes another process's)."""
     from ouroboros.platform_layer import pid_provably_gone
 
+    for name in _seen(repo)["abandoned"]:
+        _remove(_packs(repo) / name)
     for left in _packs(repo).glob(".tmp-*-pack*"):
         pid = left.name.split("-")[1]
         if pid.isdigit() and pid_provably_gone(int(pid)):
             _remove(left)
+
+
+def _writes(repo: pathlib.Path) -> int:
+    """About how many bytes ``git gc --auto`` writes before anything goes: over too many packs every object once, at the
+    size it has now and with its rows in the new indexes, over too many loose objects alone only those, else nothing."""
+    seen = _seen(repo)
+    if seen["packs"] > PACKS:
+        code, out, _ = _git(repo, "cat-file", "--batch-all-objects", "--unordered", "--batch-check=%(objectsize:disk)")
+        return 0 if code else sum(int(size) + _INDEX_ROW for size in out.split())
+    loose = re.search(r"^size: (\d+)$", _git(repo, "count-objects", "-v")[1], re.MULTILINE) if _crowded(seen) else None
+    return (int(loose[1]) + 1) * 1024 if loose else 0  # Git rounds it down
+
+
+def _collect(repo: pathlib.Path) -> Tuple[bool, str, int]:
+    """``git gc --auto``: whether it collected, what it refused, and the bytes it was not started for want of."""
+    writes, free = _writes(repo), shutil.disk_usage(repo).free
+    if writes and writes >= free:
+        return False, (f"not collected: that writes about {writes / 1e9:.1f} GB before the old packs go, "
+                       f"and {free / 1e9:.1f} GB are free"), writes
     if any(not pack.with_suffix(".idx").exists() for pack in _packs(repo).glob("pack-*.pack")):
         # A killed removal takes a pack's index first. While the multi-pack-index, a cache, names such a pack, every
         # repack fails on it at its end.
         _remove(_packs(repo) / "multi-pack-index")
     keep = ("-c", "gc.pruneExpire=never") if _seen(repo)["marked"] else ()  # else a file in use can go: only promised
     collect = (*keep, "-c", "gc.autoDetach=false", "gc", "--auto", "--quiet")
+    lock = ""
     code, _, said = _git(repo, *collect)
     if code and re.search(r"^fatal: failed to run (reflog|pack-refs)", said, re.MULTILINE):  # nothing was packed
-        code, _, then = _git(repo, "-c", "gc.packRefs=false", "-c", "gc.reflogExpire=never",
+        lock = said
+        code, _, said = _git(repo, "-c", "gc.packRefs=false", "-c", "gc.reflogExpire=never",
                              "-c", "gc.reflogExpireUnreachable=never", *collect)
-        return not code, f"git gc: {said}" + (f"\nand without its steps on refs: {then}" if code else "")
-    return not code, f"git gc: {said}" if code else ""
+    unwritten = re.search(r"(tmp_\w+)' write error", said) if code else None
+    if unwritten:  # Git names the file it could not write on: no pack, and it may have filled the disk
+        _remove(_packs(repo) / unwritten[1])
+    if lock:
+        said = lock + (f"\nand without its steps on refs: {said}" if code else "")
+    return not code, f"git gc: {said}" if code or lock else "", 0
 
 
 def _missing(repo: pathlib.Path, *, every: bool) -> List[str]:
