@@ -1,7 +1,10 @@
 """Tell another work: model-authored note plus selected host-held owner quotes."""
 from __future__ import annotations
 
+import logging
 import uuid
+
+log = logging.getLogger(__name__)
 
 
 def _teller_room(ctx) -> int:
@@ -27,11 +30,43 @@ def _hand_arrival(ctx, target: str, selector) -> str:
                             str(getattr(ctx, "task_id", "") or ""))
 
 
+def _door_check(ctx, event: dict) -> tuple[str, str]:
+    """``(the target's title, why it can take no note)``, each ``""`` when unknown, from the target's own record read once.
+
+    A settled record, a helper's, or one a place's binding does not own refuses on the spot. An absent, unreadable or
+    open record refuses nothing here: the supervisor judges the live work when the note arrives."""
+    from types import SimpleNamespace
+
+    from ouroboros.dialogue_provenance import is_presence_task
+    from ouroboros.projects_registry import task_presentation_name
+    from ouroboros.task_results import load_task_result
+    from ouroboros.task_status import SETTLED_STATUSES
+    from ouroboros.tool_access import canonical_data_root
+
+    root, target, title = canonical_data_root(ctx), event["target_task_id"], ""
+    try:
+        record = load_task_result(root, target) or {}
+        title = task_presentation_name(record, fallback="")
+        if record.get("status") in SETTLED_STATUSES:
+            return title, "target_finished"
+        if record.get("delegation_role") == "subagent":
+            return title, "subagent_target"
+        if record and "presence_binding_id" in event and not is_presence_task(record):
+            from supervisor.steering import _presence_target_refused  # the one reading of whose work this is
+
+            if _presence_target_refused(SimpleNamespace(DRIVE_ROOT=root), event, record):
+                return title, "presence_work_not_related"
+    except Exception:
+        log.debug("tell_task: the record of %s was not read at the door", target, exc_info=True)
+    return title, ""
+
+
 def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, summary: str = "", arrival: bool | str = False) -> str:
     from ouroboros.owner_relay import quote_rows
     from ouroboros.dialogue_provenance import presence_caller_binding, presence_sender_origin
     from ouroboros.project_dialogue import AGENT_RECEIPT_ID_PREFIX
-    from ouroboros.tools.control_routing import _routing_issuer, _emit_and_wait_for_routing, _attach_client_surface
+    from ouroboros.tools.control_events import return_promise, send_act
+    from ouroboros.tools.control_routing import ISSUER_OWNER_TURN, _routing_issuer, _attach_client_surface
     from ouroboros.store import StoreError
     from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, publish_no_effect
     from ouroboros.utils import utc_now_iso
@@ -86,31 +121,27 @@ def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, sum
     _attach_client_surface(ctx, event)
     if (binding := presence_caller_binding(ctx)) is not None:
         event.update(presence_binding_id=binding, sender_origin=presence_sender_origin(ctx))
-    from ouroboros.tools.control_routing import ISSUER_OWNER_TURN
-
-    replyable = _routing_issuer(ctx)["kind"] == ISSUER_OWNER_TURN and binding is None
-    mode, receipt = _emit_and_wait_for_routing(ctx, event, **({"about_work": target} if replyable else {}))
-    status = receipt.get("status")
-    if status in {"delivered", "read"}:
-        result = (f"{handed} " if handed else "") + f"Message written to {target}; relay_id={relay_id}. Read acknowledgement follows when it drains."
-        if replyable:
-            ctx._confirmed_reply_works = {*getattr(ctx, "_confirmed_reply_works", ()), target}
-            result += f"\nFor a reply confirming this handoff, use finish_task(about_work={task_id!r}, …) so Replies address it."
-        return result
-    reason = receipt.get("reason") or ("target_not_steerable" if status in {"rejected", "needs_manual_target"}
-                                      else "confirmation_timeout")
-    if status in {"rejected", "needs_manual_target"}:
+    replyable = event["issuer"]["kind"] == ISSUER_OWNER_TURN and binding is None
+    title, reason = _door_check(ctx, event)
+    detail = ""
+    if not reason:
+        sent = send_act(ctx, event, **({"about_work": target} if replyable else {}))
+        reason, detail = str(sent.get("reason") or ""), str(sent.get("detail") or "")
+    if reason:
         from ouroboros.tools.core_task_mail import ended_work_facts
 
+        said = f"TELL_REJECTED: {target}: {reason}." + (f" {detail}." if detail else "")
         facts = ended_work_facts(ctx, target)
         if not handed:
             return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
-                text=f"TELL_REJECTED: {target}: {reason}. Nothing was delivered.{facts}", meta={"reason_code": reason}))
+                text=f"{said} Nothing was delivered.{facts}", meta={"reason_code": reason}))
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",  # the handover stands
-            text=f"{handed} Its separate note was not delivered: TELL_REJECTED: {target}: {reason}.{facts}",
+            text=f"{handed} Its separate note was not delivered: {said}{facts}",
             meta={"reason_code": reason, "arrival_handed": True}))
-    return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
-        text=((f"{handed} Its separate note: " if handed else "") + f"TELL_UNCONFIRMED: {target}: {reason} ({mode}); "
-              f"relay_id={relay_id}. The message may already be in the mailbox. Verify delivery before sending it again."),
-        meta={"reason_code": reason, "relay_id": relay_id, "routing_token": relay_id,
-              **({"arrival_handed": True} if handed else {})}))
+    work = f'"{title}" ({target})' if title else target
+    result = ((f"{handed} Its separate note: " if handed else "")
+              + f"Queued for {work}, not delivered yet; relay_id={relay_id}. {return_promise(ctx)} "
+                "Nothing to check or send again.")
+    if replyable:
+        result += f"\nFor a reply confirming this handoff, use finish_task(about_work={task_id!r}, …) so Replies address it."
+    return result

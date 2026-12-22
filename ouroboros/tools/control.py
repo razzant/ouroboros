@@ -658,8 +658,6 @@ from ouroboros.tools.control_events import (  # noqa: E402, F401 -- intentional 
     _emit_control_event,
     _promotion_pool_disabled_from_snapshot,
     _routing_status_root,
-    _wait_for_promotion_admission,
-    _wait_for_routing_annotation,
 )
 from ouroboros.tools.control_routing import (  # noqa: E402, F401 -- intentional public re-exports
     _attach_client_surface,

@@ -12,16 +12,12 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from ouroboros.dialogue_provenance import presence_root_carrier, presence_root_relation
-from ouroboros.tools.control_events import (
-    _emit_and_wait_for_routing,
-    _promotion_pool_disabled_from_snapshot,
-    _routing_status_root,
-)
+from ouroboros.tools.control_events import _promotion_pool_disabled_from_snapshot, return_promise, send_act
 from ouroboros.task_results import new_task_id
 from ouroboros.tool_access_paths import canonical_data_root
 from ouroboros.tools.registry import ToolContext
 from ouroboros.tools.tool_result import ToolResult, completed_local_read, publish_no_effect
-from ouroboros.utils import append_jsonl, utc_now_iso
+from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
 
@@ -229,34 +225,22 @@ def _source_files(ctx: ToolContext, evt: Dict[str, Any], *, selected: bool) -> t
     return ([str(spec.get("label") or "attachment") for spec in fresh] if selected else []), unknown
 
 
-def _files_note(ctx: ToolContext, evt: Dict[str, Any], receipt: Dict[str, Any], files: tuple | None) -> str:
+def _files_note(evt: Dict[str, Any], files: tuple | None) -> str:
     """The sentences of the start's result about its files (``files``: what ``_source_files`` returned).
 
-    Each file of its source reads as the admission recorded it: the token-matched receipt of a scheduled start
-    (``routing_wait.admitted_files``). With no admission yet nothing is known of staging: a file with a path is
-    pending and one without names its known reason. An unknown file list and the turn's own files a selection
-    displaced each get a sentence of their own; labels are never rewritten."""
+    The start is only queued, so nothing is known of staging: a file with a path is pending and one without names its
+    known reason (what admission could not stage is told with the start's landing, ``routing_wait.append_sent_acts``).
+    An unknown file list and the turn's own files a selection displaced each get a sentence of their own; labels are
+    never rewritten."""
     if files is None:
         return ""
     from ouroboros.owner_relay import NOT_GIVEN
 
     displaced, unknown = files
-    specs = [spec for spec in evt.get("attachment_uploads") or [] if isinstance(spec, dict)]
-    more = 0
-    if specs and str(receipt.get("status") or "") == "scheduled":
-        from ouroboros.routing_wait import complete_admitted_files
-
-        rows = complete_admitted_files(_routing_status_root(ctx), str(evt.get("task_id") or ""), receipt)
-        declared = receipt.get("attachment_declared")  # reporting runs after the effect: it may not raise
-        more = max(0, declared - len(rows)) if type(declared) is int else 0
-        named = [f"{row.get('label') or 'attachment'} (" + ("staged at start" if row.get("status") == "staged" else
-                 f"not staged: {row.get('reason') or 'staging_failed'}") + ")" for row in rows] or [
-                 f"{spec.get('label') or 'attachment'} (no admission outcome recorded)" for spec in specs]
-    else:
-        named = [f"{spec.get('label') or 'attachment'} (" + ("pending with its admission" if spec.get("path") else
-                 f"not staged: {spec.get('unavailable') or 'invalid_path'}") + ")" for spec in specs]
-    return ((f" Its source's files: {'; '.join(named)}" + (f"; {more} more are in the new work's own input manifest"
-                                                           if more else "") + "." if named else "")
+    named = [f"{spec.get('label') or 'attachment'} (" + ("pending with its admission" if spec.get("path") else
+             f"not staged: {spec.get('unavailable') or 'invalid_path'}") + ")"
+             for spec in evt.get("attachment_uploads") or [] if isinstance(spec, dict)]
+    return ((f" Its source's files: {'; '.join(named)}." if named else "")
             + (" Its source's file list is unknown (no snapshot of it was recorded and its row cannot be read): no files "
                "were given." if unknown else "")
             + (f" This turn's own files are {NOT_GIVEN} ({'; '.join(displaced)}): its source is the selected message."
@@ -381,24 +365,9 @@ def _finish_swarm_handoff(
     return response
 
 
-def _effective_scope_note(ctx: ToolContext, project_id: str) -> str:
-    """Report the separate work's recorded destination, not its requested room."""
-    pid = str(project_id or "").strip()
-    if not pid:
-        return ""
-    name = ""
-    try:
-        from ouroboros.projects_registry import get_project
-
-        name = str((get_project(canonical_data_root(ctx), pid) or {}).get("name") or "").strip()
-    except Exception:
-        log.debug("promote: effective project name lookup failed", exc_info=True)
-    return f" in project '{name}' ({pid})" if name and name != pid else f" in project '{pid}'"
-
-
 def _requested_scope_label(display_name: str, project_id: str) -> str:
-    """What the caller ASKED for (``project_id`` is the room it named, or the one its source names), named only where
-    the outcome is unknown."""
+    """What the caller ASKED for (``project_id`` is the room it named, or the one its source names): all a queued
+    start can name, since admission settles the room."""
     if display_name:
         return f"new project '{display_name}'"
     return f"project '{project_id}'" if project_id else "the main chat"
@@ -465,7 +434,7 @@ def own_time_on(ctx: Any) -> bool:
         return False
 
 
-_MINE_NOTE = (" Started as your own work (consciousness kind, {level} autonomy): it draws on the consciousness "
+_MINE_NOTE = (" It is your own work (consciousness kind, {level} autonomy): it draws on the consciousness "
               "allowance and own-task cap, and the Off switch stops it.")
 # What a declaration refused by own time, the cap or the allowance may do instead (one sentence for every caller).
 MINE_WAY_FORWARD = ("Do it inside this work; if your human asked for it, it is theirs: cite their words with owner_words "
@@ -508,9 +477,9 @@ def _focus_start_note(metadata, private, owner_basis) -> str:
     from ouroboros.consciousness_authority import is_focus_wake
 
     if is_focus_wake(metadata) and not private:  # a place turn's start: whose work it is, in one plain sentence
-        return (" Started as your human's work on their pressed choice." if owner_basis and owner_basis["source"] == "owner_press"
-                      else " Started as your human's work on their cited words." if owner_basis else
-                     " Started as your own work (consciousness kind): it draws on the consciousness allowance, and "
+        return (" It is your human's work on their pressed choice." if owner_basis and owner_basis["source"] == "owner_press"
+                      else " It is your human's work on their cited words." if owner_basis else
+                     " It is your own work (consciousness kind): it draws on the consciousness allowance, and "
                      "the Off switch stops it.")
     return ""
 
@@ -773,71 +742,22 @@ def _start_task(
     kind_note += (_MINE_NOTE.format(level=evt.get("consciousness_autonomy")) if mine
                   else _focus_start_note(metadata, private, owner_basis))
     replyable = not private and not presence_carrier and _routing_issuer(ctx)["kind"] == ISSUER_OWNER_TURN
-    mode, confirmation = _emit_and_wait_for_routing(ctx, evt, **({"about_work": tid} if replyable else {}))
-    confirmation_status = str(confirmation.get("status") or "unconfirmed")
-    reason = str(confirmation.get("reason") or "")
-    detail = str(confirmation.get("detail") or "")
-    disabled_reason = str(confirmation.get("worker_pool_disabled_reason") or "")
-    if confirmation_status == "scheduled":
-        source_confirmation = f" [{detail}]" if detail else ""
-        effective_pid = str(confirmation.get("effective_project_id") or "")
-        scope_note = _effective_scope_note(ctx, effective_pid)
-        response = (
-            f"OK: task {tid}{scope_note} accepted and durably scheduled ({mode}){repo_root_note}."
-            f"{source_confirmation}{kind_note}{_files_note(ctx, evt, confirmation, files)} "
-            "The task now runs independently, and follow-up chat can steer it. " + _result_path_note(metadata, tid)
-            + (" It is the owner's private work: nothing it does reaches this conversation by itself, "
-               "and it is not this turn's deferred work." if private else "")
-            + (f"\n{effort_note}" if effort_note else "")
-        )
-        if replyable:
-            ctx._confirmed_reply_works = {*getattr(ctx, "_confirmed_reply_works", ()), tid}
-            response += f"\nFor a reply confirming this handoff, use finish_task(about_work={tid!r}, …) so Replies address it."
-        return _finish_swarm_handoff(ctx, evt, response, status="scheduled")
-    if confirmation_status in {"rejected", "needs_manual_target", "not_started"}:
-        shown_reason = (
-            f"{reason}: {disabled_reason}" if disabled_reason else reason
-        )
-        if detail:
-            shown_reason = f"{shown_reason}: {detail}" if shown_reason else detail
-        response = (
-            f"⚠️ PROMOTE_REJECTED: task {tid} was not scheduled"
-            f"{f' ({shown_reason})' if shown_reason else ''}{_cause_words(reason, mine=bool(mine))}. "
-            "Do not report this task as created."
-        )
-        return _finish_swarm_handoff(ctx, evt, response, status="rejected", reason=shown_reason or "admission_rejected")
-    root = Path(str(getattr(ctx, "budget_drive_root", "") or ctx.drive_root))
-    try:
-        append_jsonl(
-            root / "logs" / "supervisor.jsonl",
-            {
-                "ts": utc_now_iso(),
-                "type": "promote_chat_to_task_unconfirmed",
-                "task_id": tid,
-                "transport_mode": mode,
-                "reason": reason or "confirmation_timeout",
-                "routing_token": routing_token,
-            },
-        )
-    except Exception:
-        log.debug("Failed to record unconfirmed promote", exc_info=True)
-    # A live wait that timed out says what it measured and the body as recorded, each with its own clock;
-    # a deferred emission was never waited for (its admission comes after this turn).
-    waited, observed = confirmation.get("waited_sec"), ""
-    if mode == "live" and isinstance(waited, (int, float)):
-        from ouroboros.context_runtime_facts import admission_observation
-
-        observed = (f" No confirmation came in {float(waited):.1f} s of waiting. "
-                    + admission_observation(root, observed_at=utc_now_iso()))
+    sent = send_act(ctx, evt, label=card_title, **({"about_work": tid} if replyable else {}))
+    if sent["status"] != "queued":
+        reason = f"{sent['reason']}: {sent['detail']}"
+        response = f"⚠️ PROMOTE_REJECTED: task {tid} was not scheduled ({reason}). Do not report this task as created."
+        return _finish_swarm_handoff(ctx, evt, response, status="rejected", reason=reason)
+    scope = _requested_scope_label(display_name, room_id if evt["source"] else pid)
     response = (
-        f"Not confirmed yet: separate task {tid} is waiting to start. Its complete intent is durable; "
-        f"admission to {_requested_scope_label(display_name, room_id if evt['source'] else pid)} is pending ({mode}).{observed}{' ' + model_note if model_note else ''}{source_note}{_files_note(ctx, evt, confirmation, files)} "
-        "A [ROUTING_RECEIPTS] row reports its recorded outcome. "
-        f"Use get_task_result({tid}) to reconcile it before an explicit retry."
+        f'Queued: separate task {tid} "{card_title}" for {scope}, not started yet; its whole assignment is saved'
+        f"{repo_root_note}.{kind_note}{_files_note(evt, files)} {return_promise(ctx)} " + _result_path_note(metadata, tid)
+        + (" It is the owner's private work: nothing it does reaches this conversation by itself, "
+           "and it is not this turn's deferred work." if private else "")
+        + (f"\n{effort_note}" if effort_note else "")
+        + (f"\nFor a reply confirming this handoff, use finish_task(about_work={tid!r}, …) so Replies address it."
+           if replyable else "")
     )
-    return _finish_swarm_handoff(
-        ctx, evt, response, status="unconfirmed", reason=reason or "confirmation_timeout",
-    )
+    return _finish_swarm_handoff(ctx, evt, response, status="queued")
 
 
 @completed_local_read

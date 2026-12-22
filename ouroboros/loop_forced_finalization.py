@@ -598,6 +598,7 @@ def _presence_forced_contract(ctx: _RoundLimitContext, tools_ctx: Any) -> str:
     tools_ctx._presence_forced_pending = None
     from ouroboros.place_reply import final_followed, final_is_speech
     from ouroboros.presence_context import presence_send_facts
+    from ouroboros.presence_continuation import _handoff_ref
     from ouroboros.tool_access import canonical_data_root
 
     try:
@@ -605,8 +606,8 @@ def _presence_forced_contract(ctx: _RoundLimitContext, tools_ctx: Any) -> str:
         sent = presence_send_facts(canonical_data_root(tools_ctx), ctx.task_id, tools_ctx.task_metadata["presence"])
     except Exception:
         sent = "unknown (receipts unreadable)"
-    handoff = getattr(tools_ctx, "_swarm_handoff_attempt", None)
-    scheduled = isinstance(handoff, dict) and str(handoff.get("status") or "") == "scheduled"
+    handoff = getattr(tools_ctx, "_swarm_handoff_attempt", None) if _handoff_ref(tools_ctx) else {}
+    started = {"scheduled": " (it was)", "queued": " (it is queued)"}.get(str(handoff.get("status") or ""), " (none was)")
     return (
         "\n\n[PRESENCE_DELIVERY]\n"
         + ("This task answers a Presence conversation. Your answer is its internal record for the "
@@ -627,7 +628,7 @@ def _presence_forced_contract(ctx: _RoundLimitContext, tools_ctx: Any) -> str:
         + ". Outcomes: message = new useful speech on their subject, an honest partial included; "
         "silent = nothing new needs saying; tool_delivered = the substantive result already reached "
         "them through a transport tool; deferred = acknowledge work that was actually scheduled"
-        + (" (it was)" if scheduled else " (none was)") + ". Keep internal facts in answer; "
+        + started + ". Keep internal facts in answer; "
         "the host never forwards that record automatically. You decide what, if anything, to say "
         "in presence_finish.message, including relevant limitations. "
         "An early acknowledgement is not the promised result and an uncertain send may not have "
@@ -647,6 +648,7 @@ def _read_presence_declaration(tools_ctx: Any, extracted: str) -> None:
     """
     from ouroboros.loop_delivery import _parse_delivery_control_object
     from ouroboros.observability import strip_protocol_fence
+    from ouroboros.presence_continuation import _handoff_ref
     from ouroboros.tools.presence import PRESENCE_OUTCOMES
 
     tools_ctx._presence_forced_pending = None
@@ -663,12 +665,11 @@ def _read_presence_declaration(tools_ctx: Any, extracted: str) -> None:
         reason = "presence_finish must be one {outcome, message} object with a known outcome"
     else:
         outcome, message = value["outcome"], value.get("message", "").strip()
-        handoff = getattr(tools_ctx, "_swarm_handoff_attempt", None)
         if outcome == "message" and not message:
             reason = "message needs nonblank conversational text"
         elif outcome == "silent" and message:
             reason = "silent carries no text"
-        elif outcome == "deferred" and not (isinstance(handoff, dict) and handoff.get("status") == "scheduled"):
+        elif outcome == "deferred" and not _handoff_ref(tools_ctx):
             reason = "deferred needs work that was actually scheduled"
     if reason:
         tools_ctx._presence_forced_declaration = {"status": "invalid", "reason": reason}

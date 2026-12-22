@@ -650,7 +650,7 @@ def _send_user_message(ctx: ToolContext, text: str, reason: str = "", destinatio
     reply_meta = {}
     work = str(about_work or "").strip()
     if work:
-        if reply_to_relay is not None or not _confirmed_handoff(ctx, work) or owner_contact_refusal(ctx, chat_id):
+        if reply_to_relay is not None or not _handed_to(ctx, work) or owner_contact_refusal(ctx, chat_id):
             return publish_no_effect(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=(
                 "WORK_REPLY_TARGET_UNVERIFIED: choose a task this owner turn just started or told. Nothing was sent.")))
         reply_meta["about_work_task_id"] = work
@@ -1380,10 +1380,11 @@ def _effort_switch(ctx: ToolContext, requested: str) -> tuple[str, str]:
                 "delegated — schedule_subagent(effort=…).")
 
 
-def _confirmed_handoff(ctx: ToolContext | None, work: str) -> bool:
+def _handed_to(ctx: ToolContext | None, work: str) -> bool:
+    """Whether this owner turn sent WORK a note or started it: a reply about it is addressed there, landed or not."""
     from ouroboros.tools.control_routing import ISSUER_OWNER_TURN, _routing_issuer
 
-    return (work in getattr(ctx, "_confirmed_reply_works", ())
+    return (any(act.get("about_work") == work for act in getattr(ctx, "unconfirmed_routing_acts", None) or ())
             and _routing_issuer(ctx)["kind"] == ISSUER_OWNER_TURN)
 
 
@@ -1484,10 +1485,10 @@ def completion_request(ctx: ToolContext | None, arguments: object) -> tuple[dict
                           "answer or an answer protocol), so it finishes visibly: give the answer in finish_task")
     work = arguments.get("about_work")
     if work is not None and not isinstance(work, str):
-        return None, "about_work must name a confirmed task"
+        return None, "about_work must name one task by its id"
     work = (work or "").strip()
-    if work and (action != "finish" or silent or not _confirmed_handoff(ctx, work)):
-        return None, "about_work requires a visible finish and an exact task this owner turn confirmed starting or telling"
+    if work and (action != "finish" or silent or not _handed_to(ctx, work)):
+        return None, "about_work requires a visible finish and an exact task this owner turn started or told"
     if silent and answer is None and not selector:
         answer = ""  # silence needs no words; complete bytes given anyway stay an internal result
     return checked_completion_request(ctx, {

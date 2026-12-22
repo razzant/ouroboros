@@ -913,15 +913,15 @@ def _move_to_project(ctx: ToolContext, project_name: str = "", project_id: str =
         "client_message_id": f"{AGENT_RECEIPT_ID_PREFIX}{token}", "ts": utc_now_iso(),
     }
     _attach_origin_from_metadata(ctx, evt)
-    mode, receipt = _emit_and_wait_for_routing(ctx, evt)
+    _mode, receipt = _emit_and_wait_for_routing(ctx, evt)
     status = str(receipt.get("status") or "unconfirmed")
     if status == "delivered":
         actual = str(receipt.get("target") or pid)
         return (f"OK: this work ({tid}) lives in project '{actual}'. "
                 "Its routing, journal and knowledge now use that room; folder and writer lease "
                 "change at its next execution boundary. Knowledge is not automatically reloaded.")
-    reason = str(receipt.get("reason") or "confirmation_pending")
     if status in {"rejected", "needs_manual_target"}:
-        return f"⚠️ SCOPE_REJECTED ({reason}): {receipt.get('detail') or 'placement did not complete'}."
-    return (f"SCOPE_UNCONFIRMED: placement of this work in '{pid}' is pending ({mode}, {reason}). "
-            "Its durable binding remains the authority; move_to_project can reconcile it.")
+        return (f"⚠️ SCOPE_REJECTED ({receipt.get('reason') or 'no reason recorded'}): "
+                f"{receipt.get('detail') or 'placement did not complete'}.")
+    return (f"Queued: the move of this work ({tid}) to project '{pid}' has not landed yet; until it does the work stays "
+            "in its present room. A [SENT_ACTS] row says once what became of it.")
