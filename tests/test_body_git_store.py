@@ -148,6 +148,23 @@ def test_an_object_nobody_can_bring_keeps_the_mark_and_waits_for_new_packs(world
     assert world.due() and world.pass_() == "done" and not world.marked() and not world.row()["errors"]
 
 
+def test_nothing_a_marked_store_holds_is_pruned(world):
+    """Git takes what a filtered commit names for the remote's promise, also when the store holds it and that remote is
+    gone, and prunes it after two weeks although it is in use."""
+    named = world.foreign("named")
+    world.filtered(f"{named}:refs/remotes/x/named")
+    old = [git(world.body, "hash-object", "-w", "--stdin", data=text).stdout.strip() for text in ("named\n", "idle\n")]
+    for name in old:
+        os.utime(world.body / ".git" / "objects" / name[:2] / name[2:], (1700000000, 1700000000))
+    world.server.rename(world.server.with_name("away.git"))
+    for last in (False, True):
+        for n in range(body_git_store.PACKS + 1):
+            world.one_more_pack(f"object {last} {n}\n")
+        assert world.pass_() == "done" and not world.marked() and world.reads(named, "named")
+        held = git(world.body, "cat-file", "-e", old[1], check=False).returncode == 0
+        assert held is not last, "what nothing refers to goes by Git's rule once the store is whole"
+
+
 def test_completing_a_store_changes_no_ref_whatever_the_persons_fetch_settings_say(world):
     """An address without a section of its own (the update source here) is where Git adds the tags to what it prunes."""
     git(world.body, "tag", "only-here")
