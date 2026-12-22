@@ -13,7 +13,8 @@ pinned there is left to ``git gc`` (``subagent_worktrees``). Two ordinary events
 So a pass does two things. First ``git gc --auto`` in the foreground of this child: its own lock (``gc.pid``) has a stale
 check, and when to pack, what to prune and how long an unreachable object lives stay Git's rules and the repository's
 configuration. One abandoned lock on any ref makes Git before 2.53 refuse as a whole: it then runs again without its
-steps on refs and reflogs, and the row names the lock, which stays, since nobody knows its owner is gone.
+steps on refs and reflogs, and the row names the lock, which stays, since nobody knows its owner is gone. A killed
+``git multi-pack-index expire`` leaves an index of packs on which every repack fails: that cache goes first.
 
 Then a marked store is made whole: what any commit it holds needs and it lacks is brought from the remotes that promised
 it, and the mark goes once nothing is missing but what nothing in use needs and every remote said it does not have. In
@@ -178,6 +179,10 @@ def _collect(repo: pathlib.Path) -> Tuple[bool, str]:
         pid = left.name.split("-")[1]
         if pid.isdigit() and pid_provably_gone(int(pid)):
             _remove(left)
+    if any(not pack.with_suffix(".idx").exists() for pack in _packs(repo).glob("pack-*.pack")):
+        # A killed removal takes a pack's index first. While the multi-pack-index, a cache, names such a pack, every
+        # repack fails on it at its end.
+        _remove(_packs(repo) / "multi-pack-index")
     collect = ("-c", "gc.autoDetach=false", "gc", "--auto", "--quiet")
     code, _, said = _git(repo, *collect)
     if code and re.search(r"^fatal: failed to run (reflog|pack-refs)", said, re.MULTILINE):  # nothing was packed

@@ -366,6 +366,21 @@ def test_an_abandoned_lock_on_one_ref_is_named_and_does_not_stop_the_collection(
     git(world.body, "rev-parse", "kept", "HEAD")
 
 
+def test_a_store_is_collected_past_a_pack_whose_removal_was_killed(world):
+    """``git multi-pack-index expire`` takes a pack's index first and writes its own list last."""
+    others, pack = world.packs(), world.body / ".git" / "objects" / "pack"
+    world.one_more_pack("goes")
+    [goes] = world.packs() - others
+    for n in range(body_git_store.PACKS):
+        world.one_more_pack(f"object {n}\n")
+    git(world.body, "multi-pack-index", "write")
+    (pack / goes).with_suffix(".idx").unlink()
+    refused = git(world.body, "-c", "gc.autoDetach=false", "gc", "--auto", "--quiet", check=False)
+    assert "unable to add cruft objects" in refused.stderr and len(world.packs()) > body_git_store.PACKS
+
+    assert world.pass_() == "done" and len(world.packs()) <= 3 and not world.due() and not world.row()["errors"]
+
+
 def test_what_a_killed_repack_left_goes_and_a_running_ones_files_stay(world):
     ended = subprocess.Popen(["git", "--version"], stdout=subprocess.DEVNULL)
     ended.wait()
