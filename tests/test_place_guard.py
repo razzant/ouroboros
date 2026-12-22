@@ -230,6 +230,66 @@ def test_a_send_into_another_place_carries_its_notes_beside_the_result(published
     assert run(name, {"room": "C1"}) == "queued"
 
 
+_WORDS = 'Quiet: your human\'s notes for this place: "Owner instruction"'
+
+
+def _seen(ctx, result):
+    """What the loop does with a step's result: the next step holds it."""
+    ctx.messages.append({"role": "tool", "content": result.text})
+    return result.text.partition("\n\n")[2]
+
+
+def test_my_humans_words_reach_the_author_before_the_first_letter_and_only_once(published_tool, places):
+    """21 December: a work wrote to sixteen people; «Пиши очень коротко» came with the receipt of the first letter and
+    fifteen times more. The first call that names the place gives the words, a read included; then they are in view.
+    Changed words come again, and so do words a fold took out of view."""
+    from ouroboros.tools.tool_result import ToolResult
+    rows, ctx = places
+    ctx.messages, done = [], ToolResult(status="ok", code="OK", text="done")
+    read, reader = published_tool("read", target="room", conversation="room")
+    assert _seen(ctx, guard.with_destination_facts(ctx, read, {"room": "C1"}, done, ext_tool=reader)) == f"[PLACE NOTES] {_WORDS}"
+    assert guard.with_destination_facts(ctx, read, {"room": "C2"}, done, ext_tool=reader) is done  # nothing to say there
+    send, sender = published_tool("message", target="room", conversation="room")
+
+    def letter():
+        return _seen(ctx, guard.with_destination_facts(ctx, send, {"room": "C1", "text": "hi"}, done, ext_tool=sender))
+    assert letter() == ""
+    rows[0] = replace(rows[0], notes=(NoteEntry("Write in English", "owner"),))
+    assert letter() == '[DESTINATION] Quiet: your human\'s notes for this place: "Write in English"' and letter() == ""
+    ctx.messages[:] = [{"role": "user", "content": [{"type": "text", "text": "folded"}]}]
+    assert letter().startswith("[DESTINATION] Quiet: ")
+
+
+def test_letters_of_one_step_give_the_words_once(published_tool, places):
+    from concurrent.futures import ThreadPoolExecutor
+    from ouroboros.tools.tool_result import ToolResult
+    _, ctx = places
+    ctx.messages = [{"role": "assistant", "content": None}]
+    name, tool = published_tool("message", target="room", conversation="room")
+    with ThreadPoolExecutor(8) as pool:
+        texts = list(pool.map(lambda n: guard.with_destination_facts(
+            ctx, name, {"room": "C1", "text": f"hi {n}"}, ToolResult(status="ok", code="OK", text="queued"), ext_tool=tool).text, range(16)))
+    assert sum(_WORDS in text for text in texts) == 1
+
+
+def test_opening_a_connectors_tool_gives_its_account_words_and_names_the_chats_that_have_their_own(published_tool, places):
+    """A direct message falls under the account-wide place, whose words nothing else would show before a letter to
+    someone never read. Chats with a place of their own are named, never printed: one connector may hold dozens."""
+    from ouroboros.tools.tool_result import ToolResult
+    rows, ctx = places
+    rows.append(Place("all", "connector", "service", "account", "", "Everyone", "active", notes=(NoteEntry("Be brief", "owner"),)))
+    ctx.messages, opened = [], ToolResult(status="ok", code="OK", text="opened")
+    for effect, says in (("read", False), ("message", True)):
+        name, _tool = published_tool(effect, target="room", conversation="room")
+        ctx._schemas_opened = {"": {name, "read_file"}}  # the names this very call opened (``tool_discovery._note_opened``)
+        result = guard.with_destination_facts(ctx, "enable_tools", {"tools": name}, opened)
+        assert (result is not opened) is says
+    assert _seen(ctx, result) == (
+        '[PLACE NOTES] Everyone: your human\'s notes for this place: "Be brief"\n'
+        '[PLACE NOTES] Chats of connector with words of their own, shown by the first call that names one: "Quiet"')
+    assert guard.with_destination_facts(ctx, "enable_tools", {"tools": name}, opened) is opened
+
+
 def test_a_started_send_refused_a_further_step_carries_its_destination_facts(published_tool, places):
     """The target of a dispatched send stays visible beside its receipt; the host does not attest delivery."""
     from ouroboros.tools.tool_result import ToolResult
@@ -247,6 +307,7 @@ def test_a_started_send_refused_a_further_step_carries_its_destination_facts(pub
     assert annotated.text == f"part one queued\n\n{refusal}\n\n{note}"
     assert annotated.host_annotations == (refusal, note)
     assert annotated.producer_text == "part one queued" and annotated.status == "blocked"
+    ctx.messages = [{"role": "tool", "content": "an earlier step"}]  # a later step of a work that does not hold the words
     no_report = replace(started, status="error", code="EXTENSION_ERROR", text="handler error\n\n" + refusal, producer_text=None)
     reported = guard.with_destination_facts(ctx, name, args, no_report, ext_tool=tool)
     assert reported.host_annotations == (refusal, note) and reported.producer_text is None
