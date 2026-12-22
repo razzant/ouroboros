@@ -238,23 +238,35 @@ const cutWindow = ({ reason_code: refused, window } = {}) => Boolean(refused)
 const degradedWindow = (data = {}) => cutWindow(data)
     || Boolean(data.window?.truncated_by?.some?.(cause => String(cause).endsWith('_source_unavailable')));
 
-/** The transport owns the occurrence of a gap; the card owns what that means for its count. */
-export function roomToolGaps(ws, cards, note, write) {
-    let order;
-    const mark = () => {
+/** The transport owns the occurrence of a gap; the card owns what that means for its count (`note`) and whether it still
+ * waits for proof (`owes`). `cover` comes from an open that sends no covering read of its own (createRoomHistoryReturn):
+ * it is called with the mark and again for each card marked later in the same episode. */
+export function roomToolGaps(ws, cards, note, write, owes) {
+    let order, covering = null;
+    const mark = (cover = null) => {
         order = nextRevisionOrder();
+        covering = cover;
         write(() => {
             let changed = false;
             for (const card of cards.values()) changed = note(card, order) || changed;
             return changed;
         });
+        covering?.();
     };
     return { mark, recovering: () => Boolean(order),
-        open(deliveryGap) { if (deliveryGap && !ws.replayingGap) mark(); },
+        owes: () => {
+            for (const card of cards.values()) if (owes(card, order)) return true;
+            return false;
+        },
+        open(deliveryGap, cover) { if (deliveryGap && !ws.replayingGap) mark(cover); },
         // Existing cards keep their own debt. A cold card drawn from post-gap bytes does not inherit it.
-        created(card, terminal, readOrder) { if (order && !terminal && (readOrder ?? 0) <= order) note(card, order); },
+        created(card, terminal, readOrder) {
+            if (!order || terminal || (readOrder ?? 0) > order) return;
+            note(card, order);
+            covering?.();
+        },
         // The admitted newest page closes this delivery episode for future cards, not their journal proofs.
-        covered(readOrder) { if (readOrder > order) order = undefined; },
+        covered(readOrder) { if (readOrder > order) order = covering = undefined; },
     };
 }
 
@@ -402,13 +414,15 @@ export function createCatchUp(changed, bound = 300, pending = null, owner = null
 }
 
 /** History at a connection or look boundary. A return tracks one canonical read even when it owes no recovery. */
-export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, profile, visit, inFlight, read, whenIdle }) {
+export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, toolGaps, profile, visit, inFlight, read, whenIdle }) {
     let heardOpen = false, seenSocket = connected(), closed = false, deferredOpen = null;
     // An absence before the first socket cannot be settled by HTTP alone. Keep the obligation on the first
     // open, separate from ordinary catch-up debt so restoring scroll cannot start a duplicate newest read.
     let missedBeforeOpen = false;
+    // A first connection that failed is no absence: the room stayed, and its opening over HTTP goes on as it was. Only
+    // its cards' counts may lack calls, those made between the opening's read and the socket.
+    let setupFailed = false;
     const unopened = () => !seenSocket && ws.previouslyConnected?.() === false;
-    const missBeforeOpen = () => { if (catchUp.newestRequest) missedBeforeOpen = true; };
     const canRead = () => !closed && connected() && !isHidden();
     // A transport reconnect owns the pager's recovery gate. A same-connection check can share a newer whole read.
     const check = (reason, current) => read({ fromReconnect: reason === 'reconnect', whole: true, reason, current });
@@ -428,10 +442,10 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, prof
         unopened, canRead,
         left(kept) {
             catchUp.cancel(undefined, false, kept);
-            if (unopened()) missBeforeOpen();
+            if (unopened() && catchUp.newestRequest) missedBeforeOpen = true;
         },
         disconnected() {
-            if (unopened()) { missBeforeOpen(); return false; }
+            if (unopened()) { setupFailed = true; return false; }
             closed = true;
             catchUp.cancel(undefined, true);
             return true;
@@ -443,7 +457,9 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, prof
             const reason = reopened || catchUp.reconnectOwed ? 'reconnect' : 'resume';
             const deliveryGap = (event?.deliveryGap ?? reconnect) || missedBeforeOpen || closed;
             const recover = deliveryGap || reconnect || catchUp.reconnectOwed || replaying && before > 0;
-            closed = missedBeforeOpen = false;
+            // Weighed at the open: the opening's first read may begin only after that failure.
+            const uncounted = setupFailed && before > 0;
+            closed = missedBeforeOpen = setupFailed = false;
             heardOpen = seenSocket = true;
             // Begin the independent preferences read in this turn; only history waits for the frame batch.
             void profile.refreshPreferences();
@@ -454,7 +470,21 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, prof
                 return check(reason, wanted);
             }, current, recover || replaying ? reason : '', true);
             deferredOpen = recover ? flight : null;
-            return { first, reconnect, reopened, deliveryGap, flight, current };
+            // Share one check across a batch. Let hydration finish and cards acquire their roles (including portals).
+            // Any newer request takes this check's place, even if it fails: Retry owns the next attempt.
+            let checking = false;
+            const cover = async () => {
+                if (checking || catchUp.newestRequest !== before) return;
+                checking = true;
+                await catchUp.settled(current);
+                checking = false;
+                if (current() && canRead() && catchUp.newestRequest === before && toolGaps.owes()) {
+                    start(wanted => read({ whole: true, reason: 'reconnect', current: wanted }), current);
+                }
+            };
+            // Before any frame of this socket is heard.
+            toolGaps.open(deliveryGap || uncounted, recover ? null : cover);
+            return { first, reconnect, reopened, flight, current };
         },
         back() {
             if (!catchUp.newestRequest) return;  // the first snapshot itself will be new enough

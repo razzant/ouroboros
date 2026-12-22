@@ -3020,6 +3020,113 @@ for (const failed of [false, true]) test(`a failed first handshake after HTTP pa
     assert.deepEqual(r.reads.map(({ mode, reason }) => [mode, reason]), [['newest', 'open'], ['newest', 'reconnect']]);
 });
 
+const taskLog = (r, type, task, n, call) => r.rawWs.emit('log', { type: 'log', chat_id: 2, data: { type, task_id: task,
+    task_attempt: 1, ts: ts(n), ...(call ? { invocation_id: `host-${call}`, tool: 'read_file' } : {}) } });
+const bothSay = (r, count, task = 'agg') => {
+    assert.match(rowTitle(toolRow(r, task)), count);
+    assert.match(cardMeta(r, task), count);
+};
+const askedFor = r => r.reads.map(({ mode, reason }) => [mode, reason]);
+
+// The opening's first read can still be out when the handshake fails and the next one opens. The calls heard before it
+// paints and those its page brings are a minimum alike, on both faces, until the one newest read sent after it.
+for (const failed of [false, true]) test(`an opening read held across a failed first handshake leaves a minimum (${failed ? 'failed' : 'covering'} read)`, async t => {
+    const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true, initialRows: [evidenceRow(2)] });
+    const paint = r.hold('newest'); t.after(paint);
+    await until(() => r.reads.length === 1);  // its answer holds two calls
+    const cover = r.hold('newest'); t.after(cover);
+    r.disconnect();
+    r.rows.push(evidenceRow(3, { calls: 3 }));  // the third never reached a socket
+    r.pushAssistant(4);
+    if (failed) r.failNextHistory();
+    r.firstConnect();
+    taskLog(r, 'tool_call_started', 'agg', 5, 'a4');
+    bothSay(r, /≥1 tool call\b/);
+    paint();
+    await until(() => r.reads.length === 2);
+    bothSay(r, /≥3 tool calls\b/);
+    cover();
+    if (!failed) await until(() => r.shown().includes('chat:4'));
+    await quiet();
+    bothSay(r, failed ? /≥3 tool calls\b/ : /(?<!≥)4 tool calls\b/);
+    assert.deepEqual(askedFor(r), [['newest', 'open'], ['newest', 'reconnect']]);
+});
+
+test('a card that ended before the opening read painted still gets the read its count waits for', async t => {
+    const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true, initialRows: [evidenceRow(2)] });
+    const paint = r.hold('newest'); t.after(paint);
+    await until(() => r.reads.length === 1);
+    r.disconnect();
+    r.rows.push(evidenceRow(3, { calls: 4 }));
+    r.firstConnect();
+    taskLog(r, 'tool_call_started', 'agg', 5, 'a4');
+    r.rawWs.emit('chat', { role: 'assistant', chat_id: 2, task_id: 'agg', task_attempt: 1, ts: ts(6),
+        text: 'Done', content: 'Done', task_terminal_status: 'completed' });
+    bothSay(r, /≥1 tool call\b/);
+    paint();
+    await until(() => r.reads.length === 2);
+    await quiet();
+    bothSay(r, /(?<!≥)4 tool calls\b/);
+    // Any ending also has the room read again later (the settled resync), which is not counted here.
+    assert.deepEqual(askedFor(r).slice(0, 2), [['newest', 'open'], ['newest', 'reconnect']]);
+});
+
+// Text owes nothing, nor does work an arrivals read sent since brings whole. A start heard live cannot say that no call
+// was missed before it: the first such card asks once, and neither the answer nor its failure asks again for the next.
+for (const failed of [false, true]) test(`a text opening after a failed first handshake asks once, for the first live work (${failed ? 'failed' : 'covering'} read)`, async t => {
+    const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true });
+    await until(() => r.instance.hasPaintedHistory());
+    r.disconnect();
+    r.firstConnect();
+    await quiet();
+    r.pushAssistant(2);
+    r.rows.push(evidenceRow(3, { task: 'told', prefix: 't' }));
+    await r.instance.refreshHistory({ revision: 2 });
+    await quiet();
+    assert.ok(r.shown().includes('chat:2'));
+    bothSay(r, /(?<!≥)2 tool calls\b/, 'told');
+    assert.deepEqual(askedFor(r), [['newest', 'open'], ['after', 'read_receipt']]);
+
+    r.rows.push(evidenceRow(4, { task: 'job', prefix: 'j', calls: 1 }));  // a call the room never heard
+    const cover = r.hold('newest'); t.after(cover);
+    if (failed) r.failNextHistory();
+    taskLog(r, 'task_started', 'job', 5);
+    await until(() => r.reads.length === 3);
+    taskLog(r, 'tool_call_started', 'job', 6, 'j2');
+    bothSay(r, /≥1 tool call\b/, 'job');
+    cover();
+    await quiet();
+    bothSay(r, failed ? /≥1 tool call\b/ : /(?<!≥)2 tool calls\b/, 'job');
+
+    taskLog(r, 'tool_call_started', 'next', 7, 'n1');
+    bothSay(r, failed ? /≥1 tool call\b/ : /(?<!≥)1 tool call\b/, 'next');
+    await quiet();
+    assert.deepEqual(askedFor(r).slice(2), [['newest', 'reconnect']]);
+    if (!failed) return;
+    // The next arrival recovers as after any newest read that failed.
+    r.pushAssistant(8);
+    await r.instance.refreshHistory({ revision: 3 });
+    await quiet();
+    assert.equal(r.reads.at(-1).mode, 'newest');
+    bothSay(r, /(?<!≥)2 tool calls\b/, 'job');
+});
+
+for (const painted of [true, false]) test(`work that ended before a failed first handshake stays exact and asks for nothing (opening read ${painted ? 'painted' : 'still out'})`, async t => {
+    const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true, initialRows: [evidenceRow(2),
+        { chat_id: 2, role: 'assistant', task_id: 'agg', task_attempt: 1, task_terminal_status: 'completed',
+            text: 'Earlier end', ts: ts(4), history_id: 'chat:4', history_position: { source: 'chat', offset: 4 } }] });
+    const paint = r.hold('newest'); t.after(paint);
+    await until(() => r.reads.length === 1);
+    if (painted) { paint(); await until(() => r.instance.hasPaintedHistory()); }
+    r.disconnect();
+    r.firstConnect();
+    paint();
+    await until(() => r.instance.hasPaintedHistory());
+    await quiet();
+    bothSay(r, /(?<!≥)2 tool calls\b/);
+    assert.deepEqual(askedFor(r), [['newest', 'open']]);
+});
+
 for (const journal of ['continuous', 'failed', 'whole']) test(`first open ${journal === 'continuous'
     ? 'with continuous viewing keeps the exact count' : `after leaving a painted room marks the gap (${journal} invocation read)`}`, async t => {
     const gap = journal !== 'continuous';

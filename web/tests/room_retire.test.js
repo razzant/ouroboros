@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { chatLogThreadAccepts, chatThreadAccepts, durableChatMediaUrl } from '../modules/chat_activity.js';
-import { createCatchUp, createHeldAdmission, createLookAway, createRoomRetirement, roomSocket, roomToolGaps } from '../modules/room_retire.js';
+import { createCatchUp, createHeldAdmission, createLookAway, createRoomHistoryReturn, createRoomRetirement, roomSocket, roomToolGaps } from '../modules/room_retire.js';
+import { noteCardGap, owesToolProof } from '../modules/settled_card.js';
 
 function room({ hidden = false, pending = false } = {}) {
     const page = { hidden, inert: false, dataset: {}, contains: (node) => node?.room === r };
@@ -84,6 +85,71 @@ test('a delivery gap marks pre-gap and live cards, not cards born from post-gap 
     assert.equal(writes, 1);
     assert.deepEqual(notes.map(([card]) => card), ['a', 'b', 'from replay', 'from late pre-gap response', 'live while retrying']);
     assert.equal(new Set(notes.map(([, order]) => order)).size, 1);
+});
+
+// A first connection that failed while the room stayed (createRoomHistoryReturn): its opening over HTTP goes on alone, and
+// one newest read follows it only for a card whose count still waits for proof (settled_card.js owesToolProof).
+test('after a failed first connection only a card still waiting for proof asks for a newest read, and once', async () => {
+    const tick = () => new Promise(setImmediate);
+    // The opening's read goes out between the failure and the socket (`sent`) and answers with `painted`.
+    const entry = ({ sent = true } = {}) => {
+        const cards = new Map(), reads = [], catchUp = createCatchUp(() => {});
+        const ws = { replayingGap: false, previouslyConnected: () => false };
+        const toolGaps = roomToolGaps(ws, cards, noteCardGap, write => write(), owesToolProof);
+        let up = false, answer;
+        const opening = new Promise(resolve => { answer = resolve; });
+        const e = { reads, here: true, catchUp,
+            draw() {
+                const card = { root: { dataset: {} } };
+                cards.set(cards.size, card);
+                toolGaps.created(card);
+                return card;
+            },
+            async painted() { answer(); await tick(); } };
+        e.room = createRoomHistoryReturn({ ws, connected: () => up, isHidden: () => false, catchUp, toolGaps,
+            profile: { refreshPreferences() {}, waitForHydrationWindow: async () => {}, awaitInitialHydration: () => opening },
+            visit: () => () => e.here, inFlight: () => null, whenIdle: async () => {},
+            read: async ({ whole, reason }) => { catchUp.stampRead(true); reads.push([whole, reason]); } });
+        assert.equal(e.room.disconnected(), false, 'no connection was lost');
+        if (sent) catchUp.stampRead(true);
+        up = true;
+        e.room.open({ previouslyConnected: false }, false);
+        return e;
+    };
+    const asked = async (arrange, options) => {
+        const e = entry(options);
+        arrange(e);
+        await tick();
+        assert.deepEqual(e.reads, [], 'the opening\'s own read goes first');
+        await e.painted();
+        return e.reads;
+    };
+    const once = [[true, 'reconnect']];
+    assert.deepEqual(await asked(() => {}), [], 'a room of text');
+    assert.deepEqual(await asked(e => { e.draw(); e.draw(); }), once, 'cards share the read');
+    assert.deepEqual(await asked(e => { e.draw().finished = true; }), once, 'an ending is no proof');
+    assert.deepEqual(await asked(e => { e.draw().root.dataset.portal = '1'; }), [], 'a portal says its census\'s count');
+    assert.deepEqual(await asked(e => { e.draw(); e.catchUp.stampRead(true); }), [], 'a newer request already covers the opening');
+    assert.deepEqual(await asked(e => { e.draw(); e.here = false; }), [], 'a room that was left reads on its return');
+    assert.deepEqual(await asked(e => { e.draw(); }, { sent: false }), [], 'with no read before the socket nothing was missed');
+
+    // Work that shows after the opening asks then. With no covering answer, the next card does not ask again.
+    const late = entry();
+    await late.painted();
+    assert.deepEqual(late.reads, []);
+    late.draw(); late.draw();
+    await tick();
+    late.draw();
+    await tick();
+    assert.deepEqual(late.reads, once);
+
+    // A connection lost before that asks through its own reconnect.
+    const lost = entry();
+    lost.draw();
+    lost.room.disconnected();
+    lost.room.open({ previouslyConnected: true }, false);
+    await lost.painted();
+    assert.deepEqual(lost.reads, once);
 });
 
 test('a room merely suspended (Main behind another place, a hidden window) keeps its reader and its playback', () => {

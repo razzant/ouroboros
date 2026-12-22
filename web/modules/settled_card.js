@@ -486,6 +486,10 @@ export function noteCardGap(record, order) {
     return true;
 }
 
+/** Whether a card marked by such a gap still waits for that proof, however many calls it has shown (none included) and
+ *  even if it has ended since. One that became a portal after the mark says its census's count. */
+export const owesToolProof = (record, order) => order != null && record.toolsGap === order && !portalCard(record);
+
 // A numbered ending/metric owns only its presentation. The task's anchor, money, history and review receipts
 // survive a new physical attempt of the same task. An unnumbered carrier cannot assert a metric for it.
 // `order` is the history read that carried the selection (api_client.js `readOrder`); a read sampled before a
