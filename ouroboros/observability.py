@@ -95,14 +95,14 @@ def posix_private_modes_supported() -> bool:
 
 
 def _chmod_private_dir(path: pathlib.Path) -> None:
-    with suppress(OSError):
-        os.chmod(path, _PRIVATE_DIR_MODE)
+    _chmod_private(path, _PRIVATE_DIR_MODE)
 
 
-def _chmod_private(path: pathlib.Path) -> None:
+def _chmod_private(path: pathlib.Path, mode: int = _PRIVATE_FILE_MODE) -> None:
+    """A right mode is only looked at: setting it again is a write that locks the path, and ``blobs/`` serves all works."""
     with suppress(OSError):
-        if stat.S_IMODE(path.stat().st_mode) != _PRIVATE_FILE_MODE:  # private: only looked at; any other mode repaired
-            os.chmod(path, _PRIVATE_FILE_MODE)
+        if stat.S_IMODE(path.stat().st_mode) != mode:
+            os.chmod(path, mode)
 
 
 def _json_bytes(payload: Any) -> bytes:
