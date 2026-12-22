@@ -1,15 +1,20 @@
 """Retire review checking copies whose review is over; the same pass migrates older copies.
 
-A copy goes only on positive evidence that its run ended: a receipt of its operation, or
-custody, read fresh for that seat, showing that a run started in this copy is terminal and none
-still runs or is pending there. Each seat is decided under its cross-process lock, which
+A copy goes only on positive evidence that nobody can use it any more: a receipt of its
+operation; custody, read fresh for that seat, showing that a run started in this copy is
+terminal and none still runs or is pending there; or, past the retention term and for a local
+Git copy that neither describes (a start never sent, a worker that died, a turn moved aside),
+the end of its whole task: a real task proven over, with no start pending and no run without
+a terminal in its custody, whatever folder they name. A copy without a receipt goes only once
+everything it holds is saved and read back. Age, an empty lookup or another operation's
+receipt releases nothing. Each seat is decided under its cross-process lock, which
 workers also take to prepare, refresh and capture it, so a review that starts or ends during
 a pass is never deleted under itself. Threads live with their task. A held one-shot copy
 stays for a live author or the Skills continuation door, within recorded run limits. Failed
-captures retry; marked copies without a complete receipt stay regardless of age. Only
-unmarked materialization leftovers expire; a refresh's staging goes once its seat's lock
-is free, and an older body's staging inside a seat at once (a pristine copy). Evidence,
-markers and the frozen views needed by uncaptured copies stay.
+captures retry; what no proof and no save covers stays regardless of age, with its typed
+reason. Only unmarked materialization leftovers expire; a refresh's staging goes once its
+seat's lock is free, and an older body's staging inside a seat at once (a pristine copy).
+Evidence, markers and the frozen views needed by uncaptured copies stay.
 
 The views pass runs once per process (``views_since``: when the process began), under the
 lock (``.views.lock`` beside ``views/``) a freeze takes to reuse or publish a view. It removes
@@ -189,6 +194,24 @@ def _proven(data_root: Any, proven: Dict[Any, Any], task_id: str, home: pathlib.
                 proven[custody] = None
         proven[key] = proven[custody] is not None and _seat_proven_over(data_root, task_id, home, live, proven[custody])
     return proven[key]
+
+
+def _ended_task_hold(data_root: Any, home: pathlib.Path, marker: Mapping[str, Any], snapshot: Any,
+                     proven: Dict[Any, Any], live: Callable[[str], Any]) -> Optional[str]:
+    """Why a copy that no receipt describes and no run of its own proves over (a start never sent, a worker that died, a
+    turn moved aside) stays although its task is over: ``run_open`` while a start of that task is pending or a run of it
+    has no terminal, whatever folder it names. Rows name a copy by a path it may no longer have, so "no row names it"
+    proves nothing; a task proven over whose custody (``snapshot``) is closed as a whole does: ``""``, nobody can use it.
+    ``None``: not this rule's copy (a pseudo owner, a task not proven over, a copy still being made or held for its
+    continuation, whose window no run of its own bounds)."""
+    from ouroboros.delegate_custody import TERMINAL_STATES
+
+    task_id = str(marker.get("task_id") or "")
+    if (task_id in _PSEUDO_SEAT_OWNERS or marker.get("materializing") or marker.get("held_for_continuation")
+            or not _proven(data_root, proven, task_id, home, live)):
+        return None
+    closed = not snapshot["pending"] and all(run.terminal_state in TERMINAL_STATES for run in snapshot["runs"].values())
+    return "" if closed else "run_open"
 
 
 def _save_unreceipted(data_root: Any, home: pathlib.Path, area: pathlib.Path, marker: Mapping[str, Any],
@@ -611,6 +634,7 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
     asked before each seat. ``views_done`` reports a completed views pass, ``partial`` one whose
     checkouts were not judged (a busy or unread seat, a stop, an unreadable review state)."""
     from ouroboros import delegate_custody_current as current
+    from ouroboros.body_candidate import _recorded_terminal
     from ouroboros.maintenance_jobs import Holds
     from ouroboros.retention import age_cutoff, get_gc_retention_days
 
@@ -636,6 +660,7 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
         cutoff = age_cutoff(get_gc_retention_days() if retention_days is None else retention_days, now)
         named, kept_views, unread, busy, sources = set(), set(), [], [], set()
         unknown_source = False
+        proven: Dict[Any, Any] = {}  # each ended task's proof, once a pass; its recorded status is read again at the gate
 
         def remove(path: pathlib.Path) -> None:
             if not _checking_area_present(path):
@@ -661,7 +686,8 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
             thread = str(marker.get("thread_seat") or "")
             thread_home = bool(thread) and seat_dir(data_root, task_id, f"thread:{thread}").resolve(
                 strict=False) == home
-            over, window_open = _copy_run_state(data_root, task_id, area, marker.get("created_at"))
+            snapshot = current.task_snapshot(data_root, task_id)  # one read: this copy's runs, then the task's closure
+            over, window_open = _copy_run_state(data_root, task_id, area, marker.get("created_at"), snapshot)
             # Finished managed authors cannot continue this seat. The canonical Skills
             # endpoint can; its explicit continuation still enforces the original limits.
             continuation = bool(marker.get("held_for_continuation")) and window_open and (
@@ -684,12 +710,20 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                     holds.note("capture_failed", home.name)
                     return True
             receipted = receipt.get("status") in _RECEIPTED
-            if receipted or over and local_git:
+            ended = None if receipted or over or not (local_git and operation) else _ended_task_hold(
+                data_root, home, marker, snapshot, proven, lambda task: task in live())  # "": nobody can use the copy
+            if ended:
+                report["kept"] += 1
+                holds.note(ended, home.name)
+                return True
+            if receipted or over and local_git or ended == "":
                 if not receipted and _last_use(area) >= cutoff:
                     report["kept"] += 1
                     holds.note("younger_than_retention", home.name)
                     return True
                 with gate(data_root, task_id, timeout_sec=0) as held:  # the owner's keep holds a captured copy too
+                    if not held and ended == "" and not _recorded_terminal(task_id, data_root):
+                        held = "task_not_terminal"  # continued since it was proven over: no stale proof deletes it
                     if held:
                         report["kept"] += 1
                         holds.note(held, home.name)
@@ -716,8 +750,8 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                     return True
                 report["released"] += 1
                 return False
-            # Age proves neither execution completion nor retention of unique
-            # work. A failed or unknown capture keeps the copy and its basis.
+            # Age proves neither execution completion nor retention of unique work. A failed or unknown
+            # capture keeps the copy and its basis while its task lives, or where the save above cannot take it.
             report["capture_failed" if receipt else "kept"] += 1
             holds.note("capture_failed" if receipt else "capture_unproven", home.name)
             return True
