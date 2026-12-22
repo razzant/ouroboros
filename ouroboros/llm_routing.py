@@ -70,7 +70,8 @@ def _resolver_route(model: str) -> RouteParts:
 
 
 def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
-                   api_key_override: Optional[str] = None, require_configured: bool = False) -> Dict[str, Any]:
+                   api_key_override: Optional[str] = None, require_configured: bool = False,
+                   include_queue_aliases: bool = True) -> Dict[str, Any]:
     """The provider target for ``model``: provider, endpoint, credential and headers.
 
     The route names its connection (``provider_models.parse_model_route``); the
@@ -79,6 +80,7 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
     an unknown, disabled or mismatched connection). ``require_configured`` also checks a built-in
     connection's configured credential or endpoint, using the same settings snapshot. ``settings`` is a request-local
     mapping; without it the runtime view is read. Building a target builds no client.
+    Connection revisions and deployment bindings omit queue peers: they neither read nor bind other rows' fields.
     A runtime read of one saved document, with no override, also names the saved
     connection it read when the settings writer's record names that document
     (``dispatch_account``: ``provider_connections.connection_dispatch_account``).
@@ -137,7 +139,8 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
     witnessed = None if overridden else witnessed_settings_snapshot()
     if provider == "openrouter" and not route.connection and not explicit_settings and api_key_override is not None:
         snapshot["OPENROUTER_API_KEY"] = api_key_override
-    get = connection_values(route, configured, connection_rows(configured(CONNECTIONS_KEY, None)))
+    rows = connection_rows(configured(CONNECTIONS_KEY, None))
+    get = connection_values(route, configured, rows)
     if provider == "anthropic":
         resolved_model = normalize_anthropic_model_id(resolved_model)
     usage_model = (f"{provider}@{route.connection}::{resolved_model}" if route.connection
@@ -163,6 +166,8 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
     target["capability_route"] = {"provider": provider, "model": model,
         "base_url": capability_endpoint, "dispatch_base_url": endpoint,
         **({"profile": target["profile"]} if kimi_code.is_kimi_code(target) else {})}
+    if include_queue_aliases and provider == "openai-compatible" and (aliases := _queue_aliases(target, configured, rows)):
+        target["_queue_aliases"] = aliases
     if witnessed is not None:
         proven = settings_snapshot() == witnessed  # every read above was of that one document
         if account := (connection_dispatch_account(route, witnessed) if proven else ""):
@@ -174,6 +179,61 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
 
             target["connection_document"] = f"unproven:{uuid.uuid4().hex}"  # two unproven reads never match
     return target
+
+
+def local_server_route(target: Dict[str, Any]) -> bool:
+    """Local layout and queue candidates: the built-in model or a compatible route to a private or tailnet host.
+    A compatible route needs engine evidence for local defaults; discovery still uses ``server_window.private_host``.
+    Native Ollama projects in its own lane."""
+    from ouroboros.server_window import private_host
+
+    provider = str(target.get("provider") or "").strip().lower()
+    base_url = str(target.get("base_url") or "")
+    return provider == "local" or provider == "openai-compatible" and (private_host(base_url) or _tailnet_host(base_url))
+
+
+def _tailnet_host(base_url: str) -> bool:
+    """A Tailscale or Headscale node: an address in RFC 6598's 100.64.0.0/10 or a MagicDNS name under ``ts.net``."""
+    import ipaddress
+    from urllib.parse import urlsplit
+
+    from ouroboros.server_window import host_address
+
+    try:
+        host = (urlsplit(base_url.strip()).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    address = host_address(host)
+    if address is not None:
+        return address.version == 4 and address in ipaddress.ip_network("100.64.0.0/10")
+    return host.endswith(".ts.net")
+
+
+def _queue_aliases(target, configured, rows):
+    """Direct lookup keys for this private server's other names in the same settings view.
+
+    Only queue classification reads them. Neither the wire target nor any consent or sizing key changes.
+    """
+    if not target.get("base_url") or not local_server_route(target):
+        return ()
+    from ouroboros.capability_evidence import route_fingerprint
+    from ouroboros.llm_ollama_guard import endpoint_id
+    from ouroboros.net_transport import slot_base_url
+    from ouroboros.provider_models import BUILTIN_CONNECTION, connection_id
+
+    provider, model = target["provider"], target["resolved_model"]
+    address = endpoint_id(slot_base_url(target, target["base_url"]))
+    if not address:
+        return ()
+    peers = [(str(row["name"]).strip(), str(row.get("api_key") or "").strip(), str(row.get("base_url") or "").strip())
+             for row in rows if row.get("kind") == provider and row.get("name") not in (None, "", BUILTIN_CONNECTION)]
+    # The route grammar gives the built-in two names. Their saved window records still have separate keys.
+    key, base = compatible_endpoint(lambda field: str(configured(field, "") or "").strip())
+    peers.extend((name, key, base) for name in ("", BUILTIN_CONNECTION))
+    return tuple(route_fingerprint(provider=provider, base_url=base, headers=target.get("default_headers"), model=full)
+                 for name, key, base in peers if key == target["api_key"] and base
+                 and (full := f"{connection_id(provider, name)}::{model}") != target["capability_route"]["model"]
+                 and endpoint_id(slot_base_url({"provider": provider, "base_url": base}, base)) == address)
 
 
 _EXPECTED_CONNECTION: contextvars.ContextVar = contextvars.ContextVar("llm_routing_expected_connection", default=None)

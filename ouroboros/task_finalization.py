@@ -179,7 +179,7 @@ def terminal_notice_text(result: Dict[str, Any], *, include_empty: bool = False)
 #: secondary incident; an unstamped ending keeps the outage default. A server refusal's line is its notice's first line
 #: (``terminal_incident_view``); an install's own limit gives the card no provider line.
 _PROVIDER_INCIDENTS = {
-    "local_capacity": ("local_model_capacity", "This task stopped because no local model slot freed up for its last request"),
+    "local_capacity": ("local_model_capacity", "This task stopped because the model queue could not start its last request"),
     "local_engine": ("local_engine_silent", "This task stopped because the local Claudexor engine did not answer"),
     "server_is_overloaded": ("provider_overloaded", "This task stopped after the model provider reported overload"),
     "server_error": ("provider_server_error", "This task stopped after the model provider returned a server error"),

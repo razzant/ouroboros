@@ -225,7 +225,7 @@ ouroboros/ — agent core and shared runtime (§6)
   transport_custody.py — attempt facts, strict one-send scope, write-ahead claims for timeout repeat or exact Resume of an unresolved round (§6.2)
   openrouter_attribution.py — endpoint and app identity (§7)
   llm_observability.py — call events and private wire custody
-  llm_probe.py — non-generating Provider Test (§3)
+  llm_probe.py — Provider Test, reachability (§6)
   net_transport.py — shared httpx transport: TCP keepalive, `OUROBOROS_EXTRA_CA_BUNDLE` (§7)
   model_wait.py — task/phase-bound quota/auth waits (§6 Quota and auth waits)
   owner_model.py, lead_fact.py — durable work-local primary/processing choices and their text-free wake; factual acting `work_lead` (§6)

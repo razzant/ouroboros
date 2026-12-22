@@ -290,8 +290,8 @@ def slot_wait_note(emit_progress: Optional[Callable[[str], Any]], usage: Any = N
                 usage[SLOT_WAITED_KEY] = float(usage.get(SLOT_WAITED_KEY) or 0.0) + waited_sec
         elif emit_progress is not None:
             waited = f"{waited_sec / 60.0:.0f} min so far; " if waited_sec >= 60 else ""
-            emit_progress("🌐 No local model slot is free under Requests at once per model — this request waits in "
-                          f"line ({waited}nothing sent, $0) and keeps its model.")
+            emit_progress("🌐 This request is waiting in the model queue under Requests at once per model "
+                          f"({waited}nothing sent, $0) and keeps its model.")
     return note
 
 
@@ -537,7 +537,7 @@ def reconcile_transport_wait(
              "on the same primary with paced requests; prior attempt costs remain recorded." if refused else
              "🌐 Provider connection was lost after dispatch. The outcome and any unreported cost remain unknown. "
              "Waiting for connectivity, then continuing from saved work with a new attempt; another charge is possible."
-             if unknown else "🌐 No local model slot was free, so this request was not sent — waiting under Requests "
+             if unknown else "🌐 The model queue could not start this request. It was not sent. Waiting under Requests "
              "at once per model and trying again automatically ($0)." if capacity_refusal(getattr(ctx, "_accumulated_usage", None)) else
              "🌐 The local Claudexor engine is not answering, so this request was not sent ($0 for it). The work keeps "
              "its model, tries no other route and retries automatically within its existing limits." if episode.engine_unanswered else
@@ -718,7 +718,7 @@ def transport_wait_step(
     capacity = capacity_refusal(getattr(getattr(tools, "_ctx", None), "_accumulated_usage", None))
     # The latest request was not sent: no slot, no own daemon, or no confirmation to send to its server engine.
     unsent = capacity or episode.engine_unanswered or episode.consent_unconfirmed
-    waiting_for = ("a free local model slot" if capacity else "the local Claudexor engine" if episode.engine_unanswered
+    waiting_for = ("the model queue" if capacity else "the local Claudexor engine" if episode.engine_unanswered
                    else "a confirmation to send to its server engine" if episode.consent_unconfirmed
                    else "the provider Retry-After window" if episode.vendor_paced
                    else "the primary provider" if episode.wait_cause in PRIMARY_REFUSAL_KINDS else "a provider connection")
@@ -979,8 +979,8 @@ def _provider_terminal_text(
         subject = "this turn" if interactive else "the task"
         kept = "" if interactive else " Any files written so far are preserved in the workspace."
         waited = f" after {waited_sec / 60.0:.1f} min of waiting" if waited_sec > 0 else ""
-        if capacity_refusal(accumulated_usage):  # the install's own limit stayed full, not a provider outage
-            text = ("⚠️ Local model capacity stayed unavailable: no slot under Requests at once per model freed for "
+        if capacity_refusal(accumulated_usage):  # admission failed before the send
+            text = ("⚠️ The queue under Requests at once per model could not start "
                     f"the last request, so it was not sent, and {subject} ended{waited} without completing.")
         elif engine_unanswered(accumulated_usage):  # the own daemon stayed silent before create: the model did not fail
             # The last request's facts only: an earlier round may have walked, or adopted another route, before.
