@@ -1,7 +1,7 @@
 ---
 name: desktop_agents
 description: "Find the person's Claude Code, Codex, Cursor and Antigravity chats, read them, write a signed message into one of them and bring its answer back to the work that asked."
-version: 1.1.1
+version: 1.1.2
 type: extension
 entry: plugin.py
 plugin_api: "2.6"
@@ -108,7 +108,7 @@ an unconfirmed send may still have arrived, and a partial setup may already have
   verified delivery). A Claude Code follow-up uses only the canonical profile of the exact letter
   it answers, not the last letter to that ID. If that profile is unproven or its chat no longer
   runs, nothing is sent to a different profile. Without a matching record of ours, a claimed
-  address is looked up like a first contact. A chain stops at `max_hops` (2 by default, at most 5).
+  address is looked up like a first contact. A bare acknowledgement needs no answer.
 - **First contact.** A chat that never got a letter can still write first with its own return
   address: `ouroboros chat send --from-agent "Build agent" --origin-program codex --origin-session
   "$SESSION_ID" --workspace "$PWD" -- "The checks passed."` (`--origin-program` is `claude_code`,

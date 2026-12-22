@@ -12,8 +12,8 @@
   "version": "1.0.0"
  },
  "desktop_agents": {
-  "content_hash": "6151b3df1843bd2d9cc524c929a640ab9c84c180a68355df58366a759fed79ab",
-  "version": "1.1.1"
+  "content_hash": "e1b571d638480f38c0cc1e56388eb8b8e0ce908e04411b18add66f3446d57550",
+  "version": "1.1.2"
  },
  "device_voice": {
   "content_hash": "23820cbd92b42f0e1b8f67d5a3f645c140b9f0e19ab58447b5037363618b788c",
