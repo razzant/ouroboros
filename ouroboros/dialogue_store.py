@@ -1085,7 +1085,7 @@ def newest_owner_candidates(root: Any, *, before: int, limit: int) -> List[Row]:
 
 
 # The rooms my human reads: Main, Project rooms and owner transport chats; 0 is the hidden partition, negative ids
-# are A2A traffic and ``places.conversation_chat_id`` puts correspondents' place rooms at 2**40 and above.
+# are A2A traffic; a place room is at 2**40 or above (``places.conversation_chat_id``), and that number alone tells it.
 OWNER_ROOMS = (1, (1 << 40) - 1)
 # What I write to my human besides an untyped answer: send_user_message's rows, my questions, what the message bus
 # delivers for me (a photo, a video, a document with my caption, a links card), a living card I show (``show_card``)

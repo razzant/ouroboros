@@ -306,7 +306,7 @@ def record_history(drive_root: Any, admission: Any, request: HistoryRequest) -> 
 
     root = Path(drive_root)
     dialogue_store.require_imported(root, "chat")
-    _dialogue_indexes(root)  # built once, before an import's rows can reach any reader (Main leaves them out by it)
+    _dialogue_indexes(root)  # built once, before an import's rows can reach any reader
     results: list[dict] = []
     for index, record in enumerate(request.records):
         try:

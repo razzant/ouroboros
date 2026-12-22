@@ -1120,27 +1120,38 @@ def test_a_page_around_work_that_only_narrated_reads_again_and_continues(room):
         assert older.json()["messages"] and "only narration" not in json.dumps(older.json()["messages"])
 
 
+def test_both_doors_store_an_arrival_above_every_room_my_human_reads(room):
+    """Main's history, cards and round facts tell a place room by its number alone (``dialogue_store.OWNER_ROOMS``): a
+    live event and an imported message are both stored above it, so neither door can make a place room count as Main's."""
+    assert live(room, 1).status_code == 200
+    assert room.http.post("/presence/history", json=body(record(2))).status_code == 200
+    arrivals = {row["text"]: row["chat_id"] for row in rows(room.root) if row.get("type") == "place_arrival"}
+    assert set(arrivals) == {"message 1", "message 2"} and min(arrivals.values()) > ds.OWNER_ROOMS[1], arrivals
+
+
 def test_main_keeps_its_own_newest_page_after_a_bulk_import_into_a_place_room(tmp_path, monkeypatch):
     """DESIGN "History edges": a page counts the room's own messages, never other rooms' traffic. Main never shows
-    a place arrival, so its conversation probes leave rooms holding them out: 11,000 imported rows stored after
+    a place arrival, so its conversation probes leave place rooms out: 11,000 imported rows stored after
     Main's own leave Main's newest page whole, at the cost a 2,000-row import leaves. What Main shows from
-    elsewhere stays: a chat-less legacy row, another non-Project room's row, a private Main contact and a focus's
-    narration stored under the place room. Finding those rooms (one statement after the index check) and listing
-    the store's rooms (one row) cost the same whatever the places and rooms: forty more captured rooms in five
-    more places add no statement and no row handed to Python, where a statement per place and a row per room each
-    waited for the interpreter lock on the owner's busy server (#3399)."""
+    elsewhere stays: a chat-less legacy row, the row of the highest-numbered room my human can read, a private Main
+    contact and a focus's narration stored under the place room. A place room is known by its number, with no walk of
+    the arrivals' index, whose length was that of every room a stranger ever wrote in; listing the store's rooms is
+    one row, so forty more captured rooms in five more places add no statement and no row handed to Python, where a
+    row per room waited for the interpreter lock on the owner's busy server (#3399)."""
     import math
 
     from ouroboros.gateway import history
     from ouroboros.place_arrivals import _dialogue_indexes
     from tests._dialogue import confirm_first_use
+    from tests.place_history_scenario import watch_transactions
     measured = {}
     for size, places in ((2_000, 0), (11_000, 0), (2_000, 5)):
         root = tmp_path / f"main{size}-{places}" / "data"
         main = [{"ts": f"2026-10-25T09:{n:02d}:00+00:00", "direction": "in", "chat_id": 1, "text": f"main {n}",
                  "client_message_id": f"owner-{n}"} for n in range(30)]
         elsewhere = [{"ts": "2026-10-25T08:00:00+00:00", "direction": "in", "text": "legacy without a room"},
-                     {"ts": "2026-10-25T08:01:00+00:00", "direction": "in", "chat_id": 777, "text": "another room's row",
+                     {"ts": "2026-10-25T08:01:00+00:00", "direction": "in", "chat_id": ds.OWNER_ROOMS[1],
+                      "text": "another room's row",
                       "transport": {"provider": "telegram", "actor": {"display_name": "Ann"}}},
                      {"ts": "2026-10-25T08:02:00+00:00", "direction": "out", "chat_id": 1, "task_id": "focus",
                       "text": "a private word for the owner", "presence_contact": {
@@ -1166,6 +1177,10 @@ def test_main_keeps_its_own_newest_page_after_a_bulk_import_into_a_place_room(tm
             return json.loads(history._assemble_history_response(root, 1, 150, 60))
         read()  # one-time index builds are no read's cost
         cost, page = _metered(monkeypatch, read)
+        with monkeypatch.context() as patch:
+            watch = watch_transactions(patch)
+            read()
+        assert watch.statements and not any("INDEXED BY dialogue_place_rooms" in sql for sql in watch.statements)
         shown = [str(row.get("text") or row.get("content") or "") for row in page["messages"]]
         assert [text for text in shown if text.startswith("main ")] == [f"main {n}" for n in range(30)], shown[:5]
         assert {"legacy without a room", "another room's row", "a private word for the owner",
