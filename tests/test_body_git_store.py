@@ -28,6 +28,15 @@ def git(cwd, *args, data=None, check=True, env=None):
     return done
 
 
+def commit_on(server, name: str) -> str:
+    """A commit only SERVER holds, on top of its ``main``: one new file ``new/<name>.txt``."""
+    text = f"{name}\n"
+    git(server, "fast-import", "--quiet", data=(
+        f"commit refs/heads/{name}\ncommitter t <t@example.invalid> 1700000000 +0000\ndata 1\nx\n"
+        f"from refs/heads/main^0\nM 100644 inline new/{name}.txt\ndata {len(text)}\n{text}\n"))
+    return git(server, "rev-parse", name).stdout.strip()
+
+
 class World(NamedTuple):
     root: pathlib.Path
     body: pathlib.Path
@@ -35,12 +44,14 @@ class World(NamedTuple):
     url: str
 
     def foreign(self, name: str) -> str:
-        """A commit only the server holds, on top of its ``main``: one new file ``<name>.txt``."""
-        text = f"{name}\n"
-        git(self.server, "fast-import", "--quiet", data=(
-            f"commit refs/heads/{name}\ncommitter t <t@example.invalid> 1700000000 +0000\ndata 1\nx\n"
-            f"from refs/heads/main^0\nM 100644 inline {name}.txt\ndata {len(text)}\n{text}\n"))
-        return git(self.server, "rev-parse", name).stdout.strip()
+        return commit_on(self.server, name)
+
+    def filtered(self, *refspecs: str, url: str = "", form: str = "blob:none") -> None:
+        git(self.body, "fetch", "-q", "--no-tags", f"--filter={form}", url or self.url, *refspecs)
+
+    def reads(self, commit: str, name: str) -> bool:
+        """The commit's own file, from this store alone."""
+        return git(self.body, "show", f"{commit}:new/{name}.txt", env=OFFLINE, check=False).stdout == f"{name}\n"
 
     def packs(self) -> set:
         return {path.name for path in (self.body / ".git" / "objects" / "pack").glob("*.pack")}
@@ -81,17 +92,18 @@ def world(tmp_path, monkeypatch):
     return World(root, body, server, server.as_uri())
 
 
-def test_after_a_filtered_fetch_an_unknown_commit_is_again_a_local_no(world, tmp_path):
+@pytest.mark.parametrize("form", ["blob:none", "tree:0"])
+def test_after_a_filtered_fetch_an_unknown_commit_is_again_a_local_no(world, tmp_path, form):
     named, copied = world.foreign("named"), world.foreign("copied")
-    git(world.body, "fetch", "-q", "--no-tags", "--filter=blob:none", world.url, f"{named}:refs/remotes/x/named", copied)
+    world.filtered(f"{named}:refs/remotes/x/named", copied, form=form)
     git(world.body, "worktree", "add", "-q", "--detach", "--no-checkout", str(tmp_path / "copy"), copied)
-    before = world.packs()
-    git(world.body, "cat-file", "-e", world.foreign("early"))  # the harm: the look-up downloads what it asks about
-    assert world.marked() and world.packs() - before and world.due()
+    before, early = world.packs(), world.foreign("early")
+    git(world.body, "cat-file", "-e", early)  # the harm: the look-up downloads what it asks about
+    assert world.marked() and world.packs() - before and world.due() and not world.reads(named, "named")
 
     assert world.pass_() == "done" and not world.marked() and not world.due()
-    for commit, name in ((named, "named"), (copied, "copied")):  # a ref's and a linked copy's own objects were brought
-        assert git(world.body, "show", f"{commit}:{name}.txt", env=OFFLINE).stdout == f"{name}\n"
+    # What a ref and a linked copy name, and what a task only looked up: a ref made now would keep Git from bringing the rest.
+    assert world.reads(named, "named") and world.reads(copied, "copied") and world.reads(early, "early")
     before = world.packs()
     assert git(world.body, "cat-file", "-e", world.foreign("later"), check=False).returncode != 0
     assert world.packs() == before
@@ -103,7 +115,7 @@ def test_after_a_filtered_fetch_an_unknown_commit_is_again_a_local_no(world, tmp
 
 def test_an_object_nobody_can_bring_keeps_the_mark_and_waits_for_new_packs(world):
     named = world.foreign("named")
-    git(world.body, "fetch", "-q", "--no-tags", "--filter=blob:none", world.url, f"{named}:refs/remotes/x/named")
+    world.filtered(f"{named}:refs/remotes/x/named")
     away = world.server.rename(world.server.with_name("away.git"))
 
     assert world.pass_() == "failed" and world.marked()
@@ -116,18 +128,59 @@ def test_an_object_nobody_can_bring_keeps_the_mark_and_waits_for_new_packs(world
     assert world.due() and world.pass_() == "done" and not world.marked() and not world.row()["errors"]
 
 
-def test_a_store_left_incomplete_without_a_mark_is_completed_when_git_refuses_it(world):
-    """The mark taken off by hand (or a filtered fetch that landed after the walk): every collection fails on the first
-    missing object, so the store would only grow."""
+def test_a_broken_commit_nothing_refers_to_does_not_hold_the_mark(world):
+    """A crash can leave one; no remote has what it names, and the request for the rest must not fail with it."""
     named = world.foreign("named")
-    git(world.body, "fetch", "-q", "--no-tags", "--filter=blob:none", world.url, f"{named}:refs/remotes/x/named")
+    world.filtered(f"{named}:refs/remotes/x/named")
+    broken = f"tree {'1' * 40}\nauthor t <t@example.invalid> 1 +0000\ncommitter t <t@example.invalid> 1 +0000\n\nx\n"
+    git(world.body, "hash-object", "-t", "commit", "-w", "--stdin", "--literally", data=broken)
+    assert world.pass_() == "done" and not world.marked() and world.reads(named, "named")
+
+
+def test_each_of_two_remotes_brings_what_only_it_holds(world, tmp_path):
+    """A server refuses a whole request over one object it lacks."""
+    fork = tmp_path / "fork.git"
+    git(tmp_path, "clone", "-q", "--bare", str(world.server), str(fork))
+    for key in ("uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"):
+        git(fork, "config", key, "true")
+    here, there = world.foreign("here"), commit_on(fork, "there")
+    world.filtered(f"{here}:refs/remotes/x/here")
+    world.filtered(f"{there}:refs/remotes/y/there", url=fork.as_uri())
+    assert world.pass_() == "done" and not world.marked()
+    assert world.reads(here, "here") and world.reads(there, "there")
+
+
+def test_a_filtered_fetch_that_lands_while_the_mark_goes_is_completed_by_the_next_pass(world, monkeypatch):
+    first, late = world.foreign("first"), world.foreign("late")
+    world.filtered(f"{first}:refs/remotes/x/first")
+    walk = body_git_store._missing
+
+    def landed(repo, **scope):
+        missing = walk(repo, **scope)
+        if not missing and not git(repo, "rev-parse", "-q", "--verify", "refs/remotes/x/late", check=False).stdout:
+            world.filtered(f"{late}:refs/remotes/x/late")
+        return missing
+
+    monkeypatch.setattr(body_git_store, "_missing", landed)
+    assert world.pass_() == "done" and not world.marked() and not world.reads(late, "late")
+    monkeypatch.setattr(body_git_store, "_missing", walk)
+    assert world.due(), "the late pack's own note says the store is not whole"
+    assert world.pass_() == "done" and world.reads(late, "late") and not world.due()
+
+
+def test_a_mark_taken_off_by_hand_leaves_a_store_the_pass_completes(world):
+    """Every collection fails there on the first missing object, so the store would only grow."""
+    named = world.foreign("named")
+    world.filtered(f"{named}:refs/remotes/x/named")
     git(world.body, "config", "--local", "--remove-section", f"remote.{world.url}")
+    for note in (world.body / ".git" / "objects" / "pack").glob("*.promisor"):
+        note.unlink()
     for n in range(body_git_store.PACKS + 1):
         world.one_more_pack(f"object {n}\n")
     assert not world.marked() and git(world.body, "gc", "--auto", "--quiet", "--no-detach", check=False).returncode != 0
 
     assert world.due() and world.pass_() == "done" and not world.marked() and not world.row()["errors"]
-    assert git(world.body, "show", f"{named}:named.txt", env=OFFLINE).stdout == "named\n" and len(world.packs()) <= 2
+    assert world.reads(named, "named") and len(world.packs()) <= 2
 
 
 def test_a_crowded_store_is_collected_past_an_abandoned_maintenance_lock(world):
@@ -164,7 +217,8 @@ def test_a_failed_collection_is_not_repeated_at_every_look(world, monkeypatch):
         world.one_more_pack(f"later {n}\n")
     assert world.due()
 
-    monkeypatch.setattr(body_git_store, "_missing", lambda repo: (_ for _ in ()).throw(body_git_store.GitRefused("unreadable")))
+    monkeypatch.setattr(body_git_store, "_missing", lambda repo, **_scope: (_ for _ in ()).throw(
+        body_git_store.GitRefused("unreadable")))
     git(world.body, "config", "remote.x.promisor", "true")
     assert world.pass_() == "failed" and world.row()["errors"] == ["unreadable"] and not world.due()
 
@@ -194,7 +248,6 @@ def test_its_child_runs_the_git_the_server_chose_and_reaches_the_network_as_it_d
 
 
 def test_a_developers_own_clone_is_left_alone(world):
-    named = world.foreign("named")
-    git(world.body, "fetch", "-q", "--no-tags", "--filter=blob:none", world.url, named)
+    world.filtered(world.foreign("named"))
     (world.body / ".git" / "ouroboros-managed.json").unlink()
     assert world.marked() and not world.due()

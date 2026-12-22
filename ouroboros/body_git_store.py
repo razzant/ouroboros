@@ -10,16 +10,16 @@ pinned there is left to ``git gc`` (``subagent_worktrees``). Two ordinary events
 - Git's automatic upkeep, killed with the command that started it (a time limit, Stop), leaves
   ``objects/maintenance.lock``. Git has no stale check for that lock and never runs its upkeep there again.
 
-So a pass does two things. It makes a marked store whole: the objects Git's own reachability walk finds missing are
-brought from the remote that promised them, and only when none is missing does the mark go, since ``git gc`` in an
-unmarked store fails on the first one. Then ``git gc --auto`` runs in the foreground of this child: its own lock
-(``gc.pid``) has a stale check, and when to pack, what to prune and how long an unreachable object lives stay Git's
-rules and the repository's configuration. Should it fail in an unmarked store because an object in use is missing (a
-mark taken off by hand, a filtered fetch that landed late), the app's update source is asked for it and Git runs again.
+So a pass does two things. First ``git gc --auto`` in the foreground of this child: its own lock (``gc.pid``) has a stale
+check, and when to pack, what to prune and how long an unreachable object lives stay Git's rules and the repository's
+configuration. Then a marked store is made whole: what any commit it holds needs and it lacks is brought from the remotes
+that promised it, and only when nothing in use is missing does the mark go. In that order, since ``git gc`` in an unmarked
+store fails on the first missing object, and a commit that lost its promise could not be read: not even an explicit fetch
+brings the rest once a ref names it. A pack Git marked (``.promisor``) counts as a mark, so what a filtered fetch still
+under way leaves behind is completed by the next pass, from the app's update source. So is an unmarked store in which
+the collection failed on a missing object (a mark taken off by hand).
 
-An object nothing refers to may stay incomplete; an explicit fetch of such a commit brings the rest. A store whose
-objects cannot be brought keeps its mark, is still collected, and its row says so (Storage, beside the program).
-
+A store that cannot be completed keeps its mark, is still collected, and its row says so (Storage, beside the program).
 Only a checkout the app manages (``ouroboros-managed.json``) is looked at: a developer's own clone, partial by choice
 or not, is theirs. The job has a lane of its own: a first pass over a neglected store reads all of it. A stop ends
 this child, not the Git it started, which finishes on its own while its lock keeps a second one away; the update door
@@ -31,7 +31,7 @@ import contextlib
 import os
 import pathlib
 import re
-from typing import Any, Callable, Dict, Iterable, List, Tuple
+from typing import Any, Callable, Dict, List, Tuple
 
 from ouroboros import maintenance_jobs
 
@@ -41,8 +41,6 @@ NAME = "body_git"
 PACKS, LOOSE_IN_ONE_FOLDER = 50, 27
 _MARK = re.compile(rb"^[ \t]*(?:promisor|partialclone(?:filter)?)[ \t]*(?:=|$)", re.IGNORECASE | re.MULTILINE)
 _MARK_KEYS = r"^(remote\..*\.(promisor|partialclonefilter)|extensions\.partialclone|core\.partialclonefilter)$"
-# What ``git repack -a`` itself walks; linked worktrees' HEADs and indexes are part of it.
-_WALK = ("rev-list", "--objects", "--all", "--reflog", "--indexed-objects", "--missing=print", "--quiet")
 
 
 def child_env() -> Dict[str, str]:
@@ -66,17 +64,21 @@ def _managed() -> Tuple[pathlib.Path, Dict[str, Any]]:
     return pathlib.Path(current_repo_dir()), _read_managed_repo_meta()
 
 
+def _packs(repo: pathlib.Path) -> pathlib.Path:
+    return repo / ".git" / "objects" / "pack"
+
+
 def _seen(repo: pathlib.Path) -> Dict[str, Any]:
-    """What a look reads, no process started: the packs no ``.keep`` holds, one fan-out folder's loose objects, the mark."""
-    git = repo / ".git"
-    names = os.listdir(git / "objects" / "pack")
+    """What a look reads, no process started: the packs no ``.keep`` holds, one fan-out folder's loose objects, a mark."""
+    names = os.listdir(_packs(repo))
     kept = {name[:-5] for name in names if name.endswith(".keep")}
     try:
-        loose = len(os.listdir(git / "objects" / "17"))
+        loose = len(os.listdir(repo / ".git" / "objects" / "17"))
     except FileNotFoundError:
         loose = 0
     return {"packs": sum(name.endswith(".pack") and name[:-5] not in kept for name in names), "loose": loose,
-            "marked": bool(_MARK.search((git / "config").read_bytes()))}
+            "marked": any(name.endswith(".promisor") for name in names)
+            or bool(_MARK.search((repo / ".git" / "config").read_bytes()))}
 
 
 def backlog(root: Any) -> bool:
@@ -107,12 +109,10 @@ def run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[str, Any]:
     repo, record = _managed()
     before = _seen(repo)["packs"]
     try:
-        problem = _end_promise(repo)
-        error = _collect(repo)
-        if error and not problem and (missing := _missing(repo)):
-            problem = _bring(repo, missing, [str(record.get("managed_remote_url") or "")])
-            error = problem or _collect(repo)
-        problem = problem or error
+        problem = _collect(repo)  # first: completing reads every pack, and most of a marked store's are repeats
+        if problem or _seen(repo)["marked"]:
+            incomplete = _complete(repo, str(record.get("managed_remote_url") or ""))
+            problem = incomplete or (_collect(repo) if problem else "")
     except GitRefused as exc:
         problem = str(exc)
     left = _seen(repo)  # a failed pass records it too: what it left is what the next one waits past
@@ -122,15 +122,18 @@ def run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[str, Any]:
     return {"state": state, "items": released}
 
 
-def _git(repo: pathlib.Path, *args: str) -> Tuple[int, str, str]:
-    """One local Git process without a time limit of its own; it never asks the network for an object."""
+def _git(repo: pathlib.Path, *args: str, stdin: str = "") -> Tuple[int, str, str]:
+    """One local Git process without a time limit of its own; it never asks the network for an object. Its words are
+    kept without the credential an address in them may carry."""
     from ouroboros.git_observation import host_git_env, local_git_objects
     from supervisor.git_ops import _run_git_process_bounded
 
     with local_git_objects():
         env = host_git_env()
-    code, out, error = _run_git_process_bounded(["git", *args], timeout=None, cwd=repo, env=env)
-    return code, out, str(error or "").strip()
+    code, out, error = _run_git_process_bounded(
+        ["git", *args], timeout=None, cwd=repo, env=env, text=False, input_data=stdin.encode("utf-8"))
+    said = re.sub(r"://[^/\s@]+@", "://***@", error.decode("utf-8", "replace").strip())[-300:]
+    return code, out.decode("utf-8", "surrogateescape"), said or f"exit {code}"
 
 
 def _collect(repo: pathlib.Path) -> str:
@@ -138,59 +141,80 @@ def _collect(repo: pathlib.Path) -> str:
     process (``.tmp-<pid>-pack-*``) and never removes another's, though each can be a whole copy of the store."""
     from ouroboros.platform_layer import pid_provably_gone
 
-    for left in (repo / ".git" / "objects" / "pack").glob(".tmp-*-pack*"):
+    for left in _packs(repo).glob(".tmp-*-pack*"):
         pid = left.name.split("-")[1]
         if pid.isdigit() and pid_provably_gone(int(pid)):
             with contextlib.suppress(OSError):
                 left.unlink()
-    code, _, error = _git(repo, "-c", "gc.autoDetach=false", "gc", "--auto", "--quiet")
-    return f"git gc: {error[-300:] or code}" if code else ""
+    code, _, said = _git(repo, "-c", "gc.autoDetach=false", "gc", "--auto", "--quiet")
+    return f"git gc: {said}" if code else ""
 
 
-def _missing(repo: pathlib.Path) -> List[str]:
-    """The objects in use this store does not hold."""
-    code, out, error = _git(repo, *_WALK)
+def _missing(repo: pathlib.Path, *, every: bool) -> List[str]:
+    """What this store lacks of all that is in use: what its refs, reflogs and the HEADs and indexes of its worktrees
+    need, the walk of ``git gc``. EVERY adds each commit it holds: a task may turn to one it looked up a minute ago."""
+    commits = ""
+    if every:
+        code, out, said = _git(repo, "cat-file", "--batch-all-objects", "--unordered", "--batch-check=%(objecttype) %(objectname)")
+        if code:
+            raise GitRefused(f"the objects were not listed: {said}")
+        commits = "".join(f"{line[7:]}\n" for line in out.splitlines() if line.startswith("commit "))
+    code, out, said = _git(repo, "rev-list", "--objects", "--all", "--reflog", "--indexed-objects", "--missing=print",
+                           "--quiet", "--stdin", stdin=commits)
     if code:
-        raise GitRefused(f"the reachability walk did not finish: {error[-300:] or code}")
+        raise GitRefused(f"the reachability walk did not finish: {said}")
     return [line[1:] for line in out.splitlines() if line.startswith("?")]
 
 
-def _bring(repo: pathlib.Path, missing: List[str], remotes: Iterable[str]) -> str:
-    """Ask REMOTES for exactly these objects, as Git itself does for one it lacks (no history is negotiated), whole and
-    without a filter, which would mark the store again; "" once none is missing. The answer names no remote: its
-    address may carry a credential."""
+def _ask(repo: pathlib.Path, names: List[str], remotes: List[Tuple[str, str]]) -> None:
+    """Ask each remote for exactly these objects, in Git's own form for one it lacks (no history is negotiated), until
+    one has them all. A server refuses a whole request over one object it does not have: the halves are then asked apart."""
     from supervisor.update_source import _git_network_bounded
 
-    for remote in filter(None, remotes):
+    refused = False
+    for remote, form in remotes:
+        code, _, said = _git_network_bounded(
+            ["fetch", "--quiet", form, "--no-tags", "--refmap=", "--no-write-fetch-head", "--recurse-submodules=no", "--stdin",
+             "--", remote], cwd=repo, config=("fetch.negotiationAlgorithm=noop", "maintenance.auto=false"),
+            input_data="".join(f"{name}\n" for name in names).encode("ascii"))
+        if code == 0:
+            return
+        refused = refused or "not our ref" in said
+    if refused and len(names) > 1:
+        half = len(names) // 2
+        _ask(repo, names[:half], remotes)
+        _ask(repo, names[half:], remotes)
+
+
+def _complete(repo: pathlib.Path, source: str) -> str:
+    """Bring what the store lacks and take its mark off; "" for a whole, unmarked store, else why it is not one. The
+    answer names no remote: its address may carry a credential."""
+    code, out, said = _git(repo, "config", "--local", "-z", "--get-regexp", _MARK_KEYS)
+    if code not in (0, 1):
+        raise GitRefused(f"the repository's configuration was not read: {said}")
+    marks = [entry.split("\n", 1) for entry in out.split("\0") if "\n" in entry]
+    # Each of these keys alone makes Git fetch what it lacks: a remote's names it in the key, the old form in its value.
+    promised = dict.fromkeys(key.split(".", 1)[1].rpartition(".")[0] if key.startswith("remote.") else value
+                             for key, value in marks if key != "core.partialclonefilter")
+    # The update source last and without a filter, which would mark the store again.
+    remotes = [(remote, form) for remote, form in (*((name, "--filter=blob:none") for name in promised),
+                                                   (source, "--no-filter")) if remote]
+    asked: set = set()
+    while True:  # a commit or folder brought shows what it needs in turn
+        notes = list(_packs(repo).glob("*.promisor"))  # a later one belongs to a fetch this walk may have missed
+        missing = _missing(repo, every=True)
+        if asked and asked <= set(missing):  # no remote has them: only what is in use can hold the mark
+            missing = _missing(repo, every=False)
+            if missing:
+                return f"{len(missing)} objects in use are missing and no remote gave them, first {missing[0]}"
         if not missing:
             break
-        code, _, _ = _git_network_bounded(
-            ["fetch", "--quiet", "--no-filter", "--no-tags", "--refmap=", "--no-write-fetch-head", "--recurse-submodules=no",
-             "--stdin", "--", remote], cwd=repo, config=("fetch.negotiationAlgorithm=noop", "maintenance.auto=false"),
-            input_data="".join(f"{name}\n" for name in missing).encode("ascii"))
-        if code == 0:
-            missing = _missing(repo)
-    return f"{len(missing)} objects in use are missing and no remote gave them, first {missing[0]}" if missing else ""
-
-
-def _end_promise(repo: pathlib.Path) -> str:
-    """Make a marked store whole and take the mark off; why it stays, or "" for a store without one."""
-    code, out, error = _git(repo, "config", "--local", "-z", "--get-regexp", _MARK_KEYS)
-    if code not in (0, 1):
-        raise GitRefused(f"the repository's configuration was not read: {error[-300:]}")
-    marks = [entry.split("\n", 1) for entry in out.split("\0") if "\n" in entry]
-    notes = list((repo / ".git" / "objects" / "pack").glob("*.promisor"))  # not those of a fetch that lands meanwhile
-    if marks:
-        # Each of these keys alone makes Git fetch what it lacks: a remote's names it in the key, the old form in its value.
-        remotes = dict.fromkeys(key.split(".", 1)[1].rpartition(".")[0] if key.startswith("remote.") else value
-                                for key, value in marks if key != "core.partialclonefilter")
-        if problem := _bring(repo, _missing(repo), remotes):
-            return problem
-        for key in dict.fromkeys(key for key, _ in marks):
-            if _git(repo, "config", "--local", "--unset-all", key)[0]:
-                return "the repository's configuration could not be written"
-    # Without a mark these notes mean nothing, and each later repack would keep a second full pack for them.
-    for note in notes:
+        asked = set(missing)
+        _ask(repo, missing, remotes)
+    for key in dict.fromkeys(key for key, _ in marks):
+        if _git(repo, "config", "--local", "--unset-all", key)[0]:
+            return "the repository's configuration could not be written"
+    for note in notes:  # without a mark it means nothing, and each repack would keep a second full pack for it
         with contextlib.suppress(OSError):
             note.unlink()
     return ""
