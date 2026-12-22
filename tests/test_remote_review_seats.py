@@ -902,10 +902,12 @@ def test_result_inputs_survive_a_proven_staging_retry_but_not_a_second_post(host
         client.close()
 
 
-def test_stop_after_staging_never_posts_an_unclaimed_remote_review(host, tmp_path, monkeypatch):
-    from ouroboros import remote_deadline, subagents
+@pytest.mark.parametrize("claimed, late", [(False, False), (True, False), (False, True), (True, True)])
+def test_stop_after_staging_never_posts_a_remote_review(host, tmp_path, monkeypatch, claimed, late):
+    from ouroboros import remote_deadline, store, subagents
     from ouroboros.cancel_intents import request_cancel
     from ouroboros.delegate_engine_claims import opted_in
+    from ouroboros.delegate_invocation import CLAIM, CLAIM_RETURNED
     from ouroboros.review_custody import _review_exception_projection, _ReviewAttemptHistory, review_stop_cause
     from ouroboros.review_execution import ReviewRouteUnavailable, SessionInvocation, run_delegated_review_session
     from ouroboros.task_results import write_task_result
@@ -914,24 +916,39 @@ def test_stop_after_staging_never_posts_an_unclaimed_remote_review(host, tmp_pat
     data.mkdir()
     write_task_result(data, task, "running", root_task_id=task, task_attempt=1)
     owner = SimpleNamespace(drive_root=data, task_id=task, root_task_id=task)
-    host.state.update(start_bytes=[], run_state="succeeded",
+    host.state.update(start_bytes=[], run_state="succeeded", start_claims=claimed,
                       primary_output={"text": "[]", "truncated": False})
     monkeypatch.setattr(subagents, "route_health", lambda *_a, **_kw: ("", ""))
     prepare = remote_engines.RemoteEngineGateway._prepare_start
     keys, state = [], {}
 
+    def stop_task():
+        request_cancel(data, task, reason="owner Stop", source="owner",
+                       requested_by="owner", requested_stop_policy="immediate")
+        assert review_stop_cause(owner) == "stopped"
+
+    stop_wanted = remote_deadline.stop_wanted
+
+    def stop_after_posting(record, root=None):
+        key = record["invocation_id"]
+        assert keys == [key] and record.get("posted")
+        stop_task()
+        remote_deadline._mark(root, remote_deadline._path(key, root).stem, "stop")
+        return stop_wanted(record, root)
+
     def stop_after_upload(self, request, key, **kwargs):
         staged = prepare(self, request, key, **kwargs)
         assert (host.remote_root / key / "work" / "f.txt").read_bytes() == b"v0\n"
         record = custody.invocation_record(data, key)
-        assert record and not opted_in(record)
-        request_cancel(data, task, reason="owner Stop", source="owner",
-                       requested_by="owner", requested_stop_policy="immediate")
-        assert review_stop_cause(owner) == "stopped"
+        assert record and bool(opted_in(record)) is claimed
         keys.append(key)
+        if not late:
+            stop_task()
         return staged
 
     monkeypatch.setattr(remote_engines.RemoteEngineGateway, "_prepare_start", stop_after_upload)
+    if late:
+        monkeypatch.setattr(remote_deadline, "stop_wanted", stop_after_posting)
     route = dataclasses.replace(subagents.parse_subagent_harness("codex=gpt-6"), engine="vps")
     refusal = None
     try:
@@ -947,13 +964,32 @@ def test_stop_after_staging_never_posts_an_unclaimed_remote_review(host, tmp_pat
     assert len(keys) == 1, refusal
     key = keys[0]
     assert not host.state["start_bytes"], _posts(host, key)
+    assert not [call for call in host.state["calls"] if call["path"].startswith("/v2/start-claims")]
     assert isinstance(refusal, ReviewRouteUnavailable), refusal
-    assert isinstance(refusal.__cause__, ClaudexorUnavailable) and refusal.__cause__.unsent
     facts, _, _, outcome, code = _review_exception_projection(refusal, state, _ReviewAttemptHistory(), {})
-    assert (code, outcome, facts["review_failure_phase"]) == ("stopped", "not_dispatched", "authority")
-    assert custody.invocation_record(data, key)["state"] == "failed_definite"
+    expected = "remote_start_stopped" if late else "stopped"
+    assert (code, outcome, facts["review_failure_phase"]) == (expected, "not_dispatched", "authority")
+    cause = refusal.__cause__
+    assert isinstance(cause, ClaudexorUnavailable)
+    claim_fate = "unsent" if claimed else ""
+    assert facts.get("engine_claim", "") == getattr(cause, "engine_claim", "") == claim_fate
+    assert bool(getattr(refusal, "unsent", False)) is not claimed
+    record = custody.invocation_record(data, key)
+    assert record["state"] == "failed_definite"
     assert "pending_invocation_id" not in state
-    assert remote_deadline.read(key)["state"] == "terminal"
+    if claimed:
+        assert record[CLAIM] is None
+        with store.open_store(data, write=False) as txn:
+            duty = txn.get_row(remote_retirement.RUNLESS_DUTIES, key)
+            closure = txn.get_row("custody_refused", key)["failure"]
+        assert duty == {"closure_event_id": closure["event_id"], "staged": True}
+        assert (closure["type"], closure["reason"], closure["expected_phase"], closure[CLAIM_RETURNED]) == (
+            custody.START_FAILED, expected, "staging", True)
+        assert remote_deadline.read(key)["state"] == "unconfirmed" and (host.remote_root / key).is_dir()
+        assert [row["action"] for row in remote_retirement.retire_runless(data, lambda: True)] == [
+            remote_retirement.RUNLESS_RETIRED]
+    permit = remote_deadline.read(key)
+    assert (permit["state"], permit["ended"], bool(permit.get("posted"))) == ("terminal", expected, late)
     assert not (host.remote_root / key).exists()
 
 

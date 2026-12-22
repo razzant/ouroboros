@@ -657,49 +657,51 @@ def review_start_submission(invocation, end, root, launch_source, submit, *, req
         stamp_credit()
 
     def send():  # the claimed door already has exclusive sender custody here
-        if fresh_credit and not claimed:
-            credit_controls()
         entered = continuation_send_admitted(invocation, end, root, start=start, launch_source=launch_source,
                                              replay_source=replay_source, token=token, request=request,
                                              fresh_request=request if first and (fresh_credit or request.get("access") == "full") else None,
                                              prepare_claim_create=prepare_claim_create if fresh_credit and claimed else None)
+        if fresh_credit and not claimed:
+            credit_controls()
         return (submit_first if entered and submit_first is not None else submit)()
 
-    if claimed or not continuation_send(invocation):
-        launch = (checked_start(root, task_id, token, send, first=first, claimed=True, defer_review_arm=True, ordinary=sender)
-                  if claimed else armed(root, token, task_id, send, first=False))
-        if claimed or ("creditApproval" not in request and replay_source is None):
-            return launch
-
-        @contextmanager
-        def admit_start():
-            if "creditApproval" in request:
-                require_review_credit(request)
-                if fresh_credit:
-                    stamp_credit()
-            try:
-                yield  # The launch wait is inside this admission; the worker and its I/O are outside it.
-            except PhysicalDispatchInterrupted as exc:
-                if exc.control_reason == "cancelled":
-                    require_replay_author(replay_source, interrupted=True)
-                raise
-
-        return CheckedSubmission(launch, admit_start)
-
-    entered = None  # the transport worker waits until the mark, not just executor submission
+    continuing = continuation_send(invocation)
+    entered = None  # the transport worker waits for the durable mark
+    launch = checked_start(root, task_id, token, send, first=first, claimed=True, defer_review_arm=True, ordinary=sender) if claimed else None
 
     @contextmanager
-    def admit():
+    def admit(*, wait=True):
         nonlocal entered
-        with _continuation_submission(invocation, end, root, token, request, launch_source, replay_source) as first_handoff:
-            yield
-        entered = first_handoff
+        try:
+            if launch is not None:  # also used by admitted_again for issue and create
+                with launch.admission(wait=wait):
+                    yield
+            elif continuing:
+                with _continuation_submission(invocation, end, root, token, request, launch_source, replay_source) as first_handoff:
+                    yield
+                entered = first_handoff
+            else:
+                if "creditApproval" in request:
+                    require_review_credit(request)
+                    if fresh_credit:
+                        stamp_credit()
+                yield
+        except PhysicalDispatchInterrupted as exc:
+            if exc.control_reason == "cancelled":
+                require_review_start_current(launch_source, continuing=continuing, replay_source=replay_source, interrupted=True)
+            raise
+
+    if launch is not None:
+        return CheckedSubmission(launch.function, admit, defer_review_arm=True)
+    if not continuing:
+        return CheckedSubmission(armed(root, token, task_id, send, first=False), admit)
 
     def send_entered():
         if entered is None:
             raise _route_unavailable("the continuation handoff failed; nothing was POSTed",
                                      code="review_continuation_handoff_unrecorded")
         require_review_start_current(launch_source, continuing=True, replay_source=replay_source)
+        _refuse_past(end)
         note_send(getattr(invocation, "continuation_sends", None), invocation.operation_id, entered)
         return (submit_first if entered and submit_first is not None else submit)()
 
@@ -955,7 +957,7 @@ def continuation_send_admitted(invocation: Any, end: Optional[float], root: Any 
             gates["before_issue"] = partial(require_review_start_current, launch_source, continuing=continuing,
                                              replay_source=replay_source)
         if fresh_request is not None or continuing or "before_issue" in gates:
-            gates["before_arm"] = partial(_review_claim_create_controls, invocation, launch_source, end, fresh_request)
+            gates["before_arm"] = partial(_review_claim_create_controls, invocation, launch_source, end, fresh_request, replay_source)
         if continuing or prepare_claim_create is not None:
             def check_payment():  # after trust and outside launch locks, on every create admission
                 if "creditApproval" in (request or {}):
@@ -1012,9 +1014,10 @@ def _review_start_clock(invocation, end=None, fresh_request=None):
     _refuse_past(end)
 
 
-def _review_claim_create_controls(invocation, launch_source, end, fresh_request):
+def _review_claim_create_controls(invocation, launch_source, end, fresh_request, replay_source=None):
     """Under final launch admission: read local controls without waiting, then check the clocks before arm."""
-    require_review_start_current(launch_source, propagate_busy=True)
+    require_review_start_current(launch_source, continuing=continuation_send(invocation), replay_source=replay_source,
+                                 propagate_busy=True)
     refuse_budget_pausing_send(invocation, launch_source.task_id, final_claim=True)
     _review_start_clock(invocation, end, fresh_request)
 
@@ -1086,7 +1089,6 @@ def _continuation_submission(invocation, end, root, token, request, launch_sourc
     from ouroboros.owner_pause import remember_review_launch_fence
     from ouroboros.review_execution import ReviewRouteUnavailable
     from ouroboros.review_operation import controller_identity
-    from ouroboros.store import acquisition_budget
 
     owner_task = str(invocation.task_id or "")
     record = invocation_record(root, token) or {}
@@ -1127,8 +1129,8 @@ def _continuation_submission(invocation, end, root, token, request, launch_sourc
             raise credit_refusal
         yield unsent
         # On exit the launch wait is over; a refused handoff must still be durably unsent.
-        with acquisition_budget(0):  # never wait for a control store under the actor lock
-            require_review_start_current(launch_source, continuing=True, replay_source=replay_source)
+        require_review_start_current(launch_source, continuing=True, replay_source=replay_source)
+        _refuse_past(end)
         sender = {CLAIM_SENDER: controller_identity()} if claimed else {}
         if not emit(root, START_HANDOFF, {"invocation_id": token, "task_id": owner_task, **sender}):
             raise ReviewRouteUnavailable("this continuation's handoff could not be recorded; nothing was POSTed",

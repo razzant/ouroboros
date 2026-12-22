@@ -3243,14 +3243,14 @@ def test_a_stop_of_the_deciding_author_before_a_successors_first_post_never_send
                        requested_stop_policy="immediate")
 
     if boundary == "before-handoff":
-        prepare = review_session_custody.prepare_continuation_send
+        check = review_session_custody._check_review_send
 
-        def prepare_then_stop(*args, **kwargs):
-            result = prepare(*args, **kwargs)
-            stop()
-            return result
+        def check_then_stop(*args, **kwargs):
+            check(*args, **kwargs)  # after the earlier author check and the last Git read
+            if not seen:
+                stop()
 
-        monkeypatch.setattr(review_session_custody, "prepare_continuation_send", prepare_then_stop)
+        monkeypatch.setattr(review_session_custody, "_check_review_send", check_then_stop)
     else:
         emit = delegate_custody.emit
 
@@ -3267,7 +3267,7 @@ def test_a_stop_of_the_deciding_author_before_a_successors_first_post_never_send
     assert (author, at_stop) == (a.ctx.task_id, "unsent" if boundary == "before-handoff" else "entered")
     until(entry.event.is_set, timeout=20)
     assert token not in [key for _body, key in a.engine.posts] and len(a.engine.posts) == 1, a.engine.posts
-    assert entry.actor.failure_code in {"review_continuation_author_fenced", "review_replay_author_fenced", "stopped"}
+    assert entry.actor.failure_code == "review_continuation_author_fenced"
     kept = delegate_custody.invocation_record(a.data, token)
     assert (kept["state"], kept["handoff"], kept["request"]) == ("pending", at_stop, start["request"])
     again = {}

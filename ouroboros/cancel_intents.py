@@ -1489,26 +1489,29 @@ def cancel_state_fields(drive_root: Any, task_id: str, *, intents: Optional[Dict
 
 
 def cancel_pending(drive_root: Any, task_id: str, *, strict: bool = False, propagate_busy: bool = False,
-                   also_intent_for: str = "") -> bool:
+                   also_intent_for: str = "", tree_root_id: str = "") -> bool:
     """Both cancel-pending carriers in ONE predicate — fail-soft.
 
     The durable intent projection is the live authority; a legacy
     ``cancel_requested`` status still holds until reconciled. This fallback never
-    grants custody. ``also_intent_for`` reads a running retry's intent too.
+    grants custody. ``also_intent_for`` includes a retry; ``tree_root_id`` includes immediate ancestor cascades.
     """
     return _pending_cancel(drive_root, task_id, strict=strict, propagate_busy=propagate_busy,
-                           also_intent_for=also_intent_for) is not None
+                           also_intent_for=also_intent_for, tree_root_id=tree_root_id) is not None
 
 
 def _pending_cancel(drive_root: Any, task_id: str, *, strict: bool, propagate_busy: bool,
-                    also_intent_for: str = "") -> Optional[Dict[str, Any]]:
+                    also_intent_for: str = "", tree_root_id: str = "") -> Optional[Dict[str, Any]]:
     """``cancel_pending``'s one read: the active intent row, ``{}`` for the legacy latch alone, None for neither."""
     from ouroboros.store import StoreBusy
 
     try:
-        if also_intent_for:
-            intents = active_intents(drive_root, strict=strict)
-            row = intents.get(_valid_task_id(task_id), intents.get(_valid_task_id(also_intent_for)))
+        if also_intent_for or tree_root_id:
+            intents, unseen = read_active_intents(drive_root, strict=strict)
+            tid = _valid_task_id(task_id)
+            row = intents.get(tid, intents.get(_valid_task_id(also_intent_for)) if also_intent_for else None)
+            if row is None and tree_root_id and _ancestor_immediate_stop(drive_root, tid, tree_root_id, intents, unseen):
+                return {}
         else:
             row = active_intent(drive_root, task_id, strict=strict)
         if row is not None:
@@ -1568,7 +1571,10 @@ def immediate_stop_pending(drive_root: Any, task_id: str, *, tree_root_id: str =
         return True
     if not tree_root_id:
         return False
-    intents, unseen = read_active_intents(drive_root)
+    return _ancestor_immediate_stop(drive_root, task_id, tree_root_id, *read_active_intents(drive_root))
+
+
+def _ancestor_immediate_stop(drive_root, task_id, tree_root_id, intents, unseen):
     if unseen is None or task_id in unseen:
         raise CancelIntentProjectionCorrupt(f"the cancel intent of {task_id} is unreadable")
     governing = {tid for tid, row in intents.items()

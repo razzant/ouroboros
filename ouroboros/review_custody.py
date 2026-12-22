@@ -680,7 +680,7 @@ REVIEW_STOP_WORDS = {"stopped": "this work was stopped",  # by the owner, an age
                      "stop_unreadable": "whether this work was stopped could not be read, so it is treated as stopped"}
 
 
-def review_stop_cause(usage_ctx: Any, *, propagate_busy: bool = False) -> str:
+def review_stop_cause(usage_ctx: Any, *, propagate_busy: bool = False, tree_root_id: str = "") -> str:
     """What durably stops this work's review now: ``stopped`` (a cancel of the task or its retry root, whoever
     recorded it), ``stop_unreadable`` or ``""`` on the canonical root. Only a caller retrying admission opts into contention."""
     from ouroboros import cancel_intents
@@ -692,7 +692,7 @@ def review_stop_cause(usage_ctx: Any, *, propagate_busy: bool = False) -> str:
         return ""
     try:
         drive_root = canonical_data_root(usage_ctx)
-        if cancel_intents.cancel_pending(drive_root, task_id, strict=True):
+        if cancel_intents.cancel_pending(drive_root, task_id, strict=True, **({"tree_root_id": tree_root_id} if tree_root_id else {})):
             return "stopped"
         retry_root = cancel_intents._validated_retry_root_cancel_key(drive_root, task_id)
         return "stopped" if retry_root and cancel_intents.cancel_pending(drive_root, retry_root, strict=True) else ""
