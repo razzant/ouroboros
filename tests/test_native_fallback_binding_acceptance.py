@@ -911,8 +911,42 @@ def _cut(route):
 
 def test_a_denial_elsewhere_does_not_block_another_models_cut_reply_recovery(main_call, monkeypatch):
     """: the refusal holds back a new send of the refused request, not another model's own recovery of its cut reply."""
-    run = _scripted_round(main_call, monkeypatch, [SIBLING], {A: [_DENIED], B: [_cut(SIBLING_C), _says("whole")]})
+    from ouroboros.route_inspection import inspect_route_tool
+    from tests._openrouter_wire import observe_route
+
+    ctx, gateway, *_ = main_call
+    now = 10.0
+    get_result = gateway.get_model_result
+
+    def timed_result(operation_id, **kwargs):
+        nonlocal now
+        now += {"op-0": 0.125, "op-1": 0.25, "op-2": 0.5}[operation_id]
+        return get_result(operation_id, **kwargs)
+
+    monkeypatch.setattr(llm_claudexor, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(gateway, "get_model_result", timed_result)
+    replies = [deepcopy(_DENIED), _cut(SIBLING_C), _says("whole")]
+    for (body, _dispatch), cash in zip(replies, (0.125, 0.25, 0.375)):
+        body["cost"].update(cashUsd=cash, knowledge="exact")
+    denied, cut, whole = replies
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {A: [denied], B: [cut, whole]})
     assert run.models == [A, B, B] and run.text == "whole"
+    rows = ledger(ctx.drive_root)
+    assert [row["attempt_id"] for row in rows] == gateway.creates
+    assert [(row["state"], row["cost_usd"], row["cost_final"]) for row in rows] == [
+        ("settled", 0.125, True), ("settled", 0.25, True), ("settled", 0.375, True)]
+    assert rows[1]["model_response"] == {"outcome": "failed", "cause": "response_rejected"}
+    assert rows[2]["model_response"] == {"outcome": "accepted"}
+    monkeypatch.setattr(llm_claudexor, "metadata_gateway", lambda *a, **kw: None)
+    for route, accepted, failed, cash in ((MODEL, 0, 1, 0.125), (SIBLING, 1, 1, 0.625)):
+        tool = json.loads(inspect_route_tool(SimpleNamespace(drive_root=ctx.drive_root), route=route))["empirical"]
+        for stats in (tool, observe_route(ctx.drive_root, monkeypatch, route)):
+            assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"]) == (accepted, failed, 0)
+            assert (stats["settled_calls"], stats["priced_calls"], stats["cost"]) == (accepted + failed, accepted + failed, cash)
+            assert (stats["duration_samples"], stats["ttft_samples"]) == (accepted, 0)
+            if accepted:
+                assert stats["duration_ms_p50"] == stats["duration_ms_p90"] == 500.0
+                assert stats["failure_causes"] == [{"status": None, "words": "response_rejected", "count": 1}]
 
 
 def test_an_unsent_skip_keeps_the_last_attempts_own_row_and_names_the_denial_by_its_record():
@@ -1223,6 +1257,8 @@ def test_native_fallback_local_size_is_not_the_rounds_deciding_failure(main_call
 def test_native_fallback_exact_local_nano_refusal_preserves_server_reply(main_call, monkeypatch):
     from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, SIZE_REFUSAL_KEY
     from ouroboros.outcomes import derive_loop_outcome
+    from ouroboros.route_inspection import inspect_route_tool
+    from tests._openrouter_wire import observe_route
 
     ctx, gateway, owner, events, _decide, _observations = main_call
     tools = _capacity_main(monkeypatch, ctx, owner, fallback_window=400_000)
@@ -1247,6 +1283,13 @@ def test_native_fallback_exact_local_nano_refusal_preserves_server_reply(main_ca
     assert derive_loop_outcome(text, usage, trace)["reason_code"] == "provider_unavailable"
     assert usage[FALLBACK_PRESEND_SIZE_KEY]["failure"]["requested_profile"] == "account-a"
     assert "reported overload" in usage["terminal_provider_notice"]
+    # No typed failure arrives: the engine's vendor code alone names the recorded cause.
+    assert [row.get("model_response") for row in rows] == [{"outcome": "failed", "cause": "overload"}] * 6
+    monkeypatch.setattr(llm_claudexor, "metadata_gateway", lambda *a, **kw: None)
+    tool = json.loads(inspect_route_tool(SimpleNamespace(drive_root=ctx.drive_root), route=MODEL))["empirical"]
+    for stats in (tool, observe_route(ctx.drive_root, monkeypatch, MODEL)):
+        assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"]) == (0, 6, 0)
+        assert stats["failure_causes"] == [{"status": None, "words": "overload", "count": 6}]
 
 
 @pytest.mark.parametrize(("vendor_fields", "kind", "retry"), [

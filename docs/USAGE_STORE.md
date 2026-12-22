@@ -147,7 +147,9 @@ types match its encoding. No network work runs in the transaction.
   keeps its remedy even if another observed margin is smaller. An exhausted original cap with
   an unverified exported decision calls for verifying that record, not another raise.
 - `Txn.record_evidence` CAS-writes physical failure, its transport fact, account-credit
-  selection and opaque provider bindings in `extra`, without changing money. Before retry, private CAS
+  selection and opaque provider bindings in `extra`, without changing money. If a caller leaves or
+  retention, pricing or settlement fails, `Txn.keep_model_response` can still record a known
+  Claudexor outcome on the open bill; `unknown` never replaces it. Before retry, private CAS
   retains the failure source, including HTTP-200 errors. Administrative closure,
   answer completeness and final money are separate. Only bound host timings
   (`physical_timing_fields`) supply `duration_ms`/`ttft_ms`; late receipts keep them.
@@ -309,23 +311,35 @@ not serialize publishers: simultaneous cold processes may each scan, and an olde
 still-fresh sample can replace a newer one. `published_at` can move backward; its
 half-hour validity is always counted from the original computation.
 
-For known spend across the installation, read `settled`, `confirmed` and
-`estimated` from `summaries WHERE scope='global' AND key=''`; inspect
-`unknown_unmetered` separately. Do not sum across scopes: the same attempt
-contributes to several. Imported `usage_baseline_group` rows can carry a string
-amount in `extra` with NULL `attempts.cost_usd`, so summing that column alone
-can undercount even the known spend.
+For installation spend, read `settled`, `confirmed`, `estimated` and separately
+`unknown_unmetered` from `summaries WHERE scope='global' AND key=''`. Attempts
+overlap across scopes; summing `attempts.cost_usd` also misses imported
+`usage_baseline_group` string amounts in `extra` where that column is NULL.
 
-In `[SUBTASK_OUTCOME].swarm_receipt`, `cost.attempts[]` names the tree's
-physical attempts (released sends have no `accounted_upper_bound_usd`);
-`supervisor_context_pressure[]` names the task's own `physical_context.round_id`.
-Read `attempts` via `query_data(op="sql", db="money")`: state, release `reason`,
-API `connection` (`"default"` or named), round, `candidate_manifest_ref` and
-`physical_failure` (`evidence_ref` opens the whole private source via
-`query_data(op="blob", sha256=...)`; `words` and `upstream` are redacted facts).
-`llm_api_error` joins those attempts (`physical_attempt_id`, `ledger_attempt_ids`)
-to the loop's classification. The installation's copy and the ledger/CAS
-outlive a task drive (`PERSISTENCE`).
+`[SUBTASK_OUTCOME].swarm_receipt` lists tree attempts in `cost.attempts[]`
+(released sends omit `accounted_upper_bound_usd`) and own `physical_context.round_id`
+in `supervisor_context_pressure[]`. Money SQL (`query_data`) exposes `attempts`:
+state, release `reason`, API `connection` (`"default"` or named), round,
+`candidate_manifest_ref` and `physical_failure` (redacted `words`/`upstream`,
+whole private source via `evidence_ref` and `query_data(op="blob", sha256=...)`).
+`llm_api_error` joins loop classifications via `physical_attempt_id` and
+`ledger_attempt_ids`. The installation copy and ledger/CAS outlive the task drive
+(PERSISTENCE).
+
+Claudexor's per-attempt `extra.model_response` holds `outcome` (`accepted`,
+`failed`, `unknown`), optional closed `cause` (including `model_substituted` and
+`response_rejected`) and integer HTTP `status` on refusals when reported.
+Specific typed causes take precedence over recognized engine or vendor codes.
+Usable incomplete chat counts as accepted; blank text needs a tool call.
+Substitutions and rejected replies (including missing or invalid images) count
+as failed. Recovery preserves `physical_failure` and defers if the request,
+response and attempt disagree on chat versus image. Even with an open bill,
+a proven reply counts under its outcome instead of `open_calls`. Reports read
+only the ledger: opening a manifest per call costs time and engine completion
+cannot prove host acceptance. Unconfirmed legacy outcomes stay unresolved.
+Live duration spans create to reply, including outages and rejoining that
+operation. Separate reconciliation adds no timing; if it settles first, the
+untimed receipt stands. Claudexor supplies no TTFT samples.
 
 A host refusal before the first credit-enabled create, including failure to save
 approval, records the attempt ID in `physical_failure`. A verified non-handoff

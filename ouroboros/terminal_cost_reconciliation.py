@@ -427,7 +427,7 @@ def reconcile_abandoned_usage(drive_root: pathlib.Path) -> None:
     from ouroboros import usage_accounting as usage
     from ouroboros.claudexor_daemon import read_owned_gateway
     from ouroboros.claudexor_model_recovery import (
-        REVIEW_RECOVERY_SET, ModelOperationGone, owned_lookup_generation,
+        REVIEW_RECOVERY_SET, ModelOperationGone, keep_model_outcome, owned_lookup_generation,
         recover_model_attempt as recover_review_model_attempt,
     )
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
@@ -607,8 +607,12 @@ def reconcile_abandoned_usage(drive_root: pathlib.Path) -> None:
                     _unresolved(observations, row, "receipt_or_terminal_custody_unavailable")
                     continue
                 if disposition == "settled":
-                    stored = usage.settle_attempt(reservation, reported, cost_usd=cost, cost_final=final,
-                                                  expected_revision=row["revision"])
+                    try:
+                        stored = usage.settle_attempt(reservation, reported, cost_usd=cost, cost_final=final,
+                                                      expected_revision=row["revision"])
+                    except BaseException:
+                        keep_model_outcome(root, reported)
+                        raise
                     if not raw_review or not _pending_raw_review(stored):
                         unproven.discard(attempt_id)
                 elif disposition == "released":

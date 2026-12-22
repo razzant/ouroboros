@@ -48,8 +48,11 @@ def _request():
 
 @pytest.fixture
 def gateway_factory(monkeypatch):
+    import threading
+
     clients = []
     factory = httpx.Client
+    swap = threading.Lock()  # image tests also build gateways from a worker thread
 
     def make(handler):
         def client(**kwargs):
@@ -59,8 +62,10 @@ def gateway_factory(monkeypatch):
             clients.append(result)
             return result
 
-        monkeypatch.setattr(cx.httpx, "Client", client)
-        return cx.ClaudexorGateway(cx.DaemonEndpoint("127.0.0.1", 1, "test-control-token"))
+        # ``cx.httpx`` is the shared module: restore its class at once, later imports subclass it.
+        with swap, monkeypatch.context() as patch:
+            patch.setattr(cx.httpx, "Client", client)
+            return cx.ClaudexorGateway(cx.DaemonEndpoint("127.0.0.1", 1, "test-control-token"))
 
     yield make
     for client in clients:
