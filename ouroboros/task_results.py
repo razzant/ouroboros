@@ -273,24 +273,19 @@ def _orphan_marked(row: Dict[str, Any]) -> bool:
 def is_reconciled_presence_placeholder(row: Dict[str, Any]) -> bool:
     """The orphan reconciler's failed mark on a lost presence turn: no terminal of its own ever ran."""
     meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
-    return _orphan_marked(row) and (meta.get("source") == "presence" or isinstance(meta.get("presence"), dict)
-                                    or presence_turn_never_began(row))
+    return _orphan_marked(row) and (meta.get("source") == "presence" or isinstance(meta.get("presence"), dict))
 
 
 def presence_turn_never_began(row: Dict[str, Any]) -> bool:
-    """The Host's mark alone on a presence turn's id: an update or a stop ended the turn before its RUNNING write.
-
-    That write carries the event's identity and the executor and precedes every model and tool effect, so nothing of
-    this turn ran and its retry may start it. The id names its binding and source event; there is no answer to replay.
-    A row rebuilt after a store loss lacks the same facts for another reason and proves nothing."""
+    """A stop's mark alone under a presence turn's id: an update or a dead worker ended the turn before its RUNNING
+    write. That write carries the event and its executor and precedes every model and tool effect, so nothing of the
+    turn ran, and the mark says nothing its event's next delivery needs."""
     return (str(row.get("task_id") or "").startswith("presence-") and not row.get("metadata")
-            and not row.get("execution_owner") and not row.get("_reconstructed_from_store_loss")
-            and (row.get("status") == STATUS_INTERRUPTED or _orphan_marked(row)))
+            and not row.get("execution_owner") and (row.get("status") == STATUS_INTERRUPTED or _orphan_marked(row)))
 
 
 def reopen_reconciled_presence_placeholder(drive_root: Any, task_id: str) -> bool:
-    """Return a placeholder, or a turn that never began, to ``running`` for its (re-)run; the host mark moves to
-    ``superseded_placeholder``."""
+    """Return a placeholder to ``running`` for its re-run; the host mark moves to ``superseded_placeholder``."""
     path, reopened = f"task:{validate_task_id(task_id)}", []
     # The terminal-projection bookkeeping of the placeholder's failed transition goes with it: the
     # re-run's own terminal transition must originate its own room row, never inherit a failed one.
@@ -300,7 +295,7 @@ def reopen_reconciled_presence_placeholder(drive_root: Any, task_id: str) -> boo
                "status_reconciled_from", "read_spans", *projection}  # a re-run records its own reading
 
     def _reopen(existing: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        if not is_reconciled_presence_placeholder(existing) and not presence_turn_never_began(existing):
+        if not is_reconciled_presence_placeholder(existing):
             return None
         require_writable_task_result_schema(existing, path)
         mark = {key: existing.get(key) for key in ("status", "reason_code", "status_reconciled_from", "ts", *projection)

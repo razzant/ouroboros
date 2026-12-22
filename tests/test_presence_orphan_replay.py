@@ -579,7 +579,7 @@ def test_host_turn_that_never_started_runs_on_its_retry(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("swept", [False, True], ids=["before-the-sweep", "after-the-sweep"])
-def test_a_turn_an_update_stopped_before_its_running_write_runs_on_its_retry(tmp_path, lone_host_world, swept):
+def test_a_turn_an_update_stopped_before_its_running_write_runs_on_its_retry(tmp_path, monkeypatch, lone_host_world, swept):
     """An update settles a turn that has written nothing yet: its row names no event and no executor. Whether the
     connector asks again before or after the orphan sweep, the turn never ran, so the retry answers it once; a retry
     that kept being refused stood first in its conversation for good."""
@@ -590,16 +590,15 @@ def test_a_turn_an_update_stopped_before_its_running_write_runs_on_its_retry(tmp
     assert _write_failure_result(task_id, reason="Task interrupted by an owner-requested managed update.",
                                  status=STATUS_INTERRUPTED) == STATUS_INTERRUPTED
     if swept:
-        write_task_result(tmp_path, task_id, STATUS_FAILED, reason_code="interrupted_retry_lost",
-                          status_reconciled_from=STATUS_INTERRUPTED, outcome_axes=infra_failed_axes("interrupted_retry_lost"))
+        healed, _row = _sweep(tmp_path, monkeypatch, task_id, seed=False, boot="2027-01-15T07:59:00+00:00")
+        assert healed == 1  # the real sweep, after the workers of the next server booted
     row = load_task_result(tmp_path, task_id)
-    assert presence_turn_never_began(row) and is_reconciled_presence_placeholder(row) is swept
+    assert presence_turn_never_began(row) and row["status"] == (STATUS_FAILED if swept else STATUS_INTERRUPTED)
     first = post()
     assert first.status_code == 200, first.text
     assert first.json()["text"] == "Real answer" and len(calls) == 1
     stored = load_task_result(tmp_path, task_id)
     assert stored["status"] == STATUS_COMPLETED and stored["metadata"]["presence_event_identity"]
-    assert stored["superseded_placeholder"]["status"] == (STATUS_FAILED if swept else STATUS_INTERRUPTED)
     replay = post()
     assert replay.json() == first.json() and len(calls) == 1
     assert ctx.presence_turns.live() == [] and not any(ctx._inflight.values())
@@ -607,7 +606,6 @@ def test_a_turn_an_update_stopped_before_its_running_write_runs_on_its_retry(tmp
 
 @pytest.mark.parametrize("fields", [
     {"reason_code": "budget_exhausted"},  # a terminal of its own
-    {"reason_code": "interrupted_retry_lost", "status_reconciled_from": STATUS_INTERRUPTED, "_reconstructed_from_store_loss": True},
     {"reason_code": "interrupted_retry_lost", "status_reconciled_from": STATUS_INTERRUPTED,
      "execution_owner": {"kind": "presence"}},  # an executor took it: its RUNNING write landed
 ])

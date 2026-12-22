@@ -160,10 +160,13 @@ def terminal_write_page(root: Any, since: int, through: int, limit: int) -> List
     return sorted(page.tuples(), key=lambda row: row[1], reverse=True)
 
 
-def delete_document(root: Any, task_id: str) -> bool:
-    """Remove one task's row and body (a scheduling refusal undoing its own requested row)."""
+def delete_document(root: Any, task_id: str, *, when: Optional[Callable[[Dict[str, Any]], bool]] = None) -> bool:
+    """Remove one task's row and body (a scheduling refusal undoing its own requested row); with ``when``, only a
+    row whose current document satisfies it, decided inside the same write."""
     with open_store(root, write=True) as txn:
         present = txn.row(str(task_id), "task_id") is not None
+        if present and when is not None and not when(store.materialize(str(task_id), *txn.raw(str(task_id))) or {}):
+            return False
         txn.delete_task(str(task_id))
         return present
 
