@@ -121,9 +121,17 @@ class PresenceTurnExecutions:
         with self._lock:
             return list(self._live)
 
-    def find(self, turn_id: str) -> PresenceTurnExecution | None:
+    def find(self, turn_id: str, identity: str = "") -> PresenceTurnExecution | None:
+        """The live turn, to join as it is: its futures answer even when it ends right after this look."""
         with self._lock:
-            return self._live.get(turn_id)
+            return self._same_event(turn_id, identity)
+
+    def _same_event(self, turn_id: str, identity: str) -> PresenceTurnExecution | None:
+        """Under the lock: the live turn of this id, refused when the caller's event is another one."""
+        live = self._live.get(turn_id)
+        if live is not None and identity and live.identity and identity != live.identity:
+            raise PresenceTurnError("presence_event_identity_conflict", "source_event_id", turn_ref=turn_id)
+        return live
 
     def start_or_dispatch(
         self,
@@ -141,10 +149,7 @@ class PresenceTurnExecutions:
         execution with its error and re-raises. A live turn is joined before capacity is consulted.
         """
         with self._lock:
-            live = self._live.get(turn_id)
-            if live is not None:
-                if identity and live.identity and identity != live.identity:
-                    raise PresenceTurnError("presence_event_identity_conflict", "source_event_id", turn_ref=turn_id)
+            if (live := self._same_event(turn_id, identity)) is not None:
                 return live, False
             if not reserve():
                 return None, False
@@ -177,10 +182,7 @@ class PresenceTurnExecutions:
         Call from the event loop; ``admit`` is a coroutine function returning the lease.
         """
         with self._lock:
-            live = self._live.get(turn_id)
-            if live is not None:
-                if identity and live.identity and identity != live.identity:
-                    raise PresenceTurnError("presence_event_identity_conflict", "source_event_id", turn_ref=turn_id)
+            if (live := self._same_event(turn_id, identity)) is not None:
                 return live, False
             if not reserve():
                 return None, False
@@ -201,10 +203,7 @@ class PresenceTurnExecutions:
                      context: contextvars.Context) -> tuple[PresenceTurnExecution, bool]:
         """The proactive form of ``start_or_join``: admission waits on the turn's own thread."""
         with self._lock:
-            live = self._live.get(turn_id)
-            if live is not None:
-                if identity and live.identity and identity != live.identity:
-                    raise PresenceTurnError("presence_event_identity_conflict", "source_event_id", turn_ref=turn_id)
+            if (live := self._same_event(turn_id, identity)) is not None:
                 return live, False
             execution = self._live[turn_id] = PresenceTurnExecution(turn_id, identity)
 
