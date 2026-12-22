@@ -1108,8 +1108,13 @@ def test_equal_payloads_remain_separate_invocations(setup, monkeypatch):
     assert len(ledger(root)) == 2
 
 
-def test_acceptance_checkpoint_recovers_same_operation_after_crash(setup, monkeypatch):
+@pytest.mark.parametrize("outcome", ["completed", "failed", pytest.param("incomplete", id="incomplete-empty")])
+def test_acceptance_checkpoint_recovers_same_operation_after_crash(setup, monkeypatch, outcome):
     root, gateway, client = setup
+    gateway.results = [result(outcome=outcome, cash=0.125, knowledge="exact")]
+    if outcome == "incomplete":
+        gateway.results[0].update(message={"role": "assistant", "content": ""},
+                                  problem={"code": "incomplete", "context": {"reason": "max_output_tokens"}})
 
     def crash(_self, _raw):
         raise OSError("Process lost before retaining the response")
@@ -1119,8 +1124,25 @@ def test_acceptance_checkpoint_recovers_same_operation_after_crash(setup, monkey
         client.chat([], MODEL)
     [row] = ledger(root)
     assert row["state"] == "unresolved"
+    reservation = ua.AttemptReservation(row["attempt_id"], root, MODEL, "claudexor", None)
+    ua.terminalize_abandoned_attempt(reservation, reason="fixture_owner_terminal", expected_revision=row["revision"])
+    [row] = ledger(root)
     recovered = transport.recover_model_attempt(root, row, gateway_factory=lambda: gateway)
     assert recovered[0] == "settled"
+    stored = ua.settle_attempt(reservation, recovered[1], cost_usd=recovered[2], cost_final=recovered[3],
+                               expected_revision=row["revision"])
+    assert stored["physical_failure"] == row["physical_failure"] and stored["settle_reason"] == "late_receipt"
+    from ouroboros.route_inspection import inspect_route
+
+    monkeypatch.setattr(transport, "metadata_gateway", lambda *a, **kw: None)
+    stats = inspect_route(drive_root=root, route=MODEL)["empirical"]
+    assert stats["accepted_calls"] == int(outcome == "completed")
+    assert stats["failed_calls"] == int(outcome != "completed")
+    assert stats["settled_calls"] == 1 and stats["unresolved_calls"] == 0
+    assert stats["cost"] == 0.125 and stats["duration_samples"] == 0
+    if outcome == "incomplete":
+        assert stored["model_response"] == {"outcome": "failed", "cause": "response_rejected"}
+        assert stats["failure_causes"] == [{"status": None, "words": "response_rejected", "count": 1}]
     assert gateway.reads == ["op-0"]
     assert len(gateway.creates) == len(gateway.accepted_operations) == 1
 
@@ -1440,11 +1462,16 @@ def test_caller_control_before_create_proves_no_dispatch(setup):
     assert [row["state"] for row in ledger(root)] == ["released"]
 
 
-@pytest.mark.parametrize("phase", ["upload", "ack"])
-def test_async_cancellation_preserves_io_ownership_outside_polling(setup, phase):
+@pytest.mark.parametrize("phase", ["upload", "result", "ack"])
+def test_async_cancellation_preserves_io_ownership_outside_polling(setup, monkeypatch, phase):
     root, gateway, client = setup
     entered, release, closed = Future(), threading.Event(), Future()
-    name = "upload_model_request" if phase == "upload" else "acknowledge_model_result"
+    if phase == "result":  # the caller leaves while the terminal result of a finished operation is being read
+        gateway.results = [dict(result(outcome="failed", problem={
+            "code": "provider_failed", "message": "Codex model request was refused (HTTP 503).", "retryable": True,
+            "context": {"httpStatus": 503, "vendorCode": "server_is_overloaded", "failure": {"cause": "overload"}},
+        }), message=None, usage=None)]
+    name = {"upload": "upload_model_request", "result": "get_model_result", "ack": "acknowledge_model_result"}[phase]
     original = getattr(gateway, name)
     original_close = gateway.close
 
@@ -1481,11 +1508,22 @@ def test_async_cancellation_preserves_io_ownership_outside_polling(setup, phase)
     if phase == "upload":
         assert not gateway.creates and ledger(root)[-1]["state"] == "released"
         assert ua.usage_projection(root)["integrity_degraded"] is False
+    elif phase == "result":  # the late refusal is kept and counted; it is never adopted, priced or acknowledged
+        from ouroboros.route_inspection import inspect_route
+
+        row, = ledger(root)
+        assert retained(root) == gateway.results[0] and not gateway.acks
+        assert row["state"] == "unresolved" and row.get("cost_usd") is None
+        assert row.get("model_response") == {"outcome": "failed", "cause": "overload", "status": 503}
+        monkeypatch.setattr(transport, "metadata_gateway", lambda *a, **kw: None)
+        stats = inspect_route(drive_root=root, route=MODEL)["empirical"]
+        assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"]) == (0, 1, 0)
+        assert stats["failure_causes"] == [{"status": 503, "words": "overload", "count": 1}]
     else:
         assert retained(root) == result() and ledger(root)[-1]["state"] == "settled"
 
 
-def test_async_cancellation_leaves_io_owner_to_cancel_and_close(setup):
+def test_async_cancellation_leaves_io_owner_to_cancel_and_close(setup, monkeypatch):
     root, gateway, client = setup
     entered, release, closed = Future(), threading.Event(), Future()
     gateway.pending = True
@@ -1519,6 +1557,12 @@ def test_async_cancellation_leaves_io_owner_to_cancel_and_close(setup):
     asyncio.run(asyncio.wait_for(run(), timeout=30))
     assert gateway.cancels == [("op-0", "host_cancelled")]
     assert ledger(root)[-1]["state"] == "unresolved" and not gateway.acks
+    from ouroboros.route_inspection import inspect_route
+
+    monkeypatch.setattr(transport, "metadata_gateway", lambda *a, **kw: None)
+    stats = inspect_route(drive_root=root, route=MODEL)["empirical"]
+    assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"],
+            stats["duration_samples"]) == (0, 0, 1, 0)
 
 
 TURN = {"route": ROUTE, "format": "codex.turn.v1", "payload": {"turnState": "opaque-turn-state"}}

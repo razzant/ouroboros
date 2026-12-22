@@ -1,6 +1,7 @@
 """Bounded review repairs: public result URLs and one-copy input custody."""
 from __future__ import annotations
 
+import base64
 import ipaddress
 import json
 
@@ -69,6 +70,19 @@ def test_redirect_loop_is_bounded_and_dns_failure_is_recoverable(monkeypatch):
     with pytest.raises(image_api.ImageBackendError) as caught:
         image_api.read_result_image({"url": "https://cdn.example/image.png"})
     assert caught.value.code == "IMAGE_DOWNLOAD_FAILED" and len(calls) == 6
+
+
+@pytest.mark.parametrize(("encoding", "readable"), [
+    ("iso-8859-1", True), ("x-unknown", False), ("utf-32", False)], ids=["known", "unknown", "unsupported"])
+def test_svg_declared_encoding_is_read_or_refused_as_an_invalid_result(encoding, readable):
+    data = f'<?xml version="1.0" encoding="{encoding}"?><svg xmlns="http://www.w3.org/2000/svg"/>'.encode("ascii")
+    row = {"b64_json": base64.b64encode(data).decode(), "media_type": "image/svg+xml"}
+    if readable:
+        assert image_api.read_result_image(row) == (data, "image/svg+xml")
+        return
+    with pytest.raises(image_api.ImageBackendError) as caught:
+        image_api.read_result_image(row)
+    assert caught.value.code == "IMAGE_RESULT_INVALID"
 
 
 def test_many_subscription_polls_persist_input_payload_once(engine, ctx, monkeypatch):
