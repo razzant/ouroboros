@@ -776,16 +776,17 @@ def test_the_schema_weight_shown_is_the_weight_loaded(registry):
 # descriptions through 275a31a5, then the manage_schedules and schedule_followup watch descriptions (308d9ff0).
 # #5772 adds the on-demand video family. Listing details live on recover_image.request_id;
 # Nano no longer repeats enable_tools' selector syntax.
+# Main's three Low/Max maps: chronicle_write says what a telling, page or part keeps of my human's words.
 BASE_MAPS = {
-    "main": ("b5b19312ab62cefc4500231bb68ea6dd3b7655d56c50a529a9e7e759f58baf56",
+    "main": ("b4bc54679035978ccf3d06adfc294ce9ee37303d729c587328545ee31fe3a92e",
              "d3af1ecc3bb2213f563124ed66b00b45dda93a880be137e0c09333d68e9ca270"),
     "helper": ("6c86b387822213be9278639abd93be54438f6c56134d4f1908652d2e3b30b2c4",
                "d3af1ecc3bb2213f563124ed66b00b45dda93a880be137e0c09333d68e9ca270"),
-    "main without list_available_tools": ("2397b437bea3fdbc5cab5f926c814794f77b10025932d5c617950a791db7e189",
+    "main without list_available_tools": ("df6834465dc4185a010797c80e734c798622de9325f4888c1097554c9f924317",
                                           "17777fe02556143fdcc4617f76246363744219f1f8396d4159c950987034d3dd"),
     "helper without list_available_tools": ("48bccd6d792d47fbaff2424695009dbd51b21825b51fc1d6797578377e572cd5",
                                             "17777fe02556143fdcc4617f76246363744219f1f8396d4159c950987034d3dd"),
-    "main without enable_tools": ("e9cf8b1dfb2049cb77eeaa5ff4c967770c44c290fa2c9d80f67f101413cc4734",
+    "main without enable_tools": ("3d84b7315ba2c0d000762402887c0de3e8dfe509290ab1374958227c33db7df4",
                                   "65ea40974c04e22eb778e923126c6469712c3d75bd3ab3f4136fac4cb899c016"),
     "helper without enable_tools": ("52fe4623a7fefa8876b24f2aa2527a36370e54b35cdd52b24ab0f15bed8a185a",
                                     "65ea40974c04e22eb778e923126c6469712c3d75bd3ab3f4136fac4cb899c016"),
