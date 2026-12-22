@@ -231,16 +231,19 @@ def test_only_a_still_closed_pause_lends_its_gap_to_a_resume(tmp_path):
     from ouroboros import owner_pause
     from ouroboros.task_results import write_task_result
 
+    def lent(task_id):
+        return owner_pause.paused_gap(owner_pause.asked_pause((tmp_path,), task_id), task_id)
+
     write_task_result(tmp_path, "solo", "running")
-    assert owner_pause.paused_gap(tmp_path, "solo") == {} == owner_pause.paused_gap(tmp_path, "absent")
+    assert lent("solo") == {} == lent("absent")
     fence, _created = owner_pause.install_fence(tmp_path, "solo", request_id="press")
     gap = {"rows": [{"task_id": "stray", "reason": "body_unreadable"}], "count": 1}
     owner_pause.set_fence_state(tmp_path, "solo", fence_id=fence["fence_id"], state=owner_pause.FENCE_PAUSED,
                                 membership_gaps=gap)
-    assert owner_pause.paused_gap(tmp_path, "solo") == {"membership_gaps": gap}
+    assert lent("solo") == {"membership_gaps": gap}
     owner_pause.set_fence_state(tmp_path, "solo", fence_id=fence["fence_id"], state=owner_pause.FENCE_RELEASED)
     assert owner_pause.read_fence(tmp_path, "solo")["membership_gaps"] == gap  # kept on the record
-    assert owner_pause.paused_gap(tmp_path, "solo") == {}  # never lent to a later, different Resume
+    assert lent("solo") == {}  # never lent to a later, different Resume
 
 
 def test_a_gap_found_after_the_pause_is_named_by_the_resume_not_rewritten_into_its_notice(tmp_path, monkeypatch):
@@ -326,17 +329,24 @@ def test_the_resume_census_names_a_row_damaged_after_the_pause_settled(tmp_path,
     assert load_task_result(tmp_path, "solo").get("pause_notices") == notices
 
 
+def _queued_root(tmp_path, _monkeypatch, workers):
+    """A queued root whose dispatch was admitted and may have begun."""
+    from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
+
+    write_task_result(tmp_path, "queued-root", STATUS_SCHEDULED, chat_id=0)
+    workers.PENDING.append({"id": "queued-root", "type": "task", "chat_id": 0, "_attempt": 1,
+                            "root_task_id": "queued-root", "admitted_dispatch": "possible"})
+    return "queued-root", lambda: None
+
+
 @pytest.mark.parametrize("case", ["clean", "after", "tied"])
 def test_an_admitted_unstarted_root_resume_names_the_gap_its_census_saw(tmp_path, monkeypatch, case):
     """Pause A of a queued root whose dispatch was admitted: its Resume's fresh tree census decides."""
     from ouroboros import owner_pause
-    from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
     from supervisor.owner_pause_control import request_owner_pause
 
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
-    write_task_result(tmp_path, "queued-root", STATUS_SCHEDULED, chat_id=0)
-    workers.PENDING.append({"id": "queued-root", "type": "task", "chat_id": 0, "_attempt": 1,
-                            "root_task_id": "queued-root", "admitted_dispatch": "possible"})
+    _queued_root(tmp_path, monkeypatch, workers)
     assert request_owner_pause("queued-root", request_id="p")["ok"]
     gap_before = owner_pause.read_fence(tmp_path, "queued-root").get("membership_gaps")
     if case != "clean":
@@ -426,6 +436,73 @@ def test_every_resume_door_names_a_row_damaged_after_the_pause_settled(subtests,
                     assert ack["membership_gaps"] == {"rows": [AFTER], "count": 1}
                     assert ack["message"] == "Resume accepted." + GAP_WORDS.replace("(stray)", "(stray-2)")
                 assert owner_pause.read_fence(tmp_path, root).get("membership_gaps") == fence.get("membership_gaps")
+
+
+@pytest.mark.parametrize("moment", ["asked", "read"])
+@pytest.mark.parametrize("door", list(DOORS))
+def test_a_resume_door_leaves_a_pause_pressed_after_it_was_asked(tmp_path, monkeypatch, door, moment):
+    """The Pause lands between the Resume's first look at the tree and its door, or as a second press on a standing
+    one while that door itself ``read``s the writers: only the next Resume lifts it."""
+    from ouroboros import delegate_resume, owner_pause
+    from supervisor import continuation_admission
+    from supervisor.owner_pause_control import refresh_owner_pause_tree, request_owner_pause
+    from tests._work_stop_helpers import act_at
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: 5.0)
+    build, answer, _reads = DOORS[door]
+    root, park = build(tmp_path, monkeypatch, workers)
+
+    def pause(request_id="newer"):
+        assert request_owner_pause(root, request_id=request_id)["ok"]
+        park()
+        assert refresh_owner_pause_tree(root) == owner_pause.FENCE_PAUSED
+
+    if moment == "asked":
+        act_at(monkeypatch, delegate_resume, "with_resume_decisions", pause)
+    else:
+        pause("older")
+        act_at(monkeypatch, continuation_admission, "conflicting_writers",
+               lambda: request_owner_pause(root, request_id="newer"), after=True)
+    assert queue.resume_budget_paused_task(root)["error"] == "selection_authority_changed"
+    fence = owner_pause.read_fence(tmp_path, root)
+    assert set(fence["requests"]) == ({"newer"} if moment == "asked" else {"older", "newer"}), "one Pause, every press"
+    assert owner_pause.fence_closed(fence) and not fence.get("resume_grant")
+    assert queue.resume_budget_paused_task(root)[answer]
+
+
+@pytest.mark.parametrize("door", ["exact", "queued_root", *DOORS])
+def test_a_pause_that_only_settles_while_its_resume_reads_is_still_lifted(tmp_path, monkeypatch, door):
+    """What the tick records on the closed fence meanwhile (a row damaged since) is that Pause's own fact, no press."""
+    from ouroboros import owner_pause
+    from supervisor import continuation_admission
+    from supervisor.owner_pause_control import refresh_owner_pause_tree, request_owner_pause
+    from tests._work_stop_helpers import act_at
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: 5.0)
+    if door == "exact":
+        root = "solo"
+        _live_root(tmp_path, workers, root)
+        _pause_and_park(tmp_path, monkeypatch, queue, workers, root)
+    else:
+        root, park = {"queued_root": _queued_root, **{name: row[0] for name, row in DOORS.items()}}[door](
+            tmp_path, monkeypatch, workers)
+        assert request_owner_pause(root, request_id="press")["ok"]
+        park()
+        assert refresh_owner_pause_tree(root) == owner_pause.FENCE_PAUSED
+    paused = owner_pause.read_fence(tmp_path, root)
+
+    def settle():
+        _damage(tmp_path, "stray-2", "array")
+        refresh_owner_pause_tree(root)
+        assert owner_pause.read_fence(tmp_path, root) != paused
+
+    act_at(monkeypatch, continuation_admission, "conflicting_writers", settle, after=True)
+    answer = queue.resume_budget_paused_task(root)
+    assert answer["ok"], answer
+    if door != "exact":  # its fence opens where the resumed loop starts
+        assert not owner_pause.fence_closed(owner_pause.read_fence(tmp_path, root))
 
 
 def test_a_resume_joins_its_census_to_the_pause_gap_each_row_once_within_the_bound():

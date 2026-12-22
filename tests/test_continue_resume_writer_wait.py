@@ -736,6 +736,62 @@ def test_the_callers_named_decision_stays_with_the_door_it_was_named_at(tmp_path
     assert applied == [["op-1"]], "the door's own census still applies it"
 
 
+@pytest.mark.parametrize("censused_tree", ["predecessor", "own-paused-tree"])
+def test_resume_keeps_its_hold_if_a_writer_joins_the_tree_after_the_census(tmp_path, monkeypatch, censused_tree):
+    from ouroboros import owner_pause
+    from ouroboros.gateway.task_continue import api_task_continue
+    from ouroboros.gateway.tasks import api_task_resume
+    from ouroboros.task_results import STATUS_RUNNING, write_task_result
+    from ouroboros.work_stop import SELECTION_KEY, hold_fact
+    from supervisor import continuation_admission
+    from supervisor.owner_pause_control import request_owner_pause
+    from tests.test_current_stop_readers import _app_stop_tree
+
+    if censused_tree == "predecessor":
+        queue, workers = _held(tmp_path, monkeypatch, "running_delegated_leaf")
+        status, ack = _http(api_task_continue, PRED, {"action_nonce": NONCE})
+        assert status == 200 and ack["held"], ack
+        target, tree = ack["successor_task_id"], PRED
+        _settle_leaf(tmp_path)
+        _restart_held(tmp_path, monkeypatch, workers, queue)
+    else:
+        fixture = _app_stop_tree(tmp_path, monkeypatch, keep_root_held=True)
+        queue, workers = fixture.queue, fixture.workers
+        target = tree = "root-1"
+        assert request_owner_pause(target, request_id="closed-root-pause")["ok"]
+    row = _row(workers, target)
+    before = dict(hold_fact(row)) if hold_fact(row) else None
+    fence = owner_pause.read_fence(tmp_path, target)
+    original = continuation_admission.action_writers
+    observed = []
+
+    def appeared_after_observation(q, root, *args, **kwargs):
+        writers = original(q, root, *args, **kwargs)
+        if root == tree and not observed:
+            assert not q._queue_lock._is_owned() and not writers, writers
+            lineage = {"root_task_id": tree, "parent_task_id": tree, "delegation_role": "subagent"}
+            write_task_result(tmp_path, "late-writer", STATUS_RUNNING, **lineage)
+            with q._queue_lock:
+                # Publish the late worker's admission into the actual queue, not into a mocked census result.
+                q.RUNNING["late-writer"] = {"task": {"id": "late-writer", **lineage}, "attempt": 1}
+            observed.append(original(q, root, *args, **kwargs))
+        return writers
+
+    monkeypatch.setattr(continuation_admission, "action_writers", appeared_after_observation)
+    status, response = _http(api_task_resume, target)
+    [now] = observed
+    assert {"kind": "running_member", "task_id": "late-writer"} in now, now
+    assert (status, response["error"], response["message"]) == (
+        409, "selection_authority_changed", "Resume refused: This request could not be verified against the task's "
+        "current state. Check the task again and use the options it shows now."), response
+    assert hold_fact(row) == before and SELECTION_KEY not in row and "_budget_pause_resume" not in row
+    assert owner_pause.read_fence(tmp_path, target) == fence
+    sent = []
+    _idle_worker(workers, sent)
+    workers.assign_tasks()
+    assert not sent
+
+
 def _moved_continue(root, monkeypatch, *, settled=False):
     """A moved autonomous Presence turn with its producer allowance, a Continue under an application stop."""
     from tests.test_continue_independent_review import _rows

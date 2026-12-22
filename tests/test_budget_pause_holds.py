@@ -461,6 +461,31 @@ def test_selecting_one_member_of_a_fenced_root_never_lifts_the_latch(tmp_path, m
     assert [t["id"] for t in sent] == ["m1-f2"]  # no fan-out of the fenced tree
 
 
+def test_a_nomination_whose_second_reading_fails_says_it_could_not_be_read(tmp_path, monkeypatch):
+    """The nomination is read again after its own hold is on the row. A failed reading compares nothing: it is said as
+    the unreadable state it is (a marked 503 at the door), never as a stop that changed."""
+    from supervisor import queue_transitions
+    from supervisor.events_budget import SELECTION_KEY, _set_root_budget_pause_locked
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: 5.0)
+    _set_root_budget_pause_locked("root-f2c", {"scope": "root", "root_task_id": "root-f2c"})
+    member = _fenced_member(workers, "m1-f2c", "root-f2c")
+    readings, real = [], queue_transitions.pending_member_replay_safe
+
+    def second_fails(*args, **kwargs):
+        readings.append(1)
+        if len(readings) == 2:
+            raise OSError("the store did not answer")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(queue_transitions, "pending_member_replay_safe", second_fails)
+    refused = queue.resume_budget_paused_task("m1-f2c")
+    assert len(readings) == 2 and refused["error"] == "selection_observation_unavailable", refused
+    assert SELECTION_KEY not in member
+    assert queue.resume_budget_paused_task("m1-f2c")["ok"], "the same press again, once it can be read"
+
+
 @pytest.mark.parametrize("worker_busy", [False, True])
 def test_a_selection_bound_to_an_older_fence_does_not_pre_release_a_new_one(tmp_path, monkeypatch, worker_busy):
     """The selection names the fence generation it was granted against: a root that

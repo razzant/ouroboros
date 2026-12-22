@@ -157,7 +157,8 @@ def _resume_unstarted_owner_paused_root(q: Any, task: Dict[str, Any], fence: Dic
     unknown can release that fence, but only a usable source can take a named
     delegated-start risk. Queue lock held.
     """
-    from ouroboros.owner_pause import FENCE_RELEASED, launch_lock, read_fence, set_fence_state
+    from ouroboros.owner_pause import FENCE_RELEASED, launch_lock, read_fence, same_pause, set_fence_state
+    from ouroboros.store import StoreBusy
     import copy
     from supervisor.events_budget import (
         BUDGET_HOLD_KEY, hold_continuation_writers, hold_root_resume_descendants, project_writer_wait,
@@ -224,7 +225,11 @@ def _resume_unstarted_owner_paused_root(q: Any, task: Dict[str, Any], fence: Dic
 
     with launch_lock(root, root_id):
         authority = observation["authority"]
-        if read_fence(root, root_id) != authority["owner_fence"]:
+        try:
+            now = read_fence(root, root_id)
+        except StoreBusy:
+            return {"ok": False, "error": "owner_pause_custody_unreadable"}
+        if not same_pause(authority["owner_fence"], now):
             return {"ok": False, "error": "selection_authority_changed"}
         # Minted before any queue change, from the revalidated observation; held members bind
         # to it below and the fence release records the same grant, or rollback drops both.
