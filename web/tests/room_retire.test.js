@@ -61,43 +61,72 @@ test('back, a room takes the last census at once with its original dispatch orde
 });
 
 test('a delivery gap marks pre-gap and live cards, not cards born from post-gap reads', () => {
-    const ws = { replayingGap: false }, cards = new Map([['a', 'a'], ['b', 'b']]);
+    const ws = { replayingGap: false }, cards = new Map([['a', { groupId: 'a' }], ['b', { groupId: 'b' }]]);
     let writes = 0;
     const notes = [];
-    const gaps = roomToolGaps(ws, cards, (card, order) => notes.push([card, order]) > 0,
+    const gaps = roomToolGaps(ws, cards, (card, order) => notes.push([card.groupId, order]) > 0,
         mutate => { writes++; mutate(); }, () => false, () => new Map());
+    const draw = (groupId, ...args) => {
+        const card = { groupId };
+        cards.set(groupId, card);
+        gaps.created(card, ...args);
+    };
     gaps.open(false);
     gaps.mark();  // losses known before retained frames paint
     ws.replayingGap = true;
     gaps.open(true);  // replay's open does not stamp it again
     const order = notes[0][1];
-    gaps.created('cold terminal', { stamp: { attempt: 1 } });
-    gaps.created('from replay', null);
+    draw('cold terminal', { stamp: { attempt: 1 } });
+    draw('from replay', null);
     ws.replayingGap = false;
-    gaps.created('from covering response', null, order + 1);
+    draw('from covering response', null, order + 1);
     gaps.covered({ readOrder: order - 1 });  // a late response cannot close this episode
     assert.equal(gaps.recovering(), true);
-    gaps.created('from late pre-gap response', null, order - 1);
-    gaps.created('live while retrying', null);
-    gaps.covered({ readOrder: order + 1, window: { truncated_by: ['chat_source_unavailable'] } });
+    draw('from late pre-gap response', null, order - 1);
+    draw('live while retrying', null);
+    gaps.covered({ readOrder: order + 1, window: { truncated_by: ['chat_source_unavailable'] } },
+        [{ task_id: 'from covering response', tool_evidence: { coverage: { shown: 0, matched: 0 } } }]);
     assert.equal(gaps.recovering(), true, 'nor can a page that left rows out');
     gaps.covered({ readOrder: order + 1 });
     assert.equal(gaps.recovering(), false);
-    gaps.created('after recovery', null);
+    draw('after recovery', null);
     assert.equal(writes, 1);
     assert.deepEqual(notes.map(([card]) => card), ['a', 'b', 'from replay', 'from late pre-gap response', 'live while retrying']);
     assert.equal(new Set(notes.map(([, order]) => order)).size, 1);
 });
 
+// A newest page whose projection failed can draw a card without its task's journal: the page itself is that card's gap, in
+// an open episode or outside one. It asks for nothing, and a card the page brought the journal of (no calls too) has none.
+for (const during of [false, true]) test(`a degraded page marks the cards it drew without their journal (${during ? 'in' : 'outside'} a delivery gap)`, () => {
+    const cards = new Map(), notes = [];
+    let asked = 0;
+    const gaps = roomToolGaps({ replayingGap: false }, cards, (card, order) => notes.push([card.groupId, order]) > 0,
+        write => write(), (card, order) => notes.some(([id, at]) => id === card.groupId && at === order), () => new Map());
+    if (during) gaps.open(true, () => { asked += 1; });
+    const draw = (groupId, readOrder, ending) => { cards.set(groupId, { groupId }); gaps.created(cards.get(groupId), ending, readOrder); };
+    const cut = { truncated_by: ['chat_projection_failed', 'progress_projection_failed'] };
+    const read = 1e6, whole = { coverage: { shown: 0, matched: 0 } };
+    const rows = [{ task_id: 'bare' }, { task_id: 'proven' }, { task_id: 'proven', tool_evidence: whole }, { task_id: 'ended' }];
+    draw('bare', read); draw('proven', read); draw('ended', read, { stamp: {} });
+    gaps.covered({ readOrder: read, window: cut }, rows);
+    assert.deepEqual([notes, gaps.owing(), gaps.recovering()], [[['bare', read]], false, during]);
+    draw('healthy', read + 1);
+    gaps.covered({ readOrder: read + 1 }, [{ task_id: 'healthy' }]);
+    draw('abandoned', read + 2);  // its page is never admitted
+    gaps.covered({ readOrder: read + 3, window: cut }, rows);
+    assert.deepEqual(notes, [['bare', read]], 'a page marks no card another read drew');
+    assert.deepEqual([asked, gaps.owing(), gaps.recovering()], [0, false, false]);
+});
+
 // A first connection that failed while the room stayed (createRoomHistoryReturn): its opening over HTTP goes on alone, and
 // one newest read follows it only for calls that still wait for proof: a card's (settled_card.js owesToolProof), or those
-// the census counts for running work the room has no card of.
+// of work the census says is running and the room has no card of.
 test('after a failed first connection only calls still waiting for proof ask for a newest read, and once', async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const tick = () => new Promise(setImmediate);
-    // The opening's read goes out between the failure and the socket (`sent`) and answers with `painted`. A room mounted
-    // after the failure never `heard` it.
-    const entry = ({ sent = true, heard = true, open = {}, census = [] } = {}) => {
+    // The opening's read goes out between the failure and the socket (`sent`) and answers with `painted`. The page's first
+    // open says that an attempt before it `failed` (ws.js); a room mounted after the failure never `heard` its close.
+    const entry = ({ sent = true, failed = true, heard = failed, census = [] } = {}) => {
         const cards = new Map(), active = new Map(census), reads = [], catchUp = createCatchUp(() => {});
         const ws = { replayingGap: false, previouslyConnected: () => false };
         const toolGaps = roomToolGaps(ws, cards, noteCardGap, write => write(), owesToolProof, () => active);
@@ -122,7 +151,7 @@ test('after a failed first connection only calls still waiting for proof ask for
         if (heard) assert.equal(e.room.disconnected(), false, 'no connection was lost');
         if (sent) catchUp.stampRead(true);
         up = true;
-        e.room.open({ previouslyConnected: false, ...open }, false);
+        e.room.open({ previouslyConnected: false, ...(failed ? { failedSetup: true } : {}) }, false);
         return e;
     };
     const asked = async (arrange, options) => {
@@ -144,13 +173,38 @@ test('after a failed first connection only calls still waiting for proof ask for
     assert.deepEqual(await asked(landed()), [], 'a newer page that landed covers the opening');
     assert.deepEqual(await asked(landed({ truncated_by: ['progress_source_unavailable'] })), once, 'one that left rows out does not');
     assert.deepEqual(await asked(e => { e.draw(); e.here = false; }), [], 'a room that was left reads on its return');
-    assert.deepEqual(await asked(e => { e.draw(); }, { sent: false }), [], 'with no read before the socket nothing was missed');
-    assert.deepEqual(await asked(e => { e.draw(); }, { heard: false, open: { failedSetup: true } }), once,
-        'a room mounted after the failure hears of it from the open');
-    const running = tool_calls => ({ census: [['root', { tool_calls }]] });
+    assert.deepEqual(await asked(e => { e.draw(); }, { heard: false }), once, 'a room mounted after the failure hears of it from the open');
+    const running = (tool_calls, row = {}) => ({ census: [['root', { phase: 'working', tool_calls, ...row }]] });
     assert.deepEqual(await asked(() => {}, running(2)), once, 'calls of running work without a card were missed');
-    assert.deepEqual(await asked(() => {}, running(0)), [], 'running work without calls missed none');
+    assert.deepEqual(await asked(() => {}, running(0)), once, 'the census counts delivered results: a first call still out says 0');
+    for (const phase of ['queued', 'preparing', 'finalizing'])
+        assert.deepEqual(await asked(() => {}, running(0, { phase })), [], `${phase} work without calls has none out`);
+    assert.deepEqual(await asked(() => {}, running(2, { phase: 'finalizing', late_work: { title: 'Answered' } })), [],
+        'late work after a stored answer is on no newest page');
     assert.deepEqual(await asked(e => { e.draw('root').root.dataset.portal = '1'; }, running(2)), [], 'a portal of it says them');
+    // A card that had ended before the gap is not marked by it, but a wait its ending counts as an error may have settled.
+    const waited = fold => e => Object.assign(e.draw(), { finished: true, toolsGap: undefined,
+        toolFold: { calls: new Map(), host: { waits: new Set(['w']) }, ...fold } });
+    assert.deepEqual(await asked(waited()), once, 'the late result of a counted wait was missed');
+    assert.deepEqual(await asked(waited({ calls: new Map([['w', { settlement: { status: 'error' } }]]) })), [], 'a settled one has none left');
+    assert.deepEqual(await asked(waited({ coverageOrder: Infinity })), [], 'a read sent since has looked for it');
+
+    // A room that had read nothing by the open (Main covered from the start) lost those calls as well: its live card is a
+    // minimum at once. Its first page is still to come and closes the gap, so nothing more is asked.
+    const cold = entry({ sent: false }), early = cold.draw();
+    assert.equal(cold.toolGaps.recovering(), true);
+    assert.ok(early.toolsGap > 0, 'its count is a minimum');
+    await cold.painted();
+    assert.deepEqual(cold.reads, []);
+    cold.toolGaps.covered({ readOrder: Infinity });
+    assert.equal(cold.toolGaps.recovering(), false);
+
+    // Nothing failed before a page's ordinary first open.
+    for (const sent of [true, false]) {
+        const plain = entry({ failed: false, sent }), card = plain.draw();
+        await plain.painted();
+        assert.deepEqual([plain.toolGaps.recovering(), card.toolsGap, plain.reads], [false, undefined, []]);
+    }
 
     // Work that shows after the opening, drawn or only listed by the census, asks then. With no covering answer, the next
     // card does not ask again: the read stays owed to ↓ Retry.

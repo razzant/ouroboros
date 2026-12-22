@@ -2643,7 +2643,7 @@ export function createChatInstance({
         if (data.recentVersion <= recentApplied) return false;
         recentApplied = data.recentVersion;
         const whole = catchUp.confirmWindow(data, messages);
-        if (whole) toolGaps.covered(data);
+        toolGaps.covered(data, messages);
         preview.save(messages, data);
         historyControls.endRecent(whole ? null : new Error('Some saved history could not be loaded.'), Boolean(data.page_cursor), data);
         recentCoverage = data.coverage ?? null;
