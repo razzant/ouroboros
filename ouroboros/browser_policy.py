@@ -331,7 +331,8 @@ def _is_remote_engine_owner_post(request: Any) -> bool:
         return False
     parts = path.split("/")
     return len(parts) == 5 and bool(parts[3]) and (
-        (parts[1:3] == ["api", "engine-connections"] and parts[4] in {"install", "test-session", "disconnect"})
+        (parts[1:3] == ["api", "engine-connections"]
+         and parts[4] in {"install", "test-session", "disconnect", "silent-period"})
         or (parts[1:3] == ["api", "remote-sessions"] and parts[4] in {"permission", "release-copy"})
     )
 
@@ -410,9 +411,13 @@ def _is_owner_settings_self_elevation_post(request: Any) -> bool:
         decoded_keys = {str(k).lower() for k in proposed}
         from ouroboros.remote_engines import ENGINE_CONNECTIONS_KEY, TRUST_KEY
         from ouroboros.remote_placement import COMPUTERS_KEY, NEW_SESSIONS_KEY
+        from ouroboros.remote_session_policy import SILENT_PERIODS_KEY
 
-        if ({ENGINE_CONNECTIONS_KEY, TRUST_KEY, COMPUTERS_KEY, NEW_SESSIONS_KEY} & proposed.keys()
-                or _has_recipient_answer(proposed)):
+        removed = proposed.get("unset", [])  # a Reset changes a key as surely as a value does
+        if not isinstance(removed, list) or not all(isinstance(key, str) for key in removed):
+            return True
+        if ({ENGINE_CONNECTIONS_KEY, TRUST_KEY, SILENT_PERIODS_KEY, COMPUTERS_KEY, NEW_SESSIONS_KEY}
+                & (proposed.keys() | set(removed)) or _has_recipient_answer(proposed)):
             return True
         from ouroboros.repo_remotes import settings_keep_code_local
         from ouroboros.gateway.owner_settings import settings_read_view, settings_writer_fields

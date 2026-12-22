@@ -434,28 +434,38 @@ def test_a_clock_measured_since_sends_the_latest_press_once_more_inside_its_boun
     engine = Engine()
     engine.hold("run-1", time.time() + 600)
     _record()
-    until = time.time() + 3000
+    until = int(time.time()) + 3000  # exact on the engine's millisecond wire
     engine.patch_error = _lost(httpx.ReadTimeout("no answer"))
     deadline.change_policy("inv-1", deadline.POLICY_FINISH, finish_until=until, gateway_for=lambda _r: engine)
     first = deadline.read("inv-1")["asked"]
     clock = engine.deadline_clock
-    engine.deadline_clock = deadline.ServerClock(clock.offset, clock.margin + 1.0, clock.grace)  # a wider margin now
+    widened = engine.deadline_clock = deadline.ServerClock(clock.offset, clock.margin + 1.0, clock.grace)
     # Its exact end no longer fits: never sent again as it left; the same choice goes once inside the new bound, at the
     # revision the first awaits, under its own key; the first stays beside it to be settled by its own end.
     engine.patch_error = _lost(httpx.ReadTimeout("no answer again"))
     assert deadline.renew_due(gateway_for=lambda _r: engine) == {"inv-1": "unconfirmed"}
     sent, again = engine.bodies
     assert again["expectedRevision"] == sent["expectedRevision"] == 0
-    assert deadline._epoch(again["at"]) <= until - clock.margin - 1.0 - clock.grace + 1e-3 < deadline._epoch(sent["at"])
+    corrected = deadline._iso(until + widened.offset - widened.margin - widened.grace)
+    assert again["at"] == corrected
+    assert widened.to_local(sent["at"]) + widened.margin + widened.grace == until + 1
     held = deadline.read("inv-1")["asked"]
     assert held["id"] != first["id"] and held["press_id"] == first["id"] and held["prior"] == first
     assert deadline.view(deadline.read("inv-1"))["ends_at"] is None, "no end is claimed while either may land"
     assert deadline.renew_due(gateway_for=lambda _r: engine) == {"inv-1": "pending"}, "once: then reads alone"
-    # The first lands late after all: its exact end is in effect, the press's choice holds, nothing more leaves.
+    # The first lands late. It proves the press's choice at revision 1; its old end needs one shortening CAS.
     engine.deadlines["run-1"].update(at=first["at"], revision=1)
-    assert deadline.renew_due(gateway_for=lambda _r: engine) == {"inv-1": "kept"} and len(engine.bodies) == 2
-    view = deadline.view(deadline.read("inv-1"))
-    assert (view["policy"], view["finish_until"], view["change"]) == (deadline.POLICY_FINISH, until, None)
+    before = len(engine.calls)
+    assert deadline.renew_due(gateway_for=lambda _r: engine) == {"inv-1": "set"}
+    assert [method for method, _ in engine.calls[before:]] == ["GET", "PATCH"]
+    assert engine.bodies == [sent, again, {"at": corrected, "expectedRevision": 1}]
+    state = deadline.read("inv-1")
+    view = deadline.view(state)
+    assert (view["policy"], view["finish_until"], view["change"], view["ends_at"]) == (
+        deadline.POLICY_FINISH, until, None, until)
+    assert not state.get("asked") and view["pending_change"] is None
+    assert (state["confirmed"]["revision"], state["confirmed"]["at"]) == (2, corrected)
+    assert deadline.renew_due(gateway_for=lambda _r: engine) == {"inv-1": "kept"} and len(engine.bodies) == 3
 
 
 def test_a_later_press_that_never_left_goes_in_place_of_an_earlier_unsettled_set_never_as_that_one(tmp_path):
@@ -806,6 +816,78 @@ def test_a_group_promises_only_what_each_of_its_sessions_does(tmp_path):
     assert (group["unconfirmed"], group["ends_unknown"], group["latest_end"]) == (2, 1, None)
     assert deadline.promised_end(deadline.view(deadline.read("inv-a"))) is not None
     assert deadline.promised_end(deadline.view(deadline.read("inv-b"))) is None
+
+
+@pytest.mark.parametrize("later", ["finish", "unconfirmed", "unreadable", "ended", "legacy_unbound"])
+def test_addressed_permission_and_panic_use_the_same_observation(monkeypatch, later):
+    """Cross the real GET handler's two reads without sleeping or contacting an engine."""
+    import asyncio
+    import json
+
+    from starlette.requests import Request
+
+    from ouroboros import config, remote_identity, remote_stops
+    from ouroboros import delegate_custody as custody
+    from ouroboros.gateway import engine_connections
+
+    now = 1_900_000_000.0
+    primary = {**REF, "principal": ""} if later == "legacy_unbound" else REF
+    secondary = {**OTHER, "connection": "other-box"}
+    monkeypatch.setenv("OUROBOROS_ENGINE_CONNECTIONS", "[]")
+    monkeypatch.setattr(remote_identity, "installation_id", lambda: "inst-test")
+    monkeypatch.setattr(remote_identity, "this_computer_name", lambda: "Local")
+    owed = {"runs": 1, "starts": 1}
+    monkeypatch.setattr(remote_stops, "owed_stop_counts", lambda _root: {"vps": owed})
+    data = config.DATA_DIR
+    data.mkdir(exist_ok=True)
+    for number, ref in ((1, primary), (2, secondary)):
+        assert custody.record_started(data, custody.RunCustody(
+            run_id=f"run-{number}", task_id="task-1", invocation_id=f"inv-{number}", route_id="codex", model="m",
+            access="full", mode="agent", ledger_root=str(data), engine_ref=dict(ref), daemon_store_id=ref["store"]))
+    # A write already on its way before Stop may still be confirmed after Stop; the intent remains visible.
+    before = _record(now=now, ref=primary, stop_requested=now + 1)
+    peer = _record("inv-2", "run-2", now=now, ref=secondary)
+
+    def cross_census():
+        live = deadline.current_sessions()
+        if later == "unreadable":
+            deadline._path("inv-1").write_text("{torn", encoding="utf-8")
+        elif later == "unconfirmed":
+            deadline._write({**before, "asked": {"sent": now, "revision": 0, "at": deadline._iso(now + 3000)}})
+        elif later == "ended":
+            deadline._write({**before, "state": "terminal", "ended": "completed"})
+        elif later == "finish":
+            deadline._write({**before, "policy": deadline.POLICY_FINISH, "finish_until": now + 3000,
+                             "confirmed": {**before["confirmed"], "at": deadline._iso(now + 3000),
+                                           "local": now + 3000, "revision": 1}})
+        return live
+
+    monkeypatch.setattr(engine_connections, "_live_records", cross_census)
+    response = asyncio.run(engine_connections.api_engine_connections(
+        Request({"type": "http", "query_string": b"runs=run-1"})))
+    assert response.status_code == 200
+    answer = json.loads(response.body)
+    assert answer["stop_ledger_read"] and answer["connections"][0]["owed_stops"] == owed
+    assert answer["places"][0]["invocation_id"] == "inv-1"
+    groups = {row["computer"]: row for row in answer["panic"]}
+    assert groups["other-box"] == {"computer": "other-box", "unconfirmed": 1, "finishing": 0,
+                                    "latest_end": deadline.view(peer)["ends_at"], "ends_unknown": 0}
+    cells = {row["invocation_id"]: row for row in answer["sessions"]}
+    if later in ("unreadable", "legacy_unbound"):
+        assert "inv-1" not in cells
+    else:
+        assert cells["inv-1"]["stop_requested"] is True and cells["inv-1"]["record_revision"] == 2
+    if later == "ended":
+        assert cells["inv-1"]["ended"] == "completed" and "vps" not in groups
+    elif later == "finish":
+        end = now + 3000 + deadline.SAFETY_SEC + 5
+        assert cells["inv-1"]["ends_at"] == end
+        assert groups["vps"] == {"computer": "vps", "unconfirmed": 1, "finishing": 1,
+                                  "latest_end": end, "ends_unknown": 0}
+    else:
+        assert "inv-1" not in cells or cells["inv-1"]["ends_at"] is None
+        assert groups["vps"] == {"computer": "vps", "unconfirmed": 1, "finishing": 0,
+                                  "latest_end": None, "ends_unknown": 1}
 
 
 def test_file_card_reads_counts_after_waiting_is_observed(monkeypatch):

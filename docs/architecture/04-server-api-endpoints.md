@@ -112,6 +112,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/engine-connections/{name}/test-session` | One explicit subscription probe with the ordinary start-claim guard on compatible engines (§6.3) |
 | POST | `/api/engine-connections/{name}/preflight` | Reads destination, user, signed build; no install |
 | POST | `/api/engine-connections/{name}/install` | Owner presses for shown digest; Claudexor installs without sudo or start |
+| POST | `/api/engine-connections/{name}/silent-period` | Save a new-session period for the shown trusted engine (CLIENT_CONTRACT §13) |
 | POST | `/api/remote-sessions/{invocation}/permission` | |
 | POST | `/api/remote-sessions/{invocation}/release-copy` | |
 | GET | `/api/update/remote-impact` | |

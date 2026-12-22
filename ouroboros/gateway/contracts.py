@@ -861,8 +861,11 @@ class StateResponse(WorkStateFields, ComputersFields):
     served_ui: NotRequired[ServedUiState]  # this generation's main interface; absent on older cores
 
 
-from ouroboros.gateway.client_contracts import (
-    RetainedTier, SettingsNetworkMeta, SettingsReceipt, SettingsTiming, SettingsRestartState)
+from ouroboros.gateway.client_contracts import (  # noqa: E402,F401
+    ChatModelChoice, ChatModelRoute, FileBrowserListResponse, OnboardingSubagentsPreviewResponse, RetainedTier,
+    ServedUiState, SettingsNetworkMeta, SettingsPolicyAxis, SettingsPolicyState, SettingsReceipt, SettingsRestartState,
+    SettingsTiming,
+)
 
 
 class AvailableSubagentsSettingsMeta(TypedDict, total=False):
@@ -888,6 +891,7 @@ class SettingsMeta(SettingsNetworkMeta, SettingsTiming, total=False):  # `_meta`
     policy_state: SettingsPolicyState
     restart_state: SettingsRestartState  # Component application and source uncertainty.
     connections: list[Dict[str, Any]]  # API connection projections with opaque dispatch ``revision`` and Settings ``edit_revision`` (owner_settings).
+    engine_silent_periods: dict[str, int]  # effective seconds per trusted engine; omitted by older servers
     main_connection_choice: list[str]  # the connections an unauthored Main waits to be chosen among (server_runtime)
     retained_tier: RetainedTier  # only while a retired global tier is kept: what a role's page fills on its route
     role_tiers_saved: Literal[True]  # displayed map is on disk, including {}, without a retired global tier beside it
@@ -1485,10 +1489,6 @@ class OnboardingPresetFailureResponse(TypedDict):
 
 # Human/test-visible contract index; routers own executable Route objects.
 from ouroboros.gateway.endpoint_index import HTTP_ENDPOINTS
-from ouroboros.gateway.client_contracts import (  # noqa: E402,F401
-    ChatModelChoice, ChatModelRoute, FileBrowserListResponse, OnboardingSubagentsPreviewResponse, ServedUiState,
-    SettingsPolicyAxis, SettingsPolicyState,
-)
 
 WS_MESSAGE_TYPES: tuple[str, ...] = (
     "conversation_finished", "connection_profile", "chat", "command",

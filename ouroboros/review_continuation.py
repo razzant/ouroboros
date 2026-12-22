@@ -241,7 +241,7 @@ def checked_offers(ctx: Any, custody: Any, record: Dict[str, Any], roster: Any) 
                 row=row, named=named, run_id=offer["run_id"], decision=decision)
             if reason:
                 raise ContinuationRefused(reason, why)
-            _checked_stopped_prerequisites(ctx, custody, start, decision, roster.task_id, named, original["request"])
+            _checked_stopped_prerequisites(ctx, custody, start, decision, roster.task_id, named, original)
             _readonly_restore(custody, record, original["request"], original, str(getattr(ctx, "task_id", "") or roster.task_id))
         except (OSError, ValueError, RuntimeError) as exc:
             reason, message = ((exc.reason, str(exc)) if isinstance(exc, ContinuationRefused) else
@@ -350,7 +350,7 @@ def transfer_checking_copy(custody: Any, task_id: str, source: str, successor: s
 
 
 def _window_end(custody: Any, invocation: Dict[str, Any]) -> str:
-    """When the seat's ORIGINAL window ends: its first run's start plus its cap; "" = sent with the clock off."""
+    """When the seat's ORIGINAL window ends: its first run's start plus its cap, or sooner; "" = sent with the clock off."""
     from ouroboros.deadline_utils import parse_deadline_ts
     from ouroboros.delegate_custody import run_timing
 
@@ -362,16 +362,17 @@ def _window_end(custody: Any, invocation: Dict[str, Any]) -> str:
         raise ContinuationRefused("window_unreadable", "the original review window cannot be read now") from exc
     if cap <= 0:
         return ""
-    start = parse_deadline_ts(started or invocation.get("requested_at"))
-    if start is None:
+    if (start := parse_deadline_ts(started or invocation.get("requested_at"))) is None:
         raise ContinuationRefused("window_unknown", "the original review window has no recorded start")
-    return (start + timedelta(seconds=cap)).isoformat()
+    end = start + timedelta(seconds=cap)  # a remote START's recorded slot end (``first_start_slot``) wins when sooner
+    return min(end, parse_deadline_ts(str(invocation.get("generation_end_at") or "")) or end).isoformat()
 
 
-def _window_closes(ctx: Any, window_end: str) -> Optional[datetime]:
+def _window_closes(ctx: Any, window_end: str, *, remote: bool = False) -> Optional[datetime]:
     """The instant the original window closes for this call: ``window_end`` narrowed by the current owner deadline
-    (less the finalization reserve) and task execution window, read now; ``None`` = none. An instant, so the steps
-    after this read take time from it instead of adding to it; an unreadable recorded end is a closed window."""
+    (less the finalization reserve) and task execution window, read now; ``None`` = none. A remote START also takes
+    the task's wall end, including sleep the local duration did not spend. An unreadable original end closes the
+    window. A lawful huge budget (1e308 s) ends past the calendar's last date and bounds nothing of its own."""
     from ouroboros import deadline_utils as clock
     from ouroboros.config import get_finalization_grace_sec
 
@@ -380,7 +381,17 @@ def _window_closes(ctx: Any, window_end: str) -> Optional[datetime]:
     owner = clock.dispatch_window_remaining_sec(
         deadline_at=(meta or {}).get("deadline_at") if isinstance(meta, dict) else None,
         deadline_ts=getattr(ctx, "deadline_ts", None), reserve_sec=get_finalization_grace_sec())
-    ends += [now + timedelta(seconds=value) for value in (owner, clock.task_execution_window_sec()) if value is not None]
+    if remote:
+        opened = now.timestamp()
+        end = clock.task_execution_end_at(opened)
+        execution = None if end is None else end - opened
+    else:
+        execution = clock.task_execution_window_sec()
+    for value in (owner, execution):
+        try:
+            ends += [] if value is None else [now + timedelta(seconds=value)]
+        except OverflowError:
+            pass  # past any representable instant: a nearer end, if any, is the one that closes
     return min(ends) if ends else None
 
 
@@ -391,19 +402,21 @@ def _seconds_left(closes: Optional[datetime]) -> Optional[int]:
     return None if closes is None else int(math.floor((closes - utc_now()).total_seconds()))
 
 
-def _remaining_seconds(ctx: Any, window_end: str) -> Optional[int]:
-    return _seconds_left(_window_closes(ctx, window_end))
+def _remaining_seconds(ctx: Any, window_end: str, remote: bool = False) -> Optional[int]:
+    return _seconds_left(_window_closes(ctx, window_end, remote=remote))
 
 
 def _checked_stopped_prerequisites(ctx: Any, custody: Any, invocation: Dict[str, Any], decision: Dict[str, Any],
                                   task_id: str, operation: str, original: Dict[str, Any]) -> Tuple[str, Optional[int]]:
     """Read the original window and, for writable seats, the named operation's checking copy."""
+    from ouroboros.execution_domain import is_remote_ref, recorded_ref
+
     window_end = (str(decision.get("window_end") or "") if decision or invocation.get("state") != "started"
                   else _window_end(custody, invocation))
-    seconds = _remaining_seconds(ctx, window_end)
+    seconds = _remaining_seconds(ctx, window_end, is_remote_ref(recorded_ref(original)))
     if seconds is not None and seconds <= 0:
         raise ContinuationRefused("window_spent", "no original review time remains within the current deadline; start a fresh review instead")
-    writable = str(original.get("access") or "readonly") in {"workspace_write", "full"}
+    writable = str(original["request"].get("access") or "readonly") in {"workspace_write", "full"}
     if writable:
         held, why = checking_copy_holder(custody, task_id, operation)
         if not held:
@@ -490,7 +503,7 @@ def _prepare(ctx: Any, custody: Any, record: Dict[str, Any], roster: Roster, sea
     thread = str(original.get("_thread_id") or "")
     if surface == "plan_review" and not thread:
         raise ContinuationRefused("thread_unavailable", "the plan seat's original thread is not recorded")
-    window_end, seconds = _checked_stopped_prerequisites(ctx, custody, invocation, decision, roster.task_id, named, original)
+    window_end, seconds = _checked_stopped_prerequisites(ctx, custody, invocation, decision, roster.task_id, named, original_start)
     _readonly_restore(custody, record, original, original_start, str(ctx.task_id))
     successor = successor_operation_id(str(record.get("record_id") or ""), seat_id, named)
     from ouroboros.delegate_custody import idempotency_key
@@ -955,6 +968,7 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
     from ouroboros.claudexor_credit_dispatch import add_session_approval, native_credit_route
     from ouroboros.delegate_invocation import HANDOFF_UNSENT
     from ouroboros.deadline_utils import bounded_seconds
+    from ouroboros.execution_domain import is_remote_ref, recorded_ref, run_gateway
     from ouroboros.observability import read_blob_ref
     from ouroboros.review_execution import _CLAUDEXOR_MAX_SECONDS
 
@@ -965,6 +979,12 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
     body.pop("creditApproval", None)  # an older unprojected choice must not carry its predecessor's grant
     origin = custody_module.invocation_record(custody, str(decision.get("origin_invocation_id") or "")) or {}
     source = custody_module.invocation_record(custody, str(decision.get("predecessor_invocation_id") or "")) or origin
+    if is_remote_ref(recorded_ref(source)):
+        # Narrow the projection on the predecessor's recorded route, before restoring a copy or reaching the engine.
+        wall_end = _window_closes(ctx, str(decision.get("window_end") or ""), remote=True)
+        closes = min((end for end in (closes, wall_end) if end is not None), default=None)
+        if (left := _seconds_left(closes)) is not None and left <= 0:
+            return None
     restore = _readonly_restore(custody, record, body, origin, str(decision.get("decided_by_task") or task_id))
     if restore:
         from ouroboros.tools.review_subject import restore_released_subject
@@ -978,7 +998,6 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
     from ouroboros.delegate_pending import replay_store_unproven
     from ouroboros.delegate_registration_policy import continued_binding, engine_facts, resolve_for_start, retire_unstarted
     from ouroboros.delegate_workspace_hold import prepare_workspace_use, start_workspace
-    from ouroboros.execution_domain import run_gateway
 
     stopped = custody_run(custody, str(decision["continues_run"])) if decision.get("continues_run") else None
     predecessor_store = str(getattr(stopped, "daemon_store_id", "") or "")
