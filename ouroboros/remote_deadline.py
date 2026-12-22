@@ -1,8 +1,7 @@
 """The engine owns a remote session's absolute deadline (``run-deadline/1``).
 
-Mac renews permission; lost renewals leave the server to stop its own processes. An explicit finish time lets one
-session finish without Mac. The server keeps the deadline from acceptance, including while queued or preparing and
-across daemon restart. The bound includes clock margin and stop grace. ``require`` refuses a weaker boundary.
+The server stops its processes on lost renewal or at an explicit end, even without Mac. The deadline covers queue,
+preparation, restart, clock margin and stop grace from acceptance. ``require`` refuses weaker boundaries.
 
 Wire: opt in with ``X-Claudexor-Capabilities: 1`` on ``POST /v2/handshake``; its Linux declaration supplies
 ``stopGraceSec`` and ``boundary``. Starts carry ``deadline.at`` in server time, continuations too. ``snapshot`` reads
@@ -10,8 +9,7 @@ start/lookup/refusal snapshots (``read_after_start`` reads once if missing); the
 ``_confirm`` keeps origin, stop report and its words (armed, enforcing, expired, closed, else unknown). ``start_refusal``
 and ``end_cause`` distinguish nobody accepted, accepted without a run and terminal (queued alone proves no work ran).
 ``set_remote`` uses ``at`` and ``expectedRevision``; only an armed root or editable successor is settable, never a child.
-Exact Retry, decision rerun or thread-turn replay of a deadline-bound run answers ``409 run_deadline_replay_refused``.
-Remote starts themselves are never sent again under their key: they would carry a different deadline.
+Retry, decision rerun and thread replay: ``409 run_deadline_replay_refused``. A start cannot reuse its key with a new deadline.
 
 One record per invocation in ``state/remote_permissions``: ``_bound`` matches custody, engine, store and invocation,
 never a bare run id. ``live_records``/``current_sessions`` read the live index and custody, not history. An unreadable
@@ -1232,7 +1230,7 @@ def _start_accepted(name: str) -> str:
 
 
 def note_posting(gateway: Any, invocation_id: str, *, root: Any = None,
-                 now: Optional[float] = None) -> Dict[str, Any]:
+                 now: Optional[float] = None, author_check=None) -> Dict[str, Any]:
     """Mark the first POST and its refreshed deadline in the same write, after staging."""
     from ouroboros.model_wait import current_model_wait
     from ouroboros.store import StoreError
@@ -1259,9 +1257,11 @@ def note_posting(gateway: Any, invocation_id: str, *, root: Any = None,
     owner = current_model_wait()  # copied into the start worker; the staging handoff was not the POST
     try:  # a stop state that cannot be read now is unknown, never a stop or a Panic: nothing goes out meanwhile
         stop = owner and (owner.control_reason(strict_current=True) or owner.pre_dispatch_pause()) or stop_wanted(record, root)
+        if not stop and author_check is not None:
+            author_check(stamp)  # The sending task may differ from the task awaiting the review.
+            stop = stop_wanted(record, root)
     except (StoreError, OSError, UnicodeError) as exc:
-        raise _unsent("remote_start_control_unreadable", "A stop state (the task's, or the installation's Panic input) "
-                      "could not be read. Nothing was sent.", posted=stamp) from exc
+        raise _unsent("remote_start_control_unreadable", "Could not read Stop or Panic; nothing sent.", posted=stamp) from exc
     if stop:
         raise _unsent("remote_start_stopped", "The session stopped before its POST. Nothing was sent.", posted=stamp)
     return {"at": at}

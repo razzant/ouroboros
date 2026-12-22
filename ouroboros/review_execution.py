@@ -659,14 +659,16 @@ def _submit_review_wire(gateway, thread_id, request, token, replay, transfer, de
         options = staged_start_options(gateway, delivery_facts, recovering=replay, prepared_transfer=transfer)
         fence = None
         if author_check is not None:
-            def after_staging():
+            def after_staging(posted=None):
                 nonlocal fence
                 try:
                     author_check()
                 except ReviewRouteUnavailable as exc:  # the remote gateway must account for the staged folder
                     fence = ClaudexorUnavailable(exc.code, str(exc))
+                    if posted is not None:
+                        fence._remote_posted = posted
                     raise fence from exc
-            options["before_post"] = after_staging
+            options["before_post"] = options["author_check"] = after_staging
         before_posting = deepcopy(delivery_facts) if "posting" in options else None
         try:
             return gateway.start_run(request, idempotency_key=token, **options)

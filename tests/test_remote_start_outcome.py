@@ -52,7 +52,7 @@ def test_remote_start_keeps_permission_and_copy_unless_nonstart_is_proven(monkey
 
     monkeypatch.setattr(ClaudexorGateway, 'start_run', post)
     if case == 'competing_mark':
-        def other_posting_mark(*_):
+        def other_posting_mark(*_, **_kw):
             records['inv']['posted'] = 200
             raise deadline._unsent('remote_start_stopped', 'this call did not POST', posted=100)
         monkeypatch.setattr(deadline, 'note_posting', other_posting_mark)
