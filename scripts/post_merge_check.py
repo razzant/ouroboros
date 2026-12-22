@@ -3,8 +3,8 @@
 
 See `python scripts/post_merge_check.py --help`, `.github/workflows/post-merge.yml` and ARCHITECTURE §8.
 First-parent bisection needs comparable evidence for blame, not RED. Historical probes omit incomparable protected
-paths and need fresh, coherent Python exports or runner-confirmed Node results. Routing notifies culprit PRs at new
-or expanded filings even if filing fails, retires per-leg issue rows and files returning reds anew. No block,
+paths and need fresh, coherent Python exports or runner-confirmed Node results. Routing comments on a culprit PR only
+when no issue confirmed its red, retires per-leg issue rows and files returning reds anew. No block,
 revert or schedule; GitHub uses only the job's GITHUB_TOKEN. `base` runs on the stdlib-only window interpreter;
 Git, Ruff and tests run as subprocesses.
 
@@ -1434,7 +1434,7 @@ def render_summary(evidence: Path, merged=(), web: str = "", system: str = "linu
                   "| --- | --- | --- | --- | --- | --- |"]
         for row in failed:
             verdict, group = verdicts.get(row["id"], {}), handed.get(row["id"], {})
-            to = [f"PR {_numbers([group['pr']], web, 'pull')}"] if group.get("pr") else []
+            to = [f"PR {_numbers([group['pr']], web, 'pull')}"] if group.get("pr") in (routing.get("comments") or []) else []
             if isinstance(untracked, list) and row["id"] in untracked:
                 to.append("tracking issue unconfirmed")
             elif group.get("issue"):

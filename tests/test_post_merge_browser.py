@@ -1229,6 +1229,22 @@ def test_a_browser_issue_is_read_again_right_before_each_write():
     assert any("changed since it was read" in warning for warning in record["warnings"])
 
 
+@pytest.mark.parametrize("fail,told", [((), False), ([("GET", "issues/9")], True)], ids=["read", "not read"])
+def test_a_culprits_pull_request_hears_only_of_a_red_its_browser_issue_did_not_take(fail, told):
+    """An issue that did not read again right before its write keeps its record: the red goes to the pull request."""
+    culprit = {"kind": "culprit", "pr": 2067, "culprit": "1" * 40, "last_good": "b" * 40}
+    github = FakeGitHub(issues=[tracking_issue(9, {"os": "browser", **culprit, "ids": ["a"]})], label=True, fail=fail,
+                        prs={"1" * 40: [{"number": 2067, "merge_commit_sha": "1" * 40, "merged_at": "2026-11-26",
+                                         "base": {"ref": "ouroboros"}, "user": {"login": "author"}}]})
+    record = pmb.hand_over({**DATA, "red": ["c"], "verdicts": [{
+        "id": "c", "verdict": "culprit", "culprit": "1" * 40, "last_good": "b" * 40}]}, github, run_url="run", retire=False)
+    assert routing.parse_machine_block(github.issues[9]["body"])["ids"] == (["a"] if told else ["a", "c"])
+    assert record["updated"] == ([] if told else [9]) and record["untracked"] == (["c"] if told else [])
+    assert record["comments"] == ([2067] if told else [])
+    [(number, text)] = github.comments  # an issue that took the red says so in its own comment
+    assert number == (2067 if told else 9) and "`c`" in text and "@" not in text and "author" not in text
+
+
 def test_browser_reds_reach_ouroboros_through_the_post_merge_red_issues_it_reads():
     """Decision 7 (finding 15 declined by the owner's choice): the consumer of a red whose author's task ended is
     Ouroboros, which reads the open post-merge-red issues from the update facts; a browser issue is one of them."""

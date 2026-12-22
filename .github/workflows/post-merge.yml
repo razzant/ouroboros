@@ -13,8 +13,8 @@
 # 2026-10-22), its size check (`pytest -m size_ratchet` against the base) and the cost contract.
 # A lint finding or a red size test is red without a retry. A red test runs once more (passing
 # then = flaky: reported, never handed over); a red again is bisected over the first-parent merges
-# to the merge that broke it and handed to that pull request's author (one comment) and to
-# Ouroboros (a `post-merge-red` issue for that leg's system). A worker crash of the parallel pass
+# to the merge that broke it and handed to Ouroboros: a `post-merge-red` issue for that leg's system
+# links the pull request, which gets a comment only if that record failed. A worker crash of the parallel pass
 # (a timeout's kill among them) stays red though the test's retry passes: it is handed to
 # Ouroboros, unbisected since it did not repeat. The serial pass has no workers: a test still
 # running when its session ended (on Windows a timeout ends it) is unfinished, and flaky when its
@@ -100,7 +100,7 @@ jobs:
 
   post-merge:
     needs: window
-    # Only the official repository hands reds to the authors of its merges.
+    # Only the official repository hands its reds over.
     if: github.repository == 'razzant/ouroboros' && github.ref == 'refs/heads/ouroboros'
     name: post-merge (${{ matrix.leg }}) from ${{ fromJSON(needs.window.outputs.window).base }}
     strategy:
@@ -228,7 +228,7 @@ jobs:
         run: python scripts/post_merge_check.py attribute --evidence-dir "$RUNNER_TEMP/$EVIDENCE_NAME" --base "$BASE" --head "$GITHUB_SHA"
       # Also after a retry or bisection cut short by its timeout: what they recorded is handed over,
       # and only a finished bisection ever names a pull request.
-      - name: Hand each red to its author and to Ouroboros; retire settled failures for this system
+      - name: Hand each red to Ouroboros; retire settled failures for this system
         id: route
         if: ${{ !cancelled() && steps.base.outcome == 'success' }}
         timeout-minutes: 10
