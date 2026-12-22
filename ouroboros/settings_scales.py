@@ -307,7 +307,7 @@ RESTART_REQUIRED_SETTINGS = frozenset({
 
 
 # Presentation only: these getters run in the clock, outside an actor snapshot. A launched
-# wake keeps its admission facts; bounds apply when scheduling again, not to an existing alarm.
+# wake keeps its admission facts; bounds apply when scheduling again, a shorter longest wait to a pending sleep too.
 CONSCIOUSNESS_CLOCK_SETTINGS = frozenset({
     "OUROBOROS_CONSCIOUSNESS_AUTONOMY", "OUROBOROS_CONSCIOUSNESS_DAILY_USD",
     "OUROBOROS_CONSCIOUSNESS_MAX_TASKS", "OUROBOROS_BG_WAKEUP_MIN", "OUROBOROS_BG_WAKEUP_MAX",

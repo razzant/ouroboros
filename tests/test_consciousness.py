@@ -10,6 +10,7 @@ terminal (owner decision 1A). The lane that runs the turn is pinned in
 
 from __future__ import annotations
 
+import datetime
 import json
 import time
 from types import SimpleNamespace
@@ -1000,6 +1001,11 @@ def test_a_chosen_week_stands_and_only_a_wake_that_did_not_happen_is_tried_again
         assert now == T0 + 5000 + delay
     clock.receipt.update({"admitted": False, "task_id": "", "reason": "budget_exhausted"})
     assert clock.clock.tick(now) == "rejected:budget_exhausted" and clock.clock.next_wake_at == now + RETRY
+    # A budget that stops a wake after its admission leaves no backoff, and no week to wait either.
+    clock.receipt.update({"admitted": True, "task_id": "wake0009", "reason": ""})
+    monkeypatch.setattr("ouroboros.consciousness_hold.is_budget_stopped_wake", lambda row: True)
+    _launched(clock, now=clock.clock.next_wake_at)("wake0009", False)
+    assert clock.clock.next_wake_at == T0 + 5000 + RETRY and clock.clock._backoff == 1
 
 
 def test_a_longest_wait_my_human_gives_reaches_the_sleep_under_way_once_and_no_skips_wait(clock, monkeypatch):
@@ -1009,7 +1015,13 @@ def test_a_longest_wait_my_human_gives_reaches_the_sleep_under_way_once_and_no_s
     alarm._next_wake_at = alarm._appointment_at = T0 + WEEK
     monkeypatch.setenv("OUROBOROS_BG_WAKEUP_MAX", "")
     assert alarm.tick(now) == "not_due" and alarm.next_wake_at == T0 + WEEK, "no longest wait: the week stands"
-    monkeypatch.setenv("OUROBOROS_BG_WAKEUP_MAX", "3600")
+    passes = []
+    with monkeypatch.context() as pass_only:  # the supervisor's own pass: nothing is due, yet this sleep is too long
+        pass_only.setattr(alarm, "_tick", lambda when, **_kw: passes.append(when))
+        alarm.tick_background(now, stopping=lambda: False)
+        monkeypatch.setenv("OUROBOROS_BG_WAKEUP_MAX", "3600")
+        alarm.tick_background(now, stopping=lambda: False)
+        assert clock_module.finish_tick(time.monotonic() + 5) and passes == [now]
     for later in (0, 1800, 3599):
         assert alarm.tick(now + later) == "not_due" and alarm.next_wake_at == alarm._appointment_at == now + 3600
     assert clock.store[NEXT_WAKE_STATE_KEY] == clock.store[clock_module.APPOINTMENT_STATE_KEY] == now + 3600
@@ -1018,6 +1030,13 @@ def test_a_longest_wait_my_human_gives_reaches_the_sleep_under_way_once_and_no_s
         **AVAILABLE, "status": "exhausted", "remaining_usd": 0.0, "resets_at": _iso(freed)})
     assert alarm.tick(now + 3600) == "skipped:allowance_exhausted" and alarm.next_wake_at == freed
     assert alarm.tick(now + 3700) == "not_due" and alarm.next_wake_at == freed
+    # Off and on again carry that wait as the appointment: still the window's, so a raised limit still finds it.
+    monkeypatch.setattr(clock_module.time, "time", lambda: now + 3800)
+    alarm.stop()
+    alarm.start()
+    assert alarm.tick(now + 3900) == "not_due" and alarm.next_wake_at == freed
+    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "40")
+    assert alarm._due_at() == now + 3600 + FLOOR, "MIN after the skip, as before the switch"
 
 
 def test_events_during_a_wake_never_shorten_the_next_interval(clock, monkeypatch):
@@ -1563,6 +1582,7 @@ def test_start_names_the_day_of_a_far_wake_and_keeps_within_a_longest_wait_given
     clock.clock.stop()
     monkeypatch.setattr(clock_module.time, "time", lambda: T0 + 5000)
     monkeypatch.setenv("OUROBOROS_BG_WAKEUP_MAX", "")
+    monkeypatch.setattr("ouroboros.consciousness_view._DISPLAY_ZONE", datetime.timezone.utc)
     clock.clock._next_wake_at = clock.clock._appointment_at = T0 + WEEK
     assert "next wake at Jan 22 " in clock.clock.start(), "a clock alone would name an hour of today"
     clock.clock.stop()

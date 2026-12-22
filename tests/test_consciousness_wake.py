@@ -74,8 +74,16 @@ _PRICED = {"unknown_unmetered": 0, "cost_presentation": {"scope": "root_tree", "
 @pytest.mark.parametrize("facts, said", [
     ({**_PRICED, "accounted_upper_bound_usd": 0.1366, "accounted_upper_bound_usd_with_children": 0.1366, "model_execution": _ANSWERED},
      "; cost $0.14; last answered by google/gemini-4-hydrogen (openrouter)"),
-    ({**_PRICED, "accounted_upper_bound_usd": 0.07, "accounted_upper_bound_usd_with_children": 2.07, "model_execution": _ANSWERED},
-     "; cost $0.07, $2.07 with its subagents; last answered by google/gemini-4-hydrogen (openrouter)"),
+    # Its subagents are in it, from the record's reading of the tree (the pair beside it may still mirror the wake's own),
+    # with that reading's own reserve; a record from before that reading keeps its sum.
+    ({**_PRICED, "accounted_upper_bound_usd": 0.07, "accounted_upper_bound_usd_with_children": 0.07, "model_execution": _ANSWERED,
+      "cost_presentation": {**_PRICED["cost_presentation"], "tracked_amount": 2.07}},
+     "; cost $2.07, its subagents included; last answered by google/gemini-4-hydrogen (openrouter)"),
+    ({"cost_presentation": {"scope": "root_tree", "has_rows": True, "has_unpriced": True, "tracked_amount": 2.0}},
+     "; cost Tracked: $2.00 (total unknown), its subagents included" + UNPRICED[UNPRICED.index("; last"):]),
+    ({**_PRICED, "cost_presentation": None, "accounted_upper_bound_usd": 0.07, "accounted_upper_bound_usd_with_children": 2.07,
+      "cost_with_children_partial": True, "model_execution": _ANSWERED},
+     "; cost $2.07 (upper bound, not final), its subagents included; last answered by google/gemini-4-hydrogen (openrouter)"),
     # A subscription records no price, so its calls beside a paid one leave the total unknown and a wake of its own
     # is unknown whole, never free; the sum is not said to be the last model's.
     ({"accounted_upper_bound_usd": 0.2075}, "; cost Tracked: $0.21 (total unknown)" + UNPRICED[UNPRICED.index("; last"):]),

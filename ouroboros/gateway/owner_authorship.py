@@ -15,7 +15,7 @@ document as saved (``saved_document``):
   catalog): it follows the configured access a write may change.
 
 A format marker (the effort range's, the GPU layers', each optional cap's) is saved only with a decided key it
-describes, so a 10, 3 or 6 the owner chooses stays a choice (``settings_scales.unchosen_saved_document``).
+describes, so a 10, 3, 6 or 14400 the owner chooses stays a choice (``settings_scales.unchosen_saved_document``).
 Receipts compare the same in-place reads before and after the commit. A Settings save lands by this rule, the keys
 it names being its decisions (``owner_settings.DecidedSettings``). Setup decides its own form; a deliberately
 written whole document (e.g. the Colab document) is written as handed over and takes no part of it.

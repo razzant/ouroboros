@@ -818,7 +818,8 @@ def _coerce_setting_value(key: str, value, *, fallback: Any = None, clamp_wake_b
         choice = _CLOSED_CHOICES[key](value)
         return choice if fallback is None or choice == str(value or "").strip().lower() else fallback
     if key in OPTIONAL_VALUE_KEYS:  # a number, else "unlimited" or blank; a typo is finite
-        return document_optional_value(key, value)
+        value = document_optional_value(key, value)
+        return max(60, value) if clamp_wake_bounds and key == "OUROBOROS_BG_WAKEUP_MAX" and value != "" else value
     # Trim so whitespace-only config is not treated as a configured skills repo.
     if key == "OUROBOROS_SKILLS_REPO_PATH":
         return str(value or "").strip()

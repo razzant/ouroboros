@@ -1190,7 +1190,7 @@ def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | Non
     if seconds is not None:
         try:
             requested = int(seconds)
-            consciousness_clock.utc_text(now + requested)  # a wait whose end no calendar names is no wait
+            consciousness_clock.utc_text(now + requested + 2 * 86400)  # its end is a day of every zone's calendar
         except (TypeError, ValueError, OverflowError, OSError):
             return refused(f"⚠️ TOOL_ARG_ERROR (set_next_wakeup): invalid seconds={seconds!r}; nothing was stored.")
     if at is not None:

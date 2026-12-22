@@ -261,20 +261,19 @@ class BackgroundConsciousness:
         return max(floor, chosen if ceiling is None else min(ceiling, chosen))
 
     def _next_delay(self, now: float, state: Dict[str, Any], bounds: Optional[Tuple[int, Optional[int]]] = None,
-                    *, backoff: Optional[int] = None, refused: bool = False) -> float:
+                    *, backoff: Optional[int] = None, missed: bool = False) -> float:
         """The one next-delay rule of a settlement and a refused admission: the rhythm (the chosen interval times
         the failure backoff), or sooner while a named time (``set_next_wakeup(at)``) lies strictly ahead of ``now``;
-        never below MIN, nor above my human's MAX, nor above WAKE_RETRY_MAX_SEC after a wake that did not happen
-        (a failure's backoff, or ``refused``). A passed named time changes nothing here."""
+        never below MIN, nor above my human's MAX, nor above WAKE_RETRY_MAX_SEC after a wake I did not end myself
+        (``missed``: it failed, a budget stopped it, the door refused it). A passed named time changes nothing here."""
         floor, ceiling = bounds or (self.floor, self.ceiling)
-        factor = self._backoff if backoff is None else backoff
-        delay = self._interval(state, (floor, ceiling)) * factor
+        delay = self._interval(state, (floor, ceiling)) * (self._backoff if backoff is None else backoff)
         target = target_ts(state.get(WAKE_TARGET_STATE_KEY))
         if target is not None and target > now:
             delay = min(delay, target - now)
         if ceiling is not None:
             delay = min(delay, ceiling)
-        if refused or factor > 1:
+        if missed:
             delay = min(delay, WAKE_RETRY_MAX_SEC)
         return max(floor, delay)
 
@@ -383,10 +382,11 @@ class BackgroundConsciousness:
                 return "disabled"
             if wake or self._settling:
                 return "wake_live"
-            due = self._shortened(now)
+            waiting = now < self._due_at()
+            due = self._shortened(now) if waiting else None  # a wake already due comes, whatever its stored time
             if due is not None:
                 self._next_wake_at = self._appointment_at = due
-            elif now < self._due_at():
+            elif waiting:
                 return "not_due"
             settled = self._settlement_epoch
         if due is not None:
@@ -511,9 +511,10 @@ class BackgroundConsciousness:
     def _shortened(self, now: float) -> Optional[float]:
         """The new appointment of a sleep that lies further ahead than the longest wait my human gives, else None: a
         MAX set or lowered since reaches the sleep under way, counted from now. A wait a skip or a refused admission
-        chose (its attempt stands apart from the appointment) keeps its own time."""
-        ceiling = self.ceiling
-        if ceiling is None or self._next_wake_at != self._appointment_at or self._next_wake_at <= now + ceiling:
+        chose keeps its own time: its attempt stands apart from the appointment, or, once Start carried both on
+        together, is the one a money skip named (``_skip_basis``)."""
+        ceiling, skipped = self.ceiling, self._skip_basis is not None and self._skip_basis[0] == self._next_wake_at
+        if ceiling is None or skipped or self._next_wake_at != self._appointment_at or self._next_wake_at <= now + ceiling:
             return None
         return now + ceiling
 
@@ -675,7 +676,7 @@ class BackgroundConsciousness:
                 self._last_wake_outcome = f"rejected:{why}"
                 if why == "admission_failed":
                     self._backoff = min(self._backoff * 2, 1024)
-                delay = self.floor if why == "repo_writer_gate_closed" else self._next_delay(now, state, refused=True)
+                delay = self.floor if why == "repo_writer_gate_closed" else self._next_delay(now, state, missed=True)
                 self._next_wake_at = next_at = now + delay
             _save_clock(lambda st: st.__setitem__(NEXT_WAKE_STATE_KEY, next_at), current=current)
             self._record("consciousness_wake_rejected", reason=why, wake_reason=reason)
@@ -787,7 +788,7 @@ class BackgroundConsciousness:
             prior, bounds = self._appointment_at, (self.floor, self.ceiling)
             switch, backoff = self._switch_epoch, self._backoff
             # Held when the settlement cannot be written; a written one decides on the state it holds.
-            due = self._next_wake_at = self._appointment_at = now + self._next_delay(now, stored, bounds)
+            due = self._next_wake_at = self._appointment_at = now + self._next_delay(now, stored, bounds, missed=not ok)
             settled = {**observation, OWN_WAKE_STATE_KEY: finished, LAST_WAKE_STATE_KEY: now,
                        OBSERVATION_BOOTSTRAP_STATE_KEY: self._observation_bootstrap_since,
                        CONTINUITY_STATE_KEY: dict(self._continuity)}
@@ -806,7 +807,7 @@ class BackgroundConsciousness:
             if self._lock.acquire(blocking=False):  # Start takes clock -> state; never wait in reverse
                 try:
                     if owns_appointment():
-                        resolved = self._next_wake_at = self._appointment_at = now + self._next_delay(now, st, bounds)
+                        resolved = self._next_wake_at = self._appointment_at = now + self._next_delay(now, st, bounds, missed=not ok)
                         st.update({NEXT_WAKE_STATE_KEY: resolved, APPOINTMENT_STATE_KEY: resolved})
                 finally:
                     self._lock.release()
@@ -814,7 +815,7 @@ class BackgroundConsciousness:
                 st.get("bg_consciousness_enabled") is True and stored.get("bg_consciousness_enabled") is not True
             ):
                 # Even when the clock is busy, resolve the delay from this writer's inputs.
-                deferred_due = now + self._next_delay(now, st, bounds, backoff=backoff)
+                deferred_due = now + self._next_delay(now, st, bounds, backoff=backoff, missed=not ok)
                 st.update({NEXT_WAKE_STATE_KEY: deferred_due, APPOINTMENT_STATE_KEY: deferred_due})
             st.update(settled)
 

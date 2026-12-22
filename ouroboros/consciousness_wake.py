@@ -157,19 +157,26 @@ def _shown_reader(row: Dict[str, Any]) -> str:
 
 
 def _wake_cost(row: Dict[str, Any]) -> str:
-    """What a wake cost, in its card's words with its subagents' share beside it, and the model its last answer came from:
-    one of what the choice of the next interval weighs (#1603). A wake may call others too, so the sum is never said to
-    be that model's. '' for a record that says nothing of money."""
-    from ouroboros.cost_projection import COST_ALIAS_PAIRS, cost_display, cost_projection, usd_text
+    """What a wake cost, in its card's words with its subagents in it, and the model its last answer came from: one of
+    what the choice of the next interval weighs (#1603). A wake may call others too, so the sum is never said to be that
+    model's. '' for a record that says nothing of money."""
+    from ouroboros.cost_projection import COST_ALIAS_PAIRS, COST_SCOPE_ROOT_TREE, cost_display, cost_projection
 
     if not any(key in row for key in ("cost_accounting_status", *COST_ALIAS_PAIRS[0])):
         return ""
-    known = cost_projection(row)
-    own, tree = known["accounted_upper_bound_usd"], known.get("accounted_upper_bound_usd_with_children")
+    # The whole wake as its record's own reading of the tree has it (``with_task_cost_presentation``), else an older
+    # record's sum: said by the one formatter either way, so what is open or unpriced in it stays said.
+    known, carrier, final = cost_projection(row), row.get("cost_presentation"), bool(row.get("cost_final"))
+    if isinstance(carrier, dict) and carrier.get("scope") == COST_SCOPE_ROOT_TREE:
+        tree = carrier.get("tracked_amount")
+    else:
+        tree, final = known.get("accounted_upper_bound_usd_with_children"), final and not row.get("cost_with_children_partial")
+    helped = (row.get("cost_accounting_status") != "unavailable" and isinstance(tree, (int, float))
+              and tree > (known["accounted_upper_bound_usd"] or 0))
     execution = row.get("model_execution") if isinstance(row.get("model_execution"), dict) else {}
     model, route = execution.get("used_model"), "this computer" if execution.get("used_local") else execution.get("provider")
-    return ("; cost " + cost_display(row) + (f", {usd_text(tree)} with its subagents" if (tree or 0) > (own or 0) else "")
-            + (f"; last answered by {model} ({route or 'route not recorded'})" if model else ""))
+    return ("; cost " + cost_display({**row, COST_ALIAS_PAIRS[0][0]: tree, "cost_final": final} if helped else row)
+            + (", its subagents included" if helped else "") + (f"; last answered by {model} ({route or 'route not recorded'})" if model else ""))
 
 
 def _wake_record(row: Dict[str, Any], task_id: str, now: float) -> str:
