@@ -205,7 +205,7 @@ def _save_unreceipted(data_root: Any, home: pathlib.Path, area: pathlib.Path, ma
 
     task_id = str(marker.get("task_id") or "")
     reader = seat_dir(data_root, task_id, operation)
-    if reader.name != home.name and _checking_area_present(unindexed(reader, "area")):
+    if reader.name != home.name and _copy_present(reader):
         return {}, CAPTURE_UNPROVEN
     try:
         named, gone = json.loads((reader / "checking.json").read_text(encoding="utf-8")), False
