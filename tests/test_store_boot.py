@@ -1,4 +1,4 @@
-"""Boot SQL work ignores frozen history; compatibility checks only child file headers."""
+"""Boot SQL work ignores frozen history; compatibility checks only child file headers, and only when it is due."""
 from __future__ import annotations
 
 import pytest
@@ -35,7 +35,7 @@ def _boot_fixture(root, count, children, template):
 def _boot_cost(root, monkeypatch):
     from ouroboros import platform_layer, startup_migrations
 
-    counts = Counter(connects=0, child_connects=0, legacy_stats=0, legacy_scans=0,
+    counts = Counter(connects=0, child_connects=0, child_files=0, legacy_stats=0, legacy_scans=0,
                      write_transactions=0, write_commits=0, commits=0, vm_steps=0, lock_probes=0)
     connect, stat, scan, opening = sqlite3.connect, os.stat, os.scandir, os.open
 
@@ -53,6 +53,7 @@ def _boot_cost(root, monkeypatch):
         return conn
 
     def measured_stat(path, *args, **kwargs):
+        counts["child_files"] += int("/task_drives/" in str(path).replace(os.sep, "/"))
         counts["legacy_stats"] += int("task_results" in pathlib.Path(path).parts) if not isinstance(path, int) else 0
         return stat(path, *args, **kwargs)
 
@@ -78,10 +79,13 @@ def _boot_cost(root, monkeypatch):
         report = startup_migrations.prepare_startup_state(root, initialize_journal=True)
     assert report["status"] == "unchanged" and report["drives"] == {}
     assert report["opened_ms"] >= 0
-    return counts
+    return {**counts, "walked": report["children_walked"]}
 
 
-def test_second_boot_has_constant_sql_work_and_no_history_or_writes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("walks", [False, True], ids=["wal", "no_wal"])
+def test_second_boot_has_constant_sql_work_and_no_history_or_writes(tmp_path, monkeypatch, walks):
+    """Where WAL may be shared a second boot looks at no child drive at all; elsewhere it walks them, for headers only."""
+    monkeypatch.setattr(store, "_journal_mode", lambda *_: "PERSIST" if walks else "WAL")
     template = tmp_path / "template"
     store_import.ensure_current_store(template, with_children=False)
     costs = []
@@ -89,6 +93,8 @@ def test_second_boot_has_constant_sql_work_and_no_history_or_writes(tmp_path, mo
         root = tmp_path / str(count)
         _boot_fixture(root, count, children, template)
         costs.append(_boot_cost(root, monkeypatch))
+        looked = costs[-1].pop("child_files")
+        assert costs[-1]["walked"] is walks and (looked >= children if walks else looked == 0), (children, looked)
     assert costs[0] == costs[1], costs
     assert costs[0]["connects"] == costs[0]["commits"] == 1
     assert all(costs[0][name] == 0 for name in (

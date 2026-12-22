@@ -1031,6 +1031,45 @@ def test_boot_prepares_existing_child_stores_before_lazy_consumers(tmp_path, mon
             assert txn.meta("import")["status"] == "completed"
 
 
+@pytest.mark.parametrize("changed", ["tier", "unpacker", "cut", "no_wal"])
+def test_a_start_walks_the_child_drives_again_only_where_it_is_due(tmp_path, monkeypatch, changed):
+    """Where WAL may be shared the walk is done once, not at every restart or update, and again when this runtime locks
+    another way, carries another unpacker or the walk was cut. A runtime that may not share WAL walks at every start:
+    whatever another one left in WAL is out of it before any reader of a child."""
+    from ouroboros import dialogue_store, evidence_packs as packs, store_journal
+
+    mode = ["WAL"]
+    monkeypatch.setattr(store, "_journal_mode", lambda *_: mode[0])
+    child = tmp_path / "task_drives" / "child"
+    stores = _three_stores(child)
+    packs.packs_dir(child).mkdir(parents=True)
+
+    def start(body="a" * 40):
+        return store_import.ensure_current_store(tmp_path, body_sha=body, initialize_journal=True)["children_walked"]
+
+    assert start() and not start() and not start("b" * 40)
+    if changed == "no_wal":
+        mode[0] = "PERSIST"
+    elif changed == "tier":  # to a disk without kernel locks, where no store shares WAL, and back
+        mode[0] = "PERSIST"
+        with monkeypatch.context() as patch:
+            patch.setattr(packs, "index_tier", lambda _root: store.TIER_NAME)
+            assert start()
+        mode[0] = "WAL"
+    else:
+        monkeypatch.setattr(packs, "_UNPACKER_SOURCE", packs._README_SOURCE)
+    store.close_connections()
+    if changed == "cut":
+        with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+            patch.setattr(store_journal, "root_stores", lambda _drive: (_ for _ in ()).throw(KeyboardInterrupt))
+            start()
+    assert start()
+    assert any(map(store.wal_file, stores)) is (changed in ("unpacker", "cut")) and dialogue_store.meta(child, "cutover") is not None
+    assert (packs.packs_dir(child) / packs.UNPACKER_NAME).read_bytes() == (
+        pathlib.Path(packs.__file__).with_name(packs._UNPACKER_SOURCE).read_bytes())
+    assert start() is (changed == "no_wal")
+
+
 @pytest.mark.parametrize("mode", ["PERSIST", "WAL"])
 def test_an_open_read_blocks_a_commit_only_under_a_rollback_journal(tmp_path, monkeypatch, mode):
     """The convoy WAL removes (ouroboros#2341): under a rollback journal an open read's SHARED lock holds a

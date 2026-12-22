@@ -1561,27 +1561,25 @@ RESTORE_REFUSAL_SOURCE_UNREADABLE = "pause_source_unreadable"
 def budget_pause_restore_refusal(root: Any, task: Dict[str, Any]) -> str:
     """Why a paused PENDING locator cannot be restored as dispatch-eligible; "" when it can.
 
-    A paused row survives a restart and any snapshot age WITHOUT waking: the
-    queue row is a locator, and the task-result authority plus the readable
-    source are what make it restorable. Every refusal here is a fact about the
-    durable authority behind the locator (unreadable, terminal, a different
-    pause id, no source, an unreadable source) — never a cancellation and never
-    a reason to drop the row: the caller HOLDS it, typed and visible, so the
-    saved pause stays where the owner can see it. Release authority belongs to
-    current_stop at Resume; boot translates installation inputs into work stops.
-    Neither makes an otherwise readable continuation source unrestorable.
+    A paused row survives a restart and any snapshot age WITHOUT waking. The queue row is a locator: the task-result
+    authority and a source that is there make it restorable; the Resume or wake that needs its bytes reads them whole
+    and verifies them. Every refusal is a fact about that authority (unreadable, terminal, a different pause id, no
+    source, one not where it was saved), never a cancellation or a reason to drop the row: the caller HOLDS it, typed
+    and visible. Release authority belongs to current_stop at Resume; boot translates installation inputs into work
+    stops. Neither makes a saved source unrestorable.
     """
     from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.evidence_packs import handle_info
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
 
     pause = task.get("_budget_pause") if isinstance(task, dict) else None
     if not isinstance(pause, dict) or not pause.get("exact_continuation"):
         return RESTORE_REFUSAL_NOT_EXACT
     checkpoint = pause.get("checkpoint") if isinstance(pause.get("checkpoint"), dict) else {}
-    root = pathlib.Path(root)
+    root = pathlib.Path(task.get("budget_drive_root") or root)
     task_id = str(task.get("id") or "")
     try:
-        row = load_task_result(pathlib.Path(task.get("budget_drive_root") or root), task_id, strict=True) or {}
+        row = load_task_result(root, task_id, strict=True) or {}
     except Exception:
         return RESTORE_REFUSAL_RECORD_UNREADABLE
     current = row.get("budget_pause") if isinstance(row.get("budget_pause"), dict) else {}
@@ -1591,10 +1589,12 @@ def budget_pause_restore_refusal(root: Any, task: Dict[str, Any]) -> str:
         return RESTORE_REFUSAL_RECORD_MISSING
     if current.get("pause_id") != checkpoint.get("pause_id"):
         return RESTORE_REFUSAL_IDENTITY_MISMATCH
-    if not current.get("source_ref"):
+    if not (ref := current.get("source_ref")):
         return RESTORE_REFUSAL_SOURCE_MISSING
     try:
-        read_actor_source_bytes(pathlib.Path(task.get("budget_drive_root") or root), task_id, current["source_ref"])
+        held = handle_info(root, task_id, ref["path"]) or {}
+        if (held.get("size"), held.get("sha256")) != (ref["size"], ref["sha256"]):
+            read_actor_source_bytes(root, task_id, ref)  # kept at another placement, or the reason it is not
     except Exception:
         return RESTORE_REFUSAL_SOURCE_UNREADABLE
     return ""
