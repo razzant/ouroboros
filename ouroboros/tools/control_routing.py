@@ -365,12 +365,12 @@ def _finish_swarm_handoff(
     return response
 
 
-def _requested_scope_label(display_name: str, project_id: str) -> str:
-    """What the caller ASKED for (``project_id`` is the room it named, or the one its source names): all a queued
-    start can name, since admission settles the room."""
+def _requested_scope_label(display_name: str, project_id: str, *, place: bool = False) -> str:
+    """What the start ASKS for (``project_id`` is the room it names, or the one its source names): all a queued
+    start can name, since admission settles the room. ``place``: a place's outward work, whose own room is that place."""
     if display_name:
         return f"new project '{display_name}'"
-    return f"project '{project_id}'" if project_id else "the main chat"
+    return f"project '{project_id}'" if project_id else "this place" if place else "the main chat"
 
 
 def _task_card_title_arg(title: str, verb: str) -> tuple[str, str]:
@@ -747,7 +747,8 @@ def _start_task(
         reason = f"{sent['reason']}: {sent['detail']}"
         response = f"⚠️ PROMOTE_REJECTED: task {tid} was not scheduled ({reason}). Do not report this task as created."
         return _finish_swarm_handoff(ctx, evt, response, status="rejected", reason=reason)
-    scope = _requested_scope_label(display_name, room_id if evt["source"] else pid)
+    scope = _requested_scope_label(evt["project_name"], room_id if evt["source"] else evt["project_id"],  # as it was sent
+                                   place=bool(presence_carrier) and not private)
     response = (
         f'Queued: separate task {tid} "{card_title}" for {scope}, not started yet; its whole assignment is saved'
         f"{repo_root_note}.{kind_note}{_files_note(evt, files)} {return_promise(ctx)} " + _result_path_note(metadata, tid)

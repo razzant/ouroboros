@@ -24,6 +24,7 @@ from ouroboros.tools.control_routing import _start_task
 from ouroboros.tools.tool_context import ToolContext
 from supervisor import queue, steering, workers
 from supervisor.events import EVENT_HANDLERS
+from tests._shared import write_queue_document
 from tests.test_swarm_host_admission import host  # noqa: F401 -- the real queue, pool and admission of one supervisor
 
 TARGET, TELLER = "example-target", "example-teller"
@@ -342,7 +343,7 @@ def test_a_landed_notes_row_leaves_later_when_the_store_is_busy(desk, monkeypatc
         busy.setattr(obligations, "remove", lambda *a: (_ for _ in ()).throw(store.StoreBusy("test", reason="contention")))
         desk.catch_up()
     assert len(desk.mail(TARGET)) == 1 and len(desk.owed()) == 1 and custody_owed.pending() == 1
-    assert custody_owed.drain() == 1 or desk.owed() == {}
+    assert custody_owed.drain() == 0 and desk.owed() == {}
 
 
 # --- 5. a restart -------------------------------------------------------------------------------------------------
@@ -464,6 +465,8 @@ def test_the_door_refuses_only_what_the_targets_own_record_already_says(desk, mo
     assert ctx._active_builtin_tool_result.meta["operation_outcome"] == "completed_no_effect"
     place = desk.teller("place-turn", presence={"binding_id": "example-place"})
     desk.work(TARGET)
+    write_queue_document(desk.root / "state" / "queue_snapshot.json",
+                         {"running": [{"id": TARGET, "task": desk.running[TARGET]["task"]}], "pending": []})
     assert "presence_work_not_related" in _tell_task(place, TARGET, "Hello.")
     assert desk.lane == [] and desk.owed() == {}
 

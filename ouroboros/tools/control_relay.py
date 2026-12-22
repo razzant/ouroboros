@@ -33,11 +33,12 @@ def _hand_arrival(ctx, target: str, selector) -> str:
 def _door_check(ctx, event: dict) -> tuple[str, str]:
     """``(the target's title, why it can take no note)``, each ``""`` when unknown, from the target's own record read once.
 
-    A settled record, a helper's, or one a place's binding does not own refuses on the spot. An absent, unreadable or
+    A settled record or a helper's refuses on the spot, and so does a queued work that is not a place's own (its
+    published row speaks for a record without a binding, as for a place's reads and cancels). An absent, unreadable or
     open record refuses nothing here: the supervisor judges the live work when the note arrives."""
     from types import SimpleNamespace
 
-    from ouroboros.dialogue_provenance import is_presence_task
+    from ouroboros.dialogue_provenance import is_presence_task, presence_queue_task
     from ouroboros.projects_registry import task_presentation_name
     from ouroboros.task_results import load_task_result
     from ouroboros.task_status import SETTLED_STATUSES
@@ -51,10 +52,11 @@ def _door_check(ctx, event: dict) -> tuple[str, str]:
             return title, "target_finished"
         if record.get("delegation_role") == "subagent":
             return title, "subagent_target"
-        if record and "presence_binding_id" in event and not is_presence_task(record):
+        if ("presence_binding_id" in event and record and not is_presence_task(record)
+                and (row := presence_queue_task(root, target))):
             from supervisor.steering import _presence_target_refused  # the one reading of whose work this is
 
-            if _presence_target_refused(SimpleNamespace(DRIVE_ROOT=root), event, record):
+            if _presence_target_refused(SimpleNamespace(DRIVE_ROOT=root), event, row):
                 return title, "presence_work_not_related"
     except Exception:
         log.debug("tell_task: the record of %s was not read at the door", target, exc_info=True)
@@ -65,8 +67,9 @@ def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, sum
     from ouroboros.owner_relay import quote_rows
     from ouroboros.dialogue_provenance import presence_caller_binding, presence_sender_origin
     from ouroboros.project_dialogue import AGENT_RECEIPT_ID_PREFIX
-    from ouroboros.tools.control_events import return_promise, send_act
-    from ouroboros.tools.control_routing import ISSUER_OWNER_TURN, _routing_issuer, _attach_client_surface
+    from ouroboros.tools.control_routing import (
+        ISSUER_OWNER_TURN, _attach_client_surface, _routing_issuer, return_promise, send_act,
+    )
     from ouroboros.store import StoreError
     from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, publish_no_effect
     from ouroboros.utils import utc_now_iso

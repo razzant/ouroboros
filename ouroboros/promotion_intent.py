@@ -30,7 +30,8 @@ def promotion_intent_notice(task_id: str, result: dict, *, refused: bool = False
             "review_answer",
         ) if key in intent} | ({"mine": True} if intent.get("own_declared") is True else {})  # the declaration too
         why = ("not_started. No admission began." if status == "not_started" else
-               "not started" + _refusal_words(intent, admission.get("reason"), admission.get("detail")) + ".")
+               f"not started ({admission.get('reason') or 'refused'})"
+               + _refusal_words(intent, admission.get("reason"), admission.get("detail")) + ".")
         return (f"Task {task_id}: {why} An explicit retry is available: "
                 f"start_task({json.dumps(arguments, ensure_ascii=False)}). Nothing restarts automatically.")
     if result.get("status") != "requested" or status not in {"emitted", "unconfirmed"}:
