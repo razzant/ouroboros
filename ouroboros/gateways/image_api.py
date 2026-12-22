@@ -231,7 +231,7 @@ def read_result_image(row: dict) -> tuple[bytes, str]:
         try:
             if ET.fromstring(data).tag in ("svg", "{http://www.w3.org/2000/svg}svg"):
                 mime = "image/svg+xml"
-        except ET.ParseError:
+        except (ET.ParseError, ValueError, LookupError):  # not XML, or an encoding the parser does not know
             pass
     if not mime or not data or len(data) > MAX_IMAGE_BYTES:
         raise ImageBackendError("IMAGE_RESULT_INVALID", "Result is not a supported PNG/JPEG/WebP/GIF/SVG image within the byte limit.")

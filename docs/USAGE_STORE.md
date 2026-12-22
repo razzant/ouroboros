@@ -145,9 +145,9 @@ types match its encoding. No network work runs in the transaction.
   keeps its remedy even if another observed margin is smaller. An exhausted original cap with
   an unverified exported decision calls for verifying that record, not another raise.
 - `Txn.record_evidence` CAS-writes physical failure, its transport fact, account-credit
-  selection and opaque provider bindings in `extra`, without changing money. A Claudexor receipt
-  whose bill lost the race or cannot be read leaves its known outcome on the open row the same way
-  (`Txn.keep_model_response`); `unknown` never replaces it. Before retry, private CAS
+  selection and opaque provider bindings in `extra`, without changing money. If a caller leaves or
+  retention, pricing or settlement fails, `Txn.keep_model_response` can still record a known
+  Claudexor outcome on the open bill; `unknown` never replaces it. Before retry, private CAS
   retains the failure source, including HTTP-200 errors. Administrative closure,
   answer completeness and final money are separate. Only bound host timings
   (`physical_timing_fields`) supply `duration_ms`/`ttft_ms`; late receipts keep them.
@@ -326,18 +326,18 @@ whole private source via `evidence_ref` and `query_data(op="blob", sha256=...)`)
 
 Claudexor's per-attempt `extra.model_response` holds `outcome` (`accepted`,
 `failed`, `unknown`), optional closed `cause` (including `model_substituted` and
-`response_rejected`) and integer HTTP `status` when reported. Usable incomplete
-chat counts as accepted; usable answers exclude whitespace-only text without
-tool calls. Substitutions and rejected replies (including images with a problem
-or no images) count as failed. A refused attempt can have an open bill. Recovery
-records the same operation's outcome, retaining `physical_failure`. A dispatched
-attempt with a proven reply counts under that outcome instead of `open_calls`,
-even if recovery could not read the bill. Reports use
-only the ledger, never legacy call manifests (file I/O per call, and an engine's
-completion cannot prove host acceptance), so unconfirmed legacy outcomes remain
-unresolved. A live duration spans create to the accepted reply, including
-control outages and rejoining the same operation; separate reconciliation
-supplies no new timing. No TTFT samples.
+`response_rejected`) and integer HTTP `status` on refusals when reported.
+Specific typed causes take precedence over recognized engine or vendor codes.
+Usable incomplete chat counts as accepted; blank text needs a tool call.
+Substitutions and rejected replies (including missing or invalid images) count
+as failed. Recovery preserves `physical_failure` and defers if the request,
+response and attempt disagree on chat versus image. Even with an open bill,
+a proven reply counts under its outcome instead of `open_calls`. Reports read
+only the ledger: opening a manifest per call costs time and engine completion
+cannot prove host acceptance. Unconfirmed legacy outcomes stay unresolved.
+Live duration spans create to reply, including outages and rejoining that
+operation. Separate reconciliation adds no timing; if it settles first, the
+untimed receipt stands. Claudexor supplies no TTFT samples.
 
 A host refusal before the first credit-enabled create, including failure to save
 approval, records the attempt ID in `physical_failure`. A verified non-handoff

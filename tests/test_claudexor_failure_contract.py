@@ -142,15 +142,18 @@ def test_route_reports_keep_usable_messages_and_typed_processing_refusals_distin
     tool_only["message"]["content"] = None
     incomplete = result(outcome="incomplete", problem={"code": "incomplete", "context": {"reason": "max_output_tokens"}})
     incomplete["message"] = {"role": "assistant", "content": "Usable partial answer."}
+    flagged = result(problem={"code": "response_rejected", "message": "Part of the response was rejected."})
     processing, limited = refusal(), refusal()
     limited["problem"]["context"]["failure"] = {"cause": "rate_limit"}
-    gateway.results = [tool_only, incomplete, processing, limited]
-    gateway.dispatch = ["response_received"] * 4
+    gateway.results = [tool_only, incomplete, flagged, processing, limited]
+    gateway.dispatch = ["response_received"] * 5
 
     message, _ = client.chat([], MODEL)
     assert message["content"] is None and message["tool_calls"] == tool_only["message"]["tool_calls"]
     message, usage = client.chat([], MODEL)
     assert message["content"] == "Usable partial answer." and usage["response_finish_reason"] == "length"
+    message, _ = client.chat([], MODEL)  # delivery takes a completed usable reply whatever problem code rides on it
+    assert message == flagged["message"]
     for _ in range(2):
         with pytest.raises(llm_claudexor.ClaudexorModelError) as raised:
             client.chat([], MODEL)
@@ -158,13 +161,13 @@ def test_route_reports_keep_usable_messages_and_typed_processing_refusals_distin
     rows = ledger_rows(root)
     assert [row["attempt_id"] for row in rows] == gateway.creates
     assert [row["model_response"] for row in rows] == [
-        {"outcome": "accepted"}, {"outcome": "accepted"},
+        {"outcome": "accepted"}, {"outcome": "accepted"}, {"outcome": "accepted"},
         {"outcome": "failed", "cause": "processing_unavailable", "status": 429},
         {"outcome": "failed", "cause": "rate_limit", "status": 429},
     ]
     for stats in (_inspect(root, monkeypatch, route=MODEL), observe_route(root, monkeypatch, MODEL)):
-        assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"]) == (2, 2, 0)
-        assert (stats["duration_samples"], stats["ttft_samples"]) == (2, 0)
+        assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"]) == (3, 2, 0)
+        assert (stats["duration_samples"], stats["ttft_samples"]) == (3, 0)
         assert stats["failure_causes"] == [{"status": 429, "words": "processing_unavailable", "count": 1},
                                           {"status": 429, "words": "rate_limit", "count": 1}]
 
@@ -179,6 +182,23 @@ def test_unknown_typed_cause_never_replaces_a_named_refusal_code(code, typed, ca
 
     refused = {"outcome": "failed", "problem": {"code": code, "context": {"failure": {"cause": typed}}}}
     assert operation_receipt(refused, "failed") == {"outcome": "failed", "cause": cause}
+
+
+@pytest.mark.parametrize("code,context,cause", [
+    pytest.param("subscription_window_exhausted", {}, "quota", id="spent-window"),
+    pytest.param("rate_limited", {}, "rate_limit", id="rate-limit"),
+    pytest.param("provider_failed", {"vendorCode": "server_is_overloaded",
+                                     "failure": {"cause": "unknown"}}, "overload", id="vendor-over-unknown"),
+    pytest.param("provider_failed", {"vendorCode": "server_is_overloaded",
+                                     "failure": {"cause": "server_error"}}, "server_error", id="typed-over-vendor"),
+    pytest.param("subscription_window_exhausted", {"failure": {"cause": "auth"}}, "auth", id="typed-over-code"),
+    pytest.param("provider_failed", {"vendorCode": "private_provider_token"}, None, id="unknown-vendor"),
+])
+def test_refusal_receipt_takes_only_a_closed_cause(code, context, cause):
+    from ouroboros.claudexor_model_recovery import operation_receipt
+
+    refused = {"outcome": "failed", "problem": {"code": code, "context": context}}
+    assert operation_receipt(refused, "failed") == {"outcome": "failed", **({"cause": cause} if cause else {})}
 
 
 def test_inspect_route_counts_received_failure_even_when_settlement_fails(setup, monkeypatch):

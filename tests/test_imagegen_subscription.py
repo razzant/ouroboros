@@ -462,6 +462,119 @@ def test_private_custody_failure_withholds_whole_ack_and_preserves_recovery_id(e
     assert wire.generation_count == 1
 
 
+def lose_first_result(engine, ctx, wire):
+    """One create whose first result GET is lost: the original attempt stays open with no recorded outcome."""
+    from ouroboros.usage_accounting import read_usage_records
+
+    wire.lose = ("GET", "/v2/model-operations/op-one/result")
+    engine(wire)
+    assert invoke(ctx).code == "IMAGE_OUTCOME_UNKNOWN"
+    [row] = read_usage_records(ctx.drive_root)
+    assert (row["state"], row.get("model_response")) == ("unresolved", None)
+    registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
+    registry.set_context(ctx)
+    return row, lambda: registry.execute_result("recover_image", {"request_id": row["attempt_id"]})
+
+
+@pytest.mark.parametrize("fault", ["response-not-retained", "settlement-refused", "response-overwritten"])
+def test_late_recovery_fault_keeps_the_known_refusal_and_the_open_bill(engine, ctx, monkeypatch, fault):
+    from ouroboros import llm_claudexor, observability, usage_accounting as usage
+
+    wire = ImageWire()
+    rate_limited(wire)
+    row, recover = lose_first_result(engine, ctx, wire)
+    with monkeypatch.context() as patch:
+        if fault == "response-not-retained":  # the disk refuses the verified receipt; the ledger stays writable
+            write = observability.write_call_manifest
+
+            def full_disk(*args, manifest, **kwargs):
+                if manifest.get("call_type") == "llm_claudexor_response":
+                    raise OSError("fixture disk full")
+                return write(*args, manifest=manifest, **kwargs)
+
+            patch.setattr(observability, "write_call_manifest", full_disk)
+            with pytest.raises(OSError, match="fixture disk full"):
+                ig._recover_image(ctx, row["attempt_id"])
+        elif fault == "settlement-refused":
+            def refuse(*args, **kwargs):
+                raise usage.UsageAccountingError("fixture ledger unavailable")
+
+            patch.setattr(usage, "settle_attempt", refuse)
+            with pytest.raises(usage.UsageAccountingError, match="fixture ledger unavailable"):
+                ig._recover_image(ctx, row["attempt_id"])
+        else:  # a late poll status replaces the receipt before the image consumer reads it back
+            reconcile = llm_claudexor.recover_model_attempt
+
+            def then_late_status(root, attempt, **kwargs):
+                recovered = reconcile(root, attempt, **kwargs)
+                detail = wire.detail()
+                ig._retain_call(ctx, attempt["attempt_id"], attempt["model"], "response", {"operation": detail},
+                                operation_id=detail["id"], operation_state=detail["state"],
+                                dispatch_state=detail["dispatch"]["state"], response_ref=detail["response"]["ref"])
+                return recovered
+
+            patch.setattr(llm_claudexor, "recover_model_attempt", then_late_status)
+            assert recover().code == "IMAGE_OUTCOME_UNKNOWN"
+
+    def wire_count(method, suffix):
+        return sum(call.method == method and call.url.path.endswith(suffix) for call in wire.calls)
+
+    refusal = {"outcome": "failed", "cause": "rate_limit", "status": 429}
+    [kept] = usage.read_usage_records(ctx.drive_root)
+    assert (kept["attempt_id"], kept["state"], kept.get("cost_usd")) == (row["attempt_id"], "unresolved", None)
+    assert kept.get("model_response") == refusal and wire_count("POST", "/op-one/ack") == 0
+    for stats in route_reports(ctx.drive_root, monkeypatch, kept["model"]):
+        assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"]) == (0, 1, 0)
+        assert stats["settled_calls"] == 0 and stats["cost"] is None
+        assert stats["failure_causes"] == [{"status": 429, "words": "rate_limit", "count": 1}]
+    # With the fault gone the same attempt closes once and nothing is created again.
+    assert recover().code == "IMAGE_RATE_LIMITED"
+    [closed] = usage.read_usage_records(ctx.drive_root)
+    assert (closed["attempt_id"], closed["state"], closed["cost_usd"]) == (row["attempt_id"], "settled", 0.01)
+    assert closed["model_response"] == refusal and wire_count("POST", "/op-one/ack") == 1
+    assert wire.generation_count == wire.upload_count == wire_count("POST", "/v2/model-operations") == 1
+
+
+def test_unreadable_request_record_leaves_the_retained_image_kind_in_charge(engine, ctx):
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.observability import call_manifest_path, read_call_payload
+    from ouroboros.usage_accounting import read_usage_records
+
+    wire = ImageWire()
+    row, recover = lose_first_result(engine, ctx, wire)
+    record = call_manifest_path(ctx.drive_root, ctx.task_id, f"{row['attempt_id']}_model_request")
+    record.write_bytes(record.read_bytes()[:20])  # the original request record does not parse on this read
+    custody = []  # whether the pictures were already ordinary artifacts at each ACK
+    wire.before_ack = lambda: custody.append(
+        any(task_artifact_dir_path(ctx.drive_root, ctx.task_id).glob("image-*.png")))
+    facts = _summary(recover().text)
+    assert facts["generated"] == 2 and facts["acknowledgement"] == "acknowledged"
+    assert custody == [True]
+    [settled] = read_usage_records(ctx.drive_root)
+    assert (settled["state"], settled.get("model_response")) == ("settled", {"outcome": "accepted"})
+    manifest = read_call_payload(ctx.drive_root, task_id=ctx.task_id, call_id=f"{row['attempt_id']}_model_response")[0]
+    assert manifest["request_kind"] == "image"
+    assert wire.generation_count == wire.upload_count == 1
+
+
+@pytest.mark.parametrize("dissenter", ["request", "response"], ids=["request-says-chat", "response-says-chat"])
+def test_conflicting_operation_kind_records_defer_image_recovery(engine, ctx, dissenter):
+    from ouroboros.observability import update_call_manifest_metadata
+    from ouroboros.usage_accounting import read_usage_records
+    from ouroboros.usage_ledger import known_model_outcome
+
+    wire = ImageWire()
+    row, recover = lose_first_result(engine, ctx, wire)
+    update_call_manifest_metadata(ctx.drive_root, task_id=ctx.task_id,
+                                  call_id=f"{row['attempt_id']}_model_{dissenter}", metadata={"request_kind": "chat"})
+    assert recover().code == "IMAGE_OUTCOME_UNKNOWN"
+    [open_row] = read_usage_records(ctx.drive_root)
+    assert (open_row["state"], open_row.get("cost_usd")) == ("unresolved", None)
+    assert not known_model_outcome(open_row)
+    assert not any(call.url.path.endswith("/ack") for call in wire.calls)
+    assert wire.generation_count == wire.upload_count == 1
+
+
 def test_existing_terminal_maintenance_consumes_image_receipt(engine, ctx, monkeypatch):
     from ouroboros import terminal_cost_reconciliation
     from ouroboros.task_results import write_task_result

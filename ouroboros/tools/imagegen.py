@@ -302,6 +302,7 @@ def _list_image_attempts(ctx: ToolContext, after_request_id: str) -> str:
 def _recover_image(ctx: ToolContext, request_id: str = "", after_request_id: str = "") -> str:
     """Observe one recorded request, or list them without one; never upload, create, reserve or generate."""
     from ouroboros import usage_accounting as usage, usage_store
+    from ouroboros.claudexor_model_recovery import keep_model_outcome
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.llm_claudexor import recover_model_attempt
     from ouroboros.observability import read_call_payload
@@ -320,11 +321,13 @@ def _recover_image(ctx: ToolContext, request_id: str = "", after_request_id: str
         return _result(ctx, "TOOL_ARG_ERROR", "request_id must name an image attempt owned by this task.")
     model = row["model"]
     subscription = row["provider"] == "claudexor"
+    unsettled = None  # the reply just read, until its row is settled
     try:
         recovered = recover_model_attempt(root, row) if subscription else None
         if subscription and recovered is None:
             return _result(ctx, "IMAGE_OUTCOME_UNKNOWN", "The recorded operation has no observable terminal result. No generation was submitted.",
                            details={"request_id": request_id, "automatic_retry": False})
+        unsettled = recovered[1] if recovered else None
         reservation = usage.AttemptReservation(request_id, root, model, row["provider"], row.get("reservation_upper_bound_usd"))
         eligible = row["state"] in {"dispatched", "unresolved"} or is_abandoned_settlement(row)
         if recovered and recovered[0] == "released":
@@ -346,6 +349,7 @@ def _recover_image(ctx: ToolContext, request_id: str = "", after_request_id: str
         counters, cost, final = recovered[1:] if recovered else image_api.image_usage(result)
         if eligible:
             usage.settle_attempt(reservation, counters, cost_usd=cost, cost_final=final, expected_revision=row["revision"])
+        unsettled = None
         if subscription:
             # A late worker can win the revision CAS without either writer raising.
             # ACK needs the durable original row, not a successful function return.
@@ -368,6 +372,8 @@ def _recover_image(ctx: ToolContext, request_id: str = "", after_request_id: str
                            details={"request_id": request_id, "ledger_state": row["state"], "automatic_retry": False})
         return _result(ctx, "IMAGE_OUTCOME_UNKNOWN", f"Image observation unavailable ({type(exc).__name__}); no generation was submitted.",
                        details={"request_id": request_id, "automatic_retry": False})
+    finally:
+        keep_model_outcome(root, unsettled)
 
 
 def _retain_images(ctx: ToolContext, result: dict, *, model: str, request_id: str,
@@ -682,6 +688,10 @@ def _generate_subscription_image(ctx: ToolContext, model: str, payload: dict) ->
                 if observed is not None:
                     error._model_response = observed
                 raise error from None
+            except BaseException as exc:
+                if observed is not None:  # whatever ends this call after the reply, its row keeps the outcome
+                    exc._model_response = observed
+                raise
 
         request = AttemptRequest(model=model, provider="claudexor", force_unknown_reservation=True,
             drive_root=getattr(ctx, "budget_drive_root", None) or ctx.drive_root,

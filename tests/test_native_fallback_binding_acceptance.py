@@ -1257,6 +1257,8 @@ def test_native_fallback_local_size_is_not_the_rounds_deciding_failure(main_call
 def test_native_fallback_exact_local_nano_refusal_preserves_server_reply(main_call, monkeypatch):
     from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, SIZE_REFUSAL_KEY
     from ouroboros.outcomes import derive_loop_outcome
+    from ouroboros.route_inspection import inspect_route_tool
+    from tests._openrouter_wire import observe_route
 
     ctx, gateway, owner, events, _decide, _observations = main_call
     tools = _capacity_main(monkeypatch, ctx, owner, fallback_window=400_000)
@@ -1281,6 +1283,13 @@ def test_native_fallback_exact_local_nano_refusal_preserves_server_reply(main_ca
     assert derive_loop_outcome(text, usage, trace)["reason_code"] == "provider_unavailable"
     assert usage[FALLBACK_PRESEND_SIZE_KEY]["failure"]["requested_profile"] == "account-a"
     assert "reported overload" in usage["terminal_provider_notice"]
+    # No typed failure arrives: the engine's vendor code alone names the recorded cause.
+    assert [row.get("model_response") for row in rows] == [{"outcome": "failed", "cause": "overload"}] * 6
+    monkeypatch.setattr(llm_claudexor, "metadata_gateway", lambda *a, **kw: None)
+    tool = json.loads(inspect_route_tool(SimpleNamespace(drive_root=ctx.drive_root), route=MODEL))["empirical"]
+    for stats in (tool, observe_route(ctx.drive_root, monkeypatch, MODEL)):
+        assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"]) == (0, 6, 0)
+        assert stats["failure_causes"] == [{"status": None, "words": "overload", "count": 6}]
 
 
 @pytest.mark.parametrize(("vendor_fields", "kind", "retry"), [

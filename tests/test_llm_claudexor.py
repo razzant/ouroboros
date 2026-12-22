@@ -1462,11 +1462,16 @@ def test_caller_control_before_create_proves_no_dispatch(setup):
     assert [row["state"] for row in ledger(root)] == ["released"]
 
 
-@pytest.mark.parametrize("phase", ["upload", "ack"])
-def test_async_cancellation_preserves_io_ownership_outside_polling(setup, phase):
+@pytest.mark.parametrize("phase", ["upload", "result", "ack"])
+def test_async_cancellation_preserves_io_ownership_outside_polling(setup, monkeypatch, phase):
     root, gateway, client = setup
     entered, release, closed = Future(), threading.Event(), Future()
-    name = "upload_model_request" if phase == "upload" else "acknowledge_model_result"
+    if phase == "result":  # the caller leaves while the terminal result of a finished operation is being read
+        gateway.results = [dict(result(outcome="failed", problem={
+            "code": "provider_failed", "message": "Codex model request was refused (HTTP 503).", "retryable": True,
+            "context": {"httpStatus": 503, "vendorCode": "server_is_overloaded", "failure": {"cause": "overload"}},
+        }), message=None, usage=None)]
+    name = {"upload": "upload_model_request", "result": "get_model_result", "ack": "acknowledge_model_result"}[phase]
     original = getattr(gateway, name)
     original_close = gateway.close
 
@@ -1503,6 +1508,17 @@ def test_async_cancellation_preserves_io_ownership_outside_polling(setup, phase)
     if phase == "upload":
         assert not gateway.creates and ledger(root)[-1]["state"] == "released"
         assert ua.usage_projection(root)["integrity_degraded"] is False
+    elif phase == "result":  # the late refusal is kept and counted; it is never adopted, priced or acknowledged
+        from ouroboros.route_inspection import inspect_route
+
+        row, = ledger(root)
+        assert retained(root) == gateway.results[0] and not gateway.acks
+        assert row["state"] == "unresolved" and row.get("cost_usd") is None
+        assert row.get("model_response") == {"outcome": "failed", "cause": "overload", "status": 503}
+        monkeypatch.setattr(transport, "metadata_gateway", lambda *a, **kw: None)
+        stats = inspect_route(drive_root=root, route=MODEL)["empirical"]
+        assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"]) == (0, 1, 0)
+        assert stats["failure_causes"] == [{"status": 503, "words": "overload", "count": 1}]
     else:
         assert retained(root) == result() and ledger(root)[-1]["state"] == "settled"
 

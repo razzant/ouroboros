@@ -24,8 +24,8 @@ from ouroboros._usage_response import ModelResponse, preserve_round_finish
 from ouroboros.anthropic_native_custody import scrub_native_custody
 from ouroboros.claudexor_daemon import ensure_owned_gateway, owned_engine_version, read_owned_gateway
 from ouroboros.claudexor_model_recovery import (
-    capture_flags, lookup_credit_operation, model_operation_usage as _usage, observed_model_result, operation_dispatch_facts,
-    processing_failure as _processing_failure, result_rejection)
+    capture_flags, keep_model_outcome, lookup_credit_operation, model_operation_usage as _usage, observed_model_result,
+    operation_dispatch_facts, processing_failure as _processing_failure, result_rejection)
 from ouroboros.credit_admission_evidence import FIELD as CREDIT_ADMISSIONS, from_dispatch
 from ouroboros.deadline_utils import llm_transport_timeout_sec
 from ouroboros.failure_classification import claudexor_no_model_work
@@ -1156,28 +1156,34 @@ class _ModelInvocation:
         bind_continuation_engine(message, turn_engine_identity(self.gateway))
         return message, usage
     async def offload(self, function, *args):
-        """A cancelled caller leaves the current I/O thread owning its gateway."""
+        """A cancelled caller leaves the current I/O thread owning its gateway and the reply it is still reading."""
+        received = None
         with self.io_lock:
             self.io_active = True
 
         def run():
+            nonlocal received
             try:
-                return function(*args)
+                received = function(*args)
+                return received
             finally:
                 with self.io_lock:
                     self.io_active = False
                     close = self.defer_close
                 if close:
+                    keep_model_outcome(self.root, received, self.credit_observation)
                     self.close()
 
         task = asyncio.create_task(asyncio.to_thread(run))
         try:
             return await asyncio.shield(task)
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as cancelled:
             with self.io_lock:
                 self.interrupt_reason = "caller_cancelled"
                 self.defer_close = True
                 close = not self.io_active
+                if close:  # The worker has returned. Otherwise it owns both the late receipt and the close.
+                    cancelled._model_response = received
             if close:
                 self.close()
             task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
