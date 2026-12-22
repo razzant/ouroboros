@@ -503,7 +503,7 @@ def test_write_admits_one_ordinary_main_task_and_records_the_request(door, tmp_p
                  "expected_revision=0", "text_file=", 'vcs_read(root="system_repo"', "max_bytes=4321)",
                  "No check facts for this range are recorded.", f'save_as="update-material-{BASE[:8]}-{TARGET[:8]}.txt"',
                  "input_files", f"full range is {BASE}..{TARGET} before using it or giving it to a helper",
-                 "if it moved, or the read refuses its byte budget", "never substitute the newer range or a partial read",
+                 "if it moved, or the read comes back cut", "never substitute the newer range or a partial read",
                  f"git log --format='%H %s%n%n%b' {BASE}..{TARGET}"):
         assert part in task["text"], part
     for template in ("120 words", "ONE short paragraph", "Name the commits or PRs", "no headings"):
