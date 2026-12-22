@@ -852,19 +852,21 @@ def reconcile_conversation_lane() -> None:
 # census and frames
 # ---------------------------------------------------------------------------
 
-def replenish_after_claim() -> None:
+def replenish_after_claim(arming: Optional[int] = None) -> None:
     """A turn was admitted: reconcile the lane now, not at the next tick (owner decision 4A) — the spare a
     claim took is replaced, a waiting turn's own carrier is started.
 
     Outside Q (the caller's admission transaction has ended). The lifecycle serializer is taken
-    without waiting: a tick or a stop that holds it reconciles the lane itself.
+    without waiting: a tick or a stop that holds it reconciles the lane itself. ``arming``: the pool arming a request
+    was made for; ``arm`` runs under this lock too, so no request outlives the stop it preceded.
     """
     from supervisor.worker_pool_lifecycle import _WORKER_LIFECYCLE_LOCK
 
     if not armed() or not _WORKER_LIFECYCLE_LOCK.acquire(blocking=False):
         return
     try:
-        reconcile_conversation_lane()
+        if arming is None or arming == _ARMINGS[0]:
+            reconcile_conversation_lane()
     except Exception:
         log.exception("Conversation lane replenishment after a claim failed")
     finally:
@@ -899,23 +901,14 @@ def request_replenish() -> None:
 
 
 def _serve_refills() -> None:
-    """The refill thread: one ``replenish_after_claim`` per request still standing, under the same try-only
-    serializer, held from the check of the request's arming to the end of the pass."""
-    from supervisor.worker_pool_lifecycle import _WORKER_LIFECYCLE_LOCK
-
+    """The refill thread: one ``replenish_after_claim`` per request still standing."""
     while True:
         with _REFILL_LOCK:
             asked, _REFILL["asked"] = _REFILL["asked"], None
             if asked is None:
                 _REFILL["thread"] = None  # decided with the look above, so a later request starts its own thread
                 return
-        if not _WORKER_LIFECYCLE_LOCK.acquire(blocking=False):
-            continue  # the tick or stop that holds it reconciles the lane itself
-        try:
-            if asked == _ARMINGS[0]:  # ``arm`` runs under this lock: no request outlives the stop it preceded
-                replenish_after_claim()
-        finally:
-            _WORKER_LIFECYCLE_LOCK.release()
+        replenish_after_claim(asked)
 
 
 def reconcile_without_project_assignment() -> None:

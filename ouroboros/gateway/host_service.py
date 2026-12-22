@@ -406,8 +406,8 @@ async def _bounded(permits: Any, operation: Callable[[], Any], *, own_thread: bo
     except BaseException:
         permits.release()
         raise
-    # A disconnected caller must not release a permit while its worker still runs.
-    work.add_done_callback(lambda _done: permits.release())
+    # A disconnected caller must not release a permit while its worker still runs, nor leave its failure unread.
+    work.add_done_callback(lambda done: (permits.release(), done.cancelled() or done.exception()))
     return await asyncio.shield(work)
 
 

@@ -483,6 +483,34 @@ def test_a_closing_loop_waits_for_a_started_wake_and_never_starts_a_queued_one()
     assert name.startswith("presence-wake") and (held, ctx._wake_capacity._value) == (0, 1)
 
 
+@pytest.mark.parametrize("left", [True, False])
+def test_a_failure_whose_caller_left_is_not_reported_as_unretrieved(left):
+    """The permit's owner reads the failure of work nobody waits for any more; a waiting caller still gets it."""
+    import gc
+
+    permits, entered, release, reported = threading.BoundedSemaphore(1), threading.Event(), threading.Event(), []
+
+    def fail():
+        entered.set()
+        assert release.wait(10)
+        raise ValueError("late")
+
+    async def scenario():
+        asyncio.get_running_loop().set_exception_handler(lambda _loop, context: reported.append(context["message"]))
+        request = asyncio.ensure_future(host_service._bounded(permits, fail))
+        await _until(entered.is_set)
+        request.cancel() if left else release.set()
+        with pytest.raises(asyncio.CancelledError if left else ValueError):
+            await request
+        release.set()
+        await _until(lambda: permits._value == 1)
+        gc.collect()  # an unretrieved exception is reported when its future goes
+        await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+    assert reported == []
+
+
 def test_a_new_event_reads_its_row_once_and_the_live_set_after_it(tmp_path, monkeypatch):
     """Each pass of the intake reads its facts fresh (#5597); a new event's cost one strict row read. An execution
     reserved during that read has no row yet, so the live set asked after it gives that execution to join: never

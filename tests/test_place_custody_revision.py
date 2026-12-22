@@ -866,7 +866,7 @@ def test_a_carried_version_2_author_answers_early_from_its_carrier(v2, monkeypat
     replacing, answered = threading.Event(), threading.Event()
     # The spare's replacement takes as long as the answer is late, and starts nothing: this test is the only carrier.
     monkeypatch.setattr(conversation_lane, "replenish_after_claim",
-                        lambda: (replacing.set(), answered.wait(2 * BARRIER)))
+                        lambda _arming: (replacing.set(), answered.wait(2 * BARRIER)))
 
     class ServerBus:
         """The server's consumer of the carrier's frames (the Host's waiter is settled from them)."""
@@ -912,6 +912,7 @@ def test_a_carried_version_2_author_answers_early_from_its_carrier(v2, monkeypat
     finally:
         stop.set()
         thread.join(BARRIER)
+        _join_refill()
 
 
 def test_a_handoff_waits_for_no_carrier_start_and_one_refill_thread_serves_every_claim(lane, monkeypatch):
