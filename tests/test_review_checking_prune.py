@@ -1,8 +1,9 @@
-"""The prune retires review checking copies only on positive evidence that their run ended.
+"""The prune retires review checking copies only on positive evidence that nobody can use them any more.
 
 Custody is a stub (``task_snapshot`` answers which runs executed in which copy); copies,
-receipts, locks and deletions are real. Runs with unknown execution, failed captures and
-their frozen views stay past retention; complete captures release their copies.
+receipts, locks and deletions are real. While their task lives, runs with unknown execution,
+failed captures and their frozen views stay past retention; complete captures release their
+copies, and an ended task's copy goes once its only save reads back.
 """
 from __future__ import annotations
 
@@ -1157,6 +1158,27 @@ def test_an_interrupted_removal_never_lands_on_the_save_that_allowed_it(tmp_path
     assert (first[0]["f.txt"], first[0]["note.txt"]) == (b"edited\n", b"a new file\n")
     assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
     assert _saved(root, rc._receipt(root, TASK, operation)) == first
+
+
+@pytest.mark.parametrize("layout", ["thread_home_gone", "successor_home_gone"])
+def test_a_home_made_again_for_its_receipt_is_held_by_the_copy_and_finished_after_it(tmp_path, monkeypatch, layout):
+    """The home a cleanup removed comes back with the receipt of the copy's only save. While that copy still stands (its
+    removal stopped), Storage -> Free holds the home as any home a copy names, so the receipt is not taken from under
+    the copy again. With the copy gone it is an ordinary finished home: offered, and removed whole."""
+    from ouroboros import subagent_worktrees as sw
+
+    root, area, operation = _kept_copy(tmp_path, layout)
+    home = rc.seat_dir(root, TASK, operation)
+    _over(monkeypatch, root, area, "ended_task")
+    with monkeypatch.context() as stopped:
+        stopped.setattr(sw, "_force_rmtree", lambda _path: None)
+        assert _held(rp.prune_review_checkouts(root, set(), now=time.time() + LATER)) == ["removal_failed"]
+    assert area.is_dir() and rc._receipt(root, TASK, operation)["status"] == "retained"
+    assert _listed(root)[home.name] == ("in_use", "seat_checking")
+    assert rp.retire_seat_home(root, home, OVER, {}) == "in_use" and home.is_dir()
+    assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
+    assert _listed(root)[home.name] == ("offer", "")
+    assert rp.retire_seat_home(root, home, OVER, {}) == "" and not home.exists()
 
 
 def test_a_copy_never_takes_the_receipt_of_the_copy_its_operation_keeps(tmp_path, monkeypatch):
