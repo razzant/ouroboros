@@ -513,7 +513,7 @@ def test_staging_stop_proves_only_a_first_send_with_a_closed_permission(replay, 
     class Gateway:
         stages_workspace = True
 
-        def start_run(self, request, *, idempotency_key, before_post, recovering=False):
+        def start_run(self, request, *, idempotency_key, before_post, author_check, recovering=False):
             assert recovering is replay
             try:
                 before_post()

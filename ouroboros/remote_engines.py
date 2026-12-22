@@ -956,7 +956,7 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
                               settings=live_session_settings()[0] if fresh else settings)
 
     def start_run(self, request: Dict[str, Any], *, idempotency_key: str = "", recovering: bool = False,
-                  before_post=None, posting=None, prepared_transfer=None, bound_at=None) -> Dict[str, Any]:
+                  before_post=None, posting=None, prepared_transfer=None, author_check=None, bound_at=None) -> Dict[str, Any]:
         """Stage once, measure the outgoing body, then hand off; retire a new copy only on proven non-start.
         ``bound_at`` (epoch seconds): an absolute end the caller measured before admission, never part of the body."""
         from ouroboros import remote_deadline
@@ -987,7 +987,8 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
             self._record_phase(idempotency_key, "posting", **({"expected_phase": "staging"} if indexed else {}))
             phase = "posting"
             if not claimed:
-                staged["deadline"] = remote_deadline.note_posting(self, idempotency_key, admit=self.admit_new)
+                staged["deadline"] = remote_deadline.note_posting(
+                    self, idempotency_key, admit=self.admit_new, author_check=author_check)
             before_create(idempotency_key, lambda: self._claim_create_admitted(
                 idempotency_key, staged["deadline"]["at"], before_post))
             body = {key: value for key, value in staged.items() if not str(key).startswith("_")}

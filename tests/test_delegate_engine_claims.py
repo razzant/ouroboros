@@ -2405,10 +2405,10 @@ def test_fresh_review_sender_returns_its_exact_start_even_before_claim_entry(tmp
         raise store.StoreBusy("fixture store busy", reason="contention")
 
     @contextmanager
-    def admit(*args):
+    def admit(*args, wait=True):
         with monkeypatch.context() as patch:
             patch.setattr(inv, "_read", busy)
-            with real_admit(*args):
+            with real_admit(*args, wait=wait):
                 yield
 
     def read(*args, **kwargs):
