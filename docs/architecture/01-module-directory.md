@@ -93,7 +93,7 @@ supervisor/ — background thread inside server.py (§5)
   telemetry_events.py — rare typed telemetry-only; excludes high-rate narration
   event_taxonomy.py, events_budget.py, events_chat_delivery.py, events_coop_checkpoint.py, events_evolution_done.py, events_mind_controls.py, events_project_routing.py, events_runtime_controls.py, events_schedule_task.py, events_subagent_admission.py, events_task_done.py, events_worker_reports.py — `EVENT_HANDLERS` leaves; taxonomy: `EVENT_Q` dispositions; routing refusals only from events_project_routing.py (§5)
   log_addressing.py — task-log audience (project binding wins, `HIDDEN_CHAT_ID` = 0, A2A dropped at `push_log`; §4; §12)
-  steering.py — host-minted `issuer` mailbox steering (refused during pending cancel; §6)
+  steering.py — host-minted `issuer` mailbox steering (refused during pending cancel), refused acts' letters (§6)
   direct_roots.py — fold and remove retired `state/direct_roots.json` at boot (§5)
   git_ops.py — bounded Git facade: clone/checkout/rescue/rollback/push/credentials (§2, §8)
   git_ops_remotes.py, git_ops_rescue.py, git_ignore_transition.py, git_ops_reset.py — remotes, rescue, future ignore rules, reset (§2)
