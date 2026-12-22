@@ -156,6 +156,22 @@ def _shown_reader(row: Dict[str, Any]) -> str:
         return ""
 
 
+def _wake_cost(row: Dict[str, Any]) -> str:
+    """What a wake cost, in its card's words with its subagents' share beside it, and the model its last answer came from:
+    one of what the choice of the next interval weighs (#1603). A wake may call others too, so the sum is never said to
+    be that model's. '' for a record that says nothing of money."""
+    from ouroboros.cost_projection import COST_ALIAS_PAIRS, cost_display, cost_projection, usd_text
+
+    if not any(key in row for key in ("cost_accounting_status", *COST_ALIAS_PAIRS[0])):
+        return ""
+    known = cost_projection(row)
+    own, tree = known["accounted_upper_bound_usd"], known.get("accounted_upper_bound_usd_with_children")
+    execution = row.get("model_execution") if isinstance(row.get("model_execution"), dict) else {}
+    model, route = execution.get("used_model"), "this computer" if execution.get("used_local") else execution.get("provider")
+    return ("; cost " + cost_display(row) + (f", {usd_text(tree)} with its subagents" if (tree or 0) > (own or 0) else "")
+            + (f"; last answered by {model} ({route or 'route not recorded'})" if model else ""))
+
+
 def _wake_record(row: Dict[str, Any], task_id: str, now: float) -> str:
     from ouroboros.project_dialogue import OUTCOME_PHASE_HEADLINE, outcome_phase
     from ouroboros.terminal_time import terminal_time_fact
@@ -166,7 +182,7 @@ def _wake_record(row: Dict[str, Any], task_id: str, now: float) -> str:
     outcome = "Interrupted" if row.get("status") == "interrupted" else OUTCOME_PHASE_HEADLINE[outcome_phase(row, {})]
     ending = wake_authorship(row)
     shown = "" if ending == "authored" else _shown_reader(row)
-    return (f"{task_id}, {outcome} {ago}; its line: {line}; {_ENDING_WORDS[ending]}: «{row.get('result') or ''}»"
+    return (f"{task_id}, {outcome} {ago}{_wake_cost(row)}; its line: {line}; {_ENDING_WORDS[ending]}: «{row.get('result') or ''}»"
             + (f"; retained observation: {shown}" if shown else ""))
 
 

@@ -15,7 +15,7 @@ from tests._bindings import load_bindings, save_bindings
 from tests._cancel_intents_shared import qenv  # noqa: F401 - the shared reaper fixture
 from tests._dialogue import import_all
 from tests._store_shared import read_result, result_exists, seed_result
-from tests._wake_summary_shared import seed_wake
+from tests._wake_summary_shared import UNPRICED, seed_wake
 from tests import test_consciousness as clock_tests
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -58,7 +58,7 @@ def test_previous_wake_reads_one_document_and_keeps_the_whole_note(tmp_path, mon
     now = wake._parse_iso(row["terminal_time"]["occurred_at"]) + 3600
     previous = wake.previous_wake_text(tmp_path, row["task_id"], now=now)
     assert reads == [row["task_id"]]
-    assert previous == (f"{row['task_id']}, Done 1 h 0 min ago; its line: "
+    assert previous == (f"{row['task_id']}, Done 1 h 0 min ago{UNPRICED}; its line: "
         + (f"«{summary}»" if summary else "no line") + f"; its note: «{row['result']}»")
     text = wake.render_wake_message(REPO, drive_root=tmp_path, reason="heartbeat", last_wake_at=now - 3600, now=now,
         level="act", disabled_tools=[], spent_usd=0, daily_usd=20, running=0, max_tasks=2,
@@ -67,12 +67,36 @@ def test_previous_wake_reads_one_document_and_keeps_the_whole_note(tmp_path, mon
     assert row["result"] in text and "{daily_usd}" in text, "authored placeholders are not rendered again"
 
 
+_ANSWERED = {"used_model": "google/gemini-4-hydrogen", "provider": "openrouter", "used_local": False}
+_PRICED = {"unknown_unmetered": 0, "cost_presentation": {"scope": "root_tree", "has_rows": True, "has_unpriced": False}}
+
+
+@pytest.mark.parametrize("facts, said", [
+    ({**_PRICED, "accounted_upper_bound_usd": 0.1366, "accounted_upper_bound_usd_with_children": 0.1366, "model_execution": _ANSWERED},
+     "; cost $0.14; last answered by google/gemini-4-hydrogen (openrouter)"),
+    ({**_PRICED, "accounted_upper_bound_usd": 0.07, "accounted_upper_bound_usd_with_children": 2.07, "model_execution": _ANSWERED},
+     "; cost $0.07, $2.07 with its subagents; last answered by google/gemini-4-hydrogen (openrouter)"),
+    # A subscription records no price, so its calls beside a paid one leave the total unknown and a wake of its own
+    # is unknown whole, never free; the sum is not said to be the last model's.
+    ({"accounted_upper_bound_usd": 0.2075}, "; cost Tracked: $0.21 (total unknown)" + UNPRICED[UNPRICED.index("; last"):]),
+    ({}, UNPRICED),
+    ({**_PRICED, "accounted_upper_bound_usd": 0.0, "model_execution": {"used_model": "qwen3-32b", "provider": "local", "used_local": True}},
+     "; cost $0.00; last answered by qwen3-32b (this computer)"),
+    ({"cost_accounting_status": "unavailable", "model_execution": {"used_model": None}}, "; cost unknown (accounting unavailable)"),
+])
+def test_the_previous_wake_says_what_it_cost_and_whose_answer_was_its_last(tmp_path, facts, said):
+    """#1603: what the last wake cost and on which route, beside its outcome and before its note, which can be long."""
+    row = seed_wake(tmp_path, **{"cost_final": True, **facts})
+    previous = wake.previous_wake_text(tmp_path, row["task_id"], now=T0)
+    assert previous.partition("; its line: ")[0].endswith(f" ago{said}"), previous
+
+
 @pytest.mark.parametrize("status,word", [("completed", "Done"), ("failed", "Failed"),
                                         ("cancelled", "Stopped")])
 def test_previous_wake_uses_card_outcome_words_and_never_guesses_completion_time(tmp_path, status, word):
     row = seed_wake(tmp_path, status=status, outcome_axes={}, terminal_time=None)
     previous = wake.previous_wake_text(tmp_path, row["task_id"], now=T0)
-    assert previous.startswith(f"{row['task_id']}, {word} at an unknown time; its line: no line;")
+    assert previous.startswith(f"{row['task_id']}, {word} at an unknown time{UNPRICED}; its line: no line;")
     assert previous.endswith(f"its note: «{row['result']}»")
 
 

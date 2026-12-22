@@ -1146,7 +1146,7 @@ def _consciousness_status_facts(ctx: ToolContext) -> str:
     if panic_blocks_wake(path.parent.parent):
         facts["panic_flag_kept"] = "state/panic_stop.flag is unreceived or unreadable: no wake starts until it is received"
     facts["configured_bounds_sec"] = {"min": get_bg_wakeup_min_sec(), "max": get_bg_wakeup_max_sec(),
-                                      "source": "owner settings, not the state file"}
+                                      "source": "owner settings, not the state file; max null: they gave no longest wait"}
     facts["notes"] = [
         "stored_next_wake_at is the last time the clock persisted and fires only while enabled; the running "
         "clock keeps it no sooner than MIN after boot, and no event moves it; a changed daily limit retries "
@@ -1161,8 +1161,9 @@ def _consciousness_status_facts(ctx: ToolContext) -> str:
 
 
 def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | None = None) -> str:
-    """Set the consciousness clock's two facts: ``seconds``, the interval from a wake-up's end to the next (clamped
-    into the owner's ``OUROBOROS_BG_WAKEUP_MIN``/``MAX`` and persisted as ``consciousness_next_interval_sec``), and
+    """Set the consciousness clock's two facts: ``seconds``, the interval from a wake-up's end to the next (never below
+    the owner's ``OUROBOROS_BG_WAKEUP_MIN`` nor above their ``MAX`` when they gave one, persisted as
+    ``consciousness_next_interval_sec``), and
     ``at``, a named time (``consciousness_clock``): at least one, stored in one state write or not at all.
 
     Any turn may call it (a wake-up picks its own rhythm; a Main turn may adjust it); with consciousness off both are
@@ -1185,18 +1186,19 @@ def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | Non
         return refused("⚠️ TOOL_ARG_ERROR (set_next_wakeup): give seconds (the interval), at (a named time) or both; "
                        "nothing was stored.")
     requested = target = None
+    now = time.time()
     if seconds is not None:
         try:
             requested = int(seconds)
-        except (TypeError, ValueError):
-            return f"⚠️ TOOL_ARG_ERROR (set_next_wakeup): invalid seconds={seconds!r}"
-    now = time.time()
+            consciousness_clock.utc_text(now + requested)  # a wait whose end no calendar names is no wait
+        except (TypeError, ValueError, OverflowError, OSError):
+            return refused(f"⚠️ TOOL_ARG_ERROR (set_next_wakeup): invalid seconds={seconds!r}; nothing was stored.")
     if at is not None:
         target, why = consciousness_clock.named_time(at, now=now)
         if target is None:
             return refused(f"⚠️ TOOL_ARG_ERROR (set_next_wakeup): {why}. Nothing was stored.")
     low, high = get_bg_wakeup_min_sec(), get_bg_wakeup_max_sec()
-    interval = None if requested is None else max(low, min(high, requested))
+    interval = None if requested is None else max(low, requested if high is None else min(high, requested))
     try:
         seen = consciousness_clock.store_choice(interval=interval, at=str(at or "").strip(), target=target, now=now)
     except consciousness_clock.PendingWakeKeepsItsTime as held:
@@ -1204,7 +1206,8 @@ def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | Non
     except StateUnavailable as exc:
         return _publish_tool_result(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=(
             f"⚠️ CAPABILITY_UNAVAILABLE: nothing was stored: runtime state is unavailable ({exc.reason}).")))
-    clamp_note = f" (requested {requested} s, clamped into {low}-{high} s)" if interval != requested else ""
+    clamp_note = ("" if interval == requested else f" (requested {requested} s; "
+                  f"my human's {'shortest' if interval > requested else 'longest'} wait is {interval} s)")
     return consciousness_clock.choice_receipt(seen, interval=interval, clamp_note=clamp_note, at=str(at or "").strip(),
                                               target=target, low=low, high=high, now=now) + seen.get("unsaved", "")
 

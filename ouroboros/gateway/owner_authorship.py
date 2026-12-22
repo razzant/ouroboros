@@ -186,7 +186,8 @@ def landed_document(proposed: Mapping[str, Any], *, view: Mapping[str, Any], sav
                          ({scales.LOCAL_GPU_KEY}, scales.LOCAL_GPU_FORMAT_KEY),
                          ({scales.OWNER_CAP_KEY}, scales.OWNER_CAP_FORMAT_KEY),
                          ({scales.MODEL_CAP_KEY}, scales.MODEL_CAP_FORMAT_KEY),
-                         ({scales.SUBAGENT_CAP_KEY}, scales.SUBAGENT_CAP_FORMAT_KEY)):
+                         ({scales.SUBAGENT_CAP_KEY}, scales.SUBAGENT_CAP_FORMAT_KEY),
+                         ({scales.WAKE_MAX_KEY}, scales.WAKE_MAX_FORMAT_KEY)):
         if decided & keys and marker in proposed:  # a decided value lands with the format it is written in
             landed[marker] = proposed[marker]
     after, follows = in_force(landed, environ=environ), {*MODEL_SLOT_KEYS, *environment_overridable_keys(landed)}

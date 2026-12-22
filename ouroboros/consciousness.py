@@ -25,10 +25,12 @@ spend reaches it — no extra planning margin is subtracted or skipped (owner 20
 ledger fence stays at the owner's per-task cap, so a wake never dies before its first call on a
 nearly spent day. The next
 wake is ``last finish + interval``: the MODEL's choice (``set_next_wakeup(seconds)`` persists
-``consciousness_next_interval_sec``) or ``WAKE_DEFAULT_SEC``, clamped into the owner's
-[min, max]; a runner failure — or a wake the lane could not admit — doubles it up to max until a
-wake succeeds. A time the mind named (``set_next_wakeup(at)``, ``consciousness_clock``) makes it
-sooner while it lies strictly ahead, never below min nor above max after that finish (and turning
+``consciousness_next_interval_sec``) or ``WAKE_DEFAULT_SEC``, never below the owner's min nor above
+their max when they gave one (blank by default: how long to sleep is the mind's); a max given or
+lowered later reaches the sleep under way (``_shortened``). A runner failure — or a wake the lane
+could not admit — doubles it until a wake succeeds, and no wake that did not happen waits longer
+than ``WAKE_RETRY_MAX_SEC``. A time the mind named (``set_next_wakeup(at)``, ``consciousness_clock``) makes it
+sooner while it lies strictly ahead, within the same bounds after that finish (and turning
 consciousness on comes first at one still ahead); the settlement of a wake appointed after it was
 stored consumes it once that wake ends at or after it, deciding on the state its own write holds
 (``_next_delay``). The persisted own actor id and cause fence completion; a carrier handoff
@@ -64,6 +66,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 from ouroboros import own_time_seed
 from ouroboros.config import (
     WAKE_DEFAULT_SEC,
+    WAKE_RETRY_MAX_SEC,
     get_bg_wakeup_max_sec,
     get_bg_wakeup_min_sec,
     get_consciousness_autonomy,
@@ -225,7 +228,7 @@ class BackgroundConsciousness:
         self._seed_owed = own_time_seed.settle(self._drive_root)
 
     floor = property(lambda self: int(get_bg_wakeup_min_sec()))
-    ceiling = property(lambda self: int(get_bg_wakeup_max_sec()))
+    ceiling = property(lambda self: get_bg_wakeup_max_sec())  # the owner's longest wait; None: they gave none
     enabled = property(lambda self: self._enabled is True)
     next_wake_at = property(lambda self: self._next_wake_at)
 
@@ -247,27 +250,33 @@ class BackgroundConsciousness:
             log.debug("consciousness: runtime state unreadable", exc_info=True)
             return {}
 
-    def _interval(self, state: Optional[Dict[str, Any]] = None, bounds: Optional[Tuple[int, int]] = None) -> int:
+    def _interval(self, state: Optional[Dict[str, Any]] = None, bounds: Optional[Tuple[int, Optional[int]]] = None) -> int:
         """The model's chosen interval (``set_next_wakeup(seconds)``) or the default, clamped into ``bounds`` (MIN,
-        MAX; read from the settings when not given)."""
+        MAX or ``None``; read from the settings when not given)."""
         floor, ceiling = bounds or (self.floor, self.ceiling)
         try:
             chosen = int((self._read_state() if state is None else state).get(INTERVAL_STATE_KEY) or WAKE_DEFAULT_SEC)
         except (TypeError, ValueError):
             chosen = WAKE_DEFAULT_SEC
-        return max(floor, min(ceiling, chosen))
+        return max(floor, chosen if ceiling is None else min(ceiling, chosen))
 
-    def _next_delay(self, now: float, state: Dict[str, Any], bounds: Optional[Tuple[int, int]] = None,
-                    *, backoff: Optional[int] = None) -> float:
+    def _next_delay(self, now: float, state: Dict[str, Any], bounds: Optional[Tuple[int, Optional[int]]] = None,
+                    *, backoff: Optional[int] = None, refused: bool = False) -> float:
         """The one next-delay rule of a settlement and a refused admission: the rhythm (the chosen interval times
-        the failure backoff, up to MAX), or sooner while a named time (``set_next_wakeup(at)``) lies strictly
-        ahead of ``now``, never below MIN nor above MAX after it. A passed named time changes nothing here."""
+        the failure backoff), or sooner while a named time (``set_next_wakeup(at)``) lies strictly ahead of ``now``;
+        never below MIN, nor above my human's MAX, nor above WAKE_RETRY_MAX_SEC after a wake that did not happen
+        (a failure's backoff, or ``refused``). A passed named time changes nothing here."""
         floor, ceiling = bounds or (self.floor, self.ceiling)
-        delay = min(ceiling, self._interval(state, (floor, ceiling)) * (self._backoff if backoff is None else backoff))
+        factor = self._backoff if backoff is None else backoff
+        delay = self._interval(state, (floor, ceiling)) * factor
         target = target_ts(state.get(WAKE_TARGET_STATE_KEY))
         if target is not None and target > now:
-            delay = min(delay, max(floor, min(ceiling, target - now)))
-        return delay
+            delay = min(delay, target - now)
+        if ceiling is not None:
+            delay = min(delay, ceiling)
+        if refused or factor > 1:
+            delay = min(delay, WAKE_RETRY_MAX_SEC)
+        return max(floor, delay)
 
     def _archive_legacy_inbox(self) -> None:
         """One-time move of the retired observation inbox into the archive (never read)."""
@@ -307,7 +316,8 @@ class BackgroundConsciousness:
         """Offer one due check; ``stopping`` must be cheap and stay true after this generation ends."""
         from supervisor.queue import _queue_lock
 
-        if stopping() or self._stopped or self._enabled is False or self._settling or now < self._due_at():
+        if (stopping() or self._stopped or self._enabled is False or self._settling
+                or now < self._due_at() and self._shortened(now) is None):
             return
         switch, settled = self._switch_epoch, self._settlement_epoch
         if not _TICK_FLIGHT.take():
@@ -373,9 +383,16 @@ class BackgroundConsciousness:
                 return "disabled"
             if wake or self._settling:
                 return "wake_live"
-            if now < self._due_at():
+            due = self._shortened(now)
+            if due is not None:
+                self._next_wake_at = self._appointment_at = due
+            elif now < self._due_at():
                 return "not_due"
             settled = self._settlement_epoch
+        if due is not None:
+            _save_clock(lambda st: st.update({NEXT_WAKE_STATE_KEY: due, APPOINTMENT_STATE_KEY: due}),
+                        current=lambda: self._next_wake_at == self._appointment_at == due and (current is None or current()))
+            return "not_due"
         if now >= self._next_wake_at and self._settle_unreported_terminal(current=current):
             return "wake_live"
         if now < self._due_at():
@@ -490,6 +507,15 @@ class BackgroundConsciousness:
         if basis is None or basis[0] != self._next_wake_at or basis[1] == float(get_consciousness_daily_usd()):
             return self._next_wake_at
         return min(self._next_wake_at, max(basis[2], self._booted_at) + self.floor)
+
+    def _shortened(self, now: float) -> Optional[float]:
+        """The new appointment of a sleep that lies further ahead than the longest wait my human gives, else None: a
+        MAX set or lowered since reaches the sleep under way, counted from now. A wait a skip or a refused admission
+        chose (its attempt stands apart from the appointment) keeps its own time."""
+        ceiling = self.ceiling
+        if ceiling is None or self._next_wake_at != self._appointment_at or self._next_wake_at <= now + ceiling:
+            return None
+        return now + ceiling
 
     @staticmethod
     def _per_task_cap() -> float:
@@ -641,7 +667,7 @@ class BackgroundConsciousness:
                 return f"rejected:{why}"
             # A wake the lane could not admit (its admission raised; the lane logged it) backs off
             # like a failed wake. A closed door is retried quietly — the repo-writer gate at
-            # the floor, the owner's budget at the interval.
+            # the floor, the owner's budget at the interval, both within WAKE_RETRY_MAX_SEC.
             state = self._read_state()
             with self._lock:
                 if not current():
@@ -649,7 +675,7 @@ class BackgroundConsciousness:
                 self._last_wake_outcome = f"rejected:{why}"
                 if why == "admission_failed":
                     self._backoff = min(self._backoff * 2, 1024)
-                delay = self.floor if why == "repo_writer_gate_closed" else self._next_delay(now, state)
+                delay = self.floor if why == "repo_writer_gate_closed" else self._next_delay(now, state, refused=True)
                 self._next_wake_at = next_at = now + delay
             _save_clock(lambda st: st.__setitem__(NEXT_WAKE_STATE_KEY, next_at), current=current)
             self._record("consciousness_wake_rejected", reason=why, wake_reason=reason)
@@ -823,7 +849,7 @@ class BackgroundConsciousness:
                 nonlocal due
                 # Start keeps the attempt Off left, or an earlier named time, bounded by the last wake/boot/skip.
                 now = time.time()
-                due, named = max(self._next_wake_at, now), target_ts(st.get(WAKE_TARGET_STATE_KEY))
+                due, named = max(self._shortened(now) or self._next_wake_at, now), target_ts(st.get(WAKE_TARGET_STATE_KEY))
                 if isinstance(self._last_skip, dict):
                     st[LAST_SKIP_STATE_KEY] = self._last_skip  # also recover the basis when a skip's own save failed
                 if named is not None and named > now:

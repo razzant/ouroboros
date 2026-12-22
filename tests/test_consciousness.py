@@ -36,6 +36,7 @@ T0 = 1_800_000_000.0
 def _iso(ts):
     return clock_module._iso(ts)
 FLOOR, CEILING, DEFAULT = 900, 14400, 3300
+WEEK, RETRY = 7 * 86400, 4 * 3600
 AVAILABLE = {"status": "available", "limit_usd": 20.0, "settled_usd": 2.5, "accounted_usd": 2.5,
              "remaining_usd": 17.5, "resets_at": "", "unknown_unmetered": 0}
 
@@ -986,6 +987,39 @@ def test_finish_schedules_the_chosen_interval_clamped(clock, monkeypatch, interv
     assert snapshot["last_wake_at"].startswith("2027-")
 
 
+def test_a_chosen_week_stands_and_only_a_wake_that_did_not_happen_is_tried_again_within_four_hours(clock, monkeypatch):
+    """Owner 22.12.2026: the shipped four-hour ceiling is gone, so with no longest wait of my human's a week is a week.
+    A wake that failed or was refused is no sleep: it is tried again within four hours, whatever was chosen."""
+    monkeypatch.delenv("OUROBOROS_BG_WAKEUP_MAX")
+    monkeypatch.setattr(clock_module.time, "time", lambda: T0 + 5000)
+    clock.store[INTERVAL_STATE_KEY], now = WEEK, T0 + FLOOR + 1
+    for index, ok, delay in [(1, True, WEEK), (2, False, RETRY), (3, False, RETRY), (4, True, WEEK)]:
+        clock.receipt["task_id"] = f"wake000{index}"
+        _launched(clock, now=now)(clock.receipt["task_id"], ok)
+        now = clock.clock.next_wake_at
+        assert now == T0 + 5000 + delay
+    clock.receipt.update({"admitted": False, "task_id": "", "reason": "budget_exhausted"})
+    assert clock.clock.tick(now) == "rejected:budget_exhausted" and clock.clock.next_wake_at == now + RETRY
+
+
+def test_a_longest_wait_my_human_gives_reaches_the_sleep_under_way_once_and_no_skips_wait(clock, monkeypatch):
+    """A week under way when they give an hour: the next wake comes within an hour of that, saved with its appointment
+    and not moved again by each tick. A wait for the allowance is not a sleep and keeps the window's own time."""
+    alarm, now = clock.clock, T0 + 1000
+    alarm._next_wake_at = alarm._appointment_at = T0 + WEEK
+    monkeypatch.setenv("OUROBOROS_BG_WAKEUP_MAX", "")
+    assert alarm.tick(now) == "not_due" and alarm.next_wake_at == T0 + WEEK, "no longest wait: the week stands"
+    monkeypatch.setenv("OUROBOROS_BG_WAKEUP_MAX", "3600")
+    for later in (0, 1800, 3599):
+        assert alarm.tick(now + later) == "not_due" and alarm.next_wake_at == alarm._appointment_at == now + 3600
+    assert clock.store[NEXT_WAKE_STATE_KEY] == clock.store[clock_module.APPOINTMENT_STATE_KEY] == now + 3600
+    freed = now + 3600 + 20 * 3600
+    monkeypatch.setattr(clock_module, "allowance_window", lambda root, now=None, **_read: {
+        **AVAILABLE, "status": "exhausted", "remaining_usd": 0.0, "resets_at": _iso(freed)})
+    assert alarm.tick(now + 3600) == "skipped:allowance_exhausted" and alarm.next_wake_at == freed
+    assert alarm.tick(now + 3700) == "not_due" and alarm.next_wake_at == freed
+
+
 def test_events_during_a_wake_never_shorten_the_next_interval(clock, monkeypatch):
     """The old finish-while-pending pull (``floor if pending_reason``) is gone: a task or
     project event during a wake waits for the chosen interval as an observed fact."""
@@ -1523,6 +1557,18 @@ def test_start_after_a_long_off_period_never_announces_a_past_wake(clock, monkey
     assert "next wake at" in message
     assert clock.store[NEXT_WAKE_STATE_KEY] == expected
     assert clock.store[clock_module.APPOINTMENT_STATE_KEY] == expected
+
+
+def test_start_names_the_day_of_a_far_wake_and_keeps_within_a_longest_wait_given_while_it_was_off(clock, monkeypatch):
+    clock.clock.stop()
+    monkeypatch.setattr(clock_module.time, "time", lambda: T0 + 5000)
+    monkeypatch.setenv("OUROBOROS_BG_WAKEUP_MAX", "")
+    clock.clock._next_wake_at = clock.clock._appointment_at = T0 + WEEK
+    assert "next wake at Jan 22 " in clock.clock.start(), "a clock alone would name an hour of today"
+    clock.clock.stop()
+    monkeypatch.setenv("OUROBOROS_BG_WAKEUP_MAX", "3600")
+    clock.clock.start()
+    assert clock.clock.next_wake_at == clock.store[NEXT_WAKE_STATE_KEY] == T0 + 5000 + 3600
 
 
 @pytest.mark.parametrize("pause_state", ["paused", "pausing"])
