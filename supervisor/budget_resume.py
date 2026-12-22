@@ -30,14 +30,15 @@ _OBSERVATION_ONLY = ("resume_fence_id", "local_resume_blockers", "start_money_re
                      "verified_source_ref", "app_stop_basis", "app_stop_refusal")
 
 
-def _source_readable(result_root: pathlib.Path, task_id: str, ref: Any) -> bool:
+def _source_readable(result_root: pathlib.Path, task_id: str, ref: Any) -> Optional[bool]:
+    """The saved work read whole and verified: ``False`` damaged or gone, ``None`` it cannot be read now."""
     from ouroboros.artifacts import read_actor_source_bytes
 
     try:
         read_actor_source_bytes(result_root, task_id, ref)
         return True
-    except Exception:
-        return False
+    except Exception as exc:
+        return False if isinstance(exc, (FileNotFoundError, ValueError)) else None  # EvidenceCorrupt is a ValueError
 
 
 def observe_exact_resume(q, task, task_id, result_root, *, gaps):
@@ -247,10 +248,11 @@ def _resume_custody_refusal(result_root, task_id, row, external, owner_paused=Fa
                         and e[0] == pid and e[1] == row["source_ref"]), None)
         if matched is None:
             return {"ok": False, "error": "selection_authority_changed"}
-        if not matched[2]:
-            return {"ok": False, "error": "pause_source_unreadable", "action": "cancel_or_new_run"}
-    elif not _source_readable(result_root, task_id, row["source_ref"]):
-        return {"ok": False, "error": "pause_source_unreadable", "action": "cancel_or_new_run"}
+        readable = matched[2]
+    else:
+        readable = _source_readable(result_root, task_id, row["source_ref"])
+    if not readable:
+        return {"ok": False, "error": "pause_source_unreadable", "action": "retry_or_cancel" if readable is None else "cancel_or_new_run"}
     # Custody observed outside the queue lock by the caller, else read now.
     if not isinstance(external, dict):
         return {"ok": False, "error": "custody_observation_required"}

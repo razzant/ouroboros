@@ -3054,6 +3054,8 @@ def test_a_full_successor_the_engine_already_accepted_is_collected_without_anoth
     pytest.param("", "unchanged", id="identity-less-unchanged"),
     pytest.param("", "missing-record", id="identity-less-missing-git-record"),
     pytest.param("", "stop", id="identity-less-stop-during-git"),
+    pytest.param("", "stop-contention", id="identity-less-stop-under-launch-contention"),
+    pytest.param("", "stop-second-git", id="identity-less-stop-during-second-git"),
     pytest.param("", "pause", id="identity-less-pause-during-git"),
     pytest.param("", "resumed", id="identity-less-pause-and-resume-during-git"),
 ])
@@ -3063,10 +3065,11 @@ def test_mixed_wave_checks_the_original_live_start_as_well_as_the_selected_succe
     proves no admission, so that start is never re-sent there and only its accepted run is bound. An engine naming no
     store keeps the legacy same-key replay, which meets the live reader's check as the successor does: unchanged staged
     bytes send both, moved or unproved ones neither. A control received before the Git proof returns still fences
-    A's replay, even for a synchronous live reader that could miss a quick Pause/Resume in its drain."""
-    from threading import Lock
+    A's replay, even for a synchronous live reader that could miss a quick Pause/Resume in its drain. A Stop stays that
+    refusal when the launch admission is busy or when it arrives during the reread inside the send."""
+    from threading import Lock, get_ident
 
-    from ouroboros import owner_pause, review_custody, review_substrate
+    from ouroboros import owner_pause, review_custody, review_operation, review_substrate
     from ouroboros.cancel_intents import cancel_pending, request_cancel
     from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
     from ouroboros.tools.review_collection import continue_or_repair, resolve_reference
@@ -3122,27 +3125,44 @@ def test_mixed_wave_checks_the_original_live_start_as_well_as_the_selected_succe
     if replay == "missing-record":
         monkeypatch.setattr(review_substrate.ReviewCoordinator, "_rejoined_record_id", lambda *_args: "")
     blocked, prove = [], review_subject.require_live_index_reader
+    stops, proofs, stopped_on = {"stop", "stop-contention", "stop-second-git"}, [], []
 
     def control_during_proof(subject, body):
         prove(subject, body)
         if body != original["request"]:
             return
+        proofs.append(True)
+        if len(proofs) != (2 if replay == "stop-second-git" else 1):
+            return  # inject once, while still running every real Git proof
         with review_custody._ACTIVE_LOCK:
             [entry] = [e for e in review_custody._ACTIVE.values() if e.operation_id == original["operation_id"]]
         blocked.append(entry)
-        if replay == "stop":
+        if replay in stops:
             request_cancel(a.data, TASK, reason="Stop while the live reader checks Git", source="owner",
                            requested_by="owner", requested_stop_policy="immediate")
             assert cancel_pending(a.data, TASK, strict=True)
+            stopped_on.append(get_ident())
         else:
             owner_pause.install_fence(a.data, TASK, request_id="pause-while-checking-git")
             if replay == "resumed":
                 owner_pause.release_fence(a.data, TASK, reason="owner_resume")
                 assert not owner_pause.fence_closed(owner_pause.read_fence(a.data, TASK))
 
-    controlled = replay in {"stop", "pause", "resumed"}
+    controlled = replay in stops | {"pause", "resumed"}
     if controlled:
         monkeypatch.setattr(review_subject, "require_live_index_reader", control_during_proof)
+    if replay == "stop-contention":  # this replay's launch admission is busy once: its wait is what reads the Stop
+        # The other seat can already own the lock, so inject at acquisition, before validation.
+        acquire, busy = owner_pause.launch_lock, []
+
+        def busy_once(root_drive, root_task_id, *, wait=True):
+            if not wait and not busy and stopped_on == [get_ident()]:
+                busy.append(True)
+                raise owner_pause.LaunchBusy("contention")
+            return acquire(root_drive, root_task_id, wait=wait)
+
+        monkeypatch.setattr(owner_pause, "launch_lock", busy_once)
+        monkeypatch.setattr(review_operation, "_CONTROL_RECHECK_SEC", 0)
     exposed = True
     lookups.clear()
     try:
@@ -3151,9 +3171,18 @@ def test_mixed_wave_checks_the_original_live_start_as_well_as_the_selected_succe
             [entry] = blocked  # the real reread passed, and only this replay was delayed
             until(entry.event.is_set, timeout=20)
             assert [posted for _, posted in a.engine.posts].count(key) == 1, a.engine.posts
-            code = "review_replay_author_fenced" if replay == "stop" else REVIEW_START_LOOKUP_ONLY
+            if replay == "stop-contention":
+                assert busy == [True]
+            code = "review_replay_author_fenced" if replay in stops else REVIEW_START_LOOKUP_ONLY
             assert entry.actor.failure_code == code and entry.retry_state["pending_invocation_id"] == key
             assert delegate_custody.invocation_record(a.data, key)["state"] == "pending"
+            assert delegate_custody.invocation_record(a.data, key)["request"] == original["request"]
+            if replay in stops:  # a later collection may not replay it either
+                monkeypatch.setattr(review_subject, "require_live_index_reader", prove)
+                again = {}
+                _join(_change(a, again, review_reference=reference))
+                assert [posted for _, posted in a.engine.posts].count(key) == 1, a.engine.posts
+                assert "result" in again
             return
     finally:
         if replay == "pause":
@@ -3180,6 +3209,71 @@ def test_mixed_wave_checks_the_original_live_start_as_well_as_the_selected_succe
         assert final["state"] == "settled" and not gap, final
         return
     assert delegate_custody.invocation_record(a.data, key)["state"] == "pending"
+
+
+@pytest.mark.parametrize("boundary", ["before-handoff", "after-handoff"])
+def test_a_stop_of_the_deciding_author_before_a_successors_first_post_never_sends_it(stopped_wave, monkeypatch,
+                                                                                     boundary):
+    """Stopped before the local handoff, the chosen successor stays unsent. Stopped after that mark and before its
+    POST, nothing is POSTed either and the recorded handoff is kept."""
+    from ouroboros import review_custody, review_session_custody
+    from ouroboros.cancel_intents import request_cancel
+    from ouroboros.review_operation import current_review_operation
+    from ouroboros.tools.review_collection import continue_or_repair, resolve_reference
+    from tests.test_receptive_commit_review import TASK, until
+
+    a = stopped_wave
+    first = _wave(a)
+    reference, [offer] = first["review_reference"], first["continuable_seats"]
+    root, attempt, record = resolve_reference(a.ctx, reference)
+    continue_or_repair(a.ctx, root, attempt, record, _selected(offer))  # saved START, not sent
+    [decision] = _seat(a, reference["record_id"])["continuations"]
+    token = decision["invocation_id"]
+    start = delegate_custody.invocation_record(a.data, token)
+    assert start["handoff"] == "unsent" and len(a.engine.posts) == 1
+    seen = []
+
+    def stop():
+        author = getattr(current_review_operation(), "continuation_author", None)
+        with review_custody._ACTIVE_LOCK:
+            entries = [e for e in review_custody._ACTIVE.values() if e.operation_id == start["operation_id"]]
+        seen.append((getattr(author, "task_id", None),
+                     delegate_custody.invocation_record(a.data, token)["handoff"], entries))
+        request_cancel(a.data, TASK, reason="owner Stop", source="owner", requested_by="owner",
+                       requested_stop_policy="immediate")
+
+    if boundary == "before-handoff":
+        check = review_session_custody._check_review_send
+
+        def check_then_stop(*args, **kwargs):
+            check(*args, **kwargs)  # after the earlier author check and the last Git read
+            if not seen:
+                stop()
+
+        monkeypatch.setattr(review_session_custody, "_check_review_send", check_then_stop)
+    else:
+        emit = delegate_custody.emit
+
+        def emit_then_stop(drive_root, kind, payload, **kwargs):
+            written = emit(drive_root, kind, payload, **kwargs)
+            if kind == delegate_custody.START_HANDOFF and payload.get("invocation_id") == token:
+                stop()
+            return written
+
+        monkeypatch.setattr(delegate_custody, "emit", emit_then_stop)
+    _call(a, review_reference=reference)
+    until(lambda: seen, timeout=20)
+    [(author, at_stop, [entry])] = seen  # the Stop met this successor's own send, under its deciding author
+    assert (author, at_stop) == (a.ctx.task_id, "unsent" if boundary == "before-handoff" else "entered")
+    until(entry.event.is_set, timeout=20)
+    assert token not in [key for _body, key in a.engine.posts] and len(a.engine.posts) == 1, a.engine.posts
+    assert entry.actor.failure_code == "review_continuation_author_fenced"
+    kept = delegate_custody.invocation_record(a.data, token)
+    assert (kept["state"], kept["handoff"], kept["request"]) == ("pending", at_stop, start["request"])
+    again = {}
+    _join(_change(a, again, review_reference=reference))
+    assert len(a.engine.posts) == 1, a.engine.posts
+    assert "result" in again
 
 
 @pytest.mark.parametrize("when", ["offer", "start"])

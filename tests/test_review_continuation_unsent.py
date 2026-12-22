@@ -890,10 +890,10 @@ def test_claimed_review_continuation_prices_only_this_calls_create(stopped_wave,
     if outcome == "stopped_before_create":
         admit = owner_pause.admitted_again
 
-        def stop_at_create(*, create=False):
+        def stop_at_create(*, create=False, **gates):
             if create:
                 raise StartHeld("task_stopped")  # exact control-failure boundary, after issue and its local save
-            return admit(create=create)
+            return admit(create=create, **gates)
 
         monkeypatch.setattr(owner_pause, "admitted_again", stop_at_create)
     elif outcome == "already_consumed":

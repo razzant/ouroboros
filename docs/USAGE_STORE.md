@@ -35,6 +35,10 @@ builds publish their chosen header; lifespan boot calls explicit
 `body_sha` and the repair CLI grant no journal authority. Boot checks existing
 child headers through the custody directory walk, without SQL on compatible
 children or creating absent stores; incompatible WAL leaves before lazy access.
+A whole walk is marked in `state/migrations.json` with the root's lock tier and
+the archive unpacker's text. Where this runtime may share WAL it is not repeated
+while both are the same; any other runtime walks at every start
+(`prepare_children_once`).
 Export, switch and retier leave DELETE (`prepare_handoff`); a new tier is
 published only after conversion under the former protocol.
 Ordinary opens keep the WAL/rollback boundary: local PERSIST on rollback, WAL

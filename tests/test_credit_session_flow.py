@@ -1072,6 +1072,7 @@ def test_fresh_review_measures_the_window_after_its_grant_read(engine, monkeypat
     ("checkpoint", "window-shorter"), ("stamp-lock", "pause-resume"), ("stamp-lock", "window-ended"),
     ("stamp", "stop"), ("stamp", "window-ended"), ("after-stamp", "window-shorter"),
     ("after-stamp", "stop"), ("after-stamp", "window-ended"), ("after-stamp", "pause-resume"),
+    ("egress-read", "window-shorter"), ("egress-read", "window-ended"),
 ])
 def test_fresh_credit_review_still_meets_late_controls(engine, monkeypatch, interrupt, site):
     from ouroboros import claudexor_credit_dispatch
@@ -1121,6 +1122,17 @@ def test_fresh_credit_review_still_meets_late_controls(engine, monkeypatch, inte
     invocation = replace(_review_invocation(threaded=site != "money"), retry_state={}, dispatch_stamp=stamp,
                          pending_invocation_checkpoint=checkpoint)
     monkeypatch.setattr(claudexor_credit_dispatch, "require_paid_dispatch", check)
+    if site == "egress-read":
+        from ouroboros import review_session_custody
+
+        read = review_session_custody.require_review_start_current
+
+        def read_then_age(*args, **kwargs):
+            read(*args, **kwargs)
+            if "continuing" in kwargs:
+                advance()
+
+        monkeypatch.setattr(review_session_custody, "require_review_start_current", read_then_age)
     with (_scope(engine, invocation.task_id), review_episode("t-root"),
           review_first_start_window(30.0, 100.0, lambda: clock[0])):
         with pytest.raises(ReviewRouteUnavailable) as error:
@@ -1133,7 +1145,8 @@ def test_fresh_credit_review_still_meets_late_controls(engine, monkeypatch, inte
     assert at_gate == [29] and not engine.posts and not engine.lookups and not invocation.retry_state
     # A refusal before mutation never spends a wave. An already written stamp
     # survives the refusal rather than retracting a sibling's possible dispatch.
-    assert stamp.fired is (site == "after-stamp") and waves() == int(site == "after-stamp")
+    stamped = site in {"after-stamp", "egress-read"}
+    assert stamp.fired is stamped and waves() == int(stamped)
     assert _worker_exception_operation_state(error.value, invocation.retry_state) == "not_dispatched"
 
     if site == "stamp" and interrupt == "window-ended":
