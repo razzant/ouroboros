@@ -161,6 +161,8 @@ def _visible_row(message: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def _summary_projection(value: Any) -> Any:
+    """A unit's rows as its source text holds them. An image is a typed block and stands as its caption; one without a
+    caption forms no unit. A string is text whatever it mentions: a page that embeds ``data:image/`` folds like any."""
     if isinstance(value, Mapping):
         kind = str(value.get("type") or "").strip().lower()
         if kind in {"image", "image_url"}:
@@ -184,8 +186,6 @@ def _summary_projection(value: Any) -> Any:
         return [_summary_projection(item) for item in value]
     if isinstance(value, bytes):
         raise _UnsafeVisual("opaque byte content has no safe textual descriptor")
-    if isinstance(value, str) and "data:image/" in value.lower():
-        raise _UnsafeVisual("embedded image data has no safe textual descriptor")
     return value
 
 
