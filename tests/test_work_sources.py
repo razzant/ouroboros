@@ -143,9 +143,11 @@ def test_exact_reply_to_main_project_answer_uses_its_author_not_the_host_notice(
 
 STEP = "Halfway: the parser keeps both forms."
 # A step as the message bus records it now, and as an import keeps it from an older log (test_reply_progress_source.py).
-NARRATED = {"type": "send_message", "is_progress": True, "direction": "out", "role": "assistant",
+NARRATED = {"type": "send_message", "is_progress": True, "direction": "out", "role": "assistant", "narration": True,
             "system_type": "model_narration", "format": "markdown", "text": STEP, "content": STEP}
 IMPORTED = {"type": "send_message", "content": STEP}
+# Ordinary words of a work as the chat stream records them (message_ingress._chat_record).
+SAID = {"direction": "out", "narration": False, "text": STEP}
 CHILD = "child survey (mapper) of atlas"
 
 
@@ -198,14 +200,27 @@ def test_a_reply_to_a_public_step_gives_the_words_and_author_the_lead_reads(tmp_
 @pytest.mark.parametrize(("home", "bound", "stream", "fields"), [
     ("own", "", "progress", {**NARRATED, "role": "system", "system_type": "host_progress"}),
     ("own", "", "progress", {**IMPORTED, "role": "system"}),
+    ("own", "", "progress", {**NARRATED, "system_type": "", "narration": False}),
     ("own", "", "progress", {"type": "task_checkpoint", "system_type": "task_checkpoint", "text": STEP, "content": STEP}),
+    ("own", "", "progress", {**NARRATED, "reasoning": True}),
+    ("own", "", "progress", {**NARRATED, "text": "", "content": ""}),
+    ("own", "", "progress", {**NARRATED, "text": "\u200b", "content": "\u200b"}),
+    ("own", "", "progress", {**NARRATED, "text": "💬 ", "content": "💬 "}),
     ("hidden", "", "progress", NARRATED),
     ("hidden", "other", "progress", NARRATED),
     ("other", "", "progress", NARRATED),
-    ("hidden", "own", "chat", {"direction": "out", "role": "assistant", "text": STEP}),
+    ("hidden", "", "chat", SAID),
+    ("hidden", "other", "chat", SAID),
     ("hidden", "own", "chat", NARRATED),
-], ids=["host-line", "imported-host-line", "checkpoint", "hidden-without-a-project", "hidden-in-another-project",
-        "step-of-another-project", "hidden-chat-row", "hidden-chat-with-progress-flag"])
+    ("hidden", "own", "chat", {**SAID, "direction": "system", "role": "system"}),
+    ("hidden", "own", "chat", {"direction": "system", "type": "task_summary", "text": STEP}),
+    ("hidden", "own", "chat", {**SAID, "presence_provenance": {"place_id": "club"}}),
+    ("hidden", "own", "chat", {**SAID, "type": "quiz",
+                               "quiz": {"quiz_id": QUIZ, "question": STEP, "options": ["Keep", "Drop"]}}),
+], ids=["host-line", "imported-host-line", "recorded-host-voice", "checkpoint", "display-only-reasoning", "blank-step",
+        "zero-width-step", "bare-prefix-step", "hidden-without-a-project", "hidden-in-another-project",
+        "step-of-another-project", "hidden-message-without-a-project", "hidden-message-in-another-project",
+        "hidden-chat-with-progress-flag", "hidden-host-row", "hidden-summary", "hidden-place-row", "hidden-card"])
 def test_a_reply_opens_neither_a_host_line_nor_a_step_its_room_does_not_show(tmp_path, home, bound, stream, fields):
     from ouroboros.projects_registry import bind_task_to_project
 
@@ -216,7 +231,7 @@ def test_a_reply_opens_neither_a_host_line_nor_a_step_its_room_does_not_show(tmp
         bind_task_to_project(tmp_path, "survey", projects[bound]["id"], rooms[bound], origin={"absent": "system"})
     task = _send(tmp_path, _row(tmp_path, 2, "Go on from this step", chat=rooms["own"], reply_to=_reply(row)))
     ctx = _ctx(tmp_path, task, project=projects["own"]["id"])
-    request = work_sources.open_work_sources(task, ctx=ctx, reads=["conversation"]).request
+    request = work_sources.open_work_sources(task, ctx=ctx, reads=["conversation", "decisions"]).request
     assert request["work"]["reply_to"] is None and {"kind": "reply", "code": "not_found"} in request["gaps"]
     assert STEP not in json.dumps(request)
 
@@ -238,6 +253,111 @@ def test_a_later_message_to_a_moved_work_links_the_step_its_project_shows(tmp_pa
     assert correction["reply_to"], view.request["gaps"]
     target = view.read_source(correction["reply_to"])
     assert (target["text"], target["author"]) == (STEP, LINEAGE_UNREAD_AUTHOR)
+
+
+@pytest.mark.parametrize(("lineage", "bound", "author"), [
+    ({}, "survey", "Ouroboros (task survey)"),
+    ({"delegation_role": "subagent", "parent_task_id": "atlas", "root_task_id": "atlas", "subagent_role": "mapper"},
+     "atlas", CHILD),
+], ids=["own-work", "its-child"])
+def test_words_of_a_work_that_had_no_room_yet_are_read_only_where_its_project_shows_them(tmp_path, lineage, bound, author):
+    from ouroboros.projects_registry import bind_task_to_project
+    from supervisor import message_bus
+
+    own, other = (create_project(tmp_path, name, settings={}) for name in ("own", "other"))
+    said, loose = (message_bus.log_chat("out", HIDDEN_CHAT_ID, 0, text, ts=_stamp(stamp), task_id=task, drive_root=tmp_path,
+                                        message_meta={**meta, "narration": False}, require_write=True)
+                   for stamp, text, task, meta in ((1, STEP, "survey", lineage), (2, "Words no room shows", "loose", {})))
+    bind_task_to_project(tmp_path, bound, own["id"], own["chat_id"], origin={"absent": "system"})
+
+    def opened(stamp, room, project, reads=("conversation",), **fields):
+        task = _send(tmp_path, _row(tmp_path, stamp, "Go on from this", chat=room, **fields))
+        return work_sources.open_work_sources(task, ctx=_ctx(tmp_path, task, project=project), reads=reads)
+
+    row, = opened(3, own["chat_id"], own["id"]).request["conversation"]["rows"]
+    assert (row["text"], row["author"]) == (STEP, author)
+    view = opened(4, own["chat_id"], own["id"], reply_to=_reply(said))
+    assert view.request["work"]["reply_to"], view.request["gaps"]
+    linked = next(row for row in view.request["conversation"]["rows"] if row["ref"] == view.request["work"]["reply_to"])
+    for read in (linked, view.read_source(linked["ref"])):
+        assert (read["text"], read["author"]) == (STEP, author)
+    assert "out_of_page" not in linked
+    for stamp, room, project, reads, code in (
+            (5, 1, "", ("conversation",), "not_found"),
+            (6, other["chat_id"], other["id"], ("conversation",), "not_found"),
+            (7, own["chat_id"], own["id"], ("decisions",), "not_permitted")):
+        request = opened(stamp, room, project, reads, reply_to=_reply(said)).request
+        assert request["work"]["reply_to"] is None and {"kind": "reply", "code": code} in request["gaps"]
+        assert STEP not in json.dumps(request) and loose["text"] not in json.dumps(request)
+
+
+@pytest.mark.parametrize(("fields", "stream", "hidden"), [
+    (SAID, "chat", False), (NARRATED, "progress", False), (SAID, "chat", True), (NARRATED, "progress", True),
+], ids=["chat", "progress", "hidden-message-bound-later", "hidden-step-bound-later"])
+def test_a_whole_reply_accepted_while_history_was_unreadable_is_read_at_its_exact_address(
+        tmp_path, monkeypatch, fields, stream, hidden):
+    from ouroboros.chat_references import ingress_reply, reply_target, stored_reply
+    from ouroboros.projects_registry import bind_task_to_project
+
+    def unreadable(*_args, **_kwargs):
+        raise OSError("history is busy")
+
+    project = create_project(tmp_path, "survey-room", settings={})
+    chat = project["chat_id"]
+    address = _reply(_step(tmp_path, 1, fields, chat=HIDDEN_CHAT_ID if hidden else chat, stream=stream))["address"]
+    with monkeypatch.context() as outage:
+        outage.setattr(dialogue_store, "rows_by_identity", unreadable)
+        reply = stored_reply(ingress_reply(tmp_path, {"reply_to": address}, route_work=True))
+    assert reply == {"address": address, "unresolved": True}
+    if hidden:
+        bind_task_to_project(tmp_path, "survey", project["id"], chat, origin={"absent": "system"})
+    task = _send(tmp_path, _row(tmp_path, 2, "Go on from this", chat=chat, reply_to=reply))
+    ctx = _ctx(tmp_path, task, project=project["id"])
+    view = work_sources.open_work_sources(task, ctx=ctx, reads=["conversation"])
+    work, gaps = view.request["work"], view.request["gaps"]
+    assert work["reply_to"], gaps
+    assert view.read_source(work["reply_to"])["text"] == reply_target(tmp_path, {"address": address})["text"] == STEP
+    assert work["reply_excerpt"] is None and all(gap["kind"] != "reply" for gap in gaps)
+    closed = work_sources.open_work_sources(task, ctx=ctx, reads=["decisions"]).request
+    assert closed["work"]["reply_to"] is None and {"kind": "reply", "code": "not_permitted"} in closed["gaps"]
+    assert STEP not in json.dumps(closed)
+
+
+@pytest.mark.parametrize("case", ["other-bytes", "another-project", "hidden-step", "selected-passage", "work-card"])
+def test_an_unresolved_reply_is_never_replaced_by_its_saved_words(tmp_path, case):
+    own, other = (create_project(tmp_path, name, settings={}) for name in ("own", "other"))
+    home = {"another-project": other["chat_id"], "hidden-step": HIDDEN_CHAT_ID}.get(case, own["chat_id"])
+    address = _reply(_step(tmp_path, 1, NARRATED, chat=home))["address"]
+    address = {"other-bytes": address.partition("#")[0] + "#" + "0" * 12, "work-card": "task:survey"}.get(case, address)
+    forged = "Words saved beside the address"
+    reply = {"address": address, "unresolved": True, "snippet": forged,
+             **({"excerpt": {"text": "Halfway", "start_utf16": 0}} if case == "selected-passage" else {})}
+    task = _send(tmp_path, _row(tmp_path, 2, "Go on from this", chat=own["chat_id"], reply_to=reply))
+    request = work_sources.open_work_sources(task, ctx=_ctx(tmp_path, task, project=own["id"]),
+                                             reads=["conversation", "decisions"]).request
+    assert request["work"]["reply_to"] is None and request["work"]["reply_excerpt"] is None
+    assert {"kind": "reply", "code": "not_found"} in request["gaps"]
+    assert STEP not in json.dumps(request) and forged not in json.dumps(request)
+
+
+def test_an_unresolved_reply_keeps_the_snapshot_it_was_opened_with(tmp_path):
+    later = {"chat_id": 1, "direction": "out", "ts": _stamp(5), "source": "web", "text": STEP, "client_message_id": "msg-1-5"}
+    address = format_address(row_address(later))
+    _row(tmp_path, 1, "This is what I mean", reply_to={"address": address, "unresolved": True})
+
+    def opened(stamp):
+        task = _send(tmp_path, _row(tmp_path, stamp, "Go ahead"))
+        view = work_sources.open_work_sources(task, ctx=_ctx(tmp_path, task), reads=["conversation"])
+        return view, next(row for row in view.request["conversation"]["rows"] if row["text"] == "This is what I mean")
+
+    view, entry = opened(2)
+    assert _reply(_row(tmp_path, 5, STEP, direction="out"))["address"] == address
+    page = view.read_source(entry["ref"])
+    assert page["refs"] == [] and page["gaps"] == [{"kind": "reply", "code": "not_found", "ref": entry["ref"]}]
+    assert STEP not in json.dumps((page, view.request))
+    view, entry = opened(6)
+    target, = view.read_source(entry["ref"])["refs"]
+    assert view.read_source(target)["text"] == STEP
 
 
 @pytest.mark.parametrize("stamps", [(32, 21, 33), (23, 23, 23)], ids=["out-of-time-order", "equal-times"])

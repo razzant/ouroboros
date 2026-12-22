@@ -75,8 +75,9 @@ def _chat(row) -> int | None:
     return int(value) if isinstance(value, str) and value.isdecimal() else None
 
 
-def _shareable(row: dict) -> bool:
-    chat = _chat(row)
+def _shareable(row: dict, room: int = 0) -> bool:
+    # The hidden partition is no room: the reader's ``room`` judges a message or step kept there, never a card.
+    chat = room if _chat(row) == HIDDEN_CHAT_ID and not _is_decision(row) else _chat(row)
     return bool(chat is not None and chat > 0 and binding_origin_allowed(chat, row)
                 and not host_written_card(row.get("quiz")) and not row.get("secret_request"))
 
@@ -138,8 +139,8 @@ def _opening_words(row: dict, living: dict) -> str:
 
 
 def _dialogue_text(row: dict, root: Path) -> str:
-    """Only authored chat words. Card terms, outcomes and displayed labels use the decisions scope."""
-    if (not _shareable(row) or _is_decision(row) or is_card_input_row(row)
+    """Only authored chat words of a visible row. Card terms, outcomes and displayed labels use the decisions scope."""
+    if (_is_decision(row) or is_card_input_row(row)
             or any(row.get(key) for key in ("is_progress", "relay", "text_placeholder", "host_fact"))):
         return ""
     if row.get("direction") == "in" and quotable_owner_row(row, root):
@@ -155,9 +156,7 @@ def _opening(root: Path, ref: dict) -> dialogue_store.Row | None:
     if not (owner_message_ref_is_valid(ref) and ref.get("row_sha256") and ref.get("ts")):
         return None
     entry = owner_message_entry(root, ref, require_imported=False)
-    if entry and _shareable(entry.row) and quotable_owner_row(entry.row, root):
-        return entry
-    return None
+    return entry if entry and _shareable(entry.row) and quotable_owner_row(entry.row, root) else None
 
 
 def _question_terms(row: dict) -> tuple[str, list[str], list[str]]:
@@ -260,17 +259,17 @@ class _WorkSources:
         return {**deepcopy(value), "ref": ref, "text": text[start:end],
                 "complete": end == len(text), "next": end if end < len(text) else None}
 
-    def _visible(self, row: dict, chat: int, *, step: bool = False) -> bool:
-        # A step stored in the hidden partition has no room of its own: membership below finds the one that shows it.
-        if not chat or not _shareable({**row, "chat_id": chat} if step and _chat(row) == HIDDEN_CHAT_ID else row):
+    def _visible(self, row: dict, chat: int) -> bool:
+        if not chat or not _shareable(row, chat):
             return False
         if chat == _chat(row) == 1 and not any(row.get(key) for key in ("task_id", "root_task_id", "parent_task_id")):
             return True
         return bool(visible_source_reply(self.root, None, chat, row=row, visibility=self._visibility))
 
     def _resolve_link(self, reply: dict) -> tuple[dict, int, bool] | None:
-        address = reply.get("address")
-        if not isinstance(address, str) or not address.startswith("row:") or reply.get("unresolved"):
+        # A whole Reply saved while history was unreadable keeps only its address; a passage is never saved that way.
+        address = _text(reply.get("address"))
+        if not address.startswith("row:") or (reply.get("unresolved") and reply.get("excerpt")):
             return None
         row, facts = resolve_history_row(self.root, address)
         digest = _text(reply.get("row_sha256"))
@@ -280,15 +279,15 @@ class _WorkSources:
         in_chat = facts["source"] == "chat"
         return (row, seq, in_chat) if seq < (self.upper if in_chat else self.progress_upper) else None
 
-    def _reply_room(self, message: dict, target: dict, *, main_answer: bool = False, step: bool = False) -> int | None:
+    def _reply_room(self, message: dict, target: dict, *, main_answer: bool = False) -> int | None:
         # Only an independently admitted correction may borrow its current Project's
         # visibility for this exact hop. A target's own Reply earns no such scope.
         if main_answer:
             return 1 if self.source_room == 1 else None
-        if self.source_room and self._visible(target, self.source_room, step=step):
+        if self.source_room and self._visible(target, self.source_room):
             return self.source_room
         room = self._correction_rooms.get(source_row_id(message)) if self._correction_rooms else None
-        return room if room is not None and self._visible(target, room, step=step) else None
+        return room if room is not None and self._visible(target, room) else None
 
     def _reply(self, message: dict, owner: str | None = None) -> tuple[dict | None, str | None]:
         """The exact target of a Reply and its recorded selection; ``owner``: the later message's ref its gaps name."""
@@ -303,10 +302,7 @@ class _WorkSources:
             if (resolved := self._resolve_link(ref)) is not None:
                 row, seq, in_chat = resolved
                 main_answer = _main_project_reply(row) if in_chat else ""
-                # A public step, by its stream, kind and role: never a private draft, a host line or a checkpoint.
-                step = ((not in_chat or row.get("is_progress")) and row.get("type") in {None, "", "send_message"}
-                        and reply_role(row, progress=not in_chat) == "assistant")
-                room = self._reply_room(message, row, main_answer=bool(main_answer), step=step and not in_chat)
+                room = self._reply_room(message, row, main_answer=bool(main_answer))
             if room is not None:
                 if _is_decision(row):
                     if "decisions" not in self.reads:
@@ -322,8 +318,12 @@ class _WorkSources:
                     if in_chat and (text := main_answer or _dialogue_text(row, self.root)):
                         return (self._row(row, text, chars=_OPENING_CHARS, author="Ouroboros" if main_answer else ""),
                                 self._reply_excerpt(ref, row))
-                    if step and (author := reply_target(self.root, {"address": ref["address"], "row_sha256": source_row_id(row)})["author"]):
-                        text = _legacy_progress_text(row) or excerpt_source_text(row)
+                    # A public step is the model's recorded speech: no host line, checkpoint or display-only reasoning.
+                    step = (not in_chat and row.get("type") in {None, "", "send_message"} and not row.get("reasoning")
+                            and row.get("narration") is not False and reply_role(row, progress=True) == "assistant")
+                    text = (_legacy_progress_text(row) or excerpt_source_text(row)) if step else ""
+                    if text.removeprefix("💬").replace("\u200b", "").strip() and (author := reply_target(
+                            self.root, {"address": ref["address"], "row_sha256": source_row_id(row)})["author"]):
                         return self._row(row, text, chars=_OPENING_CHARS, author=author), None
                 else:
                     self._gap("reply", "not_permitted", owner)
@@ -541,7 +541,7 @@ class _WorkSources:
         rows = []
         for entry in reversed(batch):
             row = entry.row
-            if not _shareable(row) or not admits(row):
+            if not _shareable(row, self.source_room) or not admits(row):
                 continue
             if _is_decision(row):
                 # A question alone is not an owner's decision. On an answer look up its terms even
