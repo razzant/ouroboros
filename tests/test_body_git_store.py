@@ -504,7 +504,7 @@ def test_a_half_written_pack_goes_once_nobody_has_touched_it_for_an_hour(world, 
 
     def an_hour_later(repo, *args, **kw):
         if "gc" in args:
-            os.utime(last, (1700000000, 1700000000))
+            os.utime(last, (time.time() - 3700, time.time() - 3700))  # not two weeks: Git would take it itself
         return run(repo, *args, **kw)
 
     world.crowd()
