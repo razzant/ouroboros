@@ -167,7 +167,7 @@ def _intake_facts(ctx: Any, admission: Any, event: Any, continuing: int) -> tupl
     turn_id = presence_turn_task_id(admission.binding_id, event.source_event_id)
     identity = presence_event_identity(admission.binding_id, event)
     # Looked for before the row: a turn that writes it and ends during that read would otherwise be found nowhere.
-    execution = ctx.presence_turns.find(turn_id, identity)
+    execution = ctx.presence_turns.join(turn_id, identity)
     # A settled turn answers from its durable row without queueing behind its conversation.
     result = heard_replay(root, turn_id, identity, continuing)
     # One strict read of the event's own row: a new event has none, so no replay, retry link or custody to walk.
@@ -177,7 +177,7 @@ def _intake_facts(ctx: Any, admission: Any, event: Any, continuing: int) -> tupl
     if result is not None:
         return turn_id, identity, result, None, False
     # And again after it: an execution reserved meanwhile has no row yet.
-    execution = execution or ctx.presence_turns.find(turn_id, identity)
+    execution = execution or ctx.presence_turns.join(turn_id, identity)
     if stored and execution is None:
         # Saved work the queue keeps (a moved turn's park, Resume or restart return), or that no read yet
         # confirms: answered from that custody before any intake, reservation, admission or author.

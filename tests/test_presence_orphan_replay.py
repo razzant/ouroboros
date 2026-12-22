@@ -506,19 +506,24 @@ def test_host_retry_of_a_live_turn_joins_it_instead_of_refusing(tmp_path):
         assert release.wait(60)
 
     agents.append(_answering_agent(calls, "Real answer", tmp_path, during=hold))
-    real_start_or_dispatch = ctx.presence_turns.start_or_dispatch  # the Host dispatches to the lane carrier (1A)
+    turns = ctx.presence_turns
+    start_or_dispatch, join = turns.start_or_dispatch, turns.join  # the Host dispatches to the lane carrier (1A)
 
     async def scenario():
-        second_joined = asyncio.Event()
+        second_joined, loop = asyncio.Event(), asyncio.get_running_loop()
 
-        def recording(turn_id, **kwargs):
-            outcome = real_start_or_dispatch(turn_id, **kwargs)
+        def starting(turn_id, **kwargs):
+            outcome = start_or_dispatch(turn_id, **kwargs)
             joins.append(outcome[1])
-            if len(joins) == 2:
-                second_joined.set()
             return outcome
 
-        ctx.presence_turns.start_or_dispatch = recording
+        def joining(turn_id, identity):
+            if (execution := join(turn_id, identity)) is not None:
+                joins.append(False)
+                loop.call_soon_threadsafe(second_joined.set)
+            return execution
+
+        turns.start_or_dispatch, turns.join = starting, joining
 
         async def json_body():
             return _host_body(binding_id)

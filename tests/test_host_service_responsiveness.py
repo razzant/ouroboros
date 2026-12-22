@@ -179,14 +179,7 @@ def test_retries_join_turns_whose_waiters_were_cancelled_even_at_full_budget(tmp
     # A retry joins only while its turn is live, and this runner leaves no durable row for a late
     # retry to replay. The turns are released once both retries have joined, never after a fixed
     # sleep a loaded runner's preparation reads outlast (a late retry would run its event again).
-    outcomes, start_or_dispatch = [], ctx.presence_turns.start_or_dispatch
-
-    def recording(turn_id, **kwargs):
-        outcome = start_or_dispatch(turn_id, **kwargs)
-        outcomes.append((turn_id, *outcome))
-        return outcome
-
-    monkeypatch.setattr(ctx.presence_turns, "start_or_dispatch", recording)
+    outcomes = _recorded_turns(monkeypatch, ctx.presence_turns)
 
     async def scenario():
         # One conversation: e-0 executes, e-1..e-4 queue behind it; five turns fill the budget.
@@ -226,6 +219,25 @@ def test_retries_join_turns_whose_waiters_were_cancelled_even_at_full_budget(tmp
     asyncio.run(scenario())
     assert sorted(calls) == [f"e-{index}" for index in range(5)], "every event ran exactly once"
     assert ctx.presence_turns.live() == [] and not any(ctx._inflight.values())
+
+
+def _recorded_turns(monkeypatch, registry) -> list[tuple]:
+    """``(turn id, execution, started)`` of every start, refusal and join in ``registry``, as each happens."""
+    outcomes, start_or_dispatch, join = [], registry.start_or_dispatch, registry.join
+
+    def starting(turn_id, **kwargs):
+        outcome = start_or_dispatch(turn_id, **kwargs)
+        outcomes.append((turn_id, *outcome))
+        return outcome
+
+    def joining(turn_id, identity):
+        if (execution := join(turn_id, identity)) is not None:
+            outcomes.append((turn_id, execution, False))
+        return execution
+
+    monkeypatch.setattr(registry, "start_or_dispatch", starting)
+    monkeypatch.setattr(registry, "join", joining)
+    return outcomes
 
 
 def _direct_message(tmp_path, runner, *facts):
@@ -426,14 +438,7 @@ def test_two_wakes_held_in_their_money_question_hold_no_hearing_outbox_join_or_s
         return await bounded_wake(context, operation)
 
     monkeypatch.setattr(host_service, "_bounded_wake", offering)
-    outcomes, start_or_dispatch = [], ctx.presence_turns.start_or_dispatch
-
-    def recording(turn_id, **kwargs):
-        outcome = start_or_dispatch(turn_id, **kwargs)
-        outcomes.append((turn_id, *outcome))
-        return outcome
-
-    monkeypatch.setattr(ctx.presence_turns, "start_or_dispatch", recording)
+    outcomes = _recorded_turns(monkeypatch, ctx.presence_turns)
     quiet = {**_event("quiet", "room-3"), "thread_id": "", "facts": ["any_message"]}  # no wake, no follow-up
 
     def held():  # both money questions still wait in their ledger read, each on a wake permit

@@ -121,8 +121,12 @@ class PresenceTurnExecutions:
         with self._lock:
             return list(self._live)
 
-    def find(self, turn_id: str, identity: str = "") -> PresenceTurnExecution | None:
-        """The live turn, to join as it is: its futures answer even when it ends right after this look."""
+    def find(self, turn_id: str) -> PresenceTurnExecution | None:
+        with self._lock:
+            return self._live.get(turn_id)
+
+    def join(self, turn_id: str, identity: str) -> PresenceTurnExecution | None:
+        """The live turn of this event, None when there is none; its futures answer even when it ends next."""
         with self._lock:
             return self._same_event(turn_id, identity)
 

@@ -30,9 +30,9 @@ HOW THE WAITS ARE BUILT (event-gated, never a timed race):
   without starting a focus;
 * e00's HTTP client DISCONNECTS while its turn is at the model and a
   transport-style retry of the SAME event follows (the 13th request). The hook
-  records all 13 at the Host's turn registry before probing:
-  ``PresenceTurnExecutions.start_or_dispatch``, which since #2654 admits a Host
-  turn's body to a conversation-lane carrier (the gate wait runs there);
+  records all 13 at the Host's turn registry before probing: ``join`` for the
+  retry and ``PresenceTurnExecutions.start_or_dispatch``, which since #2654 admits
+  a Host turn's body to a conversation-lane carrier (the gate wait runs there);
   authentication alone precedes the place preparation and cannot prove a wait;
 * the slow authentication is the same hook: it reports every
   ``HostServiceContext.authenticate_token_payload`` to the test's loopback
@@ -200,22 +200,24 @@ if _GATE:
 
     def _patch_turns(module):
         executions = getattr(module, "PresenceTurnExecutions", None)
-        # The Host's /presence/turn admits through start_or_dispatch (the body runs in a
-        # conversation-lane carrier, #2654); start_or_join keeps the in-process form.
-        for seam in ("start_or_dispatch", "start_or_join"):
+        # The Host's /presence/turn joins a live turn through join and admits through start_or_dispatch
+        # (the body runs in a conversation-lane carrier, #2654); start_or_join keeps the in-process form.
+        for seam in ("join", "start_or_dispatch", "start_or_join"):
             original = getattr(executions, seam, None)
             if original is None:
                 continue
 
-            def recorded(self, turn_id, _original=original, _seam=seam, **kwargs):
-                result = _original(self, turn_id, **kwargs)
+            def recorded(self, turn_id, *args, _original=original, _seam=seam, **kwargs):
+                result = _original(self, turn_id, *args, **kwargs)
+                if result is None:
+                    return None  # nothing to join: the request goes on to its own start
                 log_path = os.environ.get("S33_TURN_LOG", "").strip()
                 if log_path:
                     import json
                     try:
                         with open(log_path, "a", encoding="utf-8") as fh:
                             fh.write(json.dumps({"pid": os.getpid(), "turn_id": turn_id, "seam": _seam,
-                                                 "accepted": result[0] is not None}) + "\n")
+                                                 "accepted": _seam == "join" or result[0] is not None}) + "\n")
                     except OSError:
                         pass
                 return result
@@ -915,7 +917,9 @@ def test_presence_resilience_fixture_seams_still_exist():
     # The turn log counts the Host's admissions where the Host makes them: a seam that still
     # exists but is no longer called would leave the scenario's turn log silently empty.
     places = (REPO_ROOT / "ouroboros" / "gateway" / "host_service_places.py").read_text(encoding="utf-8")
-    assert "ctx.presence_turns.start_or_dispatch" in places, "the Host's turn registry seam moved: re-aim S33_TURN_LOG"
+    for seam in ("join", "start_or_dispatch"):
+        assert callable(getattr(PresenceTurnExecutions, seam)) and f"ctx.presence_turns.{seam}" in places, (
+            "the Host's turn registry seam moved: re-aim S33_TURN_LOG")
     run = "0123abcd"
     body = _event_body(_Transport("t", "a", "b"), _event_id(run, "e00"), "room", "hello")
     quoted = f"{_FOCUS_MESSAGE_PREFIX}[S33-EVENT:{_event_id(run, 'e01')}]"
