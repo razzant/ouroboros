@@ -22,6 +22,7 @@ import * as settledCard from '../modules/settled_card.js';
 import { summarizeChatLiveEvent } from '../modules/log_events.js';
 import { clock } from '../modules/work_status.js';
 import { ElementStub, installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
+import { socketListeners } from './helpers/socket_listeners.js';
 import { projection, room, work } from './work_fixture.js';
 
 // The folded row a sequence of observations produces, with no DOM in the way.
@@ -82,11 +83,10 @@ function fixture(history = [], detail = { active_direct_turns: [] }, chatId = 1,
             ? { profile_scope: PREVIEW_SCOPE, messages: history, window: { complete: true } }
             : detail };
     }, dom);
-    const handlers = new Map();
+    const handlers = socketListeners();
     let generation = 0;
     const instance = createChatInstance({
-        ws: { on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); },
-            isConnected: () => true, send() {} },
+        ws: { on: handlers.on, isConnected: () => true, send() {} },
         state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 },
         updateUnreadBadge() {}, chatId, idPrefix: 'chat', mountEl: env.mount,
         stateSnapshots: { begin: () => ({ generation: ++generation, requestedAt: Date.now() }), gate() { return Promise.resolve(this.begin()); },
@@ -2745,6 +2745,7 @@ test('a reconnect keeps the count a minimum through a held read and a missed cal
         let open;
         dom.historyGate = new Promise(resolve => { open = resolve; });
         f.emit('close', {});
+        assert.equal(f.card().querySelector('[data-live-phase]').textContent, 'Activity unconfirmed', 'the room heard its socket close');
         f.emit('open', { previouslyConnected: true });
         await new Promise(setImmediate);
         assert.match(f.meta(), /≥2 tool calls/, 'the frames of the gap may hold calls');

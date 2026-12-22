@@ -11,6 +11,7 @@ import { bootPhase, startFailureCause, startingStatus, supervisorReady } from '.
 import { createRoomRetirement, roomSocket } from '../modules/room_retire.js';
 import { emptyWorkState, roomStatusView } from '../modules/work_status.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
+import { socketListeners } from './helpers/socket_listeners.js';
 import { projection, room, work } from './work_fixture.js';
 
 test('the room says Starting… only where it would say Online', () => {
@@ -74,11 +75,11 @@ function mountChat({ asPanel = false, chatId = asPanel ? 7 : 1, latest = null, c
     const env = installDom(async (url) => ({ ok: true, json: async () =>
         String(url).startsWith('/api/chat/history') ? { messages: [], window: { complete: true } }
             : { active_chat_activities: [], active_chat_activities_complete: true } }));
-    const handlers = new Map();
+    const handlers = socketListeners();
     let generation = 0;
     let isConnected = connected;
     const instance = createChatInstance({
-        ws: ws || { on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); },
+        ws: ws || { on: handlers.on,
             isConnected: () => isConnected, send() {} },
         state: { activePage: 'chat', projectChatIds: new Set(asPanel ? [chatId] : []), unreadCount: 0 },
         updateUnreadBadge() {},

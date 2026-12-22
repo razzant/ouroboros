@@ -9,6 +9,7 @@ import { emptyWorkState, roomStatusView, workRowView } from '../modules/work_sta
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { ElementStub, TextStub } from './chat_dom_fixture.js';
+import { socketListeners } from './helpers/socket_listeners.js';
 import { projection, room, work } from './work_fixture.js';
 
 // A chip as the page has it: the shared status mark first, its words one text node beside it.
@@ -195,8 +196,8 @@ async function childQueueHydration({ unconfirmed = false } = {}) {
         return { ok: true, json: async () => url.startsWith('/api/chat/history')
             ? { messages: [] } : { active_direct_turns: [] } };
     });
-    const handlers = new Map();
-    const ws = { on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); },
+    const handlers = socketListeners();
+    const ws = { on: handlers.on,
         isConnected: () => connected, send() {} };
     let instance;
     try {
