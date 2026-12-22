@@ -478,6 +478,21 @@ def _known_sign_in_places(actions: list) -> None:
                                              f"{service}; offer the place the host's sign-in answer names.")
 
 
+def _known_mcp_servers(actions: list) -> None:
+    """An MCP server's place names a server saved in Extensions → MCP servers, one switched off or with invalid
+    settings included, as the saved settings hold it: nothing is configured, listed or contacted for this check."""
+    from ouroboros.config import get_mcp_servers
+    from ouroboros.link_actions import mcp_server_place
+    from ouroboros.mcp_client import raw_server_id
+
+    wanted = [server for server in (mcp_server_place(action.get("place")) for action in actions) if server]
+    saved = {raw_server_id(entry) for entry in get_mcp_servers()} if wanted else set()
+    for server in wanted:
+        if server not in saved:
+            raise LinkActionsValidationError("SEND_LINKS_ARG_ERROR", f"no MCP server {server} is saved in Extensions → "
+                                             "MCP servers; use the id its tools' mcp_<server>__<tool> names carry.")
+
+
 def _send_links(
     ctx: ToolContext,
     links: list | None = None,
@@ -490,6 +505,7 @@ def _send_links(
     try:
         actions = validate_link_actions(links)
         _known_sign_in_places(actions)
+        _known_mcp_servers(actions)
     except LinkActionsValidationError as exc:
         # Validation rejects the whole batch before delivery. The adapter keeps
         # URL policy denials distinct from bad arguments, including TOO_MANY;

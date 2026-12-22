@@ -527,13 +527,12 @@ def reconcile_review_jobs(root: pathlib.Path) -> None:
 
 
 def mcp_startup() -> None:
-    from ouroboros.config import load_settings
     from ouroboros.mcp_client import get_manager, configuration_changed
 
     get_manager().become_lister()
     # Read the saved document when the step runs, never the early boot snapshot,
     # and without waiting for a Save: one that changes MCP applies its own event.
-    configuration_changed(load_settings(), reason="startup")
+    configuration_changed(reason="startup")
 
 
 def hold_interrupted_reset(root: pathlib.Path, document: BootDocument) -> bool:
