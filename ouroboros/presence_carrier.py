@@ -482,6 +482,7 @@ def handle_presence_turn_settled(evt: dict[str, Any], ctx: Any) -> None:
     # handoff does not lend this frame its waiter, row, or intake.
     if stale and not owes_park:
         return
+    # Answered after Q, though it can wait: a waiter answered first could resend at once and meet the row of its old turn.
     registry, execution = _find_execution(turn_id, carrier_id)
     if execution is not None and registry is not None:
         error_payload = evt.get("error")
