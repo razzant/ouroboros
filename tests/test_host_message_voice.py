@@ -1241,7 +1241,7 @@ HOST_ROW_CLASSES = {
     "host_progress": ("card_row", 2),  # a task's own host progress: merge receipts + the body's delegated-run feed (delegate_feed.publisher)
     "initialization_notice": ("not_started", 1),
     "low_start_notice": ("runtime_state", 1),  # once per Low episode of memory-lowered starts (owner A, 07.11; was 1B)
-    "managed_update_notice": ("runtime_state", 3),  # boot stash, repo-writer hold, and the Resume-after-restart admission notice (budget_resume, getattr-resolved)
+    "managed_update_notice": ("runtime_state", 2),  # boot stash and repo-writer hold; a refused Resume answers its own door
     "model_capability_notice": ("runtime_state", 1),
     "owner_pause_notice": ("card_row", 1),
     "project_completion_summary": ("main_lifecycle", 1),
