@@ -446,6 +446,16 @@ def is_connection_refusal_episode(
     return low_kind in ("auth_error", "quota_exhausted")
 
 
+def names_the_key(status: Any, code: str, error_kind: str = "", words: str = "") -> bool:
+    """Whether a refusal types a cause in the key, its money or the connection itself: a person's news once.
+
+    A bare 403 or 404 refuses one request (a banned model, no eligible endpoint, a filter), and its error class is
+    read off that status alone. Its episode is current state and clears on the next accepted call; a row stays."""
+    return (status not in (403, 404) or str(code or "").strip().lower() in (
+                _KEY_AUTH_CODES | API_KEY_WAIT_REASONS | BILLING_CREDIT_CODES | {_OPENROUTER_KEY_LIMIT})
+            or error_kind == "quota_exhausted" or ANTHROPIC_BYOK_LOW_CREDIT_PHRASE in str(words or "").lower())
+
+
 def _read_store(drive_root: Any, *, bypass_memo: bool = False) -> Dict[str, Any]:
     path = _health_path(drive_root)
     key = str(path.resolve(strict=False))
