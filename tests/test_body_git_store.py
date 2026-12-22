@@ -123,7 +123,7 @@ def test_an_object_nobody_can_bring_keeps_the_mark_and_waits_for_new_packs(world
 
     assert world.pass_() == "failed" and world.marked()
     assert len(world.packs()) <= 3, "collected all the same: the mark tells Git what may be missing"
-    assert world.row()["errors"][0].startswith("1 objects in use are missing") and not world.due()
+    assert world.row()["errors"][0].startswith("1 objects are missing") and not world.due()
     assert world.url not in json.dumps(world.row())  # a remote's address may carry a credential
     left, pack = world.packs(), world.body / ".git" / "objects" / "pack"
     world.one_more_pack("one came")
@@ -157,6 +157,29 @@ def test_a_broken_commit_nothing_refers_to_does_not_hold_the_mark(world):
     broken = f"tree {'1' * 40}\nauthor t <t@example.invalid> 1 +0000\ncommitter t <t@example.invalid> 1 +0000\n\nx\n"
     git(world.body, "hash-object", "-t", "commit", "-w", "--stdin", "--literally", data=broken)
     assert world.pass_() == "done" and not world.marked() and world.reads(named, "named")
+
+
+def test_a_remote_that_gave_no_answer_keeps_its_promise_for_what_nothing_refers_to(world):
+    """Offline for a moment is not "I do not have it": a task may name that commit tomorrow, and an explicit fetch would
+    then bring nothing more."""
+    idle = world.foreign("idle")
+    world.filtered(idle)
+    away = world.server.rename(world.server.with_name("away.git"))
+    assert world.pass_() == "failed" and world.marked() and not world.due()
+    away.rename(world.server)
+    git(world.body, "update-ref", "refs/remotes/task/idle", idle)
+    world.one_more_pack("the store lives on")
+    assert world.due() and world.pass_() == "done" and not world.marked() and world.reads(idle, "idle")
+
+
+def test_an_absent_remote_is_not_asked_for_every_half(world, tmp_path, monkeypatch):
+    from supervisor import update_source
+
+    fetch, asked = update_source._git_network_bounded, []
+    monkeypatch.setattr(update_source, "_git_network_bounded", lambda args, **kw: asked.append(args[-1]) or fetch(args, **kw))
+    absent, names = (tmp_path / "gone.git").as_uri(), [f"{n:040x}" for n in range(1, 9)]
+    assert body_git_store._ask(world.body, names, [(absent, "--no-filter"), (world.url, "--no-filter")]) is False
+    assert asked.count(absent) == 1 and asked.count(world.url) == 15
 
 
 def test_each_of_two_remotes_brings_what_only_it_holds(world, tmp_path):
@@ -216,8 +239,11 @@ def test_each_key_that_alone_makes_git_fetch_is_a_mark(world, mark):
             config.write('[remote "x"]\n\tpromisor\n')
     else:
         git(world.body, "config", key, value)
+    named = world.foreign("named")  # brought without its file: what a mark leaves out, whichever key made it
+    world.filtered(f"{named}:refs/remotes/x/named")
+    git(world.body, "config", "--local", "--remove-section", f"remote.{world.url}")
     assert world.marked() and world.due() and world.pass_() == "done" and not world.marked() and not world.due()
-    assert git(world.body, "config", "remote.x.url").stdout.strip() == world.url
+    assert world.reads(named, "named") and git(world.body, "config", "remote.x.url").stdout.strip() == world.url
 
 
 def test_loose_objects_crowd_a_store_too_and_a_kept_pack_does_not(world):
@@ -245,6 +271,18 @@ def test_a_crowded_store_is_collected_past_an_abandoned_maintenance_lock(world):
     assert world.pass_() == "done" and len(world.packs()) <= 2 and not world.due()
     git(world.body, "cat-file", "-e", made[0])  # young and referred to by nothing: Git keeps it for its two weeks
     assert git(world.body, "rev-parse", "HEAD").stdout == git(world.server, "rev-parse", "main").stdout
+
+
+def test_an_abandoned_lock_on_one_ref_is_named_and_does_not_stop_the_collection(world):
+    """A command killed inside a ref update leaves one. Git before 2.53 locks every ref with a reflog first and gives up."""
+    git(world.body, "branch", "kept")
+    lock = world.body / ".git" / "refs" / "heads" / "kept.lock"
+    lock.touch()
+    for n in range(body_git_store.PACKS + 1):
+        world.one_more_pack(f"object {n}\n")
+    assert world.pass_() == "done" and len(world.packs()) <= 2 and not world.due() and lock.exists()
+    assert all("kept.lock" in said for said in world.row()["errors"])
+    git(world.body, "rev-parse", "kept", "HEAD")
 
 
 def test_what_a_killed_repack_left_goes_and_a_running_ones_files_stay(world):
