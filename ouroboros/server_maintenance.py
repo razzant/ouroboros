@@ -249,7 +249,7 @@ def _run_terminal_duty(drive_root: pathlib.Path, step: str, latch: Any,
             from ouroboros.delegate_custody_reconcile import delegate_wait_custody, retire_registrations
 
             def look():  # the carriers before the live set, as the reconcile reads them: a task handed off between is seen
-                protected = delegate_wait_custody(drive_root)[0]
+                protected = delegate_wait_custody(drive_root)[0] if _serving_generation(stop_event) else ()
                 return (_live_task_ids(), protected) if _serving_generation(stop_event) else None
 
             retire_registrations(drive_root, look)

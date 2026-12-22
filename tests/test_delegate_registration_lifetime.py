@@ -328,7 +328,7 @@ class ManyFolders(Gateway):
         return f"{ROOT}-{project_id.rpartition('-')[2]}"
 
 
-def finished(root, gateway, n, **fields):
+def finished(root, gateway, n, *, ended=True, **fields):
     """An ended task whose settled run still owns the registration of a folder of its own."""
     folder, task = f'{ROOT}-{n}', fields.pop('task_id', f'done-{n}')
     assert custody.record_start_requested(root, task_id=task, project_id=f'project-{n}', invocation_id=f'inv-{n}',
@@ -336,7 +336,8 @@ def finished(root, gateway, n, **fields):
     row = seed(root, task_id=task, run_id=f'run-{n}', project=f'project-{n}', invocation_id=f'inv-{n}',
                registration_root=folder, **fields)
     result(root, task)
-    settle(root, gateway, row)
+    if ended:
+        settle(root, gateway, row)
 
 
 def test_no_settlement_finish_or_restart_walks_the_installations_registrations(tmp_path, monkeypatch):
@@ -353,9 +354,10 @@ def test_no_settlement_finish_or_restart_walks_the_installations_registrations(t
     asked.clear()
     custody.reconcile_orphaned_runs(tmp_path, set(), gateway_factory=lambda: gateway, attach_remote=False)
     assert asked == [] and gateway.removed == []
-    finished(tmp_path, gateway, 3, task_id='worker')
+    finished(tmp_path, gateway, 3, task_id='worker', ended=False)  # its run is still open: the finish settles it
     asked.clear()
     custody.reconcile_task_runs(tmp_path, 'worker', gateway_factory=lambda: gateway)
+    assert custody.replay(tmp_path)['run-3'].settled
     assert asked == [] and gateway.removed == []  # its own is continuable too, so it waits for the duty with the rest
     retire_registrations(tmp_path, lambda: (set(), ()), gateway_factory=lambda: gateway)
     assert sorted(gateway.removed) == ['project-0', 'project-1', 'project-2', 'project-3']
