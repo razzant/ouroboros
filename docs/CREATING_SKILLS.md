@@ -376,6 +376,7 @@ capability a later version adds is absent from an older context, never a stub.
 | `providers.register(kind, impl)` | Registers the client provider this contribution declares (`provides` equal to `kind`, `runtime: client`) and returns its unregister. Any other kind throws. |
 | `notice(text)` | One line in the page, prefixed with the skill's name. |
 | `draft.insert(text)` | Puts words into the visible room's draft at the caret, never sends; answers false when there is no draft. |
+| `style(path)` | Puts a stylesheet of the skill's own `ui/` folder on the page until the module is disposed; `path` is relative to the module, as an import's. Resolves once it applies, rejects when it cannot load, throws for a file outside the folder. |
 | `theme.dark`, `theme.reducedMotion` | The painted theme and the motion preference, read when asked. |
 | `origin.secure`, `origin.loopback` | The page is a secure context; it is served from this computer. |
 
@@ -394,7 +395,8 @@ owner chose that cannot run is reported with its reason; the host never picks
 another one in its place.
 
 There is no composer, feed or other page DOM in the context: placements are
-the way into those. A module that cannot be imported, throws or rejects in
+the way into those, and `style` the way to change how the page looks (the
+bundled `templates` skill has the recipe). A module that cannot be imported, throws or rejects in
 `mount`, does not start within the host's module bound
 (`WIDGET_REQUEST_TIMEOUT_MS`, `web/modules/widget_job.js`) or registers a
 provider it does not declare is off for that page: its providers are

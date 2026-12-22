@@ -2442,8 +2442,8 @@ least) only while a room shows it on a visible page; a source that fails says
 "—" with the reason and is asked again later, less often. "+N", the narrowest
 capsule, lists what folds; with no room even for it (a phone's row, which Ouroboros's picture
 leads), each chip is listed in "+" under its skill's name. A skill's trusted page module works
-only through its small context (its provider, a notice, words into the draft)
-and never draws into the composer or the feed. A module that fails is off for
+only through its small context (its provider, a notice, words into the draft,
+its own stylesheet) and never draws into the composer or the feed. A module that fails is off for
 this page and the rest of the page keeps working. One ordinary notice names it
 once and leaves by itself; the module stands as a case: a row on the card that
 starts Extensions › Skills and an entry on Ouroboros's card in Settings, each

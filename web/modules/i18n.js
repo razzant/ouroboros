@@ -77,7 +77,7 @@ export const USER_CONTENT = [
 // ---------------------------------------------------------------------------
 
 const state = {
-    language: '', english: true, revision: 0, entries: Object.create(null), scopes: [],
+    language: '', english: true, plain: true, revision: 0, entries: Object.create(null), scopes: [],
     plural: null, pluralMap: null, profile: null, stats: null, languages: [], payload: null,
     values: new Set(), scopedSources: new Set(),
 };
@@ -106,7 +106,8 @@ export function englishTag(tag) {
 }
 
 export function currentLanguage() { return state.language; }
-export function isEnglish() { return state.english; }
+/** English with nothing pinned: every seam says its source. With an owner's pins English is a dictionary of those alone. */
+export function isEnglish() { return state.plain; }
 export function dictionaryRevision() { return state.revision; }
 export function languageProfile() { return state.profile; }
 export function languageStats() { return state.stats; }
@@ -369,7 +370,7 @@ const staleCatalog = (entry, english) => entry?.provenance === 'generated' && ty
 
 /** A catalog sentence by stable code. `missing` may distinguish a miss from a pin equal to `english`. */
 export function tr(code, english = '', missing = english, { passive = false } = {}) {
-    if (state.english) return english;
+    if (state.plain) return english;
     const entry = state.entries[CODE_PREFIX + code];
     const text = entryText(entry);
     // A generated entry remembers the English it translated; a reworded source is a stale
@@ -387,7 +388,7 @@ export function catalogChrome(render) {
     const text = render((code, english) => {
         source = english;
         const value = tr(code, english, null);
-        if (!state.english && value !== null) catalog = code;
+        if (!state.plain && value !== null) catalog = code;
         return value ?? english;
     });
     return { source, text, catalog };
@@ -405,7 +406,7 @@ export function catalogChrome(render) {
  */
 export function tx(text, sharedCode = '', { passive = false } = {}) {
     const source = keyText(text);
-    if (!source || state.english) return source;
+    if (!source || state.plain) return source;
     let code = sharedCode ? state.entries[CODE_PREFIX + sharedCode] : undefined;
     if (code && !PINNED[code.provenance] && keyText(code.source) !== source) code = undefined;
     const found = textForKeys(code, state.entries[source]);
@@ -427,7 +428,7 @@ function fill(template, params) {
  *  under this key (a phone's sentence where this template is keyed) is a stale miss, as in `tr`. */
 export function fmt(key, params = {}, template = key, { passive = false } = {}) {
     let chosen = template;
-    if (!state.english) {
+    if (!state.plain) {
         const entry = state.entries[key];
         const text = entryText(entry, params.n);
         const english = typeof entry?.source === 'string' ? entry.source
@@ -442,7 +443,7 @@ export function fmt(key, params = {}, template = key, { passive = false } = {}) 
 
 /** Exact, passive host sentence lookup. A miss can lock the whole notice to English. */
 export function sentence(english, { code, scope, n } = {}) {
-    if (state.english) return english;
+    if (state.plain) return english;
     const core = keyText(english);
     const entry = state.entries[code ? CODE_PREFIX + code : core];
     // A stable code selects the catalog; CSS scopes apply to text keys only.
@@ -451,7 +452,7 @@ export function sentence(english, { code, scope, n } = {}) {
     const scoped = staleCatalog(scopedEntry, english) ? null : entryText(scopedEntry);
     if (typeof scoped === 'string') return unsigned(scoped, english) || null;
     const text = staleCatalog(entry, english) ? null : entryText(entry, n, { storedOnly: true });
-    return text ? unsigned(text, english) : null;
+    return text ? unsigned(text, english) : state.english ? english : null;  // English is its own words
 }
 
 /** `fmt` written into an element, marked so the overlay leaves the rendered result alone. */
@@ -576,14 +577,14 @@ export function chromeTextSource(el) {
 
 /** Resolve a mounted label and report the catalog miss. Text keys include the sign; catalog words gain it. */
 export function catalogLabel(el, code, source, sign = '') {
-    if (state.english) return source + sign;
+    if (state.plain) return source + sign;
     const words = tr(code, source, null);
     const catalog = words === null ? null : { text: words + sign, provenance: state.entries[CODE_PREFIX + code].provenance };
     return lookupRenderedString(source + sign, el, state.entries, '', catalog).text;
 }
 
 function chromeOverride(source, el, code) {
-    if (state.english || !source) return undefined;
+    if (state.plain || !source) return undefined;
     const entry = code && state.entries[CODE_PREFIX + code];
     const result = lookupRenderedString(source, el, state.entries, '', staleCatalog(entry, source) ? null : entry);
     return result.found ? result.text : undefined;
@@ -892,6 +893,7 @@ export function applyPayload(payload) {
     state.english = typeof data.english === 'boolean' ? data.english : englishTag(state.language);
     state.revision = Number(data.revision) || 0;
     state.entries = withEarlierDoorLabels(Object.assign(Object.create(null), data.entries && typeof data.entries === 'object' ? data.entries : {}));
+    state.plain = state.english && !Object.keys(state.entries).length;
     Object.assign(state, collectScopes(state.entries));
     // Every translated text the memory holds: a producer that already read its label through
     // `tr` may sit where the overlay walks, and what it wrote is a translation, not a new key.
@@ -907,7 +909,7 @@ export function applyPayload(payload) {
     }
     const stored = data.plural_select;
     state.pluralMap = !state.english && stored && typeof stored === 'object' && stored.map && typeof stored.map === 'object' ? stored : null;
-    state.plural = state.english ? null : makePluralRules(state.language);
+    state.plural = state.plain ? null : makePluralRules(state.language || 'en');
     state.profile = data.profile && typeof data.profile === 'object' ? data.profile : null;
     state.stats = data.stats && typeof data.stats === 'object' ? data.stats : null;
     state.languages = Array.isArray(data.languages) ? data.languages : [];
@@ -920,7 +922,7 @@ export function applyPayload(payload) {
         // Private mode / blocked storage: the gateway is the SSOT anyway.
     }
     if (typeof document === 'undefined' || !document.body) return state;
-    if (state.english) {
+    if (state.plain) {
         if (translator) {
             translator.disconnect();
             translator.restore(document.body);
@@ -931,7 +933,7 @@ export function applyPayload(payload) {
         translator = translator || createTranslator();
         translator.applyTo(document.body);
         translator.observe(document.body);
-        document.documentElement.lang = state.language;
+        document.documentElement.lang = state.english ? 'en' : state.language;
         if (state.profile?.direction === 'rtl') document.documentElement.dir = 'rtl';
         else document.documentElement.removeAttribute('dir');
     }
@@ -946,13 +948,13 @@ export function applyPayload(payload) {
 /** Chrome put under <body> and measured at once (a menu placed against its row): the overlay translates it now, as its own,
  *  not at the next frame. A `returning` control also takes back what an English switch missed while it was out. */
 export function translateNow(root, { returning = false } = {}) {
-    if (!state.english && translator && root) translator.applyTo(root);
+    if (!state.plain && translator && root) translator.applyTo(root);
     else if (returning && translator && root) translator.restore(root);
 }
 
 /** Recheck a small mounted control whose scope can change without a mutation the overlay observes. */
 export function refreshScopedChrome(root, attr) {
-    if (!state.scopedSources.size || state.english || !translator || !root) return;
+    if (!state.scopedSources.size || !translator || !root) return;
     const catalog = attr ? null : root.__ouroCodeText;
     const source = attr ? chromeAttributeSource(root, attr) : catalog?.english ?? chromeTextSource(root);
     if (!state.scopedSources.has(keyText(source))) return;

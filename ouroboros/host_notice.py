@@ -487,13 +487,14 @@ def line_parts(row: Mapping[str, Any], lang: Optional[str] = None, *, drive_root
     parts = [] if lines else notice.get("parts") or ([notice] if notice.get("template") else [])
     english_text = " ".join(_english_part(part) for part in parts) if parts else text
     from ouroboros import i18n_memory as memory
-    from ouroboros.ui_language import is_english, normalize_language_tag
+    from ouroboros.ui_language import is_english, words_tag
 
-    tag = normalize_language_tag(memory.current_language() if lang is None else lang) or ""
-    if not tag or is_english(tag):
-        return english_text, step_text
+    tag = words_tag(memory.current_language() if lang is None else lang)
+    english = is_english(tag)
     root = memory._drive_root(drive_root)
-    doc = memory.cached_memory(root, tag) or {}
+    doc = tag and memory.cached_memory(root, tag) or {}
+    if english and not doc:
+        return english_text, step_text
     entries = doc.get("entries", {})
     missing = {}
 
@@ -509,6 +510,8 @@ def line_parts(row: Mapping[str, Any], lang: Optional[str] = None, *, drive_root
         entry = entries.get(key)
         if memory.translates(entry, source) and (value := memory.entry_text(entry, doc, n)):
             return value
+        if english:
+            return source
         if record_misses and offer:
             missing[key] = source
         return None
