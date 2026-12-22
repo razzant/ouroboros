@@ -1497,7 +1497,7 @@ preference when it opens and on every reconnect; there is no file watcher.
 - **Task summaries outrank Details.** Activity: `--type-body`; collapsed rows:
   `--type-meta`/`--text-secondary`; expanded: `--type-body`/`--text-primary`.
   Details never exceed summary size; inline labels stay semibold at row size.
-  Task-attributed uncommitted work: one short fact; exact paths and HEAD in Details.
+  Task-attributed uncommitted work: one short fact on the card; exact paths and HEAD in Details. Main's finished row leaves it here.
   Failed scans say unknown; zero adds no line. Done stays Done; no adoption/publication claim.
   What an evolution cleanup moved takes the same shape: one short fact on the card; the repository, stash,
   branch and restore command in its Details row, which stands alone only where no card
