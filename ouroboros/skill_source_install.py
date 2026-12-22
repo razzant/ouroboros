@@ -771,6 +771,7 @@ def start_review(drive_root: pathlib.Path, name: str, *, repo_dir: Optional[path
     from ouroboros.reviewer_slot_config import compose_review_panel
     from ouroboros.marketplace.install import _MarketplaceReviewCtx
     from ouroboros.model_wait import TaskModelWait, current_model_wait, operation_wait_scope
+    from ouroboros.deadline_utils import task_wall_origin
     from ouroboros.config import REPO_DIR
     from ouroboros.skill_lifecycle_queue import start_review_delivery
     import copy
@@ -794,10 +795,21 @@ def start_review(drive_root: pathlib.Path, name: str, *, repo_dir: Optional[path
     review_wait = None
     if ctx is not None and parent is not None:
         task = {key: value for key, value in parent.task.items()
-                if not str(key).startswith("_") or key in {"_attempt", "_presence_turn"}}
-        task = copy.deepcopy({**task, "metadata": review_ctx.task_metadata})
+                if not str(key).startswith("_") or key in {"_attempt", "_presence_turn", "_execution_owner"}}
+        # A bounded task's execution clock goes on (#4917): its spent time, read at one instant, rides the frame's
+        # fresh origin at that instant. On the wall clock that origin stands where the author's recorded start and
+        # its own clock place it (``task_wall_origin``), never at a later wall reading: the review still ends when
+        # its task does, however long the Mac slept.
+        stamp = time.monotonic()
+        spent = {} if parent.execution_window_remaining() is None else {
+            "_execution_consumed_sec": parent.executed_seconds(now=stamp)}
+        task = copy.deepcopy({**task, "metadata": review_ctx.task_metadata, **spent})
         review_wait = TaskModelWait(task=task, drive_root=parent.drive_root,
                                    event_queue=parent.event_queue, worker_slot_held=False)
+        if spent:
+            review_wait.started_monotonic = stamp
+            if (origin := task_wall_origin(parent)) is not None:
+                review_wait.started_wall = origin + stamp - parent.started_monotonic
         review_wait.canonical_root = parent.canonical_root
         review_wait.author_detached = True
         review_wait.overrides.update(copy.deepcopy(parent.overrides))

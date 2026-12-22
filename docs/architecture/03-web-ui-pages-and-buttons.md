@@ -212,6 +212,8 @@ Connect (`harness_login_cards.js`) handles `credential_profile_required`/`add_na
 
 `harness_maintenance.js` owns observations, key/body, receipts; `model_chooser.js`/`model_program.js` project them (chooser/setup); reads don't wake; a labelled owner press can. Install rechecks current absence before sending; refused reads keep their words (Check again per row; whole list once); no task replays (§6). **Restart Claudexor** (`claudexor_restart.js`) replaces the engine only after owner confirmation of ending runs; header keeps it.
 
+`settings_controls.js` keeps an engine's interval write across navigation (CLIENT_CONTRACT §13). `silent_period.js` derives live controls from session limits and pending changes. `remote_sessions.js` orders replies, marks stale deadlines on disconnect and binds gestures to the shown choices (DESIGN §5).
+
 #### Available subagents and the review pool
 
 **Agents** (`subagents_settings.js`) edits the shared task/review roster (`OUROBOROS_SUBAGENTS`, max `MAX_CONFIGURED_SUBAGENTS`; DESIGN §6–7). Setup saves on Finish. In Settings, switches and marks save immediately; forms use Save. Each change uses one checked `writeEntry` transaction. Rows show `subagent_handle`, not `subagent_id`; twin engines require both marked Reviewer or either `minted_from`.

@@ -24,12 +24,14 @@ _CLAUDEXOR_MAX_SECONDS = 604_800
 
 class MaxSecondsBound(NamedTuple):
     """One decided ``maxSeconds``: the seconds, HOW they were decided
-    (``delegate_registration_policy.CAP_BASIS_*``), or the typed refusal."""
+    (``delegate_registration_policy.CAP_BASIS_*``), or the typed refusal. ``until``: the epoch second the earlier of
+    the deadline as written and the finite lifetime as measured ends, before any rounding (``None``: neither)."""
 
     seconds: int
     basis: str
     refusal_code: str = ""
     refusal_detail: str = ""
+    until: Optional[float] = None
 
 
 def bounded_max_seconds(ctx: Any, requested: Optional[int], *, handoff_reserve: int = 0) -> MaxSecondsBound:
@@ -48,7 +50,7 @@ def bounded_max_seconds(ctx: Any, requested: Optional[int], *, handoff_reserve: 
     this narrows the body, never gives the host another second of authority.
     """
     from ouroboros.config import resolve_task_execution_timeout_sec
-    from ouroboros.deadline_utils import deadline_remaining_sec, has_deadline
+    from ouroboros.deadline_utils import deadline_remaining_sec, execution_window_bounds, has_deadline, parse_deadline_ts
     from ouroboros.delegate_registration_policy import (
         CAP_BASIS_DEADLINE_DERIVED, CAP_BASIS_LIFETIME_DERIVED, CAP_BASIS_REQUESTED,
         CAP_BASIS_REQUESTED_CLAMPED_DEADLINE, CAP_BASIS_REQUESTED_CLAMPED_LIFETIME,
@@ -59,6 +61,7 @@ def bounded_max_seconds(ctx: Any, requested: Optional[int], *, handoff_reserve: 
         asked = max(0, int(requested)) if requested is not None else 0
     except (TypeError, ValueError):
         asked = 0
+    now = time.time()  # read before the lifetime's remainder so its remote wall end can only narrow
     deadline_left: Optional[float] = None
     if has_deadline(ctx):
         deadline_left = float(deadline_remaining_sec(ctx))
@@ -78,6 +81,7 @@ def bounded_max_seconds(ctx: Any, requested: Optional[int], *, handoff_reserve: 
     metadata = getattr(ctx, "task_metadata", None)
     metadata = metadata if isinstance(metadata, dict) else {}
     lifetime_left: Optional[float] = resolve_task_execution_timeout_sec(metadata)
+    lifetime_end = None
     if lifetime_left is not None:
         try:
             from ouroboros.model_wait import current_model_wait, execution_elapsed_seconds
@@ -86,7 +90,7 @@ def bounded_max_seconds(ctx: Any, requested: Optional[int], *, handoff_reserve: 
             remaining = None
             if (waiter is not None
                     and str(getattr(waiter, "task_id", "") or "") == str(getattr(ctx, "task_id", "") or "")):
-                remaining = waiter.execution_window_remaining()
+                remaining, lifetime_end = execution_window_bounds(waiter, now)
             started = getattr(ctx, "task_started_at", None)
             if remaining is not None:
                 lifetime_left = float(remaining)
@@ -97,10 +101,12 @@ def bounded_max_seconds(ctx: Any, requested: Optional[int], *, handoff_reserve: 
                 executed = execution_elapsed_seconds(
                     {"_execution_consumed_sec": metadata.get("_execution_consumed_sec"),
                      "started_at": float(started), "budget_paused_sec": float(paused or 0.0),
-                     "model_wait_quota_clock": {}}, time.time())
+                     "model_wait_quota_clock": {}}, now)
                 lifetime_left = max(0.0, float(lifetime_left) - executed)
             else:
                 lifetime_left = float(lifetime_left)
+            if lifetime_end is None:
+                lifetime_end = now + lifetime_left
         except Exception:
             return MaxSecondsBound(0, "", "task_lifetime_unknown",
                                    "This task's remaining finite lifetime could not be established; no delegated run started.")
@@ -108,6 +114,10 @@ def bounded_max_seconds(ctx: Any, requested: Optional[int], *, handoff_reserve: 
         return MaxSecondsBound(0, "", "task_lifetime_exhausted",
                                "This task's finite lifetime is spent (cumulative execution time, the "
                                "paused interval excluded): no delegated run can be started. Finalize.")
+    ends = [lifetime_end] if lifetime_end is not None else []
+    if deadline_left is not None and (written := parse_deadline_ts(metadata.get("deadline_at"))) is not None:
+        ends.append(written.timestamp())  # the deadline as written, never a second wall read added to ``now``
+    until = min(ends, default=None)  # the real end: no whole-second tie or wire reserve moves it
     if handoff_reserve:
         if deadline_left is not None:
             deadline_left = max(1.0, deadline_left - handoff_reserve)
@@ -123,7 +133,7 @@ def bounded_max_seconds(ctx: Any, requested: Optional[int], *, handoff_reserve: 
             # Clamp HERE too, not only on the fallback below: `max_seconds` is a model-supplied
             # tool argument with no maximum in its schema (control.ts `.max(604_800)`).
             seconds, basis = _CLAUDEXOR_MAX_SECONDS, CAP_BASIS_REQUESTED_CLAMPED_SCHEMA
-        return MaxSecondsBound(max(1, seconds), basis)
+        return MaxSecondsBound(max(1, seconds), basis, until=until)
     candidates = []
     if deadline_left is not None:
         candidates.append((int(deadline_left), CAP_BASIS_DEADLINE_DERIVED))
@@ -131,21 +141,22 @@ def bounded_max_seconds(ctx: Any, requested: Optional[int], *, handoff_reserve: 
         candidates.append((int(lifetime_left), CAP_BASIS_LIFETIME_DERIVED))
     if candidates:
         seconds, basis = min(candidates, key=lambda item: item[0])
-        return MaxSecondsBound(max(1, min(_CLAUDEXOR_MAX_SECONDS, seconds)), basis)
+        return MaxSecondsBound(max(1, min(_CLAUDEXOR_MAX_SECONDS, seconds)), basis, until=until)
     # Neither a deadline nor a finite lifetime: no cap. `maxSeconds` is omitted, which the pinned
     # engine reads as its run clock off; Stop, money and custody (the start row plus reconciliation) remain.
     return MaxSecondsBound(0, CAP_BASIS_UNBOUNDED)
 
 
 def freeze_start_cap(ctx, gateway, request, requested, initial):
+    """The body's cap, its basis and the earliest absolute end either measurement saw (``MaxSecondsBound.until``)."""
     from ouroboros.claudexor_credit_dispatch import add_session_approval
 
     add_session_approval(gateway, request, ctx=ctx)
-    cap = min((initial, _current_start_cap(ctx, requested, handoff_reserve=int("creditApproval" in request))),
-              key=lambda bound: bound.seconds or float("inf"))
+    current = _current_start_cap(ctx, requested, handoff_reserve=int("creditApproval" in request))
+    cap = min((initial, current), key=lambda bound: bound.seconds or float("inf"))
     if cap.seconds:
         request["maxSeconds"] = cap.seconds
-    return cap.seconds, cap.basis
+    return cap.seconds, cap.basis, min((bound.until for bound in (initial, current) if bound.until is not None), default=None)
 
 
 def _current_start_cap(ctx, requested, *, frozen=None, handoff_reserve=0):

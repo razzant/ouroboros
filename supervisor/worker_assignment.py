@@ -815,6 +815,7 @@ def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generat
                     _COMMITTED_UNSENT.pop(str(candidate.get("id") or ""), None)
                     worker.quiescence_token = ""
                     worker.quiescence_confirmed = False
+                    launched["_execution_dispatched_at"] = packet["_execution_dispatched_at"] = time.time()
                     try:
                         worker.in_q.put(packet)
                     except Exception:
@@ -842,12 +843,13 @@ def _bind_running(queue, task, worker) -> None:
     _pool().PENDING[:] = [row for row in _pool().PENDING if row is not task]
     worker.busy_task_id = task["id"]
     now_ts = time.time()
+    dispatched_at = task.pop("_execution_dispatched_at", now_ts)
     resume = task.get("_owner_wait_resume") or task.get("_budget_pause_resume") or task.get("_working_recovery") or {}
     sleeping = resume.get("sleep_exclusion_since") or native_sleep_started_at(task.get("_owner_wait_resume"))
     lane = returned_row_facts(task) if getattr(worker, "lane", LANE_PROJECT) == LANE_CONVERSATION else {}
     _pool().RUNNING[task["id"]] = {
         "task": _settled_running_task(task, resume), "worker_id": worker.wid,
-        "started_at": float(resume.get("started_at") or now_ts), "last_heartbeat_at": now_ts,
+        "started_at": float(resume.get("started_at") or dispatched_at), "last_heartbeat_at": now_ts,
         "last_progress_at": now_ts,
         **({"model_wait_quota_clock": dict(resume["model_wait_quota_clock"])}
            if resume.get("model_wait_quota_clock") else {}),

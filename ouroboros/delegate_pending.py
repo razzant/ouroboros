@@ -121,8 +121,9 @@ def start_input_handoff(ctx, gateway, key, recovering, evidence, held, linked):
     return handoff_check(ctx, gateway, recovering, evidence, held, linked)
 
 
-def submit_start(ctx, drive, gateway, key, body, *, recovering, evidence, held, linked, workspace):
-    """Apply the local start's read-only create check; the staging gateway checks its own wire scope."""
+def submit_start(ctx, drive, gateway, key, body, *, recovering, evidence, held, linked, workspace, bound_at=None):
+    """Apply the local start's read-only create check; the staging gateway checks its own wire scope and alone
+    receives ``bound_at``, the task's earlier absolute end (``freeze_start_cap``)."""
     from functools import partial
 
     from ouroboros.delegate_engine_claims import before_create
@@ -133,6 +134,7 @@ def submit_start(ctx, drive, gateway, key, body, *, recovering, evidence, held, 
     if not staged and body.get("access") == "full":
         before_create(key, create_check=partial(read_start_scope_trust, gateway, drive, body, workspace))
     return gateway.start_run(body, idempotency_key=key, **({"recovering": True} if staged and recovering else {}),
+                             **({"bound_at": bound_at} if staged and bound_at is not None else {}),
                              **({"before_post": hook} if hook else {}))
 
 
