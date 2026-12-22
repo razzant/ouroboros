@@ -26,10 +26,18 @@ WHO = {f"GIT_{role}_{field}": value for role in ("AUTHOR", "COMMITTER")
 
 
 def git(cwd, *args, data=None, check=True, env=None):
-    done = subprocess.run(["git", *args], cwd=cwd, input=data, capture_output=True, text=True, encoding="utf-8",
+    """Bytes both ways: given text, Windows would send Git its own line ends."""
+    done = subprocess.run(["git", *args], cwd=cwd, input=None if data is None else data.encode("utf-8"), capture_output=True,
                           env={**os.environ, **WHO, **(env or {})})
+    done.stdout, done.stderr = (stream.decode("utf-8", "replace") for stream in (done.stdout, done.stderr))
     assert not check or done.returncode == 0, (args, done.stderr)
     return done
+
+
+def gone(path: pathlib.Path) -> None:
+    """Git writes its packs and objects read-only, and Windows removes no such file."""
+    path.chmod(0o600)
+    path.unlink()
 
 
 def commit_on(server, name: str) -> str:
@@ -228,7 +236,7 @@ def test_as_many_packs_as_a_failed_pass_left_but_other_ones_wake_it(world):
     assert world.pass_() == "failed" and world.packs() == left and not world.due()
     world.one_more_pack("comes")
     for path in pack.glob(f"{pathlib.Path(goes).stem}.*"):
-        path.unlink()
+        gone(path)
     assert len(world.packs()) == len(left) and world.due()
 
 
@@ -397,7 +405,7 @@ def test_a_mark_taken_off_by_hand_leaves_a_store_the_pass_completes(world, monke
     world.filtered(f"{named}:refs/remotes/x/named")
     git(world.body, "config", "--local", "--remove-section", f"remote.{world.url}")
     for note in (world.body / ".git" / "objects" / "pack").glob("*.promisor"):
-        note.unlink()
+        gone(note)
     for n in range(body_git_store.PACKS + 1):
         world.one_more_pack(f"object {n}\n")
     refused = git(world.body, "-c", "gc.autoDetach=false", "gc", "--auto", "--quiet", check=False, env=OFFLINE)
@@ -433,7 +441,7 @@ def test_loose_objects_crowd_a_store_too_and_a_kept_pack_does_not(world):
         (pack / name).with_suffix(".keep").touch()
     folder.mkdir(exist_ok=True)
     for entry in folder.iterdir():
-        entry.unlink()
+        gone(entry)
     for n in range(body_git_store.LOOSE_IN_ONE_FOLDER):
         (folder / f"{n:038x}").touch()
     assert not world.due()
@@ -472,7 +480,7 @@ def test_a_store_is_collected_past_a_pack_whose_removal_was_killed(world):
     for n in range(body_git_store.PACKS):
         world.one_more_pack(f"object {n}\n")
     git(world.body, "multi-pack-index", "write")
-    (pack / goes).with_suffix(".idx").unlink()
+    gone((pack / goes).with_suffix(".idx"))
     refused = git(world.body, "-c", "gc.autoDetach=false", "gc", "--auto", "--quiet", check=False)
     assert "unable to add cruft objects" in refused.stderr and len(world.packs()) > body_git_store.PACKS
 
@@ -635,6 +643,7 @@ def test_its_child_runs_the_git_the_server_chose_and_reaches_the_network_as_it_d
         unit = maintenance.MaintenanceChild(lane)
         assert unit.tick(world.root, world.body)
         unit._thread.join(10)
+    given = {name.upper() if os.name == "nt" else name: value for name, value in given.items()}  # as Windows keeps them
     assert spawned["trash"] is None and given.items() <= spawned[LANE].items()
     assert not {"GIT_DIR", "OPENAI_API_KEY"} & set(spawned[LANE])
 
