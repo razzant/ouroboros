@@ -285,6 +285,7 @@ def test_missing_and_disabled_conflict_targets_are_inert(tmp_path):
         ),
     )
     skills = discover_skills(drive_root, repo_path="")
+    assert [skill.name for skill in skills] == ["telegram"]  # the declared target is not installed
     telegram = skills[0]
     assert enabled_skill_conflicts(telegram, skills) == []
 
@@ -297,8 +298,15 @@ def test_missing_and_disabled_conflict_targets_are_inert(tmp_path):
         ),
     )
     skills = discover_skills(drive_root, repo_path="")
+    by_name = {skill.name: skill for skill in skills}
+    assert set(by_name) == {"telegram", "telegram-bridge"}  # now installed, and OFF by default
+    assert by_name["telegram-bridge"].enabled is False
+    assert enabled_skill_conflicts(by_name["telegram"], skills) == []
+
+    save_enabled(drive_root, "telegram-bridge", True)  # the same pair with the target ON: the declaration binds
+    skills = discover_skills(drive_root, repo_path="")
     telegram = next(skill for skill in skills if skill.name == "telegram")
-    assert enabled_skill_conflicts(telegram, skills) == []
+    assert enabled_skill_conflicts(telegram, skills) == ["telegram-bridge"]
 
 
 def test_load_skill_parses_manifest_and_computes_hash(tmp_path):

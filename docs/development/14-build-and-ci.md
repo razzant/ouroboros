@@ -19,7 +19,7 @@ Never combine `skill_smoke` or `size_ratchet` with `serial` (`and not <lane>` ma
 
 ### Retiring and merging tests
 
-For any test module/class, answer: what stays true; who can break it on a supported install and see what; where its home lives; cost vs protection. Verdicts: `keep`, `extend <home>`, `merge into <home>` (named survivor, one falsifying negative per failure mode), `delete: obsolete (<what ended it>)`, `delete: review owns (<item>)`, `rewrite onto <seam>`. Retire classes via re-runnable `devtools/test_census.py` rules + sampled independent reads, logging rule and manifest in PR evidence (never in-tree ledgers). Never delete or trim tests in current-cycle post-merge-red, `FLAKY` or `ACCEPTED` records (folding keeps every case and real process); real-child tests never move onto in-process doubles. Review: CHECKLISTS Body item 11(d).
+Per test module/class: invariant, who can break it on a supported install, visible effect, home, cost vs protection. Verdicts: `keep`, `extend <home>`, `rewrite onto <seam>`, `merge into <home>` (name survivor; check selection on owner edits; run transfers before removal; one falsifying negative per failure mode), `delete: obsolete (<what ended it>)`, `delete: review owns (<item>)`. Retire classes via re-runnable `devtools/test_census.py` rules + independent sample reads; rule and manifest in PR evidence, never in-tree ledgers. Never trim or delete current-cycle post-merge-red, `FLAKY` or `ACCEPTED` tests; folds keep every case and real process. Never move real-child tests to in-process doubles. Review: CHECKLISTS Body 11(d).
 
 ### Parallel CI and the `serial` marker
 
