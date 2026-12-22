@@ -1934,3 +1934,327 @@ test('a Project room with a copied tier can claim it on tap, prices other models
     assert.equal(r.el.querySelector('.chat-capsule-tier').hidden, true, 'capsule clears dropped copied tier immediately from POST reply');
     r.controls.destroy();
 });
+
+
+// The setup contract's Kimi table (kimi_code.effort_contract), substituted: the hint says what the server's table sends.
+const KIMI_TIERS = { none: 'low', minimal: 'low', low: 'low', medium: 'high', high: 'high', xhigh: 'max', max: 'max', ultra: 'max' };
+const kimiContract = (tiers = KIMI_TIERS) => ({ 'openai-compatible': { kimiEffort: { tiers, profiles: {
+    'kimi-code': { adjustable: ['k3.1-pro'], fixed: ['kimi-for-coding-highspeed'], default: 'adjustable' },
+    'kimi-payg': { adjustable: ['kimi-k3'], fixed: ['kimi-k2.6'], default: 'generic' } } } } });
+const kimiSettings = (name, profile, providerProfiles = kimiContract()) => (doc) => ({ ...doc,
+    OUROBOROS_CONNECTIONS: [{ kind: 'openai-compatible', name, profile }], _meta: { ...doc._meta, setup_contract: { providerProfiles } } });
+
+test('a room following Main explains the current Kimi level from the setup contract without changing the helper range', async () => {
+    const kind = 'openai-compatible', name = 'research', id = `${kind}@${name}`;
+    for (const [profile, model, expected, providerProfiles] of [['kimi-code', 'k3.1-pro', 'Kimi: High.'],
+        ['kimi-payg', 'kimi-k3', 'Kimi: High.'], ['kimi-code', 'kimi-for-coding-highspeed', 'Kimi: fixed effort.'],
+        ['kimi-payg', 'kimi-k2.6', 'Kimi: fixed effort.'], ['kimi-payg', 'future-model', ''], ['', 'kimi-k3', ''],
+        // Main on the network names this model as written, suffix and all: the membership's default rule applies to it.
+        ['kimi-code', 'k3.1-pro (local)', 'Kimi: High.'],
+        ['kimi-code', 'k3.1-pro', '', {}],  // no table, no claim
+        ['kimi-code', 'k3.1-pro', 'Kimi: Max.', kimiContract({ ...KIMI_TIERS, medium: 'max', high: 'max' })]]) {
+        const r = room({ main: `${id}::${model}`, storeOptions: { connections: [{ id, kind, name, configured: true }],
+            settings: kimiSettings(name, profile, providerProfiles) } });
+        await r.press(r.effortHead);
+        await flush();
+        assert.equal(r.reads.settings, 1);
+        assert.equal(r.controls.model.effortHint('medium'), expected, `${profile} ${model}`);
+        const hint = r.effortHint.querySelector('.ui-hint-text').textContent;
+        if (expected) assert.ok(hint.includes(expected));
+        else assert.doesNotMatch(hint, /Kimi/);
+        r.controls.destroy();
+    }
+});
+
+test('opening Effort again recovers the Kimi hint after a failed first read', async () => {
+    const kind = 'openai-compatible', name = 'metered', id = `${kind}@${name}`;
+    let failed = false;
+    const r = room({ main: `${id}::kimi-k3`, storeOptions: { connections: [{ id, kind, name, configured: true }],
+        settings: (doc) => {
+            if (!failed) { failed = true; throw new Error('offline'); }
+            return kimiSettings(name, 'kimi-payg')(doc);
+        } } });
+    const hint = () => r.effortHint.querySelector('.ui-hint-text').textContent;
+    await r.press(r.effortHead); await flush();
+    assert.doesNotMatch(hint(), /Kimi/);
+    await r.press(r.effortHead); await r.press(r.effortHead); await flush();
+    assert.equal(r.reads.settings, 2);
+    assert.match(hint(), /Kimi: High\./);
+    r.controls.destroy();
+});
+
+// Another window may add, replace or remove a Kimi key and move Main onto it (#5769): each opening of Effort reads the
+// settings again for a model on a named compatible key, and until that read stands the hint claims nothing.
+test('each opening of Effort learns a Kimi key another window added or replaced, never claiming from the document held before', async () => {
+    const kind = 'openai-compatible', name = 'research', id = `${kind}@${name}`;
+    let doc = (base) => base, gate = null;  // no Kimi key yet; `gate` holds the next read's answer
+    const r = room({ main: GLM, storeOptions: { connections: [{ id, kind, name, configured: true }],
+        settings: (base) => (gate ? gate.then(() => doc(base)) : doc(base)) } });
+    const hint = () => r.effortHint.querySelector('.ui-hint-text').textContent;
+    await r.store.readConnections();  // this window held a settings document already
+    doc = kimiSettings(name, 'kimi-code');
+    r.controls.syncState(r.state({ main_route: route(`${id}::kimi-k2.6`) }));
+    await r.press(r.effortHead); await flush();
+    assert.equal(r.reads.settings, 2, 'the opening reads the document again, though one was held');
+    assert.match(hint(), /Kimi: High\./, 'a membership key takes its default rule for this model');
+    await r.press(r.effortHead);
+    // The key is replaced by one on the other plan, whose table fixes this model's effort.
+    doc = kimiSettings(name, 'kimi-payg');
+    let release;
+    gate = new Promise((resolve) => { release = resolve; });
+    await r.press(r.effortHead); await flush();
+    assert.equal(r.reads.settings, 3);
+    assert.doesNotMatch(hint(), /Kimi/, 'the held document is of the earlier key');
+    release(); await flush();
+    assert.match(hint(), /Kimi: fixed effort\./);
+    r.controls.destroy();
+});
+
+test('a model that comes under the open Effort capsule is read for once; the same model asks nothing, another drops the old words', async () => {
+    const kind = 'openai-compatible', name = 'research', id = `${kind}@${name}`;
+    const r = room({ main: GLM, storeOptions: { connections: [{ id, kind, name, configured: true }], settings: kimiSettings(name, 'kimi-code') } });
+    const hint = () => r.effortHint.querySelector('.ui-hint-text').textContent;
+    await r.press(r.effortHead); await flush();
+    assert.deepEqual([r.reads.settings, /Kimi/.test(hint())], [0, false], 'a model on no named compatible key asks nothing');
+    r.controls.syncState(r.state({ main_route: route(`${id}::k3.1-pro`) }));
+    await flush();
+    assert.deepEqual([r.effortEl.dataset.open, r.reads.settings], ['true', 1]);
+    assert.match(hint(), /Kimi: High\./);
+    r.controls.syncState(r.state({ main_route: route(`${id}::k3.1-pro`) }));
+    r.controls.syncState(r.state({ main_route: route(`${id}::k3.1-pro`) }));
+    await flush();
+    assert.equal(r.reads.settings, 1, 'the same model again asks nothing');
+    r.controls.syncState(r.state({ main_route: route(GLM) }));
+    assert.doesNotMatch(hint(), /Kimi/, 'another model drops the old words at once');
+    await flush();
+    assert.equal(r.reads.settings, 1);
+    r.controls.destroy();
+});
+
+test('a failed read for an opening leaves no Kimi claim from the document held before, and a repaint is not a retry', async () => {
+    const kind = 'openai-compatible', name = 'research', id = `${kind}@${name}`;
+    let offline = false;
+    const r = room({ main: `${id}::k3.1-pro`, storeOptions: { connections: [{ id, kind, name, configured: true }],
+        settings: (doc) => { if (offline) throw new Error('offline'); return kimiSettings(name, 'kimi-code')(doc); } } });
+    const hint = () => r.effortHint.querySelector('.ui-hint-text').textContent;
+    await r.press(r.effortHead); await flush();
+    assert.match(hint(), /Kimi: High\./);
+    await r.press(r.effortHead);
+    offline = true;
+    await r.press(r.effortHead); await flush();
+    assert.equal(r.reads.settings, 2);
+    assert.doesNotMatch(hint(), /Kimi/, 'the held document may be of a key since replaced');
+    r.controls.syncState(r.state()); r.controls.syncState(r.state()); await flush();
+    assert.equal(r.reads.settings, 2);
+    r.controls.destroy();
+});
+
+test('an open Effort hint follows a newly adopted plan or removed key on the same route without reading again', async () => {
+    const kind = 'openai-compatible', name = 'research', id = `${kind}@${name}`;
+    const connections = [{ id, kind, name, configured: true }];
+    const r = room({ main: `${id}::kimi-k2.6`, storeOptions: { connections, settings: kimiSettings(name, 'kimi-code') } });
+    const hint = () => r.effortHint.querySelector('.ui-hint-text').textContent;
+    await r.press(r.effortHead); await flush();
+    assert.match(hint(), /Kimi: High\./);
+    r.store.adoptSettings(kimiSettings(name, 'kimi-payg')({ _meta: { connections } }));
+    assert.match(hint(), /Kimi: fixed effort\./);
+    r.store.adoptSettings({ OUROBOROS_CONNECTIONS: [], _meta: { connections: [] } });
+    assert.doesNotMatch(hint(), /Kimi/);
+    await flush();
+    assert.deepEqual([r.effortEl.dataset.open, r.reads.settings], ['true', 1]);
+    r.controls.destroy();
+});
+
+test('a fresh read started elsewhere withdraws an open Effort hint until the shared settings are confirmed again', async (t) => {
+    const kind = 'openai-compatible', name = 'research', id = `${kind}@${name}`;
+    let profile = 'kimi-code', pending = null;
+    const r = room({ main: `${id}::kimi-k2.6`, storeOptions: { connections: [{ id, kind, name, configured: true }],
+        settings: (doc) => pending || kimiSettings(name, profile)(doc) } });
+    t.after(() => r.controls.destroy());
+    const hint = () => r.effortHint.querySelector('.ui-hint-text').textContent;
+    await r.press(r.effortHead); await flush();
+    assert.match(hint(), /Kimi: High\./);
+
+    let fail;
+    pending = new Promise((_resolve, reject) => { fail = reject; });
+    const refresh = r.store.readConnections({ fresh: true });
+    assert.equal(r.effortEl.dataset.open, 'true');
+    assert.doesNotMatch(hint(), /Kimi/, 'a refresh outside the capsule withdraws the old wording immediately');
+    await flush();
+    fail(new Error('offline')); await refresh;
+    r.controls.syncState(r.state()); await flush();
+    assert.doesNotMatch(hint(), /Kimi/, 'failure does not restore the cached rules');
+    assert.equal(r.reads.settings, 2, 'neither the hint repaint nor the unchanged state polls');
+
+    pending = null;
+    profile = 'kimi-payg';
+    await r.store.readConnections({ fresh: true });
+    assert.match(hint(), /Kimi: fixed effort\./, 'the same open hint follows the confirmed rules');
+    assert.equal(r.reads.settings, 3);
+});
+
+test('the open sheet revalidates on compatible Main source changes, including a return to a still pinned key', async (t) => {
+    const kind = 'openai-compatible';
+    const key = (name, profile, model) => ({ row: { kind, name, profile }, model: `${kind}@${name}::${model}`,
+        meta: { id: `${kind}@${name}`, kind, name, configured: true } });
+    const token = key('metered', 'kimi-payg', 'kimi-k3'), member = key('new-member', 'kimi-code', 'k3.1-pro');
+    const ordinary = key('office', '', 'office-model');
+    const disabled = { ...ordinary, row: { ...ordinary.row, enabled: false } };
+    const officeRow = `route|${ordinary.model}`;
+    const replies = [];
+    const r = room({ main: token.model, storeOptions: { pins: [route(token.model), route(ordinary.model)], settings: (doc) => new Promise((resolve, reject) => {
+        replies.push({ send: (main, keys) => resolve({ ...doc, OUROBOROS_MODEL: main.model,
+            OUROBOROS_CONNECTIONS: keys.map(({ row }) => row), _meta: { ...doc._meta, connections: keys.map(({ meta }) => meta) } }), reject });
+    }) } });
+    t.after(() => r.controls.destroy());
+    const facts = (row) => r.rows().find(({ key }) => key === row).facts;
+    const move = (model) => r.controls.syncState(r.state({ main_route: route(model) }));
+    const unknown = (row) => {
+        assert.match(facts(row), /payment plan unknown/);
+        assert.doesNotMatch(facts(row), /\((?:removed|off|no key)\)|paid by key|membership key|pay as you go/);
+    };
+    await r.open();
+    const sheet = r.sheet();
+    unknown(officeRow);
+    assert.doesNotMatch(facts(officeRow), /last seen off/);
+    replies.shift().send(token, [token, disabled]); await flush();
+    assert.equal(r.reads.settings, 1, 'the pinned key that joined while this read was out is named by it: no second GET, answer adopted');
+    assert.equal(facts('main'), 'Follows Settings › Models · kimi-k3 · pay as you go');
+    assert.match(facts(officeRow), /\(off\) · paid by key/);
+
+    move(member.model);  // this window's previous settings did not name the key the other window added
+    unknown('main'); unknown(`route|${member.model}`);
+    assert.doesNotMatch(facts(`route|${member.model}`), /last seen off/);
+    unknown(officeRow);
+    assert.match(facts(officeRow), /\(last seen off\)/);
+    await flush();
+    assert.equal(r.reads.settings, 2);
+    replies.shift().send(member, [token, member, disabled]); await flush();
+    assert.equal(facts('main'), 'Follows Settings › Models · k3.1-pro · membership key');
+    assert.match(facts(`route|${member.model}`), /membership key/);
+
+    r.controls.syncState(r.state({ main_route: route(member.model),
+        projects: [{ id: 'p7', cognition: COGNITION, model_choice: { kind: 'model', ...route(GLM) } }] }));
+    assert.deepEqual([r.rows()[0].selected, facts('main')], [false, 'Follows Settings › Models · k3.1-pro · membership key'],
+        'the plan stays on the choice that brings a detached room back to Main');
+    move('openai-compatible@new-member::another-model');
+    await flush();
+    assert.equal(r.reads.settings, 2, 'payment follows the same connection across model IDs');
+    move(token.model);  // return even though this key remained in Pinned and in both settings answers
+    unknown('main');
+    await flush();
+    assert.equal(r.reads.settings, 3);
+    move(member.model);
+    await flush();
+    assert.equal(r.reads.settings, 3, 'only the older GET is in flight');
+    replies.shift().send(token, [token, { ...member, row: { ...member.row, enabled: false } }]); await flush();
+    assert.equal(r.reads.settings, 4, 'one GET follows the superseded one');
+    unknown('main'); unknown(`route|${member.model}`);
+    assert.doesNotMatch(facts(`route|${member.model}`), /last seen off/, 'a superseded answer cannot supply an off observation');
+    replies.shift().reject(new Error('offline')); await flush();
+    move(member.model); await flush();
+    unknown('main'); unknown(`route|${member.model}`);
+    unknown(officeRow);
+    assert.match(facts(officeRow), /\(last seen off\)/, 'a failed read keeps the last explicit off observation');
+    assert.equal(r.reads.settings, 4, 'a failed read on the same source is not a poll');
+    assert.equal(r.sheet(), sheet, 'the result did not require reopening the sheet');
+
+    move(token.model); await flush();
+    replies.shift().send(token, [member, ordinary]); await flush();
+    assert.equal(r.reads.settings, 5);
+    assert.doesNotMatch(facts(officeRow), /\(off\)|last seen off|payment plan unknown/);
+    assert.match(facts(officeRow), /paid by key/, 'only the current answer supersedes the last off observation');
+    const removed = r.rows().find(({ key }) => key === `route|${token.model}`);
+    assert.match(removed.facts, /\(removed\)/, 'a successful current read can still confirm removal');
+    assert.equal(removed.pin, true);
+});
+
+test('a new pin under an in-flight Model Settings read gets at most one follow-up for a successful omission', async (t) => {
+    const kind = 'openai-compatible', main = `${kind}@member::k3.1-pro`, pin = `${kind}@studio::kimi-k3`;
+    const member = { kind, name: 'member', profile: 'kimi-code' }, studio = { kind, name: 'studio', profile: 'kimi-payg' };
+    for (const [name, first, second, expected] of [
+        ['first names the pin', [member, studio], null, /· pay as you go/],
+        ['first omits the pin', [member], [member, studio], /· pay as you go/],
+        ['both omit the pin', [member], [member], /\(removed\)/],
+        ['first read fails', null, null, /payment plan unknown/],
+    ]) {
+        await t.test(name, async (t) => {
+            const replies = [];
+            const r = room({ main, storeOptions: { settings: (doc) => new Promise((resolve, reject) => {
+                replies.push((rows) => rows ? resolve({ ...doc, OUROBOROS_CONNECTIONS: rows,
+                    _meta: { ...doc._meta, connections: rows.map(({ name }) => ({ id: `${kind}@${name}`, kind, name, configured: true })) } })
+                    : reject(new Error('offline')));
+            }) } });
+            let preferencesChanged;
+            const detach = r.store.attach({ ws: { on: (_type, handler) => { preferencesChanged = handler; } } });
+            t.after(() => { detach(); r.controls.destroy(); });
+            const pinned = () => r.rows().find(({ key }) => key === `route|${pin}`);
+            const refreshPins = async () => { preferencesChanged({ keys: ['model_pins'] }); await flush(); };
+            await r.open();
+            const sheet = r.sheet();
+            assert.equal(r.reads.settings, 1);
+            assert.equal(pinned(), undefined);
+            r.answer.pins = [route(pin)];  // another window saved the key and pinned it without moving Main or this room
+            await refreshPins();
+            assert.equal(pinned().pin, true);
+            assert.match(pinned().facts, /payment plan unknown/);
+            assert.equal(r.reads.settings, 1, 'wait for the first snapshot before asking again');
+
+            replies.shift()(first); await flush();
+            assert.equal(r.reads.settings, second ? 2 : 1);
+            if (second) {
+                assert.match(pinned().facts, /payment plan unknown/);
+                replies.shift()(second); await flush();
+            }
+            assert.match(pinned().facts, expected);
+            await refreshPins(); r.controls.syncState(r.state()); await flush();
+            assert.equal(r.reads.settings, second ? 2 : 1, 'the same pin list and room state never poll');
+            assert.match(pinned().facts, expected);
+            assert.equal(r.sheet(), sheet);
+        });
+    }
+});
+
+// The catalog lists a named compatible key's models without its plan. Model reads Settings on opening, keeping the
+// rest of a cached row when it cannot say what pays for the next call.
+test('Model uses a fresh payment plan when read and keeps the rest of a listed row during a pending or failed read', async () => {
+    const kind = 'openai-compatible', name = 'kimi', id = `${kind}@${name}`, kimi = `${id}::k3.1-pro`;
+    const label = 'Named Kimi endpoint';
+    const catalog = { ...CATALOG, items: [...CATALOG.items, { id: 'k3.1-pro', name: 'k3.1-pro', provider_id: id, value: kimi,
+        provider_label: label, availability: 'unavailable', price: { input: 1, output: 4 } }] };
+    let profile = 'kimi-code', pending = null;
+    const r = room({ main: GLM, storeOptions: { catalog, recents: [route(kimi), route(KIMI)],
+        connections: [{ id, kind, name, configured: true }], settings: (doc) => pending || kimiSettings(name, profile)(doc) } });
+    const listed = () => r.rows().find((entry) => entry.key === `route|${kimi}`);
+    const expectUnknownPayment = () => {
+        const row = listed();
+        assert.match(row.facts, /payment plan unknown/);
+        assert.doesNotMatch(row.facts, /membership key|pay as you go|paid by key/);
+        assert.ok(row.facts.includes(label));
+        assert.match(row.facts, /\$1 in \/ \$4 out/);
+        assert.deepEqual([row.name, row.tags, row.pin], ['k3.1-pro', ['Unavailable'], false]);
+        assert.equal(r.rows().find((entry) => entry.key === `route|${KIMI}`).facts, 'OpenRouter (no key) · paid by key');
+    };
+    await r.open(); await flush();
+    assert.equal(r.reads.settings, 1, 'its plan is the settings document\'s');
+    assert.match(listed().facts, /· membership key/);
+    r.controls.syncState(r.state()); r.controls.syncState(r.state()); await flush();
+    assert.equal(r.reads.settings, 1, 'a repaint asks no more');
+    await r.press(r.modelHead);
+    let reject;
+    pending = new Promise((_resolve, fail) => { reject = fail; });
+    await r.open(); await flush();
+    assert.equal(r.reads.settings, 2);
+    expectUnknownPayment();
+    reject(new Error('offline')); await flush();
+    expectUnknownPayment();
+    r.controls.syncState(r.state()); await flush();
+    assert.equal(r.reads.settings, 2, 'a failed read does not poll on repaint');
+    await r.press(r.modelHead);
+    pending = null;
+    profile = 'kimi-payg';  // another window replaced the key with one on the other plan
+    await r.open(); await flush();
+    assert.equal(r.reads.settings, 3);
+    assert.match(listed().facts, /· pay as you go/);
+    r.controls.destroy();
+});

@@ -578,8 +578,9 @@ export const HOME_ROWS = [
 // Search doors to pages a home row does not open directly (settings_home.js searchEntries).
 export const SEARCH_DOORS = [
     { id: 'door:skill', name: 'Skill settings', to: 'skills:skill', glyph: 'skills', aliases: ['Extension Settings', 'Advanced', 'Settings of skills'] },
-    { id: 'door:kimi-code', name: 'Kimi Code', where: 'Accounts and keys › More providers', to: 'accounts/key/new/kimi-code', glyph: 'key',
-        aliases: ['Kimi Code membership key', 'More providers'] },
+    // One Kimi entry (kimi_code_preset.js KIMI): its page's Plan chooses membership or pay as you go.
+    { id: 'door:kimi', name: 'Kimi', where: 'Accounts and keys › More providers', to: 'accounts/key/new/kimi-code', glyph: 'key',
+        aliases: ['Kimi Code', 'Kimi Code membership key', 'Kimi Open Platform', 'Kimi PAYG', 'Moonshot API', 'Pay as you go', 'More providers'] },
     { id: 'door:codex-credits', name: 'Codex credits', where: 'Accounts and keys › Codex › More on an account', to: 'accounts/codex',
         glyph: 'key', aliases: ['Allow credits', 'Turn off credits', 'Credits after included usage'] },
 ];

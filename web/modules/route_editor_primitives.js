@@ -10,7 +10,7 @@ import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { fmt, tr, translateString, tx } from './i18n.js';
 import { modelChooserHtml, updateModelChooserOptions } from './model_chooser.js';
 import { isQwenCloudRow, qwenCloudRefusal } from './qwencloud_preset.js';
-import { KIMI_CODE, isKimiCodeRow, kimiCodeSource } from './kimi_code_preset.js';
+import { KIMI, isKimiCodeRow, kimiCodeSource, kimiEffortRules, kimiRowPlan } from './kimi_code_preset.js';
 
 export const ROUTE_KIND_API_MODEL = 'api_model';
 export const ROUTE_KIND_AGENT_SESSION = 'agent_session';
@@ -195,8 +195,16 @@ export function apiProviderLabel(id, providerProfiles = {}, connections = []) {
     return name ? `${base} · ${name}` : base;
 }
 
+/** `apiProviderLabel` without what pays, for a line that says it itself (the model list's facts): a Kimi key's label
+ *  ends with its plan's payment words (`apiConnections`), which such a line must not say twice. */
+export function apiBareLabel(id, providerProfiles = {}, connections = []) {
+    const bare = (connections || []).find((entry) => entry?.id === String(id || ''))?.bareLabel;
+    return bare ? String(bare) : apiProviderLabel(id, providerProfiles, connections);
+}
+
 export function namedConnectionConfigured(row) {
-    if (isKimiCodeRow(row)) return row.base_url?.trim() === KIMI_CODE.baseUrl && Boolean(row.api_key?.trim());
+    const plan = kimiRowPlan(row);
+    if (plan) return row.base_url?.trim() === plan.baseUrl && Boolean(row.api_key?.trim());
     if (row.kind === 'openai-compatible') return isQwenCloudRow(row) ? !qwenCloudRefusal({ baseUrl: row.base_url, apiKey: row.api_key }) : Boolean(row.base_url?.trim());
     if (row.kind === 'gigachat') return Boolean(row.credentials?.trim() || (row.user?.trim() && row.password?.trim()));
     return Boolean(row.api_key?.trim());
@@ -210,7 +218,8 @@ export function namedConnectionConfigured(row) {
  * such as `***set***` is a stored credential, an absent or blank value is not.
  * @returns {Array<{id:string, kind:string, name:string, label:string, builtin:boolean,
  *   enabled:boolean, configured:boolean, source:string}>} `source`: where the credential comes from
- *   (`settings`, `environment`, `none`; '' when the document does not say).
+ *   (`settings`, `environment`, `none`; '' when the document does not say). A Kimi key's `label` ends with what pays;
+ *   its `bareLabel` is the same label without it.
  */
 export function apiConnections(settings = {}, providerProfiles = {}) {
     const listed = settings?._meta?.connections;
@@ -226,10 +235,8 @@ export function apiConnections(settings = {}, providerProfiles = {}) {
                 : !name && Array.isArray(settings.OUROBOROS_CONNECTIONS) && !stored ? true : entry.enabled !== false;
             return { id, kind, name, builtin: entry.builtin === true || !name, enabled,
                 configured: entry.configured === true, source: String(entry.source || ''),
-                ...(rows.some((row) => isKimiCodeRow(row) && row.name === name && connectionParts(id).kind === row.kind)
-                    ? { profile: KIMI_CODE.profile } : {}),
                 ...(entry.refusal_episode && typeof entry.refusal_episode === 'object' ? { refusal_episode: entry.refusal_episode } : {}),
-                label: String(entry.display || '') || apiProviderLabel(id, providerProfiles) };
+                ...kimiKey(name ? stored : null, providerProfiles, String(entry.display || '') || apiProviderLabel(id, providerProfiles)) };
         });
     }
     const present = (key) => String(settings?.[key] ?? '').trim() !== '';
@@ -239,8 +246,15 @@ export function apiConnections(settings = {}, providerProfiles = {}) {
         label: apiProviderLabel(id, providerProfiles) }, ...rows.filter((row) => row?.kind === id && row.name && row.name !== 'default')
         .map((row) => ({ id: `${id}@${row.name}`, kind: id, name: row.name, builtin: false,
             enabled: row.enabled !== false, configured: namedConnectionConfigured(row), source: '',
-            ...(isKimiCodeRow(row) ? { profile: KIMI_CODE.profile } : {}),
-            label: `${apiProviderLabel(id, providerProfiles)} · ${row.label || row.name}` }))]);
+            ...kimiKey(row, providerProfiles, `${apiProviderLabel(id, providerProfiles)} · ${row.label || row.name}`) }))]);
+}
+
+// A Kimi key carries its plan and the setup contract's effort rules. `label` ends with what pays; `bareLabel` leaves
+// that fact to the model list. `choiceLabel` leads with the plan so the compact Source control can clip the name last.
+function kimiKey(row, providerProfiles, label) {
+    const plan = kimiRowPlan(row), effort = plan && kimiEffortRules(providerProfiles, plan.profile);
+    return plan ? { profile: plan.profile, ...(effort ? { effort } : {}), label: `${label} · ${plan.pay}`, bareLabel: label,
+        choiceLabel: `${KIMI.title} ${plan.plan} · ${row.label || row.name}` } : { label };
 }
 
 /** The document's own `OUROBOROS_CONNECTIONS` rows, saved as a list or its JSON text; [] for anything else. A QwenCloud
@@ -251,7 +265,7 @@ function savedConnectionRows(settings = {}) {
     if (typeof rows === 'string') {
         try { rows = JSON.parse(rows); } catch { rows = []; }
     }
-    return (Array.isArray(rows) ? rows : []).map((row) => (isQwenCloudRow(row) || isKimiCodeRow(row)
+    return (Array.isArray(rows) ? rows : []).map((row) => (isQwenCloudRow(row) || kimiRowPlan(row)
         ? { ...row, kind: String(row.kind).trim(), name: String(row.name ?? '').trim() } : row));
 }
 
@@ -302,7 +316,7 @@ export function connectionDefaults(modelDefaults, profile, settings = {}, provid
  *  defaults. Its defaults are what `connectionDefaults` places. A profiled key (QwenCloud, Kimi Code) counts only when
  *  no other key serves, as provider_models.exclusive_direct_kind counts it, so a direct provider keeps its defaults. */
 export function setupProviderProfile(settings = {}, providerProfiles = {}, hasLocalModel = false) {
-    const profiled = new Set(savedConnectionRows(settings).filter((row) => isQwenCloudRow(row) || isKimiCodeRow(row))
+    const profiled = new Set(savedConnectionRows(settings).filter((row) => isQwenCloudRow(row) || kimiRowPlan(row))
         .map((row) => `openai-compatible@${row.name}`));
     const served = configuredApiProviders(settings, providerProfiles).map((entry) => entry.id);
     const counted = served.filter((id) => !profiled.has(id));
@@ -356,7 +370,8 @@ export function routeKeyProblem(value, settings = {}, providerProfiles = {}) {
 }
 
 const REFERENCE_ROLE_LABELS = Object.freeze({
-    OUROBOROS_MODEL: 'Main', OUROBOROS_MODEL_LIGHT: 'Light', OUROBOROS_MODEL_SAFETY: 'Safety Supervisor',
+    OUROBOROS_MODEL: 'Main', OUROBOROS_MAIN_CHAT_MODEL: 'Main chat', OUROBOROS_MODEL_LIGHT: 'Light',
+    OUROBOROS_MODEL_SAFETY: 'Safety Supervisor', OUROBOROS_MODEL_SAFETY_RECHECK: 'Second check',
     OUROBOROS_MODEL_VISION: 'Vision', OUROBOROS_MODEL_CONSCIOUSNESS: 'Consciousness',
     OUROBOROS_MODEL_FALLBACKS: 'Fallback', OUROBOROS_MODEL_FALLBACK: 'Fallback', OUROBOROS_WEBSEARCH_MODEL: 'Web search',
     OUROBOROS_MODEL_DEEP_SELF_REVIEW: 'Deep review', OUROBOROS_SUBAGENTS: 'Agents',
@@ -1000,13 +1015,13 @@ export function routeChoiceGroups({
     // One entry per enabled connection that holds its key. A saved choice that
     // cannot send stays selectable and says why, so a save cannot silently
     // rewrite the assignment to another listed source.
+    const apiLabel = (id, fallback) => (connections || []).find((entry) => entry?.id === id)?.choiceLabel
+        || fallback || apiProviderLabel(id, providerProfiles, connections);
     const apiValues = (providers || []).filter((provider) => provider && provider.id)
-        .map((provider) => ({ value: `${API_CHOICE_PREFIX}${provider.id}`,
-            label: provider.label || apiProviderLabel(provider.id, providerProfiles, connections) }));
+        .map((provider) => ({ value: `${API_CHOICE_PREFIX}${provider.id}`, label: apiLabel(provider.id, provider.label) }));
     const savedApi = savedChoice.startsWith(API_CHOICE_PREFIX) ? savedChoice.slice(API_CHOICE_PREFIX.length) : '';
     if (savedApi && !apiValues.some((option) => option.value === savedChoice)) {
-        apiValues.push({ value: savedChoice, label: `${apiProviderLabel(savedApi, providerProfiles, connections)}`
-            + ` (${unavailableConnectionState(savedApi, connections)})` });
+        apiValues.push({ value: savedChoice, label: `${apiLabel(savedApi)} (${unavailableConnectionState(savedApi, connections)})` });
     }
     apiValues.push({ value: '', disabled: true, label: 'Add a key in Accounts for more' });
     const remoteGroup = includeSubscriptions ? remoteChoiceGroup(remoteEngines, savedChoice) : null;

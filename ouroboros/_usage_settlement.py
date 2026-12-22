@@ -1,8 +1,7 @@
 """Normalize settlement evidence outside the ledger's monetary transaction.
 
-The writer owns state transitions; this projection owns which provider usage and
-price facts reach those rows. The estimator is passed in so the historical
-``usage_accounting.estimate_cost_optional`` seam remains patchable.
+The writer owns transitions. This projection selects usage and price facts for each row;
+passing in the estimator keeps ``usage_accounting.estimate_cost_optional`` patchable.
 
 A DeepSeek attempt is priced only from the evidence pinned on its own reserved row
 (``pricing_catalog.pin_tariff``), never a later catalog, and only for a key billed in USD:
@@ -11,9 +10,8 @@ taken after the answer arrived, so never shorter than the call) lies in the entr
 published off-peak windows; a search answered HTTP 200 with results, one request.
 Anything else, including incomplete usage, stays unknown; provider cash wins.
 
-It also names the failures that settle with no usage: the exact free OpenRouter rejections, and a send the
-host cut to give a local engine to a turn the owner awaits (``yielded_settlement``).
-"""
+The exact free OpenRouter rejections and sends cut to free a local engine for a waiting owner
+(``yielded_settlement``) settle without usage."""
 
 from __future__ import annotations
 
@@ -83,6 +81,7 @@ class ProviderJob:
 
 def received_usage(reservation, request, response, payload, extractor):
     """Which frames and tariffs a received reply can use, before its settlement transaction."""
+    from ouroboros.kimi_code import is_kimi_profile
     from ouroboros.pricing import openrouter_has_conditional_media
 
     if receipt := chat_usage_receipt(response):
@@ -93,6 +92,8 @@ def received_usage(reservation, request, response, payload, extractor):
     usage, cost, final = (extractor(response, payload=payload, provider=request.provider, opencode_go=reservation.opencode_go,
                                     provider_reported_cost_only=reported_only) if extractor is usage_from_response else extractor(response))
     usage = dict(usage or {})
+    if is_kimi_profile({"provider": request.provider, "profile": request.connection_profile}):
+        usage.pop("prompt_cache_ttl", None)  # a Kimi reply states no cache tier: the accepted attempt's own, or none
     if request.prompt_cache_ttl and not usage.get("prompt_cache_ttl"):
         usage["prompt_cache_ttl"] = request.prompt_cache_ttl
     return usage, cost, final

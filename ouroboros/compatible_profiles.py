@@ -1,17 +1,18 @@
-"""The two named OpenAI-compatible profiles and their shared key-to-endpoint binding."""
+"""The named OpenAI-compatible profiles and their shared key-to-endpoint binding."""
 from __future__ import annotations
 
 from collections.abc import Mapping
 
-from ouroboros import kimi_code, qwencloud
+from ouroboros import kimi_code, kimi_payg, qwencloud
 
 KIND = "openai-compatible"
-_ADDRESSES = {qwencloud.PROFILE: qwencloud.qwencloud_address, kimi_code.PROFILE: kimi_code.kimi_code_address}
+_ADDRESSES = {qwencloud.PROFILE: qwencloud.qwencloud_address, kimi_code.PROFILE: kimi_code.kimi_code_address,
+              kimi_payg.PROFILE: kimi_payg.kimi_payg_address}
 
 
 def profile_error(word: object) -> str:
     return ("" if isinstance(word, str) and (not word.strip() or word.strip().lower() in _ADDRESSES)
-            else "profile must be qwencloud or kimi-code")
+            else f"profile must be {', '.join(_ADDRESSES)}")
 
 
 def profile_of(row: Mapping | None) -> str:
@@ -35,6 +36,7 @@ def row_error(row: Mapping) -> str:
     profile = profile_of(row)
     if profile and not profile_address(profile, row.get("base_url")):
         return (qwencloud.invalid_address_message() if profile == qwencloud.PROFILE
+                else f"Kimi Open Platform needs its pay-as-you-go Base URL, {kimi_payg.BASE_URL}" if profile == kimi_payg.PROFILE
                 else f"Kimi Code needs its membership Base URL, {kimi_code.BASE_URL}")
     return ""
 
@@ -69,5 +71,5 @@ def target_profile(provider: str, get, connection: str) -> dict:
     if profile == kimi_code.PROFILE:
         from ouroboros.net_transport import ouroboros_client_headers
 
-        target.update(default_headers=ouroboros_client_headers(), requires_reasoning_echo=True)
+        target.update(default_headers=ouroboros_client_headers())
     return target

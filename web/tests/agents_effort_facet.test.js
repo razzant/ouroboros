@@ -7,7 +7,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { ROUTE_KIND_AGENT_SESSION, ROUTE_KIND_API_MODEL, compoundSessionEffort, compoundSessionEffortConflict } from '../modules/route_editor_primitives.js';
+import {
+    ROUTE_KIND_AGENT_SESSION, ROUTE_KIND_API_MODEL, apiConnections, compoundSessionEffort, compoundSessionEffortConflict,
+} from '../modules/route_editor_primitives.js';
 import {
     availableSubagentRowMarkup, availableSubagentsSavePayload, createAvailableSubagentsEditor, validateAvailableSubagentsSetting,
 } from '../modules/subagents_settings.js';
@@ -202,4 +204,88 @@ test('a reviewer family row reviews at the top of the chat range unless pinned',
     const html = availableSubagentRowMarkup(familyRow({ row: { review_eligible: true } }), QUIET, 0);
     assert.match(html, /<option value="" selected>Auto \(reviews at the top of the chat range\)<\/option>/);
     assert.doesNotMatch(html, /in the model name/);
+});
+
+
+// The setup contract's Kimi table (kimi_code.effort_contract), substituted: the facet shows what the table says,
+// so a rule the server changes reaches Agents without a web change.
+const KIMI_TIERS = { none: 'low', minimal: 'low', low: 'low', medium: 'high', high: 'high', xhigh: 'max', max: 'max', ultra: 'max' };
+const kimiContract = (profiles = {}, tiers = KIMI_TIERS) => ({ 'openai-compatible': { kimiEffort: { tiers, profiles: {
+    'kimi-code': { adjustable: ['k3.1-pro', 'k3'], fixed: ['kimi-for-coding-highspeed'], default: 'adjustable' },
+    'kimi-payg': { adjustable: ['kimi-k3'], fixed: ['kimi-k2.6'], default: 'generic' }, ...profiles } } } });
+const KIMI_ADDRESS = { 'kimi-code': 'https://api.kimi.ai/coding/v1', 'kimi-payg': 'https://api.moonshot.ai/v1' };
+const kimiKey = (profile, name = 'mine') => ({ OUROBOROS_CONNECTIONS: [{ kind: 'openai-compatible', name, profile,
+    base_url: KIMI_ADDRESS[profile] || 'https://example.test/v1', api_key: 'fixture' }] });
+const optionValues = (html) => [...html.matchAll(/<option value="(.*?)"/g)].map((hit) => hit[1]);
+
+test('Kimi efforts follow the setup contract for the named key and the exact model, keeping older pins shown', () => {
+    const facet = (profile, model, effort, providerProfiles = kimiContract()) => {
+        const row = api({ route: { kind: ROUTE_KIND_API_MODEL, target_id: `openai-compatible@mine::${model}` }, effort });
+        const connections = apiConnections(kimiKey(profile), providerProfiles);
+        return availableSubagentRowMarkup(row, { ...QUIET, connections }, 0).split('data-subagent-field="effort"')[1].split('</select>')[0];
+    };
+    for (const [profile, model] of [['kimi-code', 'k3.1-pro'], ['kimi-payg', 'kimi-k3'], ['kimi-code', 'future-model']]) {
+        const html = facet(profile, model, 'max');
+        assert.deepEqual(optionValues(html), ['', 'low', 'high', 'max'], `${profile} ${model}`);
+        assert.match(html, /<option value="max" selected>Max<\/option>/);
+        assert.doesNotMatch(html, /reasoning<\/option>/, 'the level is its word, as on every other row');
+    }
+    assert.match(facet('kimi-code', 'k3', 'medium'), /value="medium" selected disabled>Medium \(saved; sends High\)/);
+    assert.match(facet('kimi-code', 'kimi-for-coding-highspeed'), /disabled><option value="" selected>Fixed by the model/);
+    assert.match(facet('kimi-payg', 'kimi-k2.6'), /disabled><option value="" selected>Fixed by the model/);
+    const pinned = facet('kimi-payg', 'kimi-k2.6', 'high');
+    assert.doesNotMatch(pinned, /^[^>]*disabled>/, 'a saved pin keeps the select open, so it can be cleared');
+    assert.match(pinned, /value="high" selected disabled>High \(saved; fixed by model\)/);
+    // The common scale: no Kimi key, an unlisted Open Platform ID, an ID spelled otherwise, or no table at all.
+    assert.match(facet('', 'kimi-k3'), /value="none"/, 'a model name never makes a key Kimi’s');
+    assert.match(facet('kimi-payg', 'future-model'), /value="ultra"/);
+    assert.match(facet('kimi-payg', 'Kimi-K3'), /value="ultra"/, 'the ID is matched exactly, as the request names it');
+    assert.match(facet('kimi-code', 'k3.1-pro', '', {}), /value="none"/, 'no rules without the contract');
+    // A substituted table: the server's own change reaches the facet.
+    assert.match(facet('kimi-payg', 'kimi-k3', '', kimiContract({ 'kimi-payg': { adjustable: [], fixed: ['kimi-k3'], default: 'generic' } })),
+        /Fixed by the model/);
+    assert.deepEqual(optionValues(facet('kimi-code', 'k3', '', kimiContract({}, { ...KIMI_TIERS, medium: 'medium' }))),
+        ['', 'low', 'medium', 'high', 'max']);
+});
+
+test('an API agent on the local lane keeps the common scale whatever its key', () => {
+    const row = api({ route: { kind: ROUTE_KIND_API_MODEL, target_id: 'openai-compatible@mine::k3.1-pro (local)' } });
+    const html = availableSubagentRowMarkup(row, { ...QUIET, connections: apiConnections(kimiKey('kimi-code'), kimiContract()) }, 0);
+    assert.deepEqual(optionValues(html.split('data-subagent-field="effort"')[1].split('</select>')[0]),
+        ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+});
+
+test('Kimi levels arrive with a late contract and successive changes keep the same bound select', () => {
+    const dom = fakeEditorDom();
+    const editor = createAvailableSubagentsEditor({ doc: dom.doc, win: null });
+    const kind = 'openai-compatible', name = 'work';
+    editor.setSourceContext({ settings: kimiKey('kimi-code', name) });
+    editor.load({ enabled: true, items: [api({ route: { kind: ROUTE_KIND_API_MODEL, target_id: `${kind}@${name}::k3` }, effort: 'medium' })] });
+    assert.match(facetOf(dom.rows()[0]).innerHTML, /<option value="medium" selected>medium<\/option>/,
+        'before the contract arrives: the common scale, nothing claimed');
+    // A browser patches the drawn row (paint's discovery path); this stub redraws it, so the row is read again.
+    editor.setSourceContext({ settings: kimiKey('kimi-code', name), providerProfiles: kimiContract() });
+    const [row] = dom.rows();
+    const facet = facetOf(row);
+    assert.equal(facet.dataset.facet, 'kimi:low,high,max');
+    assert.match(facet.innerHTML, /value="medium" selected disabled>Medium \(saved; sends High\)/);
+    const select = facet.querySelector('[data-subagent-field="effort"]');
+    for (const tier of ['low', 'high', 'max']) {
+        chooseEffort(row, tier);
+        assert.equal(editor.setting.items[0].effort, tier);
+        assert.equal(facet.querySelector('[data-subagent-field="effort"]'), select);
+    }
+    editor.destroy();
+});
+
+// The table's keys may arrive in any order (a serializer that sorts them, as the setup fixture's do): the levels stand
+// in the common scale's order all the same, each stored as the tier of its own name.
+test('Kimi levels stand in the common scale\'s order whatever order the table\'s keys arrive in', () => {
+    const sorted = Object.fromEntries(Object.entries(KIMI_TIERS).sort(([a], [b]) => a.localeCompare(b)));
+    const row = api({ route: { kind: ROUTE_KIND_API_MODEL, target_id: 'openai-compatible@mine::k3.1-pro' }, effort: 'medium' });
+    const html = availableSubagentRowMarkup(row, { ...QUIET, connections: apiConnections(kimiKey('kimi-code'), kimiContract({}, sorted)) }, 0)
+        .split('data-subagent-field="effort"')[1].split('</select>')[0];
+    assert.deepEqual(optionValues(html), ['', 'low', 'high', 'max', 'medium']);
+    assert.match(html, /<option value="low">Low<\/option><option value="high">High<\/option><option value="max">Max<\/option>/);
+    assert.match(html, /value="medium" selected disabled>Medium \(saved; sends High\)/);
 });

@@ -879,36 +879,31 @@ def exception_status_code(exc: Exception) -> Optional[int]:
 
 
 def confirmed_subscription_refusal(error: Exception, *, model: str = "", use_local: bool = False) -> bool:
+    from ouroboros.kimi_code import confirmed_window_refusal
     from ouroboros.llm_claudexor import ClaudexorModelError
 
     capture = getattr(error, "physical_attempt_capture", None)
-    state = getattr(capture, "state", None)
     if isinstance(error, ClaudexorModelError):
-        return state in {"released", "settled"}
-    # A received 429 can end a membership request even with an unresolved bill.
-    return bool(model and not use_local and state in {"settled", "unresolved"} and capture.attempt_id
-                and capture.provider == "openai-compatible" and capture.model == model
-                and capture.provider_status_code == 429
-                and getattr(getattr(error, "response", None), "status_code", None) == 429
-                and not (getattr(error, "stream_incomplete", False) or getattr(error, "receiver_abandoned", False))
-                and (getattr(error, "kimi_code_refusal", None) or (None,))[0] == "subscription_window_exhausted")
+        return getattr(capture, "state", None) in {"released", "settled"}
+    return confirmed_window_refusal(error, capture, model=model, use_local=use_local)
 
 
 PRIMARY_ACCESS_WAIT_REASONS = {"auth_error": "auth", "quota_exhausted": "quota"}
 
 
-def raised_refusal_conflicts(error: BaseException, status: Optional[int], *, payload: Any = None) -> bool:
+def raised_refusal_conflicts(error: BaseException, status: Optional[int], *, payload: Any = None, provider: str = "") -> bool:
     """One work check on a raised wire refusal. Only router re-ask passes a body minus the routing receipt."""
     from ouroboros._usage_response import provider_cost_value, refusal_body_conflicts, refusal_failure_payload
     from ouroboros.llm_stream import ProviderStreamError
-    from ouroboros.transport_custody import stream_refusal_pre_output
+    from ouroboros.transport_custody import _capture_on_chain, stream_refusal_pre_output
 
     if isinstance(error, ProviderStreamError):
-        return not stream_refusal_pre_output(getattr(error, "physical_attempt_capture", None), error, verdict_body=payload)
+        return not stream_refusal_pre_output(_capture_on_chain(error), error, verdict_body=payload)
     body = refusal_failure_payload(error) if payload is None else payload
     cost = getattr(getattr(error, "response", None), "total_cost_usd", None)
     return (bool(getattr(error, "refusal_envelope_conflict", False) or getattr(error, "model_output_received", False))
-            or (cost is not None and provider_cost_value(cost) != 0) or refusal_body_conflicts(body, status))
+            or (cost is not None and provider_cost_value(cost) != 0)
+            or refusal_body_conflicts(body, status, provider=provider or getattr(_capture_on_chain(error), "provider", "")))
 
 
 def declared_wait_reason(error: Exception) -> str:

@@ -445,6 +445,7 @@ def build_setup_contract(host_mode: str = "desktop") -> dict:
     """The choices Settings and the wizard offer: under a deployment policy only the Access levels it allows,
     and a Supervisor slot its checker fixes is ``managed`` (shown, never edited or written)."""
     from ouroboros.deployment_policy import CHECKER_KEY, checker, choice_refusal, current
+    from ouroboros.kimi_code import effort_contract
 
     managed_checker = checker() is not None
     return {
@@ -454,7 +455,10 @@ def build_setup_contract(host_mode: str = "desktop") -> dict:
         "hostMode": "web" if host_mode == "web" else "desktop",
         "steps": [dict(item) for item in _STEPS],
         "providerFields": [dict(item) for item in _PROVIDER_FIELDS],
-        "providerProfiles": {key: {"label": spec[0], "providerCopy": spec[1], "modelCopy": spec[2]} for key, spec in _PROFILE_SPECS.items()},
+        # A Kimi key is a named compatible row, so its effort rules ride the compatible profile (``kimi_code``).
+        "providerProfiles": {key: {"label": spec[0], "providerCopy": spec[1], "modelCopy": spec[2],
+                                   **({"kimiEffort": effort_contract()} if key == "openai-compatible" else {})}
+                             for key, spec in _PROFILE_SPECS.items()},
         "modelSlots": [{**item, "managed": managed_checker and item["settingKey"] == CHECKER_KEY} for item in _MODEL_SLOTS],
         "runtimeModes": [dict(item) for item in _RUNTIME_MODES
                          if not choice_refusal("OUROBOROS_RUNTIME_MODE", item["value"])],

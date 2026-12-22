@@ -401,7 +401,7 @@ def returned_refusal_conflicts(capture: Any, body: Any, status: int | None) -> b
             or receipt.get("complete") is not True or receipt.get("model_output_received") is True
             or receipt.get("refusal_prior_work") or any(receipt.get(key) for key in _REFUSAL_STREAM_BINDING_CONFLICTS)):
         return True
-    return refusal_body_conflicts(body, status)
+    return refusal_body_conflicts(body, status, provider=getattr(capture, "provider", ""))
 
 
 def stream_refusal_pre_output(capture: Any, error: Any, *, verdict_body: Any = None) -> bool:
@@ -409,15 +409,15 @@ def stream_refusal_pre_output(capture: Any, error: Any, *, verdict_body: Any = N
     a verdict body without its routing receipt; the original frame and all earlier work reports stay intact."""
     from ouroboros._usage_response import refusal_body_conflicts
 
-    attempt_id = getattr(capture, "attempt_id", "")
+    attempt_id, provider = getattr(capture, "attempt_id", ""), getattr(capture, "provider", "")
     receipt = getattr(error, "stream_receipt", None)
     return bool(attempt_id and isinstance(receipt, dict) and receipt.get("attempt_id") == attempt_id
                 and receipt.get("model_output_received") is False and receipt.get("refusal_prior_work") is False
                 and not any(receipt.get(key) for key in _REFUSAL_STREAM_BINDING_CONFLICTS)
                 and not (getattr(error, "receiver_abandoned", False) or error.explicit_timeout or private_batch_diagnostic(error))
                 and not refusal_body_conflicts(error.body if verdict_body is None else verdict_body,
-                                               None if error.stream_rejected else error.status_code)
-                and not any(refusal_body_conflicts(report) for report in error.stream_prior_usage or ()))
+                                               None if error.stream_rejected else error.status_code, provider=provider)
+                and not any(refusal_body_conflicts(report, provider=provider) for report in error.stream_prior_usage or ()))
 
 
 def quiet_stream_verdict(capture: Any, error: BaseException | None) -> bool:
