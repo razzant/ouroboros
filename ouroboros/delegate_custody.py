@@ -1502,7 +1502,7 @@ def owned_project_registrations(drive_root: Any, state: Optional[Dict[str, RunCu
 
 def retire_settled_registrations(drive_root: Any, gateway: Any, *, live_task_ids=None, recoverable_handles=(),
                                  projects=None, look=None) -> None:
-    """Retire settled projects of this engine (``projects`` only, when named), then owed registrations once unused.
+    """Retire settled projects of this engine (only ``projects``, (engine, id) keys, when named), then owed registrations once unused.
     ``look()``: the current live ids and handles before each, None ends the pass. Idempotent, fail-soft."""
     from ouroboros.delegate_registration_policy import engine_facts, retire_owed
     from ouroboros.execution_domain import registration_engine
@@ -1510,7 +1510,7 @@ def retire_settled_registrations(drive_root: Any, gateway: Any, *, live_task_ids
     serving = registration_engine(engine_facts(gateway))
     by_project = {}
     for row in sorted(owned_project_registrations(drive_root), key=lambda row: row.run_id):
-        if row.settled and registration_engine(row) == serving and (projects is None or row.project_id in projects):
+        if row.settled and registration_engine(row) == serving and (projects is None or (serving, row.project_id) in projects):
             by_project.setdefault(row.project_id, row)
     look = look or (lambda: (live_task_ids, recoverable_handles))
     for project_id, owner in by_project.items():

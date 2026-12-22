@@ -247,8 +247,12 @@ def _run_terminal_duty(drive_root: pathlib.Path, step: str, latch: Any,
             _prune_review_checkouts(stop_event=stop_event)
         elif step == "registration-retirement":  # reads each owned registration's history: nobody waits for it (#5845)
             from ouroboros.delegate_custody_reconcile import delegate_wait_custody, retire_registrations
-            retire_registrations(drive_root, lambda: (_live_task_ids(), delegate_wait_custody(drive_root)[0])
-                                 if _serving_generation(stop_event) else None)
+
+            def look():  # the carriers before the live set, as the reconcile reads them: a task handed off between is seen
+                protected = delegate_wait_custody(drive_root)[0]
+                return (_live_task_ids(), protected) if _serving_generation(stop_event) else None
+
+            retire_registrations(drive_root, look)
         else:
             raise ValueError(f"unknown terminal duty: {step}")
         _step_recovered(step)
@@ -359,7 +363,7 @@ def _periodic_supervisor_maintenance(
     recovery while a queued row's archive read is owed, and owes the
     owner-Pause look (started by the tick that finds it owed, or that a member transition marked); every 600 s
     the custody block (reaping, delegated runs, the engine's route-health facts) and, each on its own stamp and
-    latch, the working copies' retirers and the review copies' retirer; every 300 s the reconcile
+    latch, the working copies' retirers, the review copies' retirer and the owned engine registrations'; every 300 s the reconcile
     block (zombie heal, the age-only retirers, drive settlement, then the maintenance dispatcher). The 20 s and
     600 s cadences stamp here before handing off; the reconcile pass stamps when it ENDS (issue #1230). A due cadence
     whose latch is still held journals the duty's stall once, with its thread's stack (``_duty_busy``).

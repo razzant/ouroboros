@@ -374,7 +374,7 @@ def test_the_registration_duty_ends_between_two_duties_and_a_later_pass_finishes
 
     retire_registrations(tmp_path, look, gateway_factory=lambda: gateway)
     assert gateway.removed == ['project-0'] and custody.replay(tmp_path)['run-1'].project_owned
-    retire_registrations(tmp_path, lambda: ({'done-1'} if len(gateway.removed) > 1 else {'done-2'}, ()),
+    retire_registrations(tmp_path, lambda: ({'done-2'} if len(gateway.removed) > 1 else set(), ()),
                          gateway_factory=lambda: gateway)
     assert gateway.removed == ['project-0', 'project-1']  # ``done-2`` came alive again before its turn
     retire_registrations(tmp_path, lambda: (set(), ()), gateway_factory=lambda: gateway)

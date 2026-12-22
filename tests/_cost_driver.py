@@ -984,7 +984,7 @@ def _companions(srv: Any, root: pathlib.Path, facts: Dict[str, Any], ctx: Any = 
         return "an owed late-review row that names nothing it can owe"
 
     def owned_registration() -> str:
-        """An ended task's settled run still owns the engine registration it made: the duty asks for the engine."""
+        """An ended task's settled run still owns the engine registration it made: the duty asks whether it may go."""
         from ouroboros import delegate_custody as custody
         from tests._bound_registration import owner_facts
         from tests._scale_root import _settled_task

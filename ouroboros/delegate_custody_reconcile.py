@@ -204,11 +204,11 @@ def reconcile_task_runs(drive_root: Any, task_id: str, *,
     held = [c for c in view["runs"].values() if not c.settled]
     named = [_retain_panel_invocation(drive_root, record) for record in view["pending"]
              if _custody().review_owned_source(record.get("source"))]
-    # Also the task's OWN registrations no later run may continue, once settled (a one-shot process may never see
-    # the ``registration-retirement`` duty's tick); every other one of the installation is that duty's (#5845).
+    # Also the task's OWN registrations no later run may continue (a review's), once settled: a one-shot process may
+    # never see the ``registration-retirement`` duty's tick. Every other one is that duty's (#5845).
     # A registration with ANY other unsettled run on its engine is live; unsettled runs are held rows.
     owned = {(registration_engine(r), r.project_id) for r in view["runs"].values() if r.project_owned and r.project_id
-             and (not r.settled or not still_continuable(drive_root, r, None))}
+             and not still_continuable(drive_root, r, None)}
     owned -= ({(registration_engine(r), r.project_id) for r in open_held_runs(drive_root).values()
                if r.project_id and r.run_id and not r.settled and r.run_id not in view["runs"]} if owned else set())
     if not held and not owned:
@@ -626,9 +626,12 @@ def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: 
             if observed["action"] in ("accepted_start_bound", "invocation_closed"):  # in flight or unknown is no news
                 outcomes.append(observed)
         if registrations:
+            from ouroboros.execution_domain import registration_engine
+
             _custody().retire_settled_registrations(
                 drive_root, gateway, live_task_ids=live_task_ids, recoverable_handles=recoverable_handles, look=look,
-                projects={str(row["project_id"] if isinstance(row, dict) else row.project_id) for row in registrations})
+                projects={(registration_engine(row), str(row["project_id"] if isinstance(row, dict) else row.project_id))
+                          for row in registrations})
         from ouroboros.remote_retirement import owns_remote_copy, retire_settled_copies
 
         copies = [row for row in copies if owns_remote_copy(row)]

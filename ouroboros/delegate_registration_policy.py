@@ -25,7 +25,7 @@ created it holds the duty to retire it, the others adopt it. The duty is acted o
 only under the registration's lock and only once nothing else on that engine uses it
 (``registration_use``; a start of another project in its folder holds it too,
 ``delegate_workspace_hold``); a creator that never ran leaves it owed
-(``owe_registration``) to the custody sweep, and an adopter's start request is
+(``owe_registration``) to the registration duty, and an adopter's start request is
 written while the registration is held (``registration_held``). A release keeps the
 registration and its folder marked until a definite answer; after a lost one, a later pass
 sends the same bound release (``mark_release``, then ``send_release``).
@@ -961,7 +961,7 @@ def registration_use(drive_root, record, *, live_task_ids=None, recoverable_hand
 def owe_registration(drive_root: Any, project_id: str, engine: Dict[str, Any], *, task_id: str = "",
                      invocation_id: str = "", reason: str = "", uses=()) -> bool:
     """Keep the retirement of a registration this host created that no run row owns: its REGISTRATION_OWED row
-    (``delegate_custody_current.OWED``), which its engine's custody sweep retires once nothing uses it and its
+    (``delegate_custody_current.OWED``), which the ``registration-retirement`` duty retires once nothing uses it and its
     PROJECT_RETIRED closes. ``uses``: the live uses its creation met (``delegate_workspace_hold.creation_fence``).
     Whether the row landed; a lost one leaves the registration to the engine."""
     from ouroboros import delegate_custody as custody
@@ -989,7 +989,7 @@ def retire_owed(drive_root: Any, gateway: Any, *, live_task_ids=None, recoverabl
         if registration_engine(engine_facts(gateway)) != registration_engine(owed):
             continue  # another engine's registration: that engine's pass retires it
         project_id = str(owed.get("project_id") or "")
-        if project_id in examined or projects is not None and project_id not in projects:
+        if project_id in examined or projects is not None and (registration_engine(owed), project_id) not in projects:
             continue  # the settled-owner pass above just examined this id on this engine, or nobody asked for it
         if (now := look() if look else (live_task_ids, recoverable_handles)) is None:
             return
