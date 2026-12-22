@@ -331,7 +331,7 @@ def test_retry_after_a_failed_census_read_reads_what_is_true_now(serving, monkey
 
 
 def _failed_work_observation(serving, monkeypatch, failure):
-    from ouroboros import budget_pause, place_arrivals
+    from ouroboros import budget_pause, projects_registry
     from ouroboros.task_results import write_task_result
     from supervisor import tree_census
     from tests._budget_pause_exact_helpers import _parked
@@ -341,7 +341,7 @@ def _failed_work_observation(serving, monkeypatch, failure):
     affected_chat = 1 if custody else 12
     origin = {}
     if failure == "telegram-collision":
-        from ouroboros import dialogue_store, project_dialogue, projects_registry
+        from ouroboros import dialogue_store, project_dialogue
 
         project = projects_registry.create_project(serving.root, "colliding-room", name="Colliding Room",
                                                   origin="owner_ui")
@@ -351,7 +351,7 @@ def _failed_work_observation(serving, monkeypatch, failure):
         dialogue_store.append(serving.root, "chat", {**identity, "direction": "in", "source": "skill:telegram"},
                               emit_live=False)
         ref = project_dialogue.build_owner_message_ref(**identity)
-        # The task carries the opening ref, not the Telegram metadata: after both room sets read successfully,
+        # The task carries the opening ref, not the Telegram metadata: after the Project rooms read successfully,
         # resolving this exact row is the only way to tell the DM from the Project with the same id.
         origin = {"origin_message_ref": ref}
         heal_collision = _fails_until_healed(monkeypatch, project_dialogue, "resolve_owner_message_source",
@@ -378,7 +378,8 @@ def _failed_work_observation(serving, monkeypatch, failure):
                                   lambda attempt, *_: attempt["attempt_id"] == "lost-send")
     if failure == "telegram-collision":
         return heal_collision
-    return _fails_until_healed(monkeypatch, place_arrivals, "place_room_chats")
+    return _fails_until_healed(monkeypatch, projects_registry, "list_reserved_projects",
+                              lambda _root, **kwargs: kwargs.get("strict"))
 
 
 def _assert_paused_controls(work, task_id):
@@ -414,8 +415,10 @@ def test_failed_work_observation_retries_at_the_same_revision(serving, monkeypat
         return response.headers[publication.GENERATION_HEADER], body, works
 
     before, body, works = read()
-    gap = {"reason": "attempt_custody_unreadable" if custody else "conversion_rooms_unavailable", "task_id": "affected"}
-    assert body["works_complete"] is False and body["works_gaps"] == [gap]
+    gaps = [{"reason": "attempt_custody_unreadable" if custody else "conversion_rooms_unavailable", "task_id": "affected"}]
+    if failure == "conversion_rooms_unavailable":  # the same unread registry proves no owner action's room either
+        gaps.append({"reason": "owner_action_unconfirmed", "task_id": "healthy"})
+    assert body["works_complete"] is False and body["works_gaps"] == gaps
     assert "temporary read failure" not in json.dumps(body)
     if custody:
         assert [t["ids"] for t in works["affected"]["tails"] if t["kind"] == "model"] == [["known-send"]]
@@ -425,7 +428,7 @@ def test_failed_work_observation_retries_at_the_same_revision(serving, monkeypat
         assert works["healthy"]["convertible_to_project"] is True
 
     repeated, body, _ = read()
-    assert repeated != before and body["works_gaps"] == [gap]
+    assert repeated != before and body["works_gaps"] == gaps
     heal()  # no task, queue, usage or room revision changes
     fresh, body, works = read()
     assert fresh != repeated and body["works_complete"] is True and body["works_gaps"] == []

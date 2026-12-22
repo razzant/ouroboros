@@ -57,6 +57,18 @@ def _call(data, *, model=OPUS, provider="openrouter", prompt, read=0, write=0, o
     return attempt
 
 
+def _ask(**query):
+    """One Costs request whose page is still connected."""
+    from urllib.parse import urlencode
+
+    from starlette.requests import Request
+
+    async def receive():
+        return {"type": "http.request"}
+
+    return Request({"type": "http", "query_string": urlencode(query).encode()}, receive)
+
+
 def _settle(attempt, *, prompt, read=0, write=0, output=0, cost, ttl="1h"):
     ua.settle_attempt(attempt, {"prompt_tokens": prompt, "completion_tokens": output, "cached_tokens": read,
                                 "cache_write_tokens": write, "prompt_cache_ttl": ttl}, cost_usd=cost, cost_final=True)
@@ -205,15 +217,13 @@ def test_cache_writes_are_grouped_by_what_each_followed(root):
 
 
 def test_the_endpoint_adds_the_period_only_when_asked(root, monkeypatch):
-    from types import SimpleNamespace
-
     from ouroboros.gateway.history import make_cost_breakdown_endpoint
 
     _call(root, prompt=100, read=40, write=30, output=5, cost=0.25, prefix={"departs": "first"})
     endpoint = make_cost_breakdown_endpoint(root)
 
     def get(**query):
-        return json.loads(asyncio.run(endpoint(SimpleNamespace(query_params=query))).body)
+        return json.loads(asyncio.run(endpoint(_ask(**query))).body)
 
     plain = get()
     assert "period" not in plain and plain == json.loads(asyncio.run(endpoint(None)).body)
@@ -825,8 +835,6 @@ def test_a_confirmed_bill_the_text_counts_cannot_explain_stays_whole_and_is_neve
     the same reply also reports audio or image tokens, the row retains that usage and no text tariff can say how
     the bill divides: the period keeps the whole $0.031 as the model's cost and as its unshared part, the write's
     cause row too, and invents no share. The reply with text alone shares the $0.031 out by the price list."""
-    from types import SimpleNamespace
-
     from ouroboros.gateway.history import make_cost_breakdown_endpoint
 
     attempt = _call(root, prompt=100, cost=None, settle=False)
@@ -855,7 +863,7 @@ def test_a_confirmed_bill_the_text_counts_cannot_explain_stays_whole_and_is_neve
             == (30, 1, 0, 0.0)
     assert ua.read_usage_records(root) == before  # the display reprices and rewrites nothing
     # The Costs endpoint serves that very view beside the page's unchanged total.
-    served = json.loads(asyncio.run(make_cost_breakdown_endpoint(root)(SimpleNamespace(query_params={"period": "24h"}))).body)
+    served = json.loads(asyncio.run(make_cost_breakdown_endpoint(root)(_ask(period="24h"))).body)
     assert served["total_cost"] == 0.031 and served["period"]["models"] == json.loads(json.dumps(view["models"]))
 
 
@@ -928,7 +936,7 @@ def test_project_days_at_the_costs_endpoint_uses_root_room_and_the_recorded_mone
     endpoint = make_cost_breakdown_endpoint(root)
 
     def get(**params):
-        result = asyncio.run(endpoint(SimpleNamespace(query_params=params)))
+        result = asyncio.run(endpoint(_ask(**params)))
         assert result.status_code == 200
         return json.loads(result.body)
 
@@ -1094,7 +1102,7 @@ def test_project_days_reports_ledger_integrity_degraded_without_global_aggregati
     endpoint = make_cost_breakdown_endpoint(root)
 
     def get_alone(selector):
-        result = asyncio.run(endpoint(SimpleNamespace(query_params={"view": "project_days", "project_days": selector})))
+        result = asyncio.run(endpoint(_ask(view="project_days", project_days=selector)))
         assert result.status_code == 200
         return json.loads(result.body)["project_days"]
 

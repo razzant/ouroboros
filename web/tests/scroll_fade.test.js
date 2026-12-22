@@ -5,8 +5,7 @@ import { bindScrollFade, replaceScrollFade, revealPastFade } from '../modules/sc
 import { ROOM_EDGE_HTML } from '../modules/page_header.js';
 
 // A room's feed carries no fade (DESIGN principle 9, owner 21.10): what darkens content under its glass is the
-// bar's and the composer's own drawing. A mask on the feed would also make it one stacking context and drop the
-// lazy-load margin of the photos inside it.
+// bar's and the composer's own drawing. A mask on the feed would also drop the lazy-load margin of the photos inside it.
 const ROOM_FEED = /(?:#chat-messages|\.chat-messages)(?![\w-])/;
 function topLevel(text, separator) {  // split outside parentheses, so `:is(a, b) .c` keeps its group
     const parts = [];

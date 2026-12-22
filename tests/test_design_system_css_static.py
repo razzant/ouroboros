@@ -242,6 +242,23 @@ def test_no_has_on_an_element_holding_a_rooms_rows():
         assert not has_on_a_row_holder(selector), selector
 
 
+# A room's feed is one stacking context. Without it WebKit gives every row after a work card's moving dots a layer of its
+# own, and a fast scroll under live work runs into rows not painted yet. No browser test sees an engine's layers: this
+# static check is the guard.
+def feed_isolation(css):
+    """(selectors, value) of every `isolation` a rule sets on a room's feed itself, not on what the feed holds."""
+    return [(" ".join(selectors.split()), value) for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", without_comments(css))
+            for value in re.findall(r"(?<![\w-])isolation\s*:\s*([\w-]+)", body)
+            if any(re.search(r"[#.]chat-messages(?![\w-])", top_level(one, COMBINATORS)[-1]) for one in top_level(selectors, ","))]
+
+
+def test_a_rooms_feed_is_one_stacking_context():
+    found = [rule for path in first_party_sheets() for rule in feed_isolation(path.read_text(encoding="utf-8"))]
+    assert found == [("#chat-messages, .chat-messages", "isolate")], "Both feeds, and no rule takes it back (comment above)"
+    assert feed_isolation(".project-panel .chat-messages { isolation: auto; }") == [(".project-panel .chat-messages", "auto")]
+    assert feed_isolation(".chat-messages .x { isolation: isolate; }") == [], "a row's own isolation is not the feed's"
+
+
 # DEVELOPMENT "Design System": no `:has()` argument tests `:empty`, `:focus`, or `:focus-within`, at any depth. The system WebKit (the macOS app's
 # WKWebView, Safari, iOS; measured on 26.4, 2026-11-15) does not re-match it when content comes or goes after the
 # first paint, so the rule keeps its first answer until something else restyles the subtree: Back placed in a header

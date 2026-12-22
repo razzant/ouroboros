@@ -10,10 +10,12 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import os
 import pathlib
 import subprocess
 import sys
 import time
+import types
 
 import pytest
 
@@ -310,6 +312,14 @@ def test_a_nested_capture_and_a_changed_source_stay_in_this_process(tmp_path, mo
     monkeypatch.setattr(job, "JOBS_SINCE", time.time())
     monkeypatch.setattr(job, "LAST_JOB", {})  # this test's own: a later test of this process reads none
     assert job._here(root, dict(_TASK)) is None  # a pool worker with its source as it started: a job may run
+    from ouroboros.extension_import_staging import _module_key
+    edited = tmp_path / "plugin.py"
+    edited.write_text("", encoding="utf-8")
+    os.utime(edited, (time.time() + 60,) * 2)
+    for name, veto in ((_module_key("telegram"), False), ("ouroboros.edited_core", True)):
+        monkeypatch.setitem(sys.modules, name, types.SimpleNamespace(__file__=str(edited)))
+        assert ("changed on disk" in (job._here(root, dict(_TASK)) or "")) is veto, name  # a skill's code is not the job's
+        monkeypatch.delitem(sys.modules, name)
     with capture(root):
         assert job._here(root, dict(_TASK)) == ""  # inside another capture: that capture's state, read here
     monkeypatch.setattr(job, "JOBS_SINCE", 1.0)  # every module is newer than this process's start

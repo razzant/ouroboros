@@ -251,13 +251,23 @@ def test_timeout_marks_evolution_reaping_before_scheduler_can_replace_it(tmp_pat
 
 
 def test_assignment_dispatches_exact_uncommitted_evolution_claim(tmp_path, monkeypatch):
-    workers, task, _tx, worker, inbox, events = _assignment_case(tmp_path, monkeypatch)
+    workers, task, tx, worker, inbox, events = _assignment_case(tmp_path, monkeypatch)
 
     workers.assign_tasks()
 
-    assert inbox.items == [task]
+    [packet] = inbox.items
+    running = workers.RUNNING[task["id"]]
+    # The handoff's clock sample stays in the worker's packet for ``agent._settle_start_origin``;
+    # ``_bind_running`` takes it off the row and records it as ``started_at``.
+    dispatched_at = packet["_execution_dispatched_at"]
+    assert packet == {**task, "_execution_dispatched_at": dispatched_at}
+    assert running["started_at"] == dispatched_at
+    assert "_execution_dispatched_at" not in task
+    assert "_execution_dispatched_at" not in running["task"]
+    # Packet and row share nested metadata, so hold the claim to the fixture's own record.
+    assert packet["metadata"]["evolution_transaction"] == tx
     assert worker.busy_task_id == task["id"]
-    assert workers.RUNNING[task["id"]]["task"] == task
+    assert running["task"] == task
     assert events.items == []
 
 

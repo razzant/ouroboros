@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ElementStub, installDom, nextFrame, restoreDom, walkCard } from './chat_dom_fixture.js';
+import { socketListeners } from './helpers/socket_listeners.js';
 import { stampNodeTimestamp } from '../modules/chat_activity.js';
 import { createChatInstance } from '../modules/chat.js';
 import { createMainWaiting } from '../modules/main_waiting.js';
@@ -1057,10 +1058,10 @@ function portalWaitPage(t, fetchImpl, chatId = 1) {
     const env = installDom(fetchImpl), previousCss = globalThis.CSS;
     globalThis.CSS = { escape: value => String(value) };
     document.body = env.mount;
-    const handlers = new Map();
+    const handlers = socketListeners();
     let online = true;
     const instance = createChatInstance({ chatId, projectId: chatId === 1 ? '' : 'build', idPrefix: 'chat', mountEl: env.mount, updateUnreadBadge() {},
-        ws: { on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); }, isConnected: () => online },
+        ws: { on: handlers.on, isConnected: () => online },
         state: { activePage: 'chat', projectChatIds: new Set([12]), unreadCount: 0 },
         stateSnapshots: { gate: async () => null },
     });

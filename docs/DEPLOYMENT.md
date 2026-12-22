@@ -921,6 +921,9 @@ deployment connects a destination of its own.
   bytes. `read_paths` (`n`, `total_ms`, `max_ms`) records reader work: `server` times each
   inline build, including exceptions; `child` times admitted dispatch, including input
   capture, through a complete status reply, including HTTP refusals returned by the child.
+  `child.sections_ms` sums that process's own steps over the same replies (`context`, `lens`,
+  `selection`, `rows`, `truth`; `total` is its whole build); the rest of its `total_ms` is
+  input capture, a thread and the pipe.
   Slot waits, server-side refusals before a build and child failures without complete
   status replies do not count. A HEAD that produces timed work counts only by path.
   Path counts follow completion, even after a client leaves; they can differ from GET

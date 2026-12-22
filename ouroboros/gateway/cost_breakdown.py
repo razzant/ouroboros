@@ -138,7 +138,11 @@ def _compat_cost_groups(
     return dict(sorted(result.items(), key=lambda item: item[1]["cost"], reverse=True))
 
 def make_cost_breakdown_endpoint(data_dir: pathlib.Path):
-    from starlette.responses import JSONResponse
+    from starlette.responses import JSONResponse, Response
+
+    from ouroboros.gateway._helpers import run_sync_to_completion
+
+    scanning = asyncio.Lock()
 
     def _period_view(period: str) -> Dict[str, Any]:
         """The optional period view (``cost_period``); its own failure never takes the page's totals with it."""
@@ -247,15 +251,23 @@ def make_cost_breakdown_endpoint(data_dir: pathlib.Path):
                    if selector is not None else {}),
             }, status_code=503)
 
-    async def api_cost_breakdown(request: Request) -> JSONResponse:
+    async def api_cost_breakdown(request: Request) -> Response:
         """Return ledger-derived breakdowns; ``period`` and ``project_days`` add independent views, and
         ``view=project_days`` answers that view alone."""
         # Off the event loop (as ``gateway/state.py`` does): a ledger read, stale
         # path or a cold first replay, must never hold every HTTP client behind it.
         params = getattr(request, "query_params", None) or {}
-        return await asyncio.to_thread(_cost_breakdown_response, str(params.get("period") or ""),
-                                       params.get("project_days"), str(params.get("days", "7")),
-                                       str(params.get("view") or ""))
+        period, selector = str(params.get("period") or ""), params.get("project_days")
+        view = str(params.get("view") or "")
+        ask = (_cost_breakdown_response, period, selector, str(params.get("days", "7")), view)
+        if not period and selector is None and view != "project_days":
+            return await asyncio.to_thread(*ask)
+        # These views walk the ledger's window page by page: one at a time, so repeated asks never fill the thread
+        # pool that history, state and tasks share. A turn ends with its thread, not with a cancelled caller.
+        async with scanning:
+            if await request.is_disconnected():
+                return Response(status_code=499)  # the page left while it waited: nobody would read this scan
+            return await run_sync_to_completion(*ask)
 
     return api_cost_breakdown
 

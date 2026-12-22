@@ -850,7 +850,12 @@ def breaches(record: Dict[str, Any], places: Dict[str, Place], *, sequence: str,
              and event.get("provider_code") == "model_capacity_unavailable"]
     if queue:
         found.append(f"P5 queue: the install's own queue refused {len(queue)} requests (it keeps a place instead)")
-    waits = [text for text in record["said"] if "waits in line" in text and "keeps its model" in text]
+    # Check the work's actual feed independently of the formatter. A refusal or a fallback notice cannot stand in
+    # for a waiting send, and a work that never queued should not receive even an incomplete waiting note.
+    waits = [text for text in record["said"] if "waiting in the model queue" in text]
+    for notice in waits:
+        if not all(part in notice for part in ("Requests at once per model", "nothing sent, $0)", "keeps its model")):
+            found.append(f"P5 words: incomplete queue note {notice!r}")
     told = [entry["n"] for entry in record["log"]
             if "in line under this install's Requests at once per model limit" in entry["facts"]]
     if queued != bool(waits) or queued != bool(told):

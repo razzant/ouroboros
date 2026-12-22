@@ -260,15 +260,7 @@ def _card_role_facts(result: dict, rooms, drive_root) -> dict:
                     reserved_chats = frozenset(
                         int(p["chat_id"]) for p in (reserved_map or {}).values() if p.get("chat_id") is not None
                     )
-                placed_chats = getattr(rooms, "placed", None) if rooms is not None else None
-                if placed_chats is None and role_root is not None:
-                    from ouroboros.place_arrivals import place_room_chats
-
-                    placed_chats = frozenset(int(c) for c in place_room_chats(role_root))
-                main_room = is_main_room_record(
-                    result, drive_root=role_root, project_chat_ids=reserved_chats,
-                    place_chats=placed_chats or frozenset(),
-                )
+                main_room = is_main_room_record(result, drive_root=role_root, project_chat_ids=reserved_chats)
         else:
             main_room = None
         facts = {
@@ -453,11 +445,11 @@ class PageRooms:
     nothing reads neither. A failed snapshot builds nothing, and the next question reads again. ``reads`` (the page's
     ``TaskReads``) and ``answer_ids`` share each pinned answer's words and id among its cards (``current_answer``)."""
 
-    __slots__ = ("root", "_resolve", "_reserved_chats", "_placed", "reads", "answer_ids", "role_cache")
+    __slots__ = ("root", "_resolve", "_reserved_chats", "reads", "answer_ids", "role_cache")
 
     def __init__(self, root) -> None:
-        self.root, self._resolve, self._reserved_chats, self._placed, self.reads, self.answer_ids, self.role_cache = (
-            root, None, None, None, None, {}, {}
+        self.root, self._resolve, self._reserved_chats, self.reads, self.answer_ids, self.role_cache = (
+            root, None, None, None, {}, {}
         )
 
     def _ensure_resolver(self):
@@ -480,14 +472,6 @@ class PageRooms:
     def reserved_chats(self):
         self._ensure_resolver()
         return self._reserved_chats
-
-    @property
-    def placed(self):
-        if self._placed is None:
-            from ouroboros.place_arrivals import place_room_chats
-
-            self._placed = frozenset(int(c) for c in place_room_chats(self.root))
-        return self._placed
 
     def with_saved_publication(self, endings, result: dict) -> dict:
         """``result`` for a history read that lands between a publication's two saves (``terminal_projection._append_project``:
