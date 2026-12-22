@@ -147,9 +147,7 @@ def placement_basis(drive_root: Any, task_id: str, project_id: str, *, episodes:
     return project_admission_view(drive_root, bound or project_id, allow_unregistered=not bound)
 
 
-def is_main_room_record(
-    record: Any, *, drive_root: Any = None, project_chat_ids: Any = (), place_chats: Any = (),
-) -> bool | None:
+def is_main_room_record(record: Any, *, drive_root: Any = None, project_chat_ids: Any = ()) -> bool | None:
     """True when ``record`` lives in canonical Main (Web chat 1, non-reserved owner room, or
     colliding Telegram DM not addressed to the Project); False for Project/Place/hidden/A2A rooms."""
     from collections.abc import Mapping
@@ -161,7 +159,7 @@ def is_main_room_record(
         return None
     if chat == WEB_UI_CHAT_ID:
         return True
-    if not (OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1]) or chat in place_chats:
+    if not OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1]:
         return False
     if chat not in project_chat_ids:
         return True

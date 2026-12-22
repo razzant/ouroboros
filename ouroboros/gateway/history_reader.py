@@ -326,7 +326,7 @@ class HistoryReader:
                 else:
                     if repairs is not None and decoded is not None:
                         decoded["repairs"] = repairs  # only a complete matching frame
-                    future.set_result((status, body, kind))
+                    future.set_result((status, body, kind, reply.get("sections_ms")))
             # An abandoned dispatch may already have left the table. Drain its
             # frame to keep the next reply readable; do not invent a broken pipe.
 
@@ -462,12 +462,12 @@ class HistoryReader:
             self._requests[request_id] = (future, DECODED_CURSOR.get())
         try:
             await asyncio.to_thread(self._send, request_id, selectors, live)
-            result = await asyncio.wrap_future(future)
+            *result, sections = await asyncio.wrap_future(future)
         finally:
             with self._lock:
                 self._requests.pop(request_id, None)
-        count_read_path("child", time.perf_counter() - started)
-        return result
+        count_read_path("child", time.perf_counter() - started, sections)
+        return tuple(result)
 
     def _release_slot(self, task):
         self._slots.release()
@@ -516,6 +516,7 @@ def begin_generation(root):
 
 
 def _responses(source, output, data_root):
+    from ouroboros.context_timing import measured_sections, section_spans
     from ouroboros.gateway import history  # complete imports before READY
     from ouroboros.gateway.history_paging import DECODED_CURSOR, REPAIR_SETTLED
     from ouroboros.gateway.history_response import assemble
@@ -527,10 +528,11 @@ def _responses(source, output, data_root):
         decoded = {}
         cursor_token = DECODED_CURSOR.set(decoded)
         try:
-            with thread_read_connections():
+            with thread_read_connections(), measured_sections():
                 status, body, kind = assemble(history._assemble_history_response, data_root,
                                               **request["selectors"], live=request["live"])
-            meta = {"id": request["id"], "status": status, "cursor_kind": kind}
+                sections = section_spans()["sections_ms"]
+            meta = {"id": request["id"], "status": status, "cursor_kind": kind, "sections_ms": sections}
             if status == 200 and kind == "after" and decoded.get("repairs") == REPAIR_SETTLED:
                 meta["repairs"] = REPAIR_SETTLED
         except Exception:

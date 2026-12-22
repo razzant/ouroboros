@@ -1,5 +1,5 @@
 /** The silence interval of a computer, and what it means for one running session there (docs/DESIGN.md §5 "Room work
- * status" › "A session on another computer"; Settings › a computer's page).
+ * status" › "A session on another computer"; Settings › Claudexor engines › a computer's page).
  *
  * - The owner chooses it per trusted computer BEFORE a session starts: how long a session there may keep running, and
  *   costing, after this Mac stops answering, and after a Panic or a Stop that is not confirmed. It applies to new

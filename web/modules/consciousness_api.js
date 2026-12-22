@@ -296,7 +296,7 @@ export function normalizeConsciousness(raw, { enabled } = {}) {
             taskId: text(row?.task_id), title: text(row?.title), cause: text(row?.cause), causeLabel: text(row?.cause_label),
         })).filter((row) => row.taskId),
         placesBrief: list(bg.places_brief).map((row) => ({
-            id: text(row?.place_id), label: text(row?.label), state: text(row?.state), unanswered: count(row?.unanswered),
+            id: text(row?.place_id), label: text(row?.label), state: text(row?.state),
         })).filter((row) => row.id),
         recentWakes: Array.isArray(bg.recent_wakes) ? bg.recent_wakes.map(normalizeWake).slice(0, 50) : null,
     };

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
 import { installDom, nextFrame, restoreDom, ElementStub, PREVIEW_SCOPE, toastMessages, walkCard } from './chat_dom_fixture.js';
+import { socketListeners } from './helpers/socket_listeners.js';
 import { previewEntryKey, PREVIEW_FAMILY, PREVIEW_KEY, PREVIEW_RECORD } from '../modules/chat_preview.js';
 import { roomSocket } from '../modules/room_retire.js';
 import { projection, room, work } from './work_fixture.js';
@@ -21,7 +22,7 @@ const page = (messages, cursor = 'page:recent', next = null) => ({
 // the test settles, or `{ httpStatus, body }` for a refused read.
 function fixture(t, initial = page([]), fetchPage = null, { seed = null, canShowSavedProfile = () => true, chatId = 2 } = {}) {
     let response = initial, revision = 0;
-    const calls = [], urls = [], handlers = new Map();
+    const calls = [], urls = [], handlers = socketListeners();
     const { prior, mount } = installDom(async (url, init) => {
         if (String(url).startsWith('/api/chat/history')) {
             const cursor = new URL(String(url), 'http://local').searchParams.get('cursor');
@@ -38,7 +39,7 @@ function fixture(t, initial = page([]), fetchPage = null, { seed = null, canShow
     globalThis.WebSocket = { OPEN: 1 };
     const instance = createChatInstance({
         // The room's view of the page socket, as app.js gives Main and every Project (a bare page socket hid #4149's gap).
-        ws: roomSocket({ on(type, handler) { handlers.set(type, handler); return () => handlers.delete(type); },
+        ws: roomSocket({ on: handlers.on,
             isConnected: () => true, canShowSavedProfile, send() {} }),
         state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 },
         updateUnreadBadge() {}, stateSnapshots: { begin: () => ({ generation: 1, requestedAt: Date.now() }), gate() { return Promise.resolve(this.begin()); },
@@ -1150,7 +1151,7 @@ for (const historyFirst of [true, false]) test(`a mounted skill Reply waits for 
     const receipt = { type: 'chat_row_saved', chat_id: chatId, ts: TS, pending_row: pending,
         row_address: address, stored_history_id: saved.history_id };
     let newest = page([]), revision = 0;
-    const handlers = new Map(), sends = [];
+    const handlers = socketListeners(), sends = [];
     const { prior, mount } = installDom(async (url) => ({ ok: true, json: async () => ({
         profile_scope: PREVIEW_SCOPE, ...(String(url).startsWith('/api/chat/history') ? newest : { active_direct_turns: [] }),
     }) }));
@@ -1158,7 +1159,7 @@ for (const historyFirst of [true, false]) test(`a mounted skill Reply waits for 
     const priorSocket = globalThis.WebSocket;
     globalThis.WebSocket = { OPEN: 1 };
     const instance = createChatInstance({
-        ws: roomSocket({ ws: { readyState: 1 }, on(type, handler) { handlers.set(type, handler); return () => handlers.delete(type); },
+        ws: roomSocket({ ws: { readyState: 1 }, on: handlers.on,
             isConnected: () => true, servingProfileScope: () => PREVIEW_SCOPE, send: (...args) => sends.push(args) }),
         state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 }, updateUnreadBadge() {},
         stateSnapshots: { begin: () => ({ generation: 1, requestedAt: Date.now() }), gate() { return Promise.resolve(this.begin()); },
@@ -2913,8 +2914,8 @@ const REGISTRY_REFUSAL = { httpStatus: 503, body: { reason_code: 'history_source
     project_registry: 'unavailable', detail: 'Project registry unavailable' } };
 
 function archiveRoom(t, initial, { asPanel = false, older = null, archive = null, onReadingLatest, seed } = {}) {
-    let response = initial;
-    const calls = [], sharedReads = [], handlers = new Map();
+    let response = initial, connected = true;
+    const calls = [], sharedReads = [], handlers = socketListeners();
     const { prior, mount } = installDom(async (url, init = {}) => {
         const address = new URL(String(url), 'http://local');
         calls.push(address);
@@ -2936,7 +2937,7 @@ function archiveRoom(t, initial, { asPanel = false, older = null, archive = null
     const priorSocket = globalThis.WebSocket;
     globalThis.WebSocket = { OPEN: 1 };
     const instance = createChatInstance({
-        ws: { on(type, handler) { handlers.set(type, handler); return () => handlers.delete(type); }, isConnected: () => true, send() {} },
+        ws: { on: handlers.on, isConnected: () => connected, send() {} },
         state: { activePage: 'chat', projectChatIds: new Set(asPanel ? [2] : []), unreadCount: 0 },
         updateUnreadBadge() {}, idPrefix: 'chat', mountEl: mount, chatId: asPanel ? 2 : 1, asPanel, onReadingLatest,
         stateSnapshots: { begin: () => ({ generation: 1, requestedAt: Date.now() }), gate() { return Promise.resolve(this.begin()); },
@@ -2952,8 +2953,9 @@ function archiveRoom(t, initial, { asPanel = false, older = null, archive = null
         note: () => [...[instance.page, edge()].flatMap(node => node?.querySelectorAll('.chat-load-older-note') || [])
             .map(node => node.textContent), ...toastMessages(doc.body)].join(' '),
         restored: () => toastMessages(doc.body).find(text => text.startsWith('Project list')),
-        reconnect: () => handlers.get('open')({ previouslyConnected: true }),
-        disconnect: () => handlers.get('close')(),
+        status: () => instance.page.querySelector('.status-badge').textContent,
+        reconnect: () => { connected = true; handlers.get('open')({ previouslyConnected: true }); },
+        disconnect: () => { connected = false; handlers.get('close')(); },
     };
 }
 
@@ -2994,6 +2996,7 @@ test('Load more history and reconnect route a new registry refusal to Main’s a
     assert.equal(f.calls.some(url => url.searchParams.get('cursor') === 'older-1'), true);
     assert.equal(f.door().hidden, false, 'Load more encountered the typed refusal');
     f.disconnect();
+    assert.equal(f.status(), 'Reconnecting…', 'the room heard its socket close');
     f.respond(page([row('chat:2', 'fresh')], 'page:new'));
     f.reconnect();
     await drain();
@@ -3189,7 +3192,11 @@ for (const mode of ['rechain', 'latest']) {
         const before = reads().length;
         let returning;
         if (mode === 'latest') returning = f.instance.showLatest({ reason: 'retry' });
-        else { f.disconnect(); f.reconnect(); }
+        else {
+            f.disconnect();
+            assert.equal(f.status(), 'Reconnecting…', 'the room heard its socket close');
+            f.reconnect();
+        }
         await settle(() => reads().length > before);
         await drain(3);  // let ↓ land at its retained end before the finger comes down
         assert.deepEqual(reads().slice(before).map(url => url.searchParams.get('cursor')), [null]);

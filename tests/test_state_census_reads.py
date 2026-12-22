@@ -413,33 +413,30 @@ def test_a_busy_split_keeps_completed_selections_and_recovers_on_the_next_read(t
 
 
 def test_conversion_room_sets_are_lazy_shared_and_fail_closed(tmp_path, monkeypatch):
-    from ouroboros import place_arrivals, projects_registry
+    from ouroboros import projects_registry
 
     owners = _owners(tmp_path, {
         "main": {}, "project": {"chat_id": 10, "project_id": "p"}, "presence": {"chat_id": 11, "kind": "presence"},
-        "owner-dm": {"chat_id": 12}, "reserved": {"chat_id": 13}, "place": {"chat_id": 14},
+        "place": {"chat_id": (1 << 40) + 14}, "owner-dm": {"chat_id": 12}, "reserved": {"chat_id": 13},
     }, phase="running")
-    reads = []
-    monkeypatch.setattr(projects_registry, "list_reserved_projects",
-                        lambda root, **kw: reads.append("projects") or [{"chat_id": 13}])
-    unavailable = False
+    reads, unavailable = [], False
 
-    def place_rooms(root):
-        reads.append("places")
+    def reserved(root, **kw):
+        reads.append("projects")
         if unavailable:
-            raise OSError("place registry unavailable")
-        return {14}
+            raise OSError("project registry unavailable")
+        return [{"chat_id": 13}]
 
-    monkeypatch.setattr(place_arrivals, "place_room_chats", place_rooms)
+    monkeypatch.setattr(projects_registry, "list_reserved_projects", reserved)
 
     def offers(selection):
         return {w["work_id"]: w["convertible_to_project"] for w in wp.works_snapshot(tmp_path, selection, {})["works"]}
 
-    known = {"main": True, "project": False, "presence": False}
-    assert offers(owners[:3]) == known and reads == []
-    assert offers(owners) == {**known, "owner-dm": True, "reserved": False, "place": False}
-    assert reads == ["projects", "places"]
+    known = {"main": True, "project": False, "presence": False, "place": False}
+    assert offers(owners[:4]) == known and reads == [], "a place room is told by its number, with no read"
+    assert offers(owners) == {**known, "owner-dm": True, "reserved": False}
+    assert reads == ["projects"]
     reads.clear()
     unavailable = True
-    assert offers(owners) == {**known, "owner-dm": False, "reserved": False, "place": False}
-    assert reads == ["projects", "places"]
+    assert offers(owners) == {**known, "owner-dm": False, "reserved": False}
+    assert reads == ["projects"]

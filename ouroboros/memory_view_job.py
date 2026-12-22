@@ -12,7 +12,7 @@ So a pool worker (``JOBS_SINCE``) has ``held_view`` capture in a child that live
 ``capture_memory_view``, its frames down a pipe of its own (nothing the child prints can enter it), nothing on disk.
 The child takes its task's record, says it is born, and reads once it is told to: one byte, sent under the owner's
 Pause's own exclusion with the grant the task's own row carries (a sleeper's return reads through its job; a Pause
-pressed meanwhile leaves the job told nothing). One that cannot be born (it could not start, this process's modules changed on
+pressed meanwhile leaves the job told nothing). One that cannot be born (it could not start, this process's own source changed on
 disk since it started, a nested capture, the owner's Pause standing over the task's tree: no process starts under
 it) leaves the capture to this process, named in the log and on the build's receipt. A child that was told to read
 and did not deliver the whole view loses the attempt (``ViewJobFailed``, with the child's own reason): nothing it
@@ -235,7 +235,9 @@ def _here(root: Any, task: dict) -> Optional[str]:
     if JOBS_SINCE is None or _stopped or ChronicleStore(root)._pinned() is not None:
         return ""
     for name, module in list(sys.modules.items()):
-        path = getattr(module, "__file__", None) if name.startswith(("ouroboros.", "supervisor.")) else None
+        # A skill's staged code is no source of the job's: it loads none (``extension_import_staging._module_key``).
+        core = name.startswith(("ouroboros.", "supervisor.")) and not name.startswith("ouroboros._extensions.")
+        path = getattr(module, "__file__", None) if core else None
         try:
             if path and os.stat(path).st_mtime > JOBS_SINCE:
                 return f"{name} changed on disk since this process started"

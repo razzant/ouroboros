@@ -402,8 +402,8 @@ def room_lens(data_dir: pathlib.Path, thread_id: int, project_chat_ids: set, sou
     into) and the owner rows its bindings name (by client id, else by chat and time). Other rooms
     probe their stored chat only. Main retains the historical non-Project candidate superset
     (A2A and hidden traffic excluded), rows without a chat and its question pointers; membership
-    filters out place rows. Its conversation probes leave out rooms holding place arrivals
-    (``place_arrivals.place_room_chats``), which Main never shows, so a bulk import there never
+    filters out place rows. Its conversation probes leave out place rooms (told by their
+    number, ``dialogue_store.PLACE_ROOMS``), which Main never shows, so a bulk import there never
     buries Main's own rows; their narration stays probed. A place-room read never scans another
     room's history."""
     if thread_id in project_chat_ids:
@@ -423,13 +423,10 @@ def room_lens(data_dir: pathlib.Path, thread_id: int, project_chat_ids: set, sou
 
         own = RoomLens((("chat_id", thread_id),))
         return {"chat": own._replace(chrono=holds_history_import(data_dir, thread_id)), "progress": own}
-    from ouroboros.place_arrivals import place_room_chats
-
     chats = [room["chat_id"] for room in ds.rooms(data_dir) if room["chat_id"] not in project_chat_ids
              and room["chat_id"] != HIDDEN_CHAT_ID and not is_a2a_chat_id(room["chat_id"])]
     keys = [("chat_id", chat) for chat in chats] + [("chat_id", None)]
-    placed = place_room_chats(data_dir)
-    spoken = [key for key in keys if key[1] not in placed]
+    spoken = [key for key in keys if key[1] is None or not ds.PLACE_ROOMS[0] <= key[1] <= ds.PLACE_ROOMS[1]]
     # A Project number can also be the physical address of the owner bot. The indexed
     # inbound candidates still pass the canonical row/room check, including for old rows.
     telegram = tuple(("telegram_inbound_chat", chat) for chat in sorted(project_chat_ids))

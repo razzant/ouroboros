@@ -468,12 +468,13 @@ def test_focus_ordinary_finish_traverses_reply_check(focus, monkeypatch, silent,
 
 
 @pytest.mark.parametrize("state,facts,enabled,available,expected", [
-    ("active", ["mention"], True, True, "message"),
-    ("paused", ["mention"], True, True, "silent"),
-    ("active", ["mention"], True, False, "retry"),
+    ("active", ["mention"], True, "available", "message"),
+    ("paused", ["mention"], True, "available", "silent"),
+    ("active", ["mention"], True, "exhausted", "retry"),
+    ("active", ["mention"], True, "allowance_unknown", "retry"),
 ])
 @pytest.mark.usefixtures("lone_host_world")  # its Host serves alone over the focus root
-def test_new_host_payload_captures_before_attention(focus, monkeypatch, state, facts, enabled, available, expected):
+def test_new_host_payload_captures_before_attention(focus, monkeypatch, caplog, state, facts, enabled, available, expected):
     from starlette.testclient import TestClient
     from ouroboros.gateway import host_service
     from ouroboros import dialogue_store
@@ -481,7 +482,8 @@ def test_new_host_payload_captures_before_attention(focus, monkeypatch, state, f
     p.edit_place(root, place.place_id, "set_state", author="owner", state=state)
     monkeypatch.setattr("ouroboros.presence_admission.focus_enabled", lambda _r: enabled)
     monkeypatch.setattr("ouroboros.presence_admission.focus_allowance", lambda _r: {
-        "status": "available" if available else "exhausted", "remaining_usd": 2 if available else 0})
+        "status": available, "remaining_usd": 2 if available == "available" else 0})
+    caplog.set_level("INFO", logger="ouroboros.gateway.host_service_places")
     async def authenticated(*_args, intake=False):
         return "bridge", {}
     monkeypatch.setattr(host_service, "_authenticated", authenticated)
@@ -499,7 +501,10 @@ def test_new_host_payload_captures_before_attention(focus, monkeypatch, state, f
             assert response.status_code == 429
             assert response.json()["code"] == "consciousness_allowance_exhausted"
             assert response.json()["disposition"] == "retry" and response.json()["retry_after"] > 0
+            assert f"waits: allowance {available}" in caplog.text  # one wire code, two causes
+            assert "Presence door: consciousness_allowance_exhausted (429)" in caplog.text and event.text not in caplog.text
         else:
+            assert "Presence door" not in caplog.text
             assert response.status_code == 200, response.text
             assert response.json()["outcome"] == expected
         assert bool(calls) == (expected == "message")
