@@ -420,42 +420,33 @@ def _matches_carrier(evt: dict, current: dict, slot: Any) -> bool:
                  and (slot is None or _same_process(slot, evt.get("pid"))))))
 
 
-def handle_presence_turn_initial(evt: dict[str, Any], ctx: Any, *, ready_hint: bool = False) -> bool:
-    """Resolve the original Host waiter. True requests a local retry only for a hint that could not take Q."""
+def handle_presence_turn_initial(evt: dict[str, Any], ctx: Any, *, ready_hint: bool = False) -> None:
+    """Resolve the original Host waiter from the ordered frame, or from its earlier telemetry mirror (``ready_hint``)."""
     from supervisor.event_taxonomy import PRESENCE_EARLY_ACK_FIELD
-    from supervisor.queue import _queue_lock
 
     turn_id, carrier_id = str(evt.get("turn_id") or ""), str(evt.get("host_execution_id") or "")
     result = evt.get("result")
     release = bool(evt.get("return_capacity", True))
     early = evt.get(PRESENCE_EARLY_ACK_FIELD) is True
     if not isinstance(result, dict) or (ready_hint and not early):
-        return False
+        return
     if early and not (carrier_id and evt.get("phase_generation") and evt.get("return_capacity") is False
                       and type(evt.get("worker_id")) is int and type(evt.get("attempt")) is int
                       and type(evt.get("pid")) is int and _empty_readiness(result)):
-        return False
+        return
     _registry, execution = _find_execution(turn_id, carrier_id)
     if execution is None or (execution.initial.done() and not release):
-        return False
-    if not _queue_lock.acquire(blocking=not ready_hint):
-        return True
-    try:
-        current = ctx.RUNNING.get(turn_id)
-        slot = ctx.WORKERS.get(evt["worker_id"]) if "worker_id" in evt else None
-        if ready_hint and (current is None or slot is None or getattr(slot, "reaping", False)
-                           or slot.busy_task_id != turn_id):
-            return False
-        if isinstance(current, dict) and not _matches_carrier(evt, current, slot):
-            return False
-        # The ACK becomes visible before another handoff can take the row. The Host's future
-        # schedules its async waiter; the capacity callback and any storage run outside Q.
-        execution.publish_initial(PresenceTurnResult(**result), return_capacity=False)
-    finally:
-        _queue_lock.release()
-    if release:
-        execution.return_capacity()
-    return False
+        return
+    # Read without Q, whose holders can take seconds (#5597): the envelope was saved before its frame left and this
+    # registration's waiter may have it even if the row changes hands right after this look.
+    current = ctx.RUNNING.get(turn_id)
+    slot = ctx.WORKERS.get(evt["worker_id"]) if "worker_id" in evt else None
+    if ready_hint and (current is None or slot is None or getattr(slot, "reaping", False)
+                       or slot.busy_task_id != turn_id):
+        return
+    if isinstance(current, dict) and not _matches_carrier(evt, current, slot):
+        return
+    execution.publish_initial(PresenceTurnResult(**result), return_capacity=release)
 
 
 def handle_presence_turn_settled(evt: dict[str, Any], ctx: Any) -> None:

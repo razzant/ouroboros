@@ -106,14 +106,47 @@ def presence_frames(monkeypatch, tmp_path, bus):
                            ready=ready, end=end, control=control)
 
 
-@pytest.mark.parametrize("stall", ["control", "telemetry", "queue_lock"])
+@pytest.mark.parametrize("path", ["hint", "ordered"])
+def test_a_saved_presence_ack_is_answered_while_another_thread_holds_the_queue_lock(bus, presence_frames, path):
+    """#5597: the envelope is saved before its frame leaves, so neither consumer waits for Q to answer the Host's
+    waiter with it. The answer returns no capacity and frees no slot."""
+    from supervisor import events, queue
+
+    p = presence_frames
+    execution, author, _owner = p.register("phase-1")
+    held, answered = threading.Event(), threading.Event()
+
+    def hold():
+        with queue._queue_lock:
+            held.set()
+            answered.wait(10)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    try:
+        assert held.wait(5)
+        p.ready(author)
+        if path == "hint":
+            consumers.start_telemetry(bus, p.ctx, stopping=lambda: False)
+        else:
+            [(frame, *_seen)], _left, _more = bus.drain_pass_batch(1, None, split_telemetry=True)
+            events.dispatch_event(frame, p.ctx)
+        assert execution.initial.result(timeout=8).continuation_ref == "turn"
+        assert holder.is_alive(), "the answer waited for the lock"
+    finally:
+        answered.set()
+        holder.join(5)
+    assert p.seen == ["continuing"] and not execution.result.done()
+    assert p.ctx.WORKERS[17].busy_task_id == "turn" and p.registry.find("turn") is execution
+
+
+@pytest.mark.parametrize("stall", ["control", "telemetry"])
 def test_saved_presence_ack_and_its_ordered_fallback(monkeypatch, bus, presence_frames, stall):
-    from supervisor import events, loop_load, queue
+    from supervisor import events, loop_load
 
     p = presence_frames
     execution, author, owner = p.register("phase-1")
     blocked, release, observed = threading.Event(), threading.Event(), threading.Event()
-    q_attempts, q_repeated = [], threading.Event()
     monkeypatch.setattr(loop_load, "CONSUMER", loop_load.ConsumerWindow())
 
     def wait():
@@ -130,18 +163,6 @@ def test_saved_presence_ack_and_its_ordered_fallback(monkeypatch, bus, presence_
     if stall == "control":
         monkeypatch.setitem(events.EVENT_HANDLERS, "control_probe", lambda *_: wait())
         bus.put({"type": "control_probe"})
-    elif stall == "queue_lock":
-        handle = events.handle_presence_turn_initial
-
-        def watch(evt, ctx, *, ready_hint=False):
-            retry = handle(evt, ctx, ready_hint=ready_hint)
-            if retry:
-                q_attempts.append(evt)
-                if len(q_attempts) >= 2:
-                    q_repeated.set()
-            return retry
-
-        monkeypatch.setattr(events, "handle_presence_turn_initial", watch)
 
     main = threading.Thread(target=p.control) if stall == "control" else None
     try:
@@ -159,16 +180,7 @@ def test_saved_presence_ack_and_its_ordered_fallback(monkeypatch, bus, presence_
         if main is not None:
             main.start()
             assert blocked.wait(5) and bus.lane_facts()["control"]["depth"] == 0  # main has already taken its batch
-        if stall == "queue_lock":
-            with queue._queue_lock:
-                consumers.start_telemetry(bus, p.ctx, stopping=lambda: False)
-                assert observed.wait(5), "the hint stalled telemetry waiting for Q"
-                assert q_repeated.wait(5), "the same ready frame was lost after a short contention"
-                assert not execution.initial.done()
-            assert execution.initial.result(timeout=5).continuation_ref == "turn"
-            assert p.seen == ["continuing"] and not execution.result.done()
-            assert p.ctx.WORKERS[17].busy_task_id == "turn" and p.registry.find("turn") is execution
-        elif stall == "control":
+        if stall == "control":
             consumers.start_telemetry(bus, p.ctx, stopping=lambda: False)
             assert observed.wait(5)
             assert execution.initial.result(timeout=0).continuation_ref == "turn"
@@ -244,39 +256,6 @@ def test_parked_presence_settles_its_own_reservation_after_project_resume(presen
     assert execution.result.result(timeout=0).text == "hello" and p.seen == ["continuing", "capacity"]
     assert not p.registry.live() and old_slot.busy_task_id is None
     assert p.ctx.RUNNING["turn"] is newer and new_slot.busy_task_id == "turn" and effects == []
-
-
-@pytest.mark.parametrize("retire", ["expired", "shutdown"])
-def test_presence_hint_retry_retires_without_polling_or_a_false_shutdown_cut(monkeypatch, bus, presence_frames, retire):
-    from supervisor import queue
-
-    p = presence_frames
-    execution, author, owner = p.register("phase-1")
-    if retire == "expired":
-        monkeypatch.setattr(consumers, "_READY_RETRY_WINDOW_SEC", 0.2)
-    timed, idle = threading.Event(), threading.Event()
-    drain = bus.drain_telemetry
-
-    def observe(limit, timeout=None):
-        if timeout is not None:
-            timed.set()
-        elif timed.is_set():
-            idle.set()
-        return drain(limit, timeout)
-
-    monkeypatch.setattr(bus, "drain_telemetry", observe)
-    with queue._queue_lock:
-        p.ready(author)
-        worker = consumers.start_telemetry(bus, p.ctx, stopping=lambda: False)
-        assert timed.wait(5)
-        if retire == "expired":
-            assert idle.wait(5) and worker.thread.is_alive() and not worker.drained
-        assert consumers.finish_telemetry(time.monotonic() + 5) and worker.drained
-        assert not execution.initial.done() and worker.failure == ""
-    p.end(owner)
-    p.control()
-    assert execution.initial.result(timeout=0).continuation_ref == "turn"
-    assert execution.result.result(timeout=0).text == "hello" and p.seen == ["continuing", "capacity"]
 
 
 def test_every_control_subbatch_excludes_telemetry(monkeypatch, tmp_path, bus):
