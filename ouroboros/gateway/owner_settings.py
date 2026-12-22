@@ -649,7 +649,7 @@ def connection_revision(document: dict, connection: str, *, effective: dict | No
         raise ValueError(f"'{connection}' names no API connection")
     settings = settings_in_place_of(document) if effective is None else effective
     try:
-        target = resolve_target(f"{connection}::{_REVISION_PROBE}", settings)
+        target = resolve_target(f"{connection}::{_REVISION_PROBE}", settings, include_queue_aliases=False)
         facts: Any = {key: ({k: v for k, v in value.items() if k != "model"} if key == "capability_route" else value)
                       for key, value in target.items() if key not in ("resolved_model", "usage_model")}
         if kind == "openrouter":  # the routing as a request reads it, the document's global filter included

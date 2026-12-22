@@ -993,9 +993,9 @@ def test_owned_chat_learns_only_after_a_reply_bound_to_its_prepared_launch(
         # Only the generation's slot follows the exact counter and the pre-dispatch check.
         if cut is not None and len(turns) == 1 and replacement == "queue":
             launch(456, "second")  # same endpoint and n_ctx, a distinct launch
-            yield lambda: None
+            yield True, lambda: None
         else:
-            yield None
+            yield False, None
 
     monkeypatch.setattr(slots, "model_call_slot", slot)
 

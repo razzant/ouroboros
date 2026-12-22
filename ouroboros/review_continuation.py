@@ -287,10 +287,11 @@ def _holder(physical: Dict[str, Any], kind: str) -> str:
 
 
 def checking_copy_holder(custody: Any, task_id: str, operation: str) -> Tuple[bool, str]:
-    """Whether ``operation`` still holds a writable checking copy its explicit successor can take over."""
+    """Whether ``operation`` still holds a writable checking copy its explicit successor can take over. One whose only
+    save was written is on its way out: an interrupted removal can have taken any of its files."""
     import json
 
-    from ouroboros.review_checking import _checking_area_present
+    from ouroboros.review_checking import _checking_area_present, _receipt
     from ouroboros.unindexed import unindexed
 
     try:
@@ -304,7 +305,8 @@ def checking_copy_holder(custody: Any, task_id: str, operation: str) -> Tuple[bo
         return False, f"checking marker unreadable: {exc}"
     if _holder(physical, kind) != operation:
         return False, f"the copy belongs to operation {_holder(physical, kind)}"
-    if not _checking_area_present(unindexed(home, "area", physical.get("area"))):
+    if (not _checking_area_present(unindexed(home, "area", physical.get("area")))
+            or _receipt(custody, task_id, operation).get("auto_captured")):
         return False, "the copy was already released; its saved receipt is evidence, not a restored copy"
     return True, ""
 
@@ -317,7 +319,7 @@ def transfer_checking_copy(custody: Any, task_id: str, source: str, successor: s
     rematerializing; a one-shot home records ``holder_operation_id`` and the successor names ``held_home``."""
     import json
 
-    from ouroboros.review_checking import CheckingAreaUnavailable, _checking_area_present, _seat_locked, seat_dir
+    from ouroboros.review_checking import CheckingAreaUnavailable, _checking_area_present, _receipt, _seat_locked, seat_dir
     from ouroboros.unindexed import unindexed
     from ouroboros.utils import atomic_write_json, utc_now_iso
 
@@ -330,7 +332,8 @@ def transfer_checking_copy(custody: Any, task_id: str, source: str, successor: s
         holder, area = _holder(physical, kind), unindexed(home, "area", physical.get("area"))
         if holder == successor and target.exists():
             return
-        if holder not in (source, successor) or not _checking_area_present(area):
+        if (holder not in (source, successor) or not _checking_area_present(area)
+                or _receipt(custody, task_id, source).get("auto_captured")):  # its removal has begun
             raise CheckingAreaUnavailable(f"the checking copy of {source} is gone or held by {holder}")
         held_home = "" if kind == "thread" else str(marker.get("held_home") or source)
         own = {**physical, "operation_id": successor, "created_at": utc_now_iso()} if kind == "thread" else {

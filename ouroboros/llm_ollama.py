@@ -187,6 +187,11 @@ def _url(target, path):
                        query if separator else "", ""))
 
 
+def ollama_chat_url(target):
+    """The native chat destination, shared by the sender and its model slot."""
+    return _url(target, "/api/chat")
+
+
 def _address(target):
     """The server the words name; its path prefix stays out (``llm_ollama_guard.shown_address``)."""
     return guard.shown_address(target["base_url"])
@@ -388,12 +393,14 @@ def _admit(target):
 
 
 def _note_check(target, program, **observed):
-    """What this connection's own check identified, for Settings; a Test records none. Ollama found by its own read
-    retires another program's statement as ``_other_program`` does (``note_props``); a lookahead keeps nothing."""
-    if not target.get("settings_test"):
-        guard.note_check(target, program or guard.UNIDENTIFIED, **observed)
-        if program == "ollama" and not target.get("lookahead"):
-            note_props(target, None)
+    """What this connection's own check identified, for Settings; a Test keeps it only on the draft send.
+    Ollama's own read retires another program's statement (``note_props``); a lookahead keeps nothing."""
+    if target.get("settings_test"):
+        target["_test_observed_program"] = program
+        return
+    guard.note_check(target, program or guard.UNIDENTIFIED, **observed)
+    if program == "ollama" and not target.get("lookahead"):
+        note_props(target, None)
 
 
 def _load_window(target, requested, *, sizing_only=False, leave=False, refresh_locality=False):
@@ -777,56 +784,47 @@ def limit_compatible_send(target, send, resolve=None, *, request=None):
     if "ollama_probe_no_proxy" not in target:
         return limit_physical_send(target, send)
     from ouroboros.context_budget import MAIN_REPLY_CEILING_TOKENS
-    from ouroboros.llm_attempt import require_physical_dispatch_window
     raised = request is not None and request.max_completion_tokens > MAIN_REPLY_CEILING_TOKENS
     prepared_window = target.get("replacement_serving_window")
     prepared_generation = target.pop(_VERDICT_WAIT_GENERATION, None)
-    prepared = [_pop_verdict(target)]  # made for this send, never for a later one
-    waited = []  # this dispatch was decided right after its slot wait
+    prepared = _pop_verdict(target)  # made for this send, never for a later one
 
-    def take_prepared():
-        verdict, prepared[0] = prepared[0], None
-        return verdict if verdict is not None and prepared_generation == presend_wait_generation() else None
+    def take_prepared(waited):
+        nonlocal prepared
+        verdict, prepared = prepared, None
+        return verdict if not waited and prepared_generation == presend_wait_generation() else None
 
-    def decide(verdict=None):  # a read beside the send's chat: it holds no engine, so the send's cut never reaches it
+    def decide():  # a read beside the send's chat: the send's cut never reaches it
         with send_cut_scope(None):
-            if verdict is None:
-                verdict = _read_verdict(target, resolve)
-                window = target.get("replacement_serving_window")
-                if (raised and window and (not prepared_window or window < prepared_window)
-                        and not fits_load(request, window)):
-                    raise OllamaRouteUnsettledError(
-                        f"The server's current {window}-token context window does not fit the prepared request; request not sent")
-            _admitted(target, verdict)
+            verdict = _read_verdict(target, resolve)
+            window = target.get("replacement_serving_window")
+            if (raised and window and (not prepared_window or window < prepared_window)
+                    and not fits_load(request, window)):
+                raise OllamaRouteUnsettledError(
+                    f"The server's current {window}-token context window does not fit the prepared request; request not sent")
+            return verdict
 
-    def after_wait():
-        prepared[0] = None  # the wait outlived the read made before it
-        decide()
-        waited.append(True)
-
-    async def admitted_send_async():
+    async def prepare_async(waited):
         from ouroboros._usage_wait import presend_read_off_loop
-        if waited:
-            waited.clear()
-        elif (verdict := take_prepared()) is not None:
-            decide(verdict)
-        else:
-            await presend_read_off_loop(decide)
-            require_physical_dispatch_window()  # Pause may have arrived during the read
-        return await send()
+        verdict = take_prepared(waited) or await presend_read_off_loop(decide)
 
-    def admitted_send():
-        if waited:
-            waited.clear()
-        elif (verdict := take_prepared()) is not None:
-            decide(verdict)
-        else:
-            decide()
-            require_physical_dispatch_window()
-        return send()
+        async def admitted_send():  # can publish the caution only after the final admission check
+            _admitted(target, verdict)
+            return await send()
 
-    return limit_physical_send(target, admitted_send_async if inspect.iscoroutinefunction(send) else admitted_send,
-                               after_wait=after_wait)
+        return admitted_send
+
+    def prepare_sync(waited):
+        verdict = take_prepared(waited) or decide()
+
+        def admitted_send():
+            _admitted(target, verdict)
+            return send()
+
+        return admitted_send
+
+    return limit_physical_send(target, send, prepare_send=prepare_async if inspect.iscoroutinefunction(send)
+                               else prepare_sync)
 
 
 def _read_verdict(target, resolve):
@@ -999,7 +997,7 @@ def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choi
             reply = Reply(withheld=bool(withheld))
             try:
                 with reply.stream(ndjson=stream) as feed:
-                    with client.stream("POST", _url(target, "/api/chat"), json=payload,
+                    with client.stream("POST", ollama_chat_url(target), json=payload,
                                        timeout=physical_dispatch_timeout(llm_transport_timeout_sec(timeout))) as response:
                         if response.status_code >= 300:
                             response.read()
@@ -1081,7 +1079,7 @@ async def chat_ollama_async(target, messages, tools, reasoning_effort, max_token
             reply = Reply(withheld=bool(withheld))
             try:
                 with reply.stream(ndjson=stream) as feed:
-                    async with client.stream("POST", _url(target, "/api/chat"), json=payload,
+                    async with client.stream("POST", ollama_chat_url(target), json=payload,
                                              timeout=physical_dispatch_timeout(llm_transport_timeout_sec(timeout))) as response:
                         if response.status_code >= 300:
                             await response.aread()
