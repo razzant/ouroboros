@@ -243,7 +243,7 @@ def body_error_facts(error: Dict[str, Any], transient: bool, *, body: Optional[d
     from ouroboros.route_health import API_KEY_AUTH, api_key_refusal_reason, provider_content_refusal
     from ouroboros.transport_custody import returned_refusal_conflicts
 
-    answer = provider_answer({"error": error})
+    answer = provider_answer(body if body is not None else {"error": error})
     if provider_content_refusal(answer, answer.status):
         return {"code": answer.status, "kind": "content_filter"}
     unproven_access = (api_key_refusal_reason(answer.status, answer.own_codes(), provider=str((target or {}).get("provider") or ""),

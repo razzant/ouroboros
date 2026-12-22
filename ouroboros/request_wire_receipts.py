@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Dict, Mapping, Sequence, Tuple
 
@@ -389,12 +390,25 @@ def _validate_physical_tool_choice(
     return catalog_names
 
 
-def cache_hint_holders(payload: Mapping[str, Any], field: str) -> list:
+def cache_hint_address(path: str) -> tuple[str, str]:
+    """Translate a provider's field path to our cache field and an optional holder address."""
+    path = re.sub(r"\[(-?\d+)\]", r".\1", path.removeprefix("body."))
+    parent, marker, tail = path.partition("cache_control")
+    if not marker or tail not in {"", ".ttl"} or (parent and not parent.endswith(".")):
+        return "", ""
+    field = "cache_control.ttl" if tail else "tools.cache_control" if parent.startswith("tools.") else marker
+    return field, parent.removesuffix(".")
+
+
+def cache_hint_holders(payload: Mapping[str, Any], field: str, *, at: str = "") -> list:
     """The objects carrying the prompt-cache hint ``field`` names (``CACHE_HINT_FIELDS``):
     ``tools`` items, ``system``/``messages`` items, their blocks and a tool_result's nested
     blocks, the send-time finalizer's holder set (replayed native content stays untouched)."""
+    keys = ("tools",) if field == "tools.cache_control" else ("tools", "system", "messages")
+    if at in keys:
+        keys, at = (at,), ""  # collection scope is a selection, not the holder itself
     holders: list = []
-    for key in ("tools",) if field == "tools.cache_control" else ("tools", "system", "messages"):
+    for key in keys:
         part = payload.get(key)
         for item in part if isinstance(part, list) else [part]:
             if not isinstance(item, dict):
@@ -407,11 +421,25 @@ def cache_hint_holders(payload: Mapping[str, Any], field: str) -> list:
             holders.extend(holder for holder in (item, *blocks, *nested) if "cache_control" in holder and (
                 field != "cache_control.ttl"
                 or isinstance(holder["cache_control"], dict) and "ttl" in holder["cache_control"]))
-    return holders
+    if not at:
+        return holders
+    selected: Any = payload
+    for segment in at.split("."):
+        if isinstance(selected, Mapping):
+            selected = selected.get(segment)
+        elif isinstance(selected, list) and re.fullmatch(r"-?[0-9]{1,9}", segment):
+            index = int(segment)
+            selected = selected[index] if -len(selected) <= index < len(selected) else None
+        else:
+            return []
+    return [holder for holder in holders if holder is selected]
 
 
-def _drop_cache_hint(payload: Dict[str, Any], field: str) -> None:
-    holders = cache_hint_holders(payload, field)
+def drop_cache_hint(payload: Dict[str, Any], field: str, *, at: str = "", flatten: bool = False,
+                    restore: bool = False) -> None:
+    """``flatten`` (a learned drop) reads every one-part user/tool text row as its string again; ``restore`` only a
+    tool row whose one part lost its mark here (a sealed user row stays the list it is with or without a mark)."""
+    holders = cache_hint_holders(payload, field, at=at)
     if not holders:
         raise ValueError("drop action source field is absent")
     for holder in holders:
@@ -419,7 +447,21 @@ def _drop_cache_hint(payload: Dict[str, Any], field: str) -> None:
             holder["cache_control"].pop("ttl", None)
         else:
             holder.pop("cache_control", None)
-    if field != "cache_control":
+    if at and field == "cache_control.ttl":
+        from ouroboros.llm_attempt import _PayloadCachePolicyMixin
+
+        # Keep the finalizer's ordering, without reinstating a refused TTL or
+        # touching a later valid marker. Only the transformed holders can go.
+        changed = {id(holder) for holder in holders}
+        extended = False
+        for holder in reversed(_PayloadCachePolicyMixin._payload_cache_breakpoints(payload)):
+            if holder["cache_control"].get("ttl") == "1h":
+                extended = True
+            elif extended and id(holder) in changed:
+                holder.pop("cache_control")
+    flatten = flatten and field == "cache_control"
+    dropped = {id(holder) for holder in holders if "cache_control" not in holder} if restore else set()
+    if not (flatten or dropped):
         return
     # A user/tool row that became a one-part text list to carry its marker reads as the
     # plain string again, the shape this lane sent before it carried markers.
@@ -427,8 +469,23 @@ def _drop_cache_hint(payload: Dict[str, Any], field: str) -> None:
         content = message.get("content") if isinstance(message, dict) else None
         if (isinstance(content, list) and len(content) == 1 and message.get("role") in {"user", "tool"}
                 and isinstance(content[0], dict) and set(content[0]) == {"type", "text"}
-                and content[0]["type"] == "text" and isinstance(content[0]["text"], str)):
+                and content[0]["type"] == "text" and isinstance(content[0]["text"], str)
+                and (flatten or message["role"] == "tool" and id(content[0]) in dropped)):
             message["content"] = content[0]["text"]
+
+
+def sealed_text_part(payload: Mapping[str, Any], path: str) -> str:
+    """The address of the one marked text part of the tool row whose content (or its string branch) ``path`` names:
+    the string this lane wrapped only to carry the row's seal mark (``llm_messages._content_with_cache_boundary``)."""
+    found = re.fullmatch(r"messages\.(\d{1,9})\.content(?:\.str)?", re.sub(r"\[(\d+)\]", r".\1", path))
+    rows = payload.get("messages")
+    row = rows[int(found[1])] if found and isinstance(rows, list) and int(found[1]) < len(rows) else None
+    content = row.get("content") if isinstance(row, dict) and row.get("role") == "tool" else None
+    if (isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict)
+            and set(content[0]) == {"type", "text", "cache_control"} and content[0]["type"] == "text"
+            and isinstance(content[0]["text"], str) and not is_replayed_native_content(content)):
+        return f"messages.{found[1]}.content.0"
+    return ""
 
 
 def message_reasoning_content_holders(payload: Mapping[str, Any]) -> list:
@@ -450,7 +507,7 @@ def _drop_message_reasoning_content(payload: Dict[str, Any]) -> None:
 
 def _drop_path(payload: Dict[str, Any], path: str) -> None:
     if path in CACHE_HINT_FIELDS:
-        _drop_cache_hint(payload, path)
+        drop_cache_hint(payload, path, flatten=True)
         return
     if path == MESSAGE_REASONING_CONTENT_FIELD:
         _drop_message_reasoning_content(payload)

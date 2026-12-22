@@ -173,6 +173,43 @@ def test_explicit_error_finish_does_not_make_partial_text_a_usable_zero_bill():
     assert refusal_body_conflicts(body)  # Partial output still prevents a replay.
 
 
+@pytest.mark.parametrize("carrier", ["message", "detail", "error", "bare", "structured", "diagnostic"])
+def test_provider_answer_ignores_validator_input_in_refusal_text(carrier):
+    from ouroboros._usage_response import provider_answer
+
+    entry = {"type": "string_type", "loc": ["body", "messages", 3, "content", "str"],
+             "msg": "Input should be a valid string", "input": [{"text": json.dumps({"code": "invalid_api_key"})}]}
+    serialized = repr([{**entry, "loc": tuple(entry["loc"])}])
+    body = (serialized if carrier == "bare" else
+            {"detail": [entry]} if carrier == "structured" else {carrier: serialized})
+    if carrier == "detail":
+        body["code"] = "context_length_exceeded"
+    answer = provider_answer(body)
+    expected_codes = {"detail": ["context_length_exceeded"], "structured": ["string_type"],
+                      "diagnostic": ["invalid_api_key"]}
+    assert answer.walk_complete
+    assert answer.own_codes() == expected_codes.get(carrier, [])
+    assert answer.validator_echo is (carrier != "diagnostic")
+    if answer.validator_echo:
+        assert [sentence for _, sentence, _ in answer.said] == [entry["msg"]]
+
+
+@pytest.mark.parametrize("echo,conflicts", [
+    pytest.param({}, False, id="no-work"),
+    pytest.param({"usage": {"completion_tokens": 1}}, True, id="completion"),
+    pytest.param({"usage": {"cost": 0.03}}, True, id="cost"),
+])
+def test_refusal_body_conflicts_keeps_usage_inside_quoted_validator_input(echo, conflicts):
+    from ouroboros._usage_response import refusal_body_conflicts
+
+    entry = {"type": "string_type", "loc": ["body", "messages", 3, "content", "str"],
+             "msg": "Input should be a valid string", "input": echo}
+    rejection = {"code": 400, "type": "invalid_request_error"}
+    raw = json.dumps({"error": {**rejection, "detail": [entry]}})
+    body = {"error": {**rejection, "metadata": {"raw": raw}}}
+    assert refusal_body_conflicts(body, 400) is conflicts
+
+
 def test_r3_zero_full_bill_cannot_override_nested_byok_charge():
     body = {"total_cost_usd": 0, "usage": {"prompt_tokens": 10}, "error": {
         "code": 502, "usage": {"is_byok": True, "cost": 0.25},

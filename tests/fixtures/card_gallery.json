@@ -430,6 +430,46 @@
                 "providerCopy": "OpenAI is present, so the next step prefills OpenAI's own model ids."
               },
               "openai-compatible": {
+                "kimiEffort": {
+                  "profiles": {
+                    "kimi-code": {
+                      "adjustable": [
+                        "k3.1-pro",
+                        "k3.1-pro-highspeed",
+                        "k3",
+                        "k3-256k",
+                        "kimi-for-coding"
+                      ],
+                      "default": "adjustable",
+                      "fixed": [
+                        "kimi-for-coding-highspeed"
+                      ]
+                    },
+                    "kimi-payg": {
+                      "adjustable": [
+                        "kimi-k3",
+                        "kimi-k3.1-pro",
+                        "kimi-k3.1-pro-highspeed"
+                      ],
+                      "default": "generic",
+                      "fixed": [
+                        "kimi-k2.6",
+                        "kimi-k2.7-code",
+                        "kimi-k2.7-code-highspeed"
+                      ]
+                    }
+                  },
+                  "tiers": {
+                    "high": "high",
+                    "low": "low",
+                    "max": "max",
+                    "medium": "high",
+                    "minimal": "low",
+                    "none": "low",
+                    "ultra": "max",
+                    "xhigh": "max"
+                  }
+                },
                 "label": "OpenAI-compatible endpoint",
                 "modelCopy": "OpenAI-compatible endpoint detected. Choose the OpenAI-compatible endpoint as the source and enter the model names your server exposes. The model list is whatever your server supports.",
                 "providerCopy": "An OpenAI-compatible base URL is configured. Enter the model names your server exposes in the next step."
@@ -982,6 +1022,46 @@
                 "providerCopy": "OpenAI is present, so the next step prefills OpenAI's own model ids."
               },
               "openai-compatible": {
+                "kimiEffort": {
+                  "profiles": {
+                    "kimi-code": {
+                      "adjustable": [
+                        "k3.1-pro",
+                        "k3.1-pro-highspeed",
+                        "k3",
+                        "k3-256k",
+                        "kimi-for-coding"
+                      ],
+                      "default": "adjustable",
+                      "fixed": [
+                        "kimi-for-coding-highspeed"
+                      ]
+                    },
+                    "kimi-payg": {
+                      "adjustable": [
+                        "kimi-k3",
+                        "kimi-k3.1-pro",
+                        "kimi-k3.1-pro-highspeed"
+                      ],
+                      "default": "generic",
+                      "fixed": [
+                        "kimi-k2.6",
+                        "kimi-k2.7-code",
+                        "kimi-k2.7-code-highspeed"
+                      ]
+                    }
+                  },
+                  "tiers": {
+                    "high": "high",
+                    "low": "low",
+                    "max": "max",
+                    "medium": "high",
+                    "minimal": "low",
+                    "none": "low",
+                    "ultra": "max",
+                    "xhigh": "max"
+                  }
+                },
                 "label": "OpenAI-compatible endpoint",
                 "modelCopy": "OpenAI-compatible endpoint detected. Choose the OpenAI-compatible endpoint as the source and enter the model names your server exposes. The model list is whatever your server supports.",
                 "providerCopy": "An OpenAI-compatible base URL is configured. Enter the model names your server exposes in the next step."
@@ -8759,6 +8839,7 @@
           "role": "assistant",
           "root_task_id": "gallery-task-running",
           "row_address": "row:1@2026-11-20T12:00:13+00:00#22f3af8acbff",
+          "stored_history_id": "progress:1010",
           "system_type": "model_narration",
           "task_id": "gallery-task-running",
           "transport": {},

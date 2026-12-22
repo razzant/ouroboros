@@ -44,6 +44,7 @@ from ouroboros.usage_accounting import (
     PHYSICAL_ATTEMPT_STATES, POSITIVE_PHYSICAL_ATTEMPT_STATES,
 )
 from ouroboros.utils import emit_cognitive_operation_event, utc_now_iso
+from ouroboros.zai_chat import captured_interrupted_batch_end
 
 log = logging.getLogger("review_custody")
 
@@ -108,6 +109,7 @@ class _ReviewAttemptHistory:
     capture_state: str = ""
     provider_status_code: Optional[int] = None
     unknown_outcome_seen: bool = False
+    interrupted_batch_end_attempt_id: str = ""
     # Bound by the actor before its retry rail starts. This immutable receipt
     # belongs to the incoming caller, not to this actor's physical history.
     incoming_capture: Any = field(default=None, repr=False, compare=False)
@@ -136,10 +138,11 @@ class _ReviewAttemptHistory:
         self.dispatched = True
         self.capture_state = state
         status = getattr(capture, "provider_status_code", None)
-        if (state in {"dispatched", "unresolved"} or stream_incomplete_on_chain(error, exclude_rejected=True)) and not (
-            isinstance(status, int) and not isinstance(status, bool)
-            and 400 <= status <= 599
-        ):
+        ended = captured_interrupted_batch_end(capture, error)
+        self.interrupted_batch_end_attempt_id = capture.attempt_id if ended else ""
+        if ended is False or (ended is None and (state in {"dispatched", "unresolved"}
+                or stream_incomplete_on_chain(error, exclude_rejected=True))
+                and not (isinstance(status, int) and not isinstance(status, bool) and 400 <= status <= 599)):
             self.unknown_outcome_seen = True
         elif isinstance(status, int) and not isinstance(status, bool):
             self.provider_status_code = status
@@ -154,6 +157,8 @@ class _ReviewAttemptHistory:
             failure_custody["provider_status_code"] = self.provider_status_code
         elif self.unknown_outcome_seen:
             failure_custody.pop("provider_status_code", None)
+        if self.interrupted_batch_end_attempt_id and not self.unknown_outcome_seen:
+            failure_custody["interrupted_batch_end_attempt_id"] = self.interrupted_batch_end_attempt_id
 
 
 def _review_exception_projection(
@@ -169,6 +174,7 @@ def _review_exception_projection(
     from ouroboros.transport_custody import ProviderNotDispatched, stream_incomplete_on_chain
 
     failure_custody = {**(executor_custody or {}), **claim_exception_usage(exc)}
+    failure_custody.pop("interrupted_batch_end_attempt_id", None)  # Rebind only the error or its own history below.
     capture = getattr(exc, "physical_attempt_capture", None)
     refused = captured_create_refusal(exc)
     capture_state = "" if refused else str(getattr(capture, "state", "") or "").strip().lower()
@@ -186,6 +192,10 @@ def _review_exception_projection(
         history.provider_status_code = None
     if capture_state:
         failure_custody["physical_attempt_state"] = capture_state
+    if (ended := captured_interrupted_batch_end(capture, exc)) is not None:
+        history.unknown_outcome_seen |= not ended
+        if ended and not history.unknown_outcome_seen and capture_state in POSITIVE_PHYSICAL_ATTEMPT_STATES:
+            failure_custody["interrupted_batch_end_attempt_id"] = capture.attempt_id
     if stream_incomplete_on_chain(exc, exclude_rejected=True):
         failure_custody["stream_incomplete"] = True
     http_status = next((value for value in (
@@ -233,7 +243,7 @@ def _review_exception_projection(
     failure_code = (
         "provider_outcome_unknown"
         if dispatched and (history.unknown_outcome_seen or physical_state in {"dispatched", "unresolved"})
-        and not isinstance(http_status, int)
+        and not (isinstance(http_status, int) or failure_custody.get("interrupted_batch_end_attempt_id"))
         else str((exc.cause if isinstance(exc, ControlAuthorityUnavailable) else getattr(exc, "code", "")) or "")
     )
     terminal = str(getattr(exc, "review_run_state", "") or "")
@@ -313,17 +323,18 @@ def _attach_worker_exception_facts(
     """Carry typed capture/status facts onto a synthetic worker actor."""
     from ouroboros.transport_custody import stream_incomplete_on_chain
 
-    if isinstance(actor, dict):
-        usage = dict(actor.get("usage") or {})
-    else:
-        usage = dict(getattr(actor, "usage", None) or {})
+    usage = dict((actor.get("usage") if isinstance(actor, dict) else getattr(actor, "usage", None)) or {})
+    usage.pop("interrupted_batch_end_attempt_id", None)
     from ouroboros.review_session_usage import claim_exception_usage, claim_failure_details
     usage.update(claim_exception_usage(exc))
     capture = getattr(exc, "physical_attempt_capture", None)
     capture_state = str(getattr(capture, "state", "") or "").strip().lower()
     if capture_state:
         usage["physical_attempt_state"] = capture_state
-    if stream_incomplete_on_chain(exc, exclude_rejected=True):
+    ended = captured_interrupted_batch_end(capture, exc)
+    if ended and capture_state in POSITIVE_PHYSICAL_ATTEMPT_STATES:
+        usage["interrupted_batch_end_attempt_id"] = capture.attempt_id
+    if ended is False or stream_incomplete_on_chain(exc, exclude_rejected=True):
         usage["stream_incomplete"] = True
     for key in ("pending_invocation_id", "delegated_run_id"):
         value = str((retry_state or {}).get(key) or "").strip()
@@ -351,20 +362,8 @@ def _attach_worker_exception_facts(
 
 
 def _terminal_provider_status(actor: Any, failure_custody: Dict[str, Any]) -> int | None:
-    """Return a typed terminal HTTP status carried by this actor only.
-
-    A dispatched/unresolved capture is safe to replay inside its exact logical
-    cycle only when the provider returned a terminal HTTP response. Never use
-    an unrelated ContextVar or exception text as proof of that response.
-    """
-    candidates = (
-        getattr(actor, "http_status", None),
-        failure_custody.get("provider_status_code"),
-        failure_custody.get("http_status"),
-    )
-    for value in candidates:
-        if isinstance(value, bool):
-            continue
+    """A terminal HTTP status carried by this actor, never by an unrelated attempt or error prose."""
+    for value in (getattr(actor, "http_status", None), failure_custody.get("provider_status_code"), failure_custody.get("http_status")):
         try:
             status = int(value)
         except (TypeError, ValueError, OverflowError):
@@ -502,7 +501,7 @@ def _frozen_actor(row: Dict[str, Any], slot: Any) -> Any:
     usage = copy.deepcopy(row.get("usage") or {}) if isinstance(row.get("usage"), dict) else {}
     for key in (
         "pending_invocation_id", "delegated_run_id", "physical_attempt_state",
-        "provider_status_code", "delegated_run_started", "review_thread_id",
+        "provider_status_code", "interrupted_batch_end_attempt_id", "delegated_run_started", "review_thread_id",
         "review_turn_id", "review_thread_receipt", "auth_route_receipt",
         "profile_continuity_receipt", "applied_profile", "capability_delta",
     ):
@@ -938,13 +937,8 @@ def _late_or_timeout_actor(
 def finalize_review_actor(actor: Any, *, operation_id: str, late: bool = False) -> tuple:
     """Apply the same physical-outcome facts at production and exact recovery."""
     failure_custody = getattr(actor, "usage", None) or {}
-    physical_attempt_state = str(
-        failure_custody.get("physical_attempt_state") or ""
-    ).strip().lower()
-    malformed_physical_state = bool(
-        physical_attempt_state
-        and physical_attempt_state not in PHYSICAL_ATTEMPT_STATES
-    )
+    physical_attempt_state = str(failure_custody.get("physical_attempt_state") or "").strip().lower()
+    malformed_physical_state = bool(physical_attempt_state and physical_attempt_state not in PHYSICAL_ATTEMPT_STATES)
     if malformed_physical_state:
         # Treat malformed provenance as an unknown paid outcome.  A typed
         # HTTP status cannot make an unrecognized state safe to replay.
@@ -954,24 +948,21 @@ def finalize_review_actor(actor: Any, *, operation_id: str, late: bool = False) 
         if hasattr(actor, "usage"):
             actor.usage = failure_custody
     pending_invocation = str(failure_custody.get("pending_invocation_id") or "")
-    terminal_provider_status = _terminal_provider_status(actor, failure_custody)
-    if malformed_physical_state:
-        terminal_provider_status = None
+    terminal_response = not malformed_physical_state and bool(
+        _terminal_provider_status(actor, failure_custody) or failure_custody.get("interrupted_batch_end_attempt_id"))
     capture_outcome_unknown = (
         (physical_attempt_state in {"dispatched", "unresolved"} or failure_custody.get("stream_incomplete") is True)
-        and terminal_provider_status is None
+        and not terminal_response
     )
     legacy_unknown = str(getattr(actor, "failure_code", "") or "") == "provider_outcome_unknown"
-    # A typed terminal provider response is stronger than the legacy
-    # catch-all code. The latter only means that custody is lost when no
-    # terminal status survived the boundary.
+    # An explicit loss still wins over a terminal answer on a later physical attempt.
     explicit_custody_lost = str(
         getattr(actor, "operation_state", "") or ""
     ).strip().lower() == "custody_lost"
     custody_lost = (
         explicit_custody_lost
         or malformed_physical_state
-        or (legacy_unknown and terminal_provider_status is None)
+        or (legacy_unknown and not terminal_response)
         or capture_outcome_unknown
     )
     if (malformed_physical_state or capture_outcome_unknown) and str(getattr(actor, "failure_code", "") or "") != "provider_outcome_unknown":
@@ -1004,7 +995,7 @@ def finalize_review_actor(actor: Any, *, operation_id: str, late: bool = False) 
         "in_flight" if pending_invocation else "late_settled" if late else "settled"
     )
     actor.late_result_pending = bool(pending_invocation or custody_lost)
-    return failure_custody, physical_attempt_state, terminal_provider_status, pending_invocation, custody_lost
+    return failure_custody, physical_attempt_state, terminal_response, pending_invocation, custody_lost
 
 
 def _settle_review_attempt(
@@ -1051,7 +1042,7 @@ def _settle_review_attempt(
 def _publish_settlement(entry: ActiveReviewAttempt, slot: Any, actor: Any, facts: tuple, *, late: bool,
                         usage_ctx: Any, request: Any, task_id: str, result_queue: "queue.Queue[Any]") -> None:
     """Make one durably saved settlement ready, collectable and released from the registry."""
-    failure_custody, physical_attempt_state, terminal_provider_status, pending_invocation, custody_lost = facts
+    failure_custody, physical_attempt_state, terminal_response, pending_invocation, custody_lost = facts
     with _ACTIVE_LOCK:
         entry.actor, entry.save_requested = actor, None
         entry.event.set()
@@ -1095,11 +1086,9 @@ def _publish_settlement(entry: ActiveReviewAttempt, slot: Any, actor: Any, facts
             and str(getattr(actor, "operation_state", "") or "")
             not in {"not_dispatched", "in_flight", "custody_lost"}
             # Explicit reserved/released states are pre-dispatch and stay
-            # eligible for a real retry. A dispatched/unresolved state is
-            # replayable only with a typed terminal HTTP response; otherwise
-            # the capture-outcome guard above records custody_lost/no-resend.
+            # eligible for a real retry. An unresolved bill can still have a terminal reply to replay.
             and physical_attempt_state in _PHYSICAL_CAPTURE_STATES
-            and (physical_attempt_state in {"", "settled"} or terminal_provider_status is not None)
+            and (physical_attempt_state in {"", "settled"} or terminal_response)
         )
         replayable = (
             actor.status in {"ok", "empty"}

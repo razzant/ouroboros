@@ -27,7 +27,7 @@ def test_kimi_request_uses_profile_and_echoes_reasoning_on_the_next_tool_round(s
     server.exchange = True
     messages = [{'role': 'system', 'content': [{'type': 'text', 'text': 'Stable', 'cache_control': {'type': 'ephemeral', 'ttl': '1h'}}]},
                 {'role': 'assistant', 'content': 'A pre-existing foreign turn.'}, {'role': 'user', 'content': 'Read file.'}]
-    first, usage = chat(messages=messages, tools=TOOLS, temperature=.1, reasoning_effort='minimal', bypass_response_cache=True)
+    first, usage = chat(messages=messages, tools=TOOLS, default_temperature=.1, reasoning_effort='minimal', bypass_response_cache=True)
     call = first['tool_calls'][0]
     assert call['id'] == 'call_fixture' and first['reasoning_content'] == 'Read it first.'
     reply, _ = chat(messages=[*messages, first, {'role': 'tool', 'content': 'four', 'tool_call_id': call['id']}],
@@ -148,7 +148,8 @@ def test_a_wait_card_rebinds_kimi_to_the_subscription_without_erasing_an_explici
 
 
 @pytest.mark.parametrize('asked, sent', [('none', 'low'), ('minimal', 'low'), ('low', 'low'), ('medium', 'high'),
-                                        ('high', 'high'), ('xhigh', 'max'), ('max', 'max'), ('ultra', 'max')])
+                                        ('high', 'high'), ('xhigh', 'max'), ('max', 'max'), ('ultra', 'max'),
+                                        ('bad-tier', 'max')])
 def test_effort_mapping(stub, asked, sent):
     server, _ = stub
     _, usage = chat(reasoning_effort=asked)
@@ -379,7 +380,7 @@ def test_test_reports_three_distinct_429s_without_retry(stub, answer, message):
     (403, "WE'RE UNABLE TO VERIFY YOUR MEMBERSHIP BENEFITS AT THIS TIME. Please ensure your membership is active.",
      'provider_transient', True),
     (429, "You've reached your 5-hour usage limit", 'subscription_window_exhausted', False),
-    (429, "YOU'VE REACHED YOUR 5-HOUR USAGE LIMIT. Check the Console.", 'subscription_window_exhausted', False),
+    pytest.param(429, "YOU'VE REACHED YOUR 5-HOUR USAGE LIMIT. Check the Console.", 'subscription_window_exhausted', False, id='upper-window'),
     (429, "The server did not say: You've reached your 5-hour usage limit", 'provider_transient', True),
     (429, 'The server did not say: Your credit balance is insufficient', 'provider_transient', True),
     (429, "You've reached your weekly (7-day) usage limit", 'subscription_window_exhausted', False),
@@ -438,27 +439,66 @@ def test_only_a_transient_membership_check_keeps_the_retry_after_it_was_sent(stu
     assert fact.retry_same_request is (retry_after is not None)
 
 
-@pytest.mark.parametrize('window_exhausted', [False, True])
-def test_direct_main_only_parks_on_a_settled_membership_window(stub, tmp_path, window_exhausted):
+@pytest.mark.parametrize('case', ['rate', 'window', 'coded-window', 'window-with-output',
+                                  'sse-window', 'sse-window-after-output', 'sse-unframed-json'])
+def test_direct_main_only_parks_on_an_uncontradicted_membership_window(stub, tmp_path, monkeypatch, case):
     import openai
     from queue import Queue
+    from ouroboros.llm_observability import SendRefusals
+    from ouroboros.llm_stream import IncompleteProviderStream, ProviderStreamError
     from ouroboros.model_wait import ModelWaitInterrupted, task_model_wait_scope
+    from ouroboros.route_health import active_connection_refusal
     from ouroboros.task_carrier import owner_wait_surface
     from ouroboros.task_results import write_task_result
+    from ouroboros.transport_custody import track_physical_attempts
+    from ouroboros.usage_accounting import last_physical_attempt_capture
 
     server, _ = stub
-    server.error = (429, "You've reached your 5-hour usage limit" if window_exhausted else 'Concurrent request limit')
+    server.error = (429, "You've reached your 5-hour usage limit" if case != 'rate' else 'Concurrent request limit')
+    stream = case.startswith('sse-')
+    if case in {'coded-window', 'window-with-output'} or stream:
+        respond = Stub.__call__
+
+        def reply(self, request):
+            response = respond(self, request)
+            if response.status_code != 429:
+                return response
+            body = response.json()
+            body['error']['code'] = 'insufficient_quota'
+            if case == 'window-with-output':
+                body['usage'] = {'completion_tokens': 1}
+            if stream:
+                body['error'].update(code=429, type='insufficient_quota')
+                if case == 'sse-unframed-json':
+                    return httpx.Response(200, json=body)
+                frames = [body]
+                if case == 'sse-window-after-output':
+                    frames.insert(0, {'choices': [{'index': 0, 'delta': {'content': 'partial answer'}}]})
+                return httpx.Response(200, text=''.join(f'data: {json.dumps(frame)}\n\n' for frame in frames),
+                                      headers={'Content-Type': 'text/event-stream'})
+            return httpx.Response(429, json=body)
+
+        monkeypatch.setattr(Stub, '__call__', reply)
     task = {'id': 'kimi-fixture', 'type': 'task', 'chat_id': 1}
     write_task_result(tmp_path, task['id'], 'running', chat_id=1, root_task_id=task['id'])
     assert owner_wait_surface(task)
     publications = Queue()
-    with task_model_wait_scope(task=task, drive_root=tmp_path, event_queue=publications, worker_slot_held=True,
-                               owner_control=lambda: None if publications.empty() else 'owner_stop') as owner:
-        with pytest.raises(ModelWaitInterrupted if window_exhausted else openai.RateLimitError):
-            chat(model_role='main')
+    waits_for_window = case in {'window', 'coded-window', 'sse-window'}
+    error_type = (ModelWaitInterrupted if waits_for_window else IncompleteProviderStream if case == 'sse-unframed-json'
+                  else ProviderStreamError if stream else openai.RateLimitError)
+    tracker = SendRefusals(None, tmp_path / 'logs', None, {})
+    with (task_model_wait_scope(task=task, drive_root=tmp_path, event_queue=publications, worker_slot_held=True,
+                               owner_control=lambda: None if publications.empty() else 'owner_stop') as owner,
+          owner.register_reprepare('main', lambda values: values, api_key_wait=True), track_physical_attempts(tracker)):
+        with pytest.raises(error_type) as error:
+            chat(model_role='main', stream=stream)
+        capture = last_physical_attempt_capture()
         waits = owner.read_rows()
     assert len(server.requests) == 1
-    if window_exhausted:
+    assert active_connection_refusal(tmp_path, 'openai-compatible', NAME, current_revision=capture.connection_revision) is None
+    if case == 'sse-unframed-json':
+        assert error.value.code == 'model_outcome_unknown' and capture.state == 'unresolved'
+    if waits_for_window:
         waiting, resolved = list(publications.queue)
         assert (waiting['state'], waiting['model'], waiting['reason']) == ('waiting', ROUTE, 'quota')
         assert waiting['refusal_code'] == 'subscription_window_exhausted'  # the received, settled window refusal
@@ -468,6 +508,70 @@ def test_direct_main_only_parks_on_a_settled_membership_window(stub, tmp_path, w
         assert waits[waiting['wait_id']]['revision'] == resolved['revision'] > waiting['revision']
     else:
         assert publications.empty() and not waits
+
+
+@pytest.mark.parametrize('profile, extra, credit, wait_code, health_code', [
+    pytest.param(PROFILE, {}, False, 'subscription_window_exhausted', None, id='membership-window'),
+    pytest.param(PROFILE, {'completion_tokens': 1}, False, None, None, id='window-with-output'),
+    pytest.param(PROFILE, {'cost': 0.25}, False, None, None, id='window-with-bill'),
+    pytest.param(PROFILE, {}, True, 'api_key_billing', 'quota_exhausted', id='membership-credit'),
+    pytest.param('kimi-payg', {}, False, 'api_key_billing', 'insufficient_quota', id='platform'),
+    pytest.param('', {}, False, 'api_key_billing', 'insufficient_quota', id='ordinary'),
+    pytest.param('qwencloud', {}, False, None, None, id='qwen-token-rate'),
+])
+def test_returned_429_reaches_wait_and_health_with_the_sends_own_plan(
+        stub, tmp_path, monkeypatch, profile, extra, credit, wait_code, health_code):
+    from queue import Queue
+
+    from ouroboros import kimi_payg, qwencloud
+    from ouroboros.llm_observability import SendRefusals
+    from ouroboros.model_wait import ModelWaitInterrupted, task_model_wait_scope
+    from ouroboros.route_health import active_connection_refusal
+    from ouroboros.task_results import write_task_result
+    from ouroboros.transport_custody import track_physical_attempts
+    from ouroboros.usage_accounting import last_physical_attempt_capture
+
+    server, _ = stub
+    # Keep the same connection and model names even when a different kind of key takes the send.
+    base_url = {PROFILE: BASE_URL, kimi_payg.PROFILE: kimi_payg.BASE_URL,
+                qwencloud.PROFILE: f'https://{qwencloud.HOST}/compatible-mode/v1'}.get(profile, BASE_URL)
+    monkeypatch.setenv('OUROBOROS_CONNECTIONS', json.dumps([{**ROW, 'profile': profile, 'base_url': base_url}]))
+    message = 'Your credit balance is insufficient' if credit else "You've reached your 5-hour usage limit"
+    server.body = {'error': {'code': 429, 'type': 'insufficient_quota', 'message': message}, 'choices': [], 'usage': extra}
+    task = {'id': 'kimi-fixture', 'type': 'task', 'chat_id': 1}
+    write_task_result(tmp_path, task['id'], 'running', chat_id=1, root_task_id=task['id'])
+    publications = Queue()
+    tracker = SendRefusals(None, tmp_path / 'logs', None, {})
+    with (task_model_wait_scope(task=task, drive_root=tmp_path, event_queue=publications, worker_slot_held=True,
+                               owner_control=lambda: None if publications.empty() else 'owner_stop') as owner,
+          owner.register_reprepare('main', lambda values: values, api_key_wait=True), track_physical_attempts(tracker)):
+        if wait_code:
+            with pytest.raises(ModelWaitInterrupted) as stopped:
+                chat(model_role='main', tools=TOOLS)
+            assert stopped.value.control_reason == 'owner_stop'
+        else:
+            _, usage = chat(model_role='main', tools=TOOLS)
+            assert usage['provider_error']['code'] == 429
+            if 'cost' in extra:
+                assert usage['cost'] == extra['cost'] and usage['cost_final'] is True
+        capture = last_physical_attempt_capture()
+    assert len(server.requests) == 1 and str(server.requests[0][0].url) == base_url + '/chat/completions'
+    assert capture.connection_profile == profile and capture.connection_revision
+    rows = [row for row in publications.queue if 'wait_id' in row]
+    if wait_code:
+        waiting, resolved = rows
+        assert waiting['model'] == ROUTE and waiting['refusal_code'] == wait_code
+        assert waiting.get('connection_profile', '') == (profile if profile in {PROFILE, kimi_payg.PROFILE} else '')
+        assert waiting['reason'] == ('quota' if wait_code == 'subscription_window_exhausted' else 'unavailable')
+        assert waiting['reset_at'] == '' and waiting['auto_continue'] is False
+        assert resolved['state'] == 'resolved' and resolved['resolution'] == 'owner_stop'
+    else:
+        assert rows == []
+    episode = active_connection_refusal(tmp_path, 'openai-compatible', NAME, current_revision=capture.connection_revision)
+    if health_code:
+        assert (episode['status_code'], episode['code'], episode['words']) == (429, health_code, message)
+    else:
+        assert episode is None
 
 
 @pytest.mark.parametrize('model', [ROUTE, f'{ROUTE} (local)'], ids=['route', 'legacy-label-on-network'])

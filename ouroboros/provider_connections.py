@@ -412,14 +412,26 @@ def model_routes(settings: Mapping[str, Any]) -> list[str]:
 
 
 def connection_references(settings: Mapping[str, Any]) -> list[dict]:
-    """Role, fallback and agent rows that name a connection which cannot serve them:
-    removed, disabled, of another kind or misspelled. They keep their value and refuse."""
+    """Settings choices that still name an unavailable API key, including Main chat's own choice.
+
+    Roles with a Local box use that lane; boxless choices (including Second check) read the suffix.
+    This is the save receipt's projection; ``model_routes`` keeps its independent inventory.
+    """
+    from ouroboros.composer_cognition import MAIN_CHAT_MODEL_KEY
     from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.model_slots import MODEL_ROLE_SETTINGS, model_role_local_key
+    from ouroboros.route_choice import box_checked
 
     read, rows = settings_view(settings)
+    boxes = {key: box for role, key in MODEL_ROLE_SETTINGS.items() if (box := model_role_local_key(role))}
+    boxes["OUROBOROS_MODEL_FALLBACK"] = model_role_local_key("fallback")
+    named = _named_routes(settings)
+    if main_chat := _text(settings.get(MAIN_CHAT_MODEL_KEY)):
+        named.append((MAIN_CHAT_MODEL_KEY, "", main_chat))
     out = []
-    for setting, entry, model in _named_routes(settings):
-        route = parse_model_route(model)
+    for setting, entry, model in named:
+        local = box_checked(settings.get(box)) if (box := boxes.get(setting)) else None
+        route = parse_model_route(model, use_local=local)
         if route.kind not in PROVIDER_KINDS:
             continue
         try:

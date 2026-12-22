@@ -1134,6 +1134,21 @@ def test_error_type_other_cause_excludes_counts_on_both_paths():
     assert sr.body_counts(_capture(), body) is None
 
 
+def test_returned_body_counts_read_the_same_size_statement_as_the_loop():
+    from ouroboros.llm_attempt import body_error_facts
+
+    detail = "prompt is too long: 90000 tokens > 80000 maximum"
+    error = {"code": 400, "message": "[{'type': 'string_type', 'loc': ('body', 'messages', 3, 'content', 'str'), "
+                                     "'msg': 'Input should be a valid string', 'input': 'four'}]"}
+    payload = {"error": error, "detail": detail, "choices": []}
+    captured = _capture(provider="openai-compatible")
+    assert body_error_facts(error, False, body=payload)["answer"]["sentence"] == detail
+    assert sr.body_counts(captured, error) is None
+    row = sr.response_counts(captured, payload)
+    assert row is not None and row["physical_attempt_id"] == captured.attempt_id
+    assert row["provider_counts"] == {"input": 90000, "input_given": "stated", "window": 80000}
+
+
 @pytest.mark.parametrize("n", [0, 140_001])
 def test_typed_input_without_a_token_limit_is_display_only(n):
     inner = {"error": {"type": "invalid_request_error", "message": f"Input too long: {n} input tokens, limit is 120000 for this model"}}

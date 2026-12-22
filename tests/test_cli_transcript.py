@@ -512,14 +512,17 @@ def test_history_refusal_never_exposes_a_colliding_reply_but_proven_project_deli
 
 
 @pytest.mark.parametrize("collision", [False, True], ids=["physical-owner-main", "selected-project"])
-def test_ambiguous_outbound_media_read_selected_history_once_per_batch(client, monkeypatch, collision):
+def test_ambiguous_outbound_media_read_selected_history_once_per_batch(client, monkeypatch, tmp_path, collision):
     from ouroboros import chat_references, projects_registry
+    from ouroboros.card_store import write_card
+    from ouroboros.chat_chain import format_address, row_address
     from supervisor import card_delivery, message_bus, state
+    from tests._dialogue import chat_rows
 
-    # Keep the real producer's frame and registry stamp seam, without persistence or connectors.
-    monkeypatch.setattr(message_bus, "DATA_DIR", None)
-    monkeypatch.setattr(message_bus, "log_chat", lambda *_a, **_k: None)
-    monkeypatch.setattr(message_bus, "_owner_id", lambda: 7)
+    # The real producers save their rows and the card here; only the registry's stamp and the connectors are stand-ins.
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    for module in (message_bus, state):
+        monkeypatch.setattr(module, "load_state", lambda: {"owner_id": 7})
     monkeypatch.setattr(message_bus.LocalChatBridge, "_publish_turn", lambda *_: None)
     number = PROJECT.chat_id if collision else 777
 
@@ -530,22 +533,25 @@ def test_ambiguous_outbound_media_read_selected_history_once_per_batch(client, m
     monkeypatch.setattr(message_bus, "stamp_project_thread", reservation)
     monkeypatch.setattr(projects_registry, "stamp_project_thread", reservation)
     monkeypatch.setattr(chat_references, "program_turn", lambda *_: True)  # skip external delivery, after WS broadcast
-    monkeypatch.setattr(state, "load_state", lambda: {"owner_id": 7})
     frames = []
     bridge = message_bus.LocalChatBridge()
     bridge._broadcast_fn = frames.append
-    card_delivery.send_card(bridge, {"card_id": "shot", "title": "Card caption", "fallback_text": "Card text"},
-                            number, task_id="sender", interactive=True)
+    card = write_card(tmp_path, chat_id=number, task_id="sender", title="Card caption", fallback_text="Card text",
+                      kind="components", body={"components": [{"type": "markdown", "text": "Card body"}]})
+    assert card_delivery.send_card(bridge, card, number, task_id="sender", interactive=True) == (True, "ok")
     bridge.send_photo(number, b"synthetic", caption="Photo caption", task_id="sender")
     bridge.send_video(number, b"synthetic", caption="Video caption", task_id="sender")
     bridge.send_document(number, b"synthetic", filename="picture.txt", caption="Document caption", task_id="sender")
     bridge.send_links(number, [{"label": "Link label", "url": "https://example.invalid/report"}],
                       title="Links caption", task_id="sender")
     assert [f["type"] for f in frames] == ["card", "photo", "video", "document", "links"]
-    assert all("logical_room_chat_id" not in f and "source" not in f for f in frames)
+    assert [f["row_address"] for f in frames] == [format_address(row_address(row)) for row in chat_rows(tmp_path)]
+    assert not any({"logical_room_chat_id", "also_rooms", "source"} & f.keys() for f in frames)
 
     async def walk():
         session, view = client(PROJECT) if collision else client()
+        # Each saved frame names only a number that Telegram may share: this room's history alone decides.
+        assert all(wire.history_wakeup(f, view.chat) and not wire.visible(f, view.chat) for f in frames)
         view.after = "before"
         started, release = asyncio.Event(), asyncio.Event()
         media_rows = [saved(f.get("caption", f.get("title", f.get("fallback_text"))), pos=i, msg_type=f["type"],

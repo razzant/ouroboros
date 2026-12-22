@@ -20,10 +20,12 @@ from typing import Any
 
 from ouroboros import _usage_wait, claudexor_credit_dispatch, config, context_fit
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, ROW_ONLY_HOST_KEYS
-from ouroboros._usage_response import model_operation_usage as _usage, preserve_round_finish
+from ouroboros._usage_response import ModelResponse, preserve_round_finish
 from ouroboros.anthropic_native_custody import scrub_native_custody
 from ouroboros.claudexor_daemon import ensure_owned_gateway, owned_engine_version, read_owned_gateway
-from ouroboros.claudexor_model_recovery import capture_flags, lookup_credit_operation, operation_dispatch_facts
+from ouroboros.claudexor_model_recovery import (
+    capture_flags, keep_model_outcome, lookup_credit_operation, model_operation_usage as _usage, observed_model_result,
+    operation_dispatch_facts, processing_failure as _processing_failure, result_rejection)
 from ouroboros.credit_admission_evidence import FIELD as CREDIT_ADMISSIONS, from_dispatch
 from ouroboros.deadline_utils import llm_transport_timeout_sec
 from ouroboros.failure_classification import claudexor_no_model_work
@@ -883,7 +885,7 @@ class _ModelInvocation:
             return self._receive()
 
     def _receive(self) -> dict:
-        outage_started = None
+        outage_started = started_mono = None
         while True:
             self.check_control()
             unbound = not self.operation_id
@@ -903,6 +905,8 @@ class _ModelInvocation:
                     else:
                         claudexor_credit_dispatch.admit_raw_create(self)
                         self.posted = True
+                        if started_mono is None:
+                            started_mono = time.monotonic()
                         detail = timed("daemon.create", self.gateway.create_model_operation, self.request_ref, **options)
                         host_step("create_operation")
                     self.operation_id = detail["id"]
@@ -910,8 +914,8 @@ class _ModelInvocation:
                     detail = self.gateway.get_model_operation(self.operation_id, timeout_sec=min(self.timeout, _READ_TIMEOUT_SEC))
                 self.detail = detail
                 self.observe_operation(accepted=unbound)
-                answered = (detail.get("dispatch") or {}).get("state") == "response_received"
-                if self.standard_retry is not None and answered:
+                dispatch_state = (detail.get("dispatch") or {}).get("state")
+                if self.standard_retry is not None and dispatch_state == "response_received":
                     note_standard_retry_answer()  # the engine's typed answer on this very operation, whatever its body
                 if self.outage_episode is not None:
                     self._control_outage(recovered=True)
@@ -919,23 +923,26 @@ class _ModelInvocation:
                     response = detail.get("response") or {}
                     if response.get("state") != "ready":
                         raise self.error(detail.get("problem"), detail,
-                                         unknown=((detail.get("dispatch") or {}).get("state") != "not_started"
-                                                  or _legacy_auth_reply_conflicts(detail)))
+                                         unknown=(dispatch_state != "not_started" or _legacy_auth_reply_conflicts(detail)))
                     self.response_ref = response["ref"]
                     raw = self.gateway.get_model_result(self.operation_id, expected_ref=self.response_ref,
                                                         timeout_sec=min(self.timeout, _READ_TIMEOUT_SEC), raw_bytes=True)
+                    received_mono = time.monotonic()
                     self.retain(raw)
                     self.observe_operation(phase="response_received")
                     result = json.loads(raw.decode("utf-8"))
-                    if (detail.get("dispatch") or {}).get("state") == "not_started":
+                    if dispatch_state == "not_started":
                         if _legacy_auth_reply_conflicts(detail, result):
                             raise self.error(result.get("problem"), detail, unknown=True)
                         raise self.error(result.get("problem"), detail, result=result)
-                    if result.get("outcome") == "unknown" or (detail.get("dispatch") or {}).get("state") == "unknown":
-                        raise self.error(result.get("problem"), detail, unknown=True)
-                    if (detail.get("dispatch") or {}).get("state") != "response_received" or result.get("outcome") not in {"completed", "incomplete", "failed"}:
+                    if result.get("outcome") == "unknown" or dispatch_state == "unknown":
+                        error = self.error(result.get("problem"), detail, unknown=True)
+                        error._model_response = ModelResponse({}, self.invocation_id, {"outcome": "unknown"})
+                        raise error
+                    if dispatch_state != "response_received" or result.get("outcome") not in {"completed", "incomplete", "failed"}:
                         raise self.error({"code": "malformed_response", "message": "The engine did not prove a terminal provider response."}, detail, unknown=True)
-                    return result
+                    return observed_model_result(result, self.invocation_id, detail.get("state"),
+                                                 started_mono=started_mono, received_mono=received_mono)
                 outage_started = None
             except ClaudexorUnavailable as error:
                 if not self.operation_id and not lookup:
@@ -1038,14 +1045,6 @@ class _ModelInvocation:
             custody["reason"] = error.code if isinstance(error, ClaudexorUnavailable) else type(error).__name__
         return custody
 
-    def _result_rejection(self, result: dict) -> str | None:
-        """Classify transport rejection once for reply delivery and density evidence."""
-        problem = result.get("problem") or {}
-        if (result.get("outcome") == "failed" or self.detail.get("state") == "cancelled"
-                or not isinstance(problem, dict) or _processing_failure(result)):
-            return "operation"
-        return None if isinstance(result.get("message"), dict) else "message"
-
     def extract_usage(self, result: dict) -> tuple[dict, float | None, bool]:
         usage, cost, final = _usage(result, effort_request_facts(self.target, self.payload))
         usage.update(self.credit_observation)
@@ -1054,7 +1053,7 @@ class _ModelInvocation:
         # density only, and only for a reply this transport can return.
         if substitution_fact(result):
             usage["claudexor"] = {"served_other_model": True}
-        elif self._result_rejection(result) is None and isinstance(route := result.get("route"), dict):
+        elif result_rejection(result, self.detail.get("state")) is None and isinstance(route := result.get("route"), dict):
             from ouroboros.density_identity import remote_engine_scope
 
             engine = self.target.get("_density_engine")
@@ -1110,10 +1109,10 @@ class _ModelInvocation:
             # Control changes authority to continue, never ownership of the
             # already received result or its settled usage.
             error.usage = usage
-            error.model_result = copy.deepcopy(result)
+            error.model_result = copy.deepcopy(dict(result))
             error.route = copy.deepcopy(route)
             raise
-        rejection = self._result_rejection(result)
+        rejection = result_rejection(result, self.detail.get("state"))
         if rejection == "operation":
             problem = ({"code": "model_operation_cancelled", "message": "The engine cancelled this model operation."}
                        if self.detail.get("state") == "cancelled" else result.get("problem") or {})
@@ -1157,28 +1156,34 @@ class _ModelInvocation:
         bind_continuation_engine(message, turn_engine_identity(self.gateway))
         return message, usage
     async def offload(self, function, *args):
-        """A cancelled caller leaves the current I/O thread owning its gateway."""
+        """A cancelled caller leaves the current I/O thread owning its gateway and the reply it is still reading."""
+        received = None
         with self.io_lock:
             self.io_active = True
 
         def run():
+            nonlocal received
             try:
-                return function(*args)
+                received = function(*args)
+                return received
             finally:
                 with self.io_lock:
                     self.io_active = False
                     close = self.defer_close
                 if close:
+                    keep_model_outcome(self.root, received, self.credit_observation)
                     self.close()
 
         task = asyncio.create_task(asyncio.to_thread(run))
         try:
             return await asyncio.shield(task)
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as cancelled:
             with self.io_lock:
                 self.interrupt_reason = "caller_cancelled"
                 self.defer_close = True
                 close = not self.io_active
+                if close:  # The worker has returned. Otherwise it owns both the late receipt and the close.
+                    cancelled._model_response = received
             if close:
                 self.close()
             task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
@@ -1269,10 +1274,6 @@ def _retry_preparation(target: dict, payload: dict, parameters: dict, error: Cla
         if exc.control_reason != "model_wait_reprepare_required" or getattr(exc, "held_native_continuation", False):
             raise
         return None
-
-
-def _processing_failure(result: dict) -> bool:
-    return (result.get("problem") or {}).get("code") == "processing_unavailable"
 
 
 def _legacy_auth_reply_conflicts(detail: dict, result: dict | None = None) -> bool:

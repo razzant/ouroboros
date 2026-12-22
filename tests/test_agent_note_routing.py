@@ -250,7 +250,8 @@ def test_a_project_closed_before_a_turns_first_step_takes_my_humans_turn_and_not
 
 
 def _say_everything(host, tid):
-    """Each kind of row a turn can show; returns the types of the frames the app drew."""
+    """Each kind of row a turn can show, its own stored card included; returns the types of the frames the app drew."""
+    from ouroboros.card_store import write_card
     from ouroboros.owner_quiz import record_asked
     from supervisor.card_delivery import send_card
 
@@ -260,7 +261,8 @@ def _say_everything(host, tid):
     message_bus.send_with_budget(host.room, "Reading both.", is_progress=True, task_id=tid)
     message_bus.send_with_budget(host.room, "Both agree.", task_id=tid)
     record_asked(host.root, tid, quiz_id=quiz, question="Which one first?", options=options, assumption=assumed)
-    card = {"card_id": "card_0123456789abcdef", "kind": "status", "title": "Comparison", "fallback_text": "Both agree."}
+    card = write_card(host.root, chat_id=host.room, task_id=tid, title="Comparison", fallback_text="Both agree.",
+                      kind="components", body={"components": [{"type": "markdown", "text": "Both agree."}]})
     shown = [
         host.bridge.send_photo(host.room, b"\x89PNG\r\n\x1a\n" + b"0" * 16, caption="A sketch", task_id=tid),
         host.bridge.send_links(host.room, [{"label": "Notes", "url": "https://example.com/"}], title="Notes",

@@ -616,7 +616,7 @@ def _work_counter_items(reported: dict, wire: dict | None = None):
 
 
 class ChatUsageReceipt:
-    """Attempt-bound counters of one Chat or native Messages SSE stream. None means no actual usage object arrived."""
+    """Attempt-bound Chat or native Messages counters. None means no usage object arrived."""
 
     def __init__(self, attempt_id: str, provider: str = ""):
         self.attempt_id = attempt_id
@@ -628,15 +628,15 @@ class ChatUsageReceipt:
         """Read error detail before the frame's own usage, and mark later work on the same report axis."""
         if not isinstance(frame, dict):
             return
-        aimlapi = self.tiers.provider == "aimlapi"
+        ordered_counters = self.tiers.provider in {"aimlapi", "zai"}
         previous_completion = (self.counts or {}).get("completion_tokens", 0)
         for source in (frame.get("error"), frame):
             if isinstance(source, dict) and isinstance(usage := source.get("usage"), dict):
                 if self.counts is None:
                     self.counts = {}
                 self.counts.update(provider_token_counts(_reported_token_usage(usage)))
-        # AI/ML settlement reads its original report positions, separately from this public projection.
-        if not aimlapi and (self.counts or {}).get("completion_tokens", 0) > previous_completion:
+        # Ordered settlement reads each stream's high-water counters instead of this public snapshot.
+        if not ordered_counters and (self.counts or {}).get("completion_tokens", 0) > previous_completion:
             self.last_work_report = report_index
 
     def for_attempt(self, attempt_id: str) -> dict | None:
@@ -663,15 +663,36 @@ class PhysicalTiming(dict):
     same name is a plain dict, never read as timing. A dict, so a reply carrying it stays JSON."""
 
 
-def stamp_physical_timing(carrier: Any, started_mono: float) -> None:
+class ModelResponse(dict):
+    """An adapter's attempt-local result or recovered usage, with evidence outside the wire keys."""
+
+    def __init__(self, body: dict, attempt_id: str, observation: dict) -> None:
+        super().__init__(body)
+        self.model_observation = attempt_id, observation
+
+
+def model_response_fields(source: Any, reservation: Any) -> dict:
+    if isinstance(source, BaseException):
+        source = getattr(source, "_model_response", None)
+    if isinstance(source, ModelResponse):
+        attempt_id, observation = source.model_observation
+        if attempt_id and attempt_id == reservation.attempt_id:
+            return {"model_response": observation}
+    return {}
+
+
+def stamp_physical_timing(carrier: Any, started_mono: float, *, ended_mono: float | None = None) -> None:
     """Bind the time since ``started_mono`` to the attempt now sending, on its reply or the error it raised.
     A carrier taking neither the dict slot nor an attribute keeps its time unknown."""
     from ouroboros.usage_accounting import last_physical_attempt_capture
 
-    timing = PhysicalTiming(attempt_id=str(getattr(last_physical_attempt_capture(), "attempt_id", "") or ""),
-                            duration_ms=round(max(0.0, time.monotonic() - started_mono) * 1000))
+    end = time.monotonic() if ended_mono is None else ended_mono
+    attempt_id = (carrier.model_observation[0] if isinstance(carrier, ModelResponse)
+                  else str(getattr(last_physical_attempt_capture(), "attempt_id", "") or ""))
+    timing = PhysicalTiming(attempt_id=attempt_id,
+                            duration_ms=round(max(0.0, end - started_mono) * 1000))
     try:
-        if isinstance(carrier, dict):
+        if isinstance(carrier, dict) and not isinstance(carrier, ModelResponse):
             carrier["_physical_timing"] = timing
         else:
             object.__setattr__(carrier, "_physical_timing", timing)
@@ -696,10 +717,13 @@ def stream_shows_work(receipt: dict) -> bool:
 
 
 def physical_timing_fields(source: Any, attempt_id: str) -> dict:
-    """Timing bound to this attempt: its stream receipt, then its dispatch timer."""
+    """Timing bound to this attempt: its stream receipt, then its dispatch timer. A send that raised may hold the
+    timer on its response, or on the model result the adapter had already received."""
     receipt = stream_attempt_receipt(source)
-    for item in (source, getattr(source, "response", None)) if isinstance(source, BaseException) else (source,):
-        timer = item.get("_physical_timing") if isinstance(item, dict) else getattr(item, "_physical_timing", None)
+    slots = ("response", "_model_response") if isinstance(source, BaseException) else ()
+    for item in (source, *(getattr(source, slot, None) for slot in slots)):
+        timer = (item.get("_physical_timing") if isinstance(item, dict) and not isinstance(item, ModelResponse)
+                 else getattr(item, "_physical_timing", None))
         for carrier in (receipt, timer if isinstance(timer, PhysicalTiming) else None):
             if isinstance(carrier, dict) and attempt_id and carrier.get("attempt_id") == attempt_id:
                 fields = {key: int(value) for key in ("duration_ms", "ttft_ms")
@@ -810,7 +834,7 @@ def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str
     # reach the ledger at settlement (``physical_timing_fields``), native session receipts enter through
     # ``model_operation_usage`` and only ``stream_tier`` observes a send's disagreeing tiers.
     for host_fact in (*HOST_USAGE_FIELDS, "effort", "effort_resolution", "response_provider", "duration_ms", "ttft_ms", "processing",
-                      "service_tier_reports", "provider_reported_cost_only", "cache_write_tokens_invalid", "_failure_price_disputed"):
+                      "service_tier_reports", "provider_reported_cost_only", "cache_write_tokens_invalid", "_failure_price_disputed", "interrupted_batch_end_attempt_id"):
         normalized.pop(host_fact, None)
     if invalid_write:
         normalized["cache_write_tokens_invalid"] = True
@@ -908,6 +932,9 @@ _ANSWER_CODE_KEYS = ("code", "type", "provider_code", "provider_error_code", "er
 _ANSWER_WALK_LIMIT = 400  # nodes and JSON scans of one answer: a parser bound, never a judgment
 _SSE_FRAME = re.compile(r"(?:^|\n)[ \t]*(?:(?:data|event|id|retry)[ \t]*:|:)[^\n]*")
 _CITATION_MARKER = re.compile(r"previous (?:response|diagnostic)\s*:", re.I)
+_PYDANTIC_LOC = re.compile(
+    r"^\[\{['\"]type['\"]:\s*['\"](?P<kind>extra_forbidden|string_type|value_error)['\"],\s*['\"]loc['\"]:\s*\((?P<loc>[^()]{1,200})\)"
+    r"""(?:,\s*['"]msg['"]:\s*(?P<quote>['"])(?P<msg>(?:\\.|[^\\])*?)(?P=quote))?""")
 
 
 def _wire_envelope(prefix: str) -> bool:
@@ -932,8 +959,7 @@ class AnswerObject:
 
 @dataclass(frozen=True)
 class ProviderAnswer:
-    """What each party in a provider's answer said (``provider_answer``): the current path outermost first, then
-    earlier upstream attempts of the same request (``history``)."""
+    """Provider testimony: current path outermost first, then earlier upstream attempts of this request (``history``)."""
 
     status: Optional[int] = None  # the integer ``error.code`` of a top-level error object: an HTTP 200 body's status
     said: Tuple[Tuple[str, str, bool], ...] = ()  # (speaker, sentence, history)
@@ -941,18 +967,18 @@ class ProviderAnswer:
 
     objects: Tuple[AnswerObject, ...] = field(default=(), repr=False, compare=False)  # structural fields, read once with the sentences
     walk_complete: bool = field(default=True, repr=False, compare=False)  # the bounded walk did not exhaust its budget
+    validator_echo: bool = field(default=False, repr=False, compare=False)
 
     def own_codes(self) -> List[str]:
         return [code for _speaker, code, history in self.codes if not history]
 
     def innermost(self) -> Tuple[str, str]:
-        """``(speaker, sentence)`` of the deepest party on the current path: an upstream's words, not its wrapper's."""
+        """Deepest current speaker and its first sentence, ahead of its wrapper."""
         own = [(speaker, text) for speaker, text, history in self.said if not history]
         return next((row for row in own if row[0] == own[-1][0]), ("", ""))
 
     def recognized_subtree(self, speaker: str, sentence: str, code: str) -> List[int]:
-        """Indices of the quoted current object (the one ``speaker`` said ``sentence`` in, else the one carrying
-        ``code``) and its subtree, excluding sibling diagnostics and earlier attempts."""
+        """Current object speaking the sentence (else carrying the code) and its descendants, excluding siblings/history."""
         root = next((i for i, obj in enumerate(self.objects) if not obj.history and obj.speaker == speaker
                      and (sentence in obj.sentences if sentence else code in obj.codes)), None)
         if root is None:
@@ -980,10 +1006,8 @@ class ProviderAnswer:
         return path in ([], [""], ["error", ""], ["raw", "metadata"], ["error", "raw", "metadata"])
 
     def facts(self, quoted: Tuple[str, str] = ("", ""), **recognition: Any) -> Dict[str, Any]:
-        """This answer for the owner line and the mind that continues, sanitized: the quoted ``speaker`` and
-        ``sentence`` (the one that carried a recognition, else the innermost party's own; uncut, the arithmetic
-        reads it), every sentence as ``[speaker, sentence, history]`` (``said``), the current path's typed values
-        as ``[speaker, value]`` (``codes``) and what recognised it (``recognition``); only what it has."""
+        """Sanitized owner/mind facts: recognized or innermost speaker and uncut sentence (for arithmetic),
+        ``said`` triples including history, current ``codes`` pairs, and recognition; omit empty facts."""
         from ouroboros.utils import sanitize_tool_result_for_log
 
         def clean(text: str) -> str:
@@ -996,23 +1020,26 @@ class ProviderAnswer:
         return {key: value for key, value in facts.items() if value}
 
 
-def provider_answer(source: Any, *, exclude_attempt_history: bool = False) -> ProviderAnswer:
-    """Read one provider answer structurally; no gateway is named and no phrase matched.
-
-    ``source`` is an exception (its received body, then its explicit causes') or a body. Every error object at
-    any depth is read. A sentence is any string with a space, under any key (a ``message`` also as one word); JSON
-    inside a string is opened (the string itself, SSE ``data:`` lines, an object with words around it, whose words
-    stay a sentence); an explicit citation tail after ``previous response:`` / ``previous diagnostic:`` (#3858) is
-    not part of this answer. Codes are ``code``/``type`` and a gateway's typed metadata fields, never ``param``.
-    ``provider_name`` names who speaks below it. A list holds earlier attempts (history) only where its own
-    document also states a sentence outside lists; otherwise the list is the answer. An engine-typed problem
-    (``problem``) keeps its typed attributes only (``typed_values``): its message is the engine's, its body private.
-    Effort repair excludes explicit attempt histories even when the current refusal has no prose.
+def provider_answer(source: Any, *, exclude_attempt_history: bool = False,
+                    include_request_echoes: bool = False) -> ProviderAnswer:
+    """Read one reply or explicit exception causes by structure, independent of gateway name.
+    Read prose (any nonempty ``message``) and objects from bare, SSE or inline JSON. Skip citation tails (#3858)
+    and validator echoes, but keep their sibling diagnostics. ``provider_name`` names the speaker; typed codes
+    include metadata, not ``param``. Lists are history beside prose; callers can always exclude explicit history.
+    Engine ``problem`` wrappers speak via ``typed_values``; only the conservative work/billing check walks echoes.
     """
-    said: List[Tuple[str, str, bool]] = []
-    codes: List[Tuple[str, str, bool]] = []
-    objects = []
-    left = [_ANSWER_WALK_LIMIT]
+    objects, left, validator_echo = [], [_ANSWER_WALK_LIMIT], False
+
+    def fields(node: dict):
+        nonlocal validator_echo
+        for key, value in node.items():
+            if key == "input" and not include_request_echoes and isinstance(node.get("loc"), list) and isinstance(node.get("msg", node.get("type")), str):
+                validator_echo = True
+                continue
+            if not include_request_echoes and key in ("", "message", "detail", "error") and isinstance(value, str) and (match := _PYDANTIC_LOC.match(value)):
+                validator_echo = True
+                value = match["msg"] or ""
+            yield key, value
 
     def opened(text: str) -> Tuple[List[Tuple[Any, bool]], str]:
         found, kept, index, decoder = [], [], 0, json.JSONDecoder()
@@ -1025,30 +1052,26 @@ def provider_answer(source: Any, *, exclude_attempt_history: bool = False) -> Pr
                 value, end = None, start + 1
             document = isinstance(value, dict) and bool(value)
             segment = text[index:start] if document else text[index:end]
-            if not cited and (marker := _CITATION_MARKER.search(segment)):
-                kept.append(segment[:marker.start()])
-                cited = True
-            elif not cited:
-                kept.append(segment)
-            if document:
-                inline = inline or not _wire_envelope(segment)
-                if not cited:
+            if not cited:
+                marker = _CITATION_MARKER.search(segment)
+                kept.append(segment[:marker.start()] if marker else segment)
+                cited = marker is not None
+                if document and not cited:
+                    inline = inline or not _wire_envelope(segment)
                     found.append((value, inline))
             index = end
-        tail = text[index:]
         if not cited:
-            marker = _CITATION_MARKER.search(tail)
-            kept.append(tail[:marker.start()] if marker else tail)
+            marker = _CITATION_MARKER.search(text, index)
+            kept.append(text[index:marker.start() if marker else None])
             cited = marker is not None
         raw_words = "".join(kept)
-        words = "" if (found and not inline and not cited and _wire_envelope(raw_words)) else " ".join(raw_words.split())
-        return found, words
+        return found, "" if found and not inline and not cited and _wire_envelope(raw_words) else " ".join(raw_words.split())
 
     def states(node: Any) -> bool:
         return isinstance(node, dict) and any(
             states(value) or (isinstance(value, str) and key not in _ANSWER_CODE_KEYS and key != "provider_name"
                               and " " in opened(value)[1])
-            for key, value in node.items())
+            for key, value in fields(node))
 
     def walk(node: Any, speaker: str, history: bool, lists_are_history: bool, parent: int = -1,
              inline: bool = False, via: str = "") -> None:
@@ -1059,20 +1082,18 @@ def provider_answer(source: Any, *, exclude_attempt_history: bool = False) -> Pr
             for item in node:
                 walk(item, speaker, history or lists_are_history, lists_are_history, parent, inline, "[]")
             return
-        if isinstance(node, str):
-            node = {"": node}
-        if not isinstance(node, dict):
+        if not isinstance(node, (dict, str)):
             return
-        index, said_start, code_start = len(objects), len(said), len(codes)
-        if isinstance(node.get("provider_name"), str) and node["provider_name"].strip():
-            speaker = node["provider_name"].strip()
-        inner, error_text, message = [], [], ""
-        for key, value in sorted(node.items(), key=lambda item: item[0] != "message"):  # its message leads
+        node = {"": node} if isinstance(node, str) else node
+        name = node.get("provider_name")
+        speaker = (name.strip() or speaker) if isinstance(name, str) else speaker
+        index, inner, sentences, codes, error_text, message = len(objects), [], [], [], [], ""
+        for key, value in sorted(fields(node), key=lambda item: item[0] != "message"):  # its message leads
             if exclude_attempt_history and key in ("previous_errors", "attempts", "history"):
                 continue
             if key in _ANSWER_CODE_KEYS:
                 if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
-                    codes.append((speaker, str(value).strip(), history))
+                    codes.append(str(value).strip())
             elif isinstance(value, str) and key != "provider_name":
                 documents, words = opened(value)
                 if key == "message":
@@ -1080,38 +1101,44 @@ def provider_answer(source: Any, *, exclude_attempt_history: bool = False) -> Pr
                 elif words and key in ("", "detail", "raw"):
                     error_text.append((key, words))
                 if " " in words or (words and key == "message"):  # a ``message`` is a sentence even as one word
-                    said.append((speaker, words, history))
+                    sentences.append(words)
                 inner.extend((document, None, embedded, key) for document, embedded in documents)
             elif isinstance(value, (dict, list)):
                 inner.append((value, lists_are_history, inline, key))
-        objects.append(AnswerObject(node, parent, speaker, history,
-                                    tuple(row[1] for row in said[said_start:]),
-                                    tuple(row[1] for row in codes[code_start:]), message, inline, via, tuple(error_text)))
+        objects.append(AnswerObject(node, parent, speaker, history, tuple(sentences), tuple(codes),
+                                    message, inline, via, tuple(error_text)))
         for value, rule, embedded, key in inner:  # an opened document applies the history rule to itself
             walk(value, speaker, history, states(value) if rule is None else rule, index, inline or embedded, key)
 
-    def read(payload: Any) -> Optional[int]:
+    raised, status = isinstance(source, BaseException), None
+    for item in ((source, source.__cause__, getattr(source.__cause__, "__cause__", None)) if raised else (source,)):
+        if raised and (item is None or isinstance(getattr(item, "problem", None), dict)):
+            continue
+        payload = provider_failure_payload(item) if raised else item
         top = payload["error"] if isinstance(payload, dict) and isinstance(payload.get("error"), (dict, str)) else payload
+        prior_echo, validator_echo = validator_echo, False
         walk(top, "", False, states(top))
-        code = top.get("code") if isinstance(top, dict) else None
-        return code if type(code) is int and 100 <= code <= 599 else None
-
-    status = None
-    if isinstance(source, BaseException):
-        for error in (source, source.__cause__, getattr(source.__cause__, "__cause__", None)):  # explicit causes only
-            if error is not None and not isinstance(getattr(error, "problem", None), dict):
-                read(provider_failure_payload(error))
-    else:
-        status = read(source)
-    for rows in (said, codes):
-        rows.sort(key=lambda row: row[2])  # the current path first, then earlier attempts
-    return ProviderAnswer(status, tuple(dict.fromkeys(said)), tuple(dict.fromkeys(codes)), tuple(objects), left[0] > 0)
+        if top is not payload:
+            # A sibling can state another reason without changing the error's own code or fields.
+            sibling = {k: payload[k] for k in (*_ANSWER_CODE_KEYS, "message", "detail")
+                       if k in payload and (validator_echo or k == "detail" and isinstance(payload[k], str))}
+            if isinstance(meta := payload.get("metadata"), dict) and (typed := {k: meta[k] for k in _ANSWER_CODE_KEYS if k in meta}):
+                sibling["metadata"] = typed
+            if sibling:
+                walk(sibling, "", False, states(sibling))
+            top = top if isinstance(top, dict) and "code" in top else sibling
+        validator_echo |= prior_echo
+        if not raised and isinstance(top, dict) and type(code := top.get("code")) is int and 100 <= code <= 599:
+            status = code
+    ordered = sorted(objects, key=lambda obj: obj.history)  # the current path first, then earlier attempts
+    said = tuple(dict.fromkeys((o.speaker, text, o.history) for o in ordered for text in o.sentences))
+    codes = tuple(dict.fromkeys((o.speaker, code, o.history) for o in ordered for code in o.codes))
+    return ProviderAnswer(status, said, codes, tuple(objects), left[0] > 0, validator_echo)
 
 
 def refusal_failure_payload(error: BaseException) -> Any:
     """Keep the full received provider error for accounting when the SDK exposes only its inner error."""
-    response = getattr(error, "response", None)
-    if response is None:
+    if (response := getattr(error, "response", None)) is None:
         return provider_failure_payload(error)
     body = _plain(getattr(error, "body", None))
     if _unread_native_reply(response):
@@ -1165,6 +1192,7 @@ class _FailureBill(NamedTuple):
     invalid: bool = False
     confirmed_zero: bool = False
     disputed: bool = False
+    partial_wallet: bool = False
 
 
 def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider="", prefer_standard=False, strict_wallet=False):
@@ -1210,7 +1238,8 @@ def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider=""
             return _FailureBill(invalid=True, disputed=partial_wallet)
         return bill
     disputed = (chosen is None and (partial_wallet or minimum > 0)) or (strict_wallet and has_byok and not basis)
-    return _FailureBill(None if disputed else chosen, basis, malformed or disputed, confirmed_zero or meta_amounts == {0.0}, disputed)
+    return _FailureBill(None if disputed else chosen, basis, malformed or disputed,
+                        confirmed_zero or meta_amounts == {0.0}, disputed, partial_wallet)
 
 
 def _confirmed_zero_bill(payload: Any, cost: Optional[float], final: bool) -> bool:
@@ -1308,12 +1337,15 @@ def _content_or_usage_shows_work(body: dict, raw: dict) -> bool:
                 message = choice.get("message") or choice.get("delta")
                 if isinstance(message, dict) and any(value for key, value in message.items() if key != "role"):
                     return True
-    return provider_tool_work(raw) or not _reported_usage_empty(raw, _reported_token_usage(raw))
+    # A completion charge or unreadable amount vetoes retry without pricing the attempt.
+    return (any((amount := details.get("upstream_inference_completions_cost")) is not None and provider_cost_value(amount) != 0
+                for node in (body, raw) if isinstance(details := node.get("cost_details"), dict))
+            or provider_tool_work(raw) or not _reported_usage_empty(raw, _reported_token_usage(raw)))
 
 
-def _reply_shows_work(body: dict, *, quoted=None, for_zero=False) -> bool:
+def _reply_shows_work(body: dict, *, provider: str = "", quoted=None, for_zero=False) -> bool:
     reports = _billing_reports(((body, None),))
-    bill = _reconcile_failure_price(reports, len(reports))
+    bill = _reconcile_failure_price(reports, len(reports), provider=provider)
     return bill.invalid or bool(bill.chosen and bill.chosen[0] > 0) or any(
         _routing_shows_work(node) or _content_or_usage_shows_work(node, raw)
         or for_zero and (raw.get("is_byok") is True or node.get("is_byok") is True
@@ -1329,8 +1361,7 @@ def _reply_shows_work(body: dict, *, quoted=None, for_zero=False) -> bool:
 
 def quoted_replies(raw: Any, limit: int = _ANSWER_WALK_LIMIT) -> Optional[list]:
     """The replies a gateway quotes (``metadata.raw``): a JSON document or list, or SSE frames (the gateway can quote
-    only the frame data, omitting its final blank line); [] for plain words. None when the quote is not read whole:
-    malformed, past ``limit`` replies, an SSE frame of another event type, or SSE events with no frame but [DONE]."""
+    frame data without the final blank line); [] for prose, None if malformed, over ``limit``, wrong SSE event, or only [DONE]."""
     try:
         if isinstance(raw, str) and raw.lstrip().startswith(("{", "[")):
             raw = json.loads(raw)
@@ -1350,15 +1381,14 @@ def quoted_replies(raw: Any, limit: int = _ANSWER_WALK_LIMIT) -> Optional[list]:
     return replies if 0 < len(replies) <= limit and all(isinstance(reply, dict) for reply in replies) else None
 
 
-def refusal_body_conflicts(body: Any, status: Optional[int] = None, *, for_zero: bool = False, validate_rejection=None) -> bool:
+def refusal_body_conflicts(body: Any, status: Optional[int] = None, *, provider: str = "", for_zero: bool = False,
+                           validate_rejection=None) -> bool:
     if not isinstance(body, dict):
         return False
-    error = body.get("error", body)
-    error = error if isinstance(error, dict) else {}
-    metadata = error.get("metadata")
-    quoted = isinstance(metadata, dict) and metadata.get("raw")
+    error = node if isinstance(node := body.get("error", body), dict) else {}
+    quoted = isinstance(metadata := error.get("metadata"), dict) and metadata.get("raw")
     # An attributed quote may prove a refused dispatch, but cannot establish a free one.
-    if _reply_shows_work(body, quoted=metadata if quoted and not for_zero else None, for_zero=for_zero):
+    if _reply_shows_work(body, provider=provider, quoted=metadata if quoted and not for_zero else None, for_zero=for_zero):
         return True
     code = error.get("code")
     body_status = error.get("status_code", code if type(code) is int and 100 <= code <= 599 else None)
@@ -1367,17 +1397,16 @@ def refusal_body_conflicts(body: Any, status: Optional[int] = None, *, for_zero:
     if not quoted:
         return bool(validate_rejection and not validate_rejection(status or body_status, error))
     # Read each quoted JSON/SSE reply, not just the recognizable objects in a diagnostic excerpt.
-    replies = quoted_replies(quoted)
     try:
-        answer = provider_answer({"raw": replies}) if replies else None
+        if not (replies := quoted_replies(quoted)) or not (answer := provider_answer(
+                {"raw": replies}, include_request_echoes=True)).walk_complete:
+            return True
     except (ValueError, RecursionError):
-        return True
-    if answer is None or not answer.walk_complete:
         return True
     outer_status = status or body_status
     rejected = False
     for obj in answer.objects[1:]:  # skip the synthetic root; its direct children are the quoted frames
-        if _reply_shows_work(obj.value):
+        if _reply_shows_work(obj.value, provider=provider):
             return True
         native = obj.value.get("error")
         if obj.parent == 0 and obj.value != {"type": "ping"} and not (
@@ -1476,8 +1505,7 @@ def processing_refusal_reason(provider, mode, status, body: Any) -> str:
 
 
 def typed_values(exc: Any, answer: ProviderAnswer) -> List[str]:
-    """Every typed value on a failure's current path, first seen first: the exception's ``code``/``type``, each
-    party's codes outermost first, then its capture's. An engine-typed problem speaks through the first alone."""
+    """Current codes, first seen first: exception (alone for engine problems), outer-to-inner replies, then capture."""
     capture = getattr(exc, "physical_attempt_capture", None)
     values = (getattr(exc, "code", None), getattr(exc, "type", None), *answer.own_codes(),
               getattr(capture, "provider_code", None), getattr(capture, "provider_error_type", None))
@@ -1522,6 +1550,7 @@ def physical_failure_evidence(root, attempt_id: str, *, payload, exc=None, respo
     from ouroboros.observability import write_blob
     from ouroboros.openai_responses import body_usability
     from ouroboros.transport_custody import attempt_custody_event_fields, stream_rejected_on_chain
+    from ouroboros.zai_chat import private_batch_diagnostic
 
     if not isinstance(payload, dict) and callable(getattr(response, "json", None)):
         try:
@@ -1533,15 +1562,14 @@ def physical_failure_evidence(root, attempt_id: str, *, payload, exc=None, respo
     error = payload.get("error") if isinstance(payload, dict) and isinstance(payload.get("error"), dict) else {}
     status, code, error_type, _ = _provider_exception_facts(exc, payload=payload) if exc is not None else (
         getattr(response, "status_code", None), error.get("code"), error.get("type"), "")
-    # Complete raw source stays in private CAS (evidence_ref); ``words`` is redacted and bounded.
     from ouroboros.route_health import extract_openrouter_attempts, extract_provider_words
-    body_error = exc is None or getattr(exc, "response_body_error", False)
     words = extract_provider_words(exc=exc, payload=payload)
     upstream = extract_openrouter_attempts(exc=exc, payload=payload)
-    facts = {"stage": "response_body_error" if body_error else "raised_exception",
+    facts = {"stage": "response_body_error" if exc is None or getattr(exc, "response_body_error", False) else "raised_exception",
              "exception_type": type(exc).__name__ if exc is not None else None,
              "provider_status_code": status if isinstance(status, int) else None,
-             "provider_code": int(code) if str(code).isascii() and str(code).isdigit() and len(str(code)) < 10 else None,
+             "provider_code": int(code) if not private_batch_diagnostic(exc)
+             and str(code).isascii() and str(code).isdigit() and len(str(code)) < 10 else None,
              "transport_cause_type": attempt_custody_event_fields(exc).get("transport_cause_type") if exc is not None else None,
              "stream_rejected": exc is not None and stream_rejected_on_chain(exc),
              **({"words": words} if words else {}), **({"upstream": upstream} if upstream else {})}
@@ -1564,35 +1592,3 @@ def physical_failure_evidence(root, attempt_id: str, *, payload, exc=None, respo
     except Exception as failure:
         facts["retention_gap"] = type(failure).__name__
     return facts
-
-
-def model_operation_usage(result: dict, effort: dict | None = None, *, request_kind: str = "chat") -> tuple[dict, float | None, bool]:
-    """Normalize explicit model usage; never run the generic body-error/free branch."""
-    from ouroboros.effort_evidence import model_effort_usage
-
-    counters = result.get("usage") or {}
-    cost_evidence = result.get("cost") or {}
-    cash = provider_cost_value(cost_evidence.get("cashUsd"))
-    knowledge = cost_evidence.get("knowledge")
-    cost = cash if knowledge in {"exact", "estimated"} else None
-    if knowledge == "estimated" and cost is None:
-        cost = provider_cost_value(cost_evidence.get("estimatedUsd"))
-    if request_kind == "image":
-        # Image units are not text tokens; preserve evidence without invoking
-        # the ledger's text tariff estimator when cash knowledge is unknown.
-        return {"cost_basis": "image_generation", "cost_evidence": {
-            "usage": copy.deepcopy(counters), "cost": copy.deepcopy(cost_evidence)}}, cost, cost is not None and knowledge == "exact"
-    usage = {key: counters.get(native) for key, native in (
-        ("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens"),
-        ("cached_tokens", "cached_input_tokens"), ("cache_write_tokens", "cache_write_tokens"),
-        ("reasoning_tokens", "reasoning_tokens"))}
-    usage.update(model_effort_usage(result, effort))
-    if isinstance(result.get("processing"), dict):
-        usage["processing"] = copy.deepcopy(result["processing"])
-    if cost_evidence:
-        usage["cost_evidence"] = copy.deepcopy(cost_evidence)
-    usage["total_tokens"] = (
-        int(usage["prompt_tokens"] or 0) + int(usage["completion_tokens"] or 0)
-        if all(usage[key] is not None for key in ("prompt_tokens", "completion_tokens")) else None
-    )
-    return usage, cost, cost is not None and knowledge == "exact"

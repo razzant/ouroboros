@@ -7,6 +7,7 @@ round's ``llm_round`` also carries what the host did to prepare it (``round_wind
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import copy
 import hashlib
@@ -40,6 +41,59 @@ def short_error_text(value: Any, limit: int = 220) -> str:
     if len(text) <= limit:
         return text
     return text[: limit - 3] + "..."
+
+
+def chat_output_received(message: Any) -> bool:
+    """Chat time-to-output counts typed content, reasoning or argument text, even in a rejected frame.
+
+    Role, IDs and name-only call starts are not output. Neither are usage and keep-alives.
+    """
+    if not isinstance(message, dict):
+        return False
+
+    def has_text(node, keys):
+        return isinstance(node, dict) and any(isinstance(text := node.get(key), str) and text.strip() for key in keys)
+
+    details, calls = message.get("reasoning_details"), message.get("tool_calls")
+    return (has_text(message, ("content", "reasoning", "reasoning_content"))
+            or any(has_text(row, ("text", "summary", "data")) for row in (details if isinstance(details, list) else ()))
+            or any(has_text(call.get(kind), ("arguments", "input"))
+                   for call in (calls if isinstance(calls, list) else ()) if isinstance(call, dict)
+                   for kind in ("function", "custom"))
+            or has_text(message.get("function_call"), ("arguments", "input")))
+
+
+def retain_stream(raw, partial, facts, error=None):
+    """Keep exact wire and partial assembly private under this attempt."""
+    from ouroboros import config
+    from ouroboros.observability import write_blob
+    from ouroboros.usage_accounting import current_usage_scope, current_physical_attempt_drive_root
+    from ouroboros.zai_chat import private_batch_diagnostic
+
+    scope = current_usage_scope()
+    attempt_id = facts["attempt_id"]
+    wire = raw if isinstance(raw, (bytes, bytearray)) else b"".join(raw)
+    evidence = {"wire_base64": base64.b64encode(wire).decode("ascii"), "partial_assembly": partial, **facts}
+    if "anomalies" in facts and private_batch_diagnostic(error):
+        facts["anomalies"] = {**facts["anomalies"], "first": []}  # Descriptions may quote fields from the frame.
+    try:
+        if not attempt_id:
+            raise RuntimeError("stream has no physical attempt identity")
+        root = current_physical_attempt_drive_root() or (scope.drive_root if scope is not None else config.DATA_DIR)
+        # Only a reference and structural facts, not the raw frames, enter the public projection.
+        raw_ref = write_blob(root, evidence, kind="json", task_id=getattr(scope, "task_id", ""))
+        retained = persist_call(root, task_id=str(getattr(scope, "task_id", "") or "llm"),
+                                call_id=f"physical_{attempt_id}_stream", call_type="physical_stream",
+                                payload={**facts, "private_wire_ref": raw_ref}, manifest=facts)
+        facts["manifest_ref"] = retained["manifest_ref"]
+    except Exception as retention_error:
+        facts["retention_error"] = type(retention_error).__name__
+        if error is not None:
+            error.stream_evidence = evidence
+    if error is not None:
+        error.stream_receipt = facts
+        error.stream_incomplete = True
+    return facts
 
 
 def emit_main_call_state(event_queue: Optional[queue.Queue], identity: Tuple[Any, ...],
@@ -396,7 +450,7 @@ class SendRefusals:
 
     def api_key_refusal(self, *, error=None, usage=None):
         """Do not wait over an older unended operation, or bind an earlier returned body to a later failed send.
-        A returned body reads as its own send's target names it: the compatible lane marks a QwenCloud row's."""
+        A returned body can name a key refusal or a membership window, bound to the actual send's captured profile."""
         with self._lock:
             if self._unended:
                 return None

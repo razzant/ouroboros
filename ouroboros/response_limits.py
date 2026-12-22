@@ -408,7 +408,7 @@ def _resolve_metadata_limit(drive_root, data, fp, *, provider, model, base_url, 
     from ouroboros.capability_evidence import (_read, _age_seconds,
         _CONFIRMED_TTL_SEC, _FAILED_TTL_SEC, _openai_compatible_metadata_window, _claudexor_metadata_evidence)
     from ouroboros.openrouter_attribution import is_public_openrouter_api
-    from ouroboros.kimi_code import is_kimi_code, metadata_cache_key
+    from ouroboros.kimi_code import is_kimi_profile, metadata_cache_key
 
     if observed:
         ttl = _CONFIRMED_TTL_SEC if observed.get("max_output_tokens") else _FAILED_TTL_SEC
@@ -425,7 +425,7 @@ def _resolve_metadata_limit(drive_root, data, fp, *, provider, model, base_url, 
         try:
             if read_failed:  # this probe's own catalog read failed: it answers here too, never read a second time
                 read = FAILED_READ
-            elif is_kimi_code(target):
+            elif is_kimi_profile(target):
                 from ouroboros.server_window import read_bound_metadata_window
 
                 read_bound_metadata_window(model, target, evidence_root=drive_root)
@@ -644,7 +644,7 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
 
     model = route["model"]
     target = None
-    from ouroboros.kimi_code import PROFILE
+    from ouroboros import kimi_code, kimi_payg
     from ouroboros.provider_connections import model_connection_profile
 
     if route["provider"] == "openrouter" and not route.get("use_local"):
@@ -658,13 +658,14 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
             raise ValueError(f"The selected OpenRouter connection is {reason}; refresh the selected route") from exc
         if not normalized_openrouter_api_base(target.get("base_url", "")):
             raise ValueError("The selected OpenRouter connection has no valid API endpoint")
-    elif not route.get("use_local") and model_connection_profile(model, settings, use_local=False) == PROFILE:
+    elif not route.get("use_local") and (profile := model_connection_profile(model, settings, use_local=False)) in {kimi_code.PROFILE, kimi_payg.PROFILE}:
         from ouroboros.llm_attempt import ConnectionUnavailable
 
         try:
             target = dispatch_target(model, settings)
         except ConnectionUnavailable as exc:
-            raise ValueError(f"The selected Kimi Code connection is {exc.reason.replace('_', ' ')}") from exc
+            service = "Kimi Code" if profile == kimi_code.PROFILE else "Kimi Open Platform"
+            raise ValueError(f"The selected {service} connection is {exc.reason.replace('_', ' ')}") from exc
     provider, base_url, _key = _dispatch_route(route, target=target)
     options = ce.model_account_options(model, credential_profile_id=account, settings=settings) if provider == "claudexor" else {}
     data = ce._read(drive_root)

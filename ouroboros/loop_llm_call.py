@@ -75,6 +75,7 @@ from ouroboros.utils import (
     sanitize_tool_result_for_log,
     utc_now_iso,
 )
+from ouroboros.zai_chat import interrupted_batch_classification_source, private_batch_diagnostic
 
 log = logging.getLogger(__name__)
 HOST_DISPATCH_WITHHELD = "host_dispatch_withheld"
@@ -500,7 +501,7 @@ from ouroboros.failure_classification import (
     exception_status_code as _exception_status_code,
     is_rate_limit_text as _is_rate_limit_text,
     provider_code_kind as _fc_provider_code_kind,
-    classify_claudexor_failure_fact, extract_retry_after_sec, raised_refusal_conflicts,
+    classify_claudexor_failure_fact, extract_retry_after_sec,
 )
 
 is_rate_limit_text = _is_rate_limit_text  # public SSOT aliases for the safety lane
@@ -525,8 +526,10 @@ def _exception_provider_message(exc: Exception, safe_error: str = "") -> str:
     a rejected field), so the durable event keeps the words; never the owner row or an input to classification."""
     if codex_content_policy_denial(exc):
         return CODEX_CONTENT_POLICY_DISPLAY
-    if isinstance(exc, ProviderStreamError) and exc.numeric_stream_403:
-        return exc.display_message
+    if closed := private_batch_diagnostic(exc):
+        return closed
+    if isinstance(exc, ProviderStreamError) and (closed := exc.display_message):
+        return closed
     engine = getattr(exc, "problem", None)  # an engine-typed problem's own message is its Logs diagnostic
     return sanitize_tool_result_for_log(provider_answer(exc).innermost()[1] or str(
         (engine.get("message") if isinstance(engine, dict) else "") or safe_error or "").strip())[:600]
@@ -534,6 +537,8 @@ def _exception_provider_message(exc: Exception, safe_error: str = "") -> str:
 
 def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClassification:
     """Classify provider errors without changing model/request semantics."""
+    if (source := interrupted_batch_classification_source(exc)) is not None:
+        return classify_llm_exception(source)
 
     safe = safe_error or sanitize_tool_result_for_log(repr(exc))
     if getattr(exc, "processing_refusal_conflict", False):
@@ -611,8 +616,9 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
                 and isinstance(exc, ClaudexorModelError) and (exc.problem.get("context") or {}).get("stage") in {"event", "terminal"}
                 and getattr(physical_attempt_capture_from_exception(exc), "state", None) == "settled"))):
         return LlmErrorClassification("provider_transient", True, status_code, vendor_code, retry_after_sec=retry_after)
-    # Its current path's own words, else its printed form: an earlier upstream attempt never re-types the final answer.
-    low = "\n".join([text for _speaker, text, history in answer.said if not history] or [safe]).lower()
+    # The printout can repeat the rejected input even when the validator stated no sentence of its own.
+    printed = "" if answer.validator_echo else safe
+    low = ("\n".join(text for _, text, history in answer.said if not history) or printed).lower()
     if size_family and provider_code.lower() in _STRUCTURED_CONTEXT_OVERFLOW_CODES:
         return LlmErrorClassification("context_overflow", False, status_code, provider_code, basis="typed",
                                       said=(size_refusal(answer, status_code, [provider_code]) or (*[""] * 2, *answer.innermost()))[2:])
@@ -633,15 +639,15 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     if (provider_code.lower() in _RETRYABLE_PROVIDER_CODES or status_code == 429
             or (not status_code and _is_rate_limit_text(low))):
         return LlmErrorClassification("provider_transient", True, status_code, provider_code, retry_after_sec=retry_after)
-    if size := size_refusal(answer, status_code, printed=safe):  # size evidence outranks output words on the same answer
+    if size := size_refusal(answer, status_code, printed=printed):  # size evidence outranks output words on the same answer
         return LlmErrorClassification("context_overflow", False, status_code, size[1] or provider_code, basis=size[0], said=size[2:])
     # A refusal the provider's own code and wording explain is no untyped client refusal, so the secondary
     # cited-number step (``context_anchor.cited_limit_refusal``, untyped only) and raw exception repr take nothing
     # from a previous answer it only cites (#3858).
-    # A rejected output field in the SDK's printed JSON names a parameter, not a stated size limit.
+    # SDK printouts can repeat a rejected parameter or a validator's echoed request, neither is a size limit.
     typed_param = cited_size_refusal(answer) or (status_code in (400, 422) and bool(request_parameter_refusal(exc)[1]))
     untyped = status_code in SIZE_REFUSAL_STATUSES and not typed_param
-    output_texts = (*(row[1] for row in answer.said), *(() if typed_param else (safe,)))
+    output_texts = (*(row[1] for row in answer.said), *(() if typed_param else (printed,)))
     if size_family and any(_output_or_body_size_message(text) for text in output_texts):
         return LlmErrorClassification("request_too_large", False, status_code, provider_code, untyped=untyped)
     # Keep the size/output-limit rules above. Claudexor's accepted-response terminal can name an ordinary
@@ -711,10 +717,11 @@ def _record_llm_call_error(
     Return whether the caller must stop retrying the unchanged request."""
     safe_error = sanitize_tool_result_for_log(repr(error))
     classification = classify_llm_exception(error, safe_error)
+    private_batch = private_batch_diagnostic(error)
     policy_words = STREAM_403_WORDS.get(classification.kind)  # a policy refusal's diagnostic may quote the input
     # Shared first-round no-send observation; inline Presence consumes it under its own separate retry policy.
     ctx.accumulated_usage["_presence_pre_dispatch_only"] = bool(ctx.accumulated_usage.get("_presence_pre_dispatch_only", True) and presence_refusal_unstarted(error, ctx.round_idx))
-    provider_message = policy_words or _exception_provider_message(error, safe_error)
+    provider_message = private_batch or policy_words or _exception_provider_message(error, safe_error)
     # Display metadata must not enter the classifier's text heuristics.
     private_frame = isinstance(error, ProviderStreamError) and error.numeric_stream_403
     display_fields = {}
@@ -722,7 +729,7 @@ def _record_llm_call_error(
         display_fields["diagnostic_vendor_type"] = vendor_type
     if isinstance(error, ProviderStreamError) and error.stream_403_display_kind:
         display_fields["stream_403_display_kind"] = error.stream_403_display_kind
-    display_message = policy_words or getattr(error, "display_message", None)
+    display_message = private_batch or policy_words or getattr(error, "display_message", None)
     display_error = sanitize_tool_result_for_log(display_message) if isinstance(display_message, str) and display_message else safe_error
     custody_fields = attempt_custody_event_fields(error)
     public_custody = {key: value for key, value in custody_fields.items() if key != "provider_error_type"} if private_frame else custody_fields
@@ -747,7 +754,8 @@ def _record_llm_call_error(
         "llm_call_id": ctx.llm_call_id, "round": ctx.round_idx, "attempt": ctx.attempt + 1,
         "model": ctx.model,
     }
-    display_code = "403" if private_frame else classification.provider_code
+    public_code = "" if private_batch else classification.provider_code
+    display_code = "403" if private_frame else public_code
     err_resp_provider = str(
         (getattr(error, "usage", None) or {}).get("response_provider")
         or (getattr(error, "route", None) or {}).get("response_provider")
@@ -755,7 +763,7 @@ def _record_llm_call_error(
         or ""
     ).strip()
     from ouroboros.provider_connections import PROVIDER_KINDS, refused_dispatch_account
-    from ouroboros.route_health import observe_connection_unavailable
+    from ouroboros.route_health import connection_refusal_conflict, observe_connection_unavailable
     parsed_route = None if ctx.use_local else _resolver_route(ctx.model)
     err_provider = "local" if ctx.use_local else parsed_route.kind
     err_connection = "" if ctx.use_local else (parsed_route.connection or ("default" if err_provider in PROVIDER_KINDS else ""))
@@ -786,12 +794,14 @@ def _record_llm_call_error(
         "not_dispatched_provider": (getattr(getattr(error, "physical_attempt_capture", None), "provider", "")
                                     if isinstance(error, ClaudexorModelNotDispatched) else ""),
         **{key: error_event[key] for key in ("ts", "llm_call_id", "round", "round_id", "model", "requested_profile", "observed_route", "status_code", "ledger_attempt_ids")},
-        "provider_code": classification.provider_code, "use_local": ctx.use_local, "failure_code": classification.kind, "reset_at": classification.reset_at, **display_fields, **{key: value for key, value in custody_fields.items()
+        "provider_code": public_code, "use_local": ctx.use_local, "failure_code": classification.kind, "reset_at": classification.reset_at, **display_fields, **{key: value for key, value in custody_fields.items()
             if key in ("physical_attempt_id", "attempt_custody_state", "attempt_end_known", "generation_id", "explicit_timeout", "model_output_received")}}
     if err_provider in PROVIDER_KINDS and custody_fields.get("physical_attempt_id"):
         failure["connection_revision"] = refused_dispatch_account(error, ctx.model, ctx.use_local)
-        if isinstance(error, ProviderStreamError) or http_response_on_chain(error):
-            failure["connection_refusal_unproven"] = raised_refusal_conflicts(error, classification.status_code)
+        if (conflict := connection_refusal_conflict(error, classification.status_code)) is not None:
+            failure["connection_refusal_unproven"] = conflict
+    if private_batch and getattr(error, "interrupted_tool_batch", False):
+        failure["interrupted_tool_batch"] = True
     capture = _own_capture(_capture_on_chain(error), ctx.prior_attempt_id)
     if getattr(capture, "state", None) in OBSERVED and (reply := sent_reply_tokens(capture)) > 0:
         failure["physical_reply_allowance"] = reply
@@ -804,7 +814,7 @@ def _record_llm_call_error(
             failure["presend_guidance"] = guidance
     if isinstance(error, ProviderStreamError) and error.explicit_timeout:
         failure["reported_stream_timeout"] = True  # an error frame is not a known attempt end
-    if classification.kind == "bad_request" and classification.status_code in (None, 0, 400, 422):
+    if not private_batch and classification.kind == "bad_request" and classification.status_code in (None, 0, 400, 422):
         code, _ = request_parameter_refusal(error)
         if not code and cited_size_refusal(provider_answer(error)):
             code = "invalid_parameter"  # reuse the current-answer evidence, never the size an earlier response cited
@@ -823,12 +833,14 @@ def _record_llm_call_error(
     else:
         ctx.accumulated_usage.pop("_last_llm_reset_at", None)
     from ouroboros.size_refusal import stamp_failure
-    stamp_failure(ctx.accumulated_usage, {} if policy_words else error, classification)
+    # A private frame's classification can itself carry the provider's quoted sentence.
+    stamp_failure(ctx.accumulated_usage, {} if policy_words or private_batch else error,
+                  None if private_batch else classification)
     for key, value in (("_last_llm_status_code", classification.status_code),
-                       ("_last_llm_provider_code", classification.provider_code)):
+                       ("_last_llm_provider_code", public_code)):
         if value:
             ctx.accumulated_usage[key] = value
-    if not classification.provider_code:  # an earlier failure's code never words this one (``provider_recovery_hint``)
+    if not public_code:  # an earlier failure's code never words this one (``provider_recovery_hint``)
         ctx.accumulated_usage.pop("_last_llm_provider_code", None)
     stamp_substitutions(ctx.accumulated_usage, error)
     ctx.accumulated_usage.update(execution_status="infra_failed", reason_code="llm_api_error")

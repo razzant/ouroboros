@@ -15,8 +15,8 @@ RESULT = {"outcome": "completed", "message": {"content": "Ответ 🐍"},
 
 
 class Gateway:
-    def __init__(self, *, state="succeeded", dispatch="response_received", ready=True):
-        self.raw = json.dumps(RESULT, ensure_ascii=False).encode()
+    def __init__(self, *, state="succeeded", dispatch="response_received", ready=True, result=RESULT):
+        self.raw = json.dumps(result, ensure_ascii=False).encode()
         self.ref = {"resourceId": "result-one", "sha256": "sha256:" + hashlib.sha256(self.raw).hexdigest(),
                     "sizeBytes": len(self.raw)}
         self.detail = {"id": "op-one", "state": state, "dispatch": {"state": dispatch},
@@ -51,6 +51,56 @@ def response(root, **manifest):
                  call_type="llm_claudexor_response",
                  payload={"result_json_utf8": json.dumps(RESULT, ensure_ascii=False)}, keep_raw=True,
                  manifest={"invocation_id": "attempt-one", "operation_id": "op-one", **manifest})
+
+
+@pytest.mark.parametrize("fault", ["response-not-retained", "settlement-refused"])
+def test_late_chat_refusal_survives_a_failed_retention_or_settlement(tmp_path, monkeypatch, fault):
+    from ouroboros import claudexor_daemon, observability, usage_accounting as usage
+    from ouroboros.task_results import write_task_result
+    from ouroboros.terminal_cost_reconciliation import reconcile_abandoned_usage
+    from supervisor import queue
+
+    reservation = usage.reserve_attempt(usage.AttemptRequest(model="claudexor::codex=chat", provider="claudexor",
+        drive_root=tmp_path, task_id=ROW["task_id"], force_unknown_reservation=True))
+    usage.mark_dispatched(reservation)
+    usage.mark_unresolved(reservation, "fixture lost reply")
+    [row] = usage.read_usage_records(tmp_path)
+    persist_call(tmp_path, task_id=ROW["task_id"], call_id=f"{row['attempt_id']}_model_request",
+                 call_type="llm_claudexor_request", payload={"messages": []}, keep_raw=True,
+                 manifest={"invocation_id": row["attempt_id"], "operation_id": "op-one"})
+    gateway = Gateway(state="failed", result={"outcome": "failed", "message": None, "usage": {},
+        "cost": {"knowledge": "exact", "cashUsd": .01}, "problem": {"code": "provider_failed",
+        "context": {"httpStatus": 429, "failure": {"cause": "rate_limit"}}}})
+    write = observability.write_call_manifest
+
+    def full_disk(*args, manifest, **kwargs):
+        if manifest.get("call_type") == "llm_claudexor_response":
+            raise OSError("fixture disk full")
+        return write(*args, manifest=manifest, **kwargs)
+
+    settlements = []
+    if fault == "response-not-retained":
+        monkeypatch.setattr(observability, "write_call_manifest", full_disk)
+        with pytest.raises(OSError, match="fixture disk full"):
+            transport.recover_model_attempt(tmp_path, row, gateway_factory=lambda: gateway)
+    else:  # maintenance retains and acknowledges the reply, then the ledger refuses its bill
+        def refuse(*args, cost_usd, **kwargs):
+            settlements.append(cost_usd)
+            raise usage.UsageAccountingError("fixture ledger unavailable")
+
+        monkeypatch.setattr(usage, "settle_attempt", refuse)
+        monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda: gateway)
+        monkeypatch.setattr(queue, "task_has_live_ownership", lambda *a, **kw: False)
+        write_task_result(tmp_path, ROW["task_id"], "cancelled", result="Fixture stopped",
+                          budget_drive_root=str(tmp_path))
+        reconcile_abandoned_usage(tmp_path)
+    retained = fault == "settlement-refused"
+    assert settlements == ([.01] if retained else [])
+    [kept] = usage.read_usage_records(tmp_path)
+    assert (kept["state"], kept.get("cost_usd")) == ("unresolved", None)
+    assert kept.get("model_response") == {"outcome": "failed", "cause": "rate_limit", "status": 429}
+    assert gateway.results == ["op-one"]
+    assert gateway.acks == ([("op-one", gateway.ref["sha256"])] if retained else [])
 
 
 def test_retained_terminal_usage_requires_no_network(tmp_path):

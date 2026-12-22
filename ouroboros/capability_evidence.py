@@ -1166,7 +1166,7 @@ def _probe_window(
             ts=utc_now_iso(), detail="live serving window" if window > 0 else "serving window unknown",
         ), instance_id=getattr(window, "instance_id", "")), "answered" if window > 0 else ""
 
-    from ouroboros.kimi_code import is_kimi_code, metadata_cache_key
+    from ouroboros.kimi_code import is_kimi_profile, metadata_cache_key
     from ouroboros.provider_models import parse_model_route
     from ouroboros.server_window import ollama_window_request, private_host, read_bound_metadata_window, read_metadata_window, read_ollama_window
     from ouroboros.llm_ollama import OllamaRouteUnsettledError, OllamaUpgradeRequired
@@ -1249,7 +1249,7 @@ def _probe_window(
             raise
         except OllamaRouteUnsettledError as exc:
             return CapabilityEvidence(0, STATUS_FAILED, SOURCE_NONE, fp, model, provider, detail=str(exc)), "failed"
-    if native is None and is_kimi_code(target):
+    if native is None and is_kimi_profile(target):
         window, source = read_bound_metadata_window(model, target, evidence_root=drive_root)
         observed_at, stated = utc_now_iso(), [source]
     elif native is None and headers and target and provider == "openai-compatible" and private_host(base_url):
@@ -1317,7 +1317,7 @@ def _probe_window(
                                 detail="no provider window metadata; sizing evidence is unknown")
     if native is None:  # No observation of a native load; do not replace a concurrent /ps receipt.
         _store_evidence(drive_root, "probes", cache_key, ev.to_json())
-    return ev, "failed" if ev.status == STATUS_FAILED or is_kimi_code(target) else ""  # do not repeat Kimi's read for output
+    return ev, "failed" if ev.status == STATUS_FAILED or is_kimi_profile(target) else ""  # do not repeat Kimi's read for output
 
 
 def with_role_window(evidence: CapabilityEvidence, window: int) -> CapabilityEvidence:
@@ -1435,11 +1435,11 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
     from ouroboros.response_limits import probe_response_limit
 
     from ouroboros.qwencloud import is_qwencloud_target
-    from ouroboros.kimi_code import is_kimi_code
+    from ouroboros.kimi_code import is_kimi_profile
     from ouroboros.server_window import private_host
     if is_qwencloud_target(target):  # its endpoint serves no model list (``ouroboros.qwencloud``): nothing to read
         route["allow_fetch"] = False
-    elif is_kimi_code(target):
+    elif is_kimi_profile(target):
         # The installed app's honest User-Agent goes over HTTP, not into the route's capability identity.
         route.update(base_url=target["base_url"], api_key=target["api_key"])
     elif target and route["provider"] == "openai-compatible" and private_host(target.get("base_url")):

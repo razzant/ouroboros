@@ -14,7 +14,7 @@ from ouroboros.llm_attempt import ConnectionUnavailable, ProviderPolicyRefusal
 from ouroboros.llm_routing import OPENROUTER_METADATA_HEADERS, resolve_target
 from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS
 from ouroboros.provider_connections import (
-    configured_connections, connection_references, connections_meta, normalize_connections,
+    configured_connections, connection_references, connections_meta, model_routes, normalize_connections,
 )
 from ouroboros.provider_models import (
     CONNECTIONS_KEY, DEEPSEEK_BASE_URL, capability_base_url,
@@ -191,6 +191,38 @@ def test_references_name_rows_whose_connection_cannot_serve():
     assert connection_references(_settings([ROWS[0]], OUROBOROS_MODEL_SAFETY="openrouter@gone::x/y")) == [
         {"setting": "OUROBOROS_MODEL_SAFETY", "route": "openrouter@gone::x/y", "connection": "openrouter@gone",
          "reason": "missing"}]
+
+
+def test_removal_references_include_main_chat_and_second_check_without_widening_model_routes():
+    main_chat, second_check = "openai-compatible@studio::kimi-k3.1-pro", "openai-compatible@member::k3.1-pro"
+    settings = _settings([], OUROBOROS_MAIN_CHAT_MODEL=main_chat, OUROBOROS_MODEL_SAFETY_RECHECK=second_check)
+
+    assert {row["setting"]: (row["route"], row["connection"], row["reason"])
+            for row in connection_references(settings)} == {
+        "OUROBOROS_MAIN_CHAT_MODEL": (main_chat, "openai-compatible@studio", "missing"),
+        "OUROBOROS_MODEL_SAFETY_RECHECK": (second_check, "openai-compatible@member", "missing"),
+    }
+    assert model_routes(settings) == [second_check]
+    assert connection_references({**settings, "OUROBOROS_MAIN_CHAT_MODEL": f"{main_chat} (local)",
+                                  "OUROBOROS_MODEL_SAFETY_RECHECK": f"{second_check} (local)"}) == []
+
+
+@pytest.mark.parametrize("setting,box", [
+    ("OUROBOROS_MODEL", "USE_LOCAL_MAIN"),
+    ("OUROBOROS_MODEL_LIGHT", "USE_LOCAL_LIGHT"),
+    ("OUROBOROS_MODEL_CONSCIOUSNESS", "USE_LOCAL_CONSCIOUSNESS"),
+    ("OUROBOROS_MODEL_FALLBACKS", "USE_LOCAL_FALLBACK"),
+    ("OUROBOROS_MODEL_FALLBACK", "USE_LOCAL_FALLBACK"),
+])
+def test_removal_references_read_the_roles_local_box_instead_of_model_text(setting, box):
+    model = "anthropic@retired::model"
+    assert connection_references(_settings([], **{setting: model, box: "on"})) == []
+
+    # This network model ID ends in the same words used to label a local route. The separate box still owns the lane.
+    network = f"{model} (local)"
+    assert connection_references(_settings([], **{setting: network, box: False})) == [
+        {"setting": setting, **({"entry": "1"} if "FALLBACK" in setting else {}), "route": network,
+         "connection": "anthropic@retired", "reason": "missing"}]
 
 
 @pytest.mark.parametrize("raw,fragment", [
