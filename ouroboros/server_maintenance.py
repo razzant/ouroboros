@@ -57,9 +57,10 @@ _CUSTODY_SWEEP_LOCK = threading.Lock()
 _RECONCILE_SWEEP_LOCK = threading.Lock()
 _SCHEDULE_SWEEP_LOCK = threading.Lock()
 _CENSUS_SWEEP_LOCK = threading.Lock()  # the subscription census duty (``subscription_census.dispatch``)
-_COPY_RETIREMENT_LOCKS = {"copy-retirement": threading.Lock(), "review-copy-retirement": threading.Lock()}  # by duty name
-_LAST_COPY_RETIREMENT = dict.fromkeys(_COPY_RETIREMENT_LOCKS, 0.0)  # each finished-copy pass's last dispatch
-CUSTODY_SWEEP_SEC = 600  # the custody block's and each finished-copy pass's cadence (each stamped at dispatch)
+_COPY_RETIREMENT_LOCKS = {name: threading.Lock() for name in (  # by duty name; the last: owned engine registrations
+    "copy-retirement", "review-copy-retirement", "registration-retirement")}
+_LAST_COPY_RETIREMENT = dict.fromkeys(_COPY_RETIREMENT_LOCKS, 0.0)  # each retirement pass's last dispatch
+CUSTODY_SWEEP_SEC = 600  # the custody block's and each retirement pass's cadence (each stamped at dispatch)
 RECONCILE_SWEEP_SEC = 300  # the reconcile block's cadence (stamped when its pass ends, issue #1230)
 
 
@@ -244,6 +245,14 @@ def _run_terminal_duty(drive_root: pathlib.Path, step: str, latch: Any,
                     retire()
         elif step == "review-copy-retirement":  # ended tasks' review copies, a crashed process's orphans
             _prune_review_checkouts(stop_event=stop_event)
+        elif step == "registration-retirement":  # reads each owned registration's history: nobody waits for it (#5845)
+            from ouroboros.delegate_custody_reconcile import delegate_wait_custody, retire_registrations
+
+            def look():  # the carriers before the live set, as the reconcile reads them: a task handed off between is seen
+                protected = delegate_wait_custody(drive_root)[0] if _serving_generation(stop_event) else ()
+                return (_live_task_ids(), protected) if _serving_generation(stop_event) else None
+
+            retire_registrations(drive_root, look)
         else:
             raise ValueError(f"unknown terminal duty: {step}")
         _step_recovered(step)
@@ -354,7 +363,7 @@ def _periodic_supervisor_maintenance(
     recovery while a queued row's archive read is owed, and owes the
     owner-Pause look (started by the tick that finds it owed, or that a member transition marked); every 600 s
     the custody block (reaping, delegated runs, the engine's route-health facts) and, each on its own stamp and
-    latch, the working copies' retirers and the review copies' retirer; every 300 s the reconcile
+    latch, the working copies' retirers, the review copies' retirer and the owned engine registrations'; every 300 s the reconcile
     block (zombie heal, the age-only retirers, drive settlement, then the maintenance dispatcher). The 20 s and
     600 s cadences stamp here before handing off; the reconcile pass stamps when it ENDS (issue #1230). A due cadence
     whose latch is still held journals the duty's stall once, with its thread's stack (``_duty_busy``).
@@ -434,7 +443,7 @@ def _periodic_supervisor_maintenance(
                                       (stop_event, latch))
         else:
             _duty_busy(latch, CUSTODY_SWEEP_SEC)
-    # Finished copies leave on their own stamps and latches, never behind the custody pass's delegated reconcile, nor
+    # Finished copies and registrations leave on their own stamps and latches, never behind the delegated reconcile, nor
     # helper copies behind review copies: each retirer reads custody fresh for what it judges and keeps what it cannot
     # prove, so a run the reconcile has not settled, or a start it has not bound, holds its copy until a later pass.
     for name, latch in _COPY_RETIREMENT_LOCKS.items():
@@ -566,39 +575,13 @@ def _retry_latched_daemon_start() -> None:
         log.warning("Owned daemon retry after latch release failed unexpectedly", exc_info=True)
 
 
-def _delegate_wait_custody() -> tuple[set[tuple[str, str, str]], set[str]]:
-    """Protection and exclusions for the current sweep's already-read custody rows."""
-    from itertools import chain
-
-    from ouroboros.delegate_recovery import continuation_handles, owner_restart_in_progress, recoverable_handles
-    from ouroboros.delegate_restart_records import RestartLook
-    from ouroboros.owner_wait import restore_owner_wait_allowed
-    from supervisor.queue import PENDING, RUNNING, _queue_lock
-
-    with _queue_lock:
-        pending_waits = [dict(task) for task in PENDING if task.get("_owner_wait_resume")]
-        # The worker cannot act before the warm grant removes this exact handoff under Q, before
-        # put(resume_granted). Since the sweep read its candidates first, new starts after the grant
-        # cannot be in this selection. Never subtract these ids from the physical live census.
-        detached = {str(task["id"]) for task in chain(pending_waits, (m.get("task") or {} for m in RUNNING.values()))
-                    if task.get("id") and isinstance(wait := task.get("_owner_wait_resume"), dict)
-                    and wait.get("without_delegates") is True and wait.get("state") == "waiting"
-                    and wait.get("wait_id") and wait.get("source_ref") and wait.get("task_attempt") == task.get("_attempt", 1)}
-    # Share only the receipt look, not the boot's bypass of the live owner-Restart latch.
-    look = RestartLook(DATA_DIR)
-    continued = {str(task["id"]) for task in pending_waits
-                 if not owner_restart_in_progress(DATA_DIR) and restore_owner_wait_allowed(
-                     DATA_DIR, task, protect_delegates=True, boot_look=look)}
-    return recoverable_handles(DATA_DIR, look=look) | continuation_handles(DATA_DIR, continued), detached
-
-
 def _reconcile_delegated_runs(running_task_ids: Any, *, stop_event: Any = None) -> None:
     """Reconcile orphans and observe delegates left by a returned wait in the off-loop periodic step. A boot
     runs none; its generation's first pass, due on the first tick, follows readiness. A failure of the pass reaches
     that step's guard (a named row and its streak); one task's terminal-result refresh stays best effort."""
     from ouroboros.claudexor_daemon import ensure_owned_gateway, read_owned_gateway
     from ouroboros.delegate_custody import reconcile_orphaned_runs
-    from ouroboros.delegate_custody_reconcile import prepare_periodic_pause_claim_guard
+    from ouroboros.delegate_custody_reconcile import delegate_wait_custody, prepare_periodic_pause_claim_guard
 
     # Restart grace and Panic make this sweep attach-only before the stop events. Only the sweep replays ended
     # owners' starts; it observes live/paused owners. Recovery-only daemons wait for the next sweep (§9).
@@ -606,7 +589,7 @@ def _reconcile_delegated_runs(running_task_ids: Any, *, stop_event: Any = None) 
     outcomes = reconcile_orphaned_runs(
         DATA_DIR, running_task_ids=running_task_ids,
         gateway_factory=lambda: ensure_owned_gateway(admission_wait_sec=0) if running() else read_owned_gateway(),
-        owner_wait_custody=_delegate_wait_custody,
+        owner_wait_custody=lambda: delegate_wait_custody(DATA_DIR),
         replay_pending=running, observe_pending=running, attach_remote=running,
         pause_claim_guard=lambda task, tree, fence, member: prepare_periodic_pause_claim_guard(
             DATA_DIR, task, tree, fence, member, admitted=running),
@@ -1245,7 +1228,7 @@ HOST_DUTIES: Tuple[HostDuty, ...] = (
     HostDuty("subscription-census", _CENSUS_SWEEP_LOCK, _run_census_duty),
     HostDuty(display_projections.DUTY_NAME, display_projections.LATCH, display_projections.project),
     HostDuty("schedule-watch", schedule_watch.LATCH, schedule_watch.run_duty),
-    *(HostDuty(name, latch, _run_terminal_duty) for name, latch in _COPY_RETIREMENT_LOCKS.items()),  # finished copies
+    *(HostDuty(name, latch, _run_terminal_duty) for name, latch in _COPY_RETIREMENT_LOCKS.items()),
 )
 TWENTY_SECOND_DUTIES = HOST_DUTIES[:7]  # the one cadence stamped by _LAST_CANCEL_INTENT_SWEEP
 

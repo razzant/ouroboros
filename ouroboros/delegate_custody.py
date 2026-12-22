@@ -1492,8 +1492,7 @@ def _cancel_result(drive_root: Any, custody: RunCustody, outcome: str, *, accept
 
 
 def owned_project_registrations(drive_root: Any, state: Optional[Dict[str, RunCustody]] = None) -> List[RunCustody]:
-    """Runs whose registration is still owned - settled or not (``open_runs``
-    cannot see registrations that outlive their runs)."""
+    """Runs whose registration is still owned, settled or not (``open_runs`` cannot see one that outlives its run)."""
     if state is None:
         from ouroboros.delegate_custody_current import held_runs
 
@@ -1501,25 +1500,27 @@ def owned_project_registrations(drive_root: Any, state: Optional[Dict[str, RunCu
     return [custody for custody in state.values() if custody.project_owned and custody.project_id]
 
 
-def retire_settled_registrations(drive_root: Any, gateway: Any, *, live_task_ids=None,
-                                 recoverable_handles=()) -> None:
-    """Retire settled projects of this engine, then owed registrations once unused. Idempotent, fail-soft."""
+def retire_settled_registrations(drive_root: Any, gateway: Any, *, live_task_ids=None, recoverable_handles=(),
+                                 projects=None, look=None) -> None:
+    """Retire settled projects of this engine (only ``projects``, (engine, id) keys, when named), then owed registrations once unused.
+    ``look()``: the current live ids and handles before each, None ends the pass. Idempotent, fail-soft."""
     from ouroboros.delegate_registration_policy import engine_facts, retire_owed
     from ouroboros.execution_domain import registration_engine
 
     serving = registration_engine(engine_facts(gateway))
     by_project = {}
     for row in sorted(owned_project_registrations(drive_root), key=lambda row: row.run_id):
-        if row.settled and registration_engine(row) == serving:
+        if row.settled and registration_engine(row) == serving and (projects is None or (serving, row.project_id) in projects):
             by_project.setdefault(row.project_id, row)
+    look = look or (lambda: (live_task_ids, recoverable_handles))
     for project_id, owner in by_project.items():
+        if (now := look()) is None:
+            return
         try:
-            retire_project(drive_root, gateway, owner, live_task_ids=live_task_ids,
-                           recoverable_handles=recoverable_handles)
+            retire_project(drive_root, gateway, owner, live_task_ids=now[0], recoverable_handles=now[1])
         except Exception:
             log.warning("Registration sweep failed for project %s", project_id, exc_info=True)
-    retire_owed(drive_root, gateway, live_task_ids=live_task_ids,
-                recoverable_handles=recoverable_handles, examined=by_project)
+    retire_owed(drive_root, gateway, look=look, examined=by_project, projects=projects)
 
 
 __all__ = [
