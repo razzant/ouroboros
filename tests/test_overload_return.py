@@ -977,7 +977,9 @@ def test_replacement_spare_needs_a_whole_reply_before_the_due_trial(main_call, m
 
 
 @pytest.mark.parametrize("delay,repeat,third", [(None, False, False), (337000, False, False),
-                                               (None, True, False), (None, True, True), (None, "length", True)])
+                                               (None, True, False), (None, True, True), (None, "length", True),
+                                               (None, "empty_first", True), (None, "empty_second", True),
+                                               (None, "limit_first", True)])
 def test_incomplete_first_spare_cannot_supply_a_solve_or_switch(main_call, monkeypatch, clock, delay, repeat, third):
     row, state = _cut()
     row["problem"]["context"] = {}
@@ -988,10 +990,20 @@ def test_incomplete_first_spare_cannot_supply_a_solve_or_switch(main_call, monke
         return _says("unexpected") if any(p["model"] == B for p, _ in main_call[1].uploads) else _overload(delay)
 
     spare = [(row, state)]
-    if repeat == "length":
+    if repeat in ("empty_first", "empty_second"):
+        from ouroboros import loop_output_exhaustion as recovery
+        from ouroboros.context_budget import bound_host_row
+        from ouroboros.loop_messages import CONTEXT_FACTS_NAME
+
+        main_call[0].messages.extend([bound_host_row(CONTEXT_FACTS_NAME, "old " * 10000),
+                                      bound_host_row(CONTEXT_FACTS_NAME, "current")])
+        monkeypatch.setattr(recovery, "_smaller_request", lambda *a: pytest.fail("overload episode tried to reclaim"))
+        spare.insert(0 if repeat == "empty_first" else 1, _cut)
+    elif repeat in ("length", "limit_first"):
         limited, _ = _cut()
         limited["message"] = row["message"]
-        spare.extend([(limited, state), _BAD])
+        spare.insert(0 if repeat == "limit_first" else 1, (limited, state))
+        spare.append(_BAD)
     elif repeat:
         spare.append((row, state))
     run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD] if third else [SIBLING], {
@@ -1002,7 +1014,9 @@ def test_incomplete_first_spare_cannot_supply_a_solve_or_switch(main_call, monke
     rejected = run.usage["llm_call_refs"][first:first + (2 if repeat else 1)]
     assert len(rejected) == (2 if repeat else 1) and not any(ref.get("usable_solve_response") for ref in rejected)
     informed = str(run.uploads[first + 1][0]["messages"])
-    assert "NOT STARTED" in informed and not run.usage.get("primary_return_results")
+    if repeat != "empty_first":
+        assert "NOT STARTED" in informed
+    assert not run.usage.get("primary_return_results")
     assert "during the return trial" not in informed
     if not repeat:
         assert run.text == "finished"

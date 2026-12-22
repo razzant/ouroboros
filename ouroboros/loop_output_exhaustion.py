@@ -639,23 +639,29 @@ def returning(ctx):
     return (getattr(ctx.tools._ctx, "route_choice", None) or {}).get("overload_trial")
 
 
+def _overload_entry(ctx):
+    from ouroboros.primary_route_observation import _overload_enabled
+
+    entry = getattr(ctx, "fallback_entry_failure", None) or {}
+    return entry if entry.get("overload_role") and _overload_enabled(ctx.tools._ctx) else {}
+
+
 def requires_whole_reply(ctx):
     """The return and the recovery of an already rejected spare both need a whole reply.
     The latter carries no permission to try the primary, even when the next cut changes type.
     """
-    first = (ctx.accumulated_usage.get(KEY) or {}).get("first") or {}
-    return bool(returning(ctx) or first.get("trial_cut"))
+    if returning(ctx) or (ctx.accumulated_usage.get(KEY) or {}).get("overload_recovery"):
+        return True
+    # A dated choice keeps the rejection scope across ordinary length recovery.
+    # Without a date there will be no such choice, so keep cuts in the episode from the start.
+    entry = _overload_entry(ctx)
+    return bool(entry and not entry.get("retry_after_until_ts"))
 
 
 def return_context(ctx):
     """The response writer runs before adoption, including on the very first spare."""
-    if requires_whole_reply(ctx) or (getattr(ctx.tools._ctx, "route_choice", None) or {}).get("overload_return"):
+    if _overload_entry(ctx) or requires_whole_reply(ctx) or (getattr(ctx.tools._ctx, "route_choice", None) or {}).get("overload_return"):
         return ctx
-    if (getattr(ctx, "fallback_entry_failure", None) or {}).get("overload_role"):
-        from ouroboros.primary_route_observation import _overload_enabled
-
-        if _overload_enabled(ctx.tools._ctx):
-            return ctx
     return None
 
 
@@ -759,19 +765,19 @@ def call(ctx: Any, ordinary_call: Any) -> tuple:
         usage[KEY] = {"stage": stage, "owner_revision": _owner_revision(ctx),
                       "tried": [trial["primary"] if trial else binding(ctx)], "first": dict(usage.get("_last_llm_output_exhausted") or {}),
                       "first_call": {name: first_call.get(name) for name in ("llm_call_id", "physical_attempt_id")}}
-        entry = getattr(ctx, "fallback_entry_failure", None) or {}
-        if entry.get("overload_role") and usage[KEY]["first"].get("trial_cut"):
+        if not trial and return_context(ctx) is not None:
             from ouroboros.primary_route_observation import _request_binding
 
-            # The walk already asked this binding. An undated overload gives no
-            # return permission, even if the spare's informed reply is also cut.
-            if overloaded := _request_binding(entry):
+            # Remember the origin, not the shape of the first reply. Even an
+            # empty length cut can start recovery after an undated overload.
+            usage[KEY]["overload_recovery"] = True
+            if overloaded := _request_binding(_overload_entry(ctx)):
                 usage[KEY]["tried"].append(overloaded)
         if stage != "fallback":  # a return saves the answering spare's projection in save_return_walk
             _loop()._append_or_merge_user_message(ctx.messages, _loop()._output_exhausted_notice(usage[KEY]["first"]))
             _save_step(ctx)
         return msg, cost, mode
-    if fallback or (usage.get("_last_llm_output_exhausted") or {}).get("trial_cut"):
+    if fallback or record.get("overload_recovery"):
         # Another rejected reply is not evidence that a smaller input would help.
         record["stage"] = "fallback"
         _save_step(ctx)
@@ -899,7 +905,7 @@ def finish(ctx: Any, *, reason: str = REASON, key: str = "") -> tuple:
               "ended before an alternative answered. No extra generation summarized the failure."
               if record.get("return_walk") else
               "Work is incomplete: the fallback reply was not accepted and recovery produced no answer."
-              if (record.get("first") or {}).get("trial_cut") else
+              if record.get("overload_recovery") else
               "Work is incomplete: the model returned empty length-limited replies and the permitted "
               "recovery steps did not produce an answer. No extra generation was made to summarize the failure.")
     notice += " Saved work remains available; choose whether and how to continue."
