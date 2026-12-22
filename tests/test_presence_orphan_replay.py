@@ -2,7 +2,7 @@
 
 Whether a lost attempt's model/tool work and sends took effect is unproven — absent receipts,
 logs or ledger rows are no proof of no effect — so a retry of an event whose persisted row is
-RUNNING, INTERRUPTED or the reconciler's placeholder fails closed before any agent exists
+RUNNING, INTERRUPTED or the reconciler's placeholder of a begun turn fails closed before any agent exists
 (``presence_attempt_outcome_unknown``; the Host answers 409 ``retained``) until a canonical terminal
 replays. An event with no running row of its own (an attempt that died before its running write,
 a turn thread that never started, another event) still runs, and a real terminal still replays.
@@ -602,6 +602,23 @@ def test_a_turn_an_update_stopped_before_its_running_write_runs_on_its_retry(tmp
     replay = post()
     assert replay.json() == first.json() and len(calls) == 1
     assert ctx.presence_turns.live() == [] and not any(ctx._inflight.values())
+
+
+@pytest.mark.parametrize("status,reason", [(STATUS_INTERRUPTED, None), (STATUS_FAILED, "task_done_lifecycle_fault")])
+def test_the_stops_own_event_writes_no_failure_over_the_mark_a_resend_removed(tmp_path, lone_host_world, status, reason):
+    """The stop writes its mark, then publishes task_done. A resend that removed the mark first leaves no row for that
+    event, and none is written: a failure without its event would refuse every later resend. A turn that claims an end
+    without any row still gets its fault."""
+    from supervisor import events
+    from tests._task_done_host import task_done_host
+
+    calls: list = []
+    _ctx, post, task_id = _host_post(tmp_path, [_answering_agent(calls, "Real answer", tmp_path)])
+    events._handle_task_done({"type": "task_done", "task_id": task_id, "status": status, "task_type": "presence",
+                              "ts": "2026-12-22T10:28:04+00:00"}, task_done_host(tmp_path, [], []))
+    assert (load_task_result(tmp_path, task_id) or {}).get("reason_code") == reason
+    if status == STATUS_INTERRUPTED:
+        assert post().json()["text"] == "Real answer" and len(calls) == 1
 
 
 @pytest.mark.parametrize("fields", [
