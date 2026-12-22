@@ -3,6 +3,7 @@ import json
 import logging
 import pathlib
 import shutil
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -126,6 +127,14 @@ def test_copied_owned_process_pointer_never_reaches_the_stop_owner(installs, mon
     assert called == []
     assert owned_shutdown._stop_entry(b, {"drive_root": str(b), "kind": "supervised"}, 0, set())
     assert len(called) == 1
+    # Nor the stop's one write that forgets executor records whose file is gone: a copied pointer stays named.
+    theirs, ours = ({"record_id": f"foreground-{name}", "kind": "foreground", "executor_type": "local", "host_pid": 0,
+                     "drive_root": str(root), "stop_requested_at": "t", "record_path": str(
+                         root / "state" / "workspace_executor_processes" / f"foreground-{name}.json")}
+                    for name, root in (("theirs", a), ("ours", b)))
+    assert owned_shutdown._update(b, lambda document: document["records"].update(
+        {entry["record_id"]: entry for entry in (theirs, ours)}) or True)
+    assert owned_shutdown._stop_records(b, [theirs, ours], time.monotonic() + 30) == ["foreground-theirs"]
 
 
 

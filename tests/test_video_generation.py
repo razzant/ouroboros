@@ -841,7 +841,7 @@ def test_first_addressed_create_failure_alone_restores_refusal_and_price(world, 
         pass
 
     def stop_after_first(root, task, attempt, model, kind, payload, notes):
-        result = publish(root, task, attempt, model, kind, payload, notes)
+        publish(root, task, attempt, model, kind, payload, notes)
         wrote.append(kind)
         raise Interrupted
 

@@ -1314,12 +1314,9 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
         return "released"
     from ouroboros.route_health import observe_attempt_outcome
     observe_attempt_outcome(reservation, accepted=False, exc=exc, payload=payload, connection_profile=getattr(request, "connection_profile", ""))
-    # The sender's raise is known even if retaining its detailed failure was not possible.
-    # Do not infer a remote outcome or a bill, or retire a bound receiver.
-    end = {"_unbound_send_ended": not getattr(exc, "response_body_error", False)}
     receipt = getattr(exc, "stream_receipt", None)
     if isinstance(receipt, dict) and receipt.get("attempt_id") not in (None, "", reservation.attempt_id):
-        mark_unresolved(reservation, "Received stream evidence names another physical attempt", _response_end=end)
+        mark_unresolved(reservation, "Received stream evidence names another physical attempt")
         return "unresolved"
     provider = str(reservation.provider or "").strip().lower()
     stream_usage = getattr(exc, "stream_usage", None)
@@ -1352,7 +1349,7 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
                            estimate_cache_ttl=_usage_settlement.frame_estimate_ttl(reservation, request, exc))
             return "settled"
     mark_unresolved(reservation, _usage_settlement.failure_description(exc), token_source=exc, **named,
-                    cost_invalid=provider == "aimlapi" and bool(usage.get("cost_invalid")), _response_end=end)
+                    cost_invalid=provider == "aimlapi" and bool(usage.get("cost_invalid")))
     return "unresolved"
 
 
