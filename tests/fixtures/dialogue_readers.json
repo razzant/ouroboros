@@ -59,7 +59,7 @@
         "task_terminal_status": "completed",
         "row_address": "row:1@2026-10-01T00:00:04Z#deb3302caf66",
         "reply_author_default": true,
-        "reply_author_label": "System"
+        "reply_author_label": "Ouroboros"
       },
       {
         "text": "Current progress",
@@ -130,7 +130,7 @@
         },
         "row_address": "row:1@2026-10-01T00:00:06Z#0568bae630f6",
         "reply_author_default": true,
-        "reply_author_label": "System",
+        "reply_author_label": "Ouroboros",
         "convertible_to_project": false
       },
       {
@@ -277,7 +277,7 @@
         "task_terminal_status": "completed",
         "row_address": "row:1@2026-10-01T00:00:04Z#deb3302caf66",
         "reply_author_default": true,
-        "reply_author_label": "System"
+        "reply_author_label": "Ouroboros"
       },
       {
         "text": "Current progress",
@@ -348,7 +348,7 @@
         },
         "row_address": "row:1@2026-10-01T00:00:06Z#0568bae630f6",
         "reply_author_default": true,
-        "reply_author_label": "System",
+        "reply_author_label": "Ouroboros",
         "convertible_to_project": false
       },
       {

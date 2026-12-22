@@ -63,14 +63,17 @@ class TestHostNoteVoice:
         # A caller that already put the fact on its own meta keeps it.
         mb.send_with_budget(1, "carried", is_progress=True, task_id="t1",
                             progress_meta={"narration": True, "card_row": "timeline"})
+        from ouroboros import dialogue_store
         from ouroboros.chat_references import resolve_progress_row
         meta = dict(sent[-1]["progress_meta"])
         rows = dialogue_test.log_rows(tmp_path / "logs" / "progress.jsonl")
         assert [(row["role"], row["narration"]) for row in rows] == [
             ("assistant", True), ("system", False), ("assistant", True),
         ]
-        assert resolve_progress_row(tmp_path, meta.pop("row_address")) == rows[-1]
-        assert meta == {"narration": True, "card_row": "timeline", "reply_author_label": "Ouroboros", "reply_author_default": True}
+        [saved] = dialogue_store.newest(tmp_path, "progress", limit=1)  # the last by position: rows can share a time
+        assert resolve_progress_row(tmp_path, meta.pop("row_address")) == rows[-1] == saved.row
+        assert meta == {"narration": True, "card_row": "timeline", "reply_author_label": "Ouroboros", "reply_author_default": True,
+                        "stored_history_id": saved.history_id}
 
     def test_markdown_and_the_callers_other_meta_are_untouched(self, tmp_path, monkeypatch):
         mb, sent = self._bus(tmp_path, monkeypatch)
@@ -79,14 +82,17 @@ class TestHostNoteVoice:
                             lambda *a, **kw: captured.append((a, kw)) or (True, ""))
         mb.send_with_budget(1, "**bold**", fmt="markdown", is_progress=True, task_id="t1",
                             progress_meta={"card_row": "timeline"})
+        from ouroboros import dialogue_store
         from ouroboros.chat_references import resolve_progress_row
         meta = dict(captured[-1][1]["progress_meta"])
         stored = dialogue_test.log_rows(tmp_path / "logs" / "progress.jsonl")[-1]
-        assert resolve_progress_row(tmp_path, meta.pop("row_address")) == stored
+        [saved] = dialogue_store.newest(tmp_path, "progress", limit=1)
+        assert resolve_progress_row(tmp_path, meta.pop("row_address")) == stored == saved.row
         assert captured[-1][0] == (1, "**bold**") and stored["format"] == "markdown"
         # The omitted narration defaults to false; it doesn't override the message's role.
         assert stored["role"] == "assistant" and stored["narration"] is False
-        assert meta == {"card_row": "timeline", "narration": False, "reply_author_label": "Ouroboros", "reply_author_default": True}
+        assert meta == {"card_row": "timeline", "narration": False, "reply_author_label": "Ouroboros", "reply_author_default": True,
+                        "stored_history_id": saved.history_id}
 
     def test_the_legacy_read_is_unchanged(self):
         # ABSENT still means narration for every row written before the fact —
