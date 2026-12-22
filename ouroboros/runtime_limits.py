@@ -336,10 +336,11 @@ def get_acceptance_fence_ack_wait_sec() -> float:
 CHILD_RESUME_CONFIRM_WAIT_SEC = 10.0
 
 
-# How long a routing verb waits for the supervisor's DURABLE admission receipt before it
-# reports an unconfirmed promote/route. Short by design: the cure for a busy supervisor is
-# the reconciliation read of the emitted admission, never a longer wait. Structural, not a
-# settings key; the tool layer and the gateway dispatcher share this one bound.
+# How long an act whose next step depends on its outcome looks for the supervisor's DURABLE
+# receipt: my own move, model switch and restart, and my human's click on a routing card. A note
+# or a start to another work never waits: it is answered as queued, and a refusal comes back
+# (``supervisor.steering``). Short by design: a busy supervisor is cured by a later read of the
+# same receipt, never by a longer wait. Structural, not a settings key.
 PROMOTE_CONFIRM_WAIT_SEC = 15.0
 
 

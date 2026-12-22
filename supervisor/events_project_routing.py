@@ -557,20 +557,13 @@ def _prepare_promote_source_off_loop(evt: Dict[str, Any], ctx: Any) -> None:
         try:
             _persist_promote_rejection(ctx, evt, failed, status="unconfirmed")
             _emit_routing_receipt(
-                ctx,
-                evt,
-                action=(
-                    "route_to_project"
-                    if bool(evt.get("routed_from_main"))
-                    else "promote_chat_to_task"
-                ),
-                target=task_id,
-                status="unconfirmed",
-                reason=failed["reason"],
-                detail=failed["detail"],
-            )
+                ctx, evt, action="route_to_project" if evt.get("routed_from_main") else "promote_chat_to_task",
+                target=task_id, status="unconfirmed", reason=failed["reason"], detail=failed["detail"])
         except Exception:
             log.exception("Failed to persist promote source continuation failure")
+        from supervisor.steering import owe_start
+
+        owe_start(ctx, evt, failed)  # this thread only fills memory: the loop's next tick tells the sender
 
 
 def _promote_chat_to_task_outcome(evt: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
@@ -664,12 +657,11 @@ def _promote_chat_to_task_outcome(evt: Dict[str, Any], ctx: Any) -> Dict[str, An
         from supervisor.worker_promotion import _promotion_origin_error
         origin_error = _promotion_origin_error(evt)
         if not (origin_error or private_refusal) and str(evt.get("source") or "").strip() and not evt.get("_source_prepared"):
-            threading.Thread(
-                target=_prepare_promote_source_off_loop,
-                args=(dict(evt), ctx),
-                daemon=True,
-                name=f"promote-source-{task_id[:12]}",
-            ).start()
+            from supervisor.steering import hold_notes
+
+            hold_notes(ctx, task_id)
+            threading.Thread(target=_prepare_promote_source_off_loop, args=(dict(evt), ctx), daemon=True,
+                             name=f"promote-source-{task_id[:12]}").start()
             return {"status": "preparing", "task_id": task_id}
         source_error = str(evt.get("_source_error") or "")
         if private_refusal or source_error or origin_error:
@@ -937,16 +929,22 @@ def _notify_host_initiated_refusal(ctx: Any, evt: Dict[str, Any], outcome: Any, 
 def _handle_promote_chat_to_task(evt: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     """The one publication boundary of a promote: every outcome of the handler
     body — the reservation-blocked and unconfirmed early returns included —
-    passes the host-initiated refusal notice before it is returned. A picker's
+    passes the host-initiated refusal notice, and what the start owes its own
+    sender (``steering.settle_start``), before it is returned. A picker's
     queued copy behind a later act on its card admits and says nothing."""
     from ouroboros.gateway.routing_decision import picker_claim_superseded
+    from supervisor.steering import settle_start
 
-    held = picker_claim_superseded(ctx.DRIVE_ROOT, evt)  # an unreadable claim: uncertain, not superseded
-    outcome = ({"status": "superseded" if held == "superseded" else "unconfirmed", "reason": held,
-                "task_id": str(evt.get("task_id") or ""), "replayed": True}
-               if held else _promote_chat_to_task_outcome(evt, ctx))
-    carrier = outcome.pop("_routing_notice_carrier", "") if isinstance(outcome, dict) else ""
-    _notify_host_initiated_refusal(ctx, evt, outcome, carrier)
+    outcome = None  # an exit by an exception settles as unknown
+    try:
+        held = picker_claim_superseded(ctx.DRIVE_ROOT, evt)  # an unreadable claim: uncertain, not superseded
+        outcome = ({"status": "superseded" if held == "superseded" else "unconfirmed", "reason": held,
+                    "task_id": str(evt.get("task_id") or ""), "replayed": True}
+                   if held else _promote_chat_to_task_outcome(evt, ctx))
+        carrier = outcome.pop("_routing_notice_carrier", "") if isinstance(outcome, dict) else ""
+        _notify_host_initiated_refusal(ctx, evt, outcome, carrier)
+    finally:
+        settle_start(ctx, evt, outcome)
     return outcome
 
 

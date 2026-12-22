@@ -1467,14 +1467,16 @@ def completion_request(ctx: ToolContext | None, arguments: object) -> tuple[dict
     ignored = ([*(["summary"] if summary else []), *(["fold_read"] if fold_read else [])]
                if summary and not (self_started or resolve_ctx_lineage(ctx)["is_root_task"]) else [])
     from ouroboros.peer_letters import is_letter_root
+    from ouroboros.promotion_intent import ACT_REFUSED
 
     # A retained legacy binding resolves too; a letter's own root may keep its final from its sender (peer_letters).
     if silent and not (self_started or carrier_now(ctx, metadata) or getattr(ctx, "_admission_author", None)
+                       or bool(getattr(ctx, "is_direct_chat", False)) and metadata.get(ACT_REFUSED)
                        or is_letter_root(metadata, str(getattr(ctx, "task_id", "") or ""))):
         if not _spoke_live_to_my_human(ctx):
             return None, ("silent needs a finish that owes no one words: a self-started run (a consciousness wake's "
                           "own turn, or a schedule-born root without a Presence binding), a task answering its own place "
-                          "conversation, a program's note or the root of a letter from a linked Ouroboros, or a root "
+                          "conversation, a program's note, a refused act or the root of a letter from a linked Ouroboros, or a root "
                           "without a place binding after its live text message of this run reached a conversation its "
                           "human reads (send_user_message, accepted live, not queued; the hidden task record does not "
                           "count)")

@@ -2,7 +2,8 @@
 
 The task result is the existing receipt store. A prepared intent proves admission
 has not begun. Once the supervisor claims admission, missing evidence is unknown;
-recovery never emits an event or enqueues work.
+recovery never emits an event or enqueues work. A start that did not land owes its
+sender one letter (``start_letter``), handed over by ``supervisor.steering``.
 """
 
 from __future__ import annotations
@@ -10,15 +11,17 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from ouroboros.obligations import SENT_NOTES
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.utils import utc_now_iso
 
 
-def promotion_intent_notice(task_id: str, result: dict) -> str:
-    """Expose pending/held/not-started intent through the existing result reader."""
+def promotion_intent_notice(task_id: str, result: dict, *, refused: bool = False) -> str:
+    """Expose pending/held/not-started intent through the existing result reader; ``refused``: a refused start's too,
+    whose own result says why but not what was asked."""
     admission = result.get("promotion_admission") or {}
     status = admission.get("status")
-    if status == "not_started":
+    if status == "not_started" or refused and status == "rejected" and result.get("promotion_intent"):
         intent = result.get("promotion_intent") or {}
         arguments = {key: intent[key] for key in (
             "objective", "title", "expected_output", "project_id", "project_name", "workspace_root",
@@ -26,16 +29,65 @@ def promotion_intent_notice(task_id: str, result: dict) -> str:
             "destination", "owner_quote", "owner_source", "model", "model_scope", "model_as_typed", "owner_words",
             "review_answer",
         ) if key in intent} | ({"mine": True} if intent.get("own_declared") is True else {})  # the declaration too
-        return (f"Task {task_id}: not_started. No admission began. An explicit retry is available: "
+        why = ("not_started. No admission began." if status == "not_started" else
+               "not started" + _refusal_words(intent, admission.get("reason"), admission.get("detail")) + ".")
+        return (f"Task {task_id}: {why} An explicit retry is available: "
                 f"start_task({json.dumps(arguments, ensure_ascii=False)}). Nothing restarts automatically.")
     if result.get("status") != "requested" or status not in {"emitted", "unconfirmed"}:
         return ""
     since = admission.get("prepared_at") or admission.get("emitted_at") or "unknown time"
-    return (f"Task {task_id}: admission pending since {since}. "
-            + ("The complete intent is durable. " if result.get("promotion_intent") else "This is a legacy receipt. ")
-            + ("Admission is held for reconciliation. " if status == "unconfirmed" else "No settled admission receipt exists yet. ")
-            + f"Read get_task_result({task_id}) for its recorded outcome before an explicit retry; "
+    saved = "Its whole assignment is saved. " if result.get("promotion_intent") else "This is a legacy receipt. "
+    if status == "emitted":
+        return (f"Task {task_id}: queued since {since}, not started yet. {saved}If it is refused, that comes back to the "
+                "work that started it. A new start_task creates a NEW task id.")
+    return (f"Task {task_id}: admission pending since {since}. {saved}Admission is held for reconciliation. "
+            f"Read get_task_result({task_id}) for its recorded outcome before an explicit retry; "
             "elapsed time alone cannot prove this work was not started. A new start_task creates a NEW task id.")
+
+
+def _refusal_words(intent: dict, reason: Any, detail: Any = "") -> str:
+    """``": <cause>[: <detail>]"`` of a refused start, in the words every tool result reads for its code."""
+    from ouroboros.tools.control_routing import _cause_words
+
+    reason, detail = str(reason or "").strip(), str(detail or "").strip().rstrip(".")
+    return (_cause_words(reason, mine=intent.get("own_declared") is True) or (f": {reason}" if reason else "")) + (
+        f": {detail}" if detail else "")
+
+
+def start_letter(intent: dict, reason: Any = "", detail: Any = "", *, unknown: bool = False) -> str:
+    """What the sender of a start hears when it did not land, or when nobody can tell (``unknown``)."""
+    tid, title = str(intent.get("task_id") or ""), str(intent.get("title") or "")
+    named = f'{tid} "{title}"' if title else tid
+    if unknown:
+        return (f"The program cannot tell whether task {named} started: it stopped in the middle of admitting it. "
+                f"get_task_result({tid!r}) shows what is recorded.")
+    return (f"Task {named} did not start{_refusal_words(intent, reason, detail)}. Nothing of it runs. "
+            f"Its whole assignment is kept: get_task_result({tid!r}).")
+
+
+ACT_REFUSED = "act_refused"  # task metadata of a turn such a letter opened, with the act's token: it owes nobody words
+
+
+def told_in_its_room(metadata: Any, contract: Any = None) -> bool:
+    """Whether a refusal that comes back after this work ended is told in the room it lived in: my human's own work only,
+    not a place's, my own, a linked Ouroboros's letter or a live call. One rule for the promise in the tool's answer and
+    for the letter that keeps it (``supervisor.steering``)."""
+    from types import SimpleNamespace
+
+    from ouroboros.consciousness_authority import is_consciousness_origin
+    from ouroboros.dialogue_provenance import presence_caller_binding
+    from ouroboros.task_carrier import is_live_call
+
+    metadata = metadata if isinstance(metadata, dict) else {}
+    return (presence_caller_binding(SimpleNamespace(task_metadata=metadata, task_contract=contract)) is None
+            and not is_consciousness_origin(metadata) and not metadata.get("peer_letter")
+            and not is_live_call({"metadata": metadata}))
+
+
+def start_sender(intent: dict) -> str:
+    """The work a start's letter goes back to; ``""`` for a start the host issued, which tells my human itself."""
+    author = intent.get("objective_author")
+    return "" if intent.get("host_initiated") or not isinstance(author, dict) else str(author.get("task_id") or "")
 
 
 def prepare_promotion_intent(root: Any, event: dict, *, claim_id: str = "") -> dict:
@@ -94,7 +146,8 @@ def claim_promotion_intent(root: Any, event: dict) -> None:
 
 def reconcile_promotion_intents(root: Any, *, protected: set[str], debt: str = "") -> dict:
     """At boot with prior workers proved gone: settle only proven unadmitted intent. ``debt``: an obligation set that
-    gets, in the same transaction, a row for each ``not_started`` picker intent (its claim id, empty if prepared before)."""
+    gets, in the same transaction, a row for each ``not_started`` picker intent (its claim id, empty if prepared before).
+    A start another work sent owes that work a letter, written with the verdict as well (``obligations.SENT_NOTES``)."""
     from ouroboros.task_results import list_task_results
 
     report = {"not_started": [], "held": []}
@@ -103,7 +156,9 @@ def reconcile_promotion_intents(root: Any, *, protected: set[str], debt: str = "
         admission = row.get("promotion_admission") or {}
         if not tid or tid in protected or admission.get("status") != "emitted":
             continue
-        token = admission.get("routing_token")
+        token, intent = admission.get("routing_token"), row.get("promotion_intent") or {}
+        letters = {status: start_letter(intent, "the program restarted before it was admitted", unknown=status != "not_started")
+                   for status in ("not_started", "unconfirmed")} if start_sender(intent) else {}
 
         def reconcile(current, _incoming):
             actual = current.get("promotion_admission") or {}
@@ -130,6 +185,8 @@ def reconcile_promotion_intents(root: Any, *, protected: set[str], debt: str = "
                 and intent.get("source_ref"))
             if debt and admission.get("status") == "not_started" and picker:
                 txn.put_row(debt, tid, {"claim_id": str(admission.get("claim_id") or "")})
+            elif letter := letters.get(admission.get("status")):
+                txn.put_row(SENT_NOTES, str(token), {"teller": start_sender(intent), "target": tid, "letter": letter})
             return document
 
         stored = write_task_result(root, tid, "requested", _field_projector=reconcile, strict_existing_dict=True,

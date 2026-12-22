@@ -638,7 +638,7 @@ def wake_reason(ctx: Any, chosen: Dict[str, Any], *, seen: Any = (), review_entr
         attention = entry.get("work_attention")
         attention = attention if isinstance(attention, dict) else {}
         if (entry.get("provenance") == "system"
-                and attention.get("kind") in {"silence", "deadline_expired", "child_resume_refused"}
+                and attention.get("kind") in {"silence", "deadline_expired", "child_resume_refused", "act_refused"}
                 and attention.get("task_id") == source and attention.get("episode_id")
                 and attention.get("waiting_for_task_id") in named):
             return f"work_attention:{source}"

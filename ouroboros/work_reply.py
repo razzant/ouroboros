@@ -218,6 +218,42 @@ def _state(ctx, tid, logical, task, drive, carrier, running, *, observer=False, 
     return _reading(task, ctx.DRIVE_ROOT)
 
 
+def letter_readers(ctx, tid: str) -> list:
+    """``(attempt, logical root)`` of each work a host letter to TID may reach, in order: itself, then whoever a Reply to
+    its card would (a helper's root, an ended attempt's retry). A lineage that cannot be read now raises; one that
+    proves nobody names only TID."""
+    from ouroboros.cancel_intents import CancelIntentLineageIndeterminate, _validated_single_cancel_target
+
+    logical, start = _recipient_lineage(ctx, tid)
+    try:
+        heir = _validated_single_cancel_target(ctx.DRIVE_ROOT, start) if start else ""
+    except CancelIntentLineageIndeterminate as exc:
+        if isinstance(exc.__cause__, StoreError):
+            raise exc.__cause__
+        heir = ""
+    return [(tid, logical or tid), *([(heir, logical)] if heir and heir != tid else [])]
+
+
+def letter_reader(ctx, tid: str, logical: str) -> tuple:
+    """TID's mailbox drive, and its state for a host letter's writer to ask again under that mail lock: the rule a Reply
+    is admitted by (``reading``, ``paused``, else ``not_reading``), which never takes the queue lock. ``(None, None)``
+    when TID has no live row."""
+    from supervisor.queue_timeouts import _task_drive_for_task
+
+    task, carrier, _running = _task(ctx, tid)
+    if carrier is None:
+        return None, None
+    drive = _task_drive_for_task(task, tid, canonical=ctx.DRIVE_ROOT)
+
+    def state() -> str:
+        task, carrier, running = _task(ctx, tid)
+        if carrier is None or _task_drive_for_task(task, tid, canonical=ctx.DRIVE_ROOT) != drive:
+            return "not_reading"
+        return _state(ctx, tid, logical, task, drive, carrier, running)
+
+    return drive, state
+
+
 # States whose work keeps the words as context while the source room answers.
 _CONTEXT_STATES = ("paused", "cannot_answer")
 

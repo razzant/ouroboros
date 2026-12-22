@@ -363,6 +363,8 @@ def _drain_incoming_messages(
                     arrivals.append(len(messages) - 1)  # my human's words, from their confirmed account
                 if provenance == "system" and isinstance(entry.get("review_feedback"), dict) and messages:
                     messages[-1].setdefault("review_feedback", []).append(dict(entry["review_feedback"]))
+                if provenance == "system" and (entry.get("work_attention") or {}).get("kind") == "act_refused":
+                    controls["agent_note"] = True  # what I sent did not land: my final waits one round for it
                 ack_content(entry)
                 continue
             if kind in (KIND_QUIZ_ANSWER, KIND_QUIZ_CLOSED):

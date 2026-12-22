@@ -419,17 +419,13 @@ def send_act(ctx: ToolContext, evt: Dict[str, Any], *, about_work: str = "", lab
 
 def return_promise(ctx: ToolContext) -> str:
     """Where a refusal of a queued act finds its sender, promised only as far as it is true (``supervisor.steering``):
-    an ended work of my human's hears it in its open local room; a place's work, my own and a call that ended do not,
-    and their result keeps the letter as unread mail."""
-    from ouroboros.consciousness_authority import is_consciousness_origin
-    from ouroboros.dialogue_provenance import presence_caller_binding
-    from ouroboros.task_carrier import is_live_call
+    while it runs, here; after that, my human's work in its room, any other in its own result."""
+    from ouroboros.dialogue_store import OWNER_ROOMS
+    from ouroboros.promotion_intent import told_in_its_room
 
-    metadata = getattr(ctx, "task_metadata", None)
-    metadata = metadata if isinstance(metadata, dict) else {}
     room = getattr(ctx, "current_chat_id", None)
-    if (type(room) is int and room > 0 and presence_caller_binding(ctx) is None
-            and not is_consciousness_origin(metadata) and not is_live_call({"metadata": metadata})):
+    if (type(room) is int and OWNER_ROOMS[0] <= room <= OWNER_ROOMS[1]
+            and told_in_its_room(getattr(ctx, "task_metadata", None), getattr(ctx, "task_contract", None))):
         return "If it is refused, that comes back: here while this work runs, then in its room."
     return "If it is refused, that comes back while this work runs; after that it stays in this work's result."
 
