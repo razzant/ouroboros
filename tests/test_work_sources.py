@@ -141,6 +141,83 @@ def test_exact_reply_to_main_project_answer_uses_its_author_not_the_host_notice(
     assert passage not in json.dumps(hidden.request)
 
 
+@pytest.mark.parametrize("lineage", ["not-active", "read", "index-unread", "receipt-unread", "positions-unread"])
+def test_an_old_row_is_signed_alike_on_the_page_in_an_exact_reply_and_for_the_lead(tmp_path, monkeypatch, lineage):
+    """Once the chronicle records where delegation lineage begins, an outgoing row before it is mine only by its
+    task's result. The page reads that epoch once for all its rows and an exact Reply reads it at the row's own
+    position; where the epoch or the positions cannot be read, only the authors they decide say so."""
+    import sqlite3
+
+    from ouroboros import dialogue_positions, dialogue_recall
+    from ouroboros.chat_references import reply_target
+    from ouroboros.chronicle_store import ChronicleStore
+    from supervisor.card_delivery import card_identity
+    from tests._store_shared import seed_result
+
+    def unreadable(*_args, **_kwargs):
+        raise sqlite3.DatabaseError("unreadable")
+
+    create_project(tmp_path, "atlas", settings={})  # the Project answer below is evidence of an existing registry
+    nobody, helper = "outgoing, author not recorded", "child kid00002 of root0001"
+    quiz = {"quiz_id": QUIZ, "state": "open", "question": "Which module?", "options": ["UI", "Storage"]}
+    card = card_identity({"card_id": "card_" + "a3" * 8, "title": "Release plan", "kind": "components", "revision": 1})
+    sources = [
+        ("Nobody recorded who wrote this", "kid00001", {}, nobody),
+        ("A helper's report", "kid00002", {}, helper),
+        ("The lead's own answer", "root0001", {}, "Ouroboros (task root0001)"),
+        ("Which module?", "kid00001", {"type": "quiz", "quiz": quiz,
+                                       "client_message_id": f"quiz_publication:kid00001:{QUIZ}"}, nobody),
+        ("Release plan", "kid00002", {"type": "card", "card": card}, helper),
+        ("The first words with lineage", "kid00003", {"subagent_task_id": "kid00003", "parent_task_id": "root0002"},
+         "child kid00003 of root0002"),
+        ("An answer after the epoch", "root0002", {}, "Ouroboros (task root0002)"),
+    ]
+    _row(tmp_path, 1, "Review the patch")
+    said = [_row(tmp_path, stamp, text, direction="out", task_id=task, **fields)
+            for stamp, (text, task, fields, _known) in enumerate(sources, 2)]
+    finished = _row(tmp_path, 9, "Internal lifecycle notice", direction="system", type="project_completion_summary",
+                    completion_answer="The finished chart")
+    authors = [known if lineage == "read" or "subagent_task_id" in fields  # its own fields name this author
+               else f"Ouroboros (task {task})" if lineage == "not-active" else LINEAGE_UNREAD_AUTHOR
+               for _text, task, fields, known in sources]
+    seed_result(tmp_path, "root0001", {"status": "completed"})
+    seed_result(tmp_path, "kid00002", {"status": "completed", "parent_task_id": "root0001", "root_task_id": "root0001",
+                                       "delegation_role": "subagent"})
+    if lineage != "not-active":
+        assert ChronicleStore(tmp_path).ensure_activated()["metadata"]["lineage_epoch"]["pos"] == 6
+    fault = {"index-unread": (ChronicleStore, "_current", lambda *_args, **_kwargs: None),
+             "receipt-unread": (dialogue_recall, "_lineage", unreadable),
+             "positions-unread": (dialogue_positions, "ordinals_of", unreadable)}.get(lineage)
+    if fault:
+        monkeypatch.setattr(*fault)
+    reads, read_lineage = [], dialogue_recall._lineage
+    monkeypatch.setattr(dialogue_recall, "_lineage", lambda root: reads.append(root) or read_lineage(root))
+
+    def opened(stamp, **fields):
+        task = _send(tmp_path, _row(tmp_path, stamp, "Go on from this", **fields))
+        return work_sources.open_work_sources(task, ctx=_ctx(tmp_path, task), reads=["conversation", "decisions"])
+
+    # Nothing is quoted here, so no Reply preview replaces a page row.
+    view = opened(10)
+    page = json.loads(_read_all(view, view.read_source("work")["sources"]["conversation"]))
+    assert len(reads) <= 2  # one read for each of the two pages, whatever they hold
+    expected = [("Review the patch", "Owner"),
+                *((row["text"], author) for row, author in zip(said, authors) if not row.get("type"))]
+    for rows in (view.request["conversation"]["rows"], page):
+        assert [(item["text"], item["author"]) for item in rows] == expected
+        assert [view.read_source(item["ref"])["author"] for item in rows] == [author for _text, author in expected]
+    quoted = []
+    for stamp, row in enumerate([*said, finished], 11):
+        view = opened(stamp, reply_to=_reply(row))
+        ref = view.request["work"]["reply_to"]
+        assert ref, view.request["gaps"]
+        linked = next(item for item in view.request["conversation"]["rows"] if item["ref"] == ref)
+        lead = reply_target(tmp_path, _reply(row), visible=True)
+        quoted.append([read["author"] for read in (view.read_source(ref), linked, lead)])
+    assert quoted == [[author] * 3 for author in [*authors, "Ouroboros"]]
+    assert (tmp_path / "memory" / "chronicle").exists() is (lineage != "not-active")  # reading never creates it
+
+
 STEP = "Halfway: the parser keeps both forms."
 # A step as the message bus records it now, and as an import keeps it from an older log (test_reply_progress_source.py).
 NARRATED = {"type": "send_message", "is_progress": True, "direction": "out", "role": "assistant", "narration": True,

@@ -19,19 +19,19 @@ from functools import cache
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
-from ouroboros import dialogue_store
+from ouroboros import dialogue_recall, dialogue_store
 from ouroboros.answer_facts import (
     ANSWER_ACCEPTED_AT, OWNER_PRESS, host_written_card, is_card_input_row, living_card_input, option_answer,
     press_record, pressed_option_record, submitted_fields_line,
 )
 from ouroboros.chat_chain import resolve_row, room_keys, row_address, source_row_id
 from ouroboros.chat_references import (
-    _legacy_progress_text, excerpt_source_text, project_answer_text, published_question, question_key, reply_identity,
-    reply_role, reply_target, resolve_history_row, saved_decisions, telegram_chat_row, visible_source_reply,
+    _author, _legacy_progress_text, excerpt_source_text, project_answer_text, published_question, question_key,
+    reply_identity, reply_role, reply_target, resolve_history_row, saved_decisions, telegram_chat_row, visible_source_reply,
 )
 from ouroboros.chat_uploads import answer_evidence
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID
-from ouroboros.dialogue_provenance import presence_metadata_binding, row_author, row_provenance
+from ouroboros.dialogue_provenance import presence_metadata_binding, row_provenance
 from ouroboros.owner_relay import KIND_RELAY, owner_row_source, owner_text, quotable_owner_row
 from ouroboros.project_dialogue import owner_message_entry, owner_message_ref_is_valid
 from ouroboros.quiz_input_facts import (
@@ -309,14 +309,14 @@ class _WorkSources:
                         self._gap("decisions", "not_permitted", owner)
                         return None, None
                     if row.get("type") == "card":
-                        return self._living_reply(message, row, owner), None
+                        return self._living_reply(message, row, owner, seq if in_chat else None), None
                     if decision := self._decision_for(row, seq, room=room, in_chat=in_chat):
                         return self._decision_reply(decision), None
                     if question_key(row) and row.get("direction") == "out":
-                        return self._question_reply(row, _question_terms(row)[0]), None
+                        return self._question_reply(row, _question_terms(row)[0], seq if in_chat else None), None
                 elif "conversation" in self.reads:
                     if in_chat and (text := main_answer or _dialogue_text(row, self.root)):
-                        return (self._row(row, text, chars=_OPENING_CHARS, author="Ouroboros" if main_answer else ""),
+                        return (self._row(row, text, seq, chars=_OPENING_CHARS, author="Ouroboros" if main_answer else ""),
                                 self._reply_excerpt(ref, row))
                     # A public step is the model's recorded speech: no host line, checkpoint or display-only reasoning.
                     step = (not in_chat and row.get("type") in {None, "", "send_message"} and not row.get("reasoning")
@@ -344,7 +344,7 @@ class _WorkSources:
             return self.mask(selection["excerpt"]["text"])
         return None
 
-    def _living_reply(self, message: dict, row: dict, owner: str | None) -> dict | None:
+    def _living_reply(self, message: dict, row: dict, owner: str | None, seq: int | None) -> dict | None:
         card_id = _text(_mapping(row.get("card")).get("card_id"))
         if row.get("direction") == "out" and card_id:
             if press := _mapping(message.get("card_press")):
@@ -353,7 +353,7 @@ class _WorkSources:
                 if press.get("card_id") == card_id and (decision := self._decisions.get(_press_key(message))):
                     return self._decision_reply(decision)
             elif text := _text(row.get("text")):
-                return self._question_reply(row, text)
+                return self._question_reply(row, text, seq)
         self._gap("decisions", "not_found", owner)
         return None
 
@@ -362,17 +362,16 @@ class _WorkSources:
         return {"ref": decision["ref"], "author": _DECISION_AUTHOR, "ts": decision["ts"],
                 "text": decision["question"], "truncated": decision["truncated"]}
 
-    def _question_reply(self, row: dict, text: str) -> dict:
+    def _question_reply(self, row: dict, text: str, seq: int | None) -> dict:
         text = self.mask(text)
-        author, ts = row_author(row)["label"], _text(row.get("ts"))
+        author, ts = _author(self.root, row, seq), _text(row.get("ts"))
         ref = self._add(("question", source_row_id(row)), lambda: self._source("question", text, author=author, ts=ts))
         return {"ref": ref, "text": text[:_OPENING_CHARS], "author": self.mask(author), "ts": ts,
                 "truncated": len(text) > _OPENING_CHARS}
 
-    def _row(self, row: dict, text: str, *, chars: int = _INLINE_CHARS, author: str = "") -> dict:
-        author = author or ("Owner" if quotable_owner_row(row, self.root) else row_author(row)["label"])
+    def _row(self, row: dict, text: str, seq: int | None = None, *, chars: int = _INLINE_CHARS, author: str = "") -> dict:
+        author = "Owner" if quotable_owner_row(row, self.root) else author or _author(self.root, row, seq)
         ts = _text(row.get("ts"))
-        identity = source_row_id(row)
         # This is a property of the admitted row; it exposes nothing about the target.
         has_reply = bool(_text(_mapping(row.get("reply_to")).get("address")))
 
@@ -382,7 +381,7 @@ class _WorkSources:
             return self._source("message", text, author=author, ts=ts, refs=[linked["ref"]] if linked else [],
                                 gaps=self._gaps[offset:], **({"reply_excerpt": excerpt} if excerpt is not None else {}))
 
-        ref = self._add(("message", identity), read)
+        ref = self._add(("message", source_row_id(row)), read)
         shown = self.mask(text)
         return {"ref": ref, "author": self.mask(author), "ts": ts, "text": shown[:chars], "truncated": len(shown) > chars,
                 **({"has_reply": True} if has_reply else {})}
@@ -538,21 +537,22 @@ class _WorkSources:
                                           max_bytes=_PAGE_BYTES, existing_only=True, seqs=seqs)
         lower = batch[-1].seq if batch else 0
         coverage = dialogue_store.range_coverage(self.root, "chat", lower=lower, upper=before)
-        rows = []
-        for entry in reversed(batch):
-            row = entry.row
-            if not _shareable(row, self.source_room) or not admits(row):
-                continue
+        shown = [(e.seq, e.row) for e in reversed(batch) if _shareable(e.row, self.source_room) and admits(e.row)]
+        try:  # One lineage read names the page's rows as memory does; unread, each keeps what its own fields say.
+            named, notes = dialogue_recall.label_authors(self.root, shown)
+        except Exception:
+            named, notes = {}, ()
+        rows, named = [], named if set(notes) <= {dialogue_recall.OWNER_ACCOUNTS_UNREAD} else {}
+        for seq, row in shown:
             if _is_decision(row):
                 # A question alone is not an owner's decision. On an answer look up its terms even
                 # when they are much older than the page. The self-ref identifies this answer preview
                 # to readers that have not seen the decision in the opening request.
-                if row.get("type") not in {"quiz", "card"} and (decision := self._decision_for(row, entry.seq)):
-                    rows.append({"ref": decision["ref"], "author": _DECISION_AUTHOR,
-                                 "ts": decision["ts"], "text": decision["answer"][:_INLINE_CHARS],
+                if row.get("type") not in {"quiz", "card"} and (decision := self._decision_for(row, seq)):
+                    rows.append({**self._decision_reply(decision), "text": decision["answer"][:_INLINE_CHARS],
                                  "truncated": True, "refs": [decision["ref"]]})
             elif text := _dialogue_text(row, self.root):
-                rows.append(self._row(row, text))
+                rows.append(self._row(row, text, author=named[seq]["label"] if seq in named else ""))
         previous = self._page_ref(lower) if batch and dialogue_store.has_probe_rows(
             self.root, "chat", keys, lower=0, before=lower, seqs=seqs) else None
         incomplete = bool(uncertain or not coverage["imported"] or coverage["gaps"])

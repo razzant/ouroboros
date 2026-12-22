@@ -853,11 +853,10 @@ def _admitted(target, verdict):
 
 
 def _restate_consent(target, resolve):
-    """The connection's consent as Settings hold it now; one removed or disabled meanwhile holds none."""
-    from ouroboros.provider_models import connection_id
+    """The connection's consent as Settings hold it now; one removed or disabled meanwhile holds none. It is
+    read by the name the send was made for: a routing pin admits that spelling only, ``@default`` included."""
     try:
-        consent = resolve(f"{connection_id('openai-compatible', target.get('connection') or '')}::"
-                          f"{target['resolved_model']}").get(guard.CONSENT_FIELD)
+        consent = resolve(target["capability_route"]["model"]).get(guard.CONSENT_FIELD)
     except Exception:
         consent = None
     if consent:

@@ -588,6 +588,43 @@ def test_an_accounting_wait_outlives_the_prepared_verdict_and_the_send_reads_aga
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("meanwhile", ["unchanged", "consent withdrawn", "endpoint moved"])
+def test_a_pinned_send_reads_its_consent_again_by_the_name_it_was_approved_for(
+        install_http, world, tmp_path, monkeypatch, asynchronous, meanwhile):
+    """A routing pin admits one spelling of its model and one recipient. The read after a slot wait resolves that
+    spelling, so ``@default`` keeps the owner's consent there; a consent withdrawn or a recipient replaced during
+    the wait still withholds the send."""
+    from ouroboros import routing_policy
+    from ouroboros.llm_ollama_guard import UnidentifiedRouteWithheld
+    from ouroboros.llm_routing import resolve_target, target_connection_identity
+
+    for name in ("OPENAI_ORG_ID", "OPENAI_PROJECT_ID", "OPENAI_CUSTOM_HEADERS"):
+        monkeypatch.delenv(name, raising=False)  # the pin refuses an account the SDK would add by itself
+    model = "openai-compatible@default::mock-model"
+    world.settings["OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED"] = GATEWAY
+    server = install_http(GatewayHTTP())
+    recipient = dict(zip(("provider", "connection", "endpoint", "account"),
+                         target_connection_identity(resolve_target(model))), sdk_account={})
+
+    def change():
+        if meanwhile == "consent withdrawn":
+            world.settings["OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED"] = ""
+        elif meanwhile == "endpoint moved":
+            world.settings["OPENAI_COMPATIBLE_BASE_URL"] = "http://elsewhere.lan/v1"
+
+    queued = _queue_once(monkeypatch, tmp_path, change)
+    with routing_policy._dispatch({"model": model, "use_local": False}, recipient, role="lead"):
+        if meanwhile == "unchanged":
+            assert world(model, asynchronous=asynchronous)[0]["content"] == "from the gateway"
+            assert server.chats == ["/v1/chat/completions"]
+        else:
+            with pytest.raises(UnidentifiedRouteWithheld) as withheld:
+                world(model, asynchronous=asynchronous)
+            assert withheld.value.code == "ollama_guard_consent" and server.chats == []
+    assert queued, "the send waited for its slot, so its route was read again"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("wait_entries", [0, 1, 2])
 def test_prepared_verdict_follows_accounting_wait_order_with_equal_clock_ticks(monkeypatch, asynchronous, wait_entries):
     from types import SimpleNamespace
