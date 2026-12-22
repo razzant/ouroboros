@@ -761,7 +761,7 @@ def _provision_git_copy(
     if task_copy and target_head and at_head:
         baseline_sha = target_head
 
-    def recorded(provisioning_sec: float) -> Tuple[Any, Dict[str, Any]]:
+    def recorded(provisioning_sec: Optional[float]) -> Tuple[Any, Dict[str, Any]]:
         if task_copy:
             owned = WorktreeHandle(
                 task_id=task, path=str(wt_path), branch=branch, base_sha=baseline_sha,
@@ -769,16 +769,16 @@ def _provision_git_copy(
                 source_is_system_repo=source_is_system_repo, target_head=target_head,
                 source_index_clean=source_index_clean, git_dir=git_dir)
             return owned, {**asdict(owned), "clean_dispatch": at_head and source_index_clean,
-                           **preimages}
+                           **({} if provisioning_sec is None else {"provisioning_sec": provisioning_sec}), **preimages}
         handle = ExecutionSnapshotHandle(
             snapshot_id=snap, task_id=task, path=str(wt_path), target_root=str(target),
             baseline_ref=baseline_ref, baseline_sha=baseline_sha, baseline_tree=tree_sha,
             manifest_digest=hashlib.sha256(manifest_raw).hexdigest(), target_head=target_head, created_at=time.time(),
             entry_count=manifest_raw.count(b"\0"), excluded_untracked=tuple(excluded),
-            provisioning_sec=provisioning_sec, git_dir=git_dir, clean_dispatch=at_head and source_index_clean)
+            provisioning_sec=provisioning_sec or 0.0, git_dir=git_dir, clean_dispatch=at_head and source_index_clean)
         return handle, {**asdict(handle), "kind": _KIND_DELEGATED_EXEC}
 
-    _, row = recorded(0.0)
+    _, row = recorded(None)
     claimed = False
     try:
         _put_record(row, data_dir)  # claim before effect: everything after it is nameable by custody GC
