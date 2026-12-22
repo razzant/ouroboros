@@ -49,6 +49,13 @@ redraw differs from that start. It emits aggregate estimates and is incompatible
 standalone tool registry. Provider acceptance, historical usage, and billing
 require separate evidence.
 
+## Memory consolidation over a period
+
+`memory_report.py --data ROOT [--since DAY] [--until DAY] [--json]` reads the event and tool logs
+every install keeps and reports starts against the window, long-term writes, and what a fold freed
+and cost, so changes to folding and to memory can be compared by numbers. It is read-only, prints no
+text or identities, and its `--help` states each count and what it leaves unmatched.
+
 ## Test-retirement instruments
 
 DEVELOPMENT "Retiring and merging tests" retires a class of tests by a re-runnable rule. Each tool
