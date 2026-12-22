@@ -1133,18 +1133,22 @@ def test_what_a_reviewer_keeps_in_the_evidence_folder_is_saved_whole_or_holds_th
 def test_a_home_made_again_for_its_receipt_is_held_by_the_copy_and_finished_after_it(tmp_path, monkeypatch, layout):
     """The home a cleanup removed comes back with the receipt of the copy's only save. While that copy still stands (its
     removal stopped), Storage -> Free holds the home as any home a copy names, so the receipt is not taken from under
-    the copy again. With the copy gone it is an ordinary finished home: offered, and removed whole."""
+    the copy again, and no successor is given a copy on its way out. With the copy gone it is an ordinary finished home:
+    offered, and removed whole."""
     root, area, operation = _kept_copy(tmp_path, layout)
     home = rc.seat_dir(root, TASK, operation)
     seed_result(root, TASK, {"status": "completed"})
     _custody(monkeypatch, settled=[area])
+    released = (False, "the copy was already released; its saved receipt is evidence, not a restored copy")
     with monkeypatch.context() as stopped:
         _half_removed(stopped, area)
         assert _held(rp.prune_review_checkouts(root, set(), now=time.time() + LATER)) == ["removal_failed"]
     assert area.is_dir() and rc._receipt(root, TASK, operation)["status"] == "retained"
     assert _listed(root)[home.name] == ("in_use", "seat_checking")
     assert rp.retire_seat_home(root, home, OVER, {}) == "in_use" and home.is_dir()
+    assert review_continuation.checking_copy_holder(root, TASK, operation) == released
     assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
+    assert review_continuation.checking_copy_holder(root, TASK, operation) == released
     assert _listed(root)[home.name] == ("offer", "")
     assert rp.retire_seat_home(root, home, OVER, {}) == "" and not home.exists()
 
