@@ -233,6 +233,15 @@ def test_negative_tool_index_selects_only_the_marked_schema():
     assert all("cache_control" in tool for tool in body["tools"])
 
 
+def test_serialized_value_error_location_does_not_grant_a_cache_repair():
+    from ouroboros.request_wire_recovery import plan_nonlearning_optional_retry
+
+    body = {"tools": [{"cache_control": {"type": "ephemeral"}}]}
+    error = {"code": 400, "message": "[{'type': 'value_error', 'loc': ('body', 'tools', 0, 'cache_control'), "
+             "'msg': 'Value error, Extra inputs are not permitted', 'input': 'fixture'}]"}
+    assert plan_nonlearning_optional_retry(body, error=error, body_error=True) is None
+
+
 @pytest.mark.parametrize("carrierless", [True, False])
 def test_invalid_cache_key_value_keeps_the_first_refusal_without_learning(peer, monkeypatch, carrierless):
     server, evidence = peer
@@ -608,7 +617,8 @@ def test_cache_repair_uses_current_key_denial_not_previous_errors(peer, monkeypa
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("case", ["auth", "quota", "unrelated", "wrong-index", "spent", "body-spent", "cut-stream", "work-stream", "one-send"])
+@pytest.mark.parametrize("case", ["auth", "quota", "unrelated", "wrong-index", "spent", "body-spent", "body-key-denial",
+                                  "cut-stream", "work-stream", "one-send"])
 def test_non_compatibility_or_already_working_refusals_do_not_repeat(peer, monkeypatch, asynchronous, case):
     server, evidence = peer
     route = _route(ROW, "kimi-for-coding-highspeed", monkeypatch, server)
@@ -621,6 +631,8 @@ def test_non_compatibility_or_already_working_refusals_do_not_repeat(peer, monke
     body = {"error": error}
     if case in {"spent", "body-spent"}:
         body = {**BODY, **body, "usage": {**BODY["usage"], "cost": 0.02}, "choices": []}
+    if case == "body-key-denial":
+        body = {**BODY, **body, "choices": [], "usage": {}, "metadata": {"error_type": "invalid_api_key"}}
     stream = case.endswith("stream")
 
     def refuse():
@@ -628,11 +640,11 @@ def test_non_compatibility_or_already_working_refusals_do_not_repeat(peer, monke
             started = chunk({"role": "assistant", "content": "partial"})
             frames = (started, body) if case == "work-stream" else (started,)
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse(*frames, done=False))
-        return httpx.Response(200 if case == "body-spent" else status, json=body)
+        return httpx.Response(200 if case.startswith("body-") else status, json=body)
 
     _install_response(monkeypatch, refuse)
     options = {"asynchronous": asynchronous, "stream": stream}
-    if case == "body-spent":
+    if case.startswith("body-"):
         _, usage = _chat(route, _messages(), **options)
         assert usage["provider_error"]
     elif case == "one-send":
@@ -879,7 +891,7 @@ def test_returned_validator_uses_whole_reply_for_size(peer, monkeypatch, asynchr
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("shape", ["serialized", "serialized-no-msg", "structured-no-msg"])
+@pytest.mark.parametrize("shape", ["serialized", "serialized-no-msg", "structured-no-msg", "serialized-value-error"])
 @pytest.mark.parametrize("provider_output_limit", [False, True], ids=["quoted-output-limit", "actual-output-limit"])
 def test_wrapped_validator_terminal_output_limit_comes_from_provider(peer, monkeypatch, provider_output_limit, shape, asynchronous):
     from ouroboros.loop_llm_call import classify_llm_exception
@@ -899,6 +911,9 @@ def test_wrapped_validator_terminal_output_limit_comes_from_provider(peer, monke
         status, body = _sealed_refusal(server.requests[-1][1], "serialized")
         if shape == "serialized-no-msg":
             body["message"] = body["message"].replace("'msg': 'Input should be a valid string', ", "")
+        if shape == "serialized-value-error":
+            body["message"] = body["message"].replace("'type': 'string_type'", "'type': 'value_error'").replace(
+                "'msg': 'Input should be a valid string'", "'msg': 'Value error, tool output rejected'")
         if provider_output_limit:
             body["detail"] = "max_tokens must not exceed 64."
         return httpx.Response(status, json=_wrap_validator_message(body, as_object=False))

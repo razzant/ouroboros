@@ -28,9 +28,11 @@ _UNSUPPORTED_HINT = re.compile(r"^invalid request:\s*['\"`]?(cache_control)['\"`
 def diagnostic_field_path(message: str) -> str:
     """Read the field of a leading diagnostic, including LiteLLM and serialized Pydantic errors."""
     if match := usage._PYDANTIC_LOC.match(message):
-        parts = [part.strip().strip("'\"") for part in match[1].split(",")]
-        if all(re.fullmatch(r"[a-z_]+|-?[0-9]{1,9}", part) for part in parts) and len(
-                re.findall(r"['\"]loc['\"]\s*:", message)) == 1:
+        parts = [part.strip().strip("'\"") for part in match["loc"].split(",")]
+        # A value error can quote input, but its location does not authorize a field repair.
+        if (match["kind"] in {"extra_forbidden", "string_type"}
+                and all(re.fullmatch(r"[a-z_]+|-?[0-9]{1,9}", part) for part in parts)
+                and len(re.findall(r"['\"]loc['\"]\s*:", message)) == 1):
             return ".".join(parts)
         return ""
     if found := _LITELLM_PATH.match(message) or _UNSUPPORTED_HINT.match(message) or _LEADING_FIELD.match(message):

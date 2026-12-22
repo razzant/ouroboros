@@ -1408,7 +1408,7 @@ def plan_next_wire_retry(
             return google
     if not isinstance(error, Mapping if body_error else BaseException):
         return None
-    evidence = read_wire_rejection(error)
+    evidence = read_wire_rejection(error, response_body=response_body)
     strict = prework_conflict or functools.cache(
         lambda: _ordinary_prework_conflict(error, evidence.status, envelope, response_body))
     overflow = _context_overflow_evidence(error)

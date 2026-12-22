@@ -22,7 +22,7 @@ from functools import cache, partial
 from typing import Any, Dict, Optional
 
 from ouroboros._usage_response import (
-    _plain, failed_chat_completion, provider_body_error, refusal_body_conflicts,
+    _PYDANTIC_LOC, _plain, failed_chat_completion, provider_body_error, refusal_body_conflicts,
     refusal_failure_payload, stamp_physical_timing,
 )
 from ouroboros.request_wire_contract import physical_candidate_sha256
@@ -135,7 +135,7 @@ def _plan_returned_wire_repair(client, response, candidate, sent, target):
     if not (error := client._provider_body_error(body)) or is_size_refusal(body):
         return None
     strict = cache(lambda: _retryable_body_error(client, body, response) is None)
-    return (client._retry_without_prompt_cache_parameter(sent, target, error, prework_conflict=strict)
+    return (client._retry_without_prompt_cache_parameter(sent, target, error, response_body=body, prework_conflict=strict)
             or plan_next_wire_retry(candidate, error=error, body_error=True, target=target, envelope=response,
                                     response_body=body, prework_conflict=strict))
 
@@ -181,7 +181,7 @@ class _RecoveryLadderMixin:
     def _retry_without_prompt_cache_parameter(
         payload: Dict[str, Any],
         target: Dict[str, Any],
-        error: BaseException | Dict[str, Any], *, prework_conflict=None,
+        error: BaseException | Dict[str, Any], *, response_body=None, prework_conflict=None,
     ) -> Optional[Dict[str, Any]]:
         """Remove a refused cache parameter from the last send; the remaining rungs read that copy."""
         from ouroboros.request_wire_recovery import (
@@ -214,7 +214,7 @@ class _RecoveryLadderMixin:
         if not param:
             return None
 
-        evidence = read_wire_rejection(error)
+        evidence = read_wire_rejection(error, response_body=response_body)
         text = evidence.message
         unknown = _unknown_field_path(text)
         allowed_paths = {param} if param == "prompt_cache_key" else {param, f"extra_body.{param}"}
@@ -476,14 +476,12 @@ class _RecoveryLadderMixin:
             code = 0
         if code in (408, 409, 425, 429, 500, 502, 503, 504, 522, 524, 529):
             return True
-        text = str(err.get("message") or "").lower()
-        return any(
-            marker in text
-            for marker in (
-                "rate limit", "too many requests", "overloaded", "temporarily",
-                "timeout", "timed out", "unavailable", "try again", "capacity",
-            )
-        )
+        message = str(err.get("message") or "")
+        if match := _PYDANTIC_LOC.match(message):
+            message = " ".join((match["msg"] or "").split())
+        text = message.lower()
+        return any(marker in text for marker in ("rate limit", "too many requests", "overloaded", "temporarily",
+                                                 "timeout", "timed out", "unavailable", "try again", "capacity"))
 
     def _reroute_kwargs_for_body_error(
         self,

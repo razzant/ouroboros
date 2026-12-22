@@ -201,13 +201,14 @@ def _refusal_text(source: Any, received: Any, body: Mapping, node: Mapping) -> s
     return ""
 
 
-def read_wire_rejection(error: Any) -> WireRejection:
+def read_wire_rejection(error: Any, *, response_body: Any = None) -> WireRejection:
     """Keep structured constraints through exception/body projection alike.
 
     Only a positive enum clause supplies alternatives: quotes elsewhere can name rejected values, and a negated
     clause neither states nor erases a list. A structured parameter, when present, owns binding. For an effort
     field every declaration of this attempt (each typed list, each positive clause, the bare statement) must be
-    one complete list of the same names, or the refusal reads as ``enum_unread``.
+    one complete list of the same names, or the refusal reads as ``enum_unread``. A returned envelope
+    supplies current denial codes without changing which error node owns the repair diagnostic.
     """
     from ouroboros._usage_response import provider_answer, provider_failure_payload, typed_values
 
@@ -285,7 +286,7 @@ def read_wire_rejection(error: Any) -> WireRejection:
                 allowed = _clause_values(message, clauses[0].end())[0]
     if declared and not allowed and (not param or param in EFFORT_FIELDS):
         enum_unread = True  # an empty, numeric or mixed list states no tier of the effort field it may bind
-    answer = provider_answer(received, exclude_attempt_history=True)
+    answer = provider_answer(received if response_body is None else response_body, exclude_attempt_history=True)
     current = typed_values(error, answer) if isinstance(error, BaseException) else answer.own_codes()
     return WireRejection(status, message, param, code, allowed, value_constraint,
                          str(rejected).lower() if rejected is not None else None, routing_step, numbers, typed_param,

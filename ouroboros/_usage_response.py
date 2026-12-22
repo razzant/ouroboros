@@ -909,8 +909,8 @@ _ANSWER_WALK_LIMIT = 400  # nodes and JSON scans of one answer: a parser bound, 
 _SSE_FRAME = re.compile(r"(?:^|\n)[ \t]*(?:(?:data|event|id|retry)[ \t]*:|:)[^\n]*")
 _CITATION_MARKER = re.compile(r"previous (?:response|diagnostic)\s*:", re.I)
 _PYDANTIC_LOC = re.compile(
-    r"^\[\{['\"]type['\"]:\s*['\"](?:extra_forbidden|string_type)['\"],\s*['\"]loc['\"]:\s*\(([^()]{1,200})\)"
-    r"""(?:,\s*['"]msg['"]:\s*(['"])(?P<msg>(?:\\.|[^\\])*?)\2)?""")
+    r"^\[\{['\"]type['\"]:\s*['\"](?P<kind>extra_forbidden|string_type|value_error)['\"],\s*['\"]loc['\"]:\s*\((?P<loc>[^()]{1,200})\)"
+    r"""(?:,\s*['"]msg['"]:\s*(?P<quote>['"])(?P<msg>(?:\\.|[^\\])*?)(?P=quote))?""")
 
 
 def _wire_envelope(prefix: str) -> bool:
@@ -1098,8 +1098,8 @@ def provider_answer(source: Any, *, exclude_attempt_history: bool = False,
             # A sibling can state another reason without changing the error's own code or fields.
             sibling = {k: payload[k] for k in (*_ANSWER_CODE_KEYS, "message", "detail")
                        if k in payload and (validator_echo or k == "detail" and isinstance(payload[k], str))}
-            if validator_echo and isinstance(meta := payload.get("metadata"), dict):
-                sibling["metadata"] = {k: meta[k] for k in _ANSWER_CODE_KEYS if k in meta}
+            if isinstance(meta := payload.get("metadata"), dict) and (typed := {k: meta[k] for k in _ANSWER_CODE_KEYS if k in meta}):
+                sibling["metadata"] = typed
             if sibling:
                 walk(sibling, "", False, states(sibling))
             top = top if isinstance(top, dict) and "code" in top else sibling

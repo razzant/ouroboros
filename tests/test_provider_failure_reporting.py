@@ -966,6 +966,26 @@ def test_an_http_200_error_body_is_a_refusal_under_the_status_its_code_names(tmp
     assert usage["_last_llm_provider_message"] == _RIVER_200["message"]
 
 
+@pytest.mark.parametrize("code,message,transient", [
+    pytest.param(400, "'msg': 'Value error, tool output rejected', ", False, id="echo-only"),
+    pytest.param(400, "", False, id="no-validator-message"),
+    pytest.param(400, "'msg': 'Upstream timed out', ", True, id="validator-message"),
+    pytest.param(429, "'msg': 'Value error, tool output rejected', ", True, id="numeric-status"),
+])
+def test_transient_body_error_uses_the_validator_message_not_its_input(monkeypatch, code, message, transient):
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_attempt import body_error_facts
+
+    error = {"code": code, "message": "[{'type': 'value_error', 'loc': ('body', 'messages', 3, 'content'), "
+             + message + "'input': 'Fixture text mentions timeout, try again.'}]"}
+    body = {"error": error}
+    client = LLMClient()
+    monkeypatch.setattr(client, "_reroute_same_model_kwargs", lambda *_a, **_kw: {"rerouted": True})
+    assert bool(client._reroute_kwargs_for_body_error(SimpleNamespace(model_dump=lambda: body), {}, {})) is transient
+    kind = "rate_limit" if code == 429 else "provider_transient" if transient else "provider_error"
+    assert body_error_facts(error, client._is_transient_body_error(error), body=body)["kind"] == kind
+
+
 def test_the_owner_line_quotes_the_sentence_that_carried_the_cause_with_its_speaker():
     """The stamp keeps the upstream's own sentence, not its gateway's wrapper, and names who said it; an answer
     that names no upstream is the provider's. An engine-typed refusal speaks through its typed fields only."""
