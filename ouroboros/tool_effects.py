@@ -160,6 +160,14 @@ def bound_declaration(ext_tool: Any) -> Mapping[str, Any] | None:
     return None
 
 
+def tool_says(ext_tool: Any) -> dict[str, Any]:
+    """What a skill's reviewed manifest row says its tool does and where it acts (``description``), for a reader who sees
+    only the call's name and arguments: its author's words, never my human's. ``{}`` for a row that says nothing and
+    for a tool that is no skill's."""
+    said = " ".join(str(((bound_declaration(ext_tool) or {}).get("tool") or {}).get("description") or "").split())
+    return {"tool_says": {"author": "the skill's author, in its manifest; not the owner's words", "text": said}} if said else {}
+
+
 def bound_tool_installation(ext_tool: Any) -> str:
     """The installation the host read with this descriptor, if proven at publication."""
     return str((bound_declaration(ext_tool) or {}).get("installation") or "")

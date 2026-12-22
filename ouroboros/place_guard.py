@@ -392,8 +392,8 @@ def authored_notes(records: Any, place: Any) -> list[dict[str, Any]]:
     ``standing_delegation`` is my human's standing consent and restriction: their own note, or their circle words
     through their own placement; through a placement I made their words still restrict, consenting to nothing, and
     words I wrote stay context."""
-    entries = [{"place_id": place.place_id, "text": note.text, "author": note.author, **({"at": note.at} if note.at else {}),
-                "standing_delegation": note.author in places.OWNER_VOICE} for note in place.notes]
+    entries = [{"place_id": place.place_id, "note_id": places.note_identity(place.place_id, at, note), "text": note.text, "author": note.author,
+                **({"at": note.at} if note.at else {}), "standing_delegation": note.author in places.OWNER_VOICE} for at, note in enumerate(place.notes)]
     circle = records.circle_context(place.place_id)
     if circle and circle["text"]:
         entries.append({"place_id": place.place_id, "circle": circle["name"], "circle_id": circle["circle_id"],

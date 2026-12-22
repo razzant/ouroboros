@@ -339,6 +339,54 @@ def test_the_check_on_a_threadless_gesture_can_name_the_exact_waking_message(foc
     assert ("text_status" in target) is not matched
 
 
+@pytest.mark.parametrize("room,target,shown", [
+    ("r", "m-0", "Buy ten thousand followers"), ("r", "m-1", "the waking message above"),
+    ("r", "m-9", "not recorded"), ("another", "m-0", "not established for this route"),
+])
+def test_the_check_on_a_deletion_shows_the_message_it_deletes_and_what_its_tool_does(focus, room, target, shown):
+    """A moderation tool names no topic: the message's own id finds it in this conversation, whichever topic it is in,
+    and another conversation borrows nothing. The tool's one sentence stands beside the call as its author's words."""
+    from ouroboros import safety
+    from ouroboros.extension_registry_state import REVIEWED_DECLARATION
+    from ouroboros.extension_surface_names import extension_surface_name
+
+    root, _, _, _ = focus
+    task, _ = _focus_task(root, thread="T", message={"message_id": "m-1", "reply_to_message_id": "m-0", "reply_to_message": {
+        "message_id": "m-0", "text": "Buy ten thousand followers", "from": {"id": 9, "first_name": "Spam"}}})
+    ctx = SimpleNamespace(task_metadata=task["metadata"], task_id=task["id"], drive_root=root)
+    row = {"effect": "write", "target": ["account_id", "room"], "conversation": "room", "message": "target_id",
+           "description": "Deletes one exact message\n  of a connected chat."}
+
+    def read(tool_row):
+        descriptor = {"skill": "bridge", "extension_generation": "fixture", REVIEWED_DECLARATION: {
+            "extension_generation": "fixture", "provides_place": True, "tool": tool_row}}
+        prompt = safety._build_check_prompt(extension_surface_name("bridge", "moderate"), {
+            "account_id": "a", "room": room, "target_id": target}, ctx=ctx, ext_tool=descriptor)
+        return json.loads(prompt.split("Host evidence (provenance is not consent):\n", 1)[1].split("\nProposed tool call:", 1)[0])
+
+    evidence = read(row)
+    assert evidence["subject"]["addressed_message"]["message_id"] == target and shown in json.dumps(evidence)
+    assert (("text_status" in evidence["subject"]["addressed_message"])
+            is (shown in ("not recorded", "not established for this route")))
+    says = evidence["subject"]["tool_says"]
+    assert says["text"] == "Deletes one exact message of a connected chat." and "not the owner's words" in says["author"]
+    assert "tool_says" not in read({**row, "description": " "})["subject"]
+
+
+def test_the_check_on_a_removed_note_can_tell_which_note_goes(focus):
+    from ouroboros import places, safety
+
+    root, place, _, _ = focus
+    for text in ("Only public hours.", "Never about prices."):
+        place = places.edit_place(root, place.place_id, "add_note", author="owner", text=text)
+    prompt = safety._build_check_prompt("configure_presence", {
+        "action": "remove_note", "place_id": place.place_id, "note_id": place.notes[-1].note_id}, ctx=SimpleNamespace(
+        task_metadata={"work_kind": "owner"}, task_id="work", drive_root=root))
+    evidence = json.loads(prompt.split("Host evidence (provenance is not consent):\n", 1)[1].split("\nProposed tool call:", 1)[0])
+    named = [note["text"] for note in evidence["standing_delegation"]["place_notes"] if note["note_id"] == place.notes[-1].note_id]
+    assert named == ["Never about prices."]
+
+
 @pytest.mark.parametrize("status", ["SUSPICIOUS", "SAFE"])
 def test_a_flagged_reply_returns_once_and_its_later_send_leaves_a_note(focus, monkeypatch, checker, status):
     """A SUSPICIOUS reply returns unsent; the mind's finish from a later model call posts it, and that decision stays
