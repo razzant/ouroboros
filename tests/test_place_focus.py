@@ -675,6 +675,25 @@ def test_the_carrier_asks_the_total_budget_again_before_its_start(focus, monkeyp
         assert answer.status_code == 503 and json.loads(answer.body)["disposition"] == "retry"
 
 
+def test_a_built_turn_keeps_when_its_message_was_recorded(focus):
+    """The person's clock of its rounds (``context_runtime_facts._person_clock``) needs how long the message was on its
+    way: the captured row's own time, never the run's start."""
+    from ouroboros.presence_runner import PresenceTurnGate, _live_task_rows, run_presence_turn
+    from ouroboros.task_results import load_task_result
+    root, _place, admission, event = focus
+    captured = capture_presence_event(admission, event, drive_root=root)
+    [row] = _live_task_rows(root, captured["id"], event.conversation_key)
+
+    class Agent:
+        def handle_task(self, _task):
+            raise RuntimeError("the built turn is enough")
+
+    with pytest.raises(RuntimeError, match="is enough"):
+        run_presence_turn(admission=admission, event=event, repo_dir=root, drive_root=root,
+                          agent_factory=lambda **_kwargs: Agent(), gate=PresenceTurnGate(2, state_root=root / "state"))
+    assert load_task_result(root, captured["id"])["metadata"]["presence"]["recorded_at"] == row["ts"]
+
+
 @pytest.mark.usefixtures("lone_host_world")  # its Host serves alone over the focus root
 def test_off_retry_keeps_unknown_attempt_custody(focus, monkeypatch):
     from starlette.testclient import TestClient

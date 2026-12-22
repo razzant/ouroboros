@@ -388,6 +388,7 @@ def test_an_owner_turn_names_its_own_wait_so_far_and_a_wake_has_none(monkeypatch
         owner.execution.advance("started")
         fact = round_clock_fact(SimpleNamespace(task_id="owner-turn", task_metadata={}), now=T + 600)
         segment = fact.split("no execution limit; ", 1)[1]
+        assert "; my human wrote 10.3 min ago (2026-10-13T00:59:40Z); no execution limit; " in fact and "wall" not in fact
         assert segment.startswith(f"my human's message accepted at {accepted}; this request ")
         assert " s later; slowest phase so far " in segment and "went out" not in segment
         assert float(segment.split("this request ")[1].split(" s later")[0]) >= 20.0
@@ -406,6 +407,62 @@ def test_an_owner_turn_names_its_own_wait_so_far_and_a_wake_has_none(monkeypatch
         assert "my human" not in round_clock_fact(SimpleNamespace(task_id="pooled", task_metadata={}), now=T)
     finally:
         registry.clear()
+
+
+_WROTE, _REACHED = _iso(T - 3660), _iso(T - 2286)  # written 61 minutes before T, recorded here 22.9 minutes later
+_ROOM = "slack:T1:C1:0"
+
+
+def _place_ctx(*calls, message=None, **metadata):
+    message = {"sent_at": _WROTE} if message is None else message
+    return SimpleNamespace(task_id="place-turn", task_started_at=T - 2220, _place_message_calls=list(calls), task_metadata={
+        "presence_event_identity": "id", "focus": {"actor": {"display_name": "Nina"}},
+        "presence": {"recorded_at": _REACHED, "event": {"conversation_key": _ROOM, "message": message,
+                                                        "actor": {"display_name": "Nina K."}}}, **metadata})
+
+
+def test_a_turn_that_answers_a_person_counts_from_their_message_and_names_my_own_words_there():
+    """17 December: Nina had waited 61 minutes while the line said 37, my own working time. The date and the way are
+    said once per baseline; later rounds keep the wait and whether I already wrote there."""
+    said: dict = {}
+    first = round_clock_fact(_place_ctx(), now=T, carried={}, delta_state=said)
+    assert first.split("; ") == [
+        "time sampled 2026-10-13T01:00:00Z",
+        "Nina wrote 61.0 min ago (2026-10-12T23:59:00Z", "it reached me 22.9 min after that)", "this turn has not written here yet",
+        "no execution limit"]
+    call = {"tool": "slack_send", "at": _iso(T - 240), "conversation_keys": [_ROOM], "text": "On it."}
+    elsewhere = {**call, "at": _iso(T - 60), "conversation_keys": ["slack:T1:C2:0"]}
+    gesture = {**call, "at": _iso(T - 30), "gesture": True}
+    later = round_clock_fact(_place_ctx(call, elsewhere, gesture), now=T, carried=said, delta_state=dict(said))
+    assert later == "time sampled 2026-10-13T01:00:00Z; Nina wrote 61.0 min ago; this turn's last message call here was 4.0 min ago"
+    returned = _place_ctx()
+    returned.task_attempt = 2  # its cut attempt may have sent a letter no save kept: the rows say so, never this line
+    assert "written here" not in round_clock_fact(returned, now=T)
+
+
+@pytest.mark.parametrize("sent_at", [None, "yesterday"], ids=["no_send_time", "unreadable_send_time"])
+def test_an_unknown_send_time_is_said(sent_at):
+    assert ("; Nina's message reached me 38.1 min ago (2026-10-13T00:21:54Z; when it was written is unknown); "
+            in round_clock_fact(_place_ctx(message={"sent_at": sent_at}), now=T))
+
+
+@pytest.mark.parametrize("who, message", [
+    ({"display_name": "ci", "is_bot": True}, {"sent_at": _WROTE}), ({"display_name": "agent", "origin": "machine"}, {"sent_at": _WROTE}),
+    ({"display_name": "Nina"}, {"sent_at": _WROTE, "non_text": [{"kind": "state_change", "description": "edited"}]}),
+], ids=["a_bot", "a_program", "a_change"])
+def test_what_no_person_waits_for_keeps_my_own_clock(who, message):
+    from ouroboros.dialogue_provenance import MACHINE_ORIGIN
+
+    who = {**who, **({"origin": MACHINE_ORIGIN} if "origin" in who else {})}
+    assert "; wall 37.0 min since start " in round_clock_fact(_place_ctx(message=message, focus={"actor": who}), now=T)
+
+
+def test_working_time_stays_beside_a_limit_and_other_works_keep_their_own_clock():
+    limited = round_clock_fact(_place_ctx(execution_timeout_sec=3600), now=T)
+    assert "Nina wrote 61.0 min ago" in limited and "execution 37.0 min" in limited and "wall" not in limited
+    inherited = _place_ctx()
+    del inherited.task_metadata["presence_event_identity"]  # promoted or scheduled work: the event is its history
+    assert "wall 37.0 min since start" in round_clock_fact(inherited, now=T) and "Nina" not in round_clock_fact(inherited, now=T)
 
 
 # ---- the subscription census part (C09; C07 consensus C1) ------------------------------------------------------------

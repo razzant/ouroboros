@@ -1340,6 +1340,8 @@ def run_presence_turn(
             retained_manifest=next((resolve_attachment_manifest(drive_root, task_id, r) for r in prior_rows
                                     if r.get("direction") == "in"), None),
         )
+        if arrived := next((str(row.get("ts") or "") for row in prior_rows if row.get("direction") == "in"), ""):
+            task["metadata"]["presence"]["recorded_at"] = arrived  # when this message reached me, for my round clock
         if request_waits is not None:
             task["metadata"]["presence_request_waits"] = bool(request_waits)
         if live_turn is not None:
