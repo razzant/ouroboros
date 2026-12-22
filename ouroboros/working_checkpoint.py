@@ -1,7 +1,7 @@
 """One rolling working checkpoint per task attempt (#1563, consolidated #1543).
 
-The loop saves the same cognition as an owner wait at five boundaries. ``ready`` repeats only
-when the signature (including round) changes. If ``pre_effect`` cannot save, it visibly holds the tool batch
+The loop saves the same cognition as an owner wait at five boundaries. Ordinary ``ready`` saves skip
+unchanged signatures; reservations never skip. If ``pre_effect`` cannot save, it visibly holds the tool batch
 with a typed reason interruptible by Stop, Panic or deadline. ``post_batch`` records completed
 results or a continuing no-tool round. ``candidate`` precedes review or delivery. An exact
 Resume writes ``resumed`` with the budget tail before it consumes its grant.
@@ -94,7 +94,7 @@ def _signature(limit_ctx: Any) -> tuple:
             len(limit_ctx.owner_msg_seen or ()), getattr(getattr(ctx, "_delivery_candidate", None), "revision", None), recovery)
 
 
-def save_round(limit_ctx: Any, boundary: str) -> bool:
+def save_round(limit_ctx: Any, boundary: str, *, force: bool = False, **projection: Any) -> bool:
     """Replace this attempt's checkpoint; return False for an unchanged ``ready``
     state or no durable root. Write failures propagate to the caller."""
     if boundary not in BOUNDARIES:
@@ -106,9 +106,9 @@ def save_round(limit_ctx: Any, boundary: str) -> bool:
         if getattr(ctx, "_working_checkpoint_seq", 0):
             raise FileNotFoundError(f"Working checkpoint root unavailable: {root}")
         return False  # no durable root was available and this attempt has never saved
-    if boundary == "ready" and getattr(ctx, "_working_checkpoint_signature", None) == _signature(limit_ctx):
+    if not force and boundary == "ready" and getattr(ctx, "_working_checkpoint_signature", None) == _signature(limit_ctx):
         return False
-    _write(ctx, limit_ctx, boundary)
+    _write(ctx, limit_ctx, boundary, **projection)
     return True
 
 
@@ -139,26 +139,23 @@ def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
     started = time.perf_counter()
     usage = limit_ctx.accumulated_usage
     seq = int(getattr(ctx, "_working_checkpoint_seq", 0) or 0) + 1
-    state = continuation_state(
-        ctx, limit_ctx.messages, limit_ctx.llm_trace if isinstance(limit_ctx.llm_trace, dict) else {},
-        {key: value for key, value in usage.items() if key not in _TRANSIENT_USAGE},
-        int(limit_ctx.round_idx), list(limit_ctx.tool_schemas or []), set(limit_ctx.owner_msg_seen or ()))
-    if model_call is not None:  # a provisional alternative can checkpoint before route adoption
-        from ouroboros.lead_fact import fallback_cause, fallback_trial_choice
+    view, rows, schemas = ctx, limit_ctx.messages, limit_ctx.tool_schemas
+    trace = limit_ctx.llm_trace if isinstance(limit_ctx.llm_trace, dict) else {}
+    carried = {key: value for key, value in usage.items() if key not in _TRANSIENT_USAGE}
+    spare = getattr(limit_ctx, "return_source", None)
+    if spare and (usage.get("_return_claim") or getattr(model_call, "fallback_source", None)):
+        view, rows, trace, schemas = spare.checkpoint(ctx, trace, carried)
+    state = continuation_state(view, rows, trace, carried, int(limit_ctx.round_idx), list(schemas or []),
+                               set(limit_ctx.owner_msg_seen or ()))
+    if model_call is not None and not spare:
+        from ouroboros.lead_fact import checkpoint_projection
 
-        state["messages"] = list(model_call.messages)  # retain dated selection facts, not the mutable fit handle
-        state["tool_schemas"] = list(model_call.tool_schemas or [])
-        role = model_call.model_role or state["context_model_role"]
-        state["route"].update(active_model=model_call.active_model, active_model_override=model_call.active_model,
-                              active_use_local=model_call.active_use_local, active_use_local_override=model_call.active_use_local,
-                              active_context_mode=model_call.active_context_mode, active_role_override=role)
-        state["context_model_role"] = role
-        if (primary := getattr(model_call, "fallback_is_primary", None)) is not None:
-            state["route"].update(route_choice=fallback_trial_choice(ctx, model_call), _route_facts_pending="",
-                                  _lead_role=role, _lead_cause=fallback_cause(model_call.fallback_entry_failure or {}),
-                                  _lead_return_from=None, _lead_episode=None)
-            if not primary:
-                state["route"]["route_wait_on_primary"] = False
+        checkpoint_projection(state, ctx, model_call)
+    # A ready point can outlive a dispatch on the spare. Reserve that round in the saved
+    # choice only; a primary claim replaces this snapshot and has its own release proof.
+    choice = state["route"].get("route_choice") or {}
+    if boundary == "ready" and not usage.get("_return_claim") and (pending := choice.get("overload_return")):
+        state["route"]["route_choice"] = {**choice, "overload_return": {**pending, "spare_round": state["round_idx"]}}
     if resumed_from is not None:  # before rebind on either Resume boundary; the plan is still the new worker's
         from ouroboros.context_fit import carried_start
 
@@ -241,7 +238,7 @@ def model_call_scope(limit_ctx: Any):
 
 
 def save_model_call(*, model_call: Any = None, trial_only: bool = False, require_scope: bool = False) -> None:
-    """Persist usage regardless of ready's cognition signature; hold on write failure. Until an accepted-response checkpoint
+    """Persist usage; overload returns use bounded writes, others hold on failure. Until an accepted-response checkpoint
     replaces it the dispatch is unconfirmed. ``trial_only`` writes only for a checkpoint trial; ``require_scope`` needs a loop writer."""
     from ouroboros.budget_pause import _hold_until
 
@@ -249,6 +246,9 @@ def save_model_call(*, model_call: Any = None, trial_only: bool = False, require
     if require_scope and limit is None:
         raise RuntimeError("legacy Resume has no working checkpoint scope")
     if limit is not None and (not trial_only or getattr(limit.tools._ctx, "_working_checkpoint_trial", False)):
+        if (getattr(limit.tools._ctx, "route_choice", None) or {}).get("overload_trial"):
+            from ouroboros.primary_route_observation import save_return_point
+            return save_return_point(limit, model_call=model_call)
         _hold_until(limit.tools._ctx, limit.accumulated_usage, HOLD_UNWRITABLE,
                     lambda: _write(limit.tools._ctx, limit, "ready", model_call=model_call), rail="working_checkpoint")
 

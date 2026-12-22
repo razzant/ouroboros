@@ -328,6 +328,8 @@ def _format_ref(ref: dict) -> str:
 
 
 def _unfinished_cause(finish: str) -> str:
+    if finish == "incomplete":
+        return "with an incomplete provider result"
     return (f"at its output limit (finish_reason={finish})" if finish.strip().lower() in OUTPUT_LIMIT_FINISH_REASONS
             else f"with a tool-call finish (finish_reason={finish}) but no typed tool call")
 
@@ -510,6 +512,15 @@ def fallback_untried(usage: dict, target: Any) -> bool:
     return not record or list(target) not in record["tried"]
 
 
+def _check_return_choice(call):
+    """The primary and each alternative yield to the same durable work choice, including during fit."""
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+    from ouroboros.owner_model import pending_choice
+
+    if pending_choice(call.tools._ctx):
+        raise PhysicalDispatchInterrupted("owner_model")
+
+
 class _StepAttempts:
     """One step's physical attempts (``transport_custody.track_physical_attempts``), called before each dispatch.
 
@@ -531,7 +542,11 @@ class _StepAttempts:
             self.record["tried"].append(self.target)
         self.attempt, self.ended = reservation.attempt_id, ""
         self.record.update(pending=self.step, attempt_id=reservation.attempt_id)
+        if self.record.get("return_walk"):
+            self.record.update(ledger_root=str(reservation.drive_root), task_id=self.ctx.task_id, prior_send=self.sent)
         _save(self.ctx)  # every send of this step is saved pending before dispatch, replacements included
+        if self.record.get("return_walk"):
+            _check_return_choice(self.ctx)  # the save may itself have waited; a release refunds this claim
 
     def attempt_ended(self, capture: Any, error: Any) -> None:
         if capture.attempt_id == self.attempt and attempt_end_known(capture, error):
@@ -565,6 +580,8 @@ def _invoke(ctx: Any, send: Any, step: str, key: str = KEY) -> Any:
     """Track this step's physical attempts, so an unstarted Pause/budget wait spends nothing."""
     usage, record = ctx.accumulated_usage, ctx.accumulated_usage[key]
     prior_stage, target = record["stage"], binding(ctx)
+    if record.get("return_walk") and target in record["tried"]:
+        return None, None, ctx.active_context_mode  # Settings moved after candidate selection
     attempts = _StepAttempts(ctx, record, step, target)
     def refund_unsent():
         if attempts.attempt and attempts.ended == "released":
@@ -600,9 +617,117 @@ def _invoke(ctx: Any, send: Any, step: str, key: str = KEY) -> Any:
     return result
 
 
+def return_cut(finish, later, msg):
+    """Claudexor maps even a missing reason on an incomplete operation to this typed finish."""
+    return "incomplete" if finish == "incomplete" else reply_cut(finish, later, msg)
+
+
+def _return_cut(owner, msg):
+    facts = getattr(owner, "_round_response_facts", None) or {}
+    return return_cut(_finish(owner), facts.get("later_output_limit"), msg)
+
+
+def fallback_answer(owner, msg, receipt):
+    """An adopted cut provides a binding for the exclusion, not permission to return yet."""
+    if not receipt or (msg is not None and not _return_cut(owner, msg) and not _intermediate(owner, msg)):
+        return receipt
+    return {**receipt, "awaiting_answer": True}
+
+
+def returning(ctx):
+    """Share the admission policy with the response writer, even for an unsent primary trial's alternatives."""
+    return (getattr(ctx.tools._ctx, "route_choice", None) or {}).get("overload_trial")
+
+
+def _overload_origin(ctx):
+    """Only the handover, not later ordinary work on the established spare."""
+    from ouroboros.primary_route_observation import primary_overload
+
+    owner = ctx.tools._ctx
+    pending = (getattr(owner, "route_choice", None) or {}).get("overload_return")
+    if pending and (pending.get("awaiting_answer") or getattr(ctx, "fallback_is_primary", None) is False):
+        return pending["primary"]
+    return primary_overload(owner, getattr(ctx, "fallback_entry_failure", None) or {})
+
+
+def return_context(ctx):
+    """Freeze this request's admission before dispatch. Later settings govern future returns only."""
+    from ouroboros.primary_route_observation import _overload_enabled
+
+    owner = ctx.tools._ctx
+    ctx.overload_origin = _overload_origin(ctx)
+    ctx.whole_reply_required = bool(returning(ctx) or ctx.overload_origin
+                                    or (ctx.accumulated_usage.get(KEY) or {}).get("overload_recovery"))
+    entry = getattr(ctx, "fallback_entry_failure", None) or {}
+    choice = getattr(owner, "route_choice", None) or {}
+    # Recovery on an adopted spare no longer carries its entry failure. Reject
+    # non-limit incomplete replies there too, without suppressing length progress.
+    recovering_spare = choice.get("source") == "fallback" and any(ctx.accumulated_usage.get(k) for k in RECORD_KEYS)
+    if (ctx.whole_reply_required or choice.get("overload_return")
+            or ((entry.get("overload_role") or recovering_spare) and _overload_enabled(owner))):
+        return ctx
+    return None
+
+
+def trial_result(ctx, result):
+    """No cut tool batch or prose transfers authorship during a return, including the walk if refused."""
+    msg, cost = result
+    choice = getattr(ctx.tools._ctx, "route_choice", None) or {}
+    # The response writer's rejection must precede route acceptance and tool admission,
+    # including when the preceding overload has no date and cannot arm a return.
+    facts = getattr(ctx.tools._ctx, "_round_response_facts", None) or {}
+    if not returning(ctx) and not facts.get("rejected_return_cut"):
+        pending = choice.get("overload_return") or {}
+        if (pending.get("awaiting_answer") and getattr(ctx, "fallback_is_primary", None) is None
+                and msg and not _return_cut(ctx.tools._ctx, msg) and not _intermediate(ctx.tools._ctx, msg)):
+            from ouroboros.primary_route_observation import _request_binding
+
+            if _request_binding(ctx.accumulated_usage.get("_last_llm_call_meta") or {}) == pending["spare"]:
+                pending.pop("awaiting_answer")
+        return result
+    if not msg or not (finish := _return_cut(ctx.tools._ctx, msg)):
+        return result
+    usage = ctx.accumulated_usage
+    row = usage.get("_last_llm_call_meta") or {}
+    row.update(failure_code="provider_incomplete_response", error="The provider ended the reply unfinished.", reply_returned=True)
+    calls = [call["id"] for call in _whole_calls(msg)] if msg.get("tool_calls") else []
+    usage.update(_last_llm_error_kind=KIND, _last_llm_failure=row, _last_llm_output_exhausted={
+        "trial_cut": _unfinished_cause(finish), "not_started": calls, "raw_reply": row.get("response_ref")})
+    return None, cost
+
+
+def save_return_walk(ctx):
+    """A settled trial owes the same bounded walk as a cut. Keep its actual cause, not a synthetic output error."""
+    usage = ctx.accumulated_usage
+    trial = ctx.tools._ctx.route_choice["overload_trial"]
+    if ready_for_fallback(usage):
+        _loop()._append_or_merge_user_message(ctx.messages, _loop()._output_exhausted_notice(usage[KEY]["first"]))
+    else:
+        usage[KEY] = {"stage": "fallback", "tried": [trial["primary"]], "owner_revision": _owner_revision(ctx)}
+    usage.pop("_return_claim", None)
+    trial["spent"] = True
+    usage[KEY]["return_walk"] = usage.get("_last_llm_error_kind") or "provider_unavailable"
+    _save(ctx)
+
+
 def call(ctx: Any, ordinary_call: Any) -> tuple:
     """Wrap the ordinary call; preserve transport, unknown and control ownership."""
     usage = ctx.accumulated_usage
+    recovery = usage.get(KEY) or {}
+    if recovery.get("return_walk") and recovery.get("pending") and recovery.get("ledger_root"):
+        from ouroboros.transport_custody import reservation_released
+
+        # A control can land during the write-ahead save. Only the exact release refunds that step.
+        if reservation_released(recovery, recovery["task_id"]):
+            recovery.pop("pending")
+            if not recovery["prior_send"]:
+                recovery["tried"].pop()
+    if recovery.get("return_walk") and not recovery.get("pending"):
+        # A model act replaces the choice; newer words update the owed walk, including the candidate's claim.
+        if (getattr(ctx.tools._ctx, "route_choice", None) or {}).get("overload_trial"):
+            recovery["owner_revision"] = _owner_revision(ctx)
+        else:
+            usage.pop(KEY)
     for key in RECORD_KEYS:  # new owner words end an episode; never a claimed send's unconfirmed outcome
         if (stale := usage.get(key)) and not stale.get("pending") and stale["owner_revision"] < _owner_revision(ctx):
             usage.pop(key)
@@ -610,6 +735,12 @@ def call(ctx: Any, ordinary_call: Any) -> tuple:
     interrupted = (pending := _pending(usage)) and usage[pending].get("attempt_id") != returned_here
     if interrupted:
         usage[pending].update(stage="exhausted", interrupted=True)
+        if recovery.get("return_walk") and pending == KEY:
+            # Keep the no-walk reason below, but report the outstanding alternative,
+            # not the earlier primary refusal, at the provider terminal.
+            from ouroboros.primary_route_observation import note_unconfirmed_claim
+
+            note_unconfirmed_claim(usage, recovery["attempt_id"], recovery["tried"][-1][0])
     if interrupted or _cut_ended(usage):
         usage["_last_llm_error_kind"] = "output_recovery_interrupted"
         return None, None, ctx.active_context_mode
@@ -618,7 +749,7 @@ def call(ctx: Any, ordinary_call: Any) -> tuple:
     if record and record["stage"] == "smaller" and not fallback:
         return _send_smaller(ctx, None)
     if record and record["stage"] != "informed" and not fallback:
-        usage["_last_llm_error_kind"] = KIND
+        usage["_last_llm_error_kind"] = record.get("return_walk", KIND)
         return None, None, ctx.active_context_mode
     claimed = KEY if record else UNFINISHED_KEY if UNFINISHED_KEY in usage else ""  # an owed informed turn
     msg, cost, mode = (_invoke(ctx, lambda: ordinary_call(ctx), "fallback" if fallback else "informed", claimed)
@@ -632,13 +763,27 @@ def call(ctx: Any, ordinary_call: Any) -> tuple:
         return msg, cost, mode
     if record is None:
         first_call = usage.get("_last_llm_failure") or {}
-        usage[KEY] = {"stage": "informed", "owner_revision": _owner_revision(ctx),
-                      "tried": [binding(ctx)], "first": dict(usage.get("_last_llm_output_exhausted") or {}),
+        # A dated return cannot spend another generation on the primary: the informed call goes to an alternative.
+        trial = ctx.tools._ctx.route_choice["overload_trial"] if getattr(ctx, "overload_trial", False) else None
+        stage = "fallback" if trial else "informed"
+        usage[KEY] = {"stage": stage, "owner_revision": _owner_revision(ctx),
+                      "tried": [trial["primary"] if trial else binding(ctx)], "first": dict(usage.get("_last_llm_output_exhausted") or {}),
                       "first_call": {name: first_call.get(name) for name in ("llm_call_id", "physical_attempt_id")}}
-        _loop()._append_or_merge_user_message(ctx.messages, _loop()._output_exhausted_notice(usage[KEY]["first"]))
-        _save_step(ctx)  # facts and allowance are one saved transition
+        if not trial and ((overloaded := getattr(ctx, "overload_origin", None)) or usage[KEY]["first"].get("trial_cut")):
+            # Remember the origin, not the shape of the first reply. Even an
+            # empty length cut can start recovery after an undated overload.
+            usage[KEY]["overload_recovery"] = True
+            if overloaded:
+                usage[KEY]["tried"].append(overloaded)
+        if stage != "fallback":  # a return saves the answering spare's projection in save_return_walk
+            _loop()._append_or_merge_user_message(ctx.messages, _loop()._output_exhausted_notice(usage[KEY]["first"]))
+            _save_step(ctx)
         return msg, cost, mode
-    if fallback:
+    if (usage.get("_last_llm_output_exhausted") or {}).get("trial_cut"):
+        record["overload_recovery"] = True  # a non-limit rejection can follow ordinary empty length recovery
+    if fallback or record.get("overload_recovery"):
+        # Another rejected reply is not evidence that a smaller input would help.
+        record["stage"] = "fallback"
         _save_step(ctx)
         return msg, cost, mode
     return _smaller_request(ctx, cost)
@@ -657,14 +802,23 @@ def trial_left(*, adopted: bool = False, answered: bool = False) -> None:
 def trial_call(call: Any, leave: Any) -> tuple:
     """A route's call in the walk. A trial that raises (Stop, Pause, a deadline, any failure) is nobody's route:
     ``leave`` returns the work to its acting view first, and the exception that ended the trial goes on unchanged."""
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+    from ouroboros.model_wait import propagate_model_control
+    from ouroboros.transport_custody import round_provider_outcome_unknown
+
     try:
-        return _loop()._call_round_model(call)
-    except Exception:
+        result = _loop()._call_round_model(call)
+        if result[0] is None and returning(call) and not round_provider_outcome_unknown(call.accumulated_usage):
+            _check_return_choice(call)
+        return result
+    except Exception as exc:
         if getattr(call, "fallback_is_primary", None) is not None:
             try:
                 leave()
             except Exception:
                 logging.getLogger(__name__).warning("A trial's return to the acting view was not saved", exc_info=True)
+        if isinstance(exc, PhysicalDispatchInterrupted) and (returning(call) or exc.control_reason == "owner_model"):
+            propagate_model_control(exc, role=call.model_role)
         raise
 
 
@@ -751,6 +905,11 @@ def finish(ctx: Any, *, reason: str = REASON, key: str = "") -> tuple:
               f"Work is incomplete: the provider again ended the reply {_unfinished_cause(record['finishes'][-1])} "
               "after one informed turn; the replies stay as written and no extra generation summarized the failure."
               if key == UNFINISHED_KEY else
+              "Work is incomplete: the return to the primary did not produce an accepted answer and the work "
+              "ended before an alternative answered. No extra generation summarized the failure."
+              if record.get("return_walk") else
+              "Work is incomplete: the fallback reply was not accepted and recovery produced no answer."
+              if record.get("overload_recovery") else
               "Work is incomplete: the model returned empty length-limited replies and the permitted "
               "recovery steps did not produce an answer. No extra generation was made to summarize the failure.")
     notice += " Saved work remains available; choose whether and how to continue."

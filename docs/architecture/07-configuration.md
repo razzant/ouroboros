@@ -116,6 +116,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_UI_TRANSLATION_TIMEOUT_SEC | 120 | Translation batch ceiling, slot wait + call (`ui_translation.py`) |
 | OUROBOROS_UI_LANGUAGE | "" | BCP-47 UI language (`""` = not chosen; live; `POST /api/ui/i18n/language` only, `ENDPOINT_WRITTEN_SETTINGS`; §3) |
 | OUROBOROS_FALLBACK_ATTEMPTS_PER_MODEL | 1 | Attempts per model in fallback walk |
+| OUROBOROS_RETURN_AFTER_OVERLOAD | False | For new tasks, set `"OUROBOROS_RETURN_AFTER_OVERLOAD": true` in the data root's `settings.json` while stopped, then start the app. A saved value (including `false`) takes precedence over the launch environment; no UI toggle. One primary trial after its typed overload delay (§6.2). |
 | OUROBOROS_MODEL_DEEP_SELF_REVIEW | (migrated) | Deep-review helper row in `OUROBOROS_SUBAGENTS`, no Reviewer mark (§6) |
 | OUROBOROS_MAX_WORKERS | "" | Acting-project cap (blank: memory admits) |
 | OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT | "" | Acting-child cap per root (`runtime_limits.py`) |

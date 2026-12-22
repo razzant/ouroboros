@@ -828,6 +828,8 @@ def _record_llm_call_error(
                                  _last_llm_error_kind=classification.kind, _last_llm_retry_same_request=will_retry, _last_llm_attempt_custody=custody_fields.get("attempt_custody_state", ""))
     from ouroboros.failure_classification import stamp_failure_classification_fields
     stamp_failure_classification_fields(error, classification, failure, ctx.accumulated_usage)
+    if role := getattr(error, "overload_role", None):
+        failure["overload_role"] = role
     if classification.reset_at:  # a disclosed fact for the terminal hint, never a retry schedule
         ctx.accumulated_usage["_last_llm_reset_at"] = classification.reset_at
     else:
@@ -1038,6 +1040,7 @@ def _prepare_main_messages(
     local_consideration: bool = False,
     round_idx: int | None = None,
     fresh_attempt: bool = False,
+    provisional_return: bool = False,
 ) -> List[Dict[str, Any]]:
     from ouroboros import vision_routing
 
@@ -1058,7 +1061,7 @@ def _prepare_main_messages(
                 model=model, llm=llm, accumulated_usage=accumulated_usage,
                 drive_root=drive_root, task_id=task_id, event_queue=event_queue,
                 use_local=use_local, task_attempt=task_attempt, deadline_ts=deadline_ts,
-                model_role=model_role, model_account_override=model_account_override, cached_captions_only=cached_only,
+                model_role=model_role, model_account_override=model_account_override, cached_captions_only=cached_only or provisional_return,
             ),
         )
     except Exception as error:  # a failed projection never falls back to the canonical pixels
@@ -1141,6 +1144,18 @@ def _take_response_facts(usage: Dict[str, Any], msg: Dict[str, Any], accumulated
     if receipts:
         accumulated_usage[CUSTOM_RECEIPTS_USAGE_KEY] = receipts
     return usage.pop(LATER_OUTPUT_LIMIT_USAGE_KEY, "")
+
+
+def _rejected_return_cut(call, usage, msg, later_output_limit) -> bool:
+    """Stamp this response before persistence, independently of any later model choice."""
+    from ouroboros.loop_output_exhaustion import return_cut
+
+    finish = response_finish_reason(usage, msg)[1]
+    # A provider terminal can reject visible prose without a finish label. The
+    # existing usability decision leaves ordinary output-limit recovery intact.
+    if usage_reply_usability(usage, msg) == "unusable":
+        return True
+    return bool(return_cut(finish, later_output_limit, msg)) if call.whole_reply_required else finish == "incomplete"
 
 
 def _own_capture(capture: Any, prior_attempt_id: Optional[str]) -> Any:
@@ -1254,15 +1269,26 @@ def _init_call_round_usage(accumulated_usage: Dict[str, Any], round_idx: int) ->
     return execution_id, round_id
 
 
+def _repeat_blocked(usage, round_id):
+    """Keep the unknown-outcome and repeat records only for the round that owns them."""
+    restored = legacy_transport_round(usage)
+    if restored is None or restored.get("round_id") != round_id:
+        usage.pop(RESTORED_UNKNOWN_ROUND_KEY, None)
+    if timeout_repeat_blocked(usage):
+        return True
+    record = usage.get(TIMEOUT_REPEAT_KEY)
+    if record and not record.get("state") and record.get("round_id") != round_id:
+        usage.pop(TIMEOUT_REPEAT_KEY, None)
+    return False
+
+
 def call_llm_with_retry(
     llm: LLMClient, messages: List[Dict[str, Any]], model: str,
     tools: Optional[List[Dict[str, Any]]], effort: str, max_retries: int,
     drive_logs: pathlib.Path, task_id: str, round_idx: int, event_queue: Optional[queue.Queue],
     accumulated_usage: Dict[str, Any], task_type: str = "", use_local: bool = False,
-    deadline_ts: Optional[float] = None,
-    attempt_cap: Optional[int] = None,
-    allow_server_web_search: bool = False,
-    physical_context: Optional[PhysicalAttemptContext] = None,
+    deadline_ts: Optional[float] = None, attempt_cap: Optional[int] = None,
+    allow_server_web_search: bool = False, physical_context: Optional[PhysicalAttemptContext] = None,
     candidate_predicate: Optional[Callable[[Any], Any]] = None,
     task_attempt: Any = None, response_meta_out: Optional[Dict[str, Any]] = None,
     transport_reserve_sec: Optional[float] = None,
@@ -1274,7 +1300,7 @@ def call_llm_with_retry(
     physical_fit_predicate: Optional[Callable[[Any], Any]] = None,  # every send; candidate_predicate is first-attempt-only
     local_consideration: bool = False, letter_send: Any = None,
     processing_connection: tuple[str, str] | None = None, work_role: str = "", first_attempt: int = 0,
-    tools_optional: Callable = bool, continuation_retry=None,
+    tools_optional: Callable = bool, continuation_retry=None, return_call=None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[float]]:
     """Call one model with bounded retries and deadline-aware transport.
 
@@ -1293,15 +1319,11 @@ def call_llm_with_retry(
     resume_send = legacy_resume_send(accumulated_usage, round_idx)
     if resume_send is not None and not legacy_resume_send_available(resume_send, task_id, round_id):
         return None, None
-    restored = legacy_transport_round(accumulated_usage)
-    if restored is None or restored.get("round_id") != round_id:
-        accumulated_usage.pop(RESTORED_UNKNOWN_ROUND_KEY, None)
-    record = accumulated_usage.get(TIMEOUT_REPEAT_KEY) or {}
-    if timeout_repeat_blocked(accumulated_usage): return None, None
-    if record and not record.get("state") and record.get("round_id") != round_id:
-        accumulated_usage.pop(TIMEOUT_REPEAT_KEY, None)  # legacy, unrelated round
+    if _repeat_blocked(accumulated_usage, round_id):
+        return None, None
     context_fit_event_fields = _context_fit_event_fields(accumulated_usage) if physical_context is not None else {}
-    transient_budget = 1 if local_consideration or resume_send is not None else _attempt_loop_budget(max_retries, attempt_cap)
+    overload_trial = return_call is not None and return_call.overload_trial
+    transient_budget = 1 if local_consideration or overload_trial or resume_send is not None else _attempt_loop_budget(max_retries, attempt_cap)
     if task_attempt is not None:
         accumulated_usage["_task_attempt"] = task_attempt
     task_attempt = accumulated_usage.get("_task_attempt")
@@ -1341,6 +1363,7 @@ def call_llm_with_retry(
                     llm=llm, accumulated_usage=accumulated_usage, drive_root=drive_root, task_id=task_id,
                     event_queue=event_queue, use_local=use_local, task_attempt=task_attempt, deadline_ts=deadline_ts,
                     round_idx=round_idx, fresh_attempt=attempt > first_attempt,
+                    **({"provisional_return": True} if overload_trial else {}),
                     **({"local_consideration": True} if local_consideration else {}),
                 )
             if letter and letter.frame:
@@ -1392,11 +1415,14 @@ def call_llm_with_retry(
                 return None, None
             _emit_main_llm_call_state(event_queue, call_identity, "started")
             repeat = TIMEOUT_REPEAT_KEY in accumulated_usage
-            if repeat or letter or resume_send is not None: kwargs["wait_for_resources"] = False
+            if repeat or letter or overload_trial or resume_send is not None: kwargs["wait_for_resources"] = False
             ordinary_resume = not (repeat or letter)
+            from ouroboros.primary_route_observation import claim_return
+
             strict = (single_physical_send(LegacyResumeSend(resume_send, task_id, round_id, auth_reissue=ordinary_resume,
                                                            prefer_alternating=ordinary_resume and not local_consideration))
                       if resume_send is not None else single_physical_send(lambda r: claim_timeout_repeat(accumulated_usage, call_ids, r)) if repeat
+                      else single_physical_send(lambda r: claim_return(return_call, r)) if overload_trial
                       else single_physical_send(lambda _reservation: None) if letter else contextlib.nullcontext())
             physical_context = refresh_attempt_prefix(physical_context, accumulated_usage, model, use_local)  # a retry after its own answer
             attempts.prepared_messages(send_messages)
@@ -1429,8 +1455,10 @@ def call_llm_with_retry(
             accumulated_usage["_observed_route"] = observed_route_stamp(usage)
             add_usage(accumulated_usage, usage)
             fold_retrieval_usage(accumulated_usage, usage)
+            rejected = return_call is not None and _rejected_return_cut(return_call, usage, msg, later_output_limit)
             response_ref = record_main_response(
                 drive_root, task_id=task_id, llm_call_id=llm_call_id,
+                rejected_cut=rejected,
                 msg=msg, usage=usage, accumulated_usage=accumulated_usage, call_ids=call_ids,
                 model=model, display_model=display_model, provider=provider, use_local=use_local,
                 request_ref=request_ref, physical=physical, host_route=host_route,
@@ -1447,13 +1475,17 @@ def call_llm_with_retry(
             )
             tool_calls = msg.get("tool_calls") or []
             content = msg.get("content")
-            if local_consideration and not included:
+            excluded = local_consideration and not included
+            if not excluded:
+                _replace_response_meta(response_meta_out, usage, msg, later_output_limit=later_output_limit)
+                accumulated_usage["_presence_pre_dispatch_only"] = False
+            if excluded or (rejected and usage_reply_usability(usage, msg) == "usable" and (content or tool_calls)):
+                if rejected and response_meta_out is not None:
+                    response_meta_out["rejected_return_cut"] = True
                 attempts.close(None, accumulated_usage)
                 _emit_main_llm_call_state(event_queue, call_identity, "failed", capture=physical,
                                           processing_last=answered_receipt(usage), response_received_at=response_received_at)
-                return None, cost  # the reply is retained above, but cannot act for the original room
-            accumulated_usage["_presence_pre_dispatch_only"] = False  # a response has been received
-            _replace_response_meta(response_meta_out, usage, msg, later_output_limit=later_output_limit)
+                return (None if excluded else msg), cost  # only trial_result consumes the cut; it is not a finished round
             # A provider-stated terminal that is no result reads as a reply without usable output (``reply_usability``).
             if usage_reply_usability(usage, msg) == "unusable" or (not tool_calls and (not content or not content.strip())):
                 event_type, is_provider_glitch, permanent = _record_and_emit_empty_response(

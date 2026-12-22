@@ -373,6 +373,7 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "OUROBOROS_FILE_BROWSER_DEFAULT": "",
     # Attempt ceiling (1..2) for each candidate in the cross-model fallback walk.
     "OUROBOROS_FALLBACK_ATTEMPTS_PER_MODEL": 1,
+    "OUROBOROS_RETURN_AFTER_OVERLOAD": False,
     # Delegated subagents. NARROW key, read ONLY by the subagent scheduler; deliberately absent from
     # provider_models.MODEL_SETTING_KEYS (see ARCHITECTURE "Delegated subagents"). Empty = delegation off AND
     # undecided (Settings' Subagents section offers the connected-subscription default); the literal `off` =

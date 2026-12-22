@@ -528,17 +528,19 @@ def prepare_legacy_round(usage: dict, round_idx: int) -> None:
 
 def legacy_resume_send_available(record: Mapping[str, Any], task_id: str, round_id: str) -> bool:
     """Only a positive release of this reservation proves another send is still owed."""
-    if (record.get("task_id"), record.get("round_id")) != (task_id, round_id) or not record.get("grant_id"):
-        return False
-    if not (attempt_id := record.get("attempt_id")):
-        return True
+    return bool(record.get("grant_id") and (record.get("task_id"), record.get("round_id")) == (task_id, round_id)
+                and (not record.get("attempt_id") or reservation_released(record, task_id)))
+
+
+def reservation_released(record, task_id):
     from ouroboros import usage_store
 
+    attempt_id = record["attempt_id"]
     try:
         with usage_store.read(record["ledger_root"], allow_stale=True) as txn:
             row = txn.attempt(attempt_id)
     except Exception:
-        log.warning("Legacy Resume cannot read release for its physical attempt %s", attempt_id, exc_info=True)
+        log.warning("Cannot read release for physical attempt %s", attempt_id, exc_info=True)
         return False
     return bool(row and row.get("task_id") == task_id and row.get("state") == "released")
 

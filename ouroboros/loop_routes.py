@@ -41,7 +41,7 @@ def fallback_candidates(tool_ctx: Any, active_model: str, active_use_local: bool
     a chain entry with Main's model on another account is a real alternative.
     """
     from ouroboros.config import fallback_candidate_targets, runtime_setting
-    from ouroboros.model_slots import route_binding
+    from ouroboros.model_slots import kept_route_binding
 
     overrides = waiter.overrides if waiter is not None else None
     chain_local = runtime_setting("USE_LOCAL_FALLBACK", "").lower() in ("true", "1")
@@ -51,12 +51,25 @@ def fallback_candidates(tool_ctx: Any, active_model: str, active_use_local: bool
     rows += [(target.model_id, f"fallback:{index}", chain_local, False)
              for index, target in enumerate(fallback_candidate_targets(preserve_slots=True))]
     role = acting_role or (primary["role"] if rows and rows[0][3] and rows[0][0] == active_model else "main")
-    seen, candidates = {route_binding(active_model, active_use_local, role, overrides=overrides)}, []
+    seen, candidates = {kept_route_binding(active_model, active_use_local, role, overrides=overrides), ()}, []
+    choice = getattr(tool_ctx, "route_choice", None) or {}
+    trial = choice.get("overload_trial")
+    if trial and trial.get("spent"):
+        seen.discard(tuple(trial["spare"]))  # on restore its frame is acting, but the informed send is still owed
+    if pending := choice.get("overload_return") or trial:
+        # A failed spare must not cut ahead of the scheduled ordinary round, even via a duplicate slot.
+        seen.add(tuple(pending["primary"]))
     for model, row_role, use_local, is_primary in rows:
-        binding = route_binding(model, use_local, row_role, overrides=overrides)
+        if trial and is_primary:
+            continue  # the original request was already made; no new primary, even if Settings moved
+        binding = kept_route_binding(model, use_local, row_role, overrides=overrides)
         if binding not in seen:
             seen.add(binding)
-            candidates.append((model, row_role, use_local, is_primary))
+            row = (model, row_role, use_local, is_primary)
+            if trial and list(binding) == trial["spare"]:
+                candidates.insert(0, row)  # only if the answered spare is still configured
+            else:
+                candidates.append(row)
     return candidates
 
 
@@ -219,7 +232,7 @@ def walk_fenced(tool_ctx: Any, usage: dict) -> bool:
     if kind == CODEX_CONTENT_POLICY_DENIED:
         return denial_terminal(tool_ctx)
     if kind == "provider_outcome_unknown":
-        return not new_generation_after_unknown(tool_ctx, usage)
+        return bool((getattr(tool_ctx, "route_choice", None) or {}).get("overload_trial")) or not new_generation_after_unknown(tool_ctx, usage)
     return False
 
 
@@ -366,6 +379,21 @@ def no_dispatch_end(usage: dict) -> None:
     usage.setdefault("reason_code", "provider_unavailable")
 
 
+def retain_round_unknown(usage: dict, round_idx, *, restore_previous=False) -> bool:
+    """Keep the outstanding attempt when a denial or host veto ends the walk without an answer."""
+    if not (unknown := round_unknown_attempt(usage, round_idx)):
+        return False
+    if usage.get("_pending_transport_outcome"):
+        return True
+    previous = (usage.get("transport_recovery") or {}).get("previous_attempt") or {}
+    keys = ("physical_attempt_id", "attempt_custody_state", "attempt_end_known", "provider_error_type", "operation_id",
+            "model", "model_role", "observed_route", "request_ref")
+    same = unknown.get("physical_attempt_id") and previous.get("physical_attempt_id") == unknown["physical_attempt_id"]
+    usage["_pending_transport_outcome"] = (dict(previous) if restore_previous and same else
+        {**{key: unknown[key] for key in keys if key in unknown}, "outcome": "unknown"})
+    return True
+
+
 def denial_round_end(usage: dict, round_idx, episode: Any, *, drive_logs: Any, task_id: str, model: str,
                       held: bool = False) -> None:
     """A round that met a typed Codex denial and got no answer ends here (owner, 15.12): it starts, restores or
@@ -373,12 +401,7 @@ def denial_round_end(usage: dict, round_idx, episode: Any, *, drive_logs: Any, t
     durable ``ended`` row. An attempt of the round whose outcome stays unknown is outstanding evidence again, so the
     run ends on ``provider_outcome_unknown_no_resend``; otherwise on the round's refusals. ``held``: a refusal the round
     kept owns the terminal, so the round's status is left to it; the lost attempt stays outstanding all the same."""
-    unknown = round_unknown_attempt(usage, round_idx)
-    if unknown and not usage.get("_pending_transport_outcome"):
-        keys = ("physical_attempt_id", "attempt_custody_state", "attempt_end_known", "provider_error_type", "operation_id",
-                "model", "model_role", "observed_route", "request_ref")  # the failure row's own names (loop_llm_call)
-        usage["_pending_transport_outcome"] = {**{key: unknown[key] for key in keys if key in unknown}, "outcome": "unknown"}
-    if unknown:  # the round's unknown attempt owns the end: no kept refusal keeps its terminal status
+    if retain_round_unknown(usage, round_idx):  # the unknown attempt owns the end, ahead of any kept refusal
         from ouroboros.loop_model_call import RESOURCE_REFUSAL_KEY
         usage.pop(RESOURCE_REFUSAL_KEY, None)
     if episode is not None:
@@ -455,9 +478,13 @@ def bind_round_route(tools: ToolRegistry, messages: List[Dict[str, Any]], route:
 
 def after_mail(limit: Any, plan: Any, mode: str, preferred: str, controls: dict) -> tuple:
     """Reapply a drained owner act before this very call, using the normal fit handover."""
-    route = limit.active_model, limit.active_use_local, limit.active_effort
     if not controls.get("owner_model"):
-        return *route, plan, mode
+        return limit.active_model, limit.active_use_local, limit.active_effort, plan, mode
+    return rebind_limit(limit, plan, mode, preferred)
+
+
+def rebind_limit(limit: Any, plan: Any, mode: str, preferred: str) -> tuple:
+    route = limit.active_model, limit.active_use_local, limit.active_effort
     model, local, effort, plan, mode = bind_round_route(
         limit.tools, limit.messages, route, plan, mode, preferred, limit.tool_schemas, llm=limit.llm)
     limit.active_model, limit.active_use_local, limit.active_effort = model, local, effort
@@ -519,7 +546,8 @@ def _apply_round_route_overrides(ctx: Any, tools: ToolRegistry, messages: List[D
     # An ordinary switch to a server engine sends in the role it was judged in (``control_runtime``), never a held
     # fallback's; unlike a return it records no request and keeps the route's own account.
     switched, ctx._switch_role = (None if role else getattr(ctx, "_switch_role", None)), None
-    if role and getattr(ctx, "primary_route", None) and not getattr(ctx, "_owner_model_primary_changed", False):
+    if (role and getattr(ctx, "primary_route", None) and not getattr(ctx, "_owner_model_primary_changed", False)
+            and not ((getattr(ctx, "route_choice", None) or {}).get("overload_trial") or {}).get("spent")):
         from ouroboros.primary_route_observation import record_primary_return_request
         record_primary_return_request(ctx, model, use_local, role)
     if model != previous[0]:
