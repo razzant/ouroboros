@@ -13,6 +13,7 @@ import { markView, paintStatusMark, syncMarkPhases } from './modules/status_mark
 import { createProjectsNav, whenWords } from './modules/projects_nav.js';
 import { bindRowMenuGesture } from './modules/row_menu_gesture.js';
 import { initFiles } from './modules/files.js';
+import { initContext, initMemory } from './modules/library_pages.js';
 import { initCircles } from './modules/circles.js';
 import { draftPort, getContributions, widgetCardOf } from './modules/contributions.js';
 import { modelCatalog } from './modules/model_catalog_store.js';
@@ -1519,6 +1520,8 @@ const disposeStorage = initStorage({ ...ctx, mount: document.getElementById('das
 skillsControls = initSkills({ ...ctx, layers });
 initWidgets(ctx);
 initCircles(ctx);
+const disposeContext = initContext(ctx);
+const disposeMemory = initMemory(ctx);
 const updateStatus = initUpdateStatus({ ...ctx, onStatus: dashboardControls.noteUpdateStatus });
 // The interface size's one controller: the desktop keys work on every page, the slider lives in Settings.
 getInterfaceSize();
@@ -1530,6 +1533,8 @@ telegramHost.bind();
 window.addEventListener('pagehide', (event) => {
     if (event.persisted) return;
     evolution.dispose();
+    disposeContext();
+    disposeMemory();
     updateStatus.dispose();
     costs.destroy();
     disposeStorage?.destroy();

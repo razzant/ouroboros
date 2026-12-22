@@ -12,17 +12,17 @@ import { statusMarkHtml } from '../modules/status_mark.js';
 
 test('the registry: unique ids, today\'s order, Main in the head, the tools in the rail, Extensions behind its door', () => {
     // Circles leads the tools: the one home of the places Ouroboros lives in (DESIGN "Circles").
-    assert.deepEqual(PAGES.map((p) => p.id), ['chat', 'circles', 'files', 'skills', 'widgets', 'dashboard', 'settings']);
-    assert.deepEqual(PAGES.map((p) => p.label), ['Main Chat', 'Circles', 'Files', 'Extensions', 'Widgets', 'Dashboard', 'Settings']);
+    assert.deepEqual(PAGES.map((p) => p.id), ['chat', 'circles', 'files', 'skills', 'widgets', 'context', 'memory', 'dashboard', 'settings']);
+    assert.deepEqual(PAGES.map((p) => p.label), ['Main Chat', 'Circles', 'Files', 'Extensions', 'Widgets', 'Context', 'Memory', 'Dashboard', 'Settings']);
     assert.deepEqual(pagesInZone('head').map((p) => p.id), ['chat']);
-    assert.deepEqual(pagesInZone('rail').map((p) => p.id), ['circles', 'files', 'widgets', 'dashboard', 'settings']);
+    assert.deepEqual(pagesInZone('rail').map((p) => p.id), ['circles', 'files', 'widgets', 'context', 'memory', 'dashboard', 'settings']);
     assert.deepEqual(ZONES, ['head', 'rail', 'door']);
     // The rail (owner 24.11, «Рельс снаружи»): the sections at its top, then the system rows at its foot.
-    assert.deepEqual(pagesInZone('rail').map((p) => p.group), ['sections', 'sections', 'sections', 'system', 'system']);
+    assert.deepEqual(pagesInZone('rail').map((p) => p.group), ['sections', 'sections', 'sections', 'sections', 'sections', 'system', 'system']);
     // Extensions has no row of its own (owner 24.11, «как задумано»): it opens through Settings' door, and Settings'
     // row stands for it while it shows; every other place stands for itself.
     assert.deepEqual(pagesInZone('door').map((p) => [p.id, p.door]), [['skills', 'settings']]);
-    assert.deepEqual(PAGES.map((p) => navRowFor(p.id)), ['chat', 'circles', 'files', 'settings', 'widgets', 'dashboard', 'settings']);
+    assert.deepEqual(PAGES.map((p) => navRowFor(p.id)), ['chat', 'circles', 'files', 'settings', 'widgets', 'context', 'memory', 'dashboard', 'settings']);
     assert.equal(navRowFor('nowhere'), 'nowhere');
     for (const page of PAGES) {
         assert.ok(PAGE_ICONS[page.icon], `${page.id} names an icon the registry holds`);
@@ -41,7 +41,7 @@ test('the registry: unique ids, today\'s order, Main in the head, the tools in t
 test('rows render from the registry, in order, with the label verbatim and the icon once', () => {
     const rows = renderNavRows('rail');
     const ids = [...rows.matchAll(/data-nav-page="([a-z]+)"/g)].map((m) => m[1]);
-    assert.deepEqual(ids, ['circles', 'files', 'widgets', 'dashboard', 'settings']);
+    assert.deepEqual(ids, ['circles', 'files', 'widgets', 'context', 'memory', 'dashboard', 'settings']);
     const main = renderNavRow(pageById('chat'));
     // Main's place is this Ouroboros's own card (owner 12.11, fifth round): its picture instead of the chat icon, with
     // the picture's own dot for a Project's wait for the owner (owner 15.11, 6A; Main's own wait is its room's mark,
@@ -93,7 +93,7 @@ test('the rail is the registry\'s: the sections at its top, the system rows at i
     const rail = renderNavRail();
     const ids = (html) => [...html.matchAll(/data-nav-page="([a-z]+)"/g)].map((m) => m[1]);
     const [sections, system] = rail.split('<div class="nav-rail-system">');
-    assert.equal(sections, `<div class="nav-rail-sections">${['circles', 'files', 'widgets'].map((id) => renderNavRow(pageById(id))).join('')}</div>`);
+    assert.equal(sections, `<div class="nav-rail-sections">${['circles', 'files', 'widgets', 'context', 'memory'].map((id) => renderNavRow(pageById(id))).join('')}</div>`);
     assert.deepEqual(ids(system), ['dashboard', 'settings']);
     assert.doesNotMatch(rail, /data-nav-page="skills"/, 'Extensions opens through Settings, not from the rail');
     // The rail's foot holds the system rows alone (owner 25.11): the version never wraps its glyphs.
@@ -163,7 +163,7 @@ test('mountNavRail: rail and × lead in DOM order, retained HTML reuses its ×, 
         'the rail leads in DOM order; the version row is the column\'s foot after the Projects (owner 25.11)');
     assert.deepEqual(kids(rail), ['shell-icon-control nav-drawer-close', 'nav-rail-sections', 'nav-rail-system'], 'the × caps the rail');
     assert.equal(rail.firstElementChild, freshClose, 'the fresh × node is kept in place');
-    assert.deepEqual(rail.querySelectorAll('[data-nav-page]').map((row) => row.dataset.navPage), ['circles', 'files', 'widgets', 'dashboard', 'settings']);
+    assert.deepEqual(rail.querySelectorAll('[data-nav-page]').map((row) => row.dataset.navPage), ['circles', 'files', 'widgets', 'context', 'memory', 'dashboard', 'settings']);
     assert.equal(versions(fresh).length, 1);
     assert.ok(fresh.querySelector(':scope > .sidebar-foot-meta > [id="nav-version"]'),
         'the version row is the sidebar\'s own last child, outside the rail');
@@ -214,7 +214,7 @@ test('mountNavRail: rail and × lead in DOM order, retained HTML reuses its ×, 
     assert.equal(synthClose.getAttribute('aria-controls'), 'primary-sidebar');
     assert.equal(oldest.querySelectorAll('[id="nav-drawer-close"]').length, 1);
     assert.deepEqual(oldest.querySelectorAll('[data-nav-page]').map((row) => row.dataset.navPage),
-        ['circles', 'files', 'widgets', 'dashboard', 'settings', 'chat'], 'one set of destinations, rail first');
+        ['circles', 'files', 'widgets', 'context', 'memory', 'dashboard', 'settings', 'chat'], 'one set of destinations, rail first');
     mountNavRail(oldest);
     assert.equal(oldest.querySelector('.nav-rail').children.length, 3, 'v7.7.0 mount stays idempotent');
 

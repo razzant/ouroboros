@@ -43,7 +43,7 @@ RAIL = """() => {
 }"""
 SCROLL = "f => { const s = document.getElementById('primary-sidebar'); s.scrollTop = f * (s.scrollHeight - s.clientHeight); }"
 CROWD = "document.getElementById('primary-sidebar').hasAttribute('data-bars-crowd')"
-RAIL_IDS = ['circles', 'files', 'widgets', 'dashboard', 'settings']
+RAIL_IDS = ['circles', 'files', 'widgets', 'context', 'memory', 'dashboard', 'settings']
 
 
 @pytest.mark.parametrize(('width', 'height', 'touch', 'tall'), [(1100, 480, False, 760), (390, 570, True, 844)],
@@ -461,11 +461,12 @@ def test_the_heads_and_the_rails_own_controls_leave_the_column_where_it_is(shell
 
 # The rail measured where it stands: its box, each place's target and the word that is its name.
 RU = {'Circles': 'Круги', 'Files': 'Файлы', 'Extensions': 'Расширения', 'Widgets': 'Виджеты', 'Dashboard': 'Панель управления',
+      'Context': 'Контекст', 'Memory': 'Память',
       'Settings': 'Настройки', 'Update': 'Обновить', 'Up to date': 'Обновлений нет', 'Check failed': 'Не удалось проверить',
       'Updating…': 'Обновляю…', 'Restoring…': 'Возвращаю…', 'Restart': 'Перезапуск', 'Failed': 'Сбой'}
 REST = {'managed': True, 'available': False, 'checked_at': '2026-11-21T10:00:00Z', 'local_changes': 'absent'}
 # The rail's places in the registry (pages.js), in its order: Extensions opens through Settings (owner 24.11).
-NAMES = ('Circles', 'Files', 'Widgets', 'Dashboard', 'Settings')
+NAMES = ('Circles', 'Files', 'Widgets', 'Context', 'Memory', 'Dashboard', 'Settings')
 
 
 def shown(lang, labels=None):
@@ -762,7 +763,7 @@ def test_a_1280_by_540_window_keeps_the_rail_whole_and_the_list_scrolls_alone(sh
     assert facts['scrollers'] == ['nav-projects-list'], ('the column itself does not scroll; the list does', facts)
     for state in (facts['before'], facts['after']):
         assert state['main'] and state['sideTop'] == 0, ('Main stays in the docked head', facts)
-        assert len(state['places']) == 6, facts
+        assert len(state['places']) == len(RAIL_IDS) + 1, facts
         assert all(place['top'] >= 0 and place['bottom'] >= 0 for place in state['places']), ('the rail whole', facts)
     assert facts['before']['list']['height'] >= 80 and facts['before']['list']['overflow'] > 0, ('a list of its own', facts)
     assert facts['after']['list']['top'] > 0, ('the wheel moved the list', facts)
@@ -1206,8 +1207,8 @@ def test_a_very_short_drawer_reveals_rail_version_and_update_controls_by_keyboar
     # The drawer's close leads the rail; Main and Projects separate it from the footer in document order.
     def rail_foot_ids(stops):
         return [s['id'] for s in stops if s['id'] in ordinary_order or s['id'] in update_order]
-    ordinary_order = ['nav-drawer-close', 'circles', 'files', 'widgets', 'dashboard', 'settings', 'nav-version-check']
-    update_order = ['nav-drawer-close', 'circles', 'files', 'widgets', 'dashboard', 'settings', 'update-pill', 'update-notice-close']
+    ordinary_order = ['nav-drawer-close', 'circles', 'files', 'widgets', 'context', 'memory', 'dashboard', 'settings', 'nav-version-check']
+    update_order = ['nav-drawer-close', 'circles', 'files', 'widgets', 'context', 'memory', 'dashboard', 'settings', 'update-pill', 'update-notice-close']
     assert rail_foot_ids(facts['ordinary_fwd']) == ordinary_order, facts
     assert rail_foot_ids(facts['ordinary_rev']) == list(reversed(ordinary_order[:-1])), facts
     assert rail_foot_ids(facts['update_fwd']) == update_order, facts

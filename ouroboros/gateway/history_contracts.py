@@ -20,6 +20,35 @@ except ImportError:  # pragma: no cover - Python 3.10 compatibility.
     from typing_extensions import Literal, NotRequired, Required, TypedDict  # type: ignore[assignment]
 
 
+class LibraryRequest(TypedDict):
+    kind: Literal['context', 'memory']
+    acknowledged: bool
+    query: NotRequired[str]
+    cursor: NotRequired[str]
+    id: NotRequired[str]
+
+
+class LibraryRow(TypedDict):
+    id: str
+    title: str
+    subtitle: str
+    detail: NotRequired[str]
+    ts: NotRequired[str]
+    group: NotRequired[str]
+
+
+class LibraryPage(TypedDict):
+    items: List[LibraryRow]
+    next_cursor: str
+    notice: NotRequired[str]
+
+
+class LibraryDocument(TypedDict):
+    title: str
+    text: str
+    notice: NotRequired[str]
+
+
 class RequestedExecutorRoute(TypedDict):
     """The executor a subagent selected as a card shows it: no local connection name, not the launch address."""
 
