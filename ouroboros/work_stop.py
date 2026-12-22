@@ -29,6 +29,8 @@ SELECTION_BINDING = (
     "root_task_id", "root_resume_basis", "root_grant_id", "root_resume_generation",
     "fence_id", "root_fence_id", "grant_id", "grant_generation", "selection_door",
 )
+# What the root's accepted Resume rebinds in a member's own waiting records (``fence_id`` leaves with the lifted latch).
+ROOT_BINDING = ("root_grant_id", "root_resume_generation", "root_resume_basis", "fence_id")
 
 # The only translation from transport names to lifecycle policy.
 STOP_REASONS = {
@@ -1006,6 +1008,48 @@ def unsafe_replay_response(observation: dict) -> dict:
             **({"refusal_basis": basis} if basis else {})}
 
 
+def _before_selection_wait(task: dict) -> dict:
+    """A copy of the row without its wait for a Resume's choice (``awaiting_selection``): the Pause that wait replaced
+    is its stop again. An accepted Resume, the row's own or its root's, puts that wait there."""
+    row = dict(task)
+    if record_policy(row.get("_budget_pause_hold"))["cause"] == "awaiting_selection":
+        if marker := row.pop("_budget_pause_hold").get("replaced_fence_pause"):
+            row.setdefault("_budget_pause", marker)
+    return row
+
+
+def same_selection(seen: Any, now: Any, selected_by: str) -> bool:
+    """Whether two readings of a held row's authority (``events_budget._held_selection_authority``) name the same stop.
+    A Pause counts by its presses, never by what it writes while it settles. A member's direct choice borrows nothing
+    from its root and takes the root's grant as it stands when recorded, so what a root's Resume writes meanwhile is no
+    change of it: the grant and its ``budget`` basis, the binding in the member's waiting records (a hold may get its
+    first ``root_resume_basis`` then), the wait for a choice it leaves a member in place of the money latch it lifts.
+    That latch may end, not give way to a new one; a newer owner Pause still shows in the live basis. A stop of the
+    root's own work alone holds no member's direct choice, so it is not compared. A model's selection, the host's
+    release and the root's own row compare whole."""
+    from ouroboros.owner_pause import pause_identity
+
+    direct = not selected_by and bool(seen and now) and not now["root_actor"]
+
+    def latches(authority):  # another member parking under a standing latch only moves its date
+        return {latch.get("fence_id") for latch in authority["fences"].values()}
+
+    def compared(authority):
+        if not authority:
+            return authority
+        authority = {**authority, "owner_fence": authority["owner_fence"] and pause_identity(authority["owner_fence"])}
+        if not direct:
+            return authority
+        row = _before_selection_wait(authority["task"])
+        for key in ("_budget_pause_hold", SELECTION_KEY, "_budget_pause_resume"):
+            if isinstance(row.get(key), dict):
+                row[key] = {name: fact for name, fact in row[key].items() if name not in ROOT_BINDING}
+        return {**authority, "task": row, "fences": {}, "root_grant": {},
+                "root_resume_basis": {**authority["root_resume_basis"], "budget": {}}}
+
+    return compared(seen) == compared(now) and (not direct or latches(now) <= latches(seen))
+
+
 RESUME_REFUSED_PREFIX = "Resume refused: "
 _RESUME_CONTROL_WORDS = {
     "panic_requires_owner_resume": "Only the owner can release a Panic hold.",
@@ -1013,11 +1057,22 @@ _RESUME_CONTROL_WORDS = {
     "panic_selection_changed": "The selected Panic hold changed or is no longer current. Read the list again.",
     "selection_owner_held": "A separate stop still holds this task. This selection does not release it.",
     "selection_authority_unavailable": "The current stop or permission to resume could not be verified. Try again later.",
+    "selection_authority_changed": "This request could not be verified against the task's current state. "
+                                   "Check the task again and use the options it shows now.",
+    "task_not_pending": "it is not in the queue now. Check its current state, and use Continue if its card offers it.",
+    "resume_already_granted": "it already has a Resume. Check its current state.",
+    "task_not_budget_paused": "it has no pause that Resume can lift now. Check its current state.",
     "update_in_progress": "An update is in progress; press Resume after the restart.",
-    "root_still_paused": STOP_TEXT["awaiting_selection"],
+    "root_still_paused": STOP_TEXT["awaiting_selection"] + ". If the main task is paused, use Resume on it first; "
+                         "if it is already starting, try again once it works.",
     "root_resume_grant_missing": "The helper is still paused.",
     "child_resume_request_stale": "This Resume request is no longer current. The helper was not resumed.",
 }
+_RESUME_CONTROL_WORDS.update(  # one stop or Pause that could not be read, one that has changed since it was looked at
+    dict.fromkeys(("selection_observation_unavailable", "owner_pause_custody_unreadable"),
+                  _RESUME_CONTROL_WORDS["selection_authority_unavailable"])
+    | dict.fromkeys(("selection_observation_required", "custody_observation_required"),
+                    _RESUME_CONTROL_WORDS["selection_authority_changed"]))
 _ROOT_RESUME_ACTION_TEXT = {
     "resume_root_first": " Use Resume on the main task first.",
     "resume_child_directly": " Use Resume on the helper's card if it is available.",
@@ -1030,7 +1085,7 @@ def fixed_resume_refusal_sources() -> frozenset[str]:
 
     sources = frozenset((*_RESUME_CONTROL_WORDS.values(), *RESUME_REFUSAL_WORDS.values(),
                          *AUTHORITY_WAIT_TEXTS, *_REFUSAL_TEXT.values(), STOP_TEXT["held"],
-                         STOP_TEXT["start_unconfirmed"], APP_STOP_LIFETIME_DETAIL,
+                         STOP_TEXT["start_unconfirmed"], STOP_TEXT["awaiting_selection"], APP_STOP_LIFETIME_DETAIL,
                          *(_RESUME_CONTROL_WORDS["root_resume_grant_missing"] + suffix
                            for suffix in _ROOT_RESUME_ACTION_TEXT.values())))
     return sources.union(RESUME_REFUSED_PREFIX + text for text in sources)
@@ -1051,7 +1106,7 @@ def resume_outcome(outcome: dict) -> dict:
         words = held + gap_words(outcome.get("membership_gaps"))
         return {**outcome, "message": "Resume accepted." + words} if words else outcome
     if held and outcome.get("error") == "task_not_budget_paused":  # the code stays; the words name what holds it
-        return {**outcome, "message": RESUME_REFUSED_PREFIX + "it is not paused." + held}
+        return {**outcome, "message": RESUME_REFUSED_PREFIX + _RESUME_CONTROL_WORDS[outcome["error"]] + held}
     if outcome.get("runs") and not outcome.get("blockers"):
         outcome = {**outcome, "blockers": [{"kind": "delegated_run", **run} for run in outcome["runs"]]}
     error = str(outcome.get("error") or "")
@@ -1147,13 +1202,14 @@ def attempt_record(outcome: dict, *, at: str, answered_at: str, by: dict, contro
             "answer": {key: value for key, value in outcome.items() if key != "acceptable_unknown"}}
 
 
-def resume_asked(q: Any, task_id: str, *, selected_by: str = "", request_id: str = ""):
+def resume_asked(q: Any, task_id: str, *, selected_by: str = "", request_id: str = "", asked: dict | None = None):
     """Before the Resume door acts: when it was asked and the control it answers about, read as the census reads the
     task (``queue_control`` over a copy of its queue row, else the tree's own Pause over its id). Returns the keeper
     of its answer: ``answered(outcome)`` keeps it as the task's latest attempt (``ATTEMPT_KEY``) and returns it unchanged,
     whatever happens. A child's request id, when present, correlates this answer only.
 
-    A newer stop landing while the door works is another control, so this answer is never said beside it. ``at``
+    A newer stop landing while the door works is another control, so this answer is never said beside it, nor beside an
+    owner Pause none of the press's own readings (``asked``, ``owner_pause.asked_pause``; None: no press) holds. ``at``
     orders the attempts: an answer landing after a newer one's never replaces it. Who asked is what the call bound:
     a mind's ``mind_control``, else the owner's own door (``owner_door_bound``), else the host. Only an existing record
     changes, at the result root the door's own write uses, so an unknown id creates nothing; the host's re-check
@@ -1180,6 +1236,9 @@ def resume_asked(q: Any, task_id: str, *, selected_by: str = "", request_id: str
         view = (queue_control(q.DRIVE_ROOT, row, fences, running=meta is not None)["view"] if row is not None
                 else parked_stop_view(q.DRIVE_ROOT, {"id": task_id}, task_id, fences.get(task_id) or {}))
         control = control_identity(view, (row or {}).get("_budget_pause_hold"))
+        if asked is not None and control.get("cause") == "pause" and control.get("fence_id") not in {
+                None, *(fence.get("fence_id") for fence in asked.values())}:
+            control = {}
     except Exception:
         log.debug("The control a Resume of %s answers about was not read", task_id, exc_info=True)
     root = pathlib.Path((row or {}).get("budget_drive_root") or q.DRIVE_ROOT)

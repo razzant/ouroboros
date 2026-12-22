@@ -38,7 +38,7 @@ the Pause lets finish never keep it pausing (the fence lists them as
 from __future__ import annotations
 
 import logging
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from contextvars import ContextVar, copy_context
 import pathlib
@@ -202,15 +202,46 @@ def answered_phase_work(root, task_id, row, *, txn=None):
     return upkeep, review
 
 
-def paused_gap(root_drive: Any, task_id: str) -> Dict[str, Any]:
-    """``{"membership_gaps": ...}`` the task's still-closed Pause last named, as its Resume reads it,
-    else ``{}``: the fence's current fact, never the episode's older notice. Never raises."""
-    try:
-        fence = read_fence(root_drive, task_id)
-    except Exception:
-        return {}
-    gaps = fence.get("membership_gaps") if fence_closed(fence) else None
+def pause_identity(fence: Dict[str, Any]) -> list:
+    """The presses a Pause's record stands for: its fence and every request on it. A second press may join a closed
+    fence; what the Pause writes there while it settles (gaps, finishing reviews, released members) is none."""
+    presses = {fence.get("request_id"), *(fence.get("requests") or ())} - {None, ""}
+    return [fence.get("fence_id"), sorted(presses)]
+
+
+def same_pause(seen: Dict[str, Any], now: Dict[str, Any]) -> bool:
+    """Whether one record, read twice, shows the same presses and no Resume of its tree between."""
+    return (fence_closed(seen) == fence_closed(now) and pause_identity(seen) == pause_identity(now)
+            and seen.get("resume_grant") == now.get("resume_grant"))
+
+
+def asked_pause(root_drives: Iterable[Any], root_task_id: str) -> Dict[Tuple[pathlib.Path, str], Dict[str, Any]]:
+    """The tree's Pause as a Resume finds it when pressed, by the record it was read from: the one reading its answer
+    and every check that lifts a Pause go by. An unreadable record is left out: unknown, never open."""
+    asked = {}
+    for drive in dict.fromkeys(map(pathlib.Path, root_drives)):
+        with suppress(Exception):
+            asked[drive, root_task_id] = read_fence(drive, root_task_id)
+    return asked
+
+
+def paused_gap(asked: dict, task_id: str) -> Dict[str, Any]:
+    """``{"membership_gaps": ...}`` the task's own still-closed Pause names in ``asked_pause``'s reading, else ``{}``:
+    the fence's fact, never the episode's older notice."""
+    fence = next((fence for (_drive, tree), fence in asked.items() if tree == task_id and fence_closed(fence)), {})
+    gaps = fence.get("membership_gaps")
     return {"membership_gaps": dict(gaps)} if isinstance(gaps, dict) and gaps.get("count") else {}
+
+
+def later_pause(asked: Optional[dict], root_drive: Any, root_task_id: str, fence: dict) -> Optional[Dict[str, Any]]:
+    """The refusal of a Resume whose tree's record (``fence``, read now) holds other presses than it first saw, closed
+    or lifted since, else None. Any Pause ``asked`` could not read may be newer than it. ``asked`` None: no press."""
+    if asked is None:
+        return None
+    seen = asked.get((pathlib.Path(root_drive), root_task_id))
+    if seen is None:
+        return {"ok": False, "error": "owner_pause_custody_unreadable"} if fence.get("fence_id") else None
+    return None if pause_identity(seen) == pause_identity(fence) else {"ok": False, "error": "selection_authority_changed"}
 
 
 def root_actor(root_drive: Any, root_task_id: str, task_id: str, *, strict: bool = False) -> bool:
@@ -280,8 +311,8 @@ def install_fence(root_drive: Any, root_task_id: str, *, request_id: str,
     Idempotent by ``request_id`` across Resume and later Pause generations;
     every acknowledged action stays on this same root projection. A
     second press while closed names that fence, never an additional Pause,
-    unless outstanding Resume authority names it: then this fresh Pause gets
-    its own fence identity, which that grant cannot release. A
+    unless outstanding Resume authority names it or a member works under it by
+    its own: then this fresh Pause gets its own fence, which neither opens. A
     retry's ``actor_id`` is revalidated under the logical launch lock; its
     physical row carries the grant, while the fence stays on the logical root. A
     terminal root refuses: a finished tree has nothing to pause — unless its
@@ -323,7 +354,7 @@ def install_fence(root_drive: Any, root_task_id: str, *, request_id: str,
         late_open = isinstance(checkpoint, dict) and post_task_synthesis_is_open(checkpoint.get("post_task_synthesis"))
         if current.get("status") in _TRULY_TERMINAL_STATUSES and not (late_work or late_open):
             raise OwnerPauseRefused("task_terminal")
-        if (fence_closed(old) and not old.get("observe_only")
+        if (fence_closed(old) and not old.get("observe_only") and not old.get("selected_members")
                 and not _resume_outstanding(actor_current if actor_current is not None else current, old)):
             requests[request_id] = {**attribution, "fence_id": old["fence_id"], "generation": old.get("generation")}
             fence = {**old, **({} if pause_author(old)["actor"] else attribution), "requests": requests}
@@ -419,9 +450,14 @@ def release_fence(root_drive: Any, root_task_id: str, *, reason: str, _wake: boo
     return released
 
 
-def _keeps_newer_hold(current, fence_id):
+def _keeps_newer_hold(current, fence_id, grant=None):
+    """A Pause newer than the Resume that names ``fence_id`` holds the tree: on a fence of its own, or as a press that
+    joined the same one after ``grant`` (its ``owner_pause_presses``; an older grant names none) was written."""
     if not fence_id or not fence_closed(current):
         return False
+    if current.get("fence_id") == fence_id:
+        presses = pause_identity(current)
+        return (grant or {}).get("owner_pause_presses", presses) != presses
     return current.get("supersedes_fence_id") == fence_id or bool(
         current.get("active_delegated_start") and any(
             press.get("fence_id") == fence_id for press in (current.get("requests") or {}).values()))
@@ -438,22 +474,21 @@ def reopen_for_resume(root_drive: Any, root_task_id: str, task_id: str, *,
                       fence_id: str, grant_id: str) -> None:
     """Consume one explicit Resume's fence authority where its work starts.
 
-    A root (or the current attempt of its retry, ``root_actor``) reopens its
-    tree; an owner-selected child of a terminal root opens only its own member.
-    A closed fence that ``install_fence`` minted over this
-    outstanding Resume (``supersedes_fence_id``) is a newer owner Pause: the
-    Resume is superseded, releases nothing, and the member parks at its next
-    safe boundary. Any other identity change refuses.
+    A root (or its retry's current attempt, ``root_actor``) reopens its tree; an owner-selected child of a terminal
+    root opens only its own member. A press since its grant is a newer owner Pause (``_keeps_newer_hold``): the Resume
+    is superseded, releases nothing, and the member parks at its next safe boundary. Any other identity change refuses.
     """
+    from ouroboros.budget_pause import budget_pause_row
     if not fence_id:  # A grant minted under an open tree cannot release a later hold.
         return
     publication_gap = None
     reopened = False
     with launch_lock(root_drive, root_task_id), acquisition_budget(0):
         current = read_fence(root_drive, root_task_id)
-        if current.get("fence_id") != fence_id:
-            if not _keeps_newer_hold(current, fence_id):
-                raise ValueError("owner_pause_fence_changed")
+        if _keeps_newer_hold(current, fence_id, budget_pause_row(pathlib.Path(root_drive), task_id).get("grant")):
+            pass
+        elif current.get("fence_id") != fence_id:
+            raise ValueError("owner_pause_fence_changed")
         elif root_actor(root_drive, root_task_id, task_id):
             try:
                 release_fence(root_drive, root_task_id, reason="owner_resume_consumed", _wake=False)
@@ -475,10 +510,9 @@ def _finish_resume_publication(root_drive: Any, root_task_id: str, task_id: str,
                                error: StoreBusy | LaunchBusy) -> None:
     """Retry only the root fence write, outside its lock.
 
-    Nothing the Resume already started restarts here. Each try
-    rechecks the physical actor's grant under its logical root lock; unknown
-    rollback or the existing STORE_WAIT_SEC physical acquisition bound leaves
-    the caller's hold intact; no task/review lifetime is extended.
+    Nothing the Resume already started restarts here. Each try rechecks the physical actor's grant and the presses it
+    names under its logical root lock; unknown rollback or the existing STORE_WAIT_SEC physical acquisition bound
+    leaves the caller's hold intact; no task/review lifetime is extended.
     """
     from ouroboros.store import STORE_WAIT_SEC
     from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
@@ -505,6 +539,8 @@ def _finish_resume_publication(root_drive: Any, root_task_id: str, task_id: str,
                     raise OwnerPauseRefused("root_resume_authority_changed")
                 row = load_task_result(root_drive, task_id, strict=True) or {}
                 grant = (row.get("budget_pause") or {}).get("grant") or {}
+                if _keeps_newer_hold(current, fence_id, grant):
+                    return  # A press on the logical root of a retry joins this fence: it keeps the tree held.
                 if (not grant_id or grant.get("grant_id") != grant_id
                         or grant.get("owner_pause_fence_id") != fence_id or grant.get("revoked_at")):
                     raise OwnerPauseRefused("root_resume_authority_changed")
@@ -562,11 +598,10 @@ def select_member_resume(root_drive: Any, root_task_id: str, task_id: str, *,
 def consumed_member_resume(root_drive: Any, root_task_id: str, task_id: str, *, attempt: int) -> Dict[str, str]:
     """A child's consumed Resume whose worker stopped before ``reopen_for_resume``; ``{}`` otherwise.
 
-    Read only (#1716): the member's own consumed, unrevoked grant naming this
-    still-closed fence, from the ``attempt`` whose saved work is resumed. A root
-    (whose own Resume door lifts its fence), another attempt, a newer Pause or an
-    unreadable row answers ``{}``. Only the owner's held-row selection completes
-    it, after every refusal check (``complete_consumed_member_resume``).
+    Read only (#1716): the member's own consumed, unrevoked grant naming this still-closed fence, from the ``attempt``
+    whose saved work is resumed. A root (whose own Resume door lifts its fence), another attempt, another fence or an
+    unreadable row answers ``{}``. Only the owner's held-row selection completes it, after every refusal check
+    (``complete_consumed_member_resume``).
     """
     from ouroboros.budget_pause import STATE_RESUMED, budget_pause_row
 
@@ -588,13 +623,11 @@ def consumed_member_resume(root_drive: Any, root_task_id: str, task_id: str, *, 
 def interrupted_member_resume(root_drive: Any, root_task_id: str, task_id: str, *, attempt: int) -> Optional[bool]:
     """Whether the owner's own Resume of this member was consumed, then interrupted (read only).
 
-    Not the owner's deliberate Pause, so Main offers the member's existing Resume
-    (#1660): its consumed, unrevoked, owner-selected explicit grant from ``attempt``
-    names the still-closed fence of its terminal root, which has not selected it yet
-    (``consumed_member_resume``) or selected it on that same grant. A newer Pause
-    (another fence), another attempt, a revoked or model grant or a live root answers
-    False; ``None`` when a fact it needs cannot be read, which the census keeps as
-    unknown. A current root retry is a root actor, never this member exception.
+    Not the owner's deliberate Pause, so Main offers the member's existing Resume (#1660): its consumed, unrevoked,
+    owner-selected explicit grant from ``attempt`` names the still-closed fence of its terminal root, which has not
+    selected it yet (``consumed_member_resume``) or selected it on that same grant. A newer Pause (``_keeps_newer_hold``),
+    another attempt, a revoked or model grant or a live root answers False; ``None`` when a fact it needs cannot be
+    read, which the census keeps as unknown. A current root retry is a root actor, never this member exception.
     The Resume itself rechecks all of it.
     """
     from ouroboros.budget_pause import STATE_RESUMED, budget_pause_row
@@ -620,27 +653,28 @@ def interrupted_member_resume(root_drive: Any, root_task_id: str, task_id: str, 
     selected = (fence.get("selected_members") or {}).get(task_id)
     return bool(root.get("status") in _TRULY_TERMINAL_STATUSES
                 and fence_closed(fence) and grant.get("owner_pause_fence_id") == fence.get("fence_id")
+                and not _keeps_newer_hold(fence, fence.get("fence_id"), grant)
                 and (selected is None or isinstance(selected, dict) and selected.get("grant_id") == grant["grant_id"]))
 
 
 def complete_consumed_member_resume(root_drive: Any, root_task_id: str, task_id: str, consumed: Dict[str, str],
-                                    publish: Any, withdraw: Any, *, locked_tree: tuple[pathlib.Path, str] | None = None) -> str:
-    """Release one owner-selected member on its consumed Resume's fence; ``""`` or why not.
+                                    publish: Any, withdraw: Any, *, fence: Dict[str, Any],
+                                    locked_tree: tuple[pathlib.Path, str] | None = None) -> str:
+    """Release one owner-selected member on its consumed Resume's fence (``fence``, as the selection read it: a press
+    that joined it since is not lifted); ``""`` or why not.
 
-    The caller holds the queue lock, so the launch lock is never awaited: a busy
-    tree refuses. A conditional Panic selection already holds its exact tree's
-    launch lock and passes its scope. The queue selection is published first (``publish``),
-    while this member's launch is still fenced, so a failed snapshot leaves the
-    fence untouched; then ``select_member_resume`` re-checks the grant and fence and
-    releases the member. A failed release withdraws the selection; a process lost
-    in between leaves the member fenced, so nothing starts, and restore treats the
-    row like any other selected, undispatched one.
+    The caller holds the queue lock, so the launch lock is never awaited: a busy tree refuses. A conditional Panic
+    selection already holds its exact tree's launch lock and passes its scope. The queue selection is published first
+    (``publish``), while this member's launch is still fenced, so a failed snapshot leaves the fence untouched; then
+    ``select_member_resume`` re-checks the grant and fence and releases the member. A failed release withdraws the
+    selection; a process lost in between leaves the member fenced, so nothing starts, and restore treats the row like
+    any other selected, undispatched one.
     """
-    from contextlib import nullcontext
-
     try:
         with (nullcontext() if locked_tree == (pathlib.Path(root_drive), root_task_id)
               else launch_lock(root_drive, root_task_id, wait=False)):
+            if not same_pause(fence, read_fence(root_drive, root_task_id)):
+                return "owner_pause_fence_changed"
             if not publish():
                 return "snapshot_not_persisted"
             try:
@@ -651,7 +685,7 @@ def complete_consumed_member_resume(root_drive: Any, root_task_id: str, task_id:
                 raise
     except Exception as exc:
         log.warning("Consumed Resume of %s was not completed; its fence stays closed", task_id, exc_info=True)
-        return f"{type(exc).__name__}: {str(exc)[:200]}"
+        return "owner_pause_custody_unreadable" if isinstance(exc, StoreBusy) else f"{type(exc).__name__}: {exc!s:.200}"
     from ouroboros.peer_channel_queue import wake_for_task_control
 
     wake_for_task_control(root_drive, task_id=task_id)

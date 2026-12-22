@@ -636,13 +636,19 @@ def test_interruption_after_binding_cancels_once_and_preserves_the_actual_result
     assert run(tmp_path, rid).terminal_source and not engine.creates
 
 
-@pytest.mark.parametrize("remote,consume", [("running", True), ("queued", False), ("succeeded", True)])
+@pytest.mark.parametrize("remote,consume", [
+    ("running", True), ("queued", False), ("succeeded", True),
+    pytest.param("queued_then_settled", False, id="unused-grant-writer-settles-before-first-resume"),
+])
 def test_late_lookup_reholds_the_same_work_only_on_positive_activity(tmp_path, monkeypatch, remote, consume):
-    from ouroboros import delegate_accepted, external_runs, owner_pause
+    from ouroboros import budget_pause, delegate_accepted, external_runs, owner_pause
     from ouroboros.gateway.work_projection import _open_runs
 
     _queue, workers, _ = _paused(tmp_path, monkeypatch, lambda root: _pending(root, "child-dead", "lost"))
     engine = Engine(tmp_path)
+    settle_first = remote == "queued_then_settled"
+    if settle_first:
+        remote = "queued"
     job = engine.accept("lost", REQUEST, state=remote)
     original = _fence(tmp_path)
     choice, = _resume("owner")["acceptable_unknown"]
@@ -664,11 +670,17 @@ def test_late_lookup_reholds_the_same_work_only_on_positive_activity(tmp_path, m
         with pytest.raises(owner_pause.OwnerPauseRefused):
             owner_pause.run_operation(ctx, lambda: pytest.fail("new dispatch after the writer was found"))
         if not consume:
-            assert _resume("mind")["error"] == "owner_pause_effects_unsettled"
-            assert all("_budget_pause_resume" not in task for task in workers.PENDING)
+            if not settle_first:
+                assert _resume("mind")["error"] == "owner_pause_effects_unsettled"
+                assert all("_budget_pause_resume" not in task for task in workers.PENDING)
             engine.commands[job]["state"] = "succeeded"
             assert _sweep(tmp_path, engine)[0]["settled"]
-            assert _resume("mind")["ok"]
+            if settle_first:
+                [carrier] = [task["_budget_pause_resume"] for task in workers.PENDING if task["id"] == "root-1"]
+                assert carrier["grant_id"] == ok["grant_id"]
+                assert budget_pause.budget_pause_row(tmp_path, "root-1")["state"] == budget_pause.STATE_RESUME_GRANTED
+            returned = _resume("mind")
+            assert returned["ok"] and returned["grant_id"] != ok["grant_id"], returned
             _consume(tmp_path, workers, monkeypatch)
     else:
         assert not owner_pause.fence_closed(fence)
