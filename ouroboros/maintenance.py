@@ -802,7 +802,9 @@ class MaintenanceChild:
                 self._look_refusal = self._report_refusal(data_root, observed, record, self._look_refusal) if observed else {}
                 if not names or not self._admit_launch():
                     return
-                args = {} if lane is None else {"args": ("--lane", lane)}
+                args: Dict[str, Any] = {} if lane is None else {"args": ("--lane", lane)}
+                if lane == body_git_store.NAME:
+                    args["extra_env"] = body_git_store.child_env()
                 process = self._spawn(data_root, repo_dir, **args)
                 fields = finish_maintenance_job(self, process, data_root, started, _report_fields, record, self._ending)
                 if self._stopped.is_set():  # nothing more after Stop or Panic

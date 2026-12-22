@@ -43,6 +43,16 @@ _MARK_KEYS = r"^(remote\..*\.(promisor|partialclonefilter)|extensions\.partialcl
 _WALK = ("rev-list", "--objects", "--all", "--reflog", "--indexed-objects", "--missing=print", "--quiet")
 
 
+def child_env() -> Dict[str, str]:
+    """What Git reads from the server's environment and the maintenance child's short list leaves out: the chosen
+    executable with the paths a bundled one needs, the person's Git settings, a proxy, certificates, the SSH agent."""
+    from ouroboros.git_selection import SELECTED_GIT_ENV, without_repository_overrides
+
+    return {name: value for name, value in without_repository_overrides(os.environ).items()
+            if name in (SELECTED_GIT_ENV, "SSH_AUTH_SOCK", "XDG_CONFIG_HOME") or name.startswith(("GIT_", "SSL_CERT_"))
+            or name.upper().endswith("_PROXY")}
+
+
 class GitRefused(RuntimeError):
     """Git could not read this store or its configuration; the pass ends there and its row says why."""
 

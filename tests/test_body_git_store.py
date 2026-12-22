@@ -176,6 +176,23 @@ def test_packs_that_came_after_someone_elses_collection_count_from_none(world):
     assert world.due()
 
 
+def test_its_child_runs_the_git_the_server_chose_and_reaches_the_network_as_it_does(world, monkeypatch):
+    """The maintenance child's environment is a short list; a bundled Git and a proxy are not on it."""
+    given = {"OUROBOROS_GIT": "/app/git", "GIT_EXEC_PATH": "/app/core", "https_proxy": "http://proxy.invalid:1"}
+    for name, value in {**given, "GIT_DIR": "/elsewhere", "OPENAI_API_KEY": "key"}.items():
+        monkeypatch.setenv(name, value)
+    spawned = {}
+    monkeypatch.setattr(maintenance, "spawn_maintenance_job", lambda *_args, args, extra_env=None, **_kw: (
+        spawned.update({args[1]: extra_env}) or (_ for _ in ()).throw(OSError("not started"))))
+    monkeypatch.setattr(maintenance, "due", lambda _root, *, lane, **_kw: [lane])
+    for lane in (LANE, "trash"):
+        unit = maintenance.MaintenanceChild(lane)
+        assert unit.tick(world.root, world.body)
+        unit._thread.join(10)
+    assert spawned["trash"] is None and given.items() <= spawned[LANE].items()
+    assert not {"GIT_DIR", "OPENAI_API_KEY"} & set(spawned[LANE])
+
+
 def test_a_developers_own_clone_is_left_alone(world):
     named = world.foreign("named")
     git(world.body, "fetch", "-q", "--no-tags", "--filter=blob:none", world.url, named)
