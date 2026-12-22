@@ -15,13 +15,15 @@ brought from the remote that promised them, and only when none is missing does t
 unmarked store fails on the first one. Then ``git gc --auto`` runs in the foreground of this child: its own lock
 (``gc.pid``) has a stale check, and when to pack, what to prune and how long an unreachable object lives stay Git's
 rules and the repository's configuration. Should it fail in an unmarked store because an object in use is missing (a
-mark taken off by hand, a filtered fetch that landed late), the official remote is asked for it and Git runs again.
+mark taken off by hand, a filtered fetch that landed late), the app's update source is asked for it and Git runs again.
 
 An object nothing refers to may stay incomplete; an explicit fetch of such a commit brings the rest. A store whose
 objects cannot be brought keeps its mark, is still collected, and its row says so (Storage, beside the program).
 
 Only a checkout the app manages (``ouroboros-managed.json``) is looked at: a developer's own clone, partial by choice
-or not, is theirs. The job has a lane of its own: a first pass over a neglected store reads all of it.
+or not, is theirs. The job has a lane of its own: a first pass over a neglected store reads all of it. A stop ends
+this child, not the Git it started, which finishes on its own while its lock keeps a second one away; the update door
+ends both, and the next pass starts over.
 """
 from __future__ import annotations
 

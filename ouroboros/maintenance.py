@@ -841,7 +841,7 @@ class MaintenanceChildren:
     def request(self, *, retry: bool = False, lane: Optional[str] = None) -> None:
         """Ask every lane but the checkpoint's to look (RETRY also rechecks trash), or LANE's alone:
         the checkpoint lane looks when the server's 20 s duty names it (``store_checkpoint``)."""
-        for unit in (self._lanes if lane is not None else (lane for lane in self._lanes if lane is not self.checkpoint)):
+        for unit in (self._lanes if lane is not None else [unit for unit in self._lanes if unit is not self.checkpoint]):
             unit.request(retry=retry, lane=lane)
 
     def owed(self) -> bool:
