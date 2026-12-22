@@ -1,20 +1,11 @@
 """Wire assembly for completed Chat Completions, Responses and native Messages SSE replies.
 
-Doctrine: strict about completeness, tolerant about form. Terminal framing, a
-finish reason on every choice and structurally complete tool calls are the only
-hard requirements; identity, index and shape irregularities are forgiven
-first-wins/skip, and every forgiven fact is disclosed in the stream receipt as
-``anomalies``; a choice's output-limit finish stated after its kept first one also
-stays there as a typed fact (``later_output_limits``), for call admission alone.
-A Chat call-name fragment equal to the name so far is not appended (``a,a`` reads
-``a``), a different one is, each disclosed; other deltas stay intact.
-``tools/search.py`` (the Responses SSE consumer behind
-``web_search``) is the house precedent: it ignores unknown events, settles only
-on ``response.completed`` and never retries on form. Form forgiveness is the Chat
-assembler's doctrine; the native Messages assembler forgives only post-terminal
-shapes and still reports a malformed mid-stream frame as an unknown outcome — a
-deliberate boundary (Anthropic's SSE is stable; no recorded case exists), not an
-oversight.
+Chat requires terminal framing, finished choices and structurally complete calls.
+It counts forgiven irregularities and records the first few as anomalies (first identity
+wins, repeated call names do not append). Separate typed ``later_output_limits``
+govern call admission alone. A direct Z.ai interruption invalidates the batch even
+after a tool finish. Native Messages only forgives post-terminal shapes: its SSE is
+stable, with no known need to skip malformed mid-stream frames. Those stay unknown.
 
 Consumption belongs inside the physical send closure. Only protocol-complete
 assemblies leave it as responses; partial bytes stay in private observability
@@ -25,14 +16,17 @@ survives independently of the response's completeness or cancellation.
 from __future__ import annotations
 
 import copy, json, re, time
+from contextlib import suppress
 from typing import Any, Callable
 
 from ouroboros._usage_response import (
     OUTPUT_LIMIT_FINISH_REASONS, ChatUsageReceipt, merge_usage_reports, provider_answer, provider_cost_value,
     refusal_body_conflicts, reported_price, update_snapshot as _snapshot,
 )
-from ouroboros._usage_settlement import completed_stream_price, held_usage, response_price_snapshot, retain_stream, stated_meta
+from ouroboros._usage_settlement import completed_stream_price, held_usage, response_price_snapshot, stated_meta
+from ouroboros.llm_observability import chat_output_received, retain_stream
 from ouroboros.manual_pricing import stream_tier
+from ouroboros.zai_chat import ZaiStreamBatches, choice_index, message_has_work
 
 
 class IncompleteProviderStream(RuntimeError):
@@ -81,8 +75,10 @@ class ProviderStreamError(IncompleteProviderStream):
 
     code = ""
 
-    def __init__(self, body: dict, *, usage: Any = None, prior_usage: list[dict] | None = None):
+    def __init__(self, body: dict, *, usage: Any = None, prior_usage: list[dict] | None = None,
+                 private_batch: bool = False):
         self.body = copy.deepcopy(body)
+        self.private_batch = private_batch  # Projection only: the timeout/status ladder still owns the outcome.
         error = body.get("error")
         error = error if isinstance(error, dict) else {}
         code = error.get("code")
@@ -128,8 +124,9 @@ class ProviderStreamError(IncompleteProviderStream):
 
     @property
     def display_message(self) -> str:
-        return (STREAM_403_WORDS.get(self.stream_403_display_kind, STREAM_403_TIMEOUT_WORDS)
-                if self.numeric_stream_403 else "")
+        if self.numeric_stream_403:
+            return STREAM_403_WORDS.get(self.stream_403_display_kind, STREAM_403_TIMEOUT_WORDS)
+        return str(self) if self.private_batch else ""
 
 
 # The usage key under which the Chat adapter states its selected choice's label from the receipt's
@@ -287,6 +284,16 @@ def _has_text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _chat_tool_calls(calls: Any) -> Any:
+    """Wire ordinals order the list when complete; they are not part of the delivered calls."""
+    if not isinstance(calls, list):
+        return calls
+    if all(isinstance(call, dict) and _valid_index(call.get("index")) for call in calls):
+        calls = sorted(calls, key=lambda call: call["index"])
+    return [{key: value for key, value in call.items() if key != "index"}
+            if isinstance(call, dict) else call for call in calls]
+
+
 def _tool_call_problem(call: Any) -> str:
     """Why a tool call cannot be executed; empty when it is structurally complete."""
     if not isinstance(call, dict):
@@ -302,9 +309,7 @@ def _tool_call_problem(call: Any) -> str:
     if not isinstance(payload, dict) or not isinstance(payload.get("name"), str) or not payload["name"]:
         return f"{kind}.name missing"
     field = "arguments" if kind == "function" else "input"
-    if not isinstance(payload.get(field), str):
-        return f"{kind}.{field} is not text"
-    return ""
+    return "" if isinstance(payload.get(field), str) else f"{kind}.{field} is not text"
 
 
 class _Accumulator:
@@ -333,9 +338,11 @@ class ChatAccumulator(_Accumulator):
         self.body: dict = {"object": "chat.completion"}
         self.merge_usage = held_usage if provider == "aimlapi" else merge_usage_reports
         common = ("usage", "total_cost_usd", "metadata", "openrouter_metadata")
-        self.report_keys = (*common, "meta", "is_byok") if provider == "aimlapi" else common
+        self.report_keys = (*common, "meta", "is_byok") if provider == "aimlapi" else (
+            (*common, "error", "is_byok") if provider == "zai" else common)
         self.choices: dict[int, dict] = {}
         self.expected_choices = expected_choices
+        self.zai_batches = ZaiStreamBatches(expected_choices) if provider == "zai" else None
         self.on_generation_id = on_generation_id
         self.later_output_limits: dict[int, str] = {}  # choice index -> an output limit stated after its kept finish
         self.token_receipt = ChatUsageReceipt(attempt_id, provider)
@@ -359,18 +366,28 @@ class ChatAccumulator(_Accumulator):
             self.on_generation_id(chunk.get("id"))
         self.token_receipt.observe_frame(chunk, len(self.usage_reports))
         self.token_receipt.tiers.observe(chunk)  # Chat alone states its tier per frame; elsewhere the envelope does
+        choices = chunk.get("choices")
+        mixed = self.zai_batches.observe(choices) if self.zai_batches is not None else ()
         if isinstance(chunk.get("error"), dict):
-            # The exception carries this frame's total verbatim. Keep the preceding envelope as a fallback.
-            _snapshot(self.body, {key: value for key, value in chunk.items()
-                                  if key not in {"choices", "usage", "object", "total_cost_usd"}})
-            raise ProviderStreamError(chunk, usage=merge_usage_reports(self.body.get("usage"), chunk.get("usage")),
-                                      prior_usage=self.usage_reports)
+            # Keep the frame's own bill in error.body; the cumulative usage is fallback evidence only.
+            error = ProviderStreamError(chunk, usage=merge_usage_reports(self.body.get("usage"), chunk.get("usage")),
+                                        prior_usage=self.usage_reports,
+                                        private_batch=bool(self.zai_batches and self.zai_batches.private_batch))
+            if error.explicit_timeout or not mixed:
+                if self.zai_batches is not None:
+                    self.zai_batches.observe_raised_work(choices, self.choices, self.token_receipt,
+                                                         len(self.usage_reports), _chat_tool_calls)
+                _snapshot(self.body, {key: value for key, value in chunk.items()
+                                      if key not in {"choices", "usage", "object", "total_cost_usd"}})
+                raise error
+            # The mixed frame's error stays on the private wire and in the ordered billing reports.
+            self.zai_batches.defer_error(mixed, error)
         report = {key: chunk[key] for key in self.report_keys if chunk.get(key) is not None}
         for key, value in chunk.items():
             if key == "service_tier":
                 self.body[key] = value  # A later explicit null withdraws an earlier tier.
                 continue
-            if key in {"choices", "object", "obfuscation"} or value is None:
+            if key in {"choices", "object", "obfuscation"} or value is None or (key == "error" and isinstance(value, dict)):
                 continue
             if key in {"id", "model"} and self.body.get(key) not in (None, value):
                 self._note(f"{key}: {self.body[key]!r} then {value!r}; kept first")
@@ -385,7 +402,6 @@ class ChatAccumulator(_Accumulator):
                 self.body[key] = self.merge_usage(self.body.get(key), value)
             else:
                 _snapshot(self.body, {key: value})
-        choices = chunk.get("choices")
         if isinstance(choices, list):
             for position, update in enumerate(choices):
                 self._accept_choice(position, update, chunk)
@@ -400,9 +416,8 @@ class ChatAccumulator(_Accumulator):
         if not isinstance(update, dict):
             self._note(f"choice at position {position} is not an object; skipped")
             return
-        index = update.get("index")
-        if not _valid_index(index) or (self.expected_choices == 1 and index != 0):
-            index = 0 if self.expected_choices == 1 else position
+        index = choice_index(position, update, self.expected_choices)
+        if not _valid_index(update.get("index")) or index != update["index"]:
             self._note(f"choice at position {position}: index {update.get('index')!r}; used {index}")
         delta = update.get("delta")
         if not isinstance(delta, dict):
@@ -412,9 +427,8 @@ class ChatAccumulator(_Accumulator):
             self._note(f"choice {index}: delta is {type(delta).__name__}, not an object; treated as empty")
             delta = {}
         choice = self.choices.setdefault(index, {"index": index, "message": {"role": "assistant", "content": None}})
-        # OpenRouter's final usage frame repeats finish_reason and an empty
-        # delta. It updates accounting without creating a second answer.
-        substantive = any(value not in (None, "", [], {}) for key, value in delta.items() if key != "role")
+        substantive = any(k != "role" and v not in (None, "", [], {}) for k, v in delta.items()) or (
+            self.zai_batches is not None and message_has_work(update.get("message"), choice["message"], _chat_tool_calls))
         if substantive:
             self.token_receipt.last_work_report = len(self.usage_reports)
         if choice.get("finish_reason") and substantive:
@@ -425,13 +439,17 @@ class ChatAccumulator(_Accumulator):
             _delta(choice.setdefault("logprobs", {}), logprobs, self._note)
         elif logprobs is not None:
             self._note(f"choice {index}: logprobs is {type(logprobs).__name__}, not an object; skipped")
-        finish = update.get("finish_reason")
-        if finish is not None:
+        # An OpenRouter usage tail can echo the finish with an empty delta.
+        if (finish := update.get("finish_reason")) is not None:
             if not isinstance(finish, str) or not finish:
                 self._note(f"choice {index}: finish_reason {finish!r} is not a non-empty string; ignored")
             elif finish == "error":
+                if self.zai_batches is not None:
+                    self.zai_batches.observe_raised_work(chunk.get("choices"), self.choices, self.token_receipt,
+                                                         len(self.usage_reports), _chat_tool_calls)
                 raise ProviderStreamError({**chunk, "error": {"type": "stream_finish_error"}},
-                                          usage=self.body.get("usage"), prior_usage=self.usage_reports)
+                                          usage=self.body.get("usage"), prior_usage=self.usage_reports,
+                                          private_batch=bool(self.zai_batches and self.zai_batches.private_batch))
             elif choice.get("finish_reason") not in (None, finish):
                 self._note(f"choice {index}: finish_reason {choice['finish_reason']!r} then {finish!r}; kept first")
                 if (finish.strip().lower() in OUTPUT_LIMIT_FINISH_REASONS
@@ -449,10 +467,8 @@ class ChatAccumulator(_Accumulator):
     def result(self) -> dict:
         """Judge once, after terminal framing: unknown outcome vs. unusable body."""
         if not self.done:
-            # A body the provider closed cleanly after every choice finished is
-            # terminal framing too ([DONE] is the other witness); a close before
-            # that is the one unknown outcome this assembler still reports.
-            if not self._choices_finished():
+            # Otherwise a clean close after every choice finished can stand; Z.ai tool replies need [DONE].
+            if (self.zai_batches is not None and self.zai_batches.requires_done) or not self._choices_finished():
                 raise IncompleteProviderStream("Stream ended without complete terminal framing")
             self._note("stream closed without [DONE] after every choice finished")
             self.done = True
@@ -465,11 +481,13 @@ class ChatAccumulator(_Accumulator):
                 self._reject(f"{path}: no finish_reason after the terminal frame")
             message = choice["message"]
             calls = message.get("tool_calls")
+            if self.zai_batches is not None and (failure := self.zai_batches.interrupted_batch(choice["index"])):
+                self._reject(f"{path}: interrupted tool batch ({failure})", interrupted=True,
+                             source=self.zai_batches.classification_source(choice["index"]))
             if calls is not None and not isinstance(calls, list):
                 self._reject(f"{path}: tool_calls is {type(calls).__name__}, not a list")
             for position, call in enumerate(calls or []):
-                problem = _tool_call_problem(call)
-                if problem:
+                if problem := _tool_call_problem(call):
                     self._reject(f"{path} tool call {position}: {problem}")
             legacy = message.get("function_call")
             if legacy is not None and (not isinstance(legacy, dict) or not isinstance(legacy.get("name"), str)
@@ -477,42 +495,24 @@ class ChatAccumulator(_Accumulator):
                 self._reject(f"{path} function_call: name or arguments incomplete")
         return body
 
-    def _reject(self, detail: str) -> None:
-        raise RejectedProviderStream(f"Stream rejected after terminal framing: {detail}",
-                                     usage=self.body.get("usage"), anomalies=self.anomalies)
+    def _reject(self, detail: str, *, interrupted: bool = False, source: BaseException | None = None) -> None:
+        error = RejectedProviderStream(f"Stream rejected after terminal framing: {detail}",
+                                       usage=self.body.get("usage"), anomalies=self.anomalies)
+        error.interrupted_tool_batch = interrupted
+        error._zai_interruption_classification = source
+        raise error
 
     def output_received(self) -> bool:
-        """Whether a typed model-output field carried non-blank text before the stream ended.
-
-        Content, reasoning text or summary, encrypted reasoning data and tool-call argument
-        text count; a role, an id, a name-only call start, usage and keep-alives do not.
-        """
-        for choice in self.choices.values():
-            message = choice["message"]
-            details = message.get("reasoning_details")
-            calls = message.get("tool_calls")
-            payloads = [call.get(kind) for call in (calls if isinstance(calls, list) else [])
-                        if isinstance(call, dict) for kind in ("function", "custom")]
-            if (any(_has_text(message.get(key)) for key in ("content", "reasoning", "reasoning_content"))
-                    or any(isinstance(row, dict) and any(_has_text(row.get(key)) for key in ("text", "summary", "data"))
-                           for row in (details if isinstance(details, list) else []))
-                    or any(isinstance(payload, dict) and (_has_text(payload.get("arguments")) or _has_text(payload.get("input")))
-                           for payload in (*payloads, message.get("function_call")))):
-                return True
-        return False
+        return bool(self.zai_batches and self.zai_batches.wire_output_received) or any(
+            chat_output_received(choice["message"]) for choice in self.choices.values())
 
     def partial(self) -> dict:
         body = copy.deepcopy(self.body)
         _snapshot(body, {"meta": stated_meta(self.usage_reports)})  # Only the AI/ML reports carry this input.
         body["choices"] = [copy.deepcopy(self.choices[key]) for key in sorted(self.choices)]
         for choice in body["choices"]:
-            calls = choice["message"].get("tool_calls")
-            if isinstance(calls, list) and calls:
-                if all(isinstance(call, dict) and _valid_index(call.get("index")) for call in calls):
-                    calls.sort(key=lambda call: call["index"])
-                for call in calls:
-                    if isinstance(call, dict):
-                        call.pop("index", None)
+            if isinstance(calls := choice["message"].get("tool_calls"), list) and calls:
+                choice["message"]["tool_calls"] = _chat_tool_calls(calls)
         return body
 
 
@@ -795,7 +795,6 @@ class _StreamAssembly:
     def bind_pending_generations(self) -> None:
         """One transaction per newly observed ID; async callers join off-loop."""
         pending, self.pending_generations = self.pending_generations, []
-        self.generation_bound = False
         try:
             from ouroboros.usage_accounting import bind_provider_generation
 
@@ -881,22 +880,27 @@ class _StreamAssembly:
         return self.accumulator.done
 
     def retain(self, *, complete: bool, error: BaseException | None = None, assembled: dict | None = None) -> dict:
+        acc = self.accumulator
         if error is not None:
             self.preserve_failure_usage(error)
-            if assembled is not None and isinstance(self.accumulator, ChatAccumulator):
+            if isinstance(acc, ChatAccumulator) and acc.zai_batches and acc.zai_batches.private_batch:
+                error.private_batch = True  # The marker also survives a transport failure after the interruption.
+            if assembled is not None and isinstance(acc, ChatAccumulator):
                 error._assembled_chat_usage = assembled.get("usage")  # Counters only; [DONE] alone does not validate the reply.
         from ouroboros.usage_accounting import last_physical_attempt_capture
         attempt_id = str(getattr(last_physical_attempt_capture(), "attempt_id", "") or "")
+        duration = round(max(0.0, time.monotonic() - self._started_mono) * 1000)
+        zai = isinstance(acc, ChatAccumulator) and acc.zai_batches is not None
+        if zai and self._ttft_ms is None and acc.output_received():
+            self._ttft_ms = duration  # The fault carried the first output; feed did not get to stamp it.
         facts = {"attempt_id": attempt_id, "complete": complete,
-                 "generation_id": self.generation_id or self.accumulator.body.get("id", ""),
-                 "duration_ms": round(max(0.0, time.monotonic() - self._started_mono) * 1000),
+                 "generation_id": self.generation_id or acc.body.get("id", ""), "duration_ms": duration,
                  **({"ttft_ms": self._ttft_ms} if self._ttft_ms is not None else {}),
-                 "anomalies": self.accumulator.anomaly_facts()}
-        if limits := getattr(self.accumulator, "later_output_limits", None):  # Chat: per choice of this attempt
+                 "anomalies": acc.anomaly_facts()}
+        if limits := getattr(acc, "later_output_limits", None):  # Chat: per choice of this attempt
             facts["later_output_limits"] = {str(index): label for index, label in limits.items()}
-        acc = self.accumulator
         if error is not None or isinstance(acc, ResponsesAccumulator):
-            facts["model_output_received"] = acc.output_received()
+            facts["model_output_received"] = self._ttft_ms is not None if zai else acc.output_received()
             if isinstance(acc, ResponsesAccumulator):
                 facts["refusal_prior_work"] = acc.prior_work
             else:
@@ -910,7 +914,7 @@ class _StreamAssembly:
             facts["generation_bound"] = True
         if self.generation_binding_error:
             facts["generation_binding_error"] = self.generation_binding_error
-        return retain_stream(self.raw, self.accumulator.partial(), facts, error)
+        return retain_stream(self.raw, acc.partial(), facts, error)
 
     def result(self) -> dict:
         for event, data in self.frames.feed(b"", final=True):
@@ -954,10 +958,8 @@ def consume_stream(stream: Any, *, native: bool = False, expected_choices: int =
             exc = PhysicalDispatchInterrupted(interrupted[0])
         # A rejected body that reached its terminal frame is complete wire.
         assembly.retain(complete=assembly.accumulator.done, error=exc, assembled=body)
-        try:
+        with suppress(BaseException):  # Cleanup cannot replace the stream/cancellation cause.
             response.close()
-        except BaseException:
-            pass  # Cleanup cannot replace the original stream/cancellation cause.
         raise exc
     finally:
         cancel_timers()
@@ -992,9 +994,7 @@ async def consume_stream_async(stream: Any, *, expected_choices: int = 1, respon
         await response.aclose()
     except BaseException as exc:
         assembly.retain(complete=assembly.accumulator.done, error=exc, assembled=body)
-        try:
+        with suppress(BaseException):  # Preserve the original stream/cancellation cause.
             await response.aclose()
-        except BaseException:
-            pass
         raise
     return assembly.completed_response(body)

@@ -1,12 +1,9 @@
 """The recovery ladder: what a failed or poisoned send is retried as.
 
-A provider failure arrives as an exception or as an HTTP 200 whose body carries
-the error instead. Either way the question is the same and is answered here, in
-one ordered ladder: re-ask a router whose final verdict is its own without
-fallbacks, drop a rejected cache parameter, drop or re-floor a rejected optional
-parameter, strip replayed reasoning and unpin the endpoint, or reroute the same
-model to a healthy sibling. The two drivers (sync and async) are the only
-callers that decide how far down the ladder a call walks.
+Both drivers (sync and async) own the retry order for exceptions and HTTP 200
+body errors: router re-ask, cache and optional parameter repair, reasoning
+and endpoint unpinning, same-model rerouting. A rejected tool batch is a
+terminal reply, never a request-shape refusal.
 """
 
 
@@ -22,10 +19,10 @@ from functools import partial
 from typing import Any, Dict, Optional
 
 from ouroboros._usage_response import (
-    _plain, failed_chat_completion, failed_chat_completion_shows_work, provider_body_error, refusal_body_conflicts,
-    refusal_failure_payload, stamp_physical_timing,
+    _plain, failed_chat_completion, failed_chat_completion_shows_work, provider_body_error,
+    refusal_body_conflicts, refusal_failure_payload, stamp_physical_timing,
 )
-from ouroboros.llm_ollama import limit_compatible_send
+from ouroboros.llm_ollama import forget_rejection, limit_compatible_send
 from ouroboros.local_role_order import (
     body_refusal, note_accepted, note_accepted_async, ordinary_accepted, remember_alternating, role_order_refused,
     role_order_retry, role_order_unlearned,
@@ -53,6 +50,7 @@ from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.pricing import openrouter_has_conditional_media
 from ouroboros.pricing_catalog import pin_tariff
 from ouroboros.llm_stream import ProviderStreamError, consume_stream, consume_stream_async
+from ouroboros.zai_chat import reject_interrupted_json
 from ouroboros.openai_responses import responses_route
 from ouroboros.openai_responses_custody import EXCHANGE_TARGET_KEY, REPLAYED_TARGET_KEY, replay_exposure
 from ouroboros.qwencloud import mark_qwencloud_attempt
@@ -100,10 +98,6 @@ def _rediscovers_on_failure(driver: Any) -> Any:
     import functools
     import inspect
 
-    def forget(target: Any, error: Exception) -> None:
-        from ouroboros.llm_ollama import forget_rejection
-        forget_rejection(target, error)
-
     # The driver's keyword-only options pass through unchanged: the search legs send ``search_server_tool``.
     if inspect.iscoroutinefunction(driver):
         @functools.wraps(driver)
@@ -111,7 +105,7 @@ def _rediscovers_on_failure(driver: Any) -> Any:
             try:
                 return await driver(self, create_fn, kwargs, target, **options)
             except Exception as error:
-                forget(target, error)
+                forget_rejection(target, error)
                 raise
         return driven_async
 
@@ -120,7 +114,7 @@ def _rediscovers_on_failure(driver: Any) -> Any:
         try:
             return driver(self, create_fn, kwargs, target, **options)
         except Exception as error:
-            forget(target, error)
+            forget_rejection(target, error)
             raise
     return driven
 
@@ -133,15 +127,16 @@ def _response_body_error(client: Any, response: Any, *, for_retry: bool = False)
         return None
 
 
-def _check_received_tier_error(client, response, request, target, candidate, *, account_received: bool = False):
+def _check_received_error(client, response, request, target, candidate, *, account_received: bool = False):
     """Adapt a returned body error to the same physical failure as an SDK exception. Only an uncontradicted refusal
     proves no work. A contradicted one stays a failure on a chat send; a search leg (``account_received``) keeps it
     as the reply it received, so its own attempt row and its one usage event carry what that reply reported."""
-    if request.submitted_processing_mode not in {"priority", "flex", "fast", "ultrafast"}:
-        return
-    body = _plain(response)
-    native = client._provider_body_error(body)
-    if native:
+    tier = request.submitted_processing_mode in {"priority", "flex", "fast", "ultrafast"}
+    zai_json = request.provider == "zai" and not candidate.get("stream")
+    body = _plain(response) if tier or zai_json else None
+    if zai_json and isinstance(body, dict):
+        reject_interrupted_json(body, response, getattr(last_physical_attempt_capture(), "attempt_id", ""))
+    if tier and (native := client._provider_body_error(body)):
         error = RuntimeError(str(native.get("message") or "Provider refused the submitted processing tier"))
         error.status_code, error.body = native.get("status_code", native.get("code")), body
         error.response, error.response_body_error = response, True
@@ -594,8 +589,7 @@ class _RecoveryLadderMixin:
                     if refusal is error:
                         raise
                     raise refusal from error
-                _check_received_tier_error(self, response, request, target, candidate,
-                                           account_received=search_server_tool)
+                _check_received_error(self, response, request, target, candidate, account_received=search_server_tool)
                 return response
 
             try:
@@ -824,7 +818,7 @@ class _RecoveryLadderMixin:
                     if refusal is error:
                         raise
                     raise refusal from error
-                _check_received_tier_error(self, response, request, target, candidate)
+                _check_received_error(self, response, request, target, candidate)
                 return response
 
             try:

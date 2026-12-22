@@ -33,6 +33,7 @@ from ouroboros.provider_connections import (
 )
 from ouroboros.provider_models import parse_model_route
 from ouroboros.utils import atomic_write_json, json_update_lock, read_json_dict, utc_now_iso
+from ouroboros.zai_chat import private_batch_diagnostic
 
 log = logging.getLogger(__name__)
 
@@ -271,12 +272,15 @@ def extract_provider_words(
     *,
     limit: int = _WORDS_LIMIT,
 ) -> str:
-    """Bounded, redacted single-line verbatim sentence from the provider's refusal."""
-    if getattr(exc, "numeric_stream_403", False):
-        return str(exc.display_message)[:limit]  # the closed stream-403 wording, never its private frame
+    """Bounded provider words or a closed host diagnostic when the rejected body must stay private."""
+    if closed := private_batch_diagnostic(exc):
+        return closed[:limit]
     from ouroboros._usage_response import provider_answer
+    from ouroboros.llm_stream import ProviderStreamError
     from ouroboros.observability import redact_projection
 
+    if isinstance(exc, ProviderStreamError) and (closed := exc.display_message):
+        return closed[:limit]
     text = ""
     source = exc if exc is not None else (payload if isinstance(payload, Mapping) else None)
     if source is not None:
@@ -314,6 +318,8 @@ def extract_openrouter_attempts(
     limit: int = _UPSTREAM_LIMIT,
 ) -> List[List[Any]]:
     """Extract bounded ``[provider, status]`` pairs from OpenRouter failure metadata."""
+    if private_batch_diagnostic(exc):
+        return []  # Rejected tool-batch envelopes are private, including provider-shaped sidecars.
     from ouroboros._usage_response import provider_failure_payload
 
     body = payload if isinstance(payload, Mapping) else None
@@ -618,7 +624,8 @@ def observe_attempt_outcome(
     """Best-effort hook from physical attempt settlement to ``route_health.json``."""
     try:
         provider = str(getattr(reservation, "provider", "") or "").strip().lower()
-        if provider not in PROVIDER_KINDS:
+        if provider not in PROVIDER_KINDS or private_batch_diagnostic(exc):
+            # A rejected generation cannot testify about whether this connection admits requests.
             return
         drive_root = getattr(reservation, "drive_root", None)
         connection = str(getattr(reservation, "connection", "") or "")
@@ -746,6 +753,19 @@ def announce_api_key_wait(waiter: Any, error: Exception, model: str, reason: str
                  "connection_revision": refused,
                  "provider_display": {"_last_llm_provider_message": extract_provider_words(exc=error)}},
     )
+
+
+def connection_refusal_conflict(error: BaseException, status: int | None) -> bool | None:
+    """Whether work contradicts a raised connection refusal; None leaves legacy non-wire errors unchanged."""
+    from ouroboros.failure_classification import raised_refusal_conflicts
+    from ouroboros.llm_stream import ProviderStreamError
+    from ouroboros.transport_custody import http_response_on_chain
+
+    if private_batch_diagnostic(error):  # an interrupted direct tool batch is evidence of work
+        return True
+    if isinstance(error, ProviderStreamError) or http_response_on_chain(error):
+        return raised_refusal_conflicts(error, status)
+    return None
 
 
 def failure_health(drive_root: Any, route: Any, failure: Mapping[str, Any]) -> tuple[bool, Optional[dict]]:
