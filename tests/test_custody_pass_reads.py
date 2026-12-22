@@ -12,11 +12,13 @@ registration for days. These laws hold the readers to the rows written since thi
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from ouroboros import delegate_custody as custody
 from ouroboros import delegate_custody_current as current
-from ouroboros import delegate_terminal, store
+from ouroboros import delegate_terminal, store, store_hot_facts, store_import
 from ouroboros.task_results import load_task_result, write_task_result
 
 
@@ -63,6 +65,49 @@ def test_a_row_that_left_the_held_set_leaves_the_answer(tmp_path):
     _put(tmp_path, _held("closing", patch_disposed="applied"), state=current.CLOSED)
     assert set(current.held_runs(tmp_path)) == {"kept"}
     assert set(current._HELD_SEEN[str(tmp_path)]) == {"kept"}, "the memory keeps the held set only"
+
+
+def _listing_plans(root) -> list:
+    """The plan of every statement one listing runs while no row moved, taken from the production read itself."""
+    ran = []
+    with store.open_store(root, write=False) as txn:
+        spy = SimpleNamespace(meta=txn.meta, conn=SimpleNamespace(
+            execute=lambda sql, *args: ran.append((sql, args)) or txn.conn.execute(sql, *args)))
+        stamps, _selected, known, texts = current._held_listing(spy, root)
+        assert set(stamps) == set(known) and not texts
+        return [row["detail"] for sql, args in ran for row in txn.conn.execute(f"EXPLAIN QUERY PLAN {sql}", *args)]
+
+
+@pytest.mark.parametrize("entry", ["fresh", "boot", "first_touch"])
+def test_the_held_listing_answers_from_its_index_alone(tmp_path, entry):
+    """It runs every few seconds, and the stamps stand after the facts text in the row: without the index each listing
+    walks every held row's overflow pages. An older store gains it once, with its version, never by a passive read."""
+    _put(tmp_path, _held("run", note="x" * 20_000), _held("closing"))
+    _put(tmp_path, _held("closing"), state=current.CLOSED)
+    assert set(current.held_runs(tmp_path)) == {"run"}  # its facts are held from here: the next listing reads stamps only
+    covered = "COVERING INDEX custody_held_stamp"
+    if entry != "fresh":
+        before = store_hot_facts.HELD_STAMP_VERSION - 1
+        with store.open_store(tmp_path, write=True) as txn:
+            txn.conn.execute("DROP INDEX custody_held_stamp")
+            txn.set_meta("schema_version", before)
+        assert not any(covered in plan for plan in _listing_plans(tmp_path)), "an older store is read as before"
+        with pytest.raises(RuntimeError, match="stopped"), store.open_store(tmp_path, write=True) as txn:
+            txn.set_meta("schema_version", store_hot_facts.HELD_STAMP_VERSION)
+            raise RuntimeError("stopped between the index and the commit")
+        with store.open_store(tmp_path, write=False) as txn:
+            assert txn.meta("schema_version") == before, "the index and its version commit together"
+        assert not any(covered in plan for plan in _listing_plans(tmp_path))
+        if entry == "boot":
+            store_import.ensure_current_store(tmp_path, with_children=False)
+        else:
+            store_import.upgrade_current_schema(tmp_path)
+    for analyzed in (False, True):
+        assert _listing_plans(tmp_path) and all(covered in plan for plan in _listing_plans(tmp_path)), analyzed
+        with store.open_store(tmp_path, write=True) as txn:
+            txn.conn.execute("ANALYZE")
+    _put(tmp_path, _held("closing"))  # a run held again
+    assert set(current.held_runs(tmp_path)) == {"run", "closing"}
 
 
 def test_each_reader_receives_its_own_entries(tmp_path):
