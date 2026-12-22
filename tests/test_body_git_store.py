@@ -125,6 +125,12 @@ def test_an_object_nobody_can_bring_keeps_the_mark_and_waits_for_new_packs(world
     assert len(world.packs()) <= 3, "collected all the same: the mark tells Git what may be missing"
     assert world.row()["errors"][0].startswith("1 objects in use are missing") and not world.due()
     assert world.url not in json.dumps(world.row())  # a remote's address may carry a credential
+    left, pack = world.packs(), world.body / ".git" / "objects" / "pack"
+    world.one_more_pack("one came")
+    [young] = pack.glob("*.mtimes")
+    for path in pack.glob(f"{young.stem}.*"):  # and one went: as many as the pass left, but not the same
+        path.unlink()
+    assert len(world.packs()) == len(left) and world.packs() != left and world.due()
 
     away.rename(world.server)
     git(world.body, "cat-file", "-e", world.foreign("early"))
