@@ -682,6 +682,92 @@ def test_rebuilding_a_withheld_copy_after_a_tag_change(install_http, monkeypatch
         "released", "released" if replacement == "changed-twice" else "settled"]
 
 
+@pytest.mark.parametrize("tag, ending, asynchronous", [
+    pytest.param(tag, ending, asynchronous, id=f"{tag}-{ending}-{'async' if asynchronous else 'sync'}")
+    for tag, ending in (
+        ("same-tag", "stands"), ("supports-tools", "stands"), ("same-tag", "unwaited"), ("supports-tools", "unwaited"),
+        ("same-tag", "withdrawn-waiting"), ("same-tag", "withdrawn-reading"), ("supports-tools", "withdrawn-reading"),
+        ("busy-once", "stands"), ("busy-once", "withdrawn-reading"), ("supports-tools", "withdrawn-rebuilding"),
+        ("supports-tools", "withdrawn-rebuilt"), ("same-tag", "stopped"), ("same-tag", "cancelled"))
+    for asynchronous in (False, True) if asynchronous or ending != "cancelled"])
+def test_after_its_last_tag_read_a_waited_copy_goes_on_only_by_its_callers_word(
+        install_http, monkeypatch, data_root, tag, ending, asynchronous):  # noqa: F811
+    """A copy without its catalogue reads its tag once more after its queue admitted it. When its call has waited, the
+    caller is asked again before anything follows that read: its one repeat for a busy server, the chat of an unchanged
+    tag, or each read and the chat of the copy built anew for a changed one. A Stop or a cancellation that comes with
+    that word holds the chat as well. Nothing sent, the attempt is given back. A call that did not wait is asked
+    nothing."""
+    import asyncio
+
+    from ouroboros import _usage_wait, model_wait
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+    from ouroboros.physical_attempt_context import LinkedRowsWithheld, with_queue_wait_admission
+    from tests._usage_store_testing import attempt_rows_in_start_order
+
+    server = install_http(_Ollama(["completion"], template_source="go_template"))
+    target = _native_route(monkeypatch)
+    prepared, confirmed, rebuilt = 3, 4, 7  # the requests made once each of these reads its tag
+    withdrawn_at = {"withdrawn-reading": confirmed, "withdrawn-rebuilding": confirmed + 1, "withdrawn-rebuilt": rebuilt}
+    paths, asked, gone, stopped, caller = [], [], [], [], []
+    mark, control = ua.mark_dispatched, model_wait.dispatch_control_reason
+
+    def serve(request):
+        paths.append(request.url.path)
+        if asynchronous and not caller:
+            caller.append(asyncio.current_task())
+        if tag == "supports-tools" and len(paths) == confirmed:
+            server.shown["capabilities"] = ["completion", "tools"]
+        if len(paths) == withdrawn_at.get(ending):
+            gone.append(True)
+        if tag == "busy-once" and len(paths) == confirmed:
+            return httpx.Response(503, json={"error": "busy"})
+        return server(request)
+
+    def dispatched(*args, **kwargs):
+        if ending != "unwaited" and len(paths) == prepared:
+            _usage_wait._note_presend_wait()  # as on contention, without a real wait or competing writer
+            gone.extend([True] * (ending == "withdrawn-waiting"))
+        return mark(*args, **kwargs)
+
+    def admission():
+        asked.append(len(paths))
+        if gone or ending == "unwaited":
+            raise LinkedRowsWithheld("withdrawn")
+        if ending == "stopped" and len(paths) == confirmed:
+            stopped.append(True)
+        if ending == "cancelled" and len(paths) == confirmed:
+            caller[0].get_loop().call_soon_threadsafe(caller[0].cancel)
+            assert _usage_wait._CANCEL.get().wait(5), "the caller left while its word was still open"
+
+    install_http(serve)
+    monkeypatch.setattr(ua, "mark_dispatched", dispatched)
+    monkeypatch.setattr(model_wait, "dispatch_control_reason",
+                        lambda *args, **kwargs: "cancelled" if stopped else control(*args, **kwargs))
+    goes_on = ending in ("stands", "unwaited")
+    with ua.usage_scope(_scope(data_root)), with_queue_wait_admission(admission):
+        args = dict(target=target, tools=TOOLS, tools_optional=True, asynchronous=asynchronous)
+        if goes_on:
+            assert chat(**args)[0]["content"] == "391"
+        else:
+            with pytest.raises({"stopped": PhysicalDispatchInterrupted, "cancelled": asyncio.CancelledError}.get(
+                    ending, LinkedRowsWithheld)):
+                chat(**args)
+    reads = ["/api/version", "/api/ps", "/api/show"]
+    before_chat = [*reads, "/api/show", *{"supports-tools": reads, "busy-once": ["/api/show"]}.get(tag, [])]
+    rows = attempt_rows_in_start_order(data_root)
+    if goes_on:
+        assert paths == [*before_chat, "/api/chat", "/api/ps"]
+        assert [bool(post.get("tools")) for post in server.posts] == [tag == "supports-tools"]
+        assert [row["state"] for row in rows] == ["released"] * (tag == "supports-tools") + ["settled"]
+        assert set(asked) == (set(range(prepared, len(before_chat) + 1)) if ending == "stands" else set())
+    else:
+        held = withdrawn_at.get(ending, prepared if ending == "withdrawn-waiting" else confirmed)
+        assert paths == before_chat[:held] and asked[-1] == held, "nothing is read or sent past the word that held it"
+        reason = {"stopped": "_PhysicalSendNotStarted", "cancelled": "PresendReadCancelled"}.get(
+            ending, "_WithheldCatalogueExpired" if tag == "supports-tools" else "LinkedRowsWithheld")
+        assert [(row["state"], row["reason"]) for row in rows] == [("released", f"before_dispatch_failed:{reason}")]
+
+
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("tag", ["healthy", "same-tag", "supports-tools", "still-unavailable", "strict", "leave-revoked",
                                  "recovers-to-tools", "recovers-to-chat"])

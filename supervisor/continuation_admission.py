@@ -796,6 +796,7 @@ def _successor_task(q: Any, predecessor: str, result: Dict[str, Any], binding: D
     # never the room's newer choice.
     from ouroboros.route_choice import (DEFAULT_PROCESSING, LEAD_KEY, MODEL_ROLE_SETTINGS, PROCESSING_KEY, lead_snapshot,
                                         processing_snapshot)
+    from ouroboros.route_rules import carried as routing_carried
 
     model_role = model_role if model_role in MODEL_ROLE_SETTINGS else ""
     lead = lead_snapshot(metadata.get(LEAD_KEY))
@@ -838,6 +839,9 @@ def _successor_task(q: Any, predecessor: str, result: Dict[str, Any], binding: D
             **({"project_id": binding["project_id"]} if binding.get("project_id") else {}),
             **({"model_role": model_role} if model_role else {}),
             **({LEAD_KEY: lead} if lead else {}),
+            # Retain the router's revision and the chosen lead's recipient approval. Never route a successor
+            # again, even after an ask whose outcome is unknown (``route_rules.carried``).
+            **routing_carried(result),
             PROCESSING_KEY: processing,
             **({"resource_intent": dict(intent)} if isinstance(intent, dict) and intent.get("kind") else {}),
             # The same work's withheld tools, protected artifacts, resources, criteria, executor and teardown.

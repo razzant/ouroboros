@@ -228,17 +228,18 @@ def _state_costs(drive_root, configured_limit):
 
 
 def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: Optional[tuple] = None,
-                    authors: Optional[dict] = None, folder_waits: Optional[dict] = None) -> Dict[str, Any]:
+                    authors: Optional[dict] = None, folder_waits: Optional[dict] = None,
+                    model_catalog: Optional[tuple] = None) -> Dict[str, Any]:
     """Collect every heavy synchronous input for ``/api/state`` in the publisher's executor job after its probe.
 
-    The census uses the probe's direct turns, Presence authors, checkout identities and folder waits;
-    callers without a probe read them here.
+    Reuse the probe's observations, including the live extension model catalog; callers without a probe read them here.
     """
     from ouroboros.tools.github import github_token_from_env_or_settings
     from ouroboros.config import load_settings
     from ouroboros.composer_cognition import main_chat_choice, main_cognition
     from ouroboros.model_slots import processing_tiers
     from ouroboros.route_choice import configured_references
+    from ouroboros.routing_policy import public_settings as model_routing_settings
     from ouroboros.subagent_runtime import subagents_availability
     from ouroboros.settings_setup_contract import resolve_total_budget_usd
     from ouroboros.server_liveness import job_facts
@@ -360,6 +361,7 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
         "processing_tiers": processing_tiers(settings),
         # The page reads the choice and whether a saved Ultrafast is withheld; the destination stays with the host.
         "main_chat": main_chat,
+        "model_routing": model_routing_settings(settings, catalog=model_catalog),
         # The recipient each shown route's original goes to, as an opaque word the page returns at Send
         # (``vision_media.recipient_witnesses``; ``composer_cognition.accepted_web_choices`` compares it).
         "media_recipients": _media_recipients(main_route, main_chat, projects),
@@ -372,7 +374,8 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
         # The map names its own revision (a digest of what a reader receives); a failed read has none.
         "task_bindings_revision": map_revision(sent_bindings) if bindings_complete else "",
         # A carried Presence turn is a census row of its own kind (CLIENT_CONTRACT), never the owner's direct turn.
-        "active_direct_turns": [row for row in direct_turns if row.get("kind") != "presence"],
+        "active_direct_turns": [{key: value for key, value in row.items() if key != "model_routing_result"}
+                                for row in direct_turns if row.get("kind") != "presence"],
         "active_chat_activities": activities,
         "active_chat_activities_complete": census_complete,
         # A failed Evolution read does not become reusable just because the independent census succeeded.
@@ -1371,11 +1374,12 @@ def current_work_in_room(drive_root: Any, task_bindings: Any, matches: Callable[
 
 
 def _production(request: Request, direct: Optional[tuple], checkout: Optional[tuple], authors: Any,
-                folder_waits: dict) -> Dict[str, Any]:
+                folder_waits: dict, model_catalog: tuple) -> Dict[str, Any]:
     """One production of the publication: the snapshot, its produced fields, the bindings map apart."""
     from ouroboros.gateway.state_publication import produced_fields
 
-    snap = _state_snapshot(request, direct=direct, checkout=checkout, authors=authors, folder_waits=folder_waits)
+    snap = _state_snapshot(request, direct=direct, checkout=checkout, authors=authors,
+                           folder_waits=folder_waits, model_catalog=model_catalog)
     kept = ("task_bindings", "task_bindings_revision", "roots", "jobs", "member_run_activity",
             "panic_recovery_complete", "census_reusable", "park_clock_range", "builtin_revision")
     return {"fields": produced_fields(snap), **{name: snap[name] for name in kept}}

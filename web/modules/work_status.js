@@ -12,6 +12,7 @@
  * status_mark.js draws the two together.
  */
 import { paintCardModel } from './card_model.js';
+import { noteRouting } from './model_routing.js';
 import { adoptCardAttempt, selectCardAttempt } from './settled_card.js';
 import { syncStandardRetry } from './standard_retry.js';
 import { catalogChrome, fmt, tr, tx } from './i18n.js';
@@ -662,6 +663,8 @@ export function applyCardWorkViews(records, state) {
             }
             repaint = syncStandardRetry(record, live) || moved || repaint;
         }
+        // What the owner's model rules did for this work: its Agent model fact, and its face where they could not choose.
+        if (!child) repaint = noteRouting(record, work) || repaint;
         if (repaint) record.paintMeta?.();
         const lead = child || record.finished ? null : work?.lead || state?.leads?.get(id) || null;
         // An unconfirmed work offers nothing (cardControls): its fact stays, as plain text. So does the fact of a work

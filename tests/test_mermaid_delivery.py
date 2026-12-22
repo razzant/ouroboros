@@ -853,6 +853,44 @@ def _sent(**changes):
     return types.SimpleNamespace(**{**vars(_AS_WRITTEN), **changes})
 
 
+@pytest.mark.parametrize("change", ["none", "revoked", "replacement", "changed at dispatch", "writer unproved"])
+def test_a_current_answer_only_buys_its_ruled_leads_repair_on_the_same_approved_recipient(tmp_path, monkeypatch,
+                                                                                       transport, change):
+    from ouroboros import route_choice, route_rules, routing_policy
+
+    route = {"model": "openai-compatible::diagram-fixture", "use_local": False}
+    recipient = {"provider": "openai-compatible", "connection": "", "endpoint": "https://diagram.invalid/v1",
+                 "account": "api:fixture#r1", "sdk_account": {}}
+    grant = (None if change == "revoked" else {**recipient, "account": "api:fixture#r2"}
+             if change == "replacement" else recipient)
+    monkeypatch.setattr(routing_policy, "_lead_grant", lambda selected, _settings: grant if selected == route else None)
+    monkeypatch.setattr(routing_policy, "active_profile", lambda: ("active", {}))
+    ctx = _ctx(tmp_path)
+    ctx.task_metadata.update({route_choice.LEAD_KEY: {"source": "rules", **route},
+                              route_rules.INTENT_KEY: {"revision": "r1", "room": "", "decided": "selected"},
+                              route_rules.APPROVAL_KEY: routing_policy._approval(route, recipient)})
+    account = recipient["account"]
+    ctx._current_llm_call_meta.update(model=route["model"], use_local=False, physical_provider="openai-compatible",
+                                     physical_model="diagram-fixture", dispatch_account=account,
+                                     processing_preference="")
+    if change == "writer unproved":
+        ctx._current_llm_call_meta.pop("dispatch_account")
+    transport.request = _sent(provider="openai-compatible", model="diagram-fixture",
+                              physical_context=types.SimpleNamespace(dispatch_account=(
+                                  "api:fixture#r2" if change in ("replacement", "changed at dispatch") else account)))
+
+    # The immediate display path passes no explicit author. The actual repair must use the current response's
+    # recorded send and the standing lead grant, not infer either from the live model string.
+    shown = mermaid_repair.delivered_text(ctx, _REJECTED, field="answer")
+    if change == "none":
+        [sent] = transport.calls
+        assert (shown, sent["model"], sent["model_role"], sent["tools"]) == (_FIXED, route["model"], "lead", None)
+        assert [row["state"] for row in _rows(tmp_path).values()] == ["done"]
+    else:
+        assert (shown, transport.calls, _rows(tmp_path)) == (_REJECTED, [], {})
+        assert transport.refused == ([transport.request] if change == "changed at dispatch" else [])
+
+
 @pytest.mark.parametrize("send", ["as_written", "on_another_account", "on_another_connection", "on_another_model",
                                   "at_another_tier", "writer_unknown", "writer_incomplete"])
 def test_earlier_words_buy_their_repair_only_on_their_writers_recorded_send_as_it_went(tmp_path, transport, send):

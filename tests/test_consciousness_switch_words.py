@@ -439,9 +439,12 @@ def test_state_publication_refreshes_the_local_stop_without_a_saved_write(tmp_pa
                           "main_route", "github_token_configured", "projects", "project_chat_ids",
                           "evolution_state", "task_bindings_revision", "breakdown", "spent"))
     snap.update(st={"bg_consciousness_enabled": True}, runtime_identity=("", ""), limit=0,
-                accounting_available=False, accounting={})
+                accounting_available=False, accounting={}, model_routing={
+                    "revision": "0", "routers": [], "tools": [], "policy": None, "tool_models": {},
+                    "needs_confirmation": False, "policy_needs_confirmation": False, "tool_needs_confirmation": [],
+                })
 
-    def produce(_direct, _checkout, _authors, _folder_waits):
+    def produce(_direct, _checkout, _authors, _folder_waits, _model_catalog):
         view = V.describe_consciousness_state({"enabled": not held, "stop_held_here": held}, True)
         return {"fields": P.produced_fields({**snap, "bg_state": view}), "task_bindings": {}}
 

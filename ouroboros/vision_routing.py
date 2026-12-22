@@ -443,9 +443,12 @@ def resolve_vision_caption_model(ctx: Any, llm: Any, *, use_local: bool = False,
     task (``refused``); automatic candidates prefer a confirmed yes, then an
     unknown, and skip a confirmed no, such a route and our own lanes. A local Main
     route captions only through an explicit vision slot, so it starts no hidden
-    remote image work.
+    remote image work; nor does work its routing rules keep on this computer
+    (``route_rules.here_only``), whatever route it acts on now: only the owner's
+    switch on its own card, or a vision slot that runs here, captions for it.
     """
     from ouroboros.model_wait import current_model_wait
+    from ouroboros.route_rules import here_only, keeps_local
 
     wait = current_model_wait()
     override = wait.overrides.get("vision") if wait is not None else None
@@ -454,15 +457,20 @@ def resolve_vision_caption_model(ctx: Any, llm: Any, *, use_local: bool = False,
     from ouroboros.route_choice import following_route, model_role_slot_override
 
     explicit = model_role_slot_override({"model_role": "vision"})  # None: the slot is empty and follows Main
-    if use_local and explicit is None:
+    tool_ctx = getattr(wait, "tool_context", None)
+    held = here_only(tool_ctx)
+    if held and explicit is not None and keeps_local(tool_ctx, *explicit):
+        explicit = None  # the slot every work shares is no choice of this one's: its image stays here
+    if (use_local or held) and explicit is None:
         return ""
     # Each candidate as it routes: one on our local lane is passed over by name.
-    automatic = [following_route("vision"), (getattr(ctx, "model", ""), getattr(ctx, "use_local", None)),
-                 acting_candidate(ctx), following_route("light"), *chain_candidates()]
-    try:
-        automatic.append(following_route("main", llm))
-    except Exception:
-        pass
+    automatic = [] if held else [following_route("vision"), (getattr(ctx, "model", ""), getattr(ctx, "use_local", None)),
+                                 acting_candidate(ctx), following_route("light"), *chain_candidates()]
+    if not held:
+        try:
+            automatic.append(following_route("main", llm))
+        except Exception:
+            pass
     return choose_image_model([explicit or ""], automatic, refused=refused)[0]
 
 

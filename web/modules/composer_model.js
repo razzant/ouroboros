@@ -21,6 +21,14 @@ import { kimiEffort } from './kimi_code_preset.js';
  * that model (`newWork`), whatever work already runs here. The frame names only the saved choice's token; the host
  * assigns the model and tier from what is saved and says on the echo whether the message was taken so.
  *
+ * `By my rules` (model_routing.js) is a choice like the others, offered where the server has rules: each new task here
+ * opens on the model they choose when it starts. The capsule then names no model and tells no recipient for an attached
+ * original (`shownRoute`), since none is chosen yet. Rules that are not set up, or cannot run, open their page instead
+ * of being chosen; that page chooses them here once they are saved (`askForRules`). A chat stays set to them when they
+ * are removed: its new tasks then run the ordinary choice kept beside them, so the capsule shows that one without
+ * vouching for it as an original's recipient. Rules that wait for the owner's answer, or cannot be read, stay shown,
+ * in the owner's attention: no task starts on them meanwhile.
+ *
  * A model on a server engine names its computer beside it, and its pick is saved with the owner's answer to what the
  * server says goes there (recipient_disclosure.js): this room's or this chat's own consent, never Main's or a
  * checker's, which stay in Settings. A room holding such a model without its own answer (a new room copies the model,
@@ -31,9 +39,11 @@ import { fmt, tr } from './i18n.js';
 import { haptic } from './haptics.js';
 import { isCoarsePointer, isStackLayout } from './layout.js';
 import { modelCatalog } from './model_catalog_store.js';
+import { RULES_MARK } from './model_list.js';
+import { askForRules, routingOf, rulesFacts, rulesNote, rulesState, waits } from './model_routing.js';
 import { openModelSheet } from './model_sheet.js';
 import { sourceMark } from './model_source_mark.js';
-import { confirmChatUltrafast, resolvedTier, routeTiers, tierNamed, tierWord } from './processing_choice.js';
+import { confirmChatUltrafast, resolvedTier, routeTiers, tierExplanation, tierNamed, tierWord } from './processing_choice.js';
 import { modalNotice } from './toast.js';
 import { bindPopoverPosition } from './ui_interactions.js';
 import { openConfirmDialog } from './confirm_dialog.js';
@@ -41,12 +51,14 @@ import { computerMarkHtml, computersOf, connected, engineOf } from './computers.
 import { apiRouteParts } from './harness_presentation.js';
 import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
 import {
-    MAIN_CHOICE, describeRoute, normalizeChoice, normalizeRoute, routeKey, routeSource, sameRoute, settingsPlanSource, sourceUnlisted,
+    MAIN_CHOICE, RULES_CHOICE, catalogLocalRoute, describeRoute, normalizeChoice, normalizeRoute, routeKey, routeSource, sameRoute,
+    settingsPlanSource, sourceUnlisted,
 } from './chat_model_routes.js';
 
-/** Whether two saved choices are one: both follow Main, or both name the same route. */
-export const sameChoice = (one, other) => one?.kind === other?.kind
-    && (one?.kind === 'main' || sameRoute(normalizeRoute(one), normalizeRoute(other)));
+/** Whether two saved choices are one: both follow Main, both are the rules over one ordinary choice, or both name the
+ *  same route. */
+export const sameChoice = (one, other) => one?.kind === other?.kind && (one?.kind === 'main'
+    || (one?.kind === 'rules' ? sameChoice(one.fallback, other.fallback) : sameRoute(normalizeRoute(one), normalizeRoute(other))));
 
 /** A room's sheet, the Main chat's included, says before the pick what a server engine's model carries for it (the
  *  preview of the pick names the rest). */
@@ -62,8 +74,8 @@ export const CHAT_NOT_READ = 'This chat’s model is not read from Ouroboros yet
 
 /**
  * The capsule in its room's composer row. `save(body)` is the owner write (`apiClient.ownerChatModel`),
- * `saveTier(body)` the room's own processing tier (`apiClient.ownerChatProcessing`), `openSettings()`
- * Settings › Accounts and keys, `askTier(facts)` the question before the Main chat takes Ultrafast
+ * `saveTier(body)` the room's own processing tier (`apiClient.ownerChatProcessing`), `openSettings(path)` a Settings
+ * page (Accounts and keys without one; the model rules'), `askTier(facts)` the question before the Main chat takes Ultrafast
  * (processing_choice.js), `askRecipients(options)` the shared dialog in which the owner answers what a pick of a server
  * engine's model sends there (recipient_disclosure.js), `onNewWork()` follows every change of what the next message
  * would be sent as, `store` the window's catalog store, `place(sheet, anchor)` the sheet's place above the row.
@@ -102,8 +114,10 @@ export function createModelControl({
     // and tier apart from Main the role, which its state body says by carrying `main_chat` (null until one is read).
     // `computers`: the state body's engines (computers.js `computersOf`, null until read), for the sheet's server note.
     // `recipients`: the state body's `media_recipients`, an opaque word per shown route naming where its original goes.
+    // `routing`: the model rules as the state body says them (model_routing.js `routingOf`), null for a server without
+    // them; `name` is this room's in its owner's words.
     const state = { main: null, choice: { ...MAIN_CHOICE }, tier: '', tierCopied: false, withheld: false, keepsChat: null,
-        computers: null, recipients: {}, saving: null, tierSaving: null, lastOk: true, destroyed: false };
+        computers: null, recipients: {}, routing: null, name: '', saving: null, tierSaving: null, lastOk: true, destroyed: false };
     // The scope each save names: a room by its id, the Main chat by `scope` (a body with neither is an older page's
     // write of Main the role, which the host refuses).
     const scoped = (body) => (projectId ? { ...body, project_id: projectId } : { ...body, scope: 'main_chat' });
@@ -132,9 +146,14 @@ export function createModelControl({
     // none), the hint claims nothing.
     let effortAsk = null;
 
-    const follows = () => state.choice.kind === 'main';
-    // The model a saved choice means now: following Main is Main's model, wherever Main went.
-    const routeOf = (choice) => (choice.kind === 'main' ? state.main : normalizeRoute(choice));
+    // Whether the rules choose for a saved choice: saved ones, or ones that cannot be read, on which no task starts until
+    // the owner answers. Removed, they leave the ordinary choice kept beside them, which runs (route_rules.py).
+    const byRules = (choice) => choice.kind === 'rules' && (state.routing?.policy !== null || waits(state.routing));
+    const ordinary = (choice) => (choice.kind === 'rules' && !byRules(choice) ? choice.fallback : choice);
+    const follows = () => ordinary(state.choice).kind === 'main';
+    const ruled = () => byRules(state.choice);
+    // The model a saved choice means now: following Main is Main's model, wherever Main went; the rules mean none yet.
+    const routeOf = (choice) => (ordinary(choice).kind === 'main' ? state.main : normalizeRoute(ordinary(choice)));
     const shown = () => routeOf(state.choice);
     // Whether new work starts on one model by either choice. Pinning the model a following scope runs on, or returning
     // to Follow Main, moves no model (in both Project rooms and the Main chat). Every local route is the one local lane, which
@@ -144,7 +163,7 @@ export function createModelControl({
     // unticked box, as the host reads it for a room it registers (`owner_effort._effective_main_route`).
     const lane = (choice) => {
         const route = routeOf(choice);
-        const legacy = choice.kind === 'main' && route?.model.endsWith(' (local)') && apiRouteParts(route.model).opaque;
+        const legacy = ordinary(choice).kind === 'main' && route?.model.endsWith(' (local)') && apiRouteParts(route.model).opaque;
         return route?.use_local || legacy ? { model: '', use_local: true } : route;
     };
     // The row for the model new work here runs on now. Following Main on the local lane it is the configured local
@@ -152,8 +171,10 @@ export function createModelControl({
     // the lane: a subscription's id with its Local box is a pair no choice or Pin can save. Null until the catalog lists
     // that model. Pressing it pins it as the room's or Main chat's own model (`pick`).
     const pickable = (route) => (follows() && lane(state.choice)?.use_local
-        ? store.index()?.rows.find((entry) => entry.lane === 'local')?.route || null : route);
+        ? catalogLocalRoute(store.index()) : route);
     const sameModel = (one, other) => sameChoice(one, other) || sameRoute(lane(one), lane(other));
+    // A confirmed pick of Rules is a distinct way to start, even if the last state read knew only its fallback.
+    const sameStart = (choice, before) => (choice.kind === 'rules' ? sameChoice(choice, before) : sameModel(choice, before));
     const tiers = () => store.tiers?.() || null;
     // The tier this room's new work takes: its own, else Main's for what follows Main, else the default one.
     const resolved = () => resolvedTier({ choice: state.tier, follows: follows(), tiers: tiers() });
@@ -201,26 +222,29 @@ export function createModelControl({
         if (!record) return void (how === 'waits' && arm({ token, choice, baseline }));
         if (how === 'void' && record.token === token) return void arm(null);
         if (!learns(record) || sameChoice(read, stands)) return;
-        arm(sameModel(record.choice, stands) ? null : { ...record, baseline: stands });
+        arm(sameStart(record.choice, stands) ? null : { ...record, baseline: stands });
     }
 
     function render() {
         const said = describe(shown());
-        el.dataset.known = String(Boolean(said));
-        el.dataset.own = String(Boolean(said) && !follows());
+        el.dataset.known = String(ruled() || Boolean(said));
+        el.dataset.own = String(ruled() || (Boolean(said) && !follows()));
+        // The rules wait for the owner's answer about what they send, or to be saved again: no task starts on them meanwhile.
+        const attention = ruled() && waits(state.routing);
+        el.dataset.attention = String(attention);
         // The mark itself is the identity: what it is drawn from (a subscription's descriptor) can arrive
         // after the words it stands beside, and a key of hand-picked fields would hide that change.
-        const mark = sourceMark(said);
+        const mark = ruled() ? RULES_MARK : sourceMark(said);
         if (mark !== markKey) { markKey = mark; glyph.innerHTML = mark; }
-        // Whose model this is: Main's, or its own source's.
+        // Whose model this is: Main's, or its own source's; under the rules, what they choose.
         const sourceNamed = Boolean(said) && !follows();
-        const words = sourceNamed ? said.sourceLabel : 'Main';
+        const words = ruled() ? 'Model' : sourceNamed ? said.sourceLabel : 'Main';
         if (words !== nameWords) {  // the overlay may have translated the word it was given
             nameWords = words;
             if (sourceNamed) name.dataset.i18nSkip = ''; else delete name.dataset.i18nSkip;  // a source's name is not chrome
             name.textContent = words;
         }
-        const model = said ? said.short : '—';
+        const model = ruled() ? tr('model.row.rules', 'By my rules') : said ? said.short : '—';
         if (value.textContent !== model) value.textContent = model;
         // A tier other than Standard is said beside the model, closed too (owner 12.11: the word only when not Standard).
         const tier = resolved();
@@ -243,7 +267,9 @@ export function createModelControl({
         computerEl.hidden = !computer;
         const facts = said ? { model: `${said.short}${tierText ? `, ${tierText}` : ''}${where ? `, on ${where}` : ''}`,
             source: said.sourceLabel } : null;
-        head.setAttribute('aria-label', !facts ? 'Model for new work: not read yet'
+        head.setAttribute('aria-label', ruled() ? [tierText ? fmt('Model for new work here: by your rules, {tier}.', { tier: tierText })
+            : tr('model.head.rules', 'Model for new work here: by your rules.'), attention ? `${rulesFacts(state.routing)}.` : ''].filter(Boolean).join(' ')
+            : !facts ? 'Model for new work: not read yet'
             : isMain ? fmt(follows() ? 'Model for new work here and in new rooms: {model}, {source}. Set in Settings › Models.'
                 : 'Model for new work here and in new rooms: {model}, {source}.', facts)
                 : fmt(follows() ? 'Model for new work here: {model}, {source}. Set in Settings › Models.'
@@ -262,6 +288,14 @@ export function createModelControl({
     // The Main chat's says it while it follows Main, after where that model is set (Settings › Models: "Main" alone
     // reads as the Main chat's own capsule) and on which pinned account.
     function leadNote() {
+        if (state.choice.kind === 'rules') {
+            // The chat's ordinary choice (`fallback`) is for router failure where permitted, not for abstention.
+            // A new room copies the ordinary choice, never the rules.
+            const before = routeOf(state.choice.fallback);
+            const next = isMain ? describe(before)?.short : '';
+            return [rulesNote(state.routing, { index: store.index(), before, here: Boolean(lane(state.choice.fallback)?.use_local) }),
+                next ? fmt('A new room starts on {model}.', { model: next }) : ''].filter(Boolean).join(' ');
+        }
         if (!isMain) return tr('model.note.room_route', 'A room’s own model runs new tasks on Auto across its source’s accounts and with its own context window, which can be smaller than Main’s; running tasks keep theirs.');
         if (!follows() || !state.main) return '';
         const picks = tr('model.note.own_route', 'New tasks here take the model you pick, on Auto across its source’s accounts and with its own context window; running tasks keep theirs.');
@@ -298,8 +332,28 @@ export function createModelControl({
     const ownRemote = () => !follows() && Boolean(shown()) && routeSource(shown()).startsWith('remote:');
     // Whether new work here runs pinned to a named subscription profile (never while its pin is Auto or not read).
     const profiled = () => { const route = shown(); return Boolean(route && subscribed(route) && accountOf(route)); };
-    const tierView = () => ({ choice: state.tier, copied: state.tierCopied, resolved: resolved(),
-        busy: Boolean(state.tierSaving), scope: scopeWords(), ...tiersOf(shown()) });
+    // Under the rules a tier is asked of whichever allowed model leads, so each tier says what all of them say; Ultrafast
+    // is confirmed for one destination, which the rules do not name, so it is not offered.
+    function rulesTiers() {
+        const each = (state.routing?.policy?.options || []).map((option) => tiersOf(normalizeRoute(option), ''));
+        const supportOf = (tier) => {
+            const said = new Set(each.map((one) => one.supportOf(tier)));
+            return said.size === 1 ? [...said][0] : said.has('listed') || said.has('some') ? 'some' : 'unknown';
+        };
+        const partly = tr('processing.rules.partly', 'A model your rules choose may run it as Standard.');
+        return { supportOf, carries: () => false, priceOf: () => '', accountLabel: '', unsent: () => false,
+            ordinaryDefault: each.length > 0 && each.every((one) => one.ordinaryDefault),
+            explain: (tier) => [tierExplanation(tier, { support: 'listed' }),
+                tier && tier !== 'standard' && supportOf(tier) !== 'listed' ? partly : ''].filter(Boolean).join(' ') };
+    }
+    const tierView = () => {
+        const view = ruled() ? rulesTiers() : tiersOf(shown());
+        return { choice: state.tier, copied: state.tierCopied, resolved: resolved(), busy: Boolean(state.tierSaving),
+            scope: scopeWords(), ...view, ...(state.choice.kind === 'rules' && {
+                supportOf: (tier) => tier === 'ultrafast' ? 'unlisted' : view.supportOf(tier),
+                carries: (tier) => tier !== 'ultrafast' && view.carries(tier),
+            }) };
+    };
     // The Main chat's Ultrafast asks first: for the route the sheet shows, with what the tier follows there, what
     // that route says of it and what it is listed at where that is told. The answer is what was asked about, by
     // name: the model, its locality, the subscription profile its new work is pinned to ('' on Auto and where a
@@ -345,13 +399,17 @@ export function createModelControl({
     }
 
     /* --- saving: a pick posts at once and answers for itself --- */
-    function saveChoice(choice) {
+    function saveChoice(choice, rulesFromSettings = null) {
         if (state.saving || state.destroyed) return state.saving;
         // The room's saved choice now, which every window shares: a pin of the model the room followed is that model
         // since, wherever Main went. A pick still waiting for its message keeps what the room had before it, until
         // another window moves the model or a message goes out on it (the room is read as standing on it until the host
         // says otherwise).
-        const pending = { baseline: armed && sameChoice(state.choice, armed.choice) ? armed.baseline : { ...state.choice } };
+        const before = armed && sameChoice(state.choice, armed.choice) ? armed.baseline : state.choice;
+        // The editor is opened to use Rules only from an ordinary or unset choice. A previously unset Rules room
+        // already holds the same wire choice: its ordinary fallback was what ran there before this press.
+        const pending = { baseline: rulesFromSettings && before.kind === 'rules' ? before.fallback : before };
+        const routingBeforePost = state.routing;
         unanswered = pending;  // a message landing before the answer corrects it (`land`)
         el.dataset.disabled = 'true';
         state.saving = (async () => {
@@ -364,17 +422,26 @@ export function createModelControl({
                 if (state.destroyed) return false;
                 if ((reply?.project_id || '') !== projectId) throw new Error('The answer belongs to another room.');
                 const saved = reply?.model_choice;
-                if (reply?.ok !== true || (saved?.kind !== 'main' && !normalizeRoute(saved))) throw new Error('The server did not confirm the model.');
+                const said = choice.kind === 'rules' || saved?.kind === 'rules' ? saved?.kind === choice.kind : saved?.kind === 'main' || normalizeRoute(saved);
+                const token = String(reply?.choice_token || '');
+                if (reply?.ok !== true || !said || (choice.kind === 'rules' && !token)) throw new Error('The server did not confirm the model.');
+                // Settings can confirm this revision while the composer is suspended and takes no state snapshots.
+                // The room's positive reply binds it to this pick; keep a more recent observation if one did arrive.
+                if (rulesFromSettings && state.routing === routingBeforePost) state.routing = rulesFromSettings;
                 state.choice = normalizeChoice(saved);
                 if (Object.hasOwn(reply, 'processing_choice')) {
                     state.tier = String(reply.processing_choice || '');
                     state.tierCopied = Boolean(reply.processing_choice_copied);
                 }
+                if (state.choice.kind === 'rules') {
+                    if (state.tier === 'ultrafast') state.tier = '';
+                    state.withheld = false;
+                }
                 state.lastOk = true;
                 // Back on the model it was, the room is as it was: the next message is an ordinary one again.
-                const token = String(reply.choice_token || ''), { baseline } = pending;
+                const { baseline } = pending;
                 picked = token ? { token, choice: state.choice, baseline } : null;
-                arm(token && !sameModel(state.choice, baseline) ? { token, choice: state.choice, baseline } : null);
+                arm(token && !sameStart(state.choice, baseline) ? picked : null);
             } catch (error) {
                 if (state.destroyed) return false;
                 state.lastOk = false;
@@ -408,9 +475,38 @@ export function createModelControl({
         if (!again) haptic('tick');  // another choice, made by a press (haptics.js)
         return saveChoice(choice);
     }
+    /** Choose the Rules the sheet showed, or the exact profile Settings is applying. A stale profile is refused by
+     *  the server. An ordinary press on already active Rules does nothing. Resolves on the room's own receipt. */
+    function pickRules(rulesFromSettings = null) {
+        if (state.destroyed) return false;
+        if (state.saving) return state.saving;
+        if (!rulesFromSettings && ruled()) return true;
+        if (serverOlder()) return false;
+        haptic('tick');
+        const revision = (rulesFromSettings || state.routing)?.revision;
+        return saveChoice({ ...RULES_CHOICE, ...(revision ? { routing_revision: revision } : {}) }, rulesFromSettings);
+    }
+    /** The rules' page. `use`: opened to choose them here, so the page that saves them does (`askForRules`). */
+    function openRules({ use = false } = {}) {
+        closeSheet();
+        const choose = async (routing) => {
+            await state.saving;  // a pick already out is answered first
+            return !state.destroyed && Boolean(routing?.revision) && pickRules(routing);
+        };
+        askForRules(use ? { main: isMain, room: state.name, choose } : null);
+        openSettings('models/rules');
+    }
+    // The row of the rules: offered where something can apply them or they were set up or chosen. Pressed, rules that
+    // can choose are chosen; the rest open their page, which says what is missing.
+    function rulesRow() {
+        const { routing } = state;
+        if (state.choice.kind !== 'rules' && !routing?.routers.length && !routing?.policy) return null;
+        return { facts: rulesFacts(routing, store.index()), selected: ruled(), edit: Boolean(routing?.policy) };
+    }
     /** The room's own tier ('' = Default) for its new work. It moves nothing else and arms no new work. */
     function chooseTier(tier) {
         if (state.tierSaving || state.destroyed) return state.tierSaving;
+        if (tier === 'ultrafast' && state.choice.kind === 'rules') return Promise.resolve(false);
         const say = modalNotice(sheet?.el, showToast);  // named at the press: the sheet it was pressed in, never a later one
         if (serverOlder(say)) return Promise.resolve(false);
         let settle = () => {};
@@ -470,7 +566,13 @@ export function createModelControl({
             list: {
                 store, main: () => state.main, current: () => pickable(shown()), tierOf, lead: leadNote,
                 // Main's row stands in both Project rooms and the Main chat so a detached chat can return to Follow Main in one tap.
-                mainRow: 'follow', follows: () => follows(), mainFacts,
+                mainRow: 'follow', follows: () => follows(), mainFacts, rules: rulesRow,
+                onRules: () => {
+                    if (rulesState(state.routing).state !== 'ready') { openRules({ use: !ruled() }); return; }
+                    closeSheet({ focus: true });
+                    void pickRules();
+                },
+                onEditRules: () => openRules(),
                 // The room's model now, then the owner's recent ones: the row it stands on is always in view.
                 recents: () => [pickable(shown()), ...store.recents()].filter(Boolean),
                 onRoute: (route) => { closeSheet({ focus: true }); pick(route); },
@@ -556,6 +658,8 @@ export function createModelControl({
             if (data.computers !== undefined) state.computers = computersOf(data);
             if (data.processing_tiers) store.adoptTiers?.(data.processing_tiers);
             if (data.media_recipients && typeof data.media_recipients === 'object') state.recipients = { ...data.media_recipients };
+            // A whole body names Main's route, and the rules where its server has them: without them it has none.
+            if (data.main_route || data.model_routing !== undefined) state.routing = routingOf(data);
             // A whole state body names Main's route; the server that also keeps the Main chat's own choice names it.
             if (isMain && data.main_route) {
                 state.keepsChat = Boolean(data.main_chat);
@@ -568,10 +672,12 @@ export function createModelControl({
             if (!state.saving) {
                 const room = projectId ? data.projects?.find?.((project) => project?.id === projectId) : data.main_chat;
                 if (room) state.choice = normalizeChoice(room.model_choice);
+                if (typeof room?.name === 'string') state.name = room.name;
                 if (room && !state.tierSaving) {
                     state.tier = String(room.processing_choice || '');
+                    if (state.choice.kind === 'rules' && state.tier === 'ultrafast') state.tier = '';
                     state.tierCopied = Boolean(room.processing_choice_copied);
-                    state.withheld = !projectId && room.processing_withheld === 'ultrafast';
+                    state.withheld = !projectId && state.choice.kind !== 'rules' && room.processing_withheld === 'ultrafast';
                 }
             }
             render();
@@ -585,12 +691,14 @@ export function createModelControl({
             await state.tierSaving;
             return model ? model : true;
         },
-        /** The capsule's one save path: a route, or null in a room (follow Main). */
-        pick,
+        /** The capsule's one save path: a route, null to follow Main, or the rules. */
+        pick, pickRules,
         chooseTier,
         /** The model the capsule shows now and the host's word for its recipient, `{model, use_local, witness}` or
-         *  null (an attachment's recipient, composer.js); `witness` is '' when the host confirmed none. */
+         *  null (an attachment's recipient, composer.js). Rules vouch for no recipient, even when removed and the
+         *  capsule shows their ordinary fallback. `witness` is '' when the host confirmed none. */
         shownRoute: () => {
+            if (state.choice.kind === 'rules') return null;
             const route = shown();
             if (!route) return null;
             const local = Boolean(route.use_local);
@@ -599,10 +707,10 @@ export function createModelControl({
         /** What this window's next message is sent as (composer.js). */
         newWork: {
             /** Null for an ordinary message; else the saved choice's `token` the frame names, the `model` in the
-             *  owner's word and `changed`: the room's model is no longer the one picked here (another window's
-             *  pick), so nothing may be sent on it. */
+             *  owner's word ('' with `rules`: they choose it when the task starts) and `changed`: the room's model is
+             *  no longer the one picked here (another window's pick), so nothing may be sent on it. */
             armed: () => (armed ? { token: armed.token, model: describe(routeOf(armed.choice))?.short || '',
-                changed: !sameChoice(state.choice, armed.choice) } : null),
+                ...(byRules(armed.choice) ? { rules: true } : {}), changed: !sameChoice(state.choice, armed.choice) } : null),
             /** The message `id` went out naming the choice `token`: no later message names it too, until the host
              *  says how it took that one. A pick made since (while the message's files were uploading) is another
              *  choice: it stays armed, and this message's word never touches it. */

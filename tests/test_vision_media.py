@@ -95,7 +95,7 @@ def route(tmp_path, monkeypatch):
         return vision._vlm_query(registry._ctx, "When does the sound start?", file_path=str(uploads / name),
                                  **arguments)
 
-    return SimpleNamespace(ask=ask, calls=calls, uploads=uploads)
+    return SimpleNamespace(ask=ask, calls=calls, uploads=uploads, ctx=registry._ctx)
 
 
 def test_the_vision_model_takes_the_original_and_the_reply_says_where_it_went(route, monkeypatch):
@@ -129,6 +129,39 @@ def test_a_model_the_conversation_names_is_no_choice_of_the_owner_s(route, monke
     route.ask("clip.mp4", MP4, model=GEMINI)  # naming the owner's own choice is that choice
     [call] = route.calls
     assert call["model"] == GEMINI
+
+
+@pytest.mark.parametrize("name,raw", [("pixel.png", PNG), ("clip.mp4", MP4), ("voice.ogg", OGG),
+                                      ("scan.bin", PDF)], ids=["image", "video", "audio", "pdf"])
+def test_local_only_work_needs_its_own_vision_choice_to_send_media(route, monkeypatch, name, raw):
+    from ouroboros import model_wait, route_rules
+    from ouroboros.tools import vision, vision_media
+
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", GEMINI)
+    route.ctx.task_metadata[route_rules.INTENT_KEY] = {"revision": "fixture", "room": "", "local_only": True}
+    wait = SimpleNamespace(overrides={})
+    monkeypatch.setattr(model_wait, "current_model_wait", lambda: wait)
+    monkeypatch.setattr(vision, "current_model_wait", lambda: wait)
+    with monkeypatch.context() as blocked:
+        blocked.setattr(vision_media, "_target_wire", lambda *_a, **_k: pytest.fail("denied wire must not be probed"))
+        blocked.setattr(vision_media, "media_part", lambda *_a: pytest.fail("denied original must not be encoded"))
+        for requested in ("", GEMINI):
+            text = route.ask(name, raw, model=requested)
+            assert "this work's routing rules keep it on this computer" in text
+        assert route.calls == []  # no handoff to the inference child, even when the model names the shared slot
+
+    switched = "openrouter::vendor/explicit-vision-fixture"
+    wait.overrides["vision"] = {"model": switched, "use_local": False}
+    text = route.ask(name, raw)
+    [call] = route.calls
+    assert call["model"] == switched and text.endswith("a red flash, then a tone")
+    if name == "pixel.png":
+        assert len(call["images"]) == 1 and "media" not in call
+    else:
+        [part] = call["media"]
+        assert _carried(part) == raw
+        assert part["_media_send_recipient"] == vision_media.media_route_key(switched)
+        assert f"unchanged to {switched}, the vision route the owner chose while this call waited" in text
 
 
 def test_the_destination_read_before_the_file_is_the_one_pinned_for_the_child(route, monkeypatch):

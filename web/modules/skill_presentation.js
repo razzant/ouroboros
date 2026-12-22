@@ -223,6 +223,10 @@ export const PERMISSION_WORDS = Object.freeze({
     presence: 'Lives in a place for you: hears, speaks and acts there, with your permission',
     notify_owner: 'Sends you short notices — with your permission',
     project_notice: 'Leaves notes in your Projects — with your permission',
+    // Model routing: none reaches a model or a task's words until Settings › Models binds it (model_routing.js).
+    model_router: 'Chooses the model of each new task by your model rules',
+    ask_model: 'Asks the model you choose for it',
+    read_sources: 'Reads what you allow of a task',
 });
 
 export function permissionWords(permissions = []) {

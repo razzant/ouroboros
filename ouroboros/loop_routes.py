@@ -42,6 +42,7 @@ def fallback_candidates(tool_ctx: Any, active_model: str, active_use_local: bool
     """
     from ouroboros.config import fallback_candidate_targets, runtime_setting
     from ouroboros.model_slots import route_binding
+    from ouroboros.route_rules import keeps_local
 
     overrides = waiter.overrides if waiter is not None else None
     chain_local = runtime_setting("USE_LOCAL_FALLBACK", "").lower() in ("true", "1")
@@ -57,7 +58,7 @@ def fallback_candidates(tool_ctx: Any, active_model: str, active_use_local: bool
         if binding not in seen:
             seen.add(binding)
             candidates.append((model, row_role, use_local, is_primary))
-    return candidates
+    return [row for row in candidates if not keeps_local(tool_ctx, row[0], row[2])]  # local-only rules: the primary too
 
 
 def route_identity(model: str, use_local: bool = False) -> tuple | None:

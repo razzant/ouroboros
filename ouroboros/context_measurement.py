@@ -352,8 +352,7 @@ def _count_cold_start(root, route_fp, model, view_kind, forms, usable, sendable,
             return None  # a count the resolver could not compare at ``sendable`` would be asked for on every start
         return rows, schemas
 
-    exact = _instance_count(sample, None, effort=forms.effort,  # its schemas are the sample's, rendered with it
-                            role=getattr(forms, "model_role", "main"))
+    exact = _start_instance_count(sample, None, forms)  # its schemas are the sample's, rendered with it
     size = (shown[0][2] + 3) // 4 if exact > 0 else 0
     if exact > 0 and (density := _density_of(size * 4, exact)) > 0:
         forms.cold_sample = (route_fp, view_kind, size, density, forms.effort)
@@ -382,8 +381,29 @@ def _cold_start_sample(forms, usable, sendable):
     return rows, schemas, chars, {"story": story, "room": room, "work": text_content(forms.core.user_content_json)}
 
 
+def start_local_lead(start) -> Optional[Tuple[str, str]]:
+    """The saved approval for both templated and fragment counts of a ruled local opening."""
+    from ouroboros.route_rules import APPROVAL_KEY, _ruled
+
+    metadata = getattr(start, "task_metadata", None)
+    if (lead := _ruled(metadata)) and lead["use_local"]:
+        return lead["model"], str(metadata.get(APPROVAL_KEY) or "")
+    return None
+
+
+def _start_instance_count(rows, schemas, start, **options) -> int:
+    """Opening counts carry the same recipient approval as the ruled local lead's first send."""
+    if (local_lead := start_local_lead(start)) is not None:
+        if local_lead[0] != getattr(start, "count_model", None):
+            return 0
+        options["local_lead"] = local_lead
+    return _instance_count(rows, schemas, effort=getattr(start, "effort", ""),
+                           role=getattr(start, "model_role", "main"), **options)
+
+
 def _instance_count(rows, schemas=None, *, effort: str = "", role: str = "main", instance: str = "",
-                    clock_policy: Any = None, calibrate: bool = True, with_window: bool = False, observation=None) -> Any:
+                    clock_policy: Any = None, calibrate: bool = True, with_window: bool = False, observation=None,
+                    local_lead: Optional[Tuple[str, str]] = None) -> Any:
     """The serving instance's exact count of these rows, or 0. ``rows`` may instead render them (None: nothing to
     count), or ``(rows, schemas)`` where no ``schemas`` are given, once the slot is held, so nothing is rendered for a
     count that cannot open; the count goes to the port of the slot it holds (Astra r13). The helper price a count
@@ -399,7 +419,8 @@ def _instance_count(rows, schemas=None, *, effort: str = "", role: str = "main",
     route's record (``local_role_order``: the three senders alone, council S4), and turns a strict template refuses
     leave no count. A renewal counts a Main view at its ``clock_policy``, uncalibrated; ``with_window`` adds the window.
     Where ``instance`` is given, only that serving instance's answer counts — the measured ``process_id``, a refusal's
-    ``counting_instance`` — so another instance's count is none, and the pair's window is 0 with it."""
+    ``counting_instance`` — so another instance's count is none, and the pair's window is 0 with it. A ruled opening
+    count pins its saved approval inside the slot; the local candidate guards the actual launch before measuring."""
     import contextvars
     from contextlib import nullcontext
 
@@ -419,7 +440,13 @@ def _instance_count(rows, schemas=None, *, effort: str = "", role: str = "main",
         return (counted, int(facts.get(window) or 0) if counted else 0) if with_window else counted
 
     def count(sent, schemas):  # a planning count stamps no clock line of a Main call; a Main view's count, its own
-        with (calibration() if calibrate else nullcontext()), MainSendClock(clock_policy).bound():
+        recipient = nullcontext()
+        if local_lead is not None:
+            from ouroboros.routing_policy import lead_dispatch
+
+            model, approval = local_lead
+            recipient = lead_dispatch(model, True, approval)
+        with recipient, (calibration() if calibrate else nullcontext()), MainSendClock(clock_policy).bound():
             target, _candidate = LLMClient()._prepared_local_candidate(
                 sent, schemas, MAIN_LOOP_MAX_TOKENS, "auto", None, effort, held=True, base_url=queue["base_url"],
                 alternating=False, model_role=role)  # the ordinary copy by name; the work's switch, as sent
@@ -452,7 +479,7 @@ def exact_whole_start_count(initial, start, instance: str) -> int:
     if messages_carry_native_images(rows):
         return 0
     try:
-        return _instance_count(rows, start.schemas(mode), effort=start.effort, role=start.model_role, instance=instance)
+        return _start_instance_count(rows, start.schemas(mode), start, instance=instance)
     except Exception:  # advice, as for the other start counts
         return 0
 
@@ -478,10 +505,8 @@ def exact_view_count(view, schemas, start: Any, *, instance: str = "") -> int:
 
         evidence = {} if getattr(start, "observe_exact_view", False) else None
         try:
-            counted = _instance_count(rows, schemas, effort=getattr(start, "effort", ""),  # the send's effort (r15)
-                                      role=getattr(start, "model_role", "main"),  # and its work's role (r31)
-                                      **({"instance": instance} if instance else {}),
-                                      **({"observation": evidence} if evidence is not None else {}))
+            counted = _start_instance_count(rows, schemas, start, **({"instance": instance} if instance else {}),
+                                            **({"observation": evidence} if evidence is not None else {}))
         except Exception:  # a count is advice: the refusal stands
             counted = 0
         if failed:

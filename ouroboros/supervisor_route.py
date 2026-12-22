@@ -54,7 +54,7 @@ def _call_room_choice(ctx: Any, task: dict, metadata: dict, room: str | None = N
     (a Presence, scheduled or autonomous call, no named room, an unreadable one)."""
     import logging
 
-    from ouroboros.composer_cognition import saved_choice
+    from ouroboros.composer_cognition import ordinary_model_choice, saved_choice
     from ouroboros.settings_integrity import SettingsIntegrityError, _actor_project, _actor_scope
     from ouroboros.store import StoreError
 
@@ -71,7 +71,7 @@ def _call_room_choice(ctx: Any, task: dict, metadata: dict, room: str | None = N
     try:
         project_id = _actor_project((canonical_root, actor)) if room is None else room
         if project_id or (not actor["project_id"] and actor["chat_id"] == 1):
-            return saved_choice(canonical_root, project_id)["model_choice"]
+            return ordinary_model_choice(saved_choice(canonical_root, project_id)["model_choice"])
         return None  # An unmapped room is not evidence about Main chat's own model.
     except (OSError, ValueError, SettingsIntegrityError, StoreError):
         logging.getLogger(__name__).warning("Call room's model unreadable; its supervisor follows Main", exc_info=True)
@@ -81,6 +81,7 @@ def _call_room_choice(ctx: Any, task: dict, metadata: dict, room: str | None = N
 def validate_cognitive_route(raw: Any) -> dict:
     """Copy historical bindings unchanged; validate the complete v2 carrier."""
     from ouroboros.model_slots import normalize_call_tier
+    from ouroboros.route_rules import APPROVAL_KEY
     from ouroboros.subagent_runtime import SubagentSelectionError, validate_subagent_snapshot
 
     route = copy.deepcopy(raw) if isinstance(raw, dict) else {}
@@ -103,6 +104,10 @@ def validate_cognitive_route(raw: Any) -> dict:
             route["selected_supervisor_snapshot"] = selected
         elif "selected_supervisor_snapshot" in route:
             raise ValueError("An inherited route cannot claim a selected supervisor")
+        if APPROVAL_KEY in route and (route["chosen_by"] == "delegator" or route.get("follows_role")
+                                     or route["source_role"] != "lead" or route["use_local_model"]
+                                     or not isinstance(route[APPROVAL_KEY], str)):
+            raise ValueError("Only a frozen parent lead can carry its routing approval")
     except (ValueError, TypeError) as exc:
         raise SubagentSelectionError("invalid_parent_cognitive_route", str(exc)) from exc
     return route
@@ -189,8 +194,9 @@ def _inherited_cognition(ctx: Any, settings: dict) -> dict:
     wait-card choice) hands a frozen ``parent_switch``. An emergency fallback answers the parent only:
     children inherit its primary (or follow its role). Historical ``parent_fallback`` bindings remain readable."""
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option, task_model_binding, task_processing_preference
-    from ouroboros.provider_models import provider_for_model
-    from ouroboros.route_choice import following_route, follows, opening_choice
+    from ouroboros.provider_models import claudexor_engine, provider_for_model
+    from ouroboros.route_choice import LEAD_KEY, LEAD_ROLE, following_route, follows, lead_snapshot, opening_choice
+    from ouroboros.route_rules import APPROVAL_KEY, SOURCE
 
     ctx = cognitive_parent_context(ctx)
     metadata = getattr(ctx, "task_metadata", None) or {}
@@ -229,13 +235,20 @@ def _inherited_cognition(ctx: Any, settings: dict) -> dict:
     # delegator chose keeps its row: the engine trust that row was placed on is its own, never its helpers'.
     own, own_role = supervisor_binding(task)
     source = str(own["source_role"]) if own and role == own_role and own.get("chosen_by") != "delegator" else role
+    proof = {}
+    if source == LEAD_ROLE and not followed and not overrides.get(role) and claudexor_engine(model, use_local=local):
+        lead = lead_snapshot(metadata.get(LEAD_KEY)) if role == LEAD_ROLE else None
+        if lead and (lead["source"], lead["model"], lead["use_local"]) == (SOURCE, model, local):
+            proof[APPROVAL_KEY] = str(metadata.get(APPROVAL_KEY) or "")
+        elif role == own_role and own.get("model") == model and APPROVAL_KEY in own:
+            proof[APPROVAL_KEY] = own[APPROVAL_KEY]
     return validate_cognitive_route({
         "schema": 2, "model": model,
         "effort": work_effort(ctx),
         "use_local_model": local, "source_role": source,
         "credential_profile_id": str(pin or ""),
         "processing_preference": task_processing_preference(task, model_role=role),
-        "chosen_by": chosen_by, "follows_role": followed if chosen_by == "inherited" else "",
+        "chosen_by": chosen_by, "follows_role": followed if chosen_by == "inherited" else "", **proof,
     })
 
 

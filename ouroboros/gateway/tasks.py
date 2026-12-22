@@ -932,9 +932,14 @@ def _task_get_response(request: Request) -> JSONResponse:
     if not data:
         return json_error("task result is unavailable", 503)
     payload = short_gist(public_task_result(data))
+    from ouroboros.dialogue_provenance import presence_task_binding
+    from ouroboros.gateway.model_routing import result_view
     from ouroboros.project_completion_facts import detail_ending_facts
 
     payload.update(detail_ending_facts(drive_root, task_id, data, payload))  # held: finalizing; else the current delivery
+    payload.pop("model_routing_result", None)  # the generic open result cannot publish this owner's routing details
+    if not (data.get("_presence_turn") or presence_task_binding(data)) and (routed := result_view(data)):
+        payload["model_routing_result"] = routed
     if "review_projection" in payload:  # a record the ledger settled after the task saved its card reads current
         from ouroboros.review_projection import current_ledger_panels
         payload["review_projection"] = current_ledger_panels(payload["review_projection"], drive_root, task_id)

@@ -32,7 +32,7 @@ STATE_FIELDS = {
     "active_chat_activities_complete", "current_questions", "current_questions_complete", "current_questions_gaps",
     "main_attention", "main_attention_complete", "main_attention_gaps", "works", "rooms", "work_summary",
     "works_complete", "works_gaps", "served_ui",
-} | {"main_route", "processing_tiers", "main_chat", "media_recipients", "panic_recovery", "panic_recovery_complete", "panic_recovery_reason"}
+} | {"main_route", "processing_tiers", "main_chat", "model_routing", "media_recipients", "panic_recovery", "panic_recovery_complete", "panic_recovery_reason"}
 
 
 @pytest.fixture
@@ -1393,6 +1393,60 @@ def test_an_unchanged_revision_serves_the_held_publication_without_reading_a_tas
     assert len(productions) == 1 and third.headers[publication.GENERATION_HEADER] == "2"
 
 
+def test_warm_state_tracks_the_live_model_catalog_without_a_settings_write(serving, monkeypatch):
+    from ouroboros import extension_registry_state as registry, extension_routing
+
+    routers, extensions, unloading = {}, {}, set()
+    monkeypatch.setattr(registry, "_model_routers", routers)
+    monkeypatch.setattr(registry, "_extensions", extensions)
+    monkeypatch.setattr(registry, "_unloading", unloading)
+    reads = _counting(monkeypatch, extension_routing, "model_routing_catalog")
+    productions = _counting(monkeypatch, gateway_state, "_state_snapshot")
+    skill = "tide"
+    router = f"{skill}:choose"
+    spec = extension_routing.router_descriptor(skill, "choose", title="Tide", description="Picks a model.")
+    tool = registry._ExtensionRegistrations(
+        tools=["fixture"], api_instances=[types.SimpleNamespace(_permissions={"ask_model"}, _granted_upper=frozenset())])
+    revision = _payload(_get(serving.app))["model_routing"]["revision"]
+
+    def expect(generation, available=None, *, tools=()):
+        before = len(reads)
+        response = _get(serving.app)
+        model_routing = _payload(response)["model_routing"]
+        assert response.headers[publication.GENERATION_HEADER] == str(generation)
+        assert model_routing["revision"] == revision  # the saved policy has not changed
+        assert model_routing["routers"] == ([] if available is None else [{"id": router, "title": "Tide",
+            "description": "Picks a model.", "available": available,
+            "reason": "" if available else "its extension is unloading"}])
+        assert model_routing["tools"] == [{"skill": name, "title": name} for name in tools]
+        assert len(productions) == generation and len(reads) == before + 1
+
+    expect(1)
+    with registry._lock:
+        extensions[skill] = tool  # tools alone must move the publication
+    expect(2, tools=(skill,))
+    with registry._lock:
+        routers[router] = spec
+    expect(3, True, tools=(skill,))
+    expect(3, True, tools=(skill,))
+    with registry._lock:
+        unloading.add(skill)
+
+    snapshot = gateway_state._state_snapshot
+
+    def unload_during_production(request, **observed):
+        with registry._lock:
+            del routers[router], extensions[skill]
+            unloading.remove(skill)
+        return snapshot(request, **observed)
+
+    with monkeypatch.context() as raced:
+        raced.setattr(gateway_state, "_state_snapshot", unload_during_production)
+        expect(4, False)  # the key and this body still agree about the recorded unloading observation
+    expect(5)
+    expect(5)
+
+
 @pytest.mark.parametrize("subject", ["root", "helper"])
 def test_a_confirmed_park_crosses_the_hard_deadline_in_the_published_state(serving, monkeypatch, subject):
     """No Resume attempt, queue write, or supervisor tick is needed to retire the now-dead offer."""
@@ -1551,7 +1605,7 @@ def test_publication_reprobes_an_effective_child_root_after_it_changes(serving, 
     def fake_probe(_root, roots=frozenset(), **_kwargs):
         return (tuple(sorted(roots)), revision[0])
 
-    def produce(_direct, _checkout, _authors, _folder_waits):
+    def produce(_direct, _checkout, _authors, _folder_waits, _model_catalog):
         productions.append(1)
         return {"fields": {}, "task_bindings": {}, "roots": [child], "jobs": {}}
 

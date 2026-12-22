@@ -187,7 +187,7 @@ def local_calibration_identity(instance: str) -> str:
 
 
 def local_text_token_counts(texts: List[str], *, instance: str = "", calibration: str = "",
-                            held_port: Optional[int] = None) -> Optional[List[int]]:
+                            held_port: Optional[int] = None, local_lead: Optional[Tuple[str, str]] = None) -> Optional[List[int]]:
     """The running owned local server's own vocabulary count of each text, in one bounded call, or None.
 
     No chat template, no formatter, no generation: ``LocalModelManager.count_text_tokens`` asks the loaded
@@ -195,24 +195,31 @@ def local_text_token_counts(texts: List[str], *, instance: str = "", calibration
     waiting, and so does an engine whose inference lock a generation holds (the server answers that at once,
     ``COUNT_TEXT_BUSY``). An unsupported count or a changed instance also leaves None; any unpriced form uses
     the existing estimate and exact wire guard, which may need an extra count. Every count binds these texts
-    (``text_fingerprint``). ``held_port`` belongs to the dispatcher's already admitted exact count; never take its slot again.
+    (``text_fingerprint``). ``held_port`` belongs to the dispatcher's already admitted exact count and recipient scope.
+    A ruled opening instead carries ``local_lead``, checked in the new slot before the transport sends fragment text.
     """
     from ouroboros.local_model import get_manager
     from ouroboros.local_model_server import text_fingerprint
     from ouroboros.model_concurrency import _attempt_measurement_slot, _chosen_cap, built_in_route
+    from ouroboros.routing_policy import lead_dispatch
 
     if not texts or not all(isinstance(text, str) for text in texts):
         return None
     held = None
+    port = held_port
     if held_port is None:
         cap, queue = _chosen_cap(), built_in_route()
+        if local_lead is not None and (port := _endpoint_port(queue["base_url"])) is None:
+            return None
         held = _attempt_measurement_slot(queue["usage_model"], queue) if cap is None or cap > 0 else None
         if held is None:  # busy, or no queue at all: a generation may hold the server
             return None
     try:
-        counter = getattr(get_manager(), "count_text_tokens", None)
-        options = {"expected_port": held_port} if held_port is not None else {}
-        measured = counter(texts, **options) if callable(counter) else None
+        recipient = lead_dispatch(local_lead[0], True, local_lead[1]) if local_lead is not None else nullcontext()
+        with recipient:
+            counter = getattr(get_manager(), "count_text_tokens", None)
+            options = {"expected_port": port} if port is not None else {}
+            measured = counter(texts, **options) if callable(counter) else None
     except Exception:
         measured = None
     finally:
@@ -314,6 +321,7 @@ def _rendered_without_tools(target: Dict[str, Any], candidate: Dict[str, Any]) -
     is sent either way. Each later send of that file and process that offers tools carries what the chat is told once
     (``template_caution``, the words naming the request it checked)."""
     from ouroboros.local_model import get_manager
+    from ouroboros.routing_policy import guard_local_target
 
     measured = target.get("local_input_measurement") or {}
     first, messages = _rendered_sha(measured), candidate.get("messages") or []
@@ -333,6 +341,7 @@ def _rendered_without_tools(target: Dict[str, Any], candidate: Dict[str, Any]) -
         port = _endpoint_port(base_url) if base_url else None
         measure_input = getattr(get_manager(), "measure_prepared_input", None)
         try:
+            guard_local_target(base_url)
             evidence = (measure_input(control, **({"expected_port": port} if port is not None else {}))
                         if callable(measure_input) and (port is not None or not base_url) else None)
         except Exception:
@@ -561,6 +570,10 @@ class _LocalLaneMixin:
         candidate = _finalized_physical_candidate(target, payload, "chat.completions")
         if not measure:
             return candidate
+        from ouroboros.routing_policy import guard_local_target
+
+        # A count contains the same text as a generation. Its own measurement slot may have waited too.
+        guard_local_target(target.get("local_dispatch_base_url"))
         measure_input = getattr(get_manager(), "measure_prepared_input", None)
         endpoint_port = _endpoint_port(target.get("local_dispatch_base_url")) if target.get("local_dispatch_base_url") else None
         if target.get("local_dispatch_base_url") and endpoint_port is None:
@@ -704,6 +717,8 @@ class _LocalLaneMixin:
         model_role: str = "",
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Send exactly the previously prepared complete local candidate."""
+        from ouroboros.routing_policy import guard_local_target
+
         client = self._get_local_client()
         # The queue, the measurement and the generation must name the endpoint this SDK actually
         # reaches: the client is snapshotted once, so its base_url is the address every later
@@ -734,6 +749,7 @@ class _LocalLaneMixin:
             before = _candidate_before_dispatch(candidate, request)
 
             def check_instance(reservation):
+                guard_local_target(client_base_url)
                 measured = local_target.get("local_input_measurement") or {}
                 if measured.get("supported"):
                     from ouroboros.local_model import get_manager
@@ -746,6 +762,7 @@ class _LocalLaneMixin:
                 return before(reservation)
 
             def send():
+                guard_local_target(client_base_url)
                 timeout = physical_dispatch_timeout(transport_timeout)
                 return client.chat.completions.create(**candidate, **({"timeout": timeout} if timeout is not None else {}))
 

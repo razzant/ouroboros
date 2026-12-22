@@ -1339,10 +1339,68 @@ def test_the_second_look_keeps_the_media_gate(data_root, tariffs, nontext, admit
     assert [read[0] for read in tariffs.reads] == ["vendor/free-vision"]  # the second look read it, once
 
 
-@pytest.mark.parametrize("case, asynchronous", [("funded", False), ("free", False), ("free", True), ("paid", True)])
-def test_ordinary_chat_second_look_reseals_one_unsent_attempt(data_root, monkeypatch, tariffs, case, asynchronous):
+def _store_busy_once(monkeypatch, step, meanwhile):
+    """``ua.<step>`` finds the money store busy once; ``meanwhile`` is what happens while its caller waits for it."""
+    from ouroboros import queue_observation
+    from ouroboros.store import StoreBusy
+
+    original, busy = getattr(ua, step), [StoreBusy("another writer", reason="contention")]
+
+    def once(*args, **kwargs):
+        if busy:
+            raise busy.pop()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ua, step, once)
+    monkeypatch.setattr(queue_observation, "_sleep", lambda _seconds: meanwhile())
+
+
+@pytest.mark.parametrize("stands", [True, False], ids=["stands", "withdrawn"])
+def test_a_reservation_that_waited_is_admitted_again_before_it_reads_a_cloudru_tariff(data_root, monkeypatch, tariffs,
+                                                                                      stands):
+    """What admitted the request can be withdrawn while its reservation waits for the store, and a Cloud.ru tariff is
+    read from the recipient itself: its caller is asked again first, and a refusal keeps its type with nothing read
+    and nothing reserved."""
+    from ouroboros.llm_pricing import cloudru_catalog
+    from ouroboros.physical_attempt_context import LinkedRowsWithheld, with_queue_wait_admission
+
+    monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_API_KEY", "offline-test")
+    catalog, admissions, gone = cloudru_catalog(), [], []
+    tariffs.lists[catalog] = {"cloudru/reviewer": (0.0, 0.0, 0.0, 0.0)}
+    request = _paid(data_root, model="cloudru::reviewer", provider="cloudru", reservation_usd=None,
+                    cloudru_catalog=catalog)
+
+    def admission():
+        admissions.append(len(tariffs.reads))  # the reads made before it
+        if gone:
+            raise LinkedRowsWithheld("withdrawn")
+
+    _store_busy_once(monkeypatch, "_merge_scope", lambda: None if stands else gone.append("withdrawn"))
+    with with_queue_wait_admission(admission):
+        if stands:
+            assert _row(data_root, ua.reserve_attempt(request))["reservation_upper_bound_usd"] == 0.0
+        else:
+            with pytest.raises(LinkedRowsWithheld):
+                ua.reserve_attempt(request)
+            assert ledger_rows(data_root) == []
+    assert admissions == [0] and [read[0] for read in tariffs.reads] == [catalog] * stands
+
+
+@pytest.mark.parametrize("case, asynchronous, waited", [
+    ("funded", False, ""), ("free", False, ""), ("free", True, ""), ("paid", True, ""),
+    ("free", False, "stands"), ("free", True, "stands"),
+    ("free", False, "gone waiting"), ("free", True, "gone waiting"),
+    ("free", False, "gone reading"), ("free", True, "gone reading"),
+])
+def test_ordinary_chat_second_look_reseals_one_unsent_attempt(data_root, monkeypatch, tariffs, case, asynchronous,
+                                                              waited):
+    """``waited``: the first reservation waited for the money store. Its caller is asked again before the second look
+    reads the catalogue, and the copy resealed by that catalogue still knows its call waited: it is asked once more
+    before it is reserved and before it is sent. A call that did not wait is asked nothing."""
+    from ouroboros import pricing
     from ouroboros.context_window import WindowLimit, WindowRecord
     from ouroboros.llm_attempt import recipient_scope
+    from ouroboros.physical_attempt_context import LinkedRowsWithheld, with_queue_wait_admission
     from ouroboros.pricing import PricingSchedule
     from ouroboros.request_wire_contract import physical_candidate_sha256
     from ouroboros.request_wire_recovery import current_wire_candidate
@@ -1370,22 +1428,37 @@ def test_ordinary_chat_second_look_reseals_one_unsent_attempt(data_root, monkeyp
         "max_completion_tokens": 131_072, "context_length": 1_048_576})}
     kwargs = {"model": model, "messages": [{"role": "user", "content": "describe"}], "max_tokens": asked,
               "extra_body": {"reasoning": {"effort": "high"}}}
-    sent = []
+    sent, admissions, gone = [], [], []
 
     def create(**payload):
         sent.append((payload, current_wire_candidate().candidate_sha256))
         return completion(model=model, usage={"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.0})
 
-    with ua.usage_scope(ua.UsageScope(drive_root=data_root)), ua.bind_physical_attempt_context(context), ua.physical_attempt_limit(1):
-        if case == "paid":
+    def admission():
+        admissions.append(len(tariffs.reads))  # the reads made before it
+        if gone:
+            raise LinkedRowsWithheld("withdrawn")
+
+    if waited:
+        _store_busy_once(monkeypatch, "_locked", lambda: gone.append(True) if waited == "gone waiting" else None)
+    if waited == "gone reading":
+        fetch = pricing._fetch_live_rows
+        monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *read: gone.append(True) or fetch(*read))
+    with (ua.usage_scope(ua.UsageScope(drive_root=data_root)), ua.bind_physical_attempt_context(context),
+          ua.physical_attempt_limit(1), with_queue_wait_admission(admission)):
+        if waited.startswith("gone"):
+            with pytest.raises(LinkedRowsWithheld):
+                run_driver(create, kwargs, target, asynchronous=asynchronous)
+        elif case == "paid":
             with pytest.raises(ua.BudgetExceeded) as refused:
                 run_driver(create, kwargs, target, asynchronous=asynchronous)
             assert refused.value.limit_scope == "global"
         else:
             run_driver(create, kwargs, target, asynchronous=asynchronous)
-    assert [read[0] for read in tariffs.reads] == ([] if case == "funded" else [model])
+    assert [read[0] for read in tariffs.reads] == ([] if case == "funded" or waited == "gone waiting" else [model])
+    assert admissions == {"stands": [0, 1, 1], "gone waiting": [0], "gone reading": [0, 1]}.get(waited, [])
     attempts = [row for row in ledger_rows(data_root) if row["model"] == model]
-    if case == "paid":
+    if case == "paid" or waited.startswith("gone"):
         assert not sent and not attempts
     else:
         (payload, signature), = sent

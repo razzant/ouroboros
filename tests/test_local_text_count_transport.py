@@ -75,6 +75,10 @@ def test_batches_stay_within_both_server_limits_and_keep_the_order():
 
 
 def test_more_fragments_than_one_call_are_counted_in_several_calls_bound_to_all_of_them(monkeypatch):
+    from ouroboros import route_choice
+
+    monkeypatch.setattr(route_choice, "route_settings_view",
+                        lambda: pytest.fail("an ordinary count must not check model-routing settings"))
     texts = [f"text {n}" for n in range(70)]
     result, session = counts(monkeypatch, texts, [Answer(batch) for batch in server.count_text_batches(texts)])
     assert session.calls == [texts[:32], texts[32:64], texts[64:]]

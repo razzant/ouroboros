@@ -605,7 +605,7 @@ refusal returns plain ones there): the next Send is ordinary.
 (a modal bottom sheet in the stack layout: its scrim's press or Back closes it first) that never moves the composer
 and leaves with its room. From the top: the field (`Model or source`), its help (the editable chooser's sentence: a
 model ID the source supports can be entered), `Main` (`Follows Settings › Models · gpt-6-astra`, Main's
-pinned account after it; in both Project rooms and the Main chat so a detached Main chat returns to Main in one tap), one line on a pick's effect (new tasks take it on Auto with its own window, in a room maybe
+pinned account after it; in both Project rooms and the Main chat so a detached Main chat returns to Main in one tap), `By my rules` where offered (§7 "Settings"), one line on a pick's effect (new tasks take it on Auto with its own window, in a room maybe
 smaller than Main's; running keep theirs; the Main chat's, said while it follows Main, first names where that is set
 and pinned), `Pinned`, `Recent` (the room's model now first), then the sources that can lead a work (those Settings
 offers the Main role, never agent sessions; a connected computer's own, `Codex on build-box`, wears the server glyph):
@@ -2868,10 +2868,11 @@ no root control, and convert with it. Attention-only blocks and workless non-Don
 status and wait controls but no title or conversion until the first work row
 adds one.
 
-**A work's model on its card.** A live root card's facts row starts with the work's model, said from the server's
-published fact (`works[].lead`; a direct turn's from its activity row) in its own slot (`data-live-model`): the band's
-gap, not a separator, parts it from the telemetry line (which wraps whole under it), and that line's repaints never
-touch the slot or an open sheet's anchor. A finished card or child names its known model in telemetry. A Main portal
+**A work's model on its card.** The live root's own slot (`data-live-model`) shows the server's `lead` fact from work
+or direct activity. An undecided queued start shows `By my rules` without a model or computer. Once decided, the face
+names the basis and Details › Agent model keeps the reason, also on reopen. If consent for a live lead is withdrawn,
+show the refusal and next step; keep the recorded choice. A gap parts this slot from the wrapping telemetry line,
+whose repaints leave it and any open anchor alone. A finished card or child names its known model in telemetry. A Main portal
 leaves those details on the work's card in its Project room. The fact shows the source's brand mark and the
 short model name; it adds source words on the collapsed card face only when the mark alone cannot uniquely identify
 the provider and access lane (Local, `openai-compatible` gateways, icon-less providers, unknown harnesses, cross-lane
@@ -3599,6 +3600,27 @@ rooms stay where they are.`; its confirmation names that room alone, and a new r
 changes is Host computer › Advanced. One word names one thing on a page. Search (the one search field, §3) is literal
 over names, old names and keys and ends by handing the words to Ouroboros as a draft in Main; an address no page
 registers opens the list with its word searched.
+
+**`By my rules` lets the owner's own words choose which model leads each new task in a chat** (words,
+write and states: `web/modules/model_routing.js`; pages: `settings_model_rules.js`). Settings › Models gives the
+rules and each skill's tool model a door whose value turns amber when the owner needs to act. One Save binds the
+owner's words, allowed leads and their default, and the model the skill may ask. Code, model calls paid by the task,
+or both can decide. Abstention uses the default. If the budget bars that choice or routing fails, use the chat's
+usual model (local only when required). Missing consent withholds a new start or the live work's next send.
+What keeps a saved part from applying stands over its form with the press that answers it (Confirm sends what is
+saved, never the draft). A draft keeps its words through fresh state, says beside it a change made elsewhere and never
+resends a Save whose answer was lost. The shared dialog names each destination, then separates the router, lead and
+ordinary-tool roles and their data. Models reached directly are named by their source. An original video, audio or PDF
+for a new task needs a model chosen by name in the chat, even when removed rules leave the chat showing its fallback.
+
+**In a chat the rules are one more choice.** The Model sheet offers them under `Main` with their own mark and facts,
+and with `Edit` in the Pin's cell once they are saved. Pressed, ready rules are saved for the room as the sheet showed
+them and, like a pick of another model, make the next eligible message a new task; a refusal keeps the room's choice and
+typed words and says why. If unset, `Save and use` binds that chat's next task as soon as its own choice is confirmed,
+without waiting for the hidden chat to read Settings again. A settings read arms nothing. The closed capsule names
+neither a model nor a recipient for an original. Ordinary tiers apply to the chosen lead; selecting rules clears the
+chat's Ultrafast for new work. Pending confirmation or unreadable rules keep the capsule amber and withhold new work.
+A new room copies only the ordinary choice; removing rules returns future work to that choice.
 
 ## 8. Author freedom
 

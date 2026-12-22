@@ -122,6 +122,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/owner/effort-range` | |
 | POST | `/api/owner/subagents-mode` | `{mode, project_id?}` → `{ok, project_id, subagents_mode, cognition}` (§7) |
 | POST | `/api/owner/chat-model` | |
+| POST | `/api/model-routing` | Owner routing profile and plugin model bindings, revision and recipient confirmation (CLIENT_CONTRACT §9). |
 | POST | `/api/owner/chat-processing` | |
 | POST | `/api/owner/safety-mode` | |
 | POST | `/api/owner/safety-model` | |
@@ -299,7 +300,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | ANY | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/telegram/feed/{operation}` | `host_telegram_feed.py`, `telegram_owner_bot.py` |
 | WS | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/events` | |
 
-Update-status, log-tail and schedule-list run off-loop. `/api/state` reports `current_questions`, `main_attention`, `works`, `rooms`, completeness and typed gaps (§3); `active_chat_activities` lists roots. GET neither scans chat nor mutates work. `state_publication` shares folder waits across probe and body, reusing verified reads by revision and park clock. Actions: `/api/decisions` and task endpoints.
+Update-status, log-tail and schedule-list run off-loop. `/api/state` reports `current_questions`, `main_attention`, `works`, `rooms`, completeness and typed gaps (§3); `active_chat_activities` lists roots. GET neither scans chat nor mutates work. `state_publication` shares folder waits and the live model capability catalog across probe and body, so a changed catalog refreshes the display without a Settings write. Reuse follows revision and park clock. Actions: `/api/decisions` and task endpoints.
 
 ### WebSocket protocol
 

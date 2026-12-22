@@ -243,6 +243,7 @@ class DirectActivityEntry:
     context_attempt: Optional[Dict[str, Any]] = field(default=None, repr=False, compare=False)
     context_attempts: Optional[List[Dict[str, Any]]] = field(default=None, repr=False, compare=False)
     lead: Optional[Dict[str, Any]] = field(default=None, repr=False, compare=False)
+    model_routing_result: Optional[Dict[str, Any]] = field(default=None, repr=False, compare=False)  # route_rules
     parked_wait: Optional[Dict[str, Any]] = field(default=None, repr=False, compare=False)
     parked_root: Any = field(default=None, repr=False, compare=False)
 
@@ -325,6 +326,8 @@ class DirectActivityEntry:
         from ouroboros.lead_fact import lead_fields
 
         row.update(lead_fields(self.lead))
+        if self.model_routing_result:  # how this work's routing rules chose its opening lead (``route_rules``)
+            row["model_routing_result"] = dict(self.model_routing_result)
         if wait_availability.get("complete") is False:
             row["phase"] = "unknown"
             if availability is not None:

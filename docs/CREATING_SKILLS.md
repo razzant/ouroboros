@@ -945,6 +945,9 @@ calls and runtime behaviours:
 | `ws_handler` | The skill may call `register_ws_handler` and `send_ws_message`. |
 | `route` | The skill may call `register_route`. |
 | `tool` | The skill may call `register_tool`. |
+| `model_router` | The skill may call `register_model_router` (PluginAPI 2.8, both execution modes); its router runs only while the owner's routing rules name it. |
+| `ask_model` | Inside its router's call or a tool call made for a task, `api.ask_model` asks the model the owner bound to the skill, paid from that work's budget; the key stays with the host. |
+| `read_sources` | Inside the same calls, `api.read_source` reads the calling work's sources the owner lets the skill read. A router without it receives only the work's own words. |
 | `realtime_provider` | The skill may call `register_realtime_provider` (PluginAPI 2.1, in-process only). |
 | `live_conversation` | The skill may register the in-process Live Conversation feature (PluginAPI 2.1); the host retains admission, tools, memory, budget and Stop. |
 | `call_peer` | A reviewed companion may join an admitted media call through the Host Service; opening one needs its place, `presence` grant and a `/presence/turn` event. External speech conveys no owner authority. |
@@ -2175,15 +2178,15 @@ The frozen ABI is documented in
 This section shows the practical shape.
 
 Extensions declare the PluginAPI generation they bind against in the manifest
-(PluginAPI 2.7; a payload declaring any 2.x minimum negotiates the host's 2.7, methods included; a tool row
-with `touches` needs "2.5", a payload relying on `get_stop_state` "2.6" and a connector that stops following work for
-finals "2.7", which an older host refuses before import):
+(PluginAPI 2.8; a payload declaring any 2.x minimum negotiates the host's 2.8, methods included; a tool row
+with `touches` needs "2.5", a payload relying on `get_stop_state` "2.6", a connector that stops following work for
+finals "2.7" and a model router, `ask_model` or `read_source` "2.8", which an older host refuses before import):
 
 ```yaml
-plugin_api: "2.7"            # major strict; minor = required minimum
+plugin_api: "2.8"            # major strict; minor = required minimum
 # or, with required capabilities (closed set, validated per execution mode):
 # plugin_api:
-#   version: "2.7"
+#   version: "2.8"
 #   capabilities: [register_tool, subscribe_event]
 ```
 
@@ -2525,7 +2528,8 @@ Use separate local disconnect and provider-wide revoke semantics; shared client 
 ### Reading memory
 
 With `plugin_api: "2.1"`, `api.read_memory(operation, parameters)` is the supported memory read
-(contract `ouroboros.memory/1`, shapes in `ouroboros/memory_reader.py`) in both execution modes.
+(contract `ouroboros.memory/1`, shapes in `ouroboros/memory_reader.py`) in both execution modes, except inside a
+model router's call (below).
 It answers with the installation's whole memory under host authority, never the calling task's
 view: a tool or route that passes answers on hands that memory to its caller. No memory source is
 written or activated (the chronicle's derived index may catch up); a refusal raises
@@ -2541,8 +2545,9 @@ links are the skill's work over these reads, stating the coverage read.
 
 ### Stop inside a multi-step tool call
 
-A Stop reaches a running call only when the call asks. `api.get_stop_state()` answers for the tool call running in this
-context, in both execution modes, with no permission or grant; the host names the call and its task. Ask it last before
+A Stop reaches a running call only when the call asks. `api.get_stop_state()` answers for the tool call (with 2.8 also
+the model router call) running in this context, in both execution modes, with no permission or grant; the host names the
+call and its task. Ask it last before
 each new independent action of the call, after that action's preparation, the first one included: the next request of
 a message sent in parts, the next key chord. The answer is `{"status", "reason", "note"}`; only `continue` lets the
 action start (`reason` `no_task`: a call made for no task, which no Stop governs). `stop` names why it must not
@@ -2560,6 +2565,50 @@ reads your report unchanged; the host attests only its refusal. Return rather th
 of effects; only your state retains them. This reads immediate task Stop, not Wrap up, Pause, a deadline or the End of a live conversation.
 Stop after the read cannot reach an action already starting. Never split one action (key press/release, drag).
 The host checks between whole calls for extensions that never ask. Bundled `unix_computer_use` also checks before `key` can raise the target and before each chord.
+
+### Model routers, `ask_model` and `read_source`
+
+With `plugin_api: "2.8"` an extension can route new work and ask a configured model from its own code in either
+execution mode. The host keeps the key and enforces budget, recipient, Stop and deadline. Routing and tool bindings
+follow the confirmed publication's accepted bytes and installation. Replacement code needs fresh confirmation in
+Settings › Models; a matching skill or router name does not carry the grant.
+
+`api.register_model_router(name, handler, *, title, description="", timeout_sec=30)` (permission `model_router`)
+publishes `<skill>:<name>` in Settings › Models. When the active rules name it, the synchronous `handler(request)`
+runs at most once per work, before the lead is bound. Its `timeout_sec` (1–300 s) includes child startup and is
+bounded by the time left for the work. See [`ouroboros.model_route/1`](../ouroboros/contracts/model_routing.py)
+for request, answer and source fields. Return an available offered option with its reason or `None` to abstain;
+the host tries the configured default on abstention and owns fallback after refusal.
+
+Read only what bears on the choice. Conversation paging follows the source room; an addressed correction in the
+current Project can link its Reply there without adding that room's history. Later verified files, including a
+file-only correction, have their own refs; the opening attachment list stays intact. Use the contract's order and
+slot facts for later acts, keeping unordered acts uncertain. For example, when “use the revised brief” follows an
+accepted card answer, read the decision's terms and answer, then the file addressed with the correction. If the
+relative order or the decisive source is unavailable and would change the choice, abstain.
+
+Inside the router's call, and inside a tool call made for a task:
+
+- `api.ask_model(messages, *, max_tokens=None, timeout_sec=None)` (permission `ask_model`) asks the model the owner
+  bound: the routing rules' evaluator in a router, the skill's own tool model in a tool. `messages` are
+  `{"role": "system" | "user" | "assistant", "content": str}`, without tools. It returns `{"text", "model",
+  "truncated", "usage"}` (`usage`: `input_tokens`, `output_tokens`, `cost_usd`, each `None` when unknown), paid from
+  the calling work's budget.
+- `api.read_source(ref, *, start=0, limit=None)` (permission `read_sources`) reads `"work"` or a granted ref from
+  this invocation. Join `text` slices via `next` before parsing JSON. A message read can give a verified Reply ref;
+  read that target separately and use its kind to distinguish published terms from a recorded answer. Non-text
+  files report `text_unavailable`. Use the source contract above for page fields and further references.
+
+Both calls are synchronous; call them off the event loop in process. Bindings end when the handler returns, including
+in a child before async cleanup, and expired calls cannot answer. Registration, routes, WebSocket handlers,
+companions, unload callbacks and threads without the call's context have no binding. Child host calls use stdout;
+the extension's prints go to stderr. Refusals are `HostCallError` (`HOST_CALL_CODES` in the linked contract).
+
+The host rechecks the publication, Stop and the grant at the read/send boundaries, including after a model slot
+wait. It withholds a page whose grant changed while it read, or a router answer after consent was withdrawn. Once
+a tool receives a page, later sends in that invocation use the same route, recipient and read grant. A different
+binding requires a fresh invocation and fresh reads under that binding. Without `read_sources`, routing gets no
+related sources or refs; `read_memory` remains unavailable inside the router.
 
 ### Reporting a permission the skill lacks
 

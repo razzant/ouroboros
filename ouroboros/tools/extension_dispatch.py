@@ -443,6 +443,8 @@ def _dispatch_extension_tool_result(
     disclosure gate, calling-convention resolution) is never stamped."""
     digest = _generation_digest_for(ext_tool)
     content_hash = str(ext_tool.get("content_hash") or "")
+    if handoff is not None:  # 2.8 host calls use the bound descriptor, never the provenance fallback.
+        handoff["extension_generation"] = str(ext_tool.get("extension_generation") or "")
     from ouroboros.extension_late_result import with_call_ref
     from ouroboros.place_guard import owner_dm_call
     from ouroboros.skill_token import in_watch_dispatch

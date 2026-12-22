@@ -1161,6 +1161,26 @@ def _coverage_catalog(value: Any) -> Tuple[List[Mapping[str, Any]], bool]:
     return rows, enabled
 
 
+def _routing_coverage_routes(settings: Mapping[str, Any]) -> Dict[str, Tuple[str, List[dict]]]:
+    """Configured price groups, independent of whether any room or live plugin sends on them."""
+    from ouroboros.routing_policy import normalize_policy, normalize_tool_models, saved_profile
+
+    profile = saved_profile(settings)
+    routes = {}
+    try:
+        if policy := normalize_policy(profile["policy"]):
+            routes["Configured router model"] = ("model_router", [policy["evaluator"]])
+            routes["Configured lead options"] = ("lead", policy["options"])
+    except ValueError:
+        pass  # the runtime refuses an unreadable policy; independent tool bindings can still resolve
+    try:
+        if tools := normalize_tool_models(profile["tool_models"]):
+            routes["Configured plugin tool models"] = ("plugin_tool", list(tools.values()))
+    except ValueError:
+        pass  # the runtime refuses unreadable tool bindings without dropping the policy
+    return routes
+
+
 def spend_coverage(settings: Mapping[str, Any], subagents: Any = None, *,
                    live: bool = False) -> Tuple[List[str], List[Dict[str, str]]]:
     """What spends money the limits cannot count, as Dashboard › Costs names it under them: ``(not counted,
@@ -1168,7 +1188,9 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None, *,
     endpoint included (``all model roles`` when none of the
     configured ones has; the Safety Supervisor only while a Safety mode asks it), a leg of built-in web search (a
     later one runs when the earlier fails, as a fallback model does), enabled API helpers (``Agents``;
-    ``subagents`` is the resolved catalog, else the document's). Partly counted, ``{name, condition}``: a group whose
+    ``subagents`` is the resolved catalog, else the document's), and configured routing options, evaluator and
+    plugin tool models. The routing groups describe saved possibilities, not selection, permission or spend.
+    Partly counted, ``{name, condition}``: a group whose
     every route is priced, some only under a ``price_source`` condition (``off_peak_usd`` outranks ``usd``;
     ``reported``, a call whose reply states its price, stands beside either and beside an unpriced route, so such a
     group is in both lists, its published condition kept): a group under two conditions is named once for each.
@@ -1180,13 +1202,14 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None, *,
     chat changes what Main shows.
     ``live``: ``settings`` is this installation's own read, so the retired environment tier its dispatch still reads
     beneath every role resolves here too."""
-    from ouroboros.composer_cognition import main_chat_choice
+    from ouroboros.composer_cognition import main_chat_choice, ordinary_model_choice
     from ouroboros.deployment_policy import checker
     from ouroboros.manual_pricing import has_configured_tariffs
     from ouroboros.settings_scales import normalize_safety_mode
 
     chat = main_chat_choice(settings)  # its tolerant readers keep an unreadable chat following Main
-    chat_tier, chosen = str(chat.get("processing_choice") or ""), chat.get("model_choice") or {}
+    chat_tier, choice = str(chat.get("processing_choice") or ""), chat["model_choice"]
+    chosen = ordinary_model_choice(choice)
     # A tier confirmed for one destination answers there alone (``route_choice.task_processing``).
     work_chat_tier = "" if "processing_route" in chat else chat_tier
     chat_route = (chosen["model"], bool(chosen.get("use_local"))) if chosen.get("kind") == "model" else None
@@ -1241,6 +1264,11 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None, *,
                     earlier = reserves[:int(role.removeprefix("fallback:"))]
                     if here not in _role_routes(settings, "safety") and here not in earlier:
                         tiers.append(tier(role, bound=True))
+            elif role in ("lead", "model_router", "plugin_tool"):
+                # Evaluator and tool sends use their own role, not the work's tier. Lead options can carry a room tier.
+                tiers = [tier(role, bound=True)]
+                if role == "lead" and choice["kind"] == "rules" and work_chat_tier:
+                    tiers.append(work_chat_tier)
             elif role:
                 tiers = [tier(role, bound=True)] if here in _role_routes(settings, role) else []
                 if role == "main" and here == (chat_route or _role_routes(settings, "main")[0]):
@@ -1330,6 +1358,9 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None, *,
         source(str(route.get("target_id") or ""), None,  # a row's label is its lane
                override=str(row.get("processing_preference") or "") or None)  # the row's own tier
         for row in rows for route in (row["route"],) if route.get("kind") == "api_model"])]
+    for label, (role, bindings) in _routing_coverage_routes(settings).items():
+        exact_routes = dict.fromkeys((row["model"], row["use_local"]) for row in bindings)
+        groups.extend((label, said) for said in conditions([source(*route, role=role) for route in exact_routes]))
     if checks and managed is None:
         from ouroboros.provider_models import claudexor_engine
         recheck_raw = str(settings.get("OUROBOROS_MODEL_SAFETY_RECHECK") or "").strip()

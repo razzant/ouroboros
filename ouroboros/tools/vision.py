@@ -338,8 +338,12 @@ def _vlm_route(client: Any, requested_model: str = "", *, ctx: Any = None,
     candidates (active -> vision -> light -> main -> fallback): a confirmed yes
     first, then an unknown; a confirmed no and our own lanes that cannot carry
     images are passed over. A route that refused one of ``images`` earlier in
-    this task is passed over too, even when it was named explicitly."""
+    this task is passed over too, even when it was named explicitly. Work its
+    routing rules keep on this computer (``route_rules.here_only``) asks only the
+    owner's switch on its own card, or a requested model or vision slot that runs
+    here: no other model off this computer."""
     from ouroboros.route_choice import model_role_slot_override
+    from ouroboros.route_rules import here_only, keeps_local
     from ouroboros.vision_image_limits import prepare_query_images
     from ouroboros.vision_routing import choose_image_model, query_image_digests, refusal_check
 
@@ -357,10 +361,16 @@ def _vlm_route(client: Any, requested_model: str = "", *, ctx: Any = None,
             return "", [(str(override["model"]), "our local llama.cpp transport lane cannot carry images")]
         return choose_image_model([(override["model"], False)], (), refused=refused)
     requested = str(requested_model or "").strip()
+    held = here_only(ctx)  # local-only routing rules: no image leaves this computer on its own
     if requested:
+        if held and not requested.endswith(" (local)") and keeps_local(ctx, requested, False):
+            return "", [(requested, "this work's routing rules keep it on this computer")]
         return choose_image_model([requested], (), refused=refused)
     explicit = model_role_slot_override({"model_role": "vision"})  # None: the slot is empty and follows Main
-    return choose_image_model([explicit or ""], _vision_capable_slot_candidates(client, ctx), refused=refused)
+    if held and explicit is not None and keeps_local(ctx, *explicit):  # the slot every work shares: not this one's
+        return "", [(explicit[0], "this work's routing rules keep it on this computer")]
+    return choose_image_model([explicit or ""], () if held else _vision_capable_slot_candidates(client, ctx),
+                              refused=refused)
 
 
 def _resolve_vlm_model(client: Any, requested_model: str = "", *, ctx: Any = None, images: Any = ()) -> str:
@@ -834,7 +844,7 @@ def get_tools() -> List[ToolEntry]:
                         },
                         "model": {
                             "type": "string",
-                            "description": "VLM model to use. Empty: an image uses the active/vision slot resolution (OUROBOROS_MODEL_VISION empty->Main, then light/main/fallback candidates); a video, audio or PDF goes only to the owner's Vision model (Settings or a wait): a name must be it, else nothing is sent.",
+                            "description": "Image: empty uses Vision, then active/Light/Main/fallback candidates. Video, audio or PDF: only the owner's Vision route (Settings or a wait); a name must match. Local-only work cannot use shared cloud Vision, even by naming it.",
                         },
                     },
                     "required": ["prompt"],

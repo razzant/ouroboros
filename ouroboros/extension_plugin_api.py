@@ -31,6 +31,7 @@ from ouroboros.contracts.plugin_api import (
     ExecutionMode,
     ExtensionRegistrationError,
     FORBIDDEN_SKILL_SETTINGS,
+    HostCallError,
     LEGACY_PLUGIN_API_GENERATION,
     MemoryReadError,
     RuntimeInfo,
@@ -60,6 +61,7 @@ from ouroboros.extension_registry_state import (
     _lifecycle_lock_for,
     _load_failures,
     _lock,
+    _model_routers,
     _record_companion_name,
     _routes,
     _realtime_providers,
@@ -329,9 +331,14 @@ def _call_stop(record: Dict[str, Any], source: Any) -> Dict[str, str]:
 
 
 def call_stop_state(skill: str) -> Dict[str, str]:
-    """``PluginAPI.get_stop_state`` of ``skill``: the call of this skill bound in this context, else ``unbound``."""
+    """``PluginAPI.get_stop_state`` of ``skill``: the call of this skill bound in this context (a model router's
+    dispatch in either execution mode, ``extension_routing.router_stop_state``), else ``unbound``."""
+    from ouroboros.extension_routing import router_stop_state
     from ouroboros.owner_pause import _TOOL_OPERATION
 
+    routed = router_stop_state(skill)
+    if routed is not None:
+        return routed
     active = _TOOL_OPERATION.get()
     if active is not None:
         source, name, record = active
@@ -611,6 +618,23 @@ class PluginAPIImpl:
                 f"{self._skill}:{short}", {"skill": self._skill,
                 "handler": self._wrap_runtime_handler(handler), "configure": configure,
                 "call_tools": tools, "initial_tools": initial}, "conversation feature")
+
+    def register_model_router(self, name: str, handler: Callable[[Dict[str, Any]], Any], *, title: str,
+                              description: str = "", timeout_sec: int = 30) -> None:
+        """A model router (2.8, ``model_router``), in either execution mode; ``extension_routing`` dispatches it."""
+        from ouroboros.extension_routing import router_descriptor
+
+        self._require("model_router")
+        self._require_api_generation("register_model_router", "2.8")
+        spec = router_descriptor(self._skill, name, title=title, description=description, timeout_sec=timeout_sec)
+        if not callable(handler) or inspect.iscoroutinefunction(handler):
+            raise ExtensionRegistrationError("a model router's handler is a synchronous callable")
+        with _lock:
+            self._stage_surface_locked(_model_routers, self._staged.model_routers, spec["id"], {
+                **spec, "handler": self._wrap_runtime_handler(handler),
+                **({"_model_credential_probe": self._model_credential_available}
+                   if current_execution_mode() is ExecutionMode.IN_PROCESS else {}),
+            }, "model router")
 
     def register_tool(
         self,
@@ -1286,6 +1310,25 @@ class PluginAPIImpl:
         self._require_api_generation("get_stop_state", "2.6")
         return call_stop_state(self._skill)
 
+    def ask_model(self, messages: Sequence[Mapping[str, str]], *, max_tokens: Optional[int] = None,
+                  timeout_sec: Optional[float] = None) -> Dict[str, Any]:
+        """The model the owner bound to this call (contract: ``PluginAPI.ask_model``)."""
+        return self._host_call("ask_model", {"messages": messages, "max_tokens": max_tokens,
+                                             "timeout_sec": timeout_sec})
+
+    def read_source(self, ref: str, *, start: int = 0, limit: Optional[int] = None) -> Dict[str, Any]:
+        """One source of this call's work (contract: ``PluginAPI.read_source``)."""
+        return self._host_call("read_source", {"ref": ref, "start": start, "limit": limit})
+
+    def _host_call(self, op: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        from ouroboros.extension_routing import host_call
+
+        try:
+            self._require_api_generation(op, "2.8")
+        except ExtensionRegistrationError as exc:
+            raise HostCallError("not_permitted", str(exc)) from None
+        return host_call(self._skill, self._permissions, op, args, closing=self._runtime_unloading())
+
     def _published_and_open(self) -> bool:
         """This API is still the open runtime of the live publication: unload and reload both end it."""
         with _lock:
@@ -1410,10 +1453,15 @@ class PluginAPIImpl:
 
     def read_memory(self, operation: str, parameters: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
         """``memory_reader.read_memory`` over this host's data root (``drive_root``), never a payload-named path;
-        refused once unload began, like every runtime read here."""
+        refused once unload began, like every runtime read here, and inside a model router's call, which reads its
+        work only through ``read_source`` under the owner's grant (``extension_routing.router_call_bound``)."""
+        from ouroboros.extension_routing import router_call_bound
+
         with _lock:
             if self._runtime_closing or self._runtime_closed or self._skill in _unloading:
                 raise MemoryReadError("unavailable", f"skill {self._skill!r} is unloading")
+        if router_call_bound():
+            raise MemoryReadError("unavailable", "a model router reads its work through read_source, not read_memory")
         from ouroboros.memory_reader import read_memory  # the memory owners load only when a skill reads
 
         return read_memory(self._drive_root, operation, parameters)

@@ -65,6 +65,60 @@ test('each recipient is said whole: engine, address, home, the provider there, a
     assert.equal(view.blocked, false);
 });
 
+test('plugin requests are grouped by destination, separated by role and keep the host’s exact data categories', () => {
+    // The rules' preview as routing_policy.py sends it: one row per model, its connection named in a label and a source.
+    const container = new ElementStub('section', doc);
+    const api = { label: 'openai-compatible', source: 'https://orchard.invalid' };
+    const lead = 'The full ordinary context for new work selected for this model.';
+    const rules = { needed: true, fingerprint: FINGERPRINT, recipients: [
+        { ...api, sends: [{ scope: 'router', role: 'Routing evaluator', model: 'openai-compatible::cirrus-small',
+            carries: 'The routing rules and the new request.', skill: 'tide:choose' }] },
+        { ...api, sends: [{ scope: 'lead', role: 'Lead model', model: 'openai-compatible::cirrus-large', carries: lead, option: 'large' }] },
+        { ...api, sends: [{ scope: 'lead', role: 'Lead model', model: 'openai-compatible::nimbus-large', carries: lead, option: 'nimbus' }] },
+        { label: 'This computer', source: 'Built-in local runtime', sends: [{ scope: 'plugin_tool', role: 'Plugin tool',
+            model: 'meadow-8b', carries: 'Messages prepared by this extension\'s tool.', skill: 'notes' }] },
+    ] };
+    const view = mountDisclosure(container, rules, { doc });
+    const parts = (node) => [...node.childNodes].map((part) => part.textContent);
+    const blocks = [...container.querySelectorAll('.recipient-engine')];
+    assert.deepEqual(blocks.map((block) => parts(block.querySelector('.recipient-engine-head'))),
+        [['OpenAI-compatible endpoint', '\u00a0·\u00a0https://orchard.invalid'], ['This computer', '\u00a0·\u00a0Built-in local runtime']]);
+    assert.deepEqual(blocks.map((block) => [...block.querySelectorAll('.recipient-send')].map(parts)), [
+        [['Router model', '\u00a0·\u00a0cirrus-small', ' ', 'The routing rules and the new request.'],
+            ['May lead new tasks', '\u00a0·\u00a0cirrus-large, nimbus-large', ' ', lead]],
+        [['Skill · notes', '\u00a0·\u00a0meadow-8b', ' ', 'Messages prepared by this extension\'s tool.']]]);
+    assert.deepEqual(blocks.map((block) => block.querySelector('.recipient-model-sends')?.tagName.toLowerCase()), ['ul', 'ul']);
+    // Only an engine has a provider behind it and a store: no empty part of one stands here.
+    const said = words(container);
+    assert.match(said, /Routing can use code, one or more model requests, or both/);
+    assert.match(said, /The tool can make several model requests\. The task pays for them/);
+    for (const absent of ['Provider there', 'Engine store', 'Where Safety checks actions']) assert.ok(!said.includes(absent), absent);
+    assert.deepEqual([view.answer(), view.blocked], [{ fingerprint: FINGERPRINT }, false]);
+});
+
+test('one labelled server host can contain distinct stores; each shows its own full store and model roles', () => {
+    const container = new ElementStub('section', doc);
+    const engine = { ...recipient, source: 'codex', principal: 'verified-principal' };
+    const send = (scope, model, carries) => ({ scope, model: `claudexor@orchard::codex=${model}`, carries });
+    const view = mountDisclosure(container, { fingerprint: FINGERPRINT, recipients: [
+        { ...engine, sends: [send('router', 'orchard-small', 'The routing rules and request.')] },
+        { ...engine, sends: [send('lead', 'orchard-large', 'The work’s ordinary context.')] },
+        { ...engine, store: 'store-orchard-1123456789bbbbbb', sends: [send('lead', 'orchard-other', 'The work’s ordinary context.')] },
+    ] }, { doc });
+    const blocks = [...container.querySelectorAll('.recipient-engine')];
+    assert.deepEqual(blocks.map((node) => [...node.querySelectorAll('.recipient-send')].map((row) => row.dataset.scope)),
+        [['router', 'lead'], ['lead']], 'share only the exact first recipient');
+    assert.deepEqual(blocks.map((node) => node.querySelector('.recipient-engine-store-id').textContent),
+        [STORE, 'store-orchard-1123456789bbbbbb']);
+    assert.doesNotMatch(words(blocks[0]), /orchard-other/);
+    assert.doesNotMatch(words(blocks[1]), /orchard-large|orchard-small/);
+    for (const node of blocks) {
+        assert.match(words(node), /Orchard box.*gardener@orchard\.invalid.*~\/\.claudexor\/v3.*Provider there:.*Codex/);
+        assert.equal(node.querySelector('.recipient-engine-store').tagName.toLowerCase(), 'details');
+    }
+    assert.deepEqual(view.answer(), { fingerprint: FINGERPRINT });
+});
+
 test('a checker that cannot stay is never preselected, and with neither answer open the dialog only explains', async () => {
     const container = new ElementStub('section', doc);
     const onServer = { ...PREVIEW, checker: { previous: { ...previous, model: 'claudexor@meadow::cirrus=cirrus-small' },

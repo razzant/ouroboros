@@ -6412,6 +6412,8 @@ textarea.chat-input::placeholder { color: var(--text-meta); opacity: 1; }
 }
 .chat-capsule .chat-capsule-name { font-weight: 500; }
 .chat-capsule[data-known="false"] .chat-capsule-value { color: var(--text-secondary); }
+/* Model rules that wait for the owner's answer (composer_model.js): the owner's attention, in amber's word ink. */
+.chat-capsule[data-attention="true"] .chat-capsule-value { color: var(--status-warn-fg); }
 .chat-capsule[data-known="false"] :is(.chat-effort-glyph-band, .chat-effort-glyph-dot) { visibility: hidden; }
 .chat-subagents-mode[data-mode="off"]:not([data-open="true"]) :is(.chat-capsule-name, .chat-capsule-value) { color: var(--text-meta); }
 .chat-effort-glyph-rail,
@@ -7053,6 +7055,21 @@ body.keyboard-open .model-sheet[data-sheet="bottom"] {
     .chat-model-pin { width: var(--touch-target-min); opacity: 1; }
 }
 .chat-model-pin:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; opacity: 1; }
+/* The rules row's Edit, in the Pin's place: a quiet word that acts, always shown, a finger's width under a finger. */
+.chat-model-edit {
+    min-height: 32px;
+    padding: 0 var(--space-2);
+    border: 0;
+    border-radius: var(--radius-inner);
+    background: transparent;
+    color: var(--text-primary);
+    font: 600 var(--type-meta) / var(--line-meta) var(--font-sans);
+    cursor: pointer;
+}
+.chat-model-row[aria-selected="true"] .chat-model-edit { color: inherit; }
+.chat-model-row[data-active-cell="1"] .chat-model-edit, .chat-model-edit:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
+@media (hover: hover) { .chat-model-edit:hover { background: var(--tone-quiet-hover); } }
+@media (pointer: coarse) { .chat-model-edit { min-width: var(--touch-target-min); min-height: var(--touch-target-min); } }
 .chat-model-section, .chat-model-note, .chat-model-lead {
     margin: 0;
     padding: var(--space-2) var(--space-3) 2px;
@@ -9254,7 +9271,7 @@ dialog .confirm-dialog.is-simple {
 .confirm-dialog-content {
     max-height: min(42vh, 380px);
     overflow-y: auto;
-    padding: 2px 12px 2px 0;
+    padding: 2px var(--space-3) var(--space-3) 0;
 }
 .confirm-dialog-content-frame { border-bottom: 1px solid var(--divider); }
 

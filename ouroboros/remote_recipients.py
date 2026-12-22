@@ -17,6 +17,8 @@ What goes there is a scope (``SCOPES``), consented for one complete recipient in
   ``model_wait``, handed to the check by ``llm_claudexor``) or its own model set on its card (``metadata.lead``'s
   ``recipient``, ``owner_model``; a later choice of that very recipient keeps it, beside cited words as
   ``owner_recipient``). A consent for a work's conversation never carries its checks' data.
+- Routing rules: the chosen lead and its inheriting supervisor reach only the current recipient for the recorded
+  lead approval. The rules grant neither a manual model choice nor permission for another role.
 
 An earlier or incomplete record confers nothing and is never completed.
 
@@ -221,6 +223,13 @@ def _reaches(known: Mapping[str, Mapping[str, Any]], model: str, use_local: bool
     if not (facts := known.get(_remote_engine(model, use_local))) or not facts["store"] or not facts["enabled"]:
         return None
     return recipient(facts["engine"], facts["ssh_host"], facts["engine_home"], facts["store"], facts["principal"], _source(model))
+
+
+def route_recipient(model: str, settings: Mapping[str, Any]) -> tuple[Optional[Dict[str, str]], str]:
+    """Recipient and saved label for a route on a trusted engine, without contacting the engine."""
+    known = engines(settings)
+    found = _reaches(known, model, False)
+    return (found, known[found["engine"]]["label"]) if found else (None, "")
 
 
 def _reader(settings: Optional[Mapping[str, Any]]) -> Callable[[str], Any]:
@@ -495,6 +504,17 @@ def _answered(view: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return answer
 
 
+def confirm_routing_recipients(recipients: list[dict], fingerprint: str) -> None:
+    """The standard Settings confirmation envelope for all exact destinations of a routing profile."""
+    view = {"needed": bool(recipients), "recipients": recipients, "fingerprint": fingerprint}
+    answer = current_answer()
+    if answer and (answer["engine"] or answer["checker"]):
+        raise RecipientsUnconfirmed(view, "Confirm this routing profile's recipients. Nothing was saved.")
+    if recipients and not answer:
+        raise RecipientsUnconfirmed(view, "Review where this routing profile sends data. Nothing was saved.")
+    _answered(view)
+
+
 # --- the three writers' judgements --------------------------------------------------------------------------------
 
 def _effective(document: Mapping[str, Any], *, present: bool = True) -> Dict[str, Any]:
@@ -517,15 +537,13 @@ def _following_rooms() -> Tuple[str, ...]:
     """The active rooms that follow Main now, by name (shown with Main's scope; unreadable: none named)."""
     from ouroboros import config
     from ouroboros import projects_registry as registry
-    from ouroboros.composer_cognition import project_model_choice
-
     try:
         rows = registry.list_reserved_projects(config.SETTINGS_PATH.parent)
     except Exception:
         log.warning("Rooms unreadable: Main's preview names none of them", exc_info=True)
         return ()
     return tuple(str(row.get("name") or row.get("id") or "") for row in rows
-                 if row.get("lifecycle") == registry.PROJECT_ACTIVE and project_model_choice(row).get("kind") != "model")
+                 if row.get("lifecycle") == registry.PROJECT_ACTIVE and _follows_main(row))
 
 
 def _may_reach_a_server(*documents: Mapping[str, Any]) -> bool:
@@ -871,10 +889,10 @@ def _room_key(room: Optional[Mapping[str, Any]]) -> Optional[str]:
 
 def _follows_main(room: Mapping[str, Any]) -> bool:
     """A room with no choice of its own follows Main; one whose saved choice cannot be read is never taken to."""
-    from ouroboros.composer_cognition import normalize_model_choice
+    from ouroboros.composer_cognition import normalize_model_choice, ordinary_model_choice
 
     try:
-        return normalize_model_choice(room.get("model_choice")).get("kind") != "model"
+        return ordinary_model_choice(normalize_model_choice(room.get("model_choice"))).get("kind") == "main"
     except ValueError:
         return False
 
@@ -972,16 +990,43 @@ def _card_consent(root: Any, task_id: str) -> Optional[Dict[str, str]]:
     from ouroboros.task_results import load_task_result
     return _card_recipient(((load_task_result(root, task_id, strict=True) or {}).get("metadata") or {}).get("lead"))
 
+
+def _ruled_approval(record: Any, role: str, model: str) -> Optional[str]:
+    """This exact lead's approval, or its frozen inheritance; empty withholds, None leaves ordinary consent alone."""
+    from ouroboros.route_choice import LEAD_KEY, LEAD_ROLE, lead_snapshot
+    from ouroboros.route_rules import APPROVAL_KEY, SOURCE
+
+    if not model or not isinstance(record, Mapping):
+        return None
+    if role.startswith("subagent:"):
+        from ouroboros.supervisor_route import supervisor_binding
+
+        cognitive, supervisor_role = supervisor_binding(dict(record))
+        if (role == supervisor_role and cognitive.get("source_role") == LEAD_ROLE
+                and cognitive.get("model") == model and cognitive.get("use_local_model") is False
+                and cognitive.get("chosen_by") != "delegator" and not cognitive.get("follows_role")
+                and APPROVAL_KEY in cognitive):
+            return str(cognitive[APPROVAL_KEY])
+        return None
+    meta = record.get("metadata") or {}
+    lead = lead_snapshot(meta.get(LEAD_KEY))
+    if (role in ("", LEAD_ROLE) and lead and lead["source"] == SOURCE
+            and lead["model"] == model and not lead["use_local"]):
+        return str(meta.get(APPROVAL_KEY) or "")
+    return None
+
+
 def _consented(found: Dict[str, str], purpose: str, settings: Optional[Mapping[str, Any]], known: Mapping[str, Mapping[str, Any]],
                root: Any, task_id: str, category: str, *, own: bool = True, waiter: Any = None,
                task: Optional[Mapping[str, Any]] = None, room_task_id: str = "", durable: bool = False,
-               role: str = "") -> bool:
+               role: str = "", ruled_model: str = "") -> bool:
     """Active scope route+grant, active room consent, or (with ``own``) THIS work's own saved confirmation. Main's grant
     covers Main and the rooms following it: this work's ``main`` or ``lead`` calls in a room with its own choice need
     that room's consent or its own start stamp for that very room (a review on Main's model keeps Main's; a wait card's
     consent for the role is judged before). Its room is read once, where it lives now (``_room_now``: its root's for a
     helper). A work that speaks for a place needs consciousness' consent there too for any grant to count, and only a
-    stamp that stood for that place; its card stays its owner's own confirmation."""
+    stamp that stood for that place; its card stays its owner's own confirmation. Only actual sends and a return to
+    a work's primary supply ``ruled_model``, never a proposal to change that primary."""
     if not _engine_active(known, found):
         return False
     lives = bool(root and task_id) and (purpose == "lead" or (purpose == "main" and role != "reviewer:main"))
@@ -1003,6 +1048,14 @@ def _consented(found: Dict[str, str], purpose: str, settings: Optional[Mapping[s
             record = _task_record(root, task_id, waiter, task, durable=durable)
             room = _room_now(root, task_id, record, room_task_id) if root else {}
         return _started_consent(record, found, purpose, task_id, _room_key(room), place)
+    if own and (approval := _ruled_approval(record, role, ruled_model)) is not None:
+        from ouroboros.routing_policy import lead_approval
+
+        # The task document must hold the approval. A waiting packet's legacy ``id`` alone is not that receipt.
+        # Even a separately approved room scope cannot make a stale ruled primary follow a replaced engine.
+        return (placed and bool(approval) and record.get("task_id") == task_id
+                and same(found, _reaches(known, ruled_model, False))
+                and lead_approval({"model": ruled_model, "use_local": False}, settings=settings or {}) == approval)
     # Only inherited nanny cognition can produce `lead` on a subagent role (`_agent_purpose`). An owner call
     # has no text-lead stamp to lend; the Main chat's *active* consent must cover this exact recipient.
     nanny_in_main = (own and role.startswith("subagent:") and room is None and not place
@@ -1046,15 +1099,21 @@ def _work_consent(role: str, found: Dict[str, str], waiter: Any) -> bool:
 def admit_send(gateway: Any, target: Mapping[str, Any], role: str, *, waiter: Any = None) -> None:
     """Before a model operation's upload to the server engine ``target`` names, through ``gateway``: its purpose
     must be consented for the recipient actually reached (``waiter``: this work's wait, holding a wait card's consent);
-    else ``ClaudexorUnavailable`` (``remote_scope_unconfirmed``) and nothing is sent."""
+    else ``ClaudexorUnavailable`` (``remote_scope_unconfirmed``). A prepared request's policy pin may narrow the
+    reached gateway; for a server lead it never substitutes for this work's current consent."""
+    from ouroboros.routing_policy import admit_subscription_gateway
     from ouroboros.usage_accounting import current_usage_scope
 
     engine = str(target.get("connection") or "")
+    role = str(role or "").strip()
+    model = str((target.get("capability_route") or {}).get("model") or target.get("usage_model") or "")
+    admit_subscription_gateway(gateway, model, role)  # enforce any already-held pin; never count it as work consent
+    if not engine or role in ("model_router", "plugin_tool"):
+        return
     tunnel = getattr(gateway, "tunnel", None) or {}
     found = recipient(engine if tunnel.get("connection") == engine else "", tunnel.get("ssh_host"),
                       tunnel.get("engine_home"), getattr(gateway, "store_identity", ""), tunnel.get("principal"),
                       target.get("source"))
-    role = str(role or "").strip()
     purpose = send_purpose(role)
     scope = current_usage_scope()
     try:  # this work's own consent is for exactly this role; any other is its purpose's
@@ -1069,7 +1128,8 @@ def admit_send(gateway: Any, target: Mapping[str, Any], role: str, *, waiter: An
                 room_id = str(getattr(scope, "root_task_id", "") or own_id)  # its root's room: a helper is never bound
                 if purpose == "agent" or (bool(purpose) and _consented(
                         found, purpose, settings, known, getattr(scope, "drive_root", None), own_id,
-                        str(getattr(scope, "category", "") or ""), waiter=waiter, room_task_id=room_id, role=role)):
+                        str(getattr(scope, "category", "") or ""), waiter=waiter, room_task_id=room_id, role=role,
+                        ruled_model=model)):
                     return
         why = "is not confirmed for"
     except Exception:
@@ -1090,7 +1150,8 @@ def admit_send(gateway: Any, target: Mapping[str, Any], role: str, *, waiter: An
 def work_choice_refusal(root: Any, task_id: str, model: str, use_local: bool, category: str = "", *, own: bool = False,
                         role: str = "", waiter: Any = None, task: Optional[Mapping[str, Any]] = None,
                         project_id: str = "", consciousness: bool = False, durable: bool = False,
-                        place: bool = False, main_chat: bool = False, owner_facing: Optional[bool] = None) -> str:
+                        place: bool = False, main_chat: bool = False, owner_facing: Optional[bool] = None,
+                        use_rules: bool = False) -> str:
     """Refusal sentence for a remote start, cited switch, tactical switch or card return/wait ("" when allowed). A start
     that will speak for a place (``place``) needs consciousness' consent there beside its own, as its sends will."""
     if not (engine := _remote_engine(model, use_local)):
@@ -1119,7 +1180,8 @@ def work_choice_refusal(root: Any, task_id: str, model: str, use_local: bool, ca
             wt = getattr(waiter, "task", None)
             rtid = str((wt.get("root_task_id") if isinstance(wt, Mapping) else "") or (task.get("root_task_id") if isinstance(task, Mapping) else "") or task_id)
             if (purpose := purpose or ap) and _consented(found, purpose, settings, known, root, task_id, category, own=own, waiter=waiter,
-                                                         task=task, room_task_id=rtid, durable=durable, role=check_role):
+                                                         task=task, room_task_id=rtid, durable=durable, role=check_role,
+                                                         ruled_model=model if use_rules else ""):
                 return ""
     except Exception:
         log.warning("Consent for a server engine unreadable; the request is refused", exc_info=True)

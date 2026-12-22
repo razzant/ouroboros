@@ -131,9 +131,11 @@ def _start(env, core, task, route_fp, *, mode="nano", window=80_000, model=MODEL
                                           tool_schemas=list(tools), reasoning_effort=effort)
 
 
-def _cold_plan(tmp_path, route_fp, provider="local"):
+def _cold_plan(tmp_path, route_fp, provider="local", *, metadata=None):
     env, memory, _rooms = world(tmp_path / "world")
     task = {"type": "task", "text": "Привет, мир. " * 2_000, "id": "cold-local", "chat_id": 1}
+    if metadata is not None:
+        task["metadata"] = metadata
     core = context._capture_context_core(env, memory, task, None, None)
     return _start(env, core, task, route_fp, provider=provider)
 
@@ -231,6 +233,65 @@ def test_a_cold_local_start_counts_its_request_once_and_plans_at_that_density(ro
                           task_id="cold-local", round_idx=1)
     measured = loop._measure_round_main_fit(ctx, automatic_pass_used=False).measurement
     assert measured.measurement_basis == "fresh_route_usage" and measured.measurement_density == pytest.approx(density)
+
+
+@pytest.mark.parametrize("case", ["matched", "different-artifact", "different-port", "changed-in-slot", "withdrawn", "unruled"])
+def test_cold_nano_opening_count_respects_the_ruled_local_lead(routes, monkeypatch, tmp_path, case):
+    from ouroboros import local_model, model_concurrency, route_choice, route_rules, routing_policy
+
+    local, _remote, _foreign = routes
+    selected = [MODEL, "approved/example", MODEL]
+    route = {"model": MODEL, "use_local": True}
+    recipient = {"local": routing_policy._sha(selected)}
+    metadata = {} if case == "unruled" else {
+        route_choice.LEAD_KEY: {"source": route_rules.SOURCE, **route},
+        route_rules.APPROVAL_KEY: routing_policy._approval(route, recipient),
+    }
+    monkeypatch.setattr(routing_policy, "_settings", lambda _: {})
+    monkeypatch.setattr(routing_policy, "_lead_grant", lambda *_: None if case == "withdrawn" else recipient)
+    monkeypatch.setattr(model_concurrency, "_chosen_cap", lambda: 1)
+    counts, slot_events = [], []
+    exact = _exact(_uniform(counts))
+
+    def measure(payload, *, expected_port):
+        assert expected_port == 1 and slot_events == (["acquired"] if case == "unruled" else ["acquired", "guarded"])
+        slot_events.append("counted")
+        return exact(payload)
+
+    _instance(monkeypatch, measure)
+    manager = local_model.get_manager()
+    other = [MODEL, "previous/example", MODEL]  # same display name, different launched artifact
+    launch = {"selection": other if case in ("different-artifact", "unruled") else selected,
+              "port": 2 if case == "different-port" else 1}
+
+    def serving_artifact(*, for_routing=False):
+        # Reply-limit lookup reads the ordinary launch before the routing guard runs.
+        artifact = {"model_path": f"/synthetic/{launch['selection'][1]}/fixture.gguf", "port": launch["port"]}
+        if for_routing:
+            assert slot_events == ["acquired"]
+            slot_events.append("guarded")
+            artifact["selection"] = launch["selection"]
+        return artifact
+
+    manager.serving_artifact = serving_artifact
+    monkeypatch.setattr(local_model, "get_manager", lambda **_: manager)
+
+    def acquire(_model, queue):
+        assert queue["base_url"] == "http://127.0.0.1:1/v1"
+        slot_events.append("acquired")
+        if case == "changed-in-slot":
+            launch["selection"] = other
+        return SimpleNamespace(close=lambda: slot_events.append("closed"))
+
+    monkeypatch.setattr(model_concurrency, "_attempt_measurement_slot", acquire)
+    plan = _cold_plan(tmp_path, local, metadata=metadata)()
+    counted = case in ("matched", "unruled")
+    assert bool(plan.cold_sample) == counted
+    assert len(counts) == int(counted)
+    assert slot_events == ["acquired", *([] if case in ("withdrawn", "unruled") else ["guarded"]),
+                           *(["counted"] if counted else []), "closed"]
+    assert plan.projection("nano").calibration_ratio == pytest.approx(1.5 if counted else 1.0, abs=0.02)
+    assert plan.model == MODEL and plan.provider == "local"
 
 
 @pytest.mark.parametrize("provider,answer", [

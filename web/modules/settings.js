@@ -94,7 +94,7 @@ export function initSettings(ctx = {}) {
     const beside = () => levels.length > 0 && visible(homeEl);
     const pageCtx = { openSettings: (path, options) => go(path, options), openDashboardTab, showPage, layers, ws, state, readSettings,
         onScreen: (path) => sectionLevels.onScreen(path), pageHandle: (path) => sectionLevels.handleFor(path),
-        releaseAside: (path) => sectionLevels.releasePage(path) };
+        releaseAside: (path) => sectionLevels.releasePage(path), stateSnapshots };
     // A page both lists show is a level Settings holds and never draws: its one body stands in it while Settings shows it.
     const liveLevels = new Map();
     function liveLevel(path) {
@@ -151,8 +151,7 @@ export function initSettings(ctx = {}) {
         }
         return go(path, { ...options, fresh: true });
     };
-    const home = mountSettingsHome(homeEl, { open: pressed,
-        ctx: { ...pageCtx, stateSnapshots } });
+    const home = mountSettingsHome(homeEl, { open: pressed, ctx: pageCtx });
     // The same search field, with its listeners and query, follows the list between its home and header.
     const searchField = homeEl.querySelector('.settings-search');
     const searchSlot = page.querySelector('[data-settings-search-slot]');

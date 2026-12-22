@@ -12,7 +12,7 @@ import copy
 import logging
 from typing import Any, Mapping
 
-from ouroboros import route_choice
+from ouroboros import route_choice, route_rules
 from ouroboros.model_slots import MODEL_ROLE_SETTINGS, route_binding, task_model_binding
 from ouroboros.utils import utc_now_iso
 
@@ -121,9 +121,10 @@ def publish_lead(ctx: Any, **route: Any) -> None:
     if bus is None:
         return
     try:
+        routed = getattr(ctx, "model_routing_result", None)  # the routing rules' decision (``route_rules``)
         bus.put({"type": "work_lead", "task_id": str(ctx.task_id),
                  "task_attempt": int(getattr(ctx, "task_attempt", 1) or 1), "lead": fact,
-                 "lead_request_id": request_id})
+                 "lead_request_id": request_id, **({"model_routing_result": dict(routed)} if routed else {})})
     except Exception:
         log.warning("Could not publish the work's lead", exc_info=True)
         return
@@ -206,20 +207,34 @@ def accepted_return(ctx: Any, model: str, use_local: bool, role: str, binding: t
         publish_lead(ctx, model=model, use_local=use_local, role=role)
 
 
-def project_lead(fact: Any = None, task: Mapping | None = None, *, queued: bool = False) -> dict:
-    """A display-only copy, plus the live route a follower will use next."""
-    task = task or {}
+def _opening_lead(task: Mapping, *, queued: bool) -> dict:
+    """The admitted choice before a live lead arrives; the ordinary carrier is only a fallback for undecided rules."""
+    metadata = task.get("metadata") or {}
+    it = route_rules.intent(metadata)
+    carrier = route_choice.lead_snapshot(metadata.get(route_choice.LEAD_KEY))
+    if not carrier:
+        return {}
+    if (it and it.get("revision") and not it.get("policy_absent") and not it.get("decided")
+            and "carried" not in it and "halt" not in it
+            and not any(task.get(key) for key in (route_rules.RESULT_KEY, route_rules.HALT_KEY, route_rules.MARK_KEY))
+            and not (task.get("_presence_turn") or metadata.get("delegation_role") == "subagent")
+            and carrier["source"] in {"main", "room"} and not route_rules.owner_act(task)
+            and not (it.get("inherited") and carrier["source"] == "room" and not carrier.get("copied"))):
+        return {"model": "", "use_local": False, "basis": route_rules.SOURCE}  # no route or locality yet
     if queued:
-        carrier = route_choice.lead_snapshot((task.get("metadata") or {}).get("lead"))
-        if not carrier:
-            return {}
         if carrier["source"] == "main":
             model, local = route_choice.following_route("main")
             return {"model": model, "use_local": local, "basis": "main"}
         return {"model": carrier["model"], "use_local": carrier["use_local"], "basis": carrier["source"],
                 **cited_fields(carrier), **copied_fields(carrier)}
-    if not isinstance(fact, dict) or not fact.get("model"):
-        return {}
+    return {}
+
+
+def project_lead(fact: Any = None, task: Mapping | None = None, *, queued: bool = False) -> dict:
+    """A display-only copy, plus the live route a follower will use next."""
+    task = task or {}
+    if queued or not isinstance(fact, dict) or not fact.get("model"):
+        return _opening_lead(task, queued=queued)
     result = copy.deepcopy(fact)
     result.pop("pending", None)
     basis = result.get("basis")
@@ -336,6 +351,11 @@ def processing_fields(task: Mapping | None, lead: Mapping | None = None) -> dict
 
     task = dict(task)
     lead = lead or task.get("lead") or {}
+    if lead.get("basis") == route_rules.SOURCE and lead.get("model") == "":
+        # Preserve an independent tier choice and any receipt; no destination to resolve a tier against yet.
+        fact = processing_fact(task.get("metadata"), task.get("processing_last"))
+        fact.pop("withheld", None)
+        return {"processing": fact}
     control = task.get("owner_model") or {}
     changing = bool(control.get("request_id") and control["request_id"] != task.get("_lead_request_id"))
     if changing and isinstance(lead, Mapping) and lead.get("model") and not isinstance(lead.get("pending"), Mapping):
@@ -370,7 +390,7 @@ def lead_processing_fields(fact: Any = None, task: Mapping | None = None, *, que
 def chooser_words(basis: str, carrier: Any = None) -> str:
     words = {"room": "set by my human for this chat", "owner": "set by my human for this work",
             "owner_press": "selected by my human's press", "owner_words": "set by my human's words", "place": "set for this place",
-            "circle": "inherited from this circle", "mind": "chosen by me",
+            "circle": "inherited from this circle", "mind": "chosen by me", "rules": "chosen by my human's routing rules",
             "fallback": "fallback from Settings"}.get(basis, "")
     if basis == "room" and copied_fields(carrier):
         words = "the initial model of this room; my human did not choose it here"

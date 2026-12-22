@@ -10,6 +10,7 @@ import { CONFIRMS, SAVE_ROW, STALE_DISCARD, bindSettingRows, doorSign, holdActio
 import { registerSettingsPage } from './settings_pages.js';
 import { bindMainMemoryMeter, mainMemoryDisclosure } from './settings_main_memory.js';
 import { HAND_WRITTEN, rowById, rowsOf } from './settings_rows.js';
+import { MODEL_RULES_CARD, bindModelRulesCard } from './settings_model_rules.js';
 import { setResult } from './ui_primitives.js';
 import { parseModelSource, apiConnections, configuredApiProviders, MODEL_ACCOUNTS_KEY, routeKeyProblem,
     keyProblemLine, apiProviderLabel } from './route_editor_primitives.js';
@@ -125,6 +126,7 @@ function mountModels(container, { path, ctx }) {
         <section class="ui-card settings-card"><h3 class="settings-card-title">Other roles</h3>
             <p class="settings-card-lead">Each uses Main until you give it a model of its own.</p>
             <div class="settings-rows">${roles}</div></section>
+        ${MODEL_RULES_CARD}
         <section class="ui-card settings-card"><div class="settings-rows">${plain}</div></section>
         <section class="ui-card settings-card"><details class="ui-disclosure" data-settings-fold>
             <summary>More: processing, prompt cache, requests at once</summary>
@@ -415,11 +417,12 @@ function mountModels(container, { path, ctx }) {
     // fallback routes it names in place: only those meta slots change, keeping buttons and focus intact, and the
     // routes drawn from the same settings stay the ones compared, so settings changes still arrive through `read`.
     const offCatalog = watchModelCatalog(paintCatalogMeta);
+    const offRules = bindModelRulesCard(container, { ctx });  // the rules and skills' own models (settings_model_rules.js)
     globalThis.window?.addEventListener('ouro:model-draft-changed', paintEditorStates);
     globalThis.window?.addEventListener('ouro:settings-page-shown', revealReturnedStatus);
     void read();
     return { unmount() {
-        offStatus(); disposeMemoryMeter();
+        offStatus(); disposeMemoryMeter(); offRules();
         container.removeEventListener('click', onClick);
         container.removeEventListener('pointerdown', onPress, true);
         globalThis.window?.removeEventListener('ouro:model-draft-changed', paintEditorStates);
