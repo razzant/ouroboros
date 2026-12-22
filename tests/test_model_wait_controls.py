@@ -407,6 +407,34 @@ def test_pre_call_wrap_keeps_the_existing_transport_episode_no_call(main_call, m
     assert trace["forced_finalization"]["source"] == "transport_unavailable_no_resend"
 
 
+def test_wrap_up_between_fallback_sends_keeps_the_rounds_lost_answer(main_call, monkeypatch):
+    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
+    from supervisor.owner_stop import owner_stop_control_id
+    from tests._native_model_testing import A, B, C, SIBLING, THIRD, _BAD, _LOST, _says, _scripted_round
+
+    ctx, gateway, *_ = main_call
+    rebind = loop._rebind_context_fit_plan
+    stopped = []
+
+    def before_third(*args, **kwargs):
+        if kwargs["model"] == THIRD and not kwargs.get("publish", True):
+            assert len(gateway.accepted_operations) == 2 and not stopped
+            intent = cancel_intents.request_cancel(ctx.drive_root, "task-one",
+                requested_stop_policy=cancel_intents.STOP_POLICY_FINALIZE)
+            assert owner_mailbox.write_owner_message(ctx.drive_root, REASON_OWNER_REQUESTED_FINALIZATION, "task-one",
+                msg_id=owner_stop_control_id(intent), kind=owner_mailbox.KIND_FINALIZE_NOW)
+            stopped.append(True)
+        return rebind(*args, **kwargs)
+
+    monkeypatch.setattr(loop, "_rebind_context_fit_plan", before_third)
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
+                          {A: [_BAD, _says("unexpected paid summary")], B: [_LOST], C: [_says("not sent")]})
+    assert stopped and run.models == [A, B] and len(gateway.creates) == 2
+    assert not run.waits and run.usage["reason_code"] == REASON_OWNER_REQUESTED_FINALIZATION
+    assert run.source == "model_wait_control"
+    assert "1 lost answer; unreported cost remains unknown." in run.usage["terminal_host_notice"]
+
+
 @pytest.mark.parametrize("interactive", [False, True])
 def test_outage_wrap_keeps_older_wire_death_custody_without_summary(tmp_path, monkeypatch, interactive):
     import httpx

@@ -199,7 +199,7 @@ PROGRESS_SITES = {
     "ouroboros/loop_nudges.py": (1, "the nudge note"),
     "ouroboros/loop_output_exhaustion.py": (1, "the output-exhaustion notice"),
     "ouroboros/loop_round_limits.py": (4, "context-view-kept notes, frozen str"),
-    "ouroboros/loop_transport.py": (13, "connection/redial/wait notes, frozen str with dynamic times"),
+    "ouroboros/loop_transport.py": (16, "connection/redial/wait and lost-answer notes, frozen str with dynamic times and counts"),
     "ouroboros/peer_letters.py": (2, "a warning without the Safety audit and a refusal when the place holds delivery"),
     "ouroboros/place_projection.py": (1, "thread card's delivery and custody facts; line for text-only readers"),
     "ouroboros/preflight_runner.py": (1, "preflight admission wait for the task that asked, with caller-specific observations"),

@@ -55,10 +55,14 @@ from ouroboros.llm_stream import ProviderStreamError, consume_stream, consume_st
 from ouroboros.zai_chat import reject_interrupted_json
 from ouroboros.openai_responses import responses_route
 from ouroboros.openai_responses_custody import EXCHANGE_TARGET_KEY, REPLAYED_TARGET_KEY, replay_exposure
+from ouroboros.physical_attempt_context import OBSERVED
 from ouroboros.qwencloud import mark_qwencloud_attempt
 from ouroboros.kimi_code import mark_attempt as mark_kimi_attempt
-from ouroboros.transport_custody import (ProviderNotDispatched, is_processing_refusal, returned_refusal_conflicts,
-                                         standard_retry_send, stream_answered)
+from ouroboros.transport_custody import (
+    _capture_on_chain, ProviderNotDispatched, attempt_end_known, http_response_on_chain,
+    is_processing_refusal, outcome_unknown_on_chain, returned_refusal_conflicts,
+    standard_retry_send, stream_answered, stream_incomplete_on_chain, stream_rejected_on_chain,
+)
 from ouroboros.reasoning_artifacts import (
     note_replay_omission,
     pop_reasoning_pin_note,
@@ -94,6 +98,18 @@ def _retryable_body_error(client: Any, body: Any, response: Any) -> Optional[Dic
                       last_physical_attempt_capture(), body, error.get("code"))):
         return None
     return error
+
+
+def _body_repair_failure_takes_precedence(error: Exception) -> bool:
+    """Keep policy refusals and lost replies; an unpriced HTTP or SSE verdict still answered the repair."""
+    if _is_provider_policy_refusal(error) or is_processing_refusal(error):
+        return True
+    capture = _capture_on_chain(error)
+    return (getattr(capture, "state", None) in OBSERVED
+            and not isinstance(error, ProviderStreamError) and not stream_rejected_on_chain(error)
+            and outcome_unknown_on_chain(error)
+            and (stream_incomplete_on_chain(error)
+                 or not (attempt_end_known(capture, error) or http_response_on_chain(error))))
 
 
 def _rediscovers_on_failure(driver: Any) -> Any:
@@ -748,8 +764,7 @@ class _RecoveryLadderMixin:
             except UsageAccountingError:
                 raise
             except Exception as exc:
-                if _is_provider_policy_refusal(exc) or is_processing_refusal(exc):
-                    # A refused call is not a provider answer to fall back FROM.
+                if _body_repair_failure_takes_precedence(exc):
                     self._pop_effort_clamp_disclosure()
                     raise
                 return resp
@@ -765,7 +780,7 @@ class _RecoveryLadderMixin:
             except UsageAccountingError:
                 raise
             except Exception as exc:
-                if _is_provider_policy_refusal(exc) or is_processing_refusal(exc):
+                if _body_repair_failure_takes_precedence(exc):
                     self._pop_effort_clamp_disclosure()
                     raise
                 return resp
@@ -961,8 +976,7 @@ class _RecoveryLadderMixin:
             except UsageAccountingError:
                 raise
             except Exception as exc:
-                if _is_provider_policy_refusal(exc) or is_processing_refusal(exc):
-                    # A refused call is not a provider answer to fall back FROM.
+                if _body_repair_failure_takes_precedence(exc):
                     self._pop_effort_clamp_disclosure()
                     raise
                 return resp
@@ -978,7 +992,7 @@ class _RecoveryLadderMixin:
             except UsageAccountingError:
                 raise
             except Exception as exc:
-                if _is_provider_policy_refusal(exc) or is_processing_refusal(exc):
+                if _body_repair_failure_takes_precedence(exc):
                     self._pop_effort_clamp_disclosure()
                     raise
                 return resp

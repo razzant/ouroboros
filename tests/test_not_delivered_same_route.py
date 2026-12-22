@@ -326,6 +326,8 @@ def test_lost_answer_continuation_repeats_only_proven_non_delivery_on_the_primar
     pytest.param("backoff", "", "account-b", id="auto-pinned-during-backoff"),
     pytest.param("after_check", "account-a", "account-b", id="pin-moves-after-check"),
     pytest.param("after_check", "", "account-b", id="auto-pinned-after-check"),
+    pytest.param("first_granted", "account-a", "account-b", id="pin-moves-before-first-granted-upload"),
+    pytest.param("first_granted", "", "account-b", id="auto-pinned-before-first-granted-upload"),
 ])
 def test_granted_repeat_binds_the_same_account_choice_through_settings_edits(setup, monkeypatch, loop_env, timing, before, after):
     """Drive saved Settings, the real recovery probe and the upload wire; a new pin may be used only after handover."""
@@ -349,15 +351,20 @@ def test_granted_repeat_binds_the_same_account_choice_through_settings_edits(set
     old = result(outcome="unknown", problem={"code": "transport_unknown", "message": "Lost provider outcome."})
     released = result(outcome="failed", problem={"code": "transport_not_delivered", "message": "Upload was not delivered.",
                                                  "context": {"generationStarted": False}})
-    gateway.results = [{**row, "message": None, "usage": None, "cost": None} for row in (old, released)]
+    first_granted = timing == "first_granted"
+    failures = (old,) if first_granted else (old, released)
+    gateway.results = [{**row, "message": None, "usage": None, "cost": None} for row in failures]
     gateway.results.append(_reply(route, {"role": "assistant", "content": "primary answered"}))
-    gateway.dispatch = ["unknown", "not_started", "response_received"]
-    _bounded_creates(monkeypatch, gateway, 3)
+    gateway.dispatch = ["unknown"] + ([] if first_granted else ["not_started"]) + ["response_received"]
+    _bounded_creates(monkeypatch, gateway, len(gateway.results))
 
     # Keep the real probe's comparison against the lost operation's profile. If it still owns the loop after the
     # move it must not falsely report the new profile as recovered. Bound the test if that leaves it waiting.
+    probe_accounts = []
+
     def catalog(source, account, **_kwargs):
         assert account == "account-a" and len(gateway.creates) == 1
+        probe_accounts.append(account)
         return {**ROUTE, "observedAt": datetime.now(timezone.utc).isoformat(), "provenance": "provider_http",
                 "models": [{"id": ROUTE["model"]}]}
 
@@ -372,8 +379,12 @@ def test_granted_repeat_binds_the_same_account_choice_through_settings_edits(set
 
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", wait)
     prepare = loop_llm_call._prepare_main_messages
+    moved_before_first = []
 
     def prepare_then_save(*args, **kwargs):
+        if first_granted and probe_accounts and len(gateway.uploads) == 1 and not moved_before_first:
+            save(after)  # probe already returned; the new request has not reached the upload boundary
+            moved_before_first.append(after)
         if timing == "after_check" and kwargs.get("fresh_attempt") and len(gateway.creates) == 2:
             save(after)  # later than the binding check, earlier than target/account resolution and upload
         return prepare(*args, **kwargs)
@@ -387,13 +398,15 @@ def test_granted_repeat_binds_the_same_account_choice_through_settings_edits(set
     text, usage, _trace = run_llm_loop(**kwargs)
 
     assert (text, chain_calls["n"]) == ("primary answered", 0)
-    assert len(gateway.creates) == len(set(gateway.creates)) == 3
+    assert len(gateway.creates) == len(set(gateway.creates)) == len(gateway.results)
     accounts = [payload["account"] for payload, _ in gateway.uploads]
+    pins = (before, before) if first_granted else (before, before, actual)
     assert [(a["mode"], a.get("profileId", "")) for a in accounts] == [
-        ("pin" if pin else "auto", pin) for pin in (before, before, actual)]
+        ("pin" if pin else "auto", pin) for pin in pins]
+    assert moved_before_first == ([after] if first_granted else [])
     assert json.loads(settings.read_text())[MODEL_ACCOUNTS_KEY]["main"] == after
     rows = [r for r in ledger_rows(root) if r["provider"] == "claudexor"]
-    assert [r["state"] for r in rows] == ["unresolved", "released", "settled"]
+    assert [r["state"] for r in rows] == ["unresolved"] + ([] if first_granted else ["released"]) + ["settled"]
     assert usage["transport_recovery"]["old_outcome"] == "unknown"
     assert [r["detail"] for r in _read_network_wait_events(logs) if r["phase"] == "ended"] == (
         ["continuation_route_moved"] if timing == "backoff" else [])
@@ -421,6 +434,59 @@ def test_continuation_cannot_borrow_a_non_delivery_from_another_binding(setup, d
     assert retry.matches(error)
     error.model_role_route.update(different)
     assert not retry.matches(error)
+
+
+def test_pin_change_releases_only_the_displaced_providers_retry_after(setup, monkeypatch, loop_env):
+    from datetime import datetime, timezone
+
+    from ouroboros import llm_claudexor
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from tests._native_model_testing import ROUTE_B
+    from tests._shared import saved_settings
+    from tests.test_unknown_fallback_first import _redial_clock
+
+    root, gateway, llm = setup
+    saved_settings(monkeypatch, root, OUROBOROS_MODEL_FALLBACKS="", OUROBOROS_MODEL=MODEL,
+                   USE_LOCAL_MAIN=False, **{MODEL_ACCOUNTS_KEY: {"main": "account-a"}})
+    old = result(outcome="unknown", problem={"code": "transport_unknown", "message": "Lost provider outcome."})
+    busy = result(outcome="failed", problem={"code": "provider_failed", "message": "Server overloaded", "retryable": True,
+        "context": {"httpStatus": 503, "failure": {"cause": "overload", "retryAfterMs": 120_000,
+                                                   "otherCleanAccountsAvailable": False}}})
+    gateway.results = [dict(row, message=None, usage=None, cost=None) for row in (old, busy)]
+    gateway.results.append(_reply(ROUTE_B, {"role": "assistant", "content": "new pin answered"}))
+    gateway.dispatch = ["unknown", "response_received", "response_received"]
+    _bounded_creates(monkeypatch, gateway, 3)
+
+    def catalog(source, account, **_kwargs):
+        binding = {"account-a": ROUTE, "account-b": ROUTE_B}[account]
+        return {**binding, "observedAt": datetime.fromtimestamp(loop_transport.time.time(), timezone.utc).isoformat(),
+                "provenance": "provider_http", "models": [{"id": ROUTE["model"]}]}
+
+    monkeypatch.setattr(llm_claudexor, "model_catalog", catalog)
+    moved = []
+
+    def during_sleep(now, seconds):
+        if not moved and now <= 79 <= now + seconds:
+            saved_settings(monkeypatch, root, **{MODEL_ACCOUNTS_KEY: {"main": "account-b"}})
+            moved.append(79)
+            return 79 - now
+        return None
+
+    _redial_clock(monkeypatch, llm, during_sleep=during_sleep)
+    sent_at, create = [], gateway.create_model_operation
+
+    def physical_create(ref, **kw):
+        sent_at.append(loop_transport.time.monotonic())
+        return create(ref, **kw)
+
+    monkeypatch.setattr(gateway, "create_model_operation", physical_create)
+    tools, notes = ToolRegistry(repo_dir=root, drive_root=root), []
+    kwargs = _loop_kwargs(root / "logs", tools, notes, llm=llm) | {"drive_root": root, "task_id": "task-one"}
+    text, _, _ = run_llm_loop(**kwargs)
+
+    assert moved == [79] and sent_at == [0, 4, 79]
+    assert [payload["account"].get("profileId") for payload, _key in gateway.uploads] == ["account-a", "account-a", "account-b"]
+    assert text == "new pin answered" and any("1 lost answer" in line for line in notes)
 
 
 def test_continuation_retry_respects_the_live_wait_bound_and_control(monkeypatch):
@@ -455,7 +521,8 @@ def test_an_episode_redial_is_one_attempt_after_the_burst(tmp_path, loop_env, sl
     assert [row["phase"] for row in _read_network_wait_events(tmp_path)] == ["entered", "waiting", "waiting", "recovered"]
 
 
-def test_a_binding_move_after_a_granted_continuation_ends_the_old_episode_with_no_restored_custody(setup, monkeypatch, loop_env):
+@pytest.mark.parametrize("vendor_code", ["invalid_value", None], ids=["typed", "plain"])
+def test_a_binding_move_after_a_granted_continuation_ends_the_old_episode_with_no_restored_custody(setup, monkeypatch, loop_env, vendor_code):
     """A loses its reply, the probe grants continuation, the upload fails before dispatch and Settings moves the pin; the new
     primary and the spare both answer HTTP 400. As before the denial work: the old episode ends on its moved route, and
     no restored custody turns the new refusal into an unknown outcome or a second wait (a round without a typed denial)."""
@@ -478,6 +545,8 @@ def test_a_binding_move_after_a_granted_continuation_ends_the_old_episode_with_n
                                                 "context": {"generationStarted": False}})
     bad = {"code": "invalid_request", "message": "Synthetic bad request.", "retryable": False,
            "context": {"httpStatus": 400, "vendorCode": "invalid_value"}}
+    if not vendor_code:
+        del bad["context"]["vendorCode"]  # a generic 400 must not buy a recap over the lost answer either
     gateway.results = [{**row, "message": None, "usage": None, "cost": None} for row in (old, released)]
     gateway.results += [result(outcome="failed", problem=bad)] * 2
     gateway.dispatch = ["unknown", "not_started", "response_received", "response_received"]
@@ -503,12 +572,52 @@ def test_a_binding_move_after_a_granted_continuation_ends_the_old_episode_with_n
     assert [payload["model"] for payload, _key in gateway.uploads] == [MODEL.split("=")[-1]] * 3 + ["spare-model"]
     assert [payload["account"].get("profileId") for payload, _key in gateway.uploads] == ["account-a", "account-a", "account-b", None]
     assert "bad request" not in text.lower() and not usage.get("_pending_transport_outcome") and not usage.get(RESTORED_UNKNOWN_ROUND_KEY)
+    assert "1 lost answer; unreported cost remains unknown." in text
+    assert usage.get("terminal_provider_cause") != "provider_outcome_unknown"
+    assert len(gateway.creates) == 4
     events = _read_network_wait_events(logs)
     assert [r["phase"] for r in events if r["phase"] == "entered"] == ["entered"], events
     assert [r["detail"] for r in events if r["phase"] == "ended"] == ["continuation_route_moved"], events
     assert len(loop_env) == 2 and loop_env[0] == 4.0  # the old episode's backoff, then the released receipt's own repeat pause
     rows = [r for r in ledger_rows(root) if r["provider"] == "claudexor"]
     assert [r["state"] for r in rows] == ["unresolved", "released", "settled", "settled"]
+
+
+@pytest.mark.parametrize("checked", ["account-b", ""], ids=["pin", "auto"])
+def test_a_spares_account_edited_during_its_fit_cannot_redirect_that_send(setup, monkeypatch, loop_env, checked):
+    """The walk checks the spare's account, then fits its view. A Settings edit between the two belongs to a later request."""
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from tests._native_model_testing import ROUTE_B
+    from tests._shared import saved_settings
+
+    root, gateway, llm = setup
+
+    def save(pin):
+        saved_settings(monkeypatch, root, OUROBOROS_MODEL=MODEL, USE_LOCAL_MAIN=False, OUROBOROS_MODEL_FALLBACKS=MODEL,
+                       **{MODEL_ACCOUNTS_KEY: {"main": "account-a", "fallback": [pin]}})
+
+    save(checked)
+    gateway.results = [result(outcome="failed", problem={"code": "invalid_request", "message": "Synthetic bad request.",
+                                                         "retryable": False, "context": {"httpStatus": 400}}),
+                       _reply(ROUTE_B, {"role": "assistant", "content": "spare answered"})]
+    gateway.dispatch = ["response_received"] * 2
+    _bounded_creates(monkeypatch, gateway, 2)
+    edited = []
+
+    def edit_during_fit(plan, *_args, model_role="", **_kwargs):
+        if model_role == "fallback:0" and not edited:
+            save("account-c")
+            edited.append(len(gateway.uploads))
+        return plan, "max"
+
+    monkeypatch.setattr(loop_mod, "_rebind_context_fit_plan", edit_during_fit)
+    tools = ToolRegistry(repo_dir=root, drive_root=root)  # follow Main; no task pin that can hide the Settings change
+    kwargs = _loop_kwargs(root / "logs", tools, [], llm=llm) | {"drive_root": root, "task_id": "task-one"}
+    text, _usage, _trace = run_llm_loop(**kwargs)
+
+    assert edited == [1] and text == "spare answered" and len(gateway.creates) == 2
+    assert [(payload["account"]["mode"], payload["account"].get("profileId", "")) for payload, _key in gateway.uploads] == [
+        ("pin", "account-a"), ("pin" if checked else "auto", checked)]
 
 
 def test_a_host_connect_failure_keeps_configured_routes_before_any_repeat(tmp_path, monkeypatch, loop_env, slept):

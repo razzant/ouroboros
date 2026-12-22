@@ -872,9 +872,10 @@ class _ModelInvocation:
                            and detail.get("state") == "failed" and dispatch.get("state") == "not_started"
                            and (result is None or result.get("outcome") == "failed"))
         error.dispatch_not_started = not_started and dispatch.get("startedAt") is None
+        account = self.payload.get("account") or {}
+        pin = account["profileId"] if account.get("mode") == "pin" else ""
+        error.requested_profile = pin  # the frozen choice, even when the operation never reached finish()
         if not unknown and not_started and result is not None:
-            account = self.payload["account"]
-            pin = account["profileId"] if account.get("mode") == "pin" else ""
             if _proved_non_delivery(detail, result, self.payload, pin):
                 error.non_delivery_operation, error.non_delivery_pin = self.operation_id, pin
         return self.bind_credit_error(error)

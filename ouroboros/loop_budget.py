@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 from ouroboros import budget_pause
 from ouroboros import task_pacing
 from ouroboros.context_timing import measured_sections, section_spans, timed
-from ouroboros.loop_transport import TransportWaitEpisode, end_episode_budget as _end_episode_budget
+from ouroboros.loop_transport import TransportWaitEpisode, park_transport_wait
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.tools.service_stop import service_identity_projection as _service_identity_projection
 from ouroboros.context_fit import messages_carry_native_images
@@ -518,11 +518,6 @@ def _handle_budget_exceeded(
     episode: Optional[TransportWaitEpisode] = None,
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """Apply the physical-attempt dispatch rail without spending a wrap-up call."""
-    if episode is not None:
-        # Budget rail fired mid transport-wait: close the episode's durable story.
-        _end_episode_budget(
-            episode, ctx.drive_logs, ctx.task_id,
-            limit_ctx.active_model if limit_ctx is not None else "")
     physical_calls: Optional[int] = None
     try:
         from ouroboros.usage_accounting import usage_breakdown
@@ -560,14 +555,15 @@ def _handle_budget_exceeded(
     }
     from ouroboros.consciousness_hold import own_clock_spending_stop
     own_stop = own_clock_spending_stop(ctx.tools._ctx, budget_pause.RAIL_DISPATCH_REFUSED, scope)
-    if replay_safe and not own_stop:
-        raise exc
-    if limit_ctx is not None and not own_stop:
-        limit_ctx.tools, limit_ctx.llm_trace = ctx.tools, ctx.llm_trace
-        budget_pause.request_pause(
-            limit_ctx, rail=budget_pause.RAIL_DISPATCH_REFUSED, scope=scope,
-            reason_text=str(exc), root_task_id=resource_limit["root_task_id"])
-        resource_limit["exact_pause_unavailable"] = str(ctx.accumulated_usage.get("exact_pause_unavailable") or "")
+    with park_transport_wait(episode, limit_ctx, ctx.drive_logs, ctx.task_id):
+        if replay_safe and not own_stop:
+            raise exc
+        if limit_ctx is not None and not own_stop:
+            limit_ctx.tools, limit_ctx.llm_trace = ctx.tools, ctx.llm_trace
+            budget_pause.request_pause(
+                limit_ctx, rail=budget_pause.RAIL_DISPATCH_REFUSED, scope=scope,
+                reason_text=str(exc), root_task_id=resource_limit["root_task_id"])
+            resource_limit["exact_pause_unavailable"] = str(ctx.accumulated_usage.get("exact_pause_unavailable") or "")
     ctx.accumulated_usage["execution_status"] = "cancelled" if own_stop else "failed"
     ctx.accumulated_usage["reason_code"] = "budget_exhausted"
     ctx.accumulated_usage["resource_limit"] = resource_limit
@@ -698,16 +694,14 @@ def _handle_authority_unavailable(
     billing = isinstance(exc, BillingAuthorityUnavailable)
     subject = "billing authority" if billing else "dispatch-fence authority"
     code = f"billing_authority_{exc.kind}" if billing else authority_code(exc.cause)  # a Safety record's own
-    if episode is not None:
-        _end_episode_budget(episode, ctx.drive_logs, ctx.task_id,
-                            limit_ctx.active_model if limit_ctx is not None else "", detail=code)
+    with park_transport_wait(episode, limit_ctx, ctx.drive_logs, ctx.task_id, detail=code):
+        if exc.kind == "unreadable" and limit_ctx is not None:
+            limit_ctx.tools, limit_ctx.llm_trace = ctx.tools, ctx.llm_trace
+            # The failed authority may name a billing group; the saved member keeps its own root lineage.
+            budget_pause.request_pause(
+                limit_ctx, rail=budget_pause.RAIL_BILLING_AUTHORITY if billing else budget_pause.RAIL_CONTROL_AUTHORITY,
+                scope="task", reason_text=str(exc), cause=exc.cause)
     usage = ctx.accumulated_usage
-    if exc.kind == "unreadable" and limit_ctx is not None:
-        limit_ctx.tools, limit_ctx.llm_trace = ctx.tools, ctx.llm_trace
-        # The failed authority may name a billing group; the saved member keeps its own root lineage.
-        budget_pause.request_pause(
-            limit_ctx, rail=budget_pause.RAIL_BILLING_AUTHORITY if billing else budget_pause.RAIL_CONTROL_AUTHORITY,
-            scope="task", reason_text=str(exc), cause=exc.cause)
     fact = {"kind": exc.kind, "cause": exc.cause, "root_task_id": getattr(exc, "root_task_id", ""), "detail": str(exc),
             "exact_pause_unavailable": str(usage.get("exact_pause_unavailable") or "")}
     if save_failure := usage.pop("pause_save_failure", None):
