@@ -12,9 +12,9 @@ from ouroboros.owner_stop_receipt import EVENT_FIELD
 from ouroboros.runtime_limits import MAX_SUBAGENT_DEPTH_HARD_CAP
 from supervisor import event_observation
 from supervisor.event_observation import (
-    PROGRESS_ANCESTORS_FIELD, EventQueueManager, ObservedEventQueue, ProgressRetryWait, event_lane,
+    PROGRESS_ANCESTORS_FIELD, EventQueueManager, ObservedEventQueue, PresenceReadyHint, ProgressRetryWait, event_lane,
 )
-from supervisor.event_taxonomy import CONTROL_LANE, PROGRESS_LANE, TELEMETRY_LANE
+from supervisor.event_taxonomy import CONTROL_LANE, PRESENCE_EARLY_ACK_FIELD, PROGRESS_LANE, TELEMETRY_LANE
 
 
 def _step(n, task, chat, **fields):
@@ -453,6 +453,37 @@ def test_stopping_wakes_an_idle_telemetry_consumer_without_delivering_control(mo
     assert _numbers(bus.drain_pass_batch(1, None, split_telemetry=True)[0]) == [1]
 
 
+def test_presence_hint_preserves_the_restored_control_prefix_and_telemetry_cut():
+    ready = {"type": "presence_turn_initial", "n": 3, "task_id": "work",
+             PRESENCE_EARLY_ACK_FIELD: True, "return_capacity": False}
+    bus = _filled({"type": "mind_task_control", "n": 1}, _step(2, "work", 1), ready,
+                  {"type": "presence_turn_settled", "task_id": "work", "n": 4})
+    assert bus.qsize() == 4 and bus.lane_facts()[TELEMETRY_LANE]["depth"] == 0
+    batch, _, _ = bus.drain_pass_batch(4, None, split_telemetry=True)
+    assert _numbers(batch) == [1, 2, 3, 4]
+    bus.restore_front(batch[1][3])  # main cut here after serving only the first row
+    bus.put({**ready, "n": 5})
+    bus.stop_telemetry()
+    bus.put({**ready, "n": 6})
+    bus.put({"type": "log_event", "n": 7})
+    for expected in (3, 5):
+        [(hint, put_at, _wait)] = bus.drain_telemetry(1)
+        assert isinstance(hint, PresenceReadyHint) and hint.frame["n"] == expected
+        if expected == 3:
+            assert put_at == batch[2][1]
+    assert bus.drain_telemetry(1) == []  # later hints and ordinary telemetry are both past the cut
+    again, _, _ = bus.drain_pass_batch(6, None, split_telemetry=True)
+    assert _numbers(again) == [2, 3, 4, 5, 6]
+    assert again[1][1:4:2] == batch[2][1:4:2]
+    assert bus.lane_facts()[TELEMETRY_LANE]["depth"] == 1
+
+    # If ordered control finishes first, its already served hint need not take a later batch slot.
+    second = _filled(ready, {"type": "log_event", "n": 8})
+    assert _numbers(second.drain_pass_batch(1, None, split_telemetry=True)[0]) == [3]
+    second.drain_pass_batch(0, 0, split_telemetry=True)
+    assert _numbers(second.drain_telemetry(1)) == [8]
+
+
 def test_manager_concurrently_serves_main_and_telemetry_and_stops_at_its_cut():
     context = multiprocessing.get_context("spawn")
     with EventQueueManager(ctx=context) as manager:
@@ -492,6 +523,8 @@ def test_manager_concurrently_serves_main_and_telemetry_and_stops_at_its_cut():
             assert [(row[1], row[3]) for row in restored[:2]] == [(row[1], row[3]) for row in batch[1:]]
             bus.put({"type": "llm_usage", "n": 7, "task_id": "work"})
             assert bus.drain_pass_batch(2, None, split_telemetry=True) == ([], 0, False)
+            initial = {"type": "presence_turn_initial", "n": 9, "return_capacity": False, PRESENCE_EARLY_ACK_FIELD: True}
+            bus.put(initial)
             bus.stop_telemetry()
             bus.put({"type": "log_event", "n": 8, "data": {"type": "nested"}})
             bus.stop_telemetry()  # a repeat does not extend the cut
@@ -500,6 +533,8 @@ def test_manager_concurrently_serves_main_and_telemetry_and_stops_at_its_cut():
             finish.set()
             thread.join(10)
         assert not thread.is_alive() and len(observed) == 3
-        assert [_numbers(batch) for batch in observed] == [[5], [7], []]
+        assert _numbers(observed[0]) == [5] and observed[2] == []
+        assert observed[1][0][0] == PresenceReadyHint(initial) and _numbers(observed[1][1:]) == [7]
+        assert _numbers(bus.drain_pass_batch(1, None, split_telemetry=True)[0]) == [9]
         assert bus.pending_heartbeats() == [] and bus.pending_idle_inputs() == set()
         assert bus.lane_facts()[TELEMETRY_LANE]["depth"] == 1, "late puts remain outside the teardown drain"

@@ -60,12 +60,17 @@ log = logging.getLogger(__name__)
 # table it filled and a whole-table stop (Panic, Restart, a managed update) disarms it, so a
 # stopped pool never grows a carrier behind its stop and a table built by hand starts no child.
 _ARMED_TABLE: Any = None
+_ARMINGS = [0]  # ``arm`` calls so far: ``WORKERS`` is one dict across generations, so its id dates no request
 PREPARE_KEY = "_conversation_prepare"  # the carrier's first-step facts, consumed by prepare_conversation_task
 # The last carrier spawn this generation could not make (the exception's name), cleared by a
 # carrier that started: the physical fact the degraded executor reads (owner decision 2A).
 _SPAWN_REFUSED = [""]
 # The returned turns the last assignment pass found dispatchable with no idle carrier (``note_returns_waiting``).
 _RETURNS_WAITING = [0]
+# A refill whose caller does not wait for it (``request_replenish``): the arming it was asked under (None: nothing
+# is asked) and the one thread that serves such requests while there are any.
+_REFILL: Dict[str, Any] = {"asked": None, "thread": None}
+_REFILL_LOCK = threading.Lock()
 
 
 def spawn_refusal() -> str:
@@ -79,6 +84,7 @@ def arm(table: Any) -> None:
     that observed them."""
     global _ARMED_TABLE
     _ARMED_TABLE = id(table) if table is not None else None
+    _ARMINGS[0] += 1
     _SPAWN_REFUSED[0] = ""
     _RETURNS_WAITING[0] = 0
 
@@ -846,23 +852,63 @@ def reconcile_conversation_lane() -> None:
 # census and frames
 # ---------------------------------------------------------------------------
 
-def replenish_after_claim() -> None:
+def replenish_after_claim(arming: Optional[int] = None) -> None:
     """A turn was admitted: reconcile the lane now, not at the next tick (owner decision 4A) — the spare a
     claim took is replaced, a waiting turn's own carrier is started.
 
     Outside Q (the caller's admission transaction has ended). The lifecycle serializer is taken
-    without waiting: a tick or a stop that holds it reconciles the lane itself.
+    without waiting: a tick or a stop that holds it reconciles the lane itself. ``arming``: the pool arming a request
+    was made for; ``arm`` runs under this lock too, so no request outlives the stop it preceded.
     """
     from supervisor.worker_pool_lifecycle import _WORKER_LIFECYCLE_LOCK
 
     if not armed() or not _WORKER_LIFECYCLE_LOCK.acquire(blocking=False):
         return
     try:
-        reconcile_conversation_lane()
+        if arming is None or arming == _ARMINGS[0]:
+            reconcile_conversation_lane()
     except Exception:
         log.exception("Conversation lane replenishment after a claim failed")
     finally:
         _WORKER_LIFECYCLE_LOCK.release()
+
+
+def request_replenish() -> None:
+    """Ask for ``replenish_after_claim`` now without waiting for it: a Host's request answers once its turn is
+    handed over, and the replacement's process start, or a reader holding Q, can take seconds more.
+
+    One thread serves these requests and ends when none is left. A request made during a pass gets one more pass
+    after it, so a claim the pass did not count is not left to the tick, and no request adds a thread or a queue
+    entry. When the thread cannot start, the caller refills in place, as the owner's own turn does.
+    """
+    with _REFILL_LOCK:
+        asked = _ARMINGS[0]  # read before ``armed``: a stop from here on leaves this request stale, never the reverse
+        if not armed():
+            return
+        _REFILL["asked"] = asked
+        if _REFILL["thread"] is not None and _REFILL["thread"].is_alive():
+            return
+        thread = threading.Thread(target=_serve_refills, name="conversation-lane-refill", daemon=True)
+        try:
+            thread.start()
+        except Exception:  # no thread now (an exhausted process): the turn is handed over, so nothing may refuse it
+            _REFILL["asked"] = None
+            log.warning("The conversation lane's refill thread could not start; refilling in place", exc_info=True)
+        else:
+            _REFILL["thread"] = thread
+            return
+    replenish_after_claim(asked)
+
+
+def _serve_refills() -> None:
+    """The refill thread: one ``replenish_after_claim`` per request still standing."""
+    while True:
+        with _REFILL_LOCK:
+            asked, _REFILL["asked"] = _REFILL["asked"], None
+            if asked is None:
+                _REFILL["thread"] = None  # decided with the look above, so a later request starts its own thread
+                return
+        replenish_after_claim(asked)
 
 
 def reconcile_without_project_assignment() -> None:

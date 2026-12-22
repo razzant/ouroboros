@@ -567,8 +567,8 @@ def test_boot_sweep_keeps_a_live_presence_author_its_row_and_the_new_pool(author
     assert worker_pool_lifecycle._worker_pool_execution_state()["available"] is True
 
     # One Host result: released, the author sends its one settlement through its own frames; the real handler
-    # answers the Host's waiter and releases the row, and the body's exit owns its pseudo-slot. (The waiter is
-    # answered before the row is released: join the carrier before reading the rest.)
+    # releases the row and answers the Host's waiter, and the body's exit owns its pseudo-slot. (The waiter can
+    # be answered before that exit: join the carrier before reading the rest.)
     author.release.set()
     assert execution.result.result(timeout=10).text == "Hi"
     slot.proc.join(10)

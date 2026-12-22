@@ -136,7 +136,7 @@ function testOutcomeText(result = {}) {
     return caution ? `${failed}${/[.!?]$/.test(failed) ? '' : '.'} ${caution}` : failed;
 }
 
-/** A test's line: its outcome, then the model the server says its request named (`ProviderTestResponse.model`: Kimi Code's Test only). */
+/** A test's line: its outcome, then the model the server says its request named (`ProviderTestResponse.model`: a Kimi key's Test only). */
 export function providerTestStatusText(result = {}) {
     const model = typeof result?.model === 'string' ? result.model.trim() : '';
     return model ? `${testOutcomeText(result)} · model tested: ${model}` : testOutcomeText(result);

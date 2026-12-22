@@ -21,7 +21,7 @@ import { isQwenCloudRow } from '../modules/qwencloud_preset.js';
 // Setup retains the shared provider cards, each with its keys and forms.
 const renderSettingsPage = () => PROVIDER_CARDS.map(providerSettingsCard).join('');
 import {
-    cacheHintsNote, connectionNameFor, connectionRowFacts, connectionRows, connectionUsage,
+    cacheHintsNote, connectionNameFor, connectionRowFacts, connectionRows, connectionUsage, keyHeads,
 } from '../modules/settings_connections.js';
 import { renderLiveCardMeta } from '../modules/chat_activity.js';
 import { buttonsIn } from './helpers/button_html.js';
@@ -92,6 +92,36 @@ test('a saved key that cannot send stays selectable, says why, and is never repl
     assert.equal(sourceChoice('openai-compatible@gigaagent'), 'api:openai-compatible@gigaagent');
     assert.ok(apiGroup(fallback).some((option) => option.value === 'api:openai-compatible@gigaagent' && /\(off\)$/.test(option.label)));
     assert.equal(sourceFromChoice('api:openrouter@claude-credits'), 'openrouter@claude-credits');
+});
+
+test('compact Source choices put the Kimi plan before the intact key name in Agents and Models', () => {
+    const label = 'Research · Pay as you go & Membership (off) · a very long team name';
+    const kind = 'openai-compatible';
+    const rows = [
+        { kind, name: 'personal', label, profile: 'kimi-code', base_url: 'https://api.kimi.ai/coding/v1', api_key: 'k' },
+        { kind, name: 'metered', label, profile: 'kimi-payg', base_url: 'https://api.moonshot.ai/v1', api_key: 'k' },
+        { kind, name: 'plain', label, base_url: 'https://api.moonshot.ai/v1' },
+    ];
+    const ids = rows.map((row) => `${row.kind}@${row.name}`);
+    const expected = [
+        { value: `api:${ids[0]}`, label: `Kimi Membership · ${label}` },
+        { value: `api:${ids[1]}`, label: `Kimi Pay as you go · ${label}` },
+        { value: `api:${ids[2]}`, label: `OpenAI-compatible endpoint · ${label}` },
+    ];
+    const args = (doc) => ({ providers: configuredApiProviders(doc), connections: apiConnections(doc) });
+    const draft = { OUROBOROS_CONNECTIONS: rows };
+    const saved = { ...draft, _meta: { connections: rows.map((row) => entry(row.kind, row.name, row)) } };
+    for (const doc of [draft, saved]) {
+        assert.deepEqual(apiGroup(routeChoiceGroups(args(doc))).slice(0, -1), expected);
+        assert.deepEqual(apiGroup(modelSourceGroups(args(doc))).slice(0, -1), expected);
+        assert.equal(apiProviderLabel(ids[0], {}, args(doc).connections), `OpenAI-compatible endpoint · ${label} · membership key`);
+        assert.equal(apiProviderLabel(ids[1], {}, args(doc).connections), `OpenAI-compatible endpoint · ${label} · pay as you go`);
+    }
+    const off = args({ ...saved, OUROBOROS_CONNECTIONS: [rows[0], { ...rows[1], enabled: false }, rows[2]] });
+    assert.ok(!apiGroup(routeChoiceGroups(off)).some((option) => option.value === expected[1].value));
+    const held = { ...expected[1], label: `${expected[1].label} (off)` };
+    assert.deepEqual(apiGroup(routeChoiceGroups({ ...off, currentChoice: held.value })).find((option) => option.value === held.value), held);
+    assert.deepEqual(apiGroup(modelSourceGroups({ ...off, current: ids[1] })).find((option) => option.value === held.value), held);
 });
 
 test('an added key round-trips through the editor-authored spelling `kind@name::model`', () => {
@@ -267,6 +297,16 @@ test('a row says what is true of its key now: status, use, and who provides it',
     assert.equal(cacheHintsNote({ cache_hints: { refused: false } }), '');
 });
 
+test('Accounts names a saved Second check using its API key, and skips the local spelling', (t) => {
+    t.after(() => adoptConnectionLabels([]));
+    const id = 'openai-compatible@local-vllm';
+    const meta = (model) => keyHeads({ ...SETTINGS, OUROBOROS_MODEL_SAFETY_RECHECK: model })
+        .keys.find((key) => key.id === id).meta;
+    assert.equal(meta(`${id}::checker`), 'Second check');
+    assert.equal(meta(`${id}::checker (local)`), 'No role uses it');
+    assert.equal(meta(''), 'No role uses it');
+});
+
 test('a new key takes a stored name from its label once; the setting reads safely', () => {
     assert.equal(connectionNameFor('Claude credits'), 'claude-credits');
     assert.equal(connectionNameFor('  Crédits — équipe 2 '), 'credits-equipe-2');
@@ -367,6 +407,24 @@ test('Kimi Code readiness and subscription defaults require the exact draft conn
     assert.equal(subscriptionSlotDefaults(main, 'openai-compatible@readable-name::light', options).light, 'openai-compatible@readable-name::light', 'a Light on the key itself stays');
     assert.equal(subscriptionSlotDefaults(main, '', { ...options, localFallback: true }).fallback, `${main} (local)`);
     assert.equal(subscriptionSlotDefaults(main.replace('readable-name', 'kimi-code'), '', options), null);
+});
+
+// A Kimi key's label ends with what pays, in the server's list and in a draft alike, whatever the key is called; its
+// effort rules ride only with the setup contract's table (kimi_code.effort_contract).
+test('a Kimi key names what pays in its label and carries effort rules only from the setup contract', () => {
+    const rows = [{ kind: 'openai-compatible', name: 'personal', label: 'Personal', profile: 'kimi-code', base_url: 'https://api.kimi.ai/coding/v1', api_key: 'k' },
+        { kind: 'openai-compatible', name: 'metered', label: 'Team', profile: 'kimi-payg', base_url: 'https://api.moonshot.ai/v1', api_key: 'k' },
+        { kind: 'openai-compatible', name: 'plain', label: 'Plain', base_url: 'https://compatible.example/v1' }];
+    const kimiEffort = { tiers: { low: 'low', high: 'high', max: 'max' }, profiles: { 'kimi-code': { adjustable: ['k3'], fixed: [], default: 'adjustable' } } };
+    const listed = { OUROBOROS_CONNECTIONS: rows, _meta: { connections: rows.map((row) => ({ id: `${row.kind}@${row.name}`, kind: row.kind,
+        name: row.name, configured: true, display: `OpenAI Compatible · ${row.label}` })) } };
+    for (const doc of [listed, { OUROBOROS_CONNECTIONS: rows }]) {
+        const keys = apiConnections(doc, { 'openai-compatible': { kimiEffort } }).filter((key) => key.name);
+        assert.deepEqual(keys.map((key) => [key.profile, key.label.split(' · ').slice(1).join(' · '), key.effort]), [
+            ['kimi-code', 'Personal · membership key', { ...kimiEffort.profiles['kimi-code'], tiers: kimiEffort.tiers }],
+            ['kimi-payg', 'Team · pay as you go', undefined], [undefined, 'Plain', undefined]]);
+        assert.equal(apiConnections(doc).find((key) => key.name === 'personal').effort, undefined, 'no table, no rules');
+    }
 });
 
 test('a subscription Main leaves Light and Fallback off any key', () => {

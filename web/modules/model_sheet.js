@@ -17,7 +17,7 @@
  * what a Pin or a tier answers while it stays open is said in it (`modalNotice(handle.el, page)`, named at the press) and
  * leaves with it; the desktop's floating sheet is not modal and its answers stay the page's.
  */
-import { routeKey } from './chat_model_routes.js';
+import { routeKey, routeSource, settingsPlanSource } from './chat_model_routes.js';
 import { translateNow } from './i18n.js';
 import { MODEL_ID_HELP } from './model_chooser.js';
 import { createModelList, modelSearchField } from './model_list.js';
@@ -83,25 +83,63 @@ export function openModelSheet({ anchor, label = 'Model', head = null, list, tie
     let closed = false;
     let position = null;
     let disposeFocus = null;
-    // Even for the same route, a pin kept from a previous opening may have changed in Settings elsewhere. Ask once
-    // each time a route comes under this sheet, before painting its support: when it opens and when Main moves, a
-    // return to a route it left included (the pin may have gone with the model). A repaint, a failed or a mismatched
-    // read is not a poll.
-    let askedPin = '';  // the route now under the sheet, once its pin was asked for
-    function readMainPin() {
-        const route = tier.mainRoute?.();
+    let askedPin = '';
+    let askedSettings = false;
+    let settingsRead = null;
+    let activePlans = [], visiblePlans = new Set();
+    const plansWhileReading = new Set();
+    const omitsPlan = (index, id) => index.connectionPlansKnown && !index.connections.some((key) => key.id === id);
+    function readSettings() {
+        // A fresh read covers every source already seen, even when the store queues it behind another GET.
+        plansWhileReading.clear();
+        const reading = list.store.readConnections?.({ fresh: true });
+        if (!reading || reading === settingsRead) return;
+        settingsRead = reading;
+        void reading.then(() => {
+            if (closed || settingsRead !== reading) return;
+            settingsRead = null;
+            const index = list.store.index();
+            const missed = [...plansWhileReading].some((id) => visiblePlans.has(id) && omitsPlan(index, id));
+            plansWhileReading.clear();  // failure or repeated omission alone cannot re-arm a source
+            if (missed) readSettings();
+        });
+    }
+    function readBindings() {
         const { store } = list;
-        const key = routeKey(route);
-        if (key !== askedPin) askedPin = '';
-        if (!route || askedPin || !pinDecides(store.index(), route)) return;
-        askedPin = key;
-        void store.readConnections?.({ fresh: true });
+        const index = store.index();
+        const pinRoute = tier.mainRoute?.(), pinKey = routeKey(pinRoute);
+        if (pinKey !== askedPin) askedPin = '';
+        const needsPin = pinRoute && !askedPin && pinDecides(index, pinRoute);
+        // Settings alone names a compatible key's plan. Main and the current choice can move independently of the
+        // list: read when either comes onto a new source, even on returning to one still shown in Pins or Recent.
+        // The current choice need not ask again for the source Main already holds. A key that only joins the list (the
+        // pins answer while the first read is out) asks again when a confirmed document omits it: the read out names
+        // every key, and an unconfirmed document names none.
+        const active = [list.main(), list.current()].map(routeSource);
+        const [main, chosen] = active;
+        const sources = new Set([...active, ...index.sources.map(({ id }) => id),
+            ...store.pins().map(routeSource), ...list.recents().map(routeSource)].filter(settingsPlanSource));
+        const addedPlans = [...sources].filter((id) => !visiblePlans.has(id));
+        const needsPlan = (settingsPlanSource(main) && main !== activePlans[0])
+            || (chosen !== main && settingsPlanSource(chosen) && chosen !== activePlans[1])
+            || addedPlans.some((id) => !askedSettings || omitsPlan(index, id));
+        if (settingsRead && !index.connectionPlansKnown) {
+            for (const id of addedPlans) plansWhileReading.add(id);
+        }
+        // Record the observation before reading: the store withdraws old facts synchronously and can repaint here.
+        // A failed answer, catalogue repaint or reorder alone does not make the same source new again.
+        activePlans = active;
+        visiblePlans = sources;
+        if (!needsPin && !needsPlan) return;
+        askedSettings = true;
+        askedPin = pinKey;
+        readSettings();
     }
     const rows = createModelList({ ...list, el: grid, input, id,
         onLeave: ({ focus }) => close({ focus }), onPaint: () => position?.reposition() });
     const paint = () => {
         if (closed) return;
-        readMainPin();
+        readBindings();
         rows.paint();
         strip.paint(tier.view());
         position?.reposition();

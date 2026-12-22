@@ -12,13 +12,14 @@ import json
 import logging
 import pathlib
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from typing import Any, Dict, TYPE_CHECKING
+from typing import Any, Callable, Dict, TYPE_CHECKING
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from ouroboros import store
-from ouroboros.gateway._helpers import run_sync_to_completion
+from ouroboros.gateway._helpers import run_sync_to_completion, settle_to_completion
 from ouroboros.presence_delivery import PresenceDeliveryConflict, delivery_reporting_version
 
 if TYPE_CHECKING:
@@ -64,6 +65,23 @@ def host_context(data_dir: Any) -> Any:
         return _CONTEXTS[key]
 
 
+async def on_own_thread(operation: Callable[[], Any]) -> Any:
+    """Run one admitted wake on a thread that starts and ends with it: the loop's shared executor keeps its workers
+    for short work, and no idle thread outlives the wake. ``host_service._bounded`` bounds these threads by its
+    permits and shields this task from a leaving caller; only a closing loop cancels it, and then it still waits
+    for the started operation, as the loop does for its shared executor's work (#5597)."""
+    own = ThreadPoolExecutor(1, thread_name_prefix="presence-wake")
+    try:
+        work = asyncio.get_running_loop().run_in_executor(own, operation)
+    finally:
+        own.shutdown(wait=False)  # takes nothing more: its thread ends after this operation
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        await settle_to_completion(work)
+        raise
+
+
 class PresenceIntakeRefused(Exception):
     """A typed answer instead of a turn: the Host's own words, status, code and recovery facts."""
 
@@ -78,63 +96,159 @@ def presence_intake(ctx: Any, skill_name: str, admission: Any, event: Any, event
     an admitted retry, captured wakes, attention, then the rate, the reservation and the dispatch. ``(result,
     execution)``: a settled answer, else the started or joined turn whose futures its carrier resolves. Hearing
     precedes allowance, wake and capacity; a typed retry raises (``PresenceIntakeRefused``, ``WakeImportPending``).
-    ``on_dispatch(execution)`` runs only when a new ``PresenceTurnExecution`` is reserved and about to dispatch."""
-    from ouroboros.conversation_lease import live_author
+    ``on_dispatch(execution)`` runs only when a new ``PresenceTurnExecution`` is reserved and about to dispatch.
+    Its two parts in this order: ``presence_hearing``, then for a wake ``presence_wake``; the Host's door runs the
+    second under permits and threads of its own (``host_service._bounded_wake``): a slow ledger holds no hearing."""
+    result, execution, admission, routed = presence_hearing(ctx, skill_name, admission, event, captured,
+                                                            continuing=continuing)
+    if result is not None or execution is not None:
+        return result, execution
+    return presence_wake(ctx, skill_name, admission, event, event_payload, captured, staged_files=staged_files,
+                         continuing=continuing, on_dispatch=on_dispatch, routed=routed)
+
+
+def presence_hearing(ctx: Any, skill_name: str, admission: Any, event: Any, captured: dict, *,
+                     continuing: int = 0) -> tuple[Any, Any, Any, bool]:
+    """The intake an arrival needs before any money: replay, custody, captured wakes, a live turn's join (no new
+    reservation, so no wake bound) and, for a place's new event, its one attention decision without the money
+    (``decide_attention(money=False)``), its live author's or sole reader's offer and a settled heard or handed
+    answer. ``(result, execution, admission, routed)``; both None leave the money and the dispatch to
+    ``presence_wake``: ``routed`` when the offer chose the mind for a follow-up no wake matched."""
     from ouroboros.place_intake import (
-        COST_ACCOUNTING_UNAVAILABLE, ROUTE_TO_MIND, WAKE_IMPORT_PENDING, allowance_attention, author_hears,
-        decide_attention, offer_arrival, settle_heard,
+        ROUTE_TO_MIND,
+        WAKE_IMPORT_PENDING,
+        author_hears,
+        decide_attention,
+        offer_arrival,
+        settle_heard,
     )
     from ouroboros.presence_admission import WakeImportPending, admit_captured_wakes
-    from ouroboros.presence_carrier import dispatch_presence_turn
+
+    root = ctx.data_dir
+    _, _, result, execution, started = _intake_facts(ctx, admission, event, continuing)
+    if execution is not None:  # a retry joins its live turn here: it reserves nothing, so it never waits on money
+        _rate(ctx, skill_name)
+        return None, execution, admission, False
+    # A captured resend may finish an owed legacy import even when its answer is already settled.
+    # Keep the admitted binding of any execution that already owns the turn.
+    if not started:
+        admission = admit_captured_wakes(root, admission, event)
+    if result is not None or admission.place is None or started:
+        return result, None, admission, False
+    decision, details = decide_attention(root, admission, event, money=False)
+    wake = author_hears(decision, details, event)
+    handed, recipient = "", ""
+    if wake is not None or details.get("reason") == WAKE_IMPORT_PENDING:
+        handed, recipient = offer_arrival(root, captured, event, wake=wake)
+    if handed and handed != ROUTE_TO_MIND:
+        return settle_heard(root, captured, event, handed, recipient=recipient), None, admission, False
+    if decision == "retry":  # the only retry before money: the wake list's import is still pending
+        raise WakeImportPending()
+    if decision == "silent" and handed != ROUTE_TO_MIND:
+        return settle_heard(root, captured, event, details["reason"]), None, admission, False
+    return None, None, admission, decision == "silent"
+
+
+def _intake_facts(ctx: Any, admission: Any, event: Any, continuing: int) -> tuple[str, str, Any, Any, bool]:
+    """``(turn_id, identity, replayed result, live execution, started)`` read now, the same for both intake parts.
+    A turn seen live at either look is joined: its own futures answer even when it ends during these reads.
+    ``started`` is custody that outlives the registry: it alone lets a retry reserve again without an admission
+    of its own."""
+    from ouroboros.conversation_lease import live_author
+    from ouroboros.place_arrivals import heard_replay
     from ouroboros.presence_runner import (
-        _stored_turn, presence_event_identity, presence_turn_replay, presence_turn_task_id,
+        _stored_turn,
+        presence_event_identity,
+        presence_turn_replay,
+        presence_turn_task_id,
     )
 
     root = ctx.data_dir
     turn_id = presence_turn_task_id(admission.binding_id, event.source_event_id)
     identity = presence_event_identity(admission.binding_id, event)
+    # Looked for before the row: a turn that writes it and ends during that read would otherwise be found nowhere.
+    execution = ctx.presence_turns.join(turn_id, identity)
     # A settled turn answers from its durable row without queueing behind its conversation.
-    result = presence_turn_replay(root, turn_id, event.conversation_key, identity, continuing)
-    if result is None and turn_id not in ctx.presence_turns.live():
+    result = heard_replay(root, turn_id, identity, continuing)
+    # One strict read of the event's own row: a new event has none, so no replay, retry link or custody to walk.
+    stored = result is None and _stored_turn(root, turn_id, identity)
+    if stored:
+        result = presence_turn_replay(root, turn_id, event.conversation_key, identity, continuing)
+    if result is not None:
+        return turn_id, identity, result, None, False
+    # And again after it: an execution reserved meanwhile has no row yet.
+    execution = execution or ctx.presence_turns.join(turn_id, identity)
+    if stored and execution is None:
         # Saved work the queue keeps (a moved turn's park, Resume or restart return), or that no read yet
         # confirms: answered from that custody before any intake, reservation, admission or author.
         _queue_custody_refusal(root, turn_id, identity)
     # A retry of work already admitted belongs to its frozen custody, even if the
     # owner has since switched Off. Never certify a running/unknown attempt silent.
-    started = turn_id in ctx.presence_turns.live() or bool(_stored_turn(root, turn_id, identity))
-    if not started:
-        started = live_author(event.conversation_key, drive_root=root) == turn_id
-    admission = admit_captured_wakes(root, admission, event)
-    if result is None and admission.place is not None and not started:
-        # ``captured`` is the focus a wake would start: the total budget is asked for its route.
-        decision, allowance = decide_attention(root, admission, event, task=captured)
-        # The conversation's current author, else its sole reading root, hears it first, wake or background,
-        # before any rate, reservation, slot, total budget or allowance; its final drain settles what it accepted.
-        wake = author_hears(decision, allowance, event)
-        handed, recipient = "", ""
-        if wake is not None or allowance.get("reason") == WAKE_IMPORT_PENDING:
-            handed, recipient = offer_arrival(root, captured, event, wake=wake)
-        if handed == ROUTE_TO_MIND and decision == "silent":  # a pending wake still needs its publication
-            decision, allowance = allowance_attention(root, task=captured)
-        if handed and handed != ROUTE_TO_MIND:
-            result = settle_heard(root, captured, event, handed, recipient=recipient)
-        elif decision == "silent":
-            result = settle_heard(root, captured, event, allowance["reason"])
-        elif decision == "retry":
-            if allowance.get("reason") == WAKE_IMPORT_PENDING:
-                raise WakeImportPending()
-            if allowance.get("reason") == COST_ACCOUNTING_UNAVAILABLE:
-                raise PresenceIntakeRefused("Cost accounting cannot be read now; retry this event.", 503,
-                                            COST_ACCOUNTING_UNAVAILABLE, retry_after=allowance["retry_after"])
-            raise PresenceIntakeRefused("Consciousness allowance is unavailable; retry this event.", 429,
-                                        "consciousness_allowance_exhausted", retry_after=allowance["retry_after"])
-        else:
-            routed = {ROUTE_TO_MIND: True} if handed == ROUTE_TO_MIND else {}
-            admission = replace(admission, allowance={**allowance, **routed})
-    if result is not None:
-        return result, None
+    started = execution is None and (bool(stored) or live_author(event.conversation_key, drive_root=root) == turn_id)
+    return turn_id, identity, None, execution, started
+
+
+def _rate(ctx: Any, skill_name: str) -> None:
     if not ctx.rate_limiter.allow(f"{skill_name}:presence"):
         raise PresenceIntakeRefused("rate limit exceeded", 429, "presence_rate_limited")
+
+
+def _after_money(root, admission, event, captured, decision, allowance, routed):
+    """Re-read current attention before a late offer or dispatch, independently of the money verdict."""
+    from ouroboros.place_intake import (
+        COST_ACCOUNTING_UNAVAILABLE,
+        ROUTE_TO_MIND,
+        WAKE_IMPORT_PENDING,
+        author_hears,
+        decide_attention,
+        offer_arrival,
+        settle_heard,
+    )
+    from ouroboros.presence_admission import WakeImportPending
+
+    if routed:  # Hearing already chose the mind; that route survives a no-match, not Paused, Off or disconnect.
+        admission = replace(admission, allowance={ROUTE_TO_MIND: True})
+    current, details = decide_attention(root, admission, event, money=False)
+    handed, recipient = offer_arrival(root, captured, event, wake=author_hears(current, details, event))
+    if handed and handed != ROUTE_TO_MIND:
+        return settle_heard(root, captured, event, handed, recipient=recipient), admission
+    if details.get("reason") == WAKE_IMPORT_PENDING:
+        raise WakeImportPending()
+    if current == "silent" and (details["reason"] != "no_wake_match" or handed != ROUTE_TO_MIND):
+        return settle_heard(root, captured, event, details["reason"]), admission
+    if decision == "silent":
+        return settle_heard(root, captured, event, allowance["reason"]), admission
+    if decision == "retry":
+        if allowance.get("reason") == COST_ACCOUNTING_UNAVAILABLE:
+            raise PresenceIntakeRefused("Cost accounting cannot be read now; retry this event.", 503,
+                                        COST_ACCOUNTING_UNAVAILABLE, retry_after=allowance["retry_after"])
+        raise PresenceIntakeRefused("Consciousness allowance is unavailable; retry this event.", 429,
+                                    "consciousness_allowance_exhausted", retry_after=allowance["retry_after"])
+    route = {ROUTE_TO_MIND: True} if handed == ROUTE_TO_MIND else {}
+    return None, replace(admission, allowance={**allowance, **route})
+
+
+def presence_wake(ctx: Any, skill_name: str, admission: Any, event: Any, event_payload: Any, captured: dict, *,
+                  staged_files: Any = (), continuing: int = 0, on_dispatch: Any = None,
+                  routed: bool = False) -> tuple[Any, Any]:
+    """After hearing: replay or join admitted work, else ask money, recheck attention, reserve and dispatch."""
+    from ouroboros.place_intake import allowance_attention
+    from ouroboros.presence_carrier import dispatch_presence_turn
+
+    root = ctx.data_dir
+    turn_id, identity, result, execution, started = _intake_facts(ctx, admission, event, continuing)
+    if result is None and execution is None and admission.place is not None and not started:
+        # ``captured`` is the focus a wake would start: the total budget is asked for its route.
+        decision, allowance = allowance_attention(root, task=captured)
+        # Another retry may have delivered, or the owner may have changed the place during the ledger read.
+        _, _, result, execution, started = _intake_facts(ctx, admission, event, continuing)
+        if result is None and execution is None and not started:
+            result, admission = _after_money(root, admission, event, captured, decision, allowance, routed)
+    if result is not None:
+        return result, None
+    _rate(ctx, skill_name)
+    if execution is not None:  # joined at that look: one that ended since still answers, and starts nothing new
+        return None, execution
     budget = f"{skill_name}:presence"
     # The body runs in a conversation-lane carrier (owner decision 1A): the Host keeps
     # authentication, capture, dedup and this reservation; the carrier takes the gate
@@ -205,7 +319,8 @@ def _presence_error(message: str, status: int, code: str, disposition: str, **fa
                          "disposition": disposition, **facts}, status_code=status)
 
 
-async def _unofficial_owner_bot(ctx: "host.HostServiceContext", admission: Any, token_payload: Any) -> bool:
+async def _unofficial_owner_bot(ctx: "host.HostServiceContext", admission: Any, token_payload: Any, *,
+                                intake: bool = False) -> bool:
     """Whether an event or history meant for an ``owner_bot`` place (the owner's own bot A) comes from anything but an
     Official ``telegram-bot`` release's exact bytes, the ones its token was issued for: the check A's feed doors make
     (``telegram_owner_bot.official_connector``), here before capture. Other places, B's included, read nothing."""
@@ -215,7 +330,8 @@ async def _unofficial_owner_bot(ctx: "host.HostServiceContext", admission: Any, 
     if not is_owner_bot_place(getattr(admission, "place", None)):
         return False
     issued_for = str((token_payload if isinstance(token_payload, dict) else {}).get("content_hash") or "")
-    return not await host_module._bounded_host_read(
+    offloop = host_module._bounded_intake if intake else host_module._bounded_host_read
+    return not await offloop(
         ctx, functools.partial(official_connector, ctx.data_dir, content_hash=issued_for))
 
 
@@ -258,7 +374,7 @@ async def _capture_with_group_membership(ctx, admission, event, staged_files, tu
     capture = functools.partial(_capture_connector_arrival, ctx, admission, event, staged_files, turn_id,
                                 identity, continuing)
     try:
-        return await host._bounded_host_read(ctx, capture)
+        return await host._bounded_intake(ctx, capture)
     except PresenceIntakeRefused as exc:
         if exc.code != "telegram_group_feed_unavailable" or (bridge := current_bridge()) is None:
             raise
@@ -267,7 +383,7 @@ async def _capture_with_group_membership(ctx, admission, event, staged_files, tu
                    "connected_revision": place.connected_revision, "thread_id": event.thread_id}
         if not await bridge.refresh_membership(binding, event.conversation_id) or current_bridge() is not bridge:
             raise
-        return await host._bounded_host_read(ctx, capture)
+        return await host._bounded_intake(ctx, capture)
 
 
 def _legacy_outbox_place(root, connector, target):
@@ -345,6 +461,24 @@ def _admit_presence(ctx: host.HostServiceContext, skill_name: str, binding_id: s
     )
 
 
+async def _turn_body(ctx: Any, result: Any, continuing: int, attending: int) -> dict:
+    """A turn's success body, its row read off the loop (``turn_response``). That read cannot change a version-2
+    author's strictly empty early envelope (no words, work or output; its own continuation reference):
+    ``place_reply.reply_hold`` holds no empty text. It answers without the read, or, when the request negotiated
+    attention, takes that one fresh fact as a short Host read: ready, it never waits behind a capture (#5597)."""
+    from ouroboros.gateway import host_service as host
+    from ouroboros.presence_continuation import EARLY_CONTINUATION_VERSION, turn_response
+
+    ready = (continuing == EARLY_CONTINUATION_VERSION and result.outcome == "deferred"
+             and getattr(result, "status", "") == "continuing" and result.task_id
+             and getattr(result, "continuation_ref", "") == result.task_id
+             and not (result.text or result.work_ref or getattr(result, "output_ref", "")))
+    if ready and not attending:
+        return turn_response(result, continuing)
+    offloop = host._bounded_host_read if ready else host._bounded_intake
+    return await offloop(ctx, functools.partial(turn_response, result, continuing, ctx.data_dir, attending))
+
+
 async def _api_presence_turn(request: Request) -> JSONResponse:
     """Capture a connector event and run its matched focus under consciousness authority.
 
@@ -362,16 +496,17 @@ async def _api_presence_turn(request: Request) -> JSONResponse:
     from ouroboros.gateway import host_service as host
     ctx: host.HostServiceContext = request.app.state.host_service_context
     try:
-        skill_name, _token_payload = await host._authenticated(ctx, request.headers.get("x-skill-token", ""), "presence")
+        skill_name, _token_payload = await host._authenticated(
+            ctx, request.headers.get("x-skill-token", ""), "presence", intake=True)
     except host.HostServiceAuthError as exc:
         return _presence_error(str(exc), 403, "presence_auth_blocked", "blocked")
     except OSError:
         return _presence_error("presence authentication unavailable", 500, "presence_auth_unavailable", "retry")
-    if await host._bounded_host_read(ctx, functools.partial(store.migrating, ctx.data_dir)):  # P1: the turn writes its result
+    if await host._bounded_intake(ctx, functools.partial(store.migrating, ctx.data_dir)):  # P1: the turn writes its result
         return _presence_error("the task store is importing; retry shortly", 503, "migrating", "retry")
     from ouroboros.places import PlaceError
     from ouroboros.presence_admission import PresenceAdmissionError, WakeImportPending
-    from ouroboros.presence_continuation import continuation_version, turn_response
+    from ouroboros.presence_continuation import continuation_version
     from ouroboros.presence_events import (
         PresenceEventInvalid,
         connector_fact_labels,
@@ -404,49 +539,49 @@ async def _api_presence_turn(request: Request) -> JSONResponse:
         event_payload = payload.get("event")
         # Check the wire and resolve its origin without writing a legacy place.
         binding_id = str(payload.get("binding_id") or "")
-        event = await host._bounded_host_read(ctx, functools.partial(
+        event = await host._bounded_intake(ctx, functools.partial(
             parse_event_wire, event_payload,
             staged_files=payload.get("staged_files"), reporting_version=reporting_version, continuing=continuing))
-        admission = await host._bounded_host_read(ctx, functools.partial(
+        admission = await host._bounded_intake(ctx, functools.partial(
             host._admit_presence, ctx, skill_name, binding_id, persist_import=False,
             provider=event.provider, account_id=event.account_id, conversation_id=event.conversation_id,
             thread_id=event.thread_id, connected_revision=revision))
         if outside_origin(admission, event):
             return _presence_error("presence event does not match its owner-created binding", 403,
                                    "presence_origin_mismatch", "rejected")
-        if await _unofficial_owner_bot(ctx, admission, _token_payload):  # before any capture, as at A's feed doors
+        if await _unofficial_owner_bot(ctx, admission, _token_payload, intake=True):  # before capture, as at A's feed doors
             return _presence_error(_UNOFFICIAL, 403, "connector_mismatch", "blocked")
-        staged_files = await host._bounded_host_read(
+        staged_files = await host._bounded_intake(
             ctx, functools.partial(host._presence_staged_files, ctx, skill_name, payload.get("staged_files")))
         turn_id = presence_turn_task_id(admission.binding_id, event.source_event_id)
         identity = presence_event_identity(admission.binding_id, event)
         try:
-            declared = await host._bounded_host_read(ctx, functools.partial(
+            declared = await host._bounded_intake(ctx, functools.partial(
                 connector_fact_labels, ctx.data_dir, admission, event))
         except (PresenceEventInvalid, WakeImportPending):
             # A resend matching a settled arrival's retained input keeps its saved answer (with negotiated attention)
             # after retiring a signal; other events meet ``settled_resend``'s publication check.
-            settled = await host._bounded_host_read(ctx, functools.partial(
+            settled = await host._bounded_intake(ctx, functools.partial(
                 settled_resend, ctx.data_dir, turn_id, event, identity, continuing))
             if settled is None:
                 raise
-            return JSONResponse(await host._bounded_host_read(ctx, functools.partial(
-                turn_response, settled, continuing, ctx.data_dir, attending)))
+            return JSONResponse(await _turn_body(ctx, settled, continuing, attending))
         admission = replace(admission, fact_labels=declared)
         # Hearing precedes allowance, wake and capacity; cached custody remains the replay authority.
         captured, saved = await _capture_with_group_membership(ctx, admission, event, staged_files, turn_id,
                                                                identity, continuing)
         if saved is not None:
-            return JSONResponse(await host._bounded_host_read(ctx, functools.partial(
-                turn_response, saved, continuing, ctx.data_dir, attending)))
-        result, execution = await host._bounded_host_read(ctx, functools.partial(
-            presence_intake, ctx, skill_name, admission, event, event_payload, captured,
-            staged_files=staged_files, continuing=continuing))
+            return JSONResponse(await _turn_body(ctx, saved, continuing, attending))
+        result, execution, admission, routed = await host._bounded_intake(ctx, functools.partial(
+            presence_hearing, ctx, skill_name, admission, event, captured, continuing=continuing))
+        if result is None and execution is None:  # a wake: its money, late holder and dispatch (#5597)
+            result, execution = await host._bounded_wake(ctx, functools.partial(
+                presence_wake, ctx, skill_name, admission, event, event_payload, captured,
+                staged_files=staged_files, continuing=continuing, routed=routed))
         if execution is not None:
             # Versions 1 and 2 take a continuing author's initial envelope; v0 waits for its terminal.
             result = await asyncio.wrap_future(execution.initial if continuing else execution.result)
-        return JSONResponse(await host._bounded_host_read(ctx, functools.partial(
-            turn_response, result, continuing, ctx.data_dir, attending)))
+        return JSONResponse(await _turn_body(ctx, result, continuing, attending))
     except PresenceIntakeRefused as exc:
         return _presence_error(str(exc), exc.status, exc.code, "retry", **exc.facts)
     except json.JSONDecodeError:

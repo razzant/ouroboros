@@ -42,6 +42,56 @@ _PROBE_FUNCTION = {"name": "provider_test", "description": "Confirms that this c
                                   "required": ["ok"], "additionalProperties": False}}
 
 
+def kimi_test_model(settings: Mapping[str, Any], connection: str) -> str:
+    """First configured native ID on this key, without discovery: Main chat, Models, Agents, then Second check."""
+    from ouroboros.compatible_profiles import KIND
+    from ouroboros.composer_cognition import MAIN_CHAT_MODEL_KEY
+    from ouroboros.configured_subagents import SOURCE_UNDECIDED, resolve_configured_subagents
+    from ouroboros.model_slots import MODEL_ROLE_SETTINGS, model_role_local_key
+    from ouroboros.provider_models import ACTIVE_MODEL_SETTING_KEYS, parse_model_route
+    from ouroboros.route_choice import box_checked
+    from ouroboros.safety_config import SAFETY_RECHECK_MODEL_KEY
+
+    def on_key(text: Any, *, use_local: bool | None = None) -> str:
+        route = parse_model_route(text, use_local=use_local)
+        return route.model.strip() if route.valid and route.kind == KIND and route.connection == connection else ""
+
+    # Roles with a box keep their lane even if the ID ends in " (local)"; boxless choices read the suffix.
+    # Only the fallback chains separate IDs by commas. The legacy chain shares the modern chain's local box.
+    legacy_fallback = "OUROBOROS_MODEL_FALLBACK"
+    chains = {MODEL_ROLE_SETTINGS["fallback"], legacy_fallback}
+    boxes = {key: box for role, key in MODEL_ROLE_SETTINGS.items() if (box := model_role_local_key(role))}
+    boxes[legacy_fallback] = model_role_local_key("fallback")
+    for key in (MAIN_CHAT_MODEL_KEY, *ACTIVE_MODEL_SETTING_KEYS):
+        if key in {MODEL_ROLE_SETTINGS["websearch"], SAFETY_RECHECK_MODEL_KEY}:
+            continue
+        text = str(settings.get(key) or "")
+        local = box_checked(settings.get(box)) if (box := boxes.get(key)) else None
+        for choice in text.split(",") if key in chains else (text,):
+            if model := on_key(choice, use_local=local):
+                return model
+
+    resolution = resolve_configured_subagents(settings)
+    catalog = resolution.config if resolution.source != SOURCE_UNDECIDED else None
+    if catalog is not None:
+        for row in catalog.items:
+            # The roster switch withholds delegation, while review_pool_slots still uses marked, enabled rows.
+            if row.enabled and not row.route.is_session and (catalog.enabled or row.review_eligible):
+                if model := on_key(row.route.target_id):
+                    return model
+    return on_key(settings.get(SAFETY_RECHECK_MODEL_KEY))
+
+
+def kimi_test_no_model(profile: str) -> str:
+    """The place to give a Kimi key a model while keeping its own plan."""
+    from ouroboros import kimi_code, kimi_payg
+
+    key, model = {kimi_code.PROFILE: ("Kimi Code membership key", "k3.1-pro"),
+                  kimi_payg.PROFILE: ("Kimi Open Platform key", "kimi-k3.1-pro")}[profile]
+    return (f"No model chosen: in Models or Agents, choose this {key} with a model ID such as {model}, then Test "
+            "again once that is saved (in setup: after Start Ouroboros)")
+
+
 class ProbeEnvelopeError(RuntimeError):
     """A provider returned HTTP success without a completion envelope."""
 
@@ -236,7 +286,7 @@ def controlled_probe_error(exc: BaseException, target: Optional[Mapping[str, Any
     """Map typed transport facts to one bounded, provider-neutral reason (a QwenCloud key's codes by its reference)."""
     from ouroboros.qwencloud import qwencloud_test_reason
     from ouroboros._usage_response import provider_answer
-    from ouroboros.kimi_code import auth_hint, is_kimi_code, refusal
+    from ouroboros.kimi_code import auth_hint, is_kimi_code, is_kimi_profile, refusal
     from ouroboros.model_concurrency import ModelSlotTimeout, ModelSlotUnavailable
 
     status, code, error_type = _error_facts(exc)
@@ -261,8 +311,8 @@ def controlled_probe_error(exc: BaseException, target: Optional[Mapping[str, Any
         reason = vendor
     elif kimi_refusal == "provider_transient":
         reason = "Kimi Code could not verify your membership. Check that it is active and retry shortly."
-    elif is_kimi_code(target) and status in {401, 403}:
-        reason = auth_hint(status)
+    elif (is_kimi_code(target) and status == 403) or (is_kimi_profile(target) and status == 401):
+        reason = auth_hint(status, target)  # an Open Platform 403 reads as any key's: a credit code there says so
     elif kimi_refusal == "subscription_window_exhausted":
         reason = "Kimi Code membership usage limit reached"
     elif kimi_refusal == "quota_exhausted" or status == 402 or code in credit_codes or error_type in credit_codes:
@@ -427,11 +477,12 @@ def _probe_candidate(target: Mapping[str, Any]) -> dict[str, Any]:
         # tests/fixtures/llm_wire): the probe asks in that form first, never plain functions before it.
         return _chat_rung_form(model, _chat_rungs()[0])
     from ouroboros.qwencloud import qwencloud_completion_tokens
-    from ouroboros.kimi_code import is_kimi_code
+    from ouroboros.kimi_code import adjustable_effort, is_kimi_profile
+    from ouroboros.kimi_payg import payg_k3
 
     # QwenCloud's thinking models take the budget of reasoning and answer together in its documented field; an answer
     # that spends it all on reasoning is still the completion envelope the Test reads (``_valid_completion_envelope``).
-    carrier = "max_completion_tokens" if qwencloud_completion_tokens(target, model) else "max_tokens"
+    carrier = "max_completion_tokens" if payg_k3(target) or qwencloud_completion_tokens(target, model) else "max_tokens"
     candidate: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": PROVIDER_TEST_PROMPT}],
@@ -439,8 +490,10 @@ def _probe_candidate(target: Mapping[str, Any]) -> dict[str, Any]:
     }
     if provider == "openrouter":
         candidate["extra_body"] = {"provider": {"allow_fallbacks": False}}
-    elif is_kimi_code(target):
-        candidate.update(max_tokens=512, reasoning_effort="low")
+    elif is_kimi_profile(target):
+        candidate[carrier] = 512
+        if adjustable_effort(target):
+            candidate["reasoning_effort"] = "low"
     from ouroboros.openrouter_attribution import disable_context_compression
 
     return disable_context_compression(target, candidate)  # the Test asks as the Chat it checks would ask
@@ -566,9 +619,9 @@ def probe_provider_readiness(
         else:
             raise ValueError("unsupported provider route")
 
-        from ouroboros.kimi_code import is_kimi_code
+        from ouroboros.kimi_code import is_kimi_code, is_kimi_profile
 
-        if is_kimi_code(target):  # the provider-native ID its short request names, shown to the owner after Test
+        if is_kimi_profile(target):  # the provider-native ID its short request names, shown to the owner after Test
             physical = dispatch
 
             def dispatch(payload):
@@ -578,18 +631,19 @@ def probe_provider_readiness(
         with owner_action_calls():
             response, candidate = _send_probe(target, candidate, dispatch, modes, timeout=timeout)
         responses = "input" in candidate
-        expected = target["resolved_model"] if is_kimi_code(target) else ""
+        expected = target["resolved_model"] if is_kimi_profile(target) else ""
         if not _valid_completion_envelope(response, provider, responses=responses, expected_model=expected):
             if expected:
+                service = "Kimi Code" if is_kimi_code(target) else "Kimi Open Platform"
                 payload = _plain(response)
                 if _response_failed(payload):
-                    raise ProbeToolTestFailed("Kimi Code reported a failed completion")
+                    raise ProbeToolTestFailed(f"{service} reported a failed completion")
                 reported = payload.get("model") if isinstance(payload, dict) else None
                 if reported != expected:
                     label = _model_label(reported, target)
-                    raise ProbeToolTestFailed(f"Kimi Code returned a different model: {label}" if label else
-                                              "Kimi Code did not confirm the chosen model")
-                raise ProbeToolTestFailed("The chosen Kimi Code model returned no completion text or reasoning")
+                    raise ProbeToolTestFailed(f"{service} returned a different model: {label}" if label else
+                                              f"{service} did not confirm the chosen model")
+                raise ProbeToolTestFailed(f"The chosen {service} model returned no completion text or reasoning")
             raise ProbeEnvelopeError("provider returned no completion envelope")
         if "tools" in candidate and (reason := _tool_test_result(_plain(response), responses)):
             raise ProbeToolTestFailed(reason)

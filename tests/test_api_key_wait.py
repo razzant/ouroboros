@@ -51,7 +51,7 @@ def _result(model, *, content=ANSWER, finish="stop", **extra):
 def scenario(tmp_path, monkeypatch):
     def run(rows, *, fallback="", task_type="", explicit_model="", on_wait=None, wait_primary=False,
             stop_transport_recovery=False, exact=False, stream=False, named_profile="", on_post=None, real_wait=False,
-            prepare_settings=None, place_work=False, real_fit=False, prior_switch=""):
+            prepare_settings=None, place_work=False, real_fit=False, prior_switch="", primary=PRIMARY):
         sent, waits = [], []
 
         def from_provider(request):
@@ -117,7 +117,7 @@ def scenario(tmp_path, monkeypatch):
         monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
         monkeypatch.setattr(config, "DATA_DIR", tmp_path)
         path = saved_settings(
-            monkeypatch, tmp_path, OUROBOROS_MODEL=PRIMARY, OUROBOROS_MODEL_FALLBACKS=fallback,
+            monkeypatch, tmp_path, OUROBOROS_MODEL=primary, OUROBOROS_MODEL_FALLBACKS=fallback,
             OPENAI_COMPATIBLE_API_KEY="synthetic-key", OPENAI_COMPATIBLE_BASE_URL="https://model.invalid/v1",
             OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED=True, TOTAL_BUDGET=100,
             OUROBOROS_MANUAL_PRICING={FALLBACK: {"input": 2, "output": 10, "cache_read": 0.5, "cache_write": 3}},
@@ -941,6 +941,17 @@ def test_same_quota_answer_reaches_health_and_wait_by_the_sent_profile(scenario,
         assert health[0]["status_code"] == 429 and health[0]["code"] == "insufficient_quota"
 
 
+def _write_recorded_settings(document):
+    from ouroboros import provider_connections as connections
+    from ouroboros.utils import write_text_atomic
+
+    path = config.SETTINGS_PATH
+    before = json.loads(path.read_text("utf-8"))
+    plan = connections.plan_connection_revisions(connections.settings_snapshot(), before, document)
+    write_text_atomic(path, config.serialize_settings(document))
+    connections.record_connection_revisions(document, plan["after"])
+
+
 @pytest.mark.parametrize("fallback, rotate_primary, proof", [
     (FALLBACK, True, "recorded"), (NAMED, True, "recorded"), (NAMED, False, "recorded"),
     (NAMED, True, "absent"), (NAMED, True, "stale"),
@@ -960,17 +971,10 @@ def test_wait_after_slow_fallback_wakes_from_stale_key_without_blaming_its_repla
     first_key = "synthetic-unrecorded-key" if proof == "stale" else "synthetic-key"
     woken = rotate_primary and proof == "recorded"
 
-    def write_recorded(document):
-        path = config.SETTINGS_PATH
-        before = json.loads(path.read_text("utf-8"))
-        plan = connections.plan_connection_revisions(connections.settings_snapshot(), before, document)
-        write_text_atomic(path, config.serialize_settings(document))
-        connections.record_connection_revisions(document, plan["after"])
-
     def prepare(path):
         document = json.loads(path.read_text("utf-8"))
         if proof != "absent":
-            write_recorded(document)
+            _write_recorded_settings(document)
         if proof == "stale":
             write_text_atomic(path, config.serialize_settings({**document, "OPENAI_COMPATIBLE_API_KEY": first_key}))
         witnessed["before"] = connections.live_connection_account(PRIMARY)
@@ -984,7 +988,7 @@ def test_wait_after_slow_fallback_wakes_from_stale_key_without_blaming_its_repla
                 document["OPENAI_COMPATIBLE_API_KEY"] = "replacement-key"
             else:
                 document[connections.CONNECTIONS_KEY][0]["api_key"] = "replacement-alternative"
-            write_recorded(document)
+            _write_recorded_settings(document)
             witnessed["after"] = connections.live_connection_account(PRIMARY)
             assert witnessed["after"] and (witnessed["after"] != witnessed["before"]) is rotate_primary
             rows.pop("primary")
@@ -1038,6 +1042,81 @@ def test_wait_after_slow_fallback_wakes_from_stale_key_without_blaming_its_repla
         assert not notices
     elif proof != "recorded":
         assert notices and all("refused this request (HTTP 401" in notice["text"] for notice in notices)
+
+
+@pytest.mark.parametrize("sent_profile, saved_profile", [
+    ("kimi-payg", None), ("kimi-payg", ""), ("", "kimi-payg"),
+], ids=["metered-row-removed", "metered-replaced-with-ordinary", "ordinary-replaced-with-metered"])
+def test_slow_fallback_wait_keeps_the_failed_sends_plan(scenario, tmp_path, monkeypatch, sent_profile, saved_profile):
+    from dataclasses import asdict
+    from urllib.parse import urlsplit
+
+    from ouroboros.kimi_payg import BASE_URL
+    from ouroboros.provider_connections import CONNECTIONS_KEY, live_connection_account, model_connection_profile
+
+    rows = {model: (401, _error(401)) for model in ("work-model", "alternative")}
+    origins = {"": "https://named.invalid/v1", "kimi-payg": BASE_URL}
+    first_revision, posts, refused = [], [], []
+
+    def configure(path):
+        document = json.loads(path.read_text("utf-8"))
+        document[CONNECTIONS_KEY][0].update(profile=sent_profile, base_url=origins[sent_profile])
+        _write_recorded_settings(document)
+        first_revision.append(live_connection_account(NAMED))
+        assert first_revision[0]
+
+    def edit_while_the_fallback_is_on_the_wire(request, post):
+        posts.append((post, request.headers["authorization"]))
+        if post.model == "alternative":
+            document = json.loads(config.SETTINGS_PATH.read_text("utf-8"))
+            if saved_profile is None:
+                document[CONNECTIONS_KEY] = []
+            else:
+                document[CONNECTIONS_KEY][0].update(profile=saved_profile, base_url=origins[saved_profile],
+                                                    api_key="replacement-key")
+            _write_recorded_settings(document)
+            rows.pop("work-model")
+
+    entry, watch = route_choice.wait_watch_entry, route_choice.wait_watch_change
+
+    def see_refused_send(waiter, role, model, use_local, **options):
+        refused.append(options["refused"].physical_attempt_capture)
+        return entry(waiter, role, model, use_local, **options)
+
+    def see_published_wait(waiter, state, **options):
+        row, = waiter.read_rows().values()
+        capture, = refused
+        assert (row["state"], row["model"], row["refusal_code"]) == ("waiting", NAMED, API_KEY_AUTH)
+        assert row["connection"] == "openai-compatible@named" and row.get("connection_profile") == (sent_profile or None)
+        assert model_connection_profile(NAMED) == (saved_profile or "")
+        assert capture.connection_revision == first_revision[0] and capture.connection_profile == sent_profile
+        assert not {"connection_revision", "connection_profile"} & asdict(capture).keys()
+        change = watch(waiter, state, **options)
+        assert change == (route_choice.CONNECTION_UPDATED_WAKE if saved_profile is not None else "", None)
+        if saved_profile is None:
+            waiter.owner_control = lambda: "cancelled"
+        return change
+
+    monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0)
+    monkeypatch.setattr(route_choice, "wait_watch_entry", see_refused_send)
+    monkeypatch.setattr(route_choice, "wait_watch_change", see_published_wait)
+    try:
+        _sent, waits, text, _usage = scenario(rows, fallback=FALLBACK, primary=NAMED, real_wait=True,
+                                            prepare_settings=configure, on_post=edit_while_the_fallback_is_on_the_wire)
+    except model_wait.ModelWaitInterrupted as error:
+        assert saved_profile is None and error.control_reason == "cancelled"
+        assert error.physical_attempt_capture is refused[0]
+    else:
+        assert saved_profile is not None and text == ANSWER
+        assert waits == [(API_KEY_AUTH, NAMED, "main", refused[0].attempt_id, True, 2)]
+    assert posts[:2] == [(Post("work-model", urlsplit(origins[sent_profile]).hostname, "solve", 401, False),
+                          "Bearer synthetic-named-key"),
+                         (Post("alternative", "model.invalid", "configured alternative", 401, False), "Bearer synthetic-key")]
+    assert posts[2:] == ([] if saved_profile is None else [(
+        Post("work-model", urlsplit(origins[saved_profile]).hostname, "solve", 200, False), "Bearer replacement-key")])
+    row, = load_task_result(tmp_path, TASK, strict=True)["model_waits"].values()
+    assert row["resolution"] == ("cancelled" if saved_profile is None else route_choice.CONNECTION_UPDATED_WAKE)
+    assert row.get("connection_profile") == (sent_profile or None) and "connection_revision" not in row
 
 
 @pytest.mark.parametrize("before, frame, expected", [

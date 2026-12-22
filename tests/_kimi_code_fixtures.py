@@ -61,7 +61,7 @@ class Stub:
             status, text = self.error
             return httpx.Response(status, json={'error': {'message': text}}, headers=self.error_headers)
         if self.exchange and not any(m['role'] == 'tool' for m in body['messages']):
-            return httpx.Response(200, json={**BODY, 'choices': [{'index': 0, 'finish_reason': 'tool_calls',
+            return httpx.Response(200, json={**self.body, 'choices': [{'index': 0, 'finish_reason': 'tool_calls',
                 'message': {'role': 'assistant', 'content': None, 'reasoning_content': 'Read it first.',
                             'tool_calls': [{'id': 'call_fixture', 'type': 'function',
                                             'function': {'name': 'read_fixture', 'arguments': '{}'}}]}}]})

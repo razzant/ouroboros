@@ -10,7 +10,8 @@ with these facts kept under its own mutex and nothing else:
   ``restore_front`` returns unserved rows to their original position and age.
   A batch's dispatched prefix stops holding a follower at its ``note_served_prefix``
   receipt; the writer's slot and the retry buffer own its remaining wait.
-  The independent telemetry drain never retires main's in-flight observations.
+  The independent telemetry drain never retires main's in-flight observations. It can
+  carry an optional Presence readiness hint of a control row at the same ingress cut.
 * **Pending idle inputs.** One snapshot separates unresolved lifecycle addresses
   from fresh, source-dated progress by producer attempt. Telemetry cannot defer
   silence. The index neither folds activity nor grants a lease; the timeout owner
@@ -63,7 +64,8 @@ from ouroboros.owner_stop_receipt import EVENT_FIELD as RETAINED_WORK_FIELD
 from ouroboros.runtime_limits import MAX_SUBAGENT_DEPTH_HARD_CAP, SUPERVISOR_EVENT_BATCH_MAX_SEC
 from ouroboros.terminal_outbox import TERMINAL_MESSAGE_ID
 from supervisor.event_taxonomy import (
-    CONTROL_LANE, PRESENCE_PARK_BARRIER_FIELD, PROGRESS_LANE, TELEMETRY_LANE, TREE_BARRIER, disposition_for,
+    CONTROL_LANE, PRESENCE_EARLY_ACK_FIELD, PRESENCE_PARK_BARRIER_FIELD, PROGRESS_LANE, TELEMETRY_LANE,
+    TREE_BARRIER, disposition_for,
 )
 
 log = logging.getLogger(__name__)
@@ -359,6 +361,13 @@ class _Envelope:
     retry_until: float = 0.0
 
 
+@dataclass(frozen=True, slots=True)
+class PresenceReadyHint:
+    """The telemetry consumer may notify the waiter while the source frame remains in control."""
+
+    frame: dict
+
+
 def outstanding_delivery_id(event: Any) -> str:
     """The delivery identity a queued send carries ('' for anything else)."""
     if isinstance(event, dict) and str(event.get("type") or "") == "send_message":
@@ -463,6 +472,7 @@ class ObservedEventQueue(queue.Queue):
         self._heartbeats: dict[tuple[str, int | str | None], _QueuedStamps] = defaultdict(_QueuedStamps)
         self._telemetry_taken: list[_SourceStamp] = []
         self._telemetry_stop_seq: int | None = None
+        self._presence_hints: OrderedDict[int, _Envelope] = OrderedDict()  # only mirrored, not taken or lane-counted
         self._pending: Counter[str] = Counter()
         self._pending_progress_addresses: Counter[str] = Counter()  # no-window diagnostic projection
         self._pending_progress: dict[tuple[str, int | str | None], _QueuedStamps] = defaultdict(_QueuedStamps)
@@ -488,6 +498,10 @@ class ObservedEventQueue(queue.Queue):
                         _source_stamp(item) if kind == "task_heartbeat" else None, progress_input,
                         _source_stamp(item, progress=True) if progress_input else None)
         self._queue_row(row)
+        if (kind == "presence_turn_initial" and item.get(PRESENCE_EARLY_ACK_FIELD) is True
+                and item.get("return_capacity") is False):
+            self._presence_hints[row.seq] = row
+            self._telemetry_ready.notify()
         delivery_id = outstanding_delivery_id(item)
         if delivery_id:
             self._outstanding[delivery_id] += 1
@@ -546,6 +560,8 @@ class ObservedEventQueue(queue.Queue):
     def _retire(self) -> None:
         """The consumer took a new batch, so the last one was handled: its claims join the bounded handled spans."""
         for row in self._taken.values():
+            if self._presence_hints:
+                self._presence_hints.pop(row.seq, None)  # a taken but unserved suffix may still be restored
             if row.carried is None:
                 continue
             run, spans = row.carried
@@ -653,7 +669,7 @@ class ObservedEventQueue(queue.Queue):
             return batch, left, control is not None and control.seq > cutoff
 
     def drain_telemetry(self, limit: int, timeout: float | None = 0) -> list:
-        """For the telemetry consumer only: triples (event, put_at, wait), empty on timeout or after its stop cut.
+        """For the telemetry consumer: triples (event or readiness hint, put_at, wait), empty on timeout or stop cut.
 
         Taking a new batch retires this consumer's previous in-flight heartbeats.
         It never changes main's pending inputs, deliveries, or activity spans.
@@ -661,11 +677,18 @@ class ObservedEventQueue(queue.Queue):
         with self._telemetry_ready:
             self._telemetry_taken = []
             lane = self._lanes[TELEMETRY_LANE]
+            hints = self._presence_hints
             if limit > 0:
-                self._telemetry_ready.wait_for(lambda: lane or self._telemetry_stop_seq is not None, timeout)
+                self._telemetry_ready.wait_for(lambda: hints or lane or self._telemetry_stop_seq is not None, timeout)
             cut = self._telemetry_stop_seq
             taken = []
-            for _ in range(max(0, int(limit))):
+            limit = max(0, int(limit))
+            while hints and len(taken) < limit:
+                if cut is not None and next(iter(hints)) > cut:
+                    break
+                taken.append(hints.popitem(last=False)[1])
+            hint_count = len(taken)
+            for _ in range(limit - hint_count):
                 if not lane or (cut is not None and lane[0].seq > cut):
                     break
                 row = self._take_telemetry_row()
@@ -673,9 +696,10 @@ class ObservedEventQueue(queue.Queue):
                 if row.heartbeat is not None:
                     self._telemetry_taken.append(row.heartbeat)
             now = time.monotonic()
-            if taken:
-                self.not_full.notify(len(taken))
-            return [(row.event, row.put_at, round(now - row.put_at, 3)) for row in taken]
+            if len(taken) > hint_count:
+                self.not_full.notify(len(taken) - hint_count)
+            return [(PresenceReadyHint(row.event) if i < hint_count else row.event, row.put_at, round(now - row.put_at, 3))
+                    for i, row in enumerate(taken)]
 
     def stop_telemetry(self) -> None:
         """Wake the telemetry consumer to finish the queued prefix at final process shutdown.

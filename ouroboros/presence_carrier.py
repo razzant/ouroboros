@@ -69,8 +69,9 @@ class FrameExecution:
     """The carrier's stand-in for the Host's ``PresenceTurnExecution``: an initial envelope published
     here becomes a ``presence_turn_initial`` frame the Host resolves its future from."""
 
-    def __init__(self, turn_id: str, sink: Any) -> None:
+    def __init__(self, turn_id: str, sink: Any, owner: Mapping[str, Any]) -> None:
         self.turn_id, self._sink = turn_id, sink
+        self._owner = owner
         self.initial = concurrent.futures.Future()
         self.initial.set_running_or_notify_cancel()
 
@@ -83,13 +84,29 @@ class FrameExecution:
             self.initial.set_result(value)
         if first or return_capacity:
             result = _result_payload(value)
-            self._sink.put({"type": "presence_turn_initial", "turn_id": self.turn_id, "task_id": self.turn_id,
-                            "physical_id": str(result["task_id"] or self.turn_id),
-                            "result": result, "return_capacity": bool(return_capacity)})
+            frame = {"type": "presence_turn_initial", "turn_id": self.turn_id, "task_id": self.turn_id,
+                     "physical_id": str(result["task_id"] or self.turn_id), "result": result,
+                     "return_capacity": bool(return_capacity), **self._owner}
+            if (return_capacity is False and self._owner.get("host_execution_id")
+                    and self._owner.get("phase_generation") and _empty_readiness(result)):
+                from supervisor.event_taxonomy import PRESENCE_EARLY_ACK_FIELD
+
+                frame[PRESENCE_EARLY_ACK_FIELD] = True  # only the already saved, empty readiness envelope
+            self._sink.put(frame)
         return first
 
     def return_capacity(self, fallback: Any = None) -> None:
         pass
+
+
+def _empty_readiness(result: Mapping[str, Any]) -> bool:
+    from ouroboros.presence_continuation import EARLY_CONTINUATION_VERSION
+
+    return (result.get("continuation_version") == EARLY_CONTINUATION_VERSION and result.get("status") == "continuing"
+            and result.get("outcome") == "deferred" and bool(result.get("task_id"))
+            and result.get("continuation_ref") == result["task_id"]
+            and all(key in result and result[key] is None for key in ("reply_anchor", "attention"))
+            and all(result.get(key) == "" for key in ("text", "work_ref", "output_ref")))
 
 
 def _result_payload(result: Any) -> dict[str, Any]:
@@ -191,7 +208,7 @@ def dispatch_presence_turn(execution: PresenceTurnExecution, *, drive_root: Path
         LANE_CONVERSATION, ConversationAdmissionUnconfirmed, _stop_projection_identity,
         admit_turn, armed, dispatch_admitted_turn, withdraw_refused_presence_intake,
     )
-    from supervisor.conversation_lane import replenish_after_claim, spawn_refusal
+    from supervisor.conversation_lane import request_replenish, spawn_refusal
     from supervisor.inline_carrier import InlineExecutorUnavailable
 
     if not gate_wait:
@@ -203,6 +220,7 @@ def dispatch_presence_turn(execution: PresenceTurnExecution, *, drive_root: Path
         probe.release()
     task = presence_seed_task(admission=admission, event=event, skill_name=skill_name, event_payload=event_payload,
                               staged_files=staged_files, gate_wait=gate_wait)
+    task[PRESENCE_RUN_KEY]["host_execution_id"] = execution.bind_carrier()
     # The Host's data root is this turn's authority, whichever carrier runs it: a pooled worker carries the
     # server's own root (the same one), and the in-process degraded executor must re-admit and write against
     # the Host's root, never the pool's global DRIVE_ROOT (unset, or another root, in a standalone Host).
@@ -261,7 +279,8 @@ def dispatch_presence_turn(execution: PresenceTurnExecution, *, drive_root: Path
                 workers.RUNNING.pop(str(task["id"]))
             queue.persist_queue_snapshot(reason="presence_turn_not_started")
         raise PresenceTurnNotStarted("presence turn thread could not start") from exc
-    replenish_after_claim()  # the spare the turn took is replaced now, or its own carrier started now (4A)
+    request_replenish()  # the spare the turn took is replaced now, or its own carrier started now (4A);
+    # the Host's answer waits for neither
 
 
 def _retained_lane_intake(turn_id: str) -> PresenceTurnError:
@@ -292,6 +311,7 @@ def carry_presence_turn(task: dict[str, Any], out_q: Any, repo_dir: Any, drive_r
     from ouroboros.presence_events import presence_event_origin, presence_turn_event
 
     root = Path(drive_root)
+    frame_owner = _frame_identity(task, worker_id)
     facts = task.pop(PRESENCE_RUN_KEY, None) or {}
     turn_id = str(task.get("id") or "")
     carrier_owner = task.get("_execution_owner") if isinstance(task.get("_execution_owner"), dict) else None
@@ -331,7 +351,7 @@ def carry_presence_turn(task: dict[str, Any], out_q: Any, repo_dir: Any, drive_r
             lease, busy = gate.try_admit(event.conversation_key)
             if lease is None:
                 raise _capacity_full(busy)
-        lease.execution = FrameExecution(turn_id, out_q)
+        lease.execution = FrameExecution(turn_id, out_q, frame_owner)
         try:
             def factory(**kwargs):
                 from ouroboros.agent import make_agent
@@ -370,43 +390,100 @@ def carry_presence_turn(task: dict[str, Any], out_q: Any, repo_dir: Any, drive_r
                        "physical_id": physical_id,
                        "result": _result_payload(result) if result is not None else None,
                        "error": _error_payload(error) if error is not None else None,
-                       **_frame_identity(task, worker_id, error)})
+                       **frame_owner, "parked": str(getattr(error, "parked", "") or "")})
         except Exception:
             log.warning("presence turn %s could not report its settlement", turn_id, exc_info=True)
     return []
 
 
-def _frame_identity(task: Mapping[str, Any], worker_id: Any, error: Any) -> dict[str, Any]:
-    """Who sends a settlement: the slot, its process and the attempt, and the park it ends with (a pause id;
-    ``before_task_start`` for a start that never ran its body). An inline caller with no slot names none."""
-    if worker_id is None:
-        return {}
-    return {"worker_id": worker_id, "pid": os.getpid(), "attempt": int(task.get("_attempt") or 1),
-            "parked": str(getattr(error, "parked", "") or "")}
+def _frame_identity(task: Mapping[str, Any], worker_id: Any, error: Any = None) -> dict[str, Any]:
+    """The Host registration and physical carrier handoff, captured before the worker consumes its seed."""
+    frame = {}
+    if carrier_id := (task.get(PRESENCE_RUN_KEY) or {}).get("host_execution_id"):
+        frame["host_execution_id"] = carrier_id
+    if worker_id is not None:
+        frame.update(worker_id=worker_id, pid=os.getpid(), attempt=int(task.get("_attempt") or 1),
+                     phase_generation=str(task.get("_phase_generation") or ""),
+                     parked=str(getattr(error, "parked", "") or ""))
+    return frame
 
 
-def handle_presence_turn_initial(evt: dict[str, Any], ctx: Any) -> None:
-    """A carrier published a continuing author's initial envelope: the Host's waiter takes it."""
-    _registry, execution = _find_execution(str(evt.get("turn_id") or ""))
-    if execution is None or not isinstance(evt.get("result"), dict):
+def _host_execution_id(current: Mapping[str, Any]) -> str:
+    return ((current.get("task") or {}).get(PRESENCE_RUN_KEY) or {}).get("host_execution_id") or ""
+
+
+def _matches_carrier(evt: dict, current: dict, slot: Any) -> bool:
+    return (_host_execution_id(current) == (evt.get("host_execution_id") or "")
+            and (not evt.get("phase_generation") or evt["phase_generation"] == current.get("phase_generation"))
+            and ("worker_id" not in evt or (current.get("worker_id") == evt["worker_id"]
+                 and int(current.get("attempt") or 1) == int(evt.get("attempt") or 1)
+                 and (slot is None or _same_process(slot, evt.get("pid"))))))
+
+
+def handle_presence_turn_initial(evt: dict[str, Any], ctx: Any, *, ready_hint: bool = False) -> None:
+    """Resolve the original Host waiter from the ordered frame, or from its earlier telemetry mirror (``ready_hint``)."""
+    from supervisor.event_taxonomy import PRESENCE_EARLY_ACK_FIELD
+
+    turn_id, carrier_id = str(evt.get("turn_id") or ""), str(evt.get("host_execution_id") or "")
+    result = evt.get("result")
+    release = bool(evt.get("return_capacity", True))
+    early = evt.get(PRESENCE_EARLY_ACK_FIELD) is True
+    if not isinstance(result, dict) or (ready_hint and not early):
         return
-    execution.publish_initial(PresenceTurnResult(**evt["result"]), return_capacity=bool(evt.get("return_capacity", True)))
+    if early and not (carrier_id and evt.get("phase_generation") and evt.get("return_capacity") is False
+                      and type(evt.get("worker_id")) is int and type(evt.get("attempt")) is int
+                      and type(evt.get("pid")) is int and _empty_readiness(result)):
+        return
+    _registry, execution = _find_execution(turn_id, carrier_id)
+    if execution is None or (execution.initial.done() and not release):
+        return
+    # Read without Q, whose holders can take seconds (#5597): the envelope was saved before its frame left and this
+    # registration's waiter may have it even if the row changes hands right after this look.
+    current = ctx.RUNNING.get(turn_id)
+    slot = ctx.WORKERS.get(evt["worker_id"]) if "worker_id" in evt else None
+    if ready_hint and (current is None or slot is None or getattr(slot, "reaping", False)
+                       or slot.busy_task_id != turn_id):
+        return
+    if isinstance(current, dict) and not _matches_carrier(evt, current, slot):
+        return
+    execution.publish_initial(PresenceTurnResult(**result), return_capacity=release)
 
 
 def handle_presence_turn_settled(evt: dict[str, Any], ctx: Any) -> None:
-    """A carrier's turn ended: resolve the Host's waiter, release the lane row and its slot.
+    """A carrier's turn ended: release the lane row and its slot, then resolve the Host's waiter.
 
     A frame naming its sender (``_frame_identity``) acts on that sender's own execution only: its row
-    when RUNNING still binds the same slot, attempt and process, and its slot while that slot is the same
-    live process and no newer row of the id is bound to it. A parked frame's custody already moved to the
-    queue (``events_budget.install_exact_budget_pause``), so it pops no row and closes no intake: a
-    later execution of the same id may own both. A frame naming none keeps the older by-id release.
+    when RUNNING still binds the same registration, handoff, slot, attempt and process, and its slot while
+    that slot is the same live process and no newer row of the id is bound to it. A parked frame's custody
+    already moved to the queue (``events_budget.install_exact_budget_pause``), so it pops no row and closes
+    no intake: a later execution of the same id may own both. A frame naming none still goes by turn id,
+    but reaches only a row and waiter of the same Host registration (``host_execution_id``).
     """
     from supervisor import queue
     from supervisor.queue import _queue_lock
 
     turn_id = str(evt.get("turn_id") or "")
-    registry, execution = _find_execution(turn_id)
+    carrier_id = str(evt.get("host_execution_id") or "")
+    named = "worker_id" in evt
+    with _queue_lock:
+        current = ctx.RUNNING.get(turn_id)
+        wid = evt.get("worker_id") if named else (current or {}).get("worker_id")
+        slot = ctx.WORKERS.get(wid) if wid is not None else None
+        stale = isinstance(current, dict) and not _matches_carrier(evt, current, slot)
+        parked = bool(evt.get("parked"))
+        owes_park = stale and parked and carrier_id and _host_execution_id(current) != carrier_id
+        meta = ctx.RUNNING.pop(turn_id, None) if not (stale or parked) else None
+        newer = ctx.RUNNING.get(turn_id)
+        if (slot is not None and slot.busy_task_id == turn_id and not getattr(slot, "reaping", False)
+                and (not named or _same_process(slot, evt.get("pid")))
+                and not (isinstance(newer, dict) and newer.get("worker_id") == wid)):
+            slot.busy_task_id = None
+    # A parked carrier may still owe its own reservation after its row moved. A different live
+    # handoff does not lend this frame its waiter, row, or intake.
+    if stale and not owes_park:
+        return
+    # Answered after Q, though it can wait: a waiter answered first could resend at once and meet the row of its old turn.
+    registry, execution = _find_execution(turn_id, carrier_id)
     if execution is not None and registry is not None:
         error_payload = evt.get("error")
         if isinstance(error_payload, dict):
@@ -415,25 +492,8 @@ def handle_presence_turn_settled(evt: dict[str, Any], ctx: Any) -> None:
             registry.settle_from_frame(execution, result=PresenceTurnResult(**evt["result"]))
         else:
             registry.settle_from_frame(execution, error=PresenceTurnNotStarted("presence turn settled without a result"))
-    named = "worker_id" in evt
-    with _queue_lock:
-        current = ctx.RUNNING.get(turn_id)
-        if not named:
-            meta = ctx.RUNNING.pop(turn_id, None)
-            wid = meta.get("worker_id") if isinstance(meta, dict) else None
-        else:
-            wid = evt.get("worker_id")
-            sender = ctx.WORKERS.get(wid) if wid is not None else None  # a respawned slot is another process's
-            own = (isinstance(current, dict) and not evt.get("parked") and current.get("worker_id") == wid
-                   and int(current.get("attempt") or 1) == int(evt.get("attempt") or 1)
-                   and (sender is None or _same_process(sender, evt.get("pid"))))
-            meta = ctx.RUNNING.pop(turn_id, None) if own else None
-        slot = ctx.WORKERS.get(wid) if wid is not None else None
-        newer = ctx.RUNNING.get(turn_id)
-        if (slot is not None and slot.busy_task_id == turn_id and not getattr(slot, "reaping", False)
-                and (not named or _same_process(slot, evt.get("pid")))
-                and not (isinstance(newer, dict) and newer.get("worker_id") == wid)):
-            slot.busy_task_id = None
+    if stale:
+        return  # an old park can retire its waiter, never publish a newer turn's by-id effects
     if meta is not None or not named:
         try:  # the row ended here: a remote Host offers nothing more to this author, whatever its carrier did
             from ouroboros.conversation_lease import close_author_intake
@@ -458,7 +518,8 @@ def _same_process(slot: Any, pid: Any) -> bool:
     from supervisor.worker_pool_lifecycle import is_worker_slot
 
     try:
-        return not is_worker_slot(slot) or int(getattr(slot.proc, "pid", 0) or 0) == int(pid or 0)
+        expected = getattr(slot.proc, "pid", None) if is_worker_slot(slot) else os.getpid()
+        return bool(expected) and int(expected) == int(pid or 0)
     except Exception:
         return False
 
@@ -474,7 +535,7 @@ def unstarted_stop_waiter(turn_id: str, awaiting: dict[str, Any]) -> Callable[[]
     presence = task.get(PRESENCE_RUN_KEY) or {}
     if awaiting.get("attempt") != 1 or not presence.get("request_waits"):
         return None
-    registry, execution = _find_execution(turn_id)
+    registry, execution = _find_execution(turn_id, str(presence.get("host_execution_id") or ""))
     identity = (task.get("metadata") or {}).get("presence_event_identity")
     if registry is None or execution is None or not identity or execution.identity != identity:
         return None
@@ -1089,9 +1150,12 @@ def carry_saved_turn(task: dict[str, Any], out_q: Any, repo_dir: Any, drive_root
         if not moved:
             return None
 
+    frame_owner = _frame_identity(task, worker_id)
+
     def settle(error: Exception) -> list:
         out_q.put({"type": "presence_turn_settled", "turn_id": turn_id, "task_id": turn_id, "physical_id": turn_id,
-                   "result": None, "error": _error_payload(error), **_frame_identity(task, worker_id, error)})
+                   "result": None, "error": _error_payload(error), **frame_owner,
+                   "parked": str(getattr(error, "parked", "") or "")})
         return []
 
     # A row that cannot be read raises into ``run_worker_task``: its failure rail and the dead worker's recovery keep

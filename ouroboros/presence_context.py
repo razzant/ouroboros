@@ -738,13 +738,14 @@ def _thread_snapshot(focus: Mapping[str, Any], event: Mapping[str, Any]) -> str:
     return "\n".join([f"The thread as the connector captured it ({len(messages)} message(s){coverage}{observed}):", *lines])
 
 
-def focus_metadata(admission: Any, event: Any, task_id: str, chat_id: int, drive_root: Any = None) -> dict:
+def focus_metadata(admission: Any, event: Any, task_id: str, chat_id: int, drive_root: Any = None, *,
+                   speakers: bool = True) -> dict:
     """The focus's host facts at admission; ``actor.owner_confirmed`` is what the admission saw, from the accounts
     its connector account confirms (``places.place_owner_accounts``), and readers that decide later read it again
     (``focus_owner_now``). ``actor.kind`` is ``ouroboros`` (with ``link_id``, ``install_id`` and ``link_facts``, the
     link's facts as this admission read them) only for my human's linked Ouroboros writing through its own link: the
     mind's frame and Safety read that writer from here (``peer_letters.letter_evidence``), never from a connector's
-    own description of an actor."""
+    own description of an actor. ``speakers=False`` omits the speaker's pages, which only a run's frame reads."""
     from copy import deepcopy
     from ouroboros.consciousness_authority import FOCUS_ROUTE_FIELDS, FOCUS_TRANSPORT_KEY
     from ouroboros.config import get_consciousness_autonomy, runtime_setting
@@ -794,8 +795,8 @@ def focus_metadata(admission: Any, event: Any, task_id: str, chat_id: int, drive
                             "is_bot": "from_bot" in facts,
                             **({"kind": "ouroboros", "link_id": place.conversation_id, "install_id": place.account_id,
                                 **({"link_facts": link_facts} if link_facts else {})} if linked else {}),
-                            **speaker_pages(drive_root, event.provider, event.account_id, actor,
-                                            unverified=event.actor.get("authenticated") is False)},
+                            **(speaker_pages(drive_root, event.provider, event.account_id, actor,
+                                             unverified=event.actor.get("authenticated") is False) if speakers else {})},
                   "matched_wakes": matched, **({"matched_labels": named} if named else {}),
                   # Display provenance every inheritor of this focus keeps, never the allowance or any authority: the
                   # words of its matched kinds, and that the Host routed it (several works read its conversation).
@@ -906,10 +907,7 @@ def frame_focus_content(task: Mapping[str, Any], content: Any) -> Any:
     allowance = metadata.get("focus_allowance") or {}
     matched = set(focus.get("matched_wakes") or [])
     state = str(place.get("state") or "unknown")
-    try:
-        work = str(metadata.get("focus_work_here") or "")
-    except Exception:
-        work = "Work listing unavailable; use recent_tasks."
+    work = str(metadata.get("focus_work_here") or "")
     previous = presence.get("previous_turn")
     if isinstance(previous, Mapping):
         work = _previous_turn_line(previous) + ("\n" + work if work else "")

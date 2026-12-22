@@ -544,8 +544,9 @@ def _arrival(root, text: str) -> dict:
 def test_claim_2_reply_and_handoff_result_leave_once_with_receipts_and_no_ping_pong(tmp_path, monkeypatch):
     """B wakes on A's message through the Host's intake; at the turn's settlement its approved reply leaves over the
     saved link once, addressed to the input its reply anchors, and B's room shows it Delivered (a v1 receipt, never an
-    authored row); A hears it as context (no ping-pong, both On). A turn that hands off work answers at that work's own
-    terminal, once; the same end reported again sends nothing."""
+    authored row); A hears it as context (no ping-pong, both On) and asks no wake allowance for it. A turn that hands
+    off work answers at that work's own terminal, once; the same end reported again sends nothing."""
+    from ouroboros import presence_admission
     from ouroboros.gateway.host_service_places import host_context
     from ouroboros.peer_replies import deliver_owed
     from ouroboros.install_identity import acting_as
@@ -554,6 +555,8 @@ def test_claim_2_reply_and_handoff_result_leave_once_with_receipts_and_no_ping_p
     pair = introduce(tmp_path, monkeypatch, b_lets_a_start=False, a_lets_b_start=False)
     _enable_consciousness(pair.root_a, monkeypatch, enabled=True, autonomy="act", allowance_usd=5.0)
     _enable_consciousness(pair.root_b, monkeypatch, enabled=True, autonomy="act", allowance_usd=5.0)
+    asked, allowance = [], presence_admission.focus_allowance
+    monkeypatch.setattr(presence_admission, "focus_allowance", lambda root: asked.append(str(root)) or allowance(root))
     dispatched: list = []
     reply = "Velm: received, keeping checkpoint 4."
     _settle_turns(pair, monkeypatch, {"Status check from Laptop.": ("message", reply, "", "ping-1b"),
@@ -598,6 +601,7 @@ def test_claim_2_reply_and_handoff_result_leave_once_with_receipts_and_no_ping_p
     states = sorted((r["text"], r["transport"]["delivery"]["state"]) for r in _receipts(pair.root_b))
     assert states == [("Eval rerun: 0.91.", "delivered"), (reply, "delivered")]
     assert [root for root, _text in dispatched] == [str(pair.root_b)] * 2, "A never started a turn: no ping-pong"
+    assert set(asked) == {str(pair.root_b)}, "a reply that can only be heard reads no allowance"
 
 
 def test_claim_2_lost_acknowledgement_and_a_reported_end_send_the_same_letter_never_a_new_turn(tmp_path, monkeypatch):

@@ -520,7 +520,7 @@ def _received(letter_id: str) -> JSONResponse:
 
 def _hear_reply(root: pathlib.Path, admission: Any, captured: dict, event: Any) -> None:
     """A reply to a message of mine is context: heard, or background to the conversation's live author, never a
-    wake or a new focus, so two Ouroboroses never answer each other's automatic replies in a loop."""
+    wake or a new focus, so two Ouroboroses never answer each other's automatic replies in a loop. It asks no money."""
     from ouroboros.place_intake import ROUTE_TO_MIND, decide_attention, offer_arrival, settle_heard
     from ouroboros.presence_runner import presence_event_identity, presence_turn_replay, presence_turn_task_id
 
@@ -528,9 +528,9 @@ def _hear_reply(root: pathlib.Path, admission: Any, captured: dict, event: Any) 
     identity = presence_event_identity(admission.binding_id, event)
     if presence_turn_replay(root, turn_id, event.conversation_key, identity, event.continuation_version) is not None:
         return
-    decision, allowance = decide_attention(root, admission, event)
+    decision, details = decide_attention(root, admission, event, money=False)
     if decision == "silent":
-        settle_heard(root, captured, event, allowance["reason"])
+        settle_heard(root, captured, event, details["reason"])
         return
     handed, recipient = offer_arrival(root, captured, event, wake=False)
     settle_heard(root, captured, event, handed if handed and handed != ROUTE_TO_MIND else "peer_reply",

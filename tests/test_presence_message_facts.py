@@ -87,7 +87,7 @@ def test_a_captionless_too_large_file_is_named_and_never_an_empty_event(focus):
 def test_the_turn_door_gives_the_model_the_same_facts_and_keeps_the_words_empty(focus, monkeypatch):
     root, _place, _admission, event = focus
 
-    async def authenticated(*_args):
+    async def authenticated(*_args, intake=False):
         return "bridge", {}
 
     monkeypatch.setattr(host_service, "_authenticated", authenticated)

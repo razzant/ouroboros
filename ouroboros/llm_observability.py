@@ -450,7 +450,7 @@ class SendRefusals:
 
     def api_key_refusal(self, *, error=None, usage=None):
         """Do not wait over an older unended operation, or bind an earlier returned body to a later failed send.
-        A returned body reads as its own send's target names it: the compatible lane marks a QwenCloud row's."""
+        A returned body can name a key refusal or a membership window, bound to the actual send's captured profile."""
         with self._lock:
             if self._unended:
                 return None
