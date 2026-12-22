@@ -1072,6 +1072,30 @@ def test_spare_overload_alone_preserves_ordinary_length_progress(main_call, monk
     assert not run.usage.get("primary_return_results")
 
 
+@pytest.mark.parametrize("visible", [False, True])
+def test_spare_only_informed_cut_cannot_dispatch(main_call, monkeypatch, clock, visible):
+    from ouroboros import loop
+
+    first, state = _cut()
+    if visible:
+        first["message"]["content"] = "kept progress"
+    row, _ = _cut()
+    row["problem"]["context"] = {}
+    row["message"].update(content="rejected informed call", tool_calls=_step(clock, 20, arguments='{"primary":"return"}')()[0]["message"]["tool_calls"])
+    dispatch = loop._dispatch_tool_batch
+
+    def trap(limit, tools, tool_calls, *args, **kwargs):
+        assert "tool-20" not in str(tool_calls), "informed incomplete tool reached dispatch"
+        return dispatch(limit, tools, tool_calls, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "_dispatch_tool_batch", trap)
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD], {
+        A: [_BAD], B: [_step(clock, 10), _overload(None)], C: [(first, state), (row, state), _says("whole")]})
+    informed = run.models.index(C) + 1
+    assert run.models[informed] == C and not run.usage["llm_call_refs"][informed].get("usable_solve_response")
+    assert "rejected informed call" not in run.text and not run.usage.get("primary_return_results")
+
+
 def test_fallback_admission_is_fixed_before_pin_change(main_call, monkeypatch, clock):
     from ouroboros.observability import latest_llm_response_text
 

@@ -659,8 +659,12 @@ def return_context(ctx):
     ctx.whole_reply_required = bool(returning(ctx) or ctx.overload_origin
                                     or (ctx.accumulated_usage.get(KEY) or {}).get("overload_recovery"))
     entry = getattr(ctx, "fallback_entry_failure", None) or {}
-    if (ctx.whole_reply_required or (getattr(owner, "route_choice", None) or {}).get("overload_return")
-            or (entry.get("overload_role") and _overload_enabled(owner))):
+    choice = getattr(owner, "route_choice", None) or {}
+    # Recovery on an adopted spare no longer carries its entry failure. Reject
+    # non-limit incomplete replies there too, without suppressing length progress.
+    recovering_spare = choice.get("source") == "fallback" and any(ctx.accumulated_usage.get(k) for k in RECORD_KEYS)
+    if (ctx.whole_reply_required or choice.get("overload_return")
+            or ((entry.get("overload_role") or recovering_spare) and _overload_enabled(owner))):
         return ctx
     return None
 
