@@ -13,6 +13,7 @@ from typing import NamedTuple
 import pytest
 
 from ouroboros import body_git_store, maintenance, maintenance_jobs
+from ouroboros.process_census import INSTALL_SCOPE_PREFIX, mint_marker
 from supervisor import git_ops
 
 LANE = body_git_store.NAME
@@ -211,12 +212,24 @@ def test_what_a_killed_repack_left_goes_and_a_running_ones_files_stay(world):
     ended = subprocess.Popen(["git", "--version"], stdout=subprocess.DEVNULL)
     ended.wait()
     pack = world.body / ".git" / "objects" / "pack"
-    dead, live = pack / f".tmp-{ended.pid}-pack-{'a' * 40}.pack", pack / f".tmp-{os.getpid()}-pack-{'b' * 40}.pack"
-    for path in (dead, live):
+    dead, live = ([pack / f".tmp-{pid}-pack-{'a' * 40}.{kind}" for kind in ("pack", "promisor")] for pid in (ended.pid, os.getpid()))
+    for path in (*dead, *live):
         path.write_bytes(b"a whole copy")
-    for n in range(body_git_store.PACKS + 1):
-        world.one_more_pack(f"object {n}\n")
-    assert world.pass_() == "done" and not dead.exists() and live.exists()
+    assert not world.due(), "a running repack's own note is no mark"
+    git(world.body, "config", "remote.x.promisor", "true")
+    assert world.pass_() == "done" and not world.marked()
+    assert not any(path.exists() for path in dead) and all(path.exists() for path in live)
+
+
+def test_a_damaged_checkout_inside_another_repository_never_reaches_that_one(world):
+    around = world.body.parent
+    git(around, "init", "-q")
+    for repo in (around, world.body):
+        git(repo, "config", "remote.x.promisor", "true")
+    (world.body / ".git" / "HEAD").unlink()
+    before = (around / ".git" / "config").read_bytes()
+    assert world.due() and world.pass_() == "failed" and (around / ".git" / "config").read_bytes() == before
+    assert len(world.row()["errors"]) == 2, "both halves of the pass say what stopped them"
 
 
 def test_a_failed_collection_is_not_repeated_at_every_look(world, monkeypatch):
@@ -233,7 +246,7 @@ def test_a_failed_collection_is_not_repeated_at_every_look(world, monkeypatch):
     monkeypatch.setattr(body_git_store, "_missing", lambda repo, **_scope: (_ for _ in ()).throw(
         body_git_store.GitRefused("unreadable")))
     git(world.body, "config", "remote.x.promisor", "true")
-    assert world.pass_() == "failed" and world.row()["errors"] == ["unreadable"] and not world.due()
+    assert world.pass_() == "failed" and world.row()["errors"][0] == "unreadable" and not world.due()
 
 
 def test_packs_that_came_after_someone_elses_collection_count_from_none(world):
@@ -245,7 +258,8 @@ def test_packs_that_came_after_someone_elses_collection_count_from_none(world):
 
 def test_its_child_runs_the_git_the_server_chose_and_reaches_the_network_as_it_does(world, monkeypatch):
     """The maintenance child's environment is a short list; a bundled Git and a proxy are not on it."""
-    given = {"OUROBOROS_GIT": "/app/git", "GIT_EXEC_PATH": "/app/core", "https_proxy": "http://proxy.invalid:1"}
+    given = {"OUROBOROS_GIT": "/app/git", "GIT_EXEC_PATH": "/app/core", "https_proxy": "http://proxy.invalid:1",
+             mint_marker(INSTALL_SCOPE_PREFIX): "1"}  # Panic finds a process of this installation by its marker
     for name, value in {**given, "GIT_DIR": "/elsewhere", "OPENAI_API_KEY": "key"}.items():
         monkeypatch.setenv(name, value)
     spawned = {}

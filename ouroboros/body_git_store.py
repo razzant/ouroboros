@@ -46,12 +46,14 @@ _MARK_KEYS = r"^(remote\..*\.(promisor|partialclonefilter)|extensions\.partialcl
 
 def child_env() -> Dict[str, str]:
     """What Git reads from the server's environment and the maintenance child's short list leaves out: the chosen
-    executable with the paths a bundled one needs, the person's Git settings, a proxy, certificates, the SSH agent."""
+    executable with the paths a bundled one needs, the person's Git settings, a proxy, certificates, the SSH agent.
+    With the installation's marker, by which Panic finds the Git this child started."""
     from ouroboros.git_selection import SELECTED_GIT_ENV, without_repository_overrides
+    from ouroboros.process_census import installation_scope_entries
 
-    return {name: value for name, value in without_repository_overrides(os.environ).items()
-            if name in (SELECTED_GIT_ENV, "SSH_AUTH_SOCK", "XDG_CONFIG_HOME") or name.startswith(("GIT_", "SSL_CERT_"))
-            or name.upper().endswith("_PROXY")}
+    return {**{name: value for name, value in without_repository_overrides(os.environ).items()
+               if name in (SELECTED_GIT_ENV, "SSH_AUTH_SOCK", "XDG_CONFIG_HOME") or name.startswith(("GIT_", "SSL_CERT_"))
+               or name.upper().endswith("_PROXY")}, **installation_scope_entries()}
 
 
 class GitRefused(RuntimeError):
@@ -80,7 +82,7 @@ def _seen(repo: pathlib.Path) -> Dict[str, Any]:
     except FileNotFoundError:
         loose = 0
     return {"packs": len(packs), "which": hashlib.sha256("".join(packs).encode("utf-8")).hexdigest()[:16], "loose": loose,
-            "marked": any(name.endswith(".promisor") for name in names)
+            "marked": any(name.startswith("pack-") and name.endswith(".promisor") for name in names)
             or bool(_MARK.search((repo / ".git" / "config").read_bytes()))}
 
 
@@ -110,19 +112,25 @@ def due(root: pathlib.Path, row: Dict[str, Any], facts: Dict[str, Any], child: b
 
 def run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[str, Any]:
     repo, record = _managed()
-    before = _seen(repo)["packs"]
-    try:
-        problem = _collect(repo)  # first: completing reads every pack, and most of a marked store's are repeats
-        if problem or _seen(repo)["marked"]:
+    before, incomplete = _seen(repo)["packs"], ""
+    refused = _collect(repo)  # first: completing reads every pack, and most of a marked store's are repeats
+    if refused or _seen(repo)["marked"]:
+        try:
             incomplete = _complete(repo, str(record.get("managed_remote_url") or ""))
-            problem = incomplete or (_collect(repo) if problem else "")
-    except GitRefused as exc:
-        problem = str(exc)
-    left = _seen(repo)  # a failed pass records it too: what it left is what the next one waits past
-    state, released = "failed" if problem else "done", max(0, before - left["packs"])
-    maintenance_jobs.record(root, NAME, state=state, left=left, **maintenance_jobs.pass_report(
-        released, (), [problem] if problem else ()))
+        except GitRefused as exc:
+            incomplete = str(exc)
+        if refused and not incomplete:
+            refused = _collect(repo)
+    left, problems = _seen(repo), [problem for problem in (incomplete, refused) if problem]
+    state, released = "failed" if problems else "done", max(0, before - left["packs"])
+    # What a failed pass left is recorded too: the next one waits past it.
+    maintenance_jobs.record(root, NAME, state=state, left=left, **maintenance_jobs.pass_report(released, (), problems))
     return {"state": state, "items": released}
+
+
+def _pinned(repo: pathlib.Path) -> str:
+    """This store and no other: in a damaged checkout Git would otherwise go on to the repository around it."""
+    return f"--git-dir={repo / '.git'}"
 
 
 def _git(repo: pathlib.Path, *args: str, stdin: str = "") -> Tuple[int, str, str]:
@@ -134,7 +142,7 @@ def _git(repo: pathlib.Path, *args: str, stdin: str = "") -> Tuple[int, str, str
     with local_git_objects():
         env = host_git_env()
     code, out, error = _run_git_process_bounded(
-        ["git", *args], timeout=None, cwd=repo, env=env, text=False, input_data=stdin.encode("utf-8"))
+        ["git", _pinned(repo), *args], timeout=None, cwd=repo, env=env, text=False, input_data=stdin.encode("utf-8"))
     said = re.sub(r"://[^/\s@]+@", "://***@", error.decode("utf-8", "replace").strip())[-300:]
     return code, out.decode("utf-8", "surrogateescape"), said or f"exit {code}"
 
@@ -178,8 +186,8 @@ def _ask(repo: pathlib.Path, names: List[str], remotes: List[Tuple[str, str]]) -
     refused = False
     for remote, form in remotes:
         code, _, said = _git_network_bounded(
-            ["fetch", "--quiet", form, "--no-tags", "--no-prune", "--no-prune-tags", "--refmap=", "--no-write-fetch-head",
-             "--recurse-submodules=no", "--stdin", "--", remote],
+            [_pinned(repo), "fetch", "--quiet", form, "--no-tags", "--no-prune", "--no-prune-tags", "--refmap=",
+             "--no-write-fetch-head", "--recurse-submodules=no", "--stdin", "--", remote],
             cwd=repo, config=("fetch.negotiationAlgorithm=noop", "maintenance.auto=false"),
             input_data="".join(f"{name}\n" for name in names).encode("ascii"))
         if code == 0:
@@ -206,7 +214,7 @@ def _complete(repo: pathlib.Path, source: str) -> str:
                                                    (source, "--no-filter")) if remote]
     asked: set = set()
     while True:  # a commit or folder brought shows what it needs in turn
-        notes = list(_packs(repo).glob("*.promisor"))  # a later one belongs to a fetch this walk may have missed
+        notes = list(_packs(repo).glob("pack-*.promisor"))  # a later one belongs to a fetch this walk may have missed
         missing = _missing(repo, every=True)
         if asked and asked <= set(missing):  # no remote has them: only what is in use can hold the mark
             missing = _missing(repo, every=False)

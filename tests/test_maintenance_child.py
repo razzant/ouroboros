@@ -873,7 +873,7 @@ def test_the_lanes_partition_the_jobs_and_a_lane_child_runs_only_its_own(data, m
 
 
 def test_a_busy_ordinary_lane_never_holds_a_lane_of_its_own_and_each_lane_is_one_child(data, monkeypatch):
-    """A blocked ordinary child cannot prevent the three existing independent duties from being dispatched."""
+    """A blocked ordinary child cannot prevent the independent duties from being dispatched."""
     import threading
 
     from tests.test_evidence_packs import REPO, _FakeChild
@@ -884,6 +884,7 @@ def test_a_busy_ordinary_lane_never_holds_a_lane_of_its_own_and_each_lane_is_one
     maintenance_jobs.record(data, "legacy_reconcile", state="pending")  # an ordinary job is due
     monkeypatch.setitem(maintenance.FACT_FIRST, "wal_checkpoint", lambda root: True)
     monkeypatch.setitem(maintenance.JOBS, "wal_checkpoint", (lambda *_a: True, maintenance.JOBS["wal_checkpoint"][1]))
+    _setup_job("body_git", data, monkeypatch)
     release, entered, spawns = threading.Event(), threading.Event(), []
 
     def spawn(root, repo, purpose, **kw):
@@ -899,13 +900,15 @@ def test_a_busy_ordinary_lane_never_holds_a_lane_of_its_own_and_each_lane_is_one
     monkeypatch.setattr(maintenance, "spawn_maintenance_job", spawn)
     unit = maintenance.MaintenanceChildren()
     assert unit.tick(data, REPO) and entered.wait(10)
-    for lane in (unit.trash, unit.checkpoint, unit.promotion):
+    for lane in (unit.trash, unit.checkpoint, unit.promotion, unit.body_git):
         lane._thread.join(10)
         assert not lane._thread.is_alive() and lane._lane in spawns, f"the busy ordinary lane held the {lane._lane} lane"
     assert not unit.ordinary.tick(data, REPO), "one child per lane"
     release.set()
     unit.ordinary._thread.join(10)
-    assert sorted(spawns) == ["checkpoint", "ordinary", "promotion", "trash"] and unit.live_children() == []
+    assert sorted(spawns) == ["body_git", "checkpoint", "ordinary", "promotion", "trash"] and unit.live_children() == []
+    unit.request()
+    assert [lane._lane for lane in unit._lanes if lane.owed()] == ["ordinary", "trash", "promotion", "body_git"]
 
 
 @pytest.mark.parametrize("report,looks,spawned,rows", [
