@@ -129,6 +129,45 @@ def test_a_damaged_pid_copy_cannot_override_a_proven_exit(tmp_path, observed):
     assert _selected(tmp_path) == []
 
 
+@pytest.mark.parametrize("newer", [False, True], ids=["removal-alone", "newer-pending-copy"])
+def test_a_helper_whose_removal_waits_is_no_version_of_its_pid(tmp_path, monkeypatch, observed, newer):
+    """A compaction dropped a helper's row while the custody lock was contended, so the set's removal waits as a
+    pending file. That helper holds nothing, alone or beside a newer helper under the same ``pid-<n>`` whose own
+    copy waits too: the newer one is still judged, and the removed one does not come back as a version of the PID."""
+    def spawn():
+        return pc.record_process(tmp_path, pid=PID, cmd=["synthetic"], purpose="synthetic-tool", scope="task",
+                                 owner_task_id=OWNER)
+
+    assert spawn()["kernel_birth"] == DARWIN
+    previous = pc.ledger_path(tmp_path).read_bytes()
+    observed.update(birth=WINDOWS)  # a birth of another kind on that pid: the old helper alone reads unknown
+    assert _selected(tmp_path) == ["unknown"]
+    with monkeypatch.context() as contended:
+        contended.setattr(owned_shutdown, "_update", lambda *args, **kwargs: False)
+        pc._rewrite_ledger(tmp_path, [], previous=previous)
+        if newer:
+            assert spawn()["kernel_birth"] == WINDOWS
+    pending = owned_shutdown.owned_processes_path(tmp_path).with_name(owned_shutdown.PENDING_DIRNAME)
+    assert sorted(path.suffix for path in pending.iterdir()) == ([".forget", ".json"] if newer else [".forget"])
+    assert _selected(tmp_path) == (["live"] if newer else [])
+
+
+def test_a_removal_that_cannot_be_read_is_no_damaged_pid_copy(tmp_path, monkeypatch, observed):
+    """A torn pending removal named for a PID is no registration that could name that PID's replacement: the selection
+    stays whole and a reused PID is cleared as without it. The same bytes under a registration's name are such a copy."""
+    monkeypatch.setattr(pc, "IS_WINDOWS", False)
+    _legacy(tmp_path)
+    observed.update(group=PID + 1, birth=None)  # another measured group refutes the recorded session leader: reused
+    pending = owned_shutdown.owned_processes_path(tmp_path).with_name(owned_shutdown.PENDING_DIRNAME)
+    pending.mkdir(exist_ok=True)
+    torn = pending / f"pid-{PID}.broken.forget"
+    torn.write_bytes(b"{")
+    assert lc.read_custody(tmp_path).damaged == frozenset()
+    assert lc.writer_selection(tmp_path, {OWNER}) == ([], [], True)
+    torn.rename(torn.with_suffix(".json"))
+    assert lc.writer_selection(tmp_path, {OWNER}) == ([], ["a pending process ownership copy cannot be read"], True)
+
+
 def test_an_old_group_leader_does_not_add_a_storage_hold(tmp_path, monkeypatch, observed):
     monkeypatch.setattr(pc, "IS_WINDOWS", False)
     _legacy(tmp_path)

@@ -12,8 +12,8 @@ never starts one; answered within a wall bound, connect and read together, the r
 longer one, a projection polled every second reusing a record read in the last few seconds). An engine
 that cannot be asked, or not within the bound, is ``unavailable`` and one that keeps no such record
 ``unsupported``: unknown, never zero. The runtime ``storage`` fact reads the job rows alone
-(``engine=False``: no engine call while a turn is prepared; the engine row is then the one the custody
-sweep last recorded, ``ENGINE_RECORD_JOB``); ``not_ok`` names what it lists.
+(``engine=False``: no engine call while a turn is prepared; the engine row is then the one the copy-retirement
+pass last recorded, ``ENGINE_RECORD_JOB``); ``not_ok`` names what it lists.
 """
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ PLACE_REMOVERS: Dict[str, tuple] = {
     "app_state": ("runtime_retirement", "record_compression", "custody_trash", "review_checkout_prune", "engine_runtime_prune"),
     "data_other": ("runtime_retirement",),
 }
-ENGINE_RECORD_JOB = "engine_retention"  # the engine's last pass as the custody sweep recorded it (no engine call)
+ENGINE_RECORD_JOB = "engine_retention"  # the engine's last pass as the copy-retirement pass recorded it (no engine call)
 # The retirer passes (``maintenance_jobs.record_pass`` rows): released count, typed holds since when.
 PASS_JOBS = ("drive_settlement", "copy_retirement", "review_checkout_prune", "session_scratch_release", "engine_runtime_prune")
 # record_compression's plane in a place: task evidence in Task results, reviewer seat homes in App state, closed
@@ -131,7 +131,7 @@ def _job(name: str, rows: Optional[Dict[str, Dict[str, Any]]], place: str) -> St
 
 
 def _recorded_engine(rows: Optional[Dict[str, Dict[str, Any]]]) -> Optional[StorageRemover]:
-    """The engine's last pass as the custody sweep recorded it (``ENGINE_RECORD_JOB``, written by
+    """The engine's last pass as the copy-retirement pass recorded it (``ENGINE_RECORD_JOB``, written by
     ``record_engine_pass`` when it changed): the Runtime fact's engine row, with no engine call. None
     while nothing was recorded (no engine, or no sweep yet); unavailable when the rows cannot be read."""
     if rows is None:
@@ -143,7 +143,7 @@ def _recorded_engine(rows: Optional[Dict[str, Dict[str, Any]]]) -> Optional[Stor
 
 def record_engine_pass(data_root: Any) -> Optional[Dict[str, Any]]:
     """Read the engine's last pass once (``ENGINE_READ_SEC`` bound) and record it as ``ENGINE_RECORD_JOB``
-    when it differs from the row: the custody sweep's step, so the mind's fact shows the engine's holds
+    when it differs from the row: the copy-retirement pass's step, so the mind's fact shows the engine's holds
     without asking the engine while a turn is prepared. Returns the row written, or None."""
     root = pathlib.Path(data_root)
     fact = _engine(root)

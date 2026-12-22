@@ -370,7 +370,7 @@ def _model_handoff(attempt, member_results, for_continue):
     if attempt.get("state") not in {"dispatched", "unresolved"}:
         return None
     if attempt["state"] == "unresolved" and attempt.get("local_response_ended") is True:
-        return None  # Job receipt returned or unbound send raised; tool claims are checked separately.
+        return None  # Job receipt returned or unbound video send raised; tool claims are checked separately.
     consumer = attempt.get("local_answer_consumer_id")
     retirements = member_results.get(str(attempt.get("task_id") or ""), {}).get("retired_model_consumers") or {}
     retired = retirements.get(consumer) if consumer else None

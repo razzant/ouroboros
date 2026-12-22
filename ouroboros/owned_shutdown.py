@@ -8,10 +8,13 @@ compaction drops their row or a stop confirms their exit. The per-drive records 
 ledger stay the custody they were (the reaper reads the ledger); the set is the address the
 exit reads instead of walking ``data/state``. One document, atomic replace, written under
 the canonical ledger's append lock. A registration (or a stop's owed identities, ``note_owed``)
-that cannot take that lock is never lost: it lands as one lock-free file in
-``state/owned_processes.pending/``, which every read merges and the next locked update folds in.
-A document that cannot be read is never replaced: what only it names stays owed, entries wait as
-pending files, and strict readers answer unknown until it reads again or an owner removes it.
+or a removal that cannot take that lock is never lost: it lands as one lock-free file in
+``state/owned_processes.pending/``, which every read applies (the registrations no waiting
+removal names, then the removals, each under the guards a locked one has) and the next locked
+update folds in. A removal is a ``*.forget`` file: every body since that directory exists reads
+``*.json`` there alone, so an older one leaves it waiting. A document that cannot be read is never
+replaced: what only it names stays owed, entries wait as pending files, and strict readers answer
+unknown until it reads again or an owner removes it.
 
 ``begin_owned_stop`` is called first by every shutdown door (owner Restart, the lifespan
 teardown, the emergency exit): it starts the generation's one grace deadline and stamps
@@ -25,7 +28,10 @@ explains a death before any door; that death stays uncaused, as does a planned r
 stop before its teardown (its restart transaction records it).
 
 ``stop_owned_work`` is the generation's one stop. The first caller starts it; a later caller
-joins it until completion or the shared deadline and never starts a second one. It stops through
+joins it until completion or the shared deadline and never starts a second one. It first forgets,
+in one write, each executor record among its targets whose file is gone (nothing is left to stop
+by; this installation's own, outside in-memory handling), as the next start's retry does among the
+stamped ones, so together they take one lock wait of the grace and no thread. It stops through
 the existing typed kill helpers, forgets what the existing liveness predicates confirm, stamps the
 rest ``unconfirmed_since`` without waiting for a lock once the deadline passed, and returns: the
 exit owner exits. A target recorded after the stop began (the owner Restart stops before the
@@ -39,9 +45,8 @@ it, so no next start retries it. Debt only the canonical ledger names that no st
 at the exit, or a selection the exit could not read, is ``ledger_unconfirmed`` and keeps it unconfirmed
 too; the next start's sweep reads that ledger. The next start's ``finish_unconfirmed_stops`` retries every
 stamped record under the same bound before admission and before any extension or replacement
-process starts; what it cannot confirm stays recorded and counted. Records an older release left
-on disk are indexed once by ``start_inherited_import`` on a background thread, so no start waits
-on that walk.
+process starts; what it cannot confirm stays recorded and counted. ``start_inherited_import`` indexes
+once the records an older release left on disk; until it ends the set may not name them (``inherited_import_running``).
 """
 
 from __future__ import annotations
@@ -125,14 +130,19 @@ def shutdown_entry_path(root: Any) -> pathlib.Path:
 
 def _pending_files(root: Any, *, strict: bool = False, only: Optional[set] = None,
                    damaged: Optional[set] = None) -> Dict[pathlib.Path, Dict[str, Any]]:
-    """The contended registrations not folded yet (normally none): file -> entry. ``strict`` raises on what it cannot
-    read, a file named for one of the ``only`` record ids when given: another launch's damaged copy says nothing about
-    these. ``damaged`` collects the record ids of every file that cannot be read. A file a concurrent fold just deleted
-    is in the document, read after this."""
+    """The contended registrations (``*.json``) and removals (``*.forget``: ``_forget``) not folded yet (normally none):
+    file -> entry, every registration before every removal, as a read applies them and a fold unlinks them. Removals
+    are READ first: a reader that still reads one applies it, and one that finds it unlinked reads after that fold
+    unlinked its registrations and wrote the document, so none meets a registration without the removal that followed
+    it. ``strict`` raises on a registration it cannot read, a file named for one of the ``only`` record ids when
+    given: another launch's damaged copy says nothing about these. ``damaged`` collects the record ids of every
+    registration that cannot be read. A removal that cannot be read names no process: it removes nothing, makes nothing
+    unknown and stays. A file a concurrent fold just deleted is in the document, read after this."""
     found: Dict[pathlib.Path, Dict[str, Any]] = {}
+    removals: Dict[pathlib.Path, Dict[str, Any]] = {}
     try:
-        paths = sorted(path for path in (pathlib.Path(root) / "state" / PENDING_DIRNAME).iterdir()
-                       if path.suffix == ".json")
+        paths = sorted((path for path in (pathlib.Path(root) / "state" / PENDING_DIRNAME).iterdir()
+                        if path.suffix in (".json", ".forget")), key=lambda path: (path.suffix == ".json", path))
     except FileNotFoundError:
         return found
     except OSError:
@@ -147,24 +157,31 @@ def _pending_files(root: Any, *, strict: bool = False, only: Optional[set] = Non
         except FileNotFoundError:
             continue
         except (OSError, ValueError):
-            entry = None  # a torn write never names a process; its registrant reported the failure
-        if isinstance(entry, dict) and entry.get("record_id"):
+            entry = None  # a torn write never names a process or a removal; its writer reported the failure
+        forget = entry.get("forget") if isinstance(entry, dict) else None
+        if path.suffix == ".forget":
+            if isinstance(forget, dict) and all(rows is None or isinstance(rows, list) for rows in forget.values()):
+                removals[path] = entry
+            else:
+                log.debug("Pending removal %s cannot be read: it removes nothing and stays", path)
+        elif isinstance(entry, dict) and entry.get("record_id"):
             found[path] = entry
-            continue
-        if must:
+        elif must:
             raise ValueError(f"unreadable pending owned-process record: {path}")
-        if damaged is not None:
+        elif damaged is not None:
             damaged.add(record_id)
-    return found
+    return {**found, **removals}
 
 
 def _read_document(root: Any, *, pending: Optional[Dict[pathlib.Path, Dict[str, Any]]] = None,
                    strict: bool = False, only: Optional[set] = None, damaged: Optional[set] = None,
                    pid_versions: Optional[list] = None) -> Dict[str, Any]:
-    """The stored set plus the contended registrations not folded yet. Only a missing file reads as an empty
-    set, without the import mark, so the next start indexes the records on disk again. Unreadable or anything
-    but a set is unknown, never empty: a strict reader raises, a lenient one (the exit's best effort) sees
-    the pending files alone, and no writer replaces it (``_update``)."""
+    """The stored set with the contended registrations and removals not folded yet. A waiting registration that a
+    waiting removal names is never put: no file name then lets an old copy stand over a newer registration of its id
+    and take it along when the removal applies. Only a missing file reads as an empty set, without the import mark,
+    so the next start indexes the records on disk again. Unreadable or anything but a set is unknown, never empty: a
+    strict reader raises, a lenient one (the exit's best effort) sees the pending files alone, and no writer replaces
+    it (``_update``)."""
     from ouroboros.utils import read_text_across_replace
 
     if pending is None:  # before the document: a concurrent fold-and-delete cannot hide an entry
@@ -198,10 +215,16 @@ def _read_document(root: Any, *, pending: Optional[Dict[pathlib.Path, Dict[str, 
             field: min(filter(None, (known.get(field), entry.get(field))), default=None)
             for field in ("stop_requested_at", "unconfirmed_since")}}
     document["records"] = records
-    for entry in pending.values():
+    removals = [entry for path, entry in pending.items() if path.suffix == ".forget"]
+    for entry in (entry for path, entry in pending.items() if path.suffix != ".forget"):
+        canonical = _canonical(entry)
+        if any(_takes(removal, canonical["record_id"], canonical) for removal in removals):
+            continue
         if pid_versions is not None and str(key := entry["record_id"]).startswith("pid-"):
             pid_versions.extend(item for item in (records.get(key), entry) if isinstance(item, dict))
-        _put(document, _canonical(entry))
+        _put(document, canonical)
+    for removal in removals:
+        _remove(document, removal, pid_versions)
     return document
 
 
@@ -259,9 +282,27 @@ def executor_record_paths(drive_root: Any, kind: str) -> List[pathlib.Path]:
     return paths
 
 
+def _record_gone(entry: Dict[str, Any]) -> bool:
+    """An executor entry whose own record file is absent: the executor unlinks it before the entry leaves the set
+    (``workspace_executor._forget_process``), and that removal may not have landed. Nothing is left to stop by; what
+    the entry still holds is its recorded PID's to answer (``launch_custody.retained_processes``). A file that exists
+    and cannot be read is unknown, never gone."""
+    if entry.get("kind") not in _EXECUTOR_KINDS or not entry.get("record_path"):
+        return False
+    try:
+        os.lstat(entry["record_path"])
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
 def _update(root: Any, change: Callable[[Dict[str, Any]], bool], *, timeout_sec: float = 2.0) -> bool:
     """Apply ``change(document)`` under the canonical ledger's append lock; write when it changed. False when the
-    document cannot be read: it may hold the only copy of what a stop owes, so it is not rebuilt from nothing."""
+    document cannot be read: it may hold the only copy of what a stop owes, so it is not rebuilt from nothing. A
+    removal stays waiting while a registration of an id it names could not be read in this fold: folded alone, it
+    would leave that registration to be put again once it reads."""
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
     from ouroboros.process_custody import ledger_path
 
@@ -272,13 +313,15 @@ def _update(root: Any, change: Callable[[Dict[str, Any]], bool], *, timeout_sec:
         log.warning("Owned-process set of %s unchanged: the process-custody lock is unavailable", root)
         return False
     try:
-        pending = _pending_files(root)
+        unread: set = set()
+        pending = _pending_files(root, damaged=unread)
         document = _read_document(root, pending=pending, strict=True)
         if change(document) or pending:
             document["schema_version"] = _SCHEMA_VERSION
             atomic_write_json(owned_processes_path(root), document, trailing_newline=True)
-        for path in pending:  # folded into the document just written
-            path.unlink(missing_ok=True)
+        for path, entry in pending.items():  # folded into the document just written; registrations go first
+            if path.suffix != ".forget" or unread.isdisjoint(entry["forget"]):
+                path.unlink(missing_ok=True)
         return True
     except Exception:
         log.warning("Owned-process set of %s could not be updated", root, exc_info=True)
@@ -357,21 +400,35 @@ def _fold_launch(stored: Dict[str, Any], copy: Dict[str, Any]) -> Dict[str, Any]
             "ledger_entry": row if known == list(row.get("known_members") or []) else {**row, "known_members": known}}
 
 
+def _takes(removal: Dict[str, Any], record_id: Any, entry: Dict[str, Any]) -> bool:
+    """The one judge of a removal, under the lock and for one that waits as a pending file: it names this record's id,
+    the ``drive_root`` it names, when it names one, is the record's, and for an id that names rows the record's
+    ``ledger_entry`` is one of them (a ``pid-<n>`` id is reused when the PID is: a newer registration under it stays)."""
+    forget, drive_root = removal["forget"], removal.get("drive_root")
+    return (record_id in forget and (not drive_root or entry.get("drive_root") == drive_root)
+            and (forget[record_id] is None or entry.get("ledger_entry") in forget[record_id]))
+
+
+def _remove(document: Dict[str, Any], removal: Dict[str, Any], versions: Optional[list] = None) -> bool:
+    """Take the records ``removal`` takes (``_takes``) out of ``document``; a read also takes them out of ``versions``,
+    the copies of one PID it collected (``_read_document``): a record whose removal waits is no version of its PID."""
+    records = document.get("records", {})
+    gone = [rid for rid in removal["forget"] if rid in records and _takes(removal, rid, records[rid])]
+    for rid in gone:
+        records.pop(rid)
+    if versions:
+        versions[:] = [entry for entry in versions if not _takes(removal, entry.get("record_id"), entry)]
+    return bool(gone)
+
+
 def _forget(root: Any, record_ids: Iterable[str], *, drive_root: str = "", timeout_sec: float = 2.0) -> bool:
-    """``record_ids`` may map each id to the ledger rows its record may still hold to be forgotten."""
-    rows = record_ids if isinstance(record_ids, dict) else None
-    ids = set(record_ids)
-
-    def change(document: Dict[str, Any]) -> bool:
-        records = document.get("records", {})
-        gone = [rid for rid in ids if rid in records
-                and (not drive_root or records[rid].get("drive_root") == drive_root)
-                and (rows is None or records[rid].get("ledger_entry") in rows[rid])]
-        for rid in gone:
-            records.pop(rid)
-        return bool(gone)
-
-    return _update(root, change, timeout_sec=timeout_sec) if ids else True
+    """``record_ids`` may map each id to the ledger rows its record may still hold to be forgotten. Like a
+    registration, a removal that cannot take the lock is never lost: it waits as one pending file, which every read
+    applies and the next locked update folds in. False: it is recorded nowhere, and its records stay named."""
+    rows = record_ids if isinstance(record_ids, dict) else {}
+    removal = {"forget": {rid: rows.get(rid) for rid in sorted(record_ids)}, "drive_root": drive_root}
+    return not removal["forget"] or _update(
+        root, lambda document: _remove(document, removal), timeout_sec=timeout_sec) or _write_pending(root, removal)
 
 
 def _executor_entry(path: Any, record: Dict[str, Any]) -> Dict[str, Any]:
@@ -396,16 +453,22 @@ def _executor_entry(path: Any, record: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _write_pending(root: Any, entry: Dict[str, Any]) -> bool:
-    """One lock-free pending file: every read merges it, the next locked update folds it."""
+    """One lock-free pending file: every read merges it, the next locked update folds it. A removal (``_forget``) is
+    named for its first record id and ``*.forget``, a name no body reads as a registration (``_pending_files``)."""
     import uuid
 
+    removal = "forget" in entry
+    record_id = next(iter(entry["forget"])) if removal else entry["record_id"]
+    name = f"{record_id}.{uuid.uuid4().hex}"
     try:
         pending_dir = pathlib.Path(root) / "state" / PENDING_DIRNAME
         pending_dir.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(pending_dir / f"{entry['record_id']}.{uuid.uuid4().hex}.json", entry, trailing_newline=True)
+        atomic_write_json(pending_dir / f"{name}.forget" if removal else pending_dir / f"{name}.json", entry,
+                          trailing_newline=True)
         return True
     except Exception:
-        log.warning("Owned process %s is not in the ownership set", entry["record_id"], exc_info=True)
+        log.warning("Owned process %s %s", record_id, "is not in the ownership set" if not removal else
+                    "and the others of its removal stay named: that removal is recorded nowhere", exc_info=True)
         return False
 
 
@@ -533,6 +596,8 @@ def _stop_executor_record(root: Any, entry: Dict[str, Any], deadline: float, ret
     path = pathlib.Path(entry["record_path"])
     record = executor._load_process_record(path)
     if record is None:
+        if not _record_gone(entry):
+            return False  # it exists and cannot be read: its command is unknown, never a confirmed stop
         _forget(root, [entry["record_id"]])  # the custody record is gone: nothing left to stop
         return True
     if not executor._valid_process_record(path, record, check_identity=False):
@@ -673,12 +738,25 @@ def _stop_records(root: Any, entries: List[Dict[str, Any]], deadline: float, *,
     results: Dict[str, Any] = {}
     owner_threads = [(name, _start(f"owned-stop-{name}", fn, results)) for name, fn in owners]
     threads = [thread for _name, thread in owner_threads]
-    shared = launch_stop_pass(root, [entry for entry in entries if entry.get("record_path") not in skip_paths], retained)
+    # An executor entry whose custody record is gone has nothing left to stop by: they all leave in one write, before
+    # the shared pass and any per-entry step, so they take one lock wait between them and no thread from a real stop.
+    gone: set = set()
+    for entry in entries:
+        if entry.get("record_path") not in skip_paths and _record_gone(entry):
+            try:
+                _require_owned_entry(root, entry)
+                gone.add(entry["record_id"])
+            except Exception:
+                pass  # another install's pointer: its own step refuses it, and it stays
+    if gone:
+        _forget(root, gone, timeout_sec=max(0.0, min(2.0, deadline - time.monotonic())))
+    stops = [entry for entry in entries if entry["record_id"] not in gone]
+    shared = launch_stop_pass(root, [entry for entry in stops if entry.get("record_path") not in skip_paths], retained)
     if shared is not None:
         threads.append(_start("owned-stop-services", shared["run"]))
     threads += [_start(f"owned-stop-{entry['record_id']}",
                        lambda entry=entry: _stop_entry(root, entry, deadline, retained, skip_paths, shared))
-                for entry in entries]
+                for entry in stops]
     for thread in threads:
         thread.join(max(0.0, deadline - time.monotonic()))
     if memory is not None:
@@ -998,3 +1076,7 @@ def start_inherited_import(drive_root: Any) -> Optional[threading.Thread]:
                 "seconds": round(time.monotonic() - began, 3)})
 
     return _start("owned-records-import", run)
+
+
+def inherited_import_running() -> bool:  # this process's one import of inherited records: started, not yet ended
+    return any(thread.name == "owned-records-import" for thread in threading.enumerate())

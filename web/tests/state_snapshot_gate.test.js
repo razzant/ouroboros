@@ -29,6 +29,24 @@ function harness(t) {
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+test('cached census retains dispatch order across replay, replacement, failure and retire', () => {
+    const snapshots = createStateSnapshotSequencer(() => {});
+    const older = snapshots.begin(), newer = snapshots.begin();
+    const oldOrder = nextRevisionOrder(), newOrder = nextRevisionOrder();
+    const first = { works: [] }, next = { works: [{ work_id: 'next' }] };
+    snapshots.apply(older, first, undefined, oldOrder);
+    assert.deepEqual(snapshots.latestSnapshot(), { data: first, dispatchOrder: oldOrder });
+    snapshots.apply(newer, next, undefined, newOrder);
+    assert.equal(snapshots.apply(older, first, undefined, oldOrder), false);
+    assert.deepEqual(snapshots.latestSnapshot(), { data: next, dispatchOrder: newOrder });
+    assert.equal(snapshots.latest(), snapshots.latestSnapshot().data);
+    snapshots.fail(snapshots.begin(), undefined, nextRevisionOrder());
+    assert.equal(snapshots.latestSnapshot(), null);
+    snapshots.apply(snapshots.begin(), first, undefined, nextRevisionOrder());
+    snapshots.retire();
+    assert.equal(snapshots.latestSnapshot(), null);
+});
+
 test('unavailable fan-out carries time and dispatch order and cannot supersede a newer census', () => {
     const unavailable = [];
     let now = 100;

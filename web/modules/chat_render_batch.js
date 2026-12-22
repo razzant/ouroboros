@@ -14,7 +14,7 @@ import { replaceScrollFade } from './scroll_fade.js';
 import { noticesBelow } from './toast.js';
 import { bindInteractionRelease, heldWithin, keepSelection, rebaseSelectionText, restoreSelection } from './selection_lifecycle.js';
 import { timelineSlot } from './chat_timeline_order.js';
-import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
+import { escapeHtmlAttr, escapeHtmlText, isoMicros } from './utils.js';
 import { insertWithReviewReadingPlace } from './review_dom_patch.js';
 import { anchorTaskId, contentTaskOf, historyNodeInRoom, timelineItemForAnchor } from './chat_history_reveal.js';
 export { keepSelection, restoreSelection };
@@ -292,6 +292,31 @@ export function liveCardProjectionChanged(before, record) {
     return before.some((value, index) => value !== after[index]);
 }
 
+/** Compare one history paint with the mounted presentation it began from. An older page reports newly
+ *  shown card headings, while the latest button hears new content, not a new position or liveness alone. */
+export function captureReplayPresentation(feed, records, reportActivity, insertion) {
+    const rows = reportActivity ? new Set(feed.children) : null;
+    const head = r => r.episodeDisclosure?.isConnected ? r.episodeDisclosure.firstElementChild.textContent
+        : r.root.parentNode === feed && !r.root.hidden ? r.titleEl.textContent : null;
+    const cards = new Map([...records].map(([id, record]) => [id, reportActivity || insertion ? {
+        ...(reportActivity && { projection: captureLiveCardProjection(record), items: record.items.length, source: record.latestSourceTs }),
+        ...(insertion && { head: head(record) }),
+    } : null]));
+    return {
+        hasCard: id => cards.has(id),
+        newHeading(id, record) { const words = head(record); return words !== null && words !== cards.get(id)?.head; },
+        newActivity: quiet => reportActivity && ([...feed.children].some(node => node.classList.contains('chat-bubble') && !rows.has(node))
+            || [...records].some(([id, record]) => {
+                const before = cards.get(id);
+                if (quiet?.has(id)) return false;  // repaired only
+                // Reconciliation can change liveness or placement of words already seen; that is no arrival.
+                return record.root?.isConnected && (record.items.length > (before?.items || 0)
+                    || (!before?.projection || isoMicros(record.latestSourceTs) > isoMicros(before.source))
+                        && liveCardProjectionChanged(before?.projection || null, record));
+            })),
+    };
+}
+
 // The expanded state belongs to the card's one disclosure, the "Details" button; the summary band
 // above it is reading content and states nothing (a Main portal hides the button: work_portal.js).
 // Its word stays, the install's (its lines' Details code); `aria-expanded` and the turned chevron say open or closed.
@@ -341,7 +366,8 @@ export function resayLiveCard(record, repaint, toolEvidenceView) {
             // Repaint this row's accepted outcome, which can differ from the card's current phase.
             const { terminalQuiet } = item.hostProjection;
             if (typeof terminalQuiet === 'boolean') item.headline = item.fullHeadline = taskPresentation(item.phase, terminalQuiet).headline;
-        } else if (toolEvidenceView && record.toolFold && item.dedupeKey === toolFoldKey(record)) {
+        } else if (placeholders.has(item)) Object.assign(item, placeholderWords());
+        else if (toolEvidenceView && record.toolFold && item.dedupeKey === toolFoldKey(record)) {
             const { headline, fullBody } = toolEvidenceView(record.toolFold);
             Object.assign(item, { headline, fullHeadline: headline, fullBody });
         } else if (item.waitKind) item.headline = item.fullHeadline = waitFoldLine(item.waitKind, record.waitFolds[item.waitKind]);
@@ -513,6 +539,15 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
     // cards measures theirs at once (`render(record, { scroll, kept })`: a page and its release); a timeline whose
     // scroll an earlier write of this batch still owes keeps the state that write read.
     const owed = new WeakMap(), heldLines = new Map();
+    // The scroll is written once the batch's writes are done, with every other card's (layout_batch.js).
+    const payScroll = (el, at) => {
+        owed.set(el, at);
+        measureTimelinePin(() => {
+            if (owed.get(el) !== at) return null; // another draw in this batch paid the same scroll once
+            owed.delete(el);
+            return keepPlace(el, at.scroll);
+        }, apply => apply?.());
+    };
     const render = (record, before = null) => {
         if (defer(record)) return false;
         record._timelineDirty = false;
@@ -559,17 +594,9 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
             }
             if ((moved || before?.language && changed && holds) && saved) restoreSelection(el.ownerDocument, el, saved, true);
             // Only a new newest line keeps a pinned timeline at its end; a disclosure or late full output keeps the line
-            // being read where it is, as do older lines arriving or others released before it. The scroll is written once
-            // the batch's writes are done, with every other card's (layout_batch.js).
+            // being read where it is, as do older lines arriving or others released before it (payScroll).
             // Retirement can have removed stamped nodes before this reconciliation.
-            if (scroll && (changed || before?.retiring)) {
-                owed.set(el, at);
-                measureTimelinePin(() => {
-                    if (owed.get(el) !== at) return null; // another draw in this batch paid the same scroll once
-                    owed.delete(el);
-                    return keepPlace(el, scroll);
-                }, apply => apply?.());
-            }
+            if (scroll && (changed || before?.retiring)) payScroll(el, at);
             return changed && Boolean(el.isConnected);
         });
     };
@@ -585,19 +612,23 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
         if (pinned) timelineEl.scrollTop = timelineEl.scrollHeight;
         return Boolean(timelineEl.isConnected);
     };
-    const replace = (item, record, current) => {
+    // `keep`: a line that grows in place above the one being read (the folded tool row whose names wrap) keeps that line
+    // where it is, as a draw does (timelineScroll before the patch, keepPlace after the batch's writes).
+    const replace = (item, record, current, keep = false) => {
         if (defer(record)) return false;
         if (record._timelineDirty || !current) return render(record);
         const node = nodeFor(item, record, current);
         if (!node || node === current) return false;
+        const el = record.timelineEl, at = keep ? owed.get(el) || { scroll: timelineScroll(record) } : null;
         const before = innerBox(current);
         if (!patchLine(current, node)) return false;
         updateInnerFade(before, current);
-        return Boolean(record.timelineEl.isConnected);
+        if (at?.scroll) payScroll(el, at);
+        return Boolean(el.isConnected);
     };
     // A room away draws nothing (room_retire.js): a timeline that a late read changed meanwhile is owed, and drawn once
-    // on the room's return from what that read kept.
-    const owedAway = new Set();
+    // on return. A retired tool row also owes the card's Notes; a subsequent plain owe keeps that obligation.
+    const owedAway = new Map();
     const retryHeldTimelines = () => {
         for (const [record, lines] of [...heldLines]) {
             const { timelineEl: el } = record;
@@ -628,14 +659,22 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
                 }
             }
         },
-        oweTimeline: (record) => { owedAway.add(record); },
+        oweTimeline: (record, notes) => { if (notes || !owedAway.has(record)) owedAway.set(record, notes); },
         releaseTimeline(record) {
             owedAway.delete(record);
             replayed?.delete(record);
             heldLines.delete(record);
             for (const line of record.timelineEl.children) releaseTimelineLine(line);
         },
-        drawOwedTimelines: () => { const owed = [...owedAway]; owedAway.clear(); owed.forEach((record) => render(record)); retryHeldTimelines(); },
+        drawOwedTimelines: () => {
+            const owed = [...owedAway];
+            owedAway.clear();
+            for (const [record, notes] of owed) {
+                if (notes) withStableViewport(() => { render(record); notes(); });
+                else render(record);
+            }
+            retryHeldTimelines();
+        },
         bindHeldTimelines: (feed, visible) => bindInteractionRelease(feed, () => { if (heldLines.size && visible()) retryHeldTimelines(); }),
         appendTimelineItem: append,
         patchLastTimelineItem: (item, record) => replace(
@@ -645,7 +684,7 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
             if (defer(record)) return false;
             const current = Array.from(record.timelineEl.children)
                 .find((node) => node.dataset.liveLineKey === String(item.lineKey || ''));
-            return replace(item, record, current);
+            return replace(item, record, current, item.dedupeKey === toolFoldKey(record));
         },
     };
 }
@@ -1061,7 +1100,7 @@ export function childProgressKey(record, occurrence) {
  * Historical source-addressed insertions use mergeHistoricalTimelineItem; live
  * lifecycle notes keep their existing in-place semantics and disclosure key.
  */
-export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKey, headline, inPlaceByKey }) {
+export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKey, headline, inPlaceByKey, whole = false }) {
     // A delegated observation is its own source record; its projection is per seq.
     if (summary.activity) return appendDelegatedItem(record, summary, { ts, rawTs, syntheticKey, headline });
     if (summary.waitEpisode) {
@@ -1106,7 +1145,7 @@ export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKe
             pendingRow: summary.pendingRow || undefined, storedHistoryId: summary.storedHistoryId || undefined,
             cardRowRevision: summary.cardRowRevision, phase: summary.phase || it.phase,
             headline: headline || it.headline, fullHeadline: summary.fullHeadline || headline || it.fullHeadline,
-            body: summary.body || '', fullBody: summary.fullBody || summary.body || it.fullBody || '',
+            body: summary.body || '', fullBody: (whole ? summary.fullBody : summary.fullBody || summary.body || it.fullBody) || '',
             ...timelineReadFields(summary, it),
             evidenceRef: summary.evidenceRef || it.evidenceRef || null,
             // A call's failure frame replaces its receipt start: the row is content again once it reports an error.
@@ -1141,7 +1180,8 @@ export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKe
         record.items[existingIdx].ts = ts || record.items[existingIdx].ts;
         timelineUpdate = 'duplicate-skip';
     } else {
-        const lineKey = `line-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+        // A card has just one tool disclosure. Keep its key even if a cancelled read removes the row between visits.
+        const lineKey = syntheticKey === toolFoldKey(record) ? syntheticKey : `line-${Date.now()}-${Math.random().toString(16).slice(2)}`;
         record.items.push({
             replyAddress: summary.replyAddress, replyRole: summary.replyRole,
             replyAuthorLabel: summary.replyAuthorLabel, replyAuthorDefault: summary.replyAuthorDefault,
@@ -1162,12 +1202,80 @@ export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKe
 
 const toolFoldKey = record => `tools|${record.groupId}`;
 
-/** Live frames and host metrics upsert one folded tool row, keeping its first position and time through a burst. */
+/** A new attempt retires only the old aggregate, not the invocation history or its disclosure: the row says `view`, the
+ *  fold's projection, in place (its key, node and expansion stay). Only retireToolFoldRow takes the row away. */
+export function resetToolFoldRow(record, view) {
+    const row = record.items?.find(item => item.dedupeKey === toolFoldKey(record));
+    if (!row) return;
+    retiringRows.delete(row); placeholders.delete(row); finalRows.delete(row);
+    Object.assign(row, { headline: view.headline, fullHeadline: view.headline,
+        fullBody: view.fullBody, phase: view.phase, receipt: view.receipt });
+    record.paintTimeline?.(record);
+}
+
+// A retired estimate's slot survives the selecting pass and any ongoing catch-up read in its room, saying that read
+// (`placeholders`, retranslated with the card) until it settles. A final retirement waits for no read.
+const retiringRows = new WeakSet(), placeholders = new WeakSet(), finalRows = new WeakSet();
+const placeholderWords = () => {
+    const headline = tx('Tool calls');
+    return { headline, fullHeadline: headline, fullBody: tx('Loading saved history…') };
+};
+
+/** The new attempt has no evidence yet. While the room's history catch-up runs (a reconnect's, a return's to a room
+ *  left unheld), retire the estimate immediately but let history fill its existing slot, preserving the node, expansion
+ *  and focus in either arrival order. The room supplies that read's promise, which settles on paint, failure or
+ *  cancellation. An ordinary selection can fill the slot in its synchronous pass. If neither supplies evidence, retire
+ *  the row and update Notes in the viewport write. A proven zero (`view.displayCount` 0) has nothing a read could add:
+ *  it retires at once, saying no read, even when an earlier retirement is still waiting. A card its room has let go
+ *  (`record.alive`) only leaves its model: nothing is painted or focused for it. */
+export function retireToolFoldRow(record, view) {
+    const row = record.items?.find(item => item.dedupeKey === toolFoldKey(record));
+    const final = view?.displayCount === 0;
+    if (!row || retiringRows.has(row) && !(final && !finalRows.has(row))) return;
+    retiringRows.add(row);
+    if (final) { finalRows.add(row); placeholders.delete(row); }
+    else if (record.toolHistory?.()) {
+        placeholders.add(row);
+        Object.assign(row, placeholderWords(), { phase: 'result' });
+        record.paintTimeline?.(record);
+    }
+    const settle = () => {
+        if (!retiringRows.has(row)) return;
+        const pending = !finalRows.has(row) && record.toolHistory?.();
+        if (pending) { void pending.then(settle); return; }
+        retiringRows.delete(row); placeholders.delete(row); finalRows.delete(row);
+        const index = record.items.indexOf(row), el = record.timelineEl;
+        if (index < 0) return;
+        record.items.splice(index, 1);
+        // A released card has no paint left; an away room owes the timeline and Notes to its return (chat.js).
+        if (record.alive?.() === false || record.oweToolRetirement?.()) return;
+        const node = Array.from(el?.children || []).find(child => child.dataset?.liveLineKey === String(row.lineKey || ''));
+        const doc = el?.ownerDocument, active = doc?.activeElement;
+        const focused = node?.contains(active);
+        // A writer outside a frame (chat.js `write`).
+        (record.write || (write => write()))(() => { record.paintTimeline?.(record); record.paintNotes?.(); });
+        if (!focused || doc.hasFocus?.() === false || (doc.activeElement !== active && doc.activeElement !== doc.body)) return;
+        const room = record.toolFocusRoom?.();
+        if (record.toolFocusRoom && !room) return;
+        const episode = el.parentElement?.open ? el.parentElement.querySelector(':scope > summary') : null;
+        const target = episode || record.disclosureEl;
+        (target?.isConnected ? target : room)?.focus?.({ preventScroll: true });
+    };
+    queueMicrotask(settle);
+}
+
+/** Live frames and host metrics upsert one folded tool row, keeping its first position and time through a burst. The row
+ *  is its fold's whole projection (`whole`): a call that left the fold takes its name out of the row's body too. A view
+ *  with nothing to say (toolEvidenceView `visible`) draws no row and retires one, live, on replay and at the ending
+ *  alike; a call's own diagnostic is its caller's. */
 export function upsertToolFoldRow(record, view, ts, rawTs) {
+    if (view.visible === false) { retireToolFoldRow(record, view); return { timelineUpdate: 'none' }; }
     const syntheticKey = toolFoldKey(record);
-    const first = !record.items.some((item) => item.dedupeKey === syntheticKey);
+    const held = record.items.find((item) => item.dedupeKey === syntheticKey);
+    // Folded again before its retirement: the row lives on (retireToolFoldRow).
+    if (held) { retiringRows.delete(held); placeholders.delete(held); finalRows.delete(held); }
     return updateLiveTimelineItem(record, view, {
-        ts: first ? ts : '', rawTs, syntheticKey, headline: view.headline, inPlaceByKey: true,
+        ts: held ? '' : ts, rawTs, syntheticKey, headline: view.headline, inPlaceByKey: true, whole: true,
     });
 }
 

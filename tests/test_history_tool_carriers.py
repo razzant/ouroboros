@@ -113,6 +113,62 @@ def test_child_history_keeps_counted_wait_without_its_journal_row(tmp_path, publ
     assert [(seen["key"], seen["fact"], seen["status"]) for seen in carrier["tool_evidence"]["observations"]] == expected
 
 
+@pytest.mark.parametrize("witness, attempt, carrier_type", [
+    ("measured", "no-progress", "task_evidence"),
+    ("measured", "unnumbered", "task_evidence"),
+    ("measured", 1, "task_evidence"),
+    ("measured", 2, "progress"),
+    ("unavailable", 1, "progress"),
+    ("older-bundle", 1, "progress"),
+    ("legacy-zero", "no-progress", None),
+])
+def test_child_history_projects_only_measured_zero_on_its_own_attempt(tmp_path, witness, attempt, carrier_type):
+    from ouroboros.agent_task_pipeline import _store_task_result
+    from ouroboros.projects_registry import create_project
+    from ouroboros.task_results import load_task_result, write_task_result
+
+    room = create_project(tmp_path, "zero-room", name="Zero room")
+    lineage = {"chat_id": room["chat_id"], "project_id": room["id"], "parent_task_id": "parent",
+               "root_task_id": "parent", "delegation_role": "subagent"}
+    if witness in {"measured", "unavailable"}:
+        task = {"id": "child", "type": "task", "_attempt": 2, **lineage}
+        write_task_result(tmp_path, "child", "running", type="task", _attempt=2, **lineage)
+        _store_task_result(SimpleNamespace(drive_root=tmp_path), task, "Only words.", {"rounds": 1},
+                           {"tool_calls": [], "loop_evidence_unavailable": witness == "unavailable"})
+        stored = load_task_result(tmp_path, "child")["completion_observations"]["tool_metrics"]
+        assert stored["task_attempt"] == 2 and stored["tool_calls"] == (None if witness == "unavailable" else 0)
+    else:
+        observations = {"tool_metrics": {"task_attempt": 1, "tool_calls": 0, "tool_errors": 0,
+                                         "routing_tool_calls": 0, "completion_tool_calls": 0}}
+        write_task_result(tmp_path, "child", "completed", task_attempt=2, tool_calls=0, **lineage,
+                          **({"completion_observations": observations} if witness == "older-bundle" else {}))
+    # Read after result storage but before its own task_summary (or with that summary outside this page).
+    _write(tmp_path / "logs/chat.jsonl", [{"task_id": "child", "direction": "out", "text": "Only words.",
+                                           "ts": "2026-10-04T09:01:00Z", **lineage}])
+    if attempt != "no-progress":
+        _write(tmp_path / "logs/progress.jsonl", [{"task_id": "child", "ts": TS, "content": "Thinking",
+                                                   **lineage, **({"task_attempt": attempt} if type(attempt) is int else {})}])
+    rows = [row for row in _room_read(tmp_path, room["chat_id"])["messages"] if row["task_id"] == "child"]
+    metrics = {"tool_calls", "tool_errors", "routing_tool_calls", "completion_tool_calls"}
+    assert all(not metrics & row.keys() for row in rows if row["text"] == "Only words.")
+    carriers = [row for row in rows if "tool_evidence" in row]
+    if carrier_type is None:
+        assert carriers == []
+        return
+    [carrier] = carriers
+    if carrier_type == "progress":
+        assert carrier["is_progress"] and carrier["task_attempt"] == attempt
+    else:
+        assert carrier["system_type"] == carrier_type and "history_id" not in carrier
+        assert all(not metrics & row.keys() for row in rows if row.get("is_progress"))
+    if witness == "measured":
+        assert carrier["task_attempt"] == 2 and carrier["task_terminal_status"] == "completed"
+        assert {key: carrier[key] for key in metrics} == dict.fromkeys(metrics, 0)
+        assert carrier["tool_evidence"]["observations"] == []
+    else:
+        assert not metrics & carrier.keys()
+
+
 def test_speechless_current_root_is_addressed_without_importing_other_rooms(tmp_path, monkeypatch):
     from ouroboros.projects_registry import create_project
 

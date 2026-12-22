@@ -1,6 +1,7 @@
 """Replaceable-client envelopes beside ``contracts.py``.
 
-These TypedDicts describe the generation's interface (``StateResponse.served_ui``), read-only setup
+These TypedDicts describe the generation's interface (``StateResponse.served_ui``) and its public
+configuration (``GET /api/ui/config``), read-only setup
 (``GET /api/onboarding/bootstrap`` mirrors ``settings_setup_contract``), the settings writers' durable-outcome refusal, the
 auth gate's JSON login, the derived ABI document ``GET /api/contract`` publishes, and the
 bodies of the everyday journey routes (projects, files, places, owner controls, schedules) whose
@@ -36,6 +37,15 @@ class ServedUiState(TypedDict):
     error: NotRequired[str]
     # Builtin only: first 8 characters of the commit its files come from, "" when unknown; absent on older cores.
     revision: NotRequired[str]
+
+
+class UiPublicConfigResponse(TypedDict):
+    """``GET /api/ui/config``: a JSON object of strings with no defined keys, ``dict[str, str]``, ``{}`` when
+    nothing is set. Each key is the name of an ``OUROBOROS_UI_PUBLIC_<NAME>`` launch variable after that exact
+    prefix, removed once; its case is the host's (POSIX keeps it, on Windows names arrive upper-cased) and the
+    bare prefix names nothing. Each value is the variable's string as given, empty included. The core reads them
+    once per server generation, whatever ``OUROBOROS_UI_DIR`` selects, and every user of the interface reads them.
+    The core does not filter or redact these public values, so operators must never publish a secret this way."""
 
 
 class SetupStep(TypedDict):
@@ -1129,7 +1139,7 @@ from ouroboros.gateway import contracts as _contracts  # noqa: E402
 from ouroboros.gateway.contracts import ProjectEntry  # noqa: E402
 
 __all__ = [
-    "ServedUiState",
+    "ServedUiState", "UiPublicConfigResponse",
     "SetupStep", "SetupProviderField", "SetupProviderProfile", "SetupModelSlot", "SetupModeChoice",
     "SetupLocalRoutingMode", "SetupBudgetField", "SetupSubscriptionField", "SetupContract",
     "SetupLocalPreset", "RetainedTier", "SetupInitialState", "SetupConsciousnessOffer", "SetupBootstrap", "OnboardingBootstrapResponse",

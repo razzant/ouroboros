@@ -7,8 +7,11 @@
 
 import { syncResultFilesItem } from './result_files.js';
 import { syncReviewGateItem } from './review_gate_card.js';
-import { cardMetaKeys, closingWords, isReplayEvidenceRow, noteToolHostMetrics, positiveTaskTerminalFact, readCandidateRemainder, renderLiveCardMeta, TERMINAL_SUBAGENT_EVENTS, toolEvidenceIncomplete, toolEvidenceView } from './chat_activity.js';
+import { cardMetaKeys, closingWords, isReplayEvidenceRow, positiveTaskTerminalFact, readCandidateRemainder, renderLiveCardMeta,
+    TERMINAL_SUBAGENT_EVENTS, TERMINAL_TASK_STATUSES } from './chat_activity.js';
 import { anchorCard, referencesTaskOnly } from './chat_row_placement.js';
+import { resetToolFoldRow, retireToolFoldRow } from './chat_render_batch.js';
+import { noteToolAttempt, noteToolCount, noteToolGap, noteToolHostMetrics, noteZeroBased, toolEvidenceIncomplete, toolEvidenceView } from './tool_evidence.js';
 import { childCauseFacts, childFailureText, childLineCause, isTerminalTaskDetail, taskCancelPending, taskDoneIsTerminal, taskTerminalPhase } from './log_events.js';
 import { selectedRoute } from './harness_presentation.js';
 import { isoMicros, plainCauseText } from './utils.js';
@@ -16,7 +19,7 @@ import { READ_EPOCH, syncContinueAction } from './task_continue.js';
 import { noteOrigin } from './task_origin.js';
 import { addsOnlyRetry, attestedOutcome, bindStandardRetry, noteStandardRetry, saysStandardRetry } from './standard_retry.js';
 import { measure } from './layout_batch.js';
-import { captureLiveCardPhaseState, observeChildStart, restoreLiveCardPhaseState, setLiveCardPhase } from './task_phase_chip.js';
+import { captureLiveCardPhaseState, observeChildStart, restoreLiveCardPhaseState, setLiveCardPhase, updateLiveCardCount } from './task_phase_chip.js';
 import { apiFetch, fetchTaskDetailStrict, withinRequestLifetime } from './api_client.js';
 import { tr } from './i18n.js';
 
@@ -439,9 +442,55 @@ export function attemptOf(row) {
         .find(attempt => Number.isSafeInteger(attempt) && attempt >= 0);
 }
 
+// The known minimum's mark changed: the folded row and the count the card's line reads say it at once, alike. A row
+// left with nothing to say (a proven zero, toolEvidenceView `visible`) retires through the selection's seam. `view` is
+// the fold's projection when its caller has just computed it.
+function sayToolCount(record, view = record.toolFold && toolEvidenceView(record.toolFold)) {
+    if (!record.toolFold) return;
+    noteToolCount(record, view);
+    if (view.visible) resetToolFoldRow(record, view); else retireToolFoldRow(record, view);
+}
+
+// What the card shows of its count: the folded row, or without one the line's count, which can be its one attempt's
+// explicit zero (`attemptMetrics`) that a retry learned now leaves unproven (chat_activity.js renderLiveCardMeta).
+const showsToolCount = record => Boolean(record.toolFold) || record.toolCalls != null || record.attemptMetrics?.toolCalls != null;
+const sameToolView = (a, b) => ['headline', 'fullBody', 'phase', 'visible', 'displayCount'].every(key => a[key] === b[key]);
+
+const followsRun = (record, attempt) => attempt > (record.zeroBased ? 0 : 1);
+/** The lane on an addressed task row may arrive after its count: a host-stamped direct or Presence turn begins at
+ *  attempt 0, so an attempt already counted can turn out to be a retry, and a later stamp can name a newer attempt
+ *  than any the count was told of. Repaint both projections without selecting an attempt. Returns whether a shown
+ *  projection changed; a lane and attempt already known return at once, and one that finds no count on the card or
+ *  leaves its row as it was writes nothing. */
+export function noteCardLane(record, attempt, order) {
+    const ordinal = Number.isSafeInteger(attempt) && attempt >= 0 ? attempt : undefined;
+    if (record.isSubagent || record.zeroBased && !(ordinal > (record.toolsAttempt ?? -1))) return false;
+    const before = record.toolFold && toolEvidenceView(record.toolFold);
+    const learned = noteZeroBased(record, ordinal, order);
+    if (!(noteToolAttempt(record, ordinal, { order }) || learned) || !showsToolCount(record)) return false;
+    const view = record.toolFold && toolEvidenceView(record.toolFold);
+    if (before && sameToolView(before, view)) return false;
+    (record.write || (write => write()))(() => { sayToolCount(record, view); record.paintMeta?.(); });
+    return true;
+}
+
+/** The room may have missed this card's frames (tool_evidence.js noteToolGap): a count it shows becomes a known minimum
+ *  on both faces until fresh proof, in the same row. A portal says its census's count; a finished card's count stands. */
+export function noteCardGap(record, order) {
+    if (record.finished || portalCard(record)) return false;
+    const shown = showsToolCount(record), before = shown && toolEvidenceView(record.toolFold);
+    noteToolGap(record, shown, order);
+    const view = shown && toolEvidenceView(record.toolFold);
+    if (!shown || sameToolView(before, view)) return false;
+    (record.write || (write => write()))(() => { sayToolCount(record, view); record.paintMeta?.(); });
+    return true;
+}
+
 // A numbered ending/metric owns only its presentation. The task's anchor, money, history and review receipts
 // survive a new physical attempt of the same task. An unnumbered carrier cannot assert a metric for it.
-export function selectCardAttempt(record, attempt) {
+// `order` is the history read that carried the selection (api_client.js `readOrder`); a read sampled before a
+// switch adds its facts but no longer proves coverage (tool_evidence.js noteToolHostMetrics).
+export function selectCardAttempt(record, attempt, order) {
     if (attempt == null || (record.cardAttempt != null && attempt <= record.cardAttempt)) return;
     if (record.cardAttempt != null) {
         record.modelExecution = null;  // the previous attempt's receipt
@@ -453,13 +502,28 @@ export function selectCardAttempt(record, attempt) {
         }
     }
     if (record.causeHeld || ownsOutgoingLine(record)) record.collapsedActivity = '';
-    // Keep observed invocations, not the previous attempt's scalar estimates, as the running count.
-    if (record.toolFold) record.toolFold.host = null;
+    // Keep observed invocations, not the previous attempt's scalar estimates, as the running count. A later attempt is a
+    // retry even as the first one a card selects (its earlier attempt never shown here). An attempt the count was
+    // already told of (its own calls can come before its start) moves no boundary: a read that proved the count since
+    // still does, and the calls an earlier attempt numbered rested when it was told (tool_evidence.js noteToolRetry).
+    const switched = record.cardAttempt != null, retrying = switched || followsRun(record, attempt);
+    const told = noteToolAttempt(record, attempt, { order, switched });
+    const prior = record.toolFold?.host;
+    if (prior) record.toolFold.host = null;
     const observed = record.toolFold?.calls.size || record.toolFold?.legacy?.calls;
-    const journal = observed ? toolEvidenceView(record.toolFold) : null;
+    const journal = observed || toolEvidenceIncomplete(record.toolFold?.coverage) ? toolEvidenceView(record.toolFold) : null;
+    if (prior || (switched && record.toolFold)) {
+        // Only an estimate left: the row waits for this reconciliation, which may fold the new attempt's calls into it.
+        // A journal with nothing to say (only calls proven not started) keeps its fold and retires the row; each such
+        // call's own diagnostic stays.
+        if (!journal) { record.toolFold = null; retireToolFoldRow(record); }
+        else if (journal.visible) resetToolFoldRow(record, journal); else retireToolFoldRow(record, journal);
+        updateLiveCardCount(record);
+    } else if (retrying || told) sayToolCount(record);  // a first selection of a later attempt: the calls seen so far are a minimum
     bindStandardRetry(record, attempt);  // a repeat said before any attempt was known belongs to the first one selected
     Object.assign(record, { cardAttempt: attempt, attemptMetrics: {}, rounds: null, roundsRecorded: false, durationSec: null,
-        toolCalls: record.portalActivity?.tool_calls ?? journal?.calls ?? null, toolErrors: journal?.errors ?? null,
+        toolCalls: record.portalActivity?.tool_calls ?? (observed ? journal.displayCount : null), toolErrors: journal?.errors ?? null,
+        toolCallsAtLeast: observed && journal.atLeast ? journal.calls : null,
         quietEffective: false, causeHeld: false, materialCauseHeld: undefined, mainMessageSent: false, wakeSummary: '', wakeLine: '', collapsedActivityLead: '' });
 }
 
@@ -467,9 +531,14 @@ export function selectCardAttempt(record, attempt) {
  *  names one (work_status.js). What it already holds is that attempt's own — an observed journal, a held cause, its
  *  outgoing line — so it adopts the number and starts an attempt-local metric slot without clearing what it observed.
  *  A repeat said before any attempt was known binds to this one, as to the first one selected. */
-export function adoptCardAttempt(record, attempt) {
+export function adoptCardAttempt(record, attempt, order) {
     if (!record || record.cardAttempt != null || !Number.isSafeInteger(attempt) || attempt < 0) return false;
     bindStandardRetry(record, attempt);
+    // A later attempt is a retry learned by the body that named it (`order`: its read's dispatch, so a cached census
+    // adopted by a later card leaves a full read sent after that census proving): a whole read sampled before it no
+    // longer proves the count, unless the count was already told of this attempt, and a call an earlier attempt
+    // numbered rests (noteToolRetry).
+    if (noteToolAttempt(record, attempt, { order }) || followsRun(record, attempt)) sayToolCount(record);
     record.cardAttempt = attempt;
     record.attemptMetrics = {};
     return true;
@@ -577,26 +646,43 @@ function noteChildStartAttempt(card, attempt) {
     card.paintMeta?.();
 }
 
-export function applyCardEnding(record, stamp) {
-    selectCardAttempt(record, stamp.attempt);
+export function applyCardEnding(record, stamp, order) {
+    if (stamp.directChat) noteCardLane(record, stamp.attempt, order);
+    selectCardAttempt(record, stamp.attempt, order);
     record.replayedEnding = stamp;
 }
 
 const knownCount = value => Number.isInteger(value) && value >= 0 ? value : null;
-export function cardMetricFacts(row) {
+// A read's scope alone qualifies only a count it can settle: a card's fold, its retry or a gap still to prove.
+export const scopeQualifies = (record, facts) => Boolean(facts?.evidence?.coverage
+    && (record?.toolFold || record?.toolsRetried || record?.toolsGap));
+// `readOrder`: the history read carrying `row`, if any; a live frame has none.
+export function cardMetricFacts(row, readOrder) {
     const { tool_evidence: evidence } = row;
     const duration = row.duration_sec != null ? Number(row.duration_sec) : NaN;
     const rounds = knownCount(row.rounds);
     const [calls, errors, routing, completion] = ['tool_calls', 'tool_errors', 'routing_tool_calls', 'completion_tool_calls']
         .map(key => knownCount(row[key]));
     const journal = Boolean(evidence?.observations?.length || evidence?.legacy?.calls || toolEvidenceIncomplete(evidence?.coverage));
-    if (journal || rounds !== null || calls !== null || errors > 0 || Number.isFinite(duration)) {
+    const hasMetrics = journal || rounds !== null || calls !== null || errors > 0 || Number.isFinite(duration);
+    if (hasMetrics || row._is_direct_chat === true || evidence?.coverage) {
         // `waits`: which of the counted errors were waits, by invocation (task_tool_metrics); [] means none, absent means unspecified.
         const waits = Array.isArray(row.wait_ended_invocation_ids) ? row.wait_ended_invocation_ids : undefined;
-        return { evidence, journal, duration, rounds, calls, errors, routing, completion, counts: row.tool_call_counts, waits };
+        return { evidence, journal, hasMetrics, duration, rounds, calls, errors, routing, completion, counts: row.tool_call_counts, waits,
+            ...(Number.isFinite(readOrder) ? { readOrder } : {}) };
     }
     return null;
 }
+
+// The result's completed_tool_metrics travel on the same-attempt history carrier, which can predate the final bubble
+// (gateway/history.py 454–466, 599–611). Progress rows do not copy tool metric fields; the four numeric counts are the
+// completed bundle (post_task_synthesis.py). Outcome on its own is only a lifecycle stamp, and a legacy unnumbered
+// total can be a task-wide maximum. Neither can make a running estimate (including zero) the attempt's final total.
+const terminalCarrier = (row, facts, attempt) => Number.isFinite(facts.readOrder) && Boolean(facts.evidence)
+    && (row.is_progress || row.system_type === 'task_evidence') && Number.isSafeInteger(attempt)
+    && [facts.calls, facts.errors, facts.routing, facts.completion].every(Number.isInteger)
+    && TERMINAL_TASK_STATUSES.has(row.task_terminal_status) && row.outcome_final !== false
+    && !['finalizing', 'unfinished'].includes(row.task_phase);
 
 /** Fold an addressed scalar only into its attempt. Invocation evidence is the task's whole journal. */
 export function foldCardMetrics(record, row, facts, selectedAttempt, recorded = false) {
@@ -608,17 +694,27 @@ export function foldCardMetrics(record, row, facts, selectedAttempt, recorded = 
     // invocation evidence still folds below — the journal is the task's, not one attempt's. The open
     // attempt's own live carriers (progress, evidence, narration) keep folding exactly as before.
     const frozenEnding = row.task_phase === 'unfinished' && row.system_type === 'task_summary';
-    selectCardAttempt(record, selectedAttempt ?? (frozenEnding ? null : attempt));
+    if (row._is_direct_chat === true) noteCardLane(record, attempt, facts.readOrder);
+    if (facts.hasMetrics) selectCardAttempt(record, selectedAttempt ?? (frozenEnding ? null : attempt), facts.readOrder);
     if (row.system_type === 'task_evidence') noteOrigin(record, row);
     const ownAttempt = attempt === record.cardAttempt;
+    // Every numbered row tells the count its attempt (tool_evidence.js noteToolAttempt): an older attempt's row after a
+    // later one, or a later attempt's before its selection, shows the journal spans attempts, and the count says so at once.
+    if (facts.hasMetrics && noteToolAttempt(record, attempt, { order: facts.readOrder }) && showsToolCount(record)) {
+        sayToolCount(record);
+        record.paintMeta?.();
+    }
     const owned = !frozenEnding && ownAttempt;
     // A `task_summary` row and the host's selected ending (`recorded`) state what an attempt recorded — a
     // measured zero included; any other carrier that states a count is the worker's own end-of-attempt
     // figure. Either may arrive first: the recorded count replaces the fold, and an estimate never raises
     // a count its attempt has already recorded. A frozen ending of the card's own attempt still states
     // that attempt's count; of another attempt it states nothing here.
-    const stated = ownAttempt && (recorded || row.system_type === 'task_summary');
-    if (!owned && !stated && !facts.journal) return null;
+    const stated = ownAttempt && (recorded || row.system_type === 'task_summary' || terminalCarrier(row, facts, attempt));
+    // A retry's first whole read can prove an explicit zero even when no row preceded it. Keep its scope whether
+    // it arrives before, with or after the zero. A scope alone is not a count and does not mint a Notes row.
+    const coverageOnly = scopeQualifies(record, facts);
+    if (!coverageOnly && (!facts.hasMetrics || !owned && !stated && !facts.journal)) return null;
     const { rounds, duration, calls, errors } = facts;
     if (rounds !== null) {
         if (stated) { record.rounds = rounds; record.roundsRecorded = true; }
@@ -630,13 +726,25 @@ export function foldCardMetrics(record, row, facts, selectedAttempt, recorded = 
         if (calls !== null) counts.toolCalls = Math.max(counts.toolCalls ?? 0, calls);
         if (errors !== null) counts.toolErrors = errors;
     }
-    const summary = facts.journal || (owned && (calls > 0 || errors > 0))
-        ? noteToolHostMetrics(record, owned ? facts : { evidence: facts.evidence }) : null;
+    const showRow = facts.journal || owned && (calls > 0 || errors > 0);
+    // An explicit zero of the card's own attempt folds whenever its count is qualified (a read's scope, a gap to pay),
+    // so a gap it pays shows that zero in Details as soon as it is proven, in either arrival order (tool_evidence.js).
+    const summary = showRow || coverageOnly || owned && calls === 0 && (record.toolFold?.coverage || record.toolsGap)
+        ? noteToolHostMetrics(record, owned ? { ...facts, stated, owned: Number.isSafeInteger(attempt) }
+            : { evidence: facts.evidence, readOrder: facts.readOrder }) : null;
     if (summary) {
-        if (summary.calls > 0 || record.toolCalls != null || record.toolFold.calls.size) record.toolCalls = summary.calls;
+        // A zero the fold proves is the count Details and Supervision say; the row has nothing left to say. An unproven
+        // one (displayCount null) leaves the count unsaid.
+        if (summary.calls > 0 || record.toolCalls != null || record.toolFold.calls.size
+            || summary.displayCount === 0 && record.attemptMetrics?.toolCalls === 0) {
+            noteToolCount(record, summary);
+        }
         record.toolErrors = summary.errors;
+        if (!summary.visible) retireToolFoldRow(record, summary);
+        else if (!showRow) resetToolFoldRow(record, summary);
     }
-    return { owned, summary };
+    // Journal evidence goes on to its diagnostics even when the aggregate draws no row (an interrupted call never started).
+    return { owned, summary: showRow ? summary : null };
 }
 
 /** A known attempt comes first. Two lifecycles within it are two endings, and the later statement is the task's
@@ -678,6 +786,7 @@ function endingStamp(detail, current, frozen, matchesPhase = true) {
     const rank = current && (hasOutcomeDetails(current) || current.outcome_phase) ? 5
         : published ? (facts && matchesPhase ? 4 : 3) : facts ? 2 : detail.outcome_phase ? 1 : 0;
     return { rank, attempt: attemptOf(detail), lifecycle: lifecycleOf(detail),
+        ...(detail._is_direct_chat === true ? { directChat: true } : {}),
         time: isoMicros(current?.revision || (detail.type === 'task_done' && detail.revision) || detail.ts || detail.timestamp) };
 }
 
@@ -715,6 +824,7 @@ export function acceptLiveFrame(row, replayActive, getCard, noteWords) {
         const advances = ended == null ? card.cardAttempt == null || attempt > card.cardAttempt : attempt > ended;
         if (card.finished && !advances) return false;  // a live numbered start may reopen an unnumbered ending
         if (card.cardAttempt == null && attempt > 1) card.controlEpisode = {};
+        if (row._is_direct_chat === true || row.direct_chat === true) noteCardLane(card, attempt);
         selectCardAttempt(card, attempt);
         if (card.finished) {
             Object.assign(card, { finished: false, finalizingHold: false, observedOutcome: '', historicalTerminal: null });

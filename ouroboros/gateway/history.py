@@ -439,7 +439,10 @@ def _annotate_terminal_task_truth(
             # A progress row may outlive the terminal notice. Never lend a numbered count
             # to an unnumbered or older row: put it beside that row, on its own attempt.
             current = recorded_attempt(result)
-            needs_attempt = known_calls and metrics and current is not None and recorded_attempt(carriers.get(task_id, {})) != current
+            measured_calls = metrics.get("tool_calls")
+            measured_zero = type(measured_calls) is int and measured_calls == 0
+            needs_attempt = ((known_calls or measured_zero) and metrics and current is not None
+                             and recorded_attempt(carriers.get(task_id, {})) != current)
             has_evidence = evidence.get("observations") or evidence.get("legacy", {}).get("calls") or incomplete
             anchored_here = (evidence_anchors or {}).get(task_id) or task_id in letter_only_tasks
             if needs_attempt or (task_id not in carriers and (has_evidence or anchored_here)):

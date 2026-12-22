@@ -13,7 +13,9 @@ from ouroboros.route_health import connection_revision_key
 from ouroboros.serving_preferences import (
     record_observed_refusal, resolve_standing_layers_for_dispatch, save_serving_preference, set_work_route_choice,
 )
-from tests._safety_fixtures import settings_install
+from tests._safety_fixtures import settings_install as install_fixture
+
+settings_install = install_fixture
 
 _NEW = "fixture/new-video-99"
 _MODEL = f"openrouter::{_NEW}"
