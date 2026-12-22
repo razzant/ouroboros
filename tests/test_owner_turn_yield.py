@@ -845,16 +845,18 @@ def test_ollama_settlement_does_not_teach_a_pre_wait_manifest(install_http, monk
         assert density_source == "cold_conservative"
 
 
-@pytest.mark.parametrize("server", ["native Ollama", "llama.cpp"])
+@pytest.mark.parametrize("server", ["native Ollama", "llama.cpp", "new llama.cpp alias"])
 def test_the_settings_test_of_an_own_server_is_the_owners_own_action_and_a_background_holder_gives_way(
         install_http, monkeypatch, tmp_path, server):
     """Review r6 (В1): the owner pressed Test on their own server (``llm_probe.probe_provider_readiness``: native
     Ollama, or ``_send_probe`` on a compatible server that stated itself a local engine) while a background call holds
     the engine's one slot. The Test is their own action, as the built-in model's is (``model_concurrency.
     owner_action_calls``): its slot is ranked as theirs, the background holder is cut and lets go, and the Test answers
-    without waiting for it. No cut is armed for the Test itself."""
+    without waiting for it. A new alias with no saved check still recognizes the same engine and waits behind
+    a non-yielding holder. No cut is armed for the Test itself."""
     from ouroboros import config, llm_attempt, llm_ollama_guard, llm_routing
     from ouroboros.llm import LLMClient
+    from ouroboros.provider_models import CONNECTIONS_KEY
     from ouroboros.utils import atomic_write_json
     from tests._ollama import LlamaCppHTTP
 
@@ -887,6 +889,15 @@ def test_the_settings_test_of_an_own_server_is_the_owners_own_action_and_a_backg
         llm_ollama_guard.note_check(route, "llama.cpp")  # what an earlier send's own check identified there
     assert mc.stated_local_engine(route)
 
+    test_model = model
+    new_alias = server == "new llama.cpp alias"
+    if new_alias:
+        test_model = "openai-compatible@fresh::mock-model"
+        settings[CONNECTIONS_KEY] = [{"kind": "openai-compatible", "name": "fresh", "base_url": TARGET["base_url"],
+                                      "api_key": "test-only"}]
+        draft = llm_routing.resolve_target(test_model, settings=settings)
+        assert not mc.stated_local_engine(draft)
+
     class Cut:  # ``net_transport.SendCut`` as the queue sees it
         def __init__(self):
             self.done = threading.Event()
@@ -897,7 +908,7 @@ def test_the_settings_test_of_an_own_server_is_the_owners_own_action_and_a_backg
     cut, holding = Cut(), threading.Event()
 
     def background():  # a background generation on the server the Test reaches, its send cuttable
-        with mc.model_call_slot(model, False, route=route, cut=cut):
+        with mc.model_call_slot(model, False, route=route, cut=None if new_alias else cut):
             holding.set()
             cut.done.wait(10)  # it ends once its connection is shut
 
@@ -905,9 +916,20 @@ def test_the_settings_test_of_an_own_server_is_the_owners_own_action_and_a_backg
     holder.start()
     try:
         assert holding.wait(30)
-        result = LLMClient().probe_provider_readiness(model, settings=settings, timeout=5.0)
+        result = LLMClient().probe_provider_readiness(test_model, settings=settings, timeout=1.5 if new_alias else 5.0)
+        if new_alias:
+            assert not result["ok"] and "The request was not sent" in result["error"], result
+            assert not ordinals and not list((tmp_path / "state" / "model_concurrency").glob("*/*.ticket"))
+            assert not mc.stated_local_engine(draft), "Test persisted an observation on the unused connection"
     finally:
+        if new_alias:
+            cut.done.set()  # release the non-yielding holder even if the test fails
         holder.join(30)
+    if new_alias:
+        result = LLMClient().probe_provider_readiness(test_model, settings=settings, timeout=5.0)
+        assert result["ok"] and len(ordinals) == 1, result
+        assert not mc.stated_local_engine(draft)
+        return
     assert result["ok"] is True, result
     assert cut.done.is_set(), "the background generation did not give way to the Test"
     assert ordinals and all(ordinal < mc._BACKGROUND for ordinal in ordinals)  # the Test's slot: the owner's own

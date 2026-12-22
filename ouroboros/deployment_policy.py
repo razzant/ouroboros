@@ -734,7 +734,7 @@ def _checker_reads(policy: DeploymentPolicy, served: tuple) -> list:
     for model, local, _account in policy.checker.routes():
         if not local:
             try:
-                resolve_target(model, reads)
+                resolve_target(model, reads, include_queue_aliases=False)
             except (ConnectionUnavailable, ValueError):
                 pass  # what it read before refusing still decides its target
     return sorted(reads.names - {CONNECTIONS_KEY})
@@ -764,7 +764,7 @@ def _checker_targets(policy: DeploymentPolicy, served: tuple) -> str:
     targets: list = []
     for model, local, _account in policy.checker.routes():
         try:
-            target = _local_binding(effective) if local else resolve_target(model, projection)
+            target = _local_binding(effective) if local else resolve_target(model, projection, include_queue_aliases=False)
             targets.append({key: value for key, value in target.items() if key != "capability_route"})
         except (ConnectionUnavailable, ValueError) as exc:
             targets.append(["unavailable", type(exc).__name__, str(exc)])

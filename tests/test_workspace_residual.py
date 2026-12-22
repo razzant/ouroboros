@@ -36,7 +36,7 @@ from ouroboros import (
 )
 from ouroboros.store import open_store
 from ouroboros.task_results import load_task_result
-from tests._store_shared import seed_result
+from tests._store_shared import remove_store_tree, seed_result
 from tests.test_storage_free import _init_repo
 
 
@@ -211,8 +211,6 @@ def test_a_carried_drive_leaves_with_its_folder_its_try_or_its_eligibility(tmp_p
     meets a busy publisher: the outcome does not matter) is carried no longer; one the pass again cannot try is.
     A generation that closes inside a carried drive's settlement leaves it its place only while its adoption was not
     begun: a begun one was tried, whatever cut it off. The drives behind it stay carried either way."""
-    import shutil
-
     monkeypatch.setattr(drive_pruning, "_ADOPT_PER_PASS_LIMIT", 0)  # the first pass can try no adoption
     canonical = tmp_path / "data"
     canonical.mkdir()
@@ -231,7 +229,7 @@ def test_a_carried_drive_leaves_with_its_folder_its_try_or_its_eligibility(tmp_p
     first = one_pass("")
     assert rest["untried_adoptions"] == names[:4] and first["cursor"] == names[3], "four attempts, four names: one budget"
     gone, at_work, young, tried = names[:4]
-    shutil.rmtree(canonical / "task_drives" / gone)
+    remove_store_tree(canonical / "task_drives" / gone)
     seed_result(canonical, at_work, {"id": at_work, "task_id": at_work, "status": "running"})
     seed_result(canonical, young, {"id": young, "task_id": young, "status": "completed", "result": "",
                                    "ts": "2099-01-01T00:00:00+00:00"})
@@ -1039,7 +1037,6 @@ def test_sweep_refuses_foreign_locked_worktree_captures_detached_merge_bundle_an
 
 def test_settings_value_capture_hostile_git_seat_commits_and_thread_turn_release(tmp_path, monkeypatch):
     """Settings values captured as is, hostile git config immunity, seat commit capture, and thread-turn release."""
-    import hashlib
     from ouroboros import review_checking, secret_masking, task_source_store as tss, workspace_residual as wr
 
     data, repo = tmp_path / "data", tmp_path / "repo"
@@ -1080,8 +1077,8 @@ def test_settings_value_capture_hostile_git_seat_commits_and_thread_turn_release
     atomic_write_json(home / "checking.json", {"source": {"kind": "git_tree", "parent": base_sha}, "operation_id": op_id})
     rel_safe = wr.prepare_review_seat_release(data, "t-seat-v", area, home)
     assert rel_safe["ok"] is True and not pwned.exists()
-    tag = hashlib.sha256(f"seat:{home.name}:{area}".encode("utf-8", "replace")).hexdigest()[:12]
-    assert b"reviewer commit" in (tss.get_source_bytes(data, "t-seat-v", f"workspace_residual/seat-{tag}/commits.patch") or b"")
+    patch = rel_safe["receipt"]["residual_capture"]["manifest"].replace("manifest.json", "commits.patch")
+    assert b"reviewer commit" in (tss.get_source_bytes(data, "t-seat-v", patch) or b"")
 
     # 3. A real 2-turn thread replacement releases the receipted previous turn, its ignored outputs listed in the receipt.
     # Case A: Real 2-turn thread_seat_area with a non-cache ignored file -> the receipted turn is released, the file disclosed.
@@ -1504,20 +1501,24 @@ def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path
         release_ev.set()
         holder.join(timeout=2.0)
 
-    # 5. Seat capture_id yields distinct source tags per generation; an invalid capture_id refuses.
+    # 5. A seat's only save has one address per copy made (its marker's created_at), whatever generation its receipt
+    #    takes: a retry reuses its rows, a copy made again gets its own. An invalid capture_id refuses.
     wt_seat = tmp_path / "wt_seat_cap"
     _git(parent_repo, "worktree", "add", "-b", "seat-cap-br", str(wt_seat), base_sha)
     (wt_seat / "review.txt").write_text("rev1\n", encoding="utf-8")
     seat_tip = _git(wt_seat, "rev-parse", "HEAD")
     seat_h = tmp_path / "seat_cap_home"
     seat_h.mkdir()
-    (seat_h / "checking.json").write_text(json.dumps({"capture_id": "11111111111111111111111111111111", "source": {"kind": "git_tree", "parent": base_sha, "tree": seat_tip}}), encoding="utf-8")
+    seat_marker = {"source": {"kind": "git_tree", "parent": base_sha, "tree": seat_tip}, "created_at": "2026-12-01T00:00:00+00:00"}
+    (seat_h / "checking.json").write_text(json.dumps({**seat_marker, "capture_id": "1" * 32}), encoding="utf-8")
     res1 = wr.prepare_review_seat_release(data, "t-seat-capid", wt_seat, seat_h)
+    same = wr.prepare_review_seat_release(data, "t-seat-capid", wt_seat, seat_h)
     (wt_seat / "review.txt").write_text("rev2\n", encoding="utf-8")
-    (seat_h / "checking.json").write_text(json.dumps({"capture_id": "22222222222222222222222222222222", "source": {"kind": "git_tree", "parent": base_sha, "tree": seat_tip}}), encoding="utf-8")
+    (seat_h / "checking.json").write_text(json.dumps({**seat_marker, "created_at": "2026-12-02T00:00:00+00:00"}), encoding="utf-8")
     res2 = wr.prepare_review_seat_release(data, "t-seat-capid", wt_seat, seat_h)
-    assert res1["ok"] is True and res2["ok"] is True
-    assert res1["receipt"]["residual_capture"]["manifest"] != res2["receipt"]["residual_capture"]["manifest"]
+    assert res1["ok"] is True and same["ok"] is True and res2["ok"] is True
+    saves, receipts = [[res["receipt"][key] for res in (res1, same, res2)] for key in ("residual_capture", "evidence_dir")]
+    assert saves[0]["manifest"] == saves[1]["manifest"] != saves[2]["manifest"] and len(set(receipts)) == 3
 
     (seat_h / "checking.json").write_text(json.dumps({"capture_id": "not-a-capture-id"}), encoding="utf-8")
     assert wr.prepare_review_seat_release(data, "t-seat-capid", wt_seat, seat_h)["ok"] is False

@@ -104,6 +104,59 @@ def test_provider_test_preserves_the_openrouter_binding_on_wire(install, monkeyp
     assert install.read_bytes() == before
 
 
+@pytest.mark.parametrize("hold_named_connection", [False, True])
+def test_provider_test_bounds_its_slot_wait_then_sends_once(install, monkeypatch, tmp_path, hold_named_connection):
+    import time
+
+    from ouroboros import model_concurrency as mc
+
+    model = 'openrouter::vendor/model'
+    settings = {'OPENROUTER_API_KEY': 'fixture', 'OUROBOROS_MODEL_MAX_CONCURRENCY': 1,
+                'OUROBOROS_CONNECTIONS': [{'kind': 'openrouter', 'name': 'another-name', 'api_key': 'fixture'}]}
+    install.write_text(json.dumps(settings))
+    client, remote = LLMClient(), _Remote([_Completion()])
+    monkeypatch.setattr(client, '_new_remote_client', lambda target: remote)
+    monkeypatch.setattr(mc, '_queue_root', lambda: tmp_path / 'slots')
+    holder = 'openrouter@another-name::vendor/model' if hold_named_connection else model
+    target = client._resolve_remote_target(holder, settings=settings)
+    # A finite outer guard so a regression cannot leave the test waiting for its own holders.
+    with mc.model_call_slot(target['usage_model'], route=target):
+        guard = time.time() + 4
+        with mc.model_call_scope(model, deadline_ts=guard):
+            result = client.probe_provider_readiness(model, settings=settings, timeout=0.25)
+        assert time.time() < guard, 'Test did not supply its own admission deadline'
+        assert result['exception_type'] == 'ModelSlotTimeout' and not result['ok']
+        assert 'not sent' in result['error'] and remote.closed and not remote.calls
+        assert not list((tmp_path / 'slots').glob('*/*.ticket'))
+    assert client.probe_provider_readiness(model, settings=settings)['ok']
+    assert len(remote.calls) == 1 and remote.calls[0]['model'] == 'vendor/model'
+    assert remote.timeouts == [20.0] and not list((tmp_path / 'slots').glob('*/*.slot'))
+
+
+@pytest.mark.parametrize('cap', ['', 0])
+def test_uncapped_test_still_checks_its_deadline_after_accounting(install, monkeypatch, tmp_path, cap):
+    from ouroboros import llm_attempt
+    from ouroboros import model_concurrency as slots
+
+    settings = {'OPENROUTER_API_KEY': 'fixture', 'OUROBOROS_MODEL_MAX_CONCURRENCY': cap}
+    install.write_text(json.dumps(settings))
+    clock = _probe_queue_clock(monkeypatch)
+    client, peer = LLMClient(), _Remote([_Completion(), _Completion()])
+    monkeypatch.setattr(client, '_new_remote_client', lambda target: peer)
+    monkeypatch.setattr(slots, '_queue_root', lambda: tmp_path / 'slots')
+
+    def after_accounting(request, send):
+        clock.sleep(0.25)
+        return send()
+
+    monkeypatch.setattr(llm_attempt, 'execute_physical_attempt', after_accounting)
+    expired = client.probe_provider_readiness('vendor/model', settings=settings, timeout=0.2)
+    assert not peer.calls and 'The request was not sent' in expired['error']
+    assert 'slot wait' not in expired['error'] and not (tmp_path / 'slots').exists()
+    assert client.probe_provider_readiness('vendor/model', settings=settings, timeout=0.5)['ok']
+    assert peer.timeouts == [0.5] and not (tmp_path / 'slots').exists()
+
+
 def _bypass_accounting(monkeypatch):
     # The v7 split moved the candidate executor out of llm.py: `_execute_candidate`
     # lives in llm_attempt.py and reads `execute_physical_attempt` from THAT module,
@@ -478,6 +531,119 @@ def test_draft_ollama_test_uses_native_window_without_saving_capabilities(monkey
     assert not llm_ollama._rejected
     (row,) = attempt_rows_in_start_order(tmp_path)
     assert row["source"] == "provider_test" and row["state"] == "settled"
+
+
+def _probe_queue_clock(monkeypatch):
+    from types import SimpleNamespace
+
+    from ouroboros import model_concurrency
+
+    now = [42.0]
+
+    def sleep(_seconds):
+        now[0] += 0.25  # Only queue polling advances this clock; discovery and SDK setup cost no fixture time.
+
+    clock = SimpleNamespace(time=lambda: now[0], monotonic=lambda: now[0], sleep=sleep)
+    monkeypatch.setattr(model_concurrency, "time", clock)
+    return clock
+
+
+def test_native_ollama_test_has_its_own_deadline_behind_an_awaited_holder(monkeypatch, tmp_path, install_http):
+    from ouroboros import config
+    from ouroboros import model_concurrency as slots
+    from tests._ollama import TARGET
+    from tests.test_owner_turn_yield import _LocalOllama
+
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("OUROBOROS_MODEL_MAX_CONCURRENCY", raising=False)
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    endpoint = TARGET["base_url"]
+    settings = {"OPENAI_COMPATIBLE_BASE_URL": endpoint, "OPENAI_COMPATIBLE_API_KEY": "draft-key",
+                "OUROBOROS_MODEL": TARGET["requested_model"], "OUROBOROS_MODEL_CONTEXT_WINDOWS": {"main": 120000}}
+    server = install_http(_LocalOllama())  # /api/show states that the model's weights are local
+    client = LLMClient()
+    holder = {"provider": "local", "base_url": endpoint}
+    assert slots._cap(True) == 1
+    clock = _probe_queue_clock(monkeypatch)
+    waits = []
+    with slots.owner_action_calls(), slots.model_call_slot("busy", True, route=holder):
+        deadline = clock.time() + 5
+        with (slots.model_call_scope("outer", deadline_ts=deadline),
+              slots.slot_wait_notes(lambda elapsed, admitted: waits.append((elapsed, admitted)))):
+            result = client.probe_provider_readiness(TARGET["requested_model"], settings=settings, timeout=0.35)
+        assert not result["ok"] and result["exception_type"] == "ModelSlotTimeout", result
+        assert waits and not waits[-1][1] and not server.posts
+        assert not list(slots._queue_root().glob("*/*.ticket"))
+        assert len(list(slots._queue_root().glob("*/*.slot"))) == 1
+        assert clock.time() < deadline, "the probe's bound, not the outer guard, ended the wait"
+    assert client.probe_provider_readiness(TARGET["requested_model"], settings=settings)["ok"]
+    assert len(server.posts) == 1
+
+
+@pytest.mark.parametrize("limit", ["", "1"])
+@pytest.mark.parametrize("model", ["openai-compatible::mock-model", "openai-compatible@default::mock-model"])
+def test_a_window_only_compatible_server_shares_its_queue_with_test(monkeypatch, tmp_path, install_http, limit, model):
+    from ouroboros import capability_evidence as ce
+    from ouroboros import config, llm_routing
+    from ouroboros import model_concurrency as slots
+    from tests._ollama import TARGET, GatewayHTTP
+
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", limit)
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    endpoint = TARGET["base_url"]
+    settings = {"OUROBOROS_MODEL": model, "OPENAI_COMPATIBLE_BASE_URL": endpoint,
+                "OPENAI_COMPATIBLE_API_KEY": "fixture-key", "OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED": endpoint}
+    listing = {"id": "mock-model", "max_model_len": 32768}
+    server = install_http(GatewayHTTP(service=lambda request: (
+        httpx.Response(200, json={"data": [listing]})
+        if request.url.path == "/v1/models" else httpx.Response(404, json={"detail": "Not Found"}))))
+    route = llm_routing.resolve_target(model, settings=settings)
+    identity = route["capability_route"]
+    evidence = ce.probe(ce.canonical_evidence_root(), provider=route["provider"],
+                        model=identity["model"], base_url=identity["base_url"],
+                        allow_fetch=True, force=True, api_key="fixture-key", target=route)
+    assert evidence.window_tokens == 32768 and not server.chats
+    assert slots.stated_local_engine(route) and not slots.stated_local_engine(route, include_capacity=False)
+
+    alias = 'openai-compatible@fresh::mock-model'
+    row = dict(kind='openai-compatible', name='fresh', base_url=endpoint, api_key='fixture-key')
+    settings['OUROBOROS_CONNECTIONS'] = [row]
+    clock = _probe_queue_clock(monkeypatch)
+    client = LLMClient()
+    denied = client.probe_provider_readiness(alias, settings=settings)
+    assert not denied['ok'] and denied['code'].startswith('ollama_guard_') and not server.chats
+    row['continue_unconfirmed'] = endpoint
+    names = (TARGET["requested_model"], "openai-compatible@default::mock-model", alias)
+    with slots.owner_action_calls(), slots.model_call_slot(model, route=route):
+        deadline = clock.time() + 5
+        with slots.model_call_scope('outer', deadline_ts=deadline):
+            for test_model in names:
+                # Normal sends and Test must agree even if only another spelling has window evidence.
+                other_route = llm_routing.resolve_target(test_model, settings=settings)
+                with (pytest.raises(slots.ModelSlotTimeout),
+                      slots.model_call_slot(test_model, route=other_route, deadline_ts=clock.time() + 0.5)):
+                    pytest.fail("an alias entered a server already at capacity")
+                result = client.probe_provider_readiness(test_model, settings=settings, timeout=0.5)
+                assert result.get('exception_type') == 'ModelSlotTimeout', result
+                assert clock.time() < deadline and not server.chats and not list(slots._queue_root().glob('*/*.ticket'))
+    draft = llm_routing.resolve_target(alias, settings=settings)
+    assert not ce.probe(ce.canonical_evidence_root(), provider=route['provider'], model=alias,
+                        base_url=endpoint, allow_fetch=False, target=draft).window_tokens
+    assert not slots.stated_local_engine(draft, include_capacity=False)
+    for changed in ({'api_key': 'other-key'}, {'base_url': endpoint + '/other'}):
+        other = {**settings, 'OUROBOROS_CONNECTIONS': [{**row, **changed}]}
+        assert not slots.stated_local_engine(llm_routing.resolve_target(alias, settings=other))
+    assert client.probe_provider_readiness(alias, settings=settings)['ok']
+    assert len(server.chats) == 1
+    # The newest reply names only a catalog limit, not the server's buffer, whichever name asks next.
+    listing.clear()
+    listing.update(id='mock-model', context_length=65536)
+    later = ce.probe(ce.canonical_evidence_root(), provider=route['provider'], model=alias, base_url=endpoint,
+                     target=draft, allow_fetch=True, force=True, api_key='fixture-key')
+    assert later.source == ce.SOURCE_PROVIDER_METADATA
+    for name in names:
+        assert not slots.stated_local_engine(llm_routing.resolve_target(name, settings=settings))
 
 
 @pytest.mark.parametrize("selected", [False, True])
@@ -1041,6 +1207,65 @@ def test_a_chat_model_refusing_a_rung_is_tested_on_the_rung_its_tool_rounds_take
                                  "rung": "task_local_availability_fallback" if forms[-1][1]
                                  else "provider_rejected_tool_dialect"}
     assert len(observed) == len(forms) and all(scope.task_id == "system:provider_test" for _request, scope in observed)
+
+
+@pytest.mark.parametrize("earlier_send", [False, True])
+@pytest.mark.parametrize("lock_failure", [False, True])
+def test_slot_timeout_reports_only_the_chat_forms_that_reached_the_sender(
+        install, monkeypatch, tmp_path, earlier_send, lock_failure):
+    from contextlib import ExitStack
+
+    from ouroboros import model_concurrency as mc
+    from ouroboros import openai_chat_dispatch
+
+    model = "openai::gpt-4.1"
+    settings = {"OPENAI_API_KEY": "fixture", "OUROBOROS_MODEL_MAX_CONCURRENCY": 1}
+    install.write_text(json.dumps(settings))
+    client, probe = LLMClient(), _FormPeer()
+    target = client._resolve_remote_target(model, settings=settings)
+    monkeypatch.setattr(mc, "_queue_root", lambda: tmp_path / "slots")
+    monkeypatch.setattr(client, "_new_remote_client", lambda _target: probe)
+    clock = _probe_queue_clock(monkeypatch)
+    exact_refusal = openai_chat_dispatch.exact_tool_dialect_rejection
+    with ExitStack() as holder:
+        def block_next():
+            if not lock_failure:
+                holder.enter_context(mc.model_call_slot(target['usage_model'], route=target))
+                return
+            acquire = mc.platform_layer.acquire_exclusive_file_lock
+
+            def refuse_queue(path, *args, **kw):
+                if getattr(path, 'name', None) == 'queue.lock' and path.parent.parent == tmp_path / 'slots':
+                    kw['outcome']['reason'] = 'kernel_refused'
+                    return None
+                return acquire(path, *args, **kw)
+
+            monkeypatch.setattr(mc.platform_layer, 'acquire_exclusive_file_lock', refuse_queue)
+
+        def hold_after_refusal(error, dialect):
+            refused = exact_refusal(error, dialect)
+            if refused:  # the first slot has been released; an already-started send can take it before the retry
+                block_next()
+            return refused
+
+        if earlier_send:
+            monkeypatch.setattr(openai_chat_dispatch, "exact_tool_dialect_rejection", hold_after_refusal)
+        else:
+            block_next()
+        deadline = clock.time() + 4
+        with mc.model_call_scope(model, deadline_ts=deadline):
+            result = client.probe_provider_readiness(model, settings=settings, timeout=0.3)
+        assert not result['ok'] and result['exception_type'] == ('ModelSlotUnavailable' if lock_failure else 'ModelSlotTimeout')
+        if lock_failure:
+            assert 'queue' in result['error'] and 'expired' not in result['error']
+        assert clock.time() < deadline
+        assert result["requested"]["tool_dialect"] == "openai_chat_custom"
+        assert [_chat_form(call) for call in probe.calls] == ([("custom", None)] if earlier_send else [])
+        if earlier_send:
+            assert "An earlier one was sent" in result["error"] and result["applied"] == result["requested"]
+        else:
+            assert "The request was not sent" in result["error"] and "applied" not in result
+    assert not any(p.suffix in {".slot", ".held", ".ticket"} for p in (tmp_path / "slots").glob("*/*.*"))
 
 
 def test_provider_test_resends_nothing_but_an_exact_rung_refusal(monkeypatch):
