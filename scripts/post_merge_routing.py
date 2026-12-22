@@ -1,4 +1,4 @@
-"""The post-merge check's hand-over to GitHub: one comment per culprit pull request, one issue per red.
+"""The post-merge check's hand-over to GitHub: one issue per red; a culprit pull request hears only if that failed.
 
 The `route` step of `.github/workflows/post-merge.yml` (ARCHITECTURE §8) makes these REST calls
 through the workflow token (tests pass a fake). Every leg of the check runs on
@@ -22,6 +22,7 @@ from __future__ import annotations
 from collections import defaultdict
 import hashlib
 import io
+from itertools import accumulate
 import json
 import re
 import urllib.error
@@ -39,7 +40,6 @@ SYSTEMS = {"linux": "Linux", "windows": "Windows"}  # the legs: scripts/post_mer
 # (scripts/post_merge_browser.py), which is no leg; none reads, extends or closes another's issues.
 NAMES = {**SYSTEMS, "browser": "the browser check (Ubuntu)"}
 _BLOCK = re.compile(r"<!-- post-merge-red (\{.*?\}) -->", re.S)
-_AUTHOR = re.compile(r" by `([^`\n]+)` landed\. First bad commit")  # a culprit issue's opening (issue_body)
 _OBSERVED = re.compile(r"^(?:Found failing|Still not passing) at `([0-9a-f]{40})`: ", re.M)
 _FORWARD = "This check blocks nothing and reverts nothing; the fix goes forward in a new pull request."
 _COMMENT_LIMIT = 60_000  # GitHub refuses a comment longer than 65,536 characters
@@ -223,12 +223,12 @@ def issue_title(block: dict, pr: dict | None) -> str:
     return f"{on}: failing tests without a found culprit"
 
 
-def issue_body(block: dict, *, head: str, run_url: str, author: str = "", seen: str = "Found failing") -> str:
+def issue_body(block: dict, *, head: str, run_url: str, seen: str = "Found failing") -> str:
     system = NAMES[system_of(block)]
     if block["kind"] == "culprit":
         merge = f"#{block['pr']}" if block.get("pr") else f"commit `{block['culprit'][:12]}`"
-        opening = (f"Tests on `ouroboros` fail on {system} since {merge}" + (f" by `{author}`" if author else "")
-                   + f" landed. First bad commit: `{block['culprit']}`; last good commit: `{block.get('last_good')}`.")
+        opening = (f"Tests on `ouroboros` fail on {system} since {merge} landed. First bad commit: "
+                   f"`{block['culprit']}`; last good commit: `{block.get('last_good')}`.")
     elif block["kind"] == "pre-existing":
         opening = (f"These tests already failed on {system} at the base of the post-merge check, so no merge "
                    "of its window is blamed.")
@@ -285,15 +285,14 @@ def find_merged_pr(github, sha: str) -> dict | None:
 
 
 def open_issues(github) -> list[dict]:
-    """Open `post-merge-red` issues that carry a machine block: [{"number", "block", "author"}]."""
+    """Open `post-merge-red` issues that carry a machine block: [{"number", "block", "observed"}]."""
     rows = []
     for item in github.pages(f"issues?state=open&labels={LABEL}"):
         block = parse_machine_block(item.get("body") or "")
         if "pull_request" not in item and block is not None:
-            author = _AUTHOR.search(item.get("body") or "") if block.get("kind") == "culprit" else None
             observation = _OBSERVED.findall(item.get("body") or "")
-            rows.append({"number": item["number"], "block": block, "author": author.group(1) if author else "",
-                        "observed": observation[-1] if observation else None})
+            rows.append({"number": item["number"], "block": block,
+                         "observed": observation[-1] if observation else None})
     return rows
 
 
@@ -375,10 +374,11 @@ def route(github, *, classification: dict, attribution: dict, head: str, run_url
           removed=None, ancestor=None, owed_same_run=None, prior_failures=(), origin=None) -> dict:
     """Hand each red over, then take off this system's issues what settles at the head.
 
-    A culprit's pull request gets one comment and one open issue per culprit pull request is
-    created or extended; reds without blame not tracked yet get one issue per kind (per base for
-    size tests). `prior_failures` carries the failures earlier attempts could not hand over, one
-    {head, run, attempt, base, ids} group per measurement, and `origin` this run's same metadata;
+    One open issue per culprit pull request is created or extended, and the pull request gets a
+    comment only when that issue is not confirmed to record the red; reds without blame not
+    tracked yet get one issue per kind (per base for size tests). `prior_failures` carries the
+    failures earlier attempts could not hand over, one {head, run, attempt, base, ids} group per
+    measurement, and `origin` this run's same metadata;
     what is still owed after this run returns as `record["awaiting_handoff"]` in that same shape,
     each record keeping its original head, run, attempt and base, while `record["untracked"]`
     stays the ID-only projection for present readers. A recorded red is owed by its exact ID, a
@@ -466,17 +466,21 @@ def route(github, *, classification: dict, attribution: dict, head: str, run_url
             pr = call(f"find the pull request of {key[1][:12]}", find_merged_pr, github, key[1])[1]
             block.update(culprit=key[1], last_good=key[2], pr=pr["number"] if pr else None)
         number = _upsert_issue(call, github, issues if known else None, block, pr, head, run_url, record, current)
-        record["handed"].append({"ids": block["ids"], "pr": block.get("pr"), "issue": number})
-        # The author hears when the tracking issue opens or gains tests, not on every run it stays
-        # red; without a tracking issue (the API failed) the hand-over still reaches the author.
-        if pr and (number is None or number in record["created"] + record["updated"]):
-            login = (pr.get("user") or {}).get("login", "")
-            text = ((f"@{login} " if login else "") + f"the post-merge check found tests on `ouroboros` that fail on "
-                    f"{NAMES[system]} since this pull request was merged:\n\n"
-                    + "\n".join(f"- {_named(n)}" for n in block["ids"])
-                    + f"\n\nFirst bad commit: `{block['culprit']}` (this merge); last good commit: "
-                    f"`{block['last_good']}`. Checked at `{head}`: {run_url}\n\n{_FORWARD}{_size_hint(block)}"
-                    + (f" Tracking issue: #{number}." if number else ""))
+        recorded = _record_handoff(record, issues, block, number)
+        if pr and not recorded:
+            opening = ("The post-merge check found tests on `ouroboros` that fail on "
+                       f"{NAMES[system]} since this pull request was merged:\n\n")
+            closing = (f"\n\nFirst bad commit: `{block['culprit']}` (this merge); last good commit: "
+                       f"`{block['last_good']}`. Checked at `{head}`: {run_url}\n\n{_FORWARD}{_size_hint(block)}"
+                       + (f" Issue #{number} was not confirmed to record this." if number
+                          else " GitHub did not confirm a tracking issue for this."))
+            rows = [f"- {_named(n)}" for n in block["ids"]]
+            # A red too long for an issue is too long for one comment as well: name the tests that fit and count the rest.
+            fit = sum(size <= _COMMENT_LIMIT - len(opening) - len(closing)
+                      for size in accumulate(len(row) + 1 for row in rows))
+            if fit < len(rows):
+                rows[fit:] = [f"- and {len(rows) - fit} more, listed in the run below"]
+            text = opening + "\n".join(rows) + closing
             if call(f"comment on #{pr['number']}", github.post, f"issues/{pr['number']}/comments", {"body": text})[0]:
                 record["comments"].append(pr["number"])
     node_flaky = any(row["id"] == NODE_LANE for row in classification.get("flaky", []))
@@ -633,7 +637,7 @@ def _close_green(call, github, issues, failed, node_green, head, run_url, rechec
                     {"state": "closed", "state_reason": "completed"})[0]:
                 record["closed"].append(number)
         elif call(f"narrow #{number}", github.patch, f"issues/{number}", {"body": issue_body(
-                rest, head=head, run_url=run_url, author=issue.get("author", ""), seen="Still not passing")})[0]:
+                rest, head=head, run_url=run_url, seen="Still not passing")})[0]:
             issue["block"] = rest
             record["narrowed"].append({"issue": number, "ids": list(gone)})
     return status
@@ -662,7 +666,6 @@ def _tracks(issue, block) -> bool:
 def _upsert_issue(call, github, issues, block, pr, head, run_url, record, current) -> int | None:
     if issues is None:
         return None  # the open issues are unknown: a new one could duplicate one of them
-    author = ((pr or {}).get("user") or {}).get("login", "")
     # A browser red from a stale run never joins an issue that records a newer observation: it gets its own, under
     # its own head, for the current head's recheck to settle. A leg's red is still refused and stays owed.
     existing = next((issue for issue in issues if issue["number"] not in record["closed"]
@@ -671,12 +674,12 @@ def _upsert_issue(call, github, issues, block, pr, head, run_url, record, curren
     if existing is None:
         ok, issue = call("create an issue", github.post, "issues", {
             "title": issue_title(block, pr), "labels": [LABEL],
-            "body": issue_body(block, head=head, run_url=run_url, author=author)})
+            "body": issue_body(block, head=head, run_url=run_url)})
         if not (ok and isinstance(issue, dict) and issue.get("number")):
             return None
         record["created"].append(issue["number"])
         if _tracks(issue, block):
-            issues.append({"number": issue["number"], "block": block, "author": author, "observed": head})
+            issues.append({"number": issue["number"], "block": block, "observed": head})
         else:
             record["warnings"].append(f"issue #{issue['number']} did not confirm the open {LABEL} hand-over")
         return issue["number"]
@@ -702,8 +705,8 @@ def _upsert_issue(call, github, issues, block, pr, head, run_url, record, curren
             if mine or theirs:
                 merged[field] = {**mine, **theirs}
         merged = _keep(merged, sorted(known | set(added)))
-        ok, updated = call(f"update #{number}", github.patch, f"issues/{number}", {"body": issue_body(
-            merged, head=head, run_url=run_url, author=author or existing.get("author", ""))})
+        ok, updated = call(f"update #{number}", github.patch, f"issues/{number}",
+                           {"body": issue_body(merged, head=head, run_url=run_url)})
         if ok and _tracks(updated, merged):
             existing.update(block=merged, observed=head)
             record["updated"].append(number)
@@ -713,6 +716,16 @@ def _upsert_issue(call, github, issues, block, pr, head, run_url, record, curren
             issues.remove(existing)
             record["warnings"].append(f"issue #{number} did not confirm the updated {LABEL} hand-over")
     return number
+
+
+def _record_handoff(record, issues, block, number) -> bool:
+    """Name the selected issue only for tests it is confirmed to carry. Another issue may still carry the rest."""
+    confirmed = next((set(issue["block"]["ids"]) for issue in issues if issue["number"] == number), set())
+    ids = set(block["ids"])
+    for nodes, issue in ((ids & confirmed, number), (ids - confirmed, None)):
+        if nodes:
+            record["handed"].append({"ids": sorted(nodes), "pr": block.get("pr"), "issue": issue})
+    return ids <= confirmed
 
 
 def _reread(call, github, number: int) -> dict | None:
@@ -744,7 +757,7 @@ def _file_prior_reds(call, github, issues, record, *, system, ancestor, latest, 
                                _observation_link(repo, head, run, attempt), record,
                                lambda issue, at=head: issue.get("observed") == at
                                or bool(issue.get("observed") and ancestor and ancestor(issue["observed"], at)))
-        record["handed"].append({"ids": block["ids"], "pr": None, "issue": number})
+        _record_handoff(record, issues, block, number)
 
 
 def _awaiting_records(rows, outstanding, unfiled, head, origin, base) -> list:

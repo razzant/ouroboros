@@ -1942,7 +1942,7 @@ def test_the_recheck_budget_leaves_a_whole_test_bound_inside_the_route_steps_lim
     import re
 
     text = (pmc.REPO_ROOT / ".github/workflows/post-merge.yml").read_text(encoding="utf-8")
-    step = text.split("- name: Hand each red to its author", 1)[1].split("- name:", 1)[0]
+    step = text.split("- name: Hand each red to Ouroboros", 1)[1].split("- name:", 1)[0]
     assert int(re.search(r"timeout-minutes: (\d+)", step).group(1)) * 60 == pmc.ROUTE_STEP_SECONDS
     assert f"--timeout={pmc.TEST_SECONDS}" in pmc.SESSION_FLAGS and "python scripts/post_merge_check.py route" in step
     assert 0 < pmc.RECHECK_SECONDS and pmc.RECHECK_SECONDS + pmc.TEST_SECONDS + 75 == pmc.ROUTE_STEP_SECONDS
@@ -2888,6 +2888,9 @@ def test_the_summary_is_red_only_for_failures_left_after_their_retry(tmp_path):
     (tmp_path / "attribution.json").write_text(json.dumps({"verdicts": [
         {"id": "tests/t.py::test_a", "verdict": "culprit", "culprit": "c" * 40, "last_good": "b" * 40}]}), encoding="utf-8")
     (tmp_path / "routing.json").write_text(json.dumps({
+        "comments": [], "handed": [{"ids": ["tests/t.py::test_a"], "pr": 2067, "issue": 100}]}), encoding="utf-8")
+    assert "| `bbbbbbbbbbbb` | issue #100 |" in pmc.render_summary(tmp_path)[0]  # the pull request was told nothing
+    (tmp_path / "routing.json").write_text(json.dumps({
         "comments": [2067], "created": [100], "updated": [], "closed": [5], "warnings": ["comment on #9: HTTP 403"],
         "handed": [{"ids": ["tests/t.py::test_a"], "pr": 2067, "issue": 100}]}), encoding="utf-8")
     text, red = pmc.render_summary(tmp_path)
@@ -2904,6 +2907,30 @@ def test_the_summary_is_red_only_for_failures_left_after_their_retry(tmp_path):
                                                               "problems": []}), encoding="utf-8")
     text, red = pmc.render_summary(tmp_path)
     assert red and "the retry did not finish" in text
+
+
+def test_summary_names_only_the_issue_confirmed_to_carry_each_red(tmp_path):
+    from scripts import post_merge_routing as routing
+    from tests._post_merge_github import FakeGitHub, tracking_issue
+
+    old, new, culprit, base = "tests/t.py::test_a", "tests/t.py::test_b", "c" * 40, "b" * 40
+    pr = {"number": 2067, "merge_commit_sha": culprit, "merged_at": "2026-10-21T00:00:00Z",
+          "base": {"ref": "ouroboros"}, "title": "Change"}
+    github = FakeGitHub(label=True, prs={culprit: [pr]}, fail=[("PATCH", "issues/5")], issues=[
+        tracking_issue(5, {"kind": "culprit", "pr": 2067, "culprit": culprit, "last_good": base, "ids": [old]}),
+        tracking_issue(6, {"kind": "unattributed", "ids": [new]})])
+    classification = {"complete": True, "failed": [{"id": node, "why": "failed in call"} for node in (old, new)]}
+    attribution = {"verdicts": [{"id": node, "verdict": "culprit", "culprit": culprit, "last_good": base}
+                                for node in (old, new)]}
+    record = routing.route(github, classification=classification, attribution=attribution, head=HEAD,
+                           run_url="https://example.invalid/run/7", recheck=lambda ids: {})
+    assert record["untracked"] == [] and record["comments"] == [2067] and not record["updated"]
+    for name, body in (("classification", classification), ("attribution", attribution), ("routing", record)):
+        (tmp_path / f"{name}.json").write_text(json.dumps(body), encoding="utf-8")
+    text, red = pmc.render_summary(tmp_path)
+    rows = {line.split("`")[1]: line for line in text.splitlines() if line.startswith("| `tests/t.py::")}
+    assert red and rows[old].endswith("| PR #2067, issue #5 |")
+    assert rows[new].endswith("| PR #2067, already tracked by an open issue |")
 
 
 def test_each_leg_names_its_system_and_the_gates_it_ran(tmp_path, monkeypatch, capsys):

@@ -163,6 +163,26 @@ def test_declared_policy_fills_only_unlisted_names(monkeypatch, tool_name, decla
     assert len(stub.calls) == llm_calls
 
 
+@pytest.mark.parametrize(("tool_name", "arguments", "llm_calls"), [
+    # Taking in a helper's work: the request names an id and a reason, never the patch, which the tool's own gates read.
+    ("integrate_subagent_patch", {"task_id": "child", "decision": "accept", "reason": "read and tested"}, 0),
+    ("integrate_delegated_patch", {"run_id": "run-1", "decision": "apply", "reason": "read and tested"}, 0),
+    # Where the taken work lands outside is still read.
+    ("stage_pr_merge", {"pr": 7}, 1),
+    ("github_write", {"method": "update", "kind": "pr", "target": 7}, 1),
+    ("pr_merge", {"target": 7}, 1),
+])
+def test_taking_in_a_patch_is_not_read_and_landing_it_is(monkeypatch, tool_name, arguments, llm_calls):
+    from ouroboros.safety import check_safety
+
+    stub = _StubLLMClient('{"status":"DANGEROUS","reason":"no"}')
+    _patch_llm_client(monkeypatch, stub)
+
+    allowed, _message = check_safety(tool_name, arguments)
+
+    assert (allowed, len(stub.calls)) == (llm_calls == 0, llm_calls)
+
+
 def test_registry_passes_the_entry_declaration(tmp_path, monkeypatch):
     """First-party dispatch hands the real router its entry's declaration: the
     declared twin reaches no Supervisor call, the undeclared one reaches one."""
