@@ -823,7 +823,10 @@ def _finish_task_done_dispatch(
     try:
         from ouroboros.task_store import exists
 
-        if not exists(ctx.DRIVE_ROOT, str(task_id or "")):
+        # A stop writes a Presence turn's mark before it publishes this event: absent now, a resend removed it
+        # (``presence_turn_never_began``), and a failure written here would refuse that event for good.
+        if (not (str(task_id or "").startswith("presence-") and task_done_event.get("status") == STATUS_INTERRUPTED)
+                and not exists(ctx.DRIVE_ROOT, str(task_id or ""))):
             write_task_result(
                 ctx.DRIVE_ROOT,
                 str(task_id or ""),
