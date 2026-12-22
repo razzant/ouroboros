@@ -174,7 +174,7 @@ def _shows_no(entry, ascii_key: str) -> bool:
     return ascii_key not in " ".join(text.split()).lower()
 
 
-def _candidate(entry, data_dir, answers=None) -> Dict[str, Any]:
+def _candidate(entry, data_dir, answers=None, stop_notices=None) -> Dict[str, Any]:
     """A saved message as the fields its words are drawn from (``ChatSearchCandidate``): what history gives the room's
     renderer for its text, a file's name and caption, links, question or Project answer, never its media, a file's
     contents, a card body or other facts. ``answers``: the owner's words on each settled question (``_owner_answers``)."""
@@ -192,7 +192,7 @@ def _candidate(entry, data_dir, answers=None) -> Dict[str, Any]:
             found[key] = str(entry[key])
     if entry.get("narration") is True:  # authored words outrank a stale host type (host_notice_text.js)
         found["narration"] = True
-    found.update(host_notice.view(entry, drive_root=data_dir))  # passive: no missed translation is offered
+    found.update(host_notice.view(entry, drive_root=data_dir, stop_notices=stop_notices))  # passive
     from ouroboros.dialogue_provenance import agent_note_text, declared_author, row_author
 
     if host_notice.project_notice_skill(entry):  # keep its System rendering, name the same speaker as Reply
@@ -340,6 +340,7 @@ def _decode_cursor(value: str, thread_id: int, view: str, digest: str, chrono: b
 
 def search_room(data_dir: pathlib.Path, thread_id: int, raw_query: Any, cursor: Optional[str] = None) -> Dict[str, Any]:
     """One page of the room's search (``ChatSearchResponse``), its candidates newest first, in the worker."""
+    from ouroboros.owner_stop_receipt import saved_notices
     from ouroboros.room_appearances import read_gaps
 
     query = normalize_query(raw_query)
@@ -389,12 +390,13 @@ def search_room(data_dir: pathlib.Path, thread_id: int, raw_query: Any, cursor: 
     found = [entry for entry in found if not is_conversation_card_content(
         entry, str(entry.get("type") or ""), lambda row: str(row.get("task_id") or "") in named)]
     answers = _owner_answers(data_dir, found, rows, reader.upper)
+    stop_receipts = saved_notices(data_dir, found)
     oldest = rows[0] if rows else None
     reached = (oldest.get("_chrono_key") or [str(oldest.get("ts") or "")])[0] if oldest else ""
     next_cursor = encode_cursor({"v": 1, "kind": "search", "chat_id": thread_id, "view": view, "q": digest,
                                  "upper": reader.upper, "before": before,
                                  "cut": reader.lower_key if chrono else None}) if has_more else None
-    return {"query": query, "candidates": [_candidate(entry, data_dir, answers) for entry in found],
+    return {"query": query, "candidates": [_candidate(entry, data_dir, answers, stop_receipts) for entry in found],
             "has_more": has_more, "next_cursor": next_cursor,
             "searched": {"rows": len(rows), "reached_ts": reached, "beginning": beginning,
                          "importing": importing, "gaps": sorted(gaps)}}

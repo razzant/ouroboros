@@ -125,9 +125,11 @@ def decode_frame(data: bytes) -> AudioFrame | VideoFrame:
 #   {"type": "bye", "reason": str}
 # Server -> peer:
 #   {"type": "state", "state": <CALL_STATES>, "reason": str, "engine": str,
-#    "phase": str, "detail": str, "action": ""|<ACTION_*>}
+#    "phase": str, "detail": str, "action": ""|<ACTION_*>, "notice": {...}}
 #        phase names what a preparing call is doing ("memory"); detail is the provider's or the
-#        host's own sentence for a closed call; action is its one next step
+#        host's own sentence for a closed call; action is its one next step; optional notice is the
+#        host's typed phrase (host_notice.py code, template, values) beside the original detail,
+#        for saying it in the reader's language: never its step or Details
 #   {"type": "activity", "activity": "working"|"idle", "label": str}   # a tool batch runs
 #   {"type": "turn", "turn": "awaiting"|"answering"|"idle"}  # where the turn is (CALL_TURNS)
 #   {"type": "caption", "speaker": "owner"|"ouroboros", "text": str, "final": bool, "item_id": str}
@@ -284,7 +286,7 @@ class CallHub:
         return None
 
     def send_state(self, state: str, reason: str = "", *, phase: str = "", detail: str = "",
-                   action: str = "") -> None:
+                   action: str = "", notice: Optional[Dict[str, Any]] = None) -> None:
         raise NotImplementedError
 
     def send_activity(self, activity: str, label: str = "") -> None:
@@ -310,5 +312,6 @@ class CallHub:
         """The owner's surface said bye (a driver that has not opened its engine never opens it)."""
         raise NotImplementedError
 
-    def close(self, reason: str, *, detail: str = "", action: str = "") -> None:
+    def close(self, reason: str, *, detail: str = "", action: str = "",
+              notice: Optional[Dict[str, Any]] = None) -> None:
         raise NotImplementedError

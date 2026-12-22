@@ -47,19 +47,25 @@ def client(tmp_path, monkeypatch):
 
 
 def test_the_file_browser_journey_answers_its_published_shapes(client):
+    def collision(path, name, **body):
+        response = client.post(path, **body)
+        assert response.status_code == 409 and assert_bound(f"POST {path}", response) == "FilePathExistsResponse"
+        assert response.json()["name"] == name
+
     (client.files_root / "notes.txt").write_text("hello", encoding="utf-8")
     assert assert_bound("GET /api/files/list", client.get("/api/files/list")) == "FileBrowserListResponse"
     assert assert_bound("GET /api/files/read", client.get("/api/files/read?path=notes.txt")) == "FileBrowserReadResponse"
     assert assert_bound("POST /api/files/mkdir", client.post("/api/files/mkdir", json={"name": "docs"})) == "FileChangeResponse"
-    assert_bound("POST /api/files/mkdir", client.post("/api/files/mkdir", json={"name": "docs"}))  # 409: it exists
+    collision("/api/files/mkdir", "docs", json={"name": "docs"})
     written = client.post("/api/files/write", json={"path": "docs/a.txt", "content": "x", "create": True})
     assert assert_bound("POST /api/files/write", written) == "FileChangeResponse" and written.json()["created"] is True
     uploaded = client.post("/api/files/upload", data={"path": "docs"}, files={"file": ("b.txt", b"bytes")})
     assert assert_bound("POST /api/files/upload", uploaded) == "FileChangeResponse"
+    collision("/api/files/upload", "b.txt", data={"path": "docs"}, files={"file": ("b.txt", b"other")})
     copied = client.post("/api/files/transfer", json={"source_path": "notes.txt", "destination_dir": "docs"})
     assert assert_bound("POST /api/files/transfer", copied) == "FileChangeResponse" and copied.json()["mode"] == "copy"
     assert copied.json()["path"] == "docs/notes.txt"
-    assert client.post("/api/files/transfer", json={"source_path": "notes.txt", "destination_dir": "docs"}).status_code == 409
+    collision("/api/files/transfer", "notes.txt", json={"source_path": "notes.txt", "destination_dir": "docs"})
     deleted = client.post("/api/files/delete", json={"path": "docs/a.txt"})
     assert assert_bound("POST /api/files/delete", deleted) == "FileChangeResponse"
     again = client.post("/api/files/delete", json={"path": "docs/a.txt"})

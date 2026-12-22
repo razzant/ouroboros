@@ -26,15 +26,23 @@ export function mediaFailure(error) {
     return 'lost';
 }
 
-export function captureReason(code, label = '') {
-    return {
-        in_use: `The microphone is in use${label ? ` by ${label}` : ''}.`,
+/** Fixed copy plus a literal holder label, for a surface that translates status in place. */
+export function captureReasonWords(code, label = '') {
+    if (code === 'in_use' && label) return { template: 'The microphone is in use by {label}.', values: { label } };
+    const template = {
+        in_use: 'The microphone is in use.',
         no_api: 'Microphone capture is unavailable in this browser or desktop app.',
         insecure_origin: 'Voice input needs a secure connection (https or this computer).',
         denied: 'Microphone access was denied. Allow it in your browser or system settings.',
         no_device: 'No microphone is available. Connect one and try again.',
         lost: 'The microphone disconnected. Connect it and try again.',
     }[code] || 'Microphone capture stopped.';
+    return { template, values: {} };
+}
+
+export function captureReason(code, label = '') {
+    const { template, values } = captureReasonWords(code, label);
+    return values.label ? template.replace('{label}', () => values.label) : template;
 }
 
 const stopTracks = stream => stream?.getTracks().forEach(track => track.stop());

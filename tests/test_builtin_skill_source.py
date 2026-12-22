@@ -485,6 +485,7 @@ def test_reseed_from_a_real_previous_seed(tmp_path, monkeypatch, name, source, o
      ('live_conversation', '25c82581e1891e8c6c202094567d7d7a715eb301', '0.1.59'),  # installed before End withdrew in-flight replacements
      ('live_conversation', 'dc1fc663feb1651e27c55f05bbab13a04e1e8694', '0.1.60'),  # before the Safety exchange changed
      ('live_conversation', 'edd718852704f820f46f54b88b9432393a8c2c63', '0.1.61'),  # before translated call-card notices
+     ('live_conversation', '70303ece7d7f47695c98d91a7d5dedd236478f0d', '0.1.62'),  # before the capsule and Calls form re-said their words
      ('unix_computer_use', 'e471e380e6de1e7f728e0fffbb4457667422ebf4', '0.6.0'),
      # v7.13.1 shipped the exact 0.9.2 payload, including the named Command helper.
      ('unix_computer_use', 'fc53674d3ba5564afe5eb4effd308151bebe0b5c', '0.9.2'),
@@ -514,7 +515,8 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
         retained['grants.json'] = b'{"granted_keys":["GEMINI_API_KEY"]}\n'
         (state / 'grants.json').write_bytes(retained['grants.json'])
     previous_record = read_install_record(drive, name)
-    stale = {"0.1.61": ("ui/call_card.js",), "0.1.60": ("driver.py",), "0.1.59": ("driver.py",), "0.1.53": ("driver.py",),
+    stale = {"0.1.62": ("ui/call_capsule.js",), "0.1.61": ("ui/call_card.js",), "0.1.60": ("driver.py",),
+             "0.1.59": ("driver.py",), "0.1.53": ("driver.py",),
              "0.1.50": ("ui/call.js",)}.get(previous_version, ("ui/call.css", "ui/call_mark.js"))
     previous_files = {
         path: (installed / path).read_bytes() if (installed / path).exists() else None

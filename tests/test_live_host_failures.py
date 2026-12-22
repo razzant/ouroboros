@@ -82,14 +82,16 @@ def test_a_call_nobody_joined_is_cancelled_as_one_notice(host_world, monkeypatch
     monkeypatch.setattr(call_peers, 'get_hub', lambda _: host.hub)
     monkeypatch.setattr(call_peers, 'close_hub', lambda *a, **kw: endings.append((a, kw)))
     async def nobody(port):
-        raise RealtimeSetupError('not_connected', 'no one joined the call')
+        raise RealtimeSetupError.closed('not_connected', 'no one joined the call')
     monkeypatch.setitem(host.turn.feature, 'handler', nobody)
     sentence, metadata, trace = host.turn.run(host.ctx, host.messages, host.tools, task=host.task, initial_effort='')
     assert sentence == 'The call did not start: no one joined the call.'
     assert (metadata['reason_code'], metadata['execution_status']) == ('not_connected', 'cancelled')
     assert metadata['host_notice_row'] == {'text': sentence, 'record': sentence, 'notice': {
-        'code': 'call_not_connected', 'template': 'The call did not start: {detail}.',
-        'values': {'detail': 'no one joined the call'},
+        'code': 'call_not_connected', 'parts': [
+            {'template': 'The call did not start:', 'values': {}},
+            {'template': 'no one joined the call.', 'values': {}},
+        ],
     }}
     assert 'failure' not in metadata and endings[0][0][1] == 'not_connected'
 

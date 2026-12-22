@@ -454,7 +454,8 @@ def _close_failed_call(admitted: Dict[str, Any], e: BaseException):
         from ouroboros.call_peers import close_hub, get_hub
         from ouroboros.context_fit import MinimumViewUnfit
         from ouroboros.live_conversation import LiveConversationTurn
-        from ouroboros.realtime_setup import CALL_ENDED_UNSTARTED, call_ending, preparation_refusal_notice
+        from ouroboros.realtime_setup import (CALL_ENDED_UNSTARTED, call_ending, preparation_refusal_notice,
+                                              sheet_sentence)
         from ouroboros.store import StoreBusy
 
         turn = admitted["realtime_turn"]
@@ -466,7 +467,8 @@ def _close_failed_call(admitted: Dict[str, Any], e: BaseException):
                 with turn._lock:
                     already_closed, turn._closed = turn._closed, True
                 if hub is not None and hub.ended_by_owner:  # the owner's End came first: it stays the owner's
-                    reason, notice, words = "finished", None, {"detail": CALL_ENDED_UNSTARTED}  # no transcript
+                    reason, notice = "finished", None
+                    words = sheet_sentence("call_ended", CALL_ENDED_UNSTARTED)  # no transcript
                     ending = call_ending(reason, "ok", opened=False)
                 else:
                     reason, notice = "context_capacity", preparation_refusal_notice(turn, e)
@@ -479,9 +481,10 @@ def _close_failed_call(admitted: Dict[str, Any], e: BaseException):
                                   "reason": reason})
                 return {"code": reason, "words": ending[0], "usage": ending[1]}
             busy = isinstance(e, StoreBusy) or isinstance(e.__cause__, StoreBusy)
-            close_hub(turn.spec.call_id, "store_busy" if busy else "call_start_failed",
-                      detail=("The local store is busy. Please try the call again." if busy else
-                              "The call could not start. Please try again."))
+            reason = "store_busy" if busy else "call_start_failed"
+            close_hub(turn.spec.call_id, reason, **sheet_sentence(reason, (
+                "The local store is busy. Please try the call again." if busy else
+                "The call could not start. Please try again.")))
 
 
 def _report_call_context_refusal(admitted, unfit, ending) -> None:

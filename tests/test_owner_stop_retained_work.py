@@ -16,6 +16,7 @@ from ouroboros import delegate_collection as collection
 from ouroboros import delegate_custody as custody
 from ouroboros import delegate_custody_current as current
 from ouroboros import delegate_terminal as terminal
+from ouroboros import host_notice, i18n_memory
 from ouroboros import owner_stop_receipt as osr
 from ouroboros.cancel_intents import SCOPE_CASCADE, STOP_POLICY_FINALIZE, request_cancel
 from ouroboros.delegate_output import delegated_output_source_projection
@@ -567,8 +568,160 @@ def test_unreadable_receipt_claims_wrap_up_only_with_the_stops_own_provenance(tm
     write_task_result(tmp_path, "wrap", "running")
     intent, _stop = _wrap_up(tmp_path, "wrap")
     unknown = osr.terminal_event_fields(tmp_path, "wrap")[EVENT_FIELD]
-    assert unknown == {"id": f"cascade:wrap:{intent['request_id']}:retained_work",
-                       "text": "Work saved at Wrap up could not be read; what was kept is unknown."}
+    sentence = "Work saved at Wrap up could not be read; what was kept is unknown."
+    notice = {"lines": [[host_notice.clause(sentence)]]}
+    assert unknown == {"id": f"cascade:wrap:{intent['request_id']}:retained_work", "text": sentence, "notice": notice}
+    row = {"direction": "system", "system_type": "custody_notice", "chat_id": 17, "task_id": "wrap",
+           "delivery_id": unknown["id"], "text": sentence}
+    assert list(osr.saved_notices(tmp_path, [row]).values()) == [notice], "a reload says it with no receipt to read"
+
+
+NOTE = "Synthetic {x} note: `$HOME` kept."
+# A receipt with a row of every kind, all of it synthetic.
+LISTED = {
+    "gap": "predecessor_receipt_unavailable",
+    "runs": [
+        {"run_id": "run-1", "state": "cancelled", "output_state": "retained_complete", "accounting": {"cost_usd": 1.5},
+         "patch": {"apply_pending": True, "capture": {"status": "ready_with_changes"}}},
+        {"run_id": "run-2", "state": "failed", "output_state": "retained_partial", "accounting": {"settled": False},
+         "gaps": ["retained_output_unavailable"], "patch": {"disposition": "rejected", "capture": {
+             "status": "failed", "result_lost": True, "file_output_count": 2, "disposition": "rejected",
+             "disposed_by": "task-9", "has_unapplied_file_outputs": True,
+             "manifest_read": {"path": "/synthetic/run-2.json"}}}}],
+    "children": [
+        {"task_id": "kid-1", "status": "failed", "result_state": "answer", "gap": "child_receipt_unavailable",
+         "terminal_host_notice": NOTE, "terminal_provider_notice": "n" * 250,
+         "custody": {"audit_status": "ok", "open_run_ids": ["run-3"], "pending_invocation_ids": ["start-4"],
+                     "terminal_runs": [{"run_id": "run-5", "state": "succeeded", "output_state": "none_reported",
+                                        "accounting": {"cost_usd": 0.004, "cost_final": True}}]}},
+        {"task_id": "kid-2"}]}
+# Its card row in a language whose every entry only wraps the English in ‹ ›: what stands outside them stays as written.
+MARKED = f"""‹Work saved at Wrap up›:
+- ‹Some earlier root-attempt facts could not be checked.›
+- ‹This task's run run-1 stopped:› ‹full output saved›; \
+‹file changes captured, not applied (whether applying finished is unknown)›; ‹cost about $1.50›
+- ‹This task's run run-2 failed:› ‹partial output saved›; \
+‹file changes lost: the private copy was gone; 2 saved file changes kept, rejected by task task-9;› \
+‹file changes saved separately for recovery only (see capture manifest)›; ‹cost unknown›; ‹accounting not settled›; \
+‹the saved output was not found›
+- ‹Subtask kid-1 (‹Failed›):› ‹its answer is saved›; ‹its saved facts could not all be read›
+- ‹Subtask kid-1:› ‹Host note:› {NOTE}
+- ‹Subtask kid-1:› ‹Host note:› {"n" * 240} ‹… (10 characters omitted)›
+- ‹Subtask kid-1:› ‹Run run-3 is not confirmed finished.›
+- ‹Subtask kid-1:› ‹A requested run (start-4) is not confirmed started.›
+- ‹Subtask kid-1:› ‹Run run-5 finished:› ‹no output reported›; ‹cost $0.0040›
+- ‹Subtask kid-2 (‹status unknown›):› ‹its result is unknown›
+- ‹1 more lines are not shown here; “‹Work saved at Wrap up›” in this task's Files has them all.›
+- ‹Download “‹Work saved at Wrap up›” from this task's Files for the full list and every saved text.›
+- ‹Each subtask's card shows what it saved, and its Files list captured file changes.›"""
+
+
+def _saved_row(root, receipt, logical="L", physical="R"):
+    """An unplaced Wrap up row and its live notice. The row names the logical task, not the attempt holding the
+    receipt. It lacks the canonical sender's timeline placement, so here it is eligible for Find."""
+    _write_reciprocal_retry_root(root, logical, physical, physical_status="cancelled")
+    saved = {**receipt, "task_id": physical, "stop": {"task_id": logical, "request_id": "press-1"}}
+    fields = osr.retained_work_fields(write_task_result(
+        root, physical, "cancelled", delegate_terminal_reconciliation={CHILD_FIELD: saved}))[EVENT_FIELD]
+    return {"ts": "2026-12-22T00:00:01Z", "chat_id": 17, "direction": "system", "role": "system",
+            "type": "custody_notice", "system_type": "custody_notice", "task_id": logical,
+            "delivery_id": fields["id"], "text": fields["text"]}, fields["notice"]
+
+
+def _offered(root, row, monkeypatch):
+    """What one live send of ``row`` leaves in the real translation queue, each key with its English. The generator's
+    wake is not run: it would drain the queue read here."""
+    from ouroboros import ui_translation
+
+    monkeypatch.setattr(ui_translation, "on_language_event", lambda *_event: None)
+    host_notice._MISSES.clear()
+    assert host_notice.notice_line(row, "ru", drive_root=root) == row["text"]
+    assert not i18n_memory.pending_count(root, "ru"), "a read offers nothing"
+    host_notice.view(row, lang="ru", drive_root=root, record_misses=True)
+    return {key: item["context"]["source"] for key, item in i18n_memory.take_pending(root, "ru", 100)}
+
+
+def _mark(root, offered):
+    entries = {key: {"text": f"‹{english}›"} for key, english in offered.items()}
+    i18n_memory.update_memory(root, "ru", lambda doc: (i18n_memory.apply_generated(doc, entries, model="test"), doc)[1],
+                              create=True)
+
+
+def test_the_owner_row_translates_its_closed_words_and_keeps_every_saved_fact_as_written(tmp_path, monkeypatch):
+    """The header and the pointer say the Files link's own label (web/tests/result_files.test.js holds the link), a
+    subtask's state its card's headline. No id, amount, path or host note reaches the translator, and a row lacking one
+    phrase stands whole in its stored English."""
+    from ouroboros.project_dialogue import OUTCOME_PHASE_HEADLINE
+
+    row, notice = _saved_row(tmp_path, LISTED)
+    row["notice"] = notice
+    offered = _offered(tmp_path, row, monkeypatch)
+    assert offered[osr.SAVED_WORK_LABEL] == osr.SAVED_WORK_LABEL and offered["code:task.headline.error"] == "Failed"
+    assert not [key for key in offered if any(fact in key for fact in (
+        "run-", "start-", "kid-", "task-9", "$", "/synthetic", "Synthetic", "nnn"))]
+    _mark(tmp_path, offered)
+    assert host_notice.notice_line(row, "ru", drive_root=tmp_path) == MARKED
+    assert row["text"] == MARKED.replace("‹", "").replace("›", "")
+    _mark(tmp_path / "lacking", {key: text for key, text in offered.items() if key != osr.SAVED_WORK_LABEL})
+    assert host_notice.notice_line(row, "ru", drive_root=tmp_path / "lacking") == row["text"]
+    assert {osr._TASK_WORDS[status]: code for status, code in osr._TASK_CODES.items()} == {
+        OUTCOME_PHASE_HEADLINE[phase]: f"task.headline.{phase}" for phase in ("done", "cancelled", "error")}
+
+    unsaved, _notice = _saved_row(tmp_path, {**LISTED, "publication_gap": "receipt_publication_unconfirmed"})
+    assert unsaved["text"].splitlines()[-3:] == [
+        "- 1 more lines are not shown here.", "- Saving this list could not be confirmed.",
+        "- Each subtask's card shows what it saved, and its Files list captured file changes."]
+    listed = [f"{indent}- {host_notice.lines_text([line])}" for indent, line in osr._owner_rows(LISTED)]
+    assert "recovery only (capture manifest: `/synthetic/run-2.json`); cost unknown" in listed[2]
+    assert listed[-2:] == ["- Subtask kid-2 (status unknown): its result is unknown",
+                           "  - Its delegated runs could not be checked."]
+
+
+def test_a_retried_roots_row_finds_its_receipt_by_exact_delivery_and_english(tmp_path, monkeypatch):
+    """Only reciprocal retries may lend their saved notice, one batch a hop. The delivery and English must both match.
+    The room is the caller's rule: a task's own ``chat_id`` is its birth room, and work moves."""
+    from ouroboros import dialogue_store, task_store
+    from tests.test_chat_search import _search
+
+    row, notice = _saved_row(tmp_path, LISTED)
+    _saved_row(tmp_path, LISTED, "elsewhere", "elsewhere-retry")
+    reads, malformed, real = [], {}, task_store.display_documents
+
+    def display(root, ids, versions=None):
+        reads.append(sorted(ids))
+        return {tid: json.dumps({**json.loads(body), **malformed[tid]}) if tid in malformed else body
+                for tid, body in real(root, ids, versions).items()}
+
+    monkeypatch.setattr(task_store, "display_documents", display)
+
+    def found(**changed):
+        reads.clear()
+        return list(osr.saved_notices(tmp_path, [{**row, **changed}]).values())
+
+    assert found() == [notice] and reads == [["L"], ["R"]]
+    assert found(task_id="R") == [notice] and reads == [["R"]], "a physical sender needs no lineage lookup"
+    assert found(chat_id=2000000) == [notice], "the caller has admitted the row to its room"
+    for changed in ({"delivery_id": "cascade:L:press-2:retained_work"}, {"text": row["text"] + " "},
+                    {"delivery_id": "cascade:elsewhere:press-1:retained_work"}):
+        assert found(**changed) == [] and reads == [["L"], ["R"]], changed
+    for field in ("retry_task_id", "superseded_by"):
+        malformed["L"] = {field: "elsewhere"}
+        assert found() == [] and reads == [["L"]], "a lone pointer cannot address another document"
+    malformed.clear()
+    for field in ("supersedes_task_id", "original_task_id", "timeout_retry_from", "root_task_id"):
+        malformed["R"] = {field: "elsewhere"}
+        assert found() == [] and reads == [["L"], ["R"]], "identical receipt id and words do not prove a backlink"
+    malformed["R"] = {"superseded_by": "L", "retry_task_id": "L"}
+    assert found(text=row["text"] + " ") == [] and reads == [["L"], ["R"]], "a cycle ends the lookup"
+    malformed.clear()
+    reads.clear()
+    dialogue_store.append(tmp_path, "chat", row)
+    status, page = _search(tmp_path, chat_id=17, q="Wrap up")
+    assert status == 200 and [candidate["notice"] for candidate in page["candidates"]] == [notice], "Find says it too"
+    assert reads == [["L"], ["R"]]
+    malformed["R"] = {"supersedes_task_id": "elsewhere"}
+    status, page = _search(tmp_path, chat_id=17, q="Wrap up")
+    assert status == 200 and len(page["candidates"]) == 1 and not page["candidates"][0].get("notice")
 
 
 def test_all_children_and_runs_survive_bounded_prompt_without_review_work(tmp_path, monkeypatch):
@@ -810,20 +963,30 @@ def _write_reciprocal_retry_root(root, logical_id="root-logical", physical_id="r
                                 "timeout_retry_from": logical_id})
 
 
-@pytest.mark.parametrize("mode", ["unarmed_fallback", "armed_then_hardened", "grace_kill"])
+@pytest.mark.parametrize("mode", ["unarmed_fallback", "armed_then_hardened", "grace_kill", "moved_to_project"])
 def test_retried_root_wrap_up_keeps_physical_receipt_and_predecessor_runs_across_fallbacks(tmp_path, monkeypatch, mode):
     """Defect 1: with reciprocal validated retry lineage L -> R, unarmed pending/expired fallback,
     armed-then-hardened Stop now, and grace-deadline kill all publish on R under Stop identity
     (L, request_id), never list R as a Subtask of L, include L's predecessor root runs, and serve
-    task detail, Files download, and get_task_result(include_authority=True) through L and R."""
+    task detail, Files download, and get_task_result(include_authority=True) through L and R. The stored
+    row keeps no notice: a reload, also in the Project the work moved to, says what the live row said."""
     import time
     from collections import deque
+    from ouroboros.projects_registry import bind_task_to_project, create_project
     from ouroboros.tools.registry import ToolContext
     from supervisor import events_chat_delivery as chat_delivery, message_bus, terminal_delivery, workers
+    from tests.test_chat_history_paging import request
+    from tests.test_chat_search import _search
     from tests.test_delegate_retry_consumers import call
     from tests.test_owner_stop_s3 import _fake_queue
 
-    _write_reciprocal_retry_root(tmp_path, "L", "R", physical_status="running", chat_id=17)
+    born_chat = 1 if mode == "moved_to_project" else 17
+    _write_reciprocal_retry_root(tmp_path, "L", "R", physical_status="running", chat_id=born_chat)
+    room = born_chat
+    if mode == "moved_to_project":
+        project = create_project(tmp_path, "moved", name="Moved")
+        room = project["chat_id"]
+        bind_task_to_project(tmp_path, "L", project["id"], room, origin={"absent": "system"})
     write_task_result(tmp_path, "kid", "cancelled", root_task_id="L", parent_task_id="L",
                       result="kid saved answer", terminal_origin="model_final")
     _collect(tmp_path, monkeypatch, tid="L", rid="run-pred", text="predecessor root run output")
@@ -851,7 +1014,7 @@ def test_retried_root_wrap_up_keeps_physical_receipt_and_predecessor_runs_across
             hardened = request_cancel(tmp_path, "L", scope=SCOPE_CASCADE,
                                       requested_stop_policy="immediate")
             assert hardened["request_id"] == req_id and hardened.get("hardened_at")
-    _write_reciprocal_retry_root(tmp_path, "L", "R", physical_status="cancelled", chat_id=17)
+    _write_reciprocal_retry_root(tmp_path, "L", "R", physical_status="cancelled", chat_id=born_chat)
     if mode == "grace_kill":
         final = prepare_terminal_send_event(
             tmp_path, {"id": "R", "root_task_id": "L", "chat_id": 17}, "Timeout notice",
@@ -860,7 +1023,7 @@ def test_retried_root_wrap_up_keeps_physical_receipt_and_predecessor_runs_across
              "terminal_projection_token": "tok_r"}, presence=False)
         chat_delivery._handle_send_message(dict(final), host)
     monkeypatch.setattr(terminal_delivery, "deliver_unreviewed_salvage", lambda *_a, **_k: False)
-    assert terminal_delivery.deliver_cascade_summary(tmp_path, "L", {"chat_id": 17},
+    assert terminal_delivery.deliver_cascade_summary(tmp_path, "L", {"chat_id": born_chat},
                                                      {"R": "cancelled", "kid": "cancelled"})
     for row in terminal_delivery.pending_deliveries(tmp_path):
         chat_delivery._handle_send_message({**row, "_delivery_replay": True}, host)
@@ -896,6 +1059,21 @@ def test_retried_root_wrap_up_keeps_physical_receipt_and_predecessor_runs_across
     assert summary.status == "ok", summary.text
     public = json.loads(summary.text.split("[SUBTASK_OUTCOME]\n", 1)[1].split("\n[/SUBTASK_OUTCOME]", 1)[0])
     assert public["delegated_custody"]["predecessor_terminal_runs"][0]["run_id"] == "run-pred"
+
+    live = {**retained_frames[0], "text": owner_text}
+    assert live["chat_id"] == room and [load_task_result(tmp_path, tid)["chat_id"] for tid in ("L", "R")] == [born_chat] * 2
+    status, page = request(tmp_path, chat_id=str(room))
+    [reloaded] = [row for row in page["messages"] if row.get("card_row_id") == receipt_row_id]
+    assert status == 200 and all(reloaded[field] == live[field] for field in ("text", "notice", "task_id"))
+    found_status, found = _search(tmp_path, chat_id=room, q="Wrap up")
+    assert found_status == 200 and not any(candidate.get("text") == owner_text for candidate in found["candidates"])
+    if room != born_chat:
+        status, old_page = request(tmp_path, chat_id=str(born_chat))
+        assert status == 200 and not any(row.get("card_row_id") == receipt_row_id for row in old_page["messages"])
+    _mark(tmp_path, _offered(tmp_path, live, monkeypatch))
+    said = host_notice.notice_line(reloaded, "ru", drive_root=tmp_path)
+    assert said == host_notice.notice_line(live, "ru", drive_root=tmp_path)
+    assert said.startswith("‹Work saved at Wrap up›:\n- ‹This task's run run-pred stopped:› ‹full output saved›;")
 
 
 def test_degraded_recapture_preserves_same_stop_membership_and_refs_without_false_no_text(tmp_path, monkeypatch):

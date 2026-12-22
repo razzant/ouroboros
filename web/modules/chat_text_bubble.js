@@ -148,6 +148,12 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
             if (meta[key]) bubble.dataset[key] = meta[key];
         }
         if (role === 'user' && Number.isInteger(meta.ownerChatId)) bubble.dataset.ownerChatId = String(meta.ownerChatId);
+        // A call's opening row names its engine and model as typed facts (gateway `call_engine`); the call card says them
+        // in the reader's language. A row without them (an older opening, a malformed value) stays its English words.
+        const engine = role === 'system' && systemType === 'call_open' ? opts.reply?.call_engine : null;
+        if (engine && [engine.engine, engine.model].every(name => typeof name === 'string' && name.trim()) && typeof engine.vision === 'boolean') {
+            bubble.dataset.callEngine = JSON.stringify({ engine: engine.engine, model: engine.model, vision: engine.vision });
+        }
         // A Project's retained copy names its original's room (history's `chat_id`), the room that room's receipts for
         // it name (chat_history_replay.statedOwnerRoom). A copy from before copies named it states none.
         if (role === 'user' && opts.originProjected && Number.isInteger(opts.reply?.chat_id)) {

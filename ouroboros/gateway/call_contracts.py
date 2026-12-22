@@ -6,7 +6,7 @@ publish that protocol to replaceable clients and validate the two call doors.
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 try:
     from typing import Literal, NotRequired, TypedDict
@@ -34,7 +34,8 @@ class CallOpenResponse(TypedDict):
 class CallRefusal(TypedDict):
     ok: Literal[False]
     code: str
-    error: str
+    error: str  # the owner's English sentence, unchanged
+    notice: NotRequired[CallNotice]  # ``error``'s typed phrase, when the host worded the refusal itself
 
 
 class HostCallOpenRequest(TypedDict):
@@ -117,6 +118,17 @@ class CallBye(TypedDict):
     reason: NotRequired[str]
 
 
+class CallNotice(TypedDict):
+    """A call refusal's detail as its typed phrase: the code with one template and its string
+    values, or a composed notice's ``parts``; never its step, instruction or Details."""
+
+    code: str
+    template: NotRequired[str]
+    values: NotRequired[Dict[str, str]]
+    terms: NotRequired[Dict[str, Dict[str, str]]]
+    parts: NotRequired[List[Dict[str, Any]]]
+
+
 class CallState(TypedDict):
     """A call's state; a closed one carries its reason's words and one next step."""
 
@@ -127,6 +139,7 @@ class CallState(TypedDict):
     phase: NotRequired[str]
     detail: NotRequired[str]
     action: NotRequired[Literal["settings", "retry"]]
+    notice: NotRequired[CallNotice]  # ``detail``'s typed phrase (a refused input, a host sentence), for the reader
 
 
 class CallActivity(TypedDict):

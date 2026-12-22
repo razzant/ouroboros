@@ -9,8 +9,13 @@
  * words and one next step.
  * Every word the owner reads is chosen here from the session's facts (`callPresentation`). Calls
  * use the explicitly selected engine.
+ * Language: fixed words are the overlay's and are written only when their English changes, so a translation in place
+ * stays. Words composed here (`data-i18n-fmt`) are this page's: a language change says them again in place
+ * (`ouro:language-changed`), and nothing else of the call moves.
  */
-import { fmt, tx } from '/static/modules/i18n.js';
+import { chromeAttributeSource, chromeTextSource, fmt, patchChromeAttribute, translateNow, tx, withPassiveLookups }
+    from '/static/modules/i18n.js';
+import { noticeWords } from '/static/modules/host_notice_text.js';
 import { bindMenu } from '/static/modules/ui_interactions.js';
 import { createCallStage } from './call_stage.js';
 
@@ -31,6 +36,8 @@ const SLOW_UPLOAD = {
     screen: { reduced: 'Screen reduced · slow upload', paused: 'Screen paused · slow upload' },
     camera: { reduced: 'Camera reduced · slow upload', paused: 'Camera paused · slow upload' },
 };
+// A shown source beside a running tool: the tool's label is the host's data and stays as it is.
+const SHARING_WORK = { screen: 'Screen on · {work}', camera: 'Camera on · {work}' };
 const TOGGLE = {
     keyboard: { icon: KEYBOARD, label: 'Type while talking' },
     voice: { icon: VOICE, label: 'Back to voice' },
@@ -96,7 +103,8 @@ const ENDINGS = {
     // next connection, sends `action: 'settings'` and leaves the numbers in the room's System line; one without does not.
     context_capacity: { words: 'This room does not fit the selected voice engine; the room has the numbers', calm: true,
         action: 'settings', settings: MODEL },
-    // Admission refusals the server words itself; the table adds only the next step.
+    // Admission refusals the server words itself; the table adds only the next step. `model_unavailable` (a saved model
+    // the engine no longer offers) is not listed: it keeps the step every refusal had, Try again, which the owner presses.
     call_model_missing: { action: 'settings', settings: MODEL },
     credential_source: { action: 'settings', settings: MODEL },  // Calls explains the key's source and both remedies
     permission_denied: { sheet: true, words: 'Allow the microphone for Ouroboros in System Settings → Privacy & Security → '
@@ -127,6 +135,35 @@ const CAPACITY_RENEWAL = { words: 'This room no longer fits the selected voice e
     settings: MODEL };
 const ACTION_LABELS = { retry: 'Try again', settings: 'Open Settings', reveal: 'Go to the call',
     open_browser: 'Open in browser', get_app: 'Get the new app' };
+// The host's producers send their fixed sentences with a typed phrase (``composed``). These are the same sentences as
+// an earlier core sends them, bare, exactly as its producers write them (admission: live_conversation.call_offer,
+// gateway/call_ws.py, realtime_credentials.py; endings: realtime_setup.py, presence_recovery.py,
+// supervisor/inline_carrier.py): they read in the interface language too. Any other words a server sends (a provider's
+// sentence, a model id) are shown exactly as sent and never looked up.
+const HOST_SENTENCES = new Set([
+    'Calls (beta) are off.',
+    'Grant this engine its credential in Skills.',
+    'Ouroboros isn’t ready to take calls yet. Try again in a moment, or connect a model in Settings.',
+    'The OpenAI key is assigned to a compatible server. Choose another call engine, or move the server to its own '
+        + 'connection and set a direct OpenAI key in Accounts and keys.',
+    'Call ended before it started.',
+    'The call could not start.',
+    'The call could not start. Please try again.',
+    'The local store is busy. Please try the call again.',
+]);
+const hostSentence = text => (HOST_SENTENCES.has(text) ? tx(text) || text : text);
+
+/** A refusal's typed phrase with one template, said from it in the interface language: the template is the only key,
+ * its values stand as written; '' when there is none (or its translation is empty), and the words stand. */
+const composed = notice => (notice?.template && !notice.parts && !notice.terms ? fmt(notice.template, notice.values) : '');
+
+/** The words of the host notice a closed call carries (the session's `endingNotice`, already checked by call.js: its
+ * code with its template and literal values, or its parts; never its step or details), in the interface language, or ''
+ * when the close has none. */
+function noticePhrase(notice) {
+    if (!notice?.code) return '';
+    return noticeWords({ role: 'system', notice })?.phrase || '';
+}
 
 /** A reason code as `{ kind, base, detail }`: `kind` and `base` are the code before any `:detail`. */
 function reason(code) {
@@ -172,9 +209,9 @@ export function callPresentation(view, live = {}) {
     // One answer is one Speaking, its pauses included: the engine says when it ends (`turn`).
     if (view.turn === 'answering' && live.answered) return { ...base, voice: 'ouroboros', title: 'Ouroboros', sub: 'Speaking',
         voiced: true };
-    // The tool's own label is the host's sentence, shown as it is (or as the install translated it).
+    // The running tools' own names (the driver's label) are data: shown as they are, never looked up.
     if (view.activity?.working) return { ...base, light: 'think', work: true, title: 'Working',
-        sub: view.activity.label ? tx(view.activity.label) : 'Using a tool', subFormatted: Boolean(view.activity.label) };
+        sub: view.activity.label || 'Using a tool', subFormatted: Boolean(view.activity.label) };
     // An answer is awaited (the owner finished, a result or an addressed fact went in) or begun but not yet heard.
     if (live.thinking || view.turn === 'awaiting' || view.turn === 'answering') return { ...base, light: 'think', title: 'Thinking' };
     return { ...base, title: 'Listening', sub: 'Speak whenever you’re ready' };
@@ -187,13 +224,18 @@ function ending(view) {
     const sheet = { mode: 'sheet', light: 'still', voice: '', tone: '', sub: '', small: '', formatted: false, actions: [] };
     const steps = names => names.map(name => name && actionFor(name, entry)).filter(Boolean);
     // An admission refusal is already in the owner's words; this page adds the one next step.
-    if (view.words) return { ...sheet, tone: 'error', light: 'error', title: tx(view.words), formatted: true,
+    if (view.words) return { ...sheet, tone: 'error', light: 'error',
+        title: composed(view.endingNotice) || hostSentence(view.words), formatted: true,
         actions: steps([view.action || entry?.action || 'retry']) };
     // The owner's End with the server's own sentence (a call that never opened has no transcript): that sentence, calm.
-    if (kind === 'finished' && detail) return { ...sheet, title: tx(detail), formatted: true };
+    if (kind === 'finished' && detail) return { ...sheet, title: composed(view.endingNotice) || hostSentence(detail),
+        formatted: true };
     if (!detail && (!view.code || kind === 'finished')) return { ...sheet, title: 'The call ended', sub: 'The room has its transcript' };
-    if (!entry?.words) return { ...sheet, title: detail || 'The call ended', formatted: Boolean(detail),
-        tone: detail ? 'error' : '', light: detail ? 'error' : 'still', actions: steps([view.action || entry?.action]) };
+    // A host notice's own words stand for its detail (an engine's refusal: its phrase, the raw close behind the room's
+    // Details); a server without one sends the sentence alone.
+    const said = composed(view.endingNotice) || noticePhrase(view.endingNotice) || hostSentence(detail);
+    if (!entry?.words) return { ...sheet, title: said || 'The call ended', formatted: Boolean(said),
+        tone: said ? 'error' : '', light: said ? 'error' : 'still', actions: steps([view.action || entry?.action]) };
     const template = detail && entry.words.includes('{detail}') ? entry.words : entry.bare || entry.words;
     const formatted = template.includes('{detail}');
     return { ...sheet, title: formatted ? fmt(template, { detail }) : template, formatted,
@@ -270,6 +312,7 @@ export function createCallCapsule({ page, env = globalThis, visual, light, style
     let keyboard = false;    // the owner asked to type during this call
     let big = false;         // the owner grew the capsule into the big view
     let presented = { mode: 'idle' };
+    let painted = null;      // the facts the last render read: a language change says the same words again
     let note = null;         // a sheet's follow-up line (a copied link)
     let dressed = false;     // Talk appears with its own look, never unstyled before call.css applies
     let lastTurn = 'idle';   // the engine's turn as the last render saw it
@@ -392,6 +435,7 @@ export function createCallCapsule({ page, env = globalThis, visual, light, style
             menu.append(item);
         }
         doc.body.append(menu);
+        translateNow(menu);  // measured against its button at once: in the interface language before that
         button.setAttribute('aria-expanded', 'true');
         binding = bindMenu(menu, { anchor: button, onClose: () => {
             menu.remove();
@@ -442,8 +486,8 @@ export function createCallCapsule({ page, env = globalThis, visual, light, style
             button.innerHTML = source ? source.icon : SHOW;
         }
         const label = source ? source.stop : 'Show Ouroboros your screen or camera';
-        button.title = label;
-        button.setAttribute('aria-label', label);
+        patchChromeAttribute(button, 'title', label);
+        patchChromeAttribute(button, 'aria-label', label);
         if (source) {
             button.setAttribute('aria-pressed', 'true');
             button.removeAttribute('aria-haspopup');
@@ -465,7 +509,8 @@ export function createCallCapsule({ page, env = globalThis, visual, light, style
     function typingPlaceholder(on) {
         const kept = 'callPlaceholder' in field.dataset;
         if (on && !kept) {
-            field.dataset.callPlaceholder = field.placeholder;
+            // The composer's own English, never the overlay's rendering of it: given back, it is translated again.
+            field.dataset.callPlaceholder = chromeAttributeSource(field, 'placeholder', field.placeholder);
             field.placeholder = KEYBOARD_PLACEHOLDER;
         } else if (!on && kept) {
             field.placeholder = field.dataset.callPlaceholder;
@@ -473,10 +518,40 @@ export function createCallCapsule({ page, env = globalThis, visual, light, style
         }
     }
 
+    // Fixed words are the overlay's: written only when their English changes, so a translation in place stays and the
+    // live region says nothing twice. Composed words (`data-i18n-fmt`) are already in the interface language.
     function setWords(element, text, formatted) {
-        if (element.textContent !== text) element.textContent = text;
-        if (formatted) element.dataset.i18nFmt = 'call'; else delete element.dataset.i18nFmt;
+        const was = element.dataset.i18nFmt !== undefined;
+        if (formatted) {
+            if (!was) element.dataset.i18nFmt = 'call';
+            if (element.textContent !== text) element.textContent = text;
+        } else {
+            if (was) delete element.dataset.i18nFmt;
+            if (was || chromeTextSource(element) !== text) element.textContent = text;
+        }
         element.hidden = !text;
+    }
+
+    // The state's words and its tooltip. Composed words keep the tooltip out of the overlay (an opaque fallback).
+    function paintState(presented) {
+        setWords(words.state, presented.title, presented.formatted);
+        if (presented.formatted) patchChromeAttribute(words.state, 'title', null, presented.title);
+        else patchChromeAttribute(words.state, 'title', presented.title);
+    }
+
+    // The second line: a sheet's follow-up, a video error, the shown source with the call's state, or that state alone.
+    function subLine(current, presented) {
+        if (note?.kind === 'copied') return { text: 'Link copied — paste it into your browser', formatted: false };
+        if (note?.kind === 'copy_failed') {
+            return { text: fmt('Copy this address into your browser: {url}', { url: note.url }), formatted: true };
+        }
+        if (current.visionError) return { text: current.visionError, formatted: false };
+        const sharing = SOURCES[current.sharing]?.on || '';
+        if (sharing && presented.sub && presented.subFormatted) {
+            return { text: fmt(SHARING_WORK[current.sharing], { work: presented.sub }), formatted: true };
+        }
+        if (sharing) return { text: presented.sub ? `${sharing} · ${presented.sub}` : sharing, formatted: false };
+        return { text: presented.sub, formatted: Boolean(presented.subFormatted) };
     }
 
     function render() {
@@ -487,7 +562,9 @@ export function createCallCapsule({ page, env = globalThis, visual, light, style
             note = null;
         }
         if (current.turn !== lastTurn) { talking.turn(current.turn); lastTurn = current.turn; }
-        presented = callPresentation(current, { ...talking.facts, heard: light.heard(), owner: light.speaking?.() });
+        const heardFacts = { ...talking.facts, heard: light.heard(), owner: light.speaking?.() };
+        painted = { current, facts: heardFacts };
+        presented = callPresentation(current, heardFacts);
         // A call that ends, or a room that leaves it, takes the big view back to the composer at once.
         if (big && presented.mode !== 'live') { big = false; stage.shrink({ instant: true }); }
         stage.clock(current);
@@ -509,24 +586,18 @@ export function createCallCapsule({ page, env = globalThis, visual, light, style
             callLight: presented.light, callVoice: presented.voice || '', callTone: presented.tone || '',
             callSharing: current.sharing || '', callWork: presented.work ? '1' : '' });
         light.setMode(presented.light, presented.voice || '');
-        setWords(words.state, presented.title, presented.formatted);
-        words.state.title = presented.title;
-        const followUp = note?.kind === 'copied' ? 'Link copied — paste it into your browser'
-            : note?.kind === 'copy_failed' ? fmt('Copy this address into your browser: {url}', { url: note.url }) : '';
-        const sharing = SOURCES[current.sharing]?.on || '';
-        const subText = followUp || current.visionError || (sharing
-            ? `${sharing}${presented.sub ? ` · ${presented.sub}` : ''}` : presented.sub);
-        setWords(words.sub, subText, followUp ? note?.kind === 'copy_failed' : Boolean(presented.subFormatted));
+        paintState(presented);
+        const sub = subLine(current, presented);
+        setWords(words.sub, sub.text, sub.formatted);
         // The words' second line on a phone's chip (call.css): the wave's while a voice speaks (the line only
         // names who, and the wave's colour says it) or while it has nothing to say; else its words.
-        wrap.dataset.callLine = !subText || (presented.voiced && !followUp && !current.visionError) ? 'wave' : 'text';
+        const followUp = note?.kind === 'copied' || note?.kind === 'copy_failed';
+        wrap.dataset.callLine = !sub.text || (presented.voiced && !followUp && !current.visionError) ? 'wave' : 'text';
         const size = $('.call-size');
         size.hidden = sheet;
         size.setAttribute('aria-expanded', String(big));
-        if (size.title !== SIZE[big ? 'big' : 'chip']) {
-            size.title = SIZE[big ? 'big' : 'chip'];
-            size.setAttribute('aria-label', size.title);
-        }
+        patchChromeAttribute(size, 'title', SIZE[big ? 'big' : 'chip']);
+        patchChromeAttribute(size, 'aria-label', SIZE[big ? 'big' : 'chip']);
         $('.call-mute').hidden = sheet;
         $('.call-mute').setAttribute('aria-pressed', String(Boolean(current.muted)));
         renderShow(sheet);
@@ -550,6 +621,25 @@ export function createCallCapsule({ page, env = globalThis, visual, light, style
         renderEntry();
     }
 
+    // A new language says the words composed here again, where they are. The overlay says the fixed words; nothing
+    // else of the call is touched: no state, light, clock, field, focus, menu or entry is written.
+    let languageQueued = false;
+    function onLanguage() {
+        if (languageQueued || gone) return;
+        languageQueued = true;
+        queueMicrotask(() => {
+            languageQueued = false;
+            if (gone || !showing || !painted) return;
+            withPassiveLookups(() => {
+                presented = callPresentation(painted.current, painted.facts);
+                paintState(presented);
+                const sub = subLine(painted.current, presented);
+                setWords(words.sub, sub.text, sub.formatted);
+            });
+        });
+    }
+    env.addEventListener?.('ouro:language-changed', onLanguage);
+
     styled.then(() => {
         if (gone) return;
         dressed = true;
@@ -571,6 +661,7 @@ export function createCallCapsule({ page, env = globalThis, visual, light, style
         note(kind, url = '') { note = kind ? { kind, url } : null; render(); },
         destroy() {
             gone = true;
+            env.removeEventListener?.('ouro:language-changed', onLanguage);
             entryObserver.disconnect();
             entrySizing?.disconnect();
             previewObserver?.disconnect();
