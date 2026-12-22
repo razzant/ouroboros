@@ -485,6 +485,7 @@ def test_no_history_sized_duty_runs_in_the_server_and_the_child_spawns_under_cus
     monkeypatch.setattr(maintenance, "child", unit)
     monkeypatch.setattr(sm, "DATA_DIR", data)
     monkeypatch.setattr(sm, "_periodic_zombie_reconcile", lambda **_kw: None)
+    monkeypatch.setattr(sm, "_LAST_COPY_RETIREMENT", dict.fromkeys(sm._LAST_COPY_RETIREMENT, 0.0))  # due, as at a process's first tick
     maintenance_jobs.record(data, "legacy_reconcile", state="pending")  # a scheduled job: a reason to spawn
     pr.create_project(data, "never-active", origin="reconcile")
     _archive(data, 2)
@@ -500,7 +501,7 @@ def test_no_history_sized_duty_runs_in_the_server_and_the_child_spawns_under_cus
 
     monkeypatch.setattr(unit, "_run", after_sweeps)
     try:
-        sm._periodic_supervisor_maintenance([0.0], [0.0])  # the 600 s and 300 s cadences are due too
+        sm._periodic_supervisor_maintenance([0.0], [0.0])  # the 600 s (both finished-copy passes too) and 300 s cadences are due
         for thread in started:
             if thread is not unit._thread:
                 thread.join(20)

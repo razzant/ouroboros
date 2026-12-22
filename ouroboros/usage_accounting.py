@@ -1313,12 +1313,9 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
         return "released"
     from ouroboros.route_health import observe_attempt_outcome
     observe_attempt_outcome(reservation, accepted=False, exc=exc, payload=payload, connection_profile=getattr(request, "connection_profile", ""))
-    # The sender's raise is known even if retaining its detailed failure was not possible.
-    # Do not infer a remote outcome or a bill, or retire a bound receiver.
-    end = {"_unbound_send_ended": not getattr(exc, "response_body_error", False)}
     receipt = getattr(exc, "stream_receipt", None)
     if isinstance(receipt, dict) and receipt.get("attempt_id") not in (None, "", reservation.attempt_id):
-        mark_unresolved(reservation, "Received stream evidence names another physical attempt", _response_end=end)
+        mark_unresolved(reservation, "Received stream evidence names another physical attempt")
         return "unresolved"
     provider = str(reservation.provider or "").strip().lower()
     stream_usage = getattr(exc, "stream_usage", None)
@@ -1354,7 +1351,7 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
             return "settled"
     mark_unresolved(reservation, _usage_settlement.failure_description(exc), token_source=exc, **named,
                     cost_invalid=bool(usage.get("cost_invalid")) and (provider == "aimlapi" or interrupted or provider == "zai" and isinstance(receipt, dict)),
-                    _response_end={"local_response_ended": True} if unpriced else end)
+                    _response_end={"local_response_ended": True} if unpriced else None)
     return "unresolved"
 
 

@@ -60,13 +60,15 @@ def _track_threads(monkeypatch) -> list:
 
 @pytest.fixture
 def quiet_tick(tmp_path, monkeypatch):
-    """The 600 s cadence alone: no 20 s sweep, no daemon latch, no live owners."""
+    """The 600 s custody cadence alone: no 20 s sweep, no daemon latch, no live owners, and neither finished-copy
+    pass (their own stamps; their home is tests/test_server_maintenance_housekeeping.py)."""
     from ouroboros import claudexor_daemon as daemon_mod
     from ouroboros import post_task_checkpoint, server_maintenance as sm, subscription_census
     from supervisor import active_activity, queue, workers
 
     monkeypatch.setattr(sm, "DATA_DIR", tmp_path)
     monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [time.time()])
+    monkeypatch.setattr(sm, "_LAST_COPY_RETIREMENT", dict.fromkeys(sm._LAST_COPY_RETIREMENT, float("inf")))
     monkeypatch.setitem(subscription_census._PASS, "dispatched", time.time())  # its own cadence: not this fixture's
     monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     # Not this fixture's duty: the real child's own thread would outlive the test (it has its own tests).
@@ -266,10 +268,6 @@ def test_a_closed_generation_stops_the_sweep_before_its_next_mutation(quiet_tick
                         lambda root, **kw: done.append("reap") or stop.set() or [])
     monkeypatch.setattr(sm, "_reconcile_delegated_runs", lambda live, **kw: done.append("reconcile"))
     monkeypatch.setattr(sm, "_cursor_refresh_settled_terminals", lambda live=None: done.append("cursor"))
-    monkeypatch.setattr(sm, "_prune_worktrees", lambda: done.append("worktrees"))
-    monkeypatch.setattr(sm, "_prune_delegated_snapshots", lambda: done.append("snapshots"))
-    monkeypatch.setattr(sm, "_prune_engine_runtimes", lambda: done.append("engine"))
-    monkeypatch.setattr(sm, "_prune_review_checkouts", lambda stop_event=None: done.append("review_checkouts"))
 
     assert sm._CUSTODY_SWEEP_LOCK.acquire(blocking=False)
     sm._run_periodic_custody_sweep(stop)
@@ -280,8 +278,7 @@ def test_a_closed_generation_stops_the_sweep_before_its_next_mutation(quiet_tick
     monkeypatch.setattr(pc, "reap_orphaned_processes", lambda root, **kw: done.append("reap") or [])
     assert sm._CUSTODY_SWEEP_LOCK.acquire(blocking=False)
     sm._run_periodic_custody_sweep(threading.Event())
-    assert done == ["reap", "reconcile", "cursor", "worktrees", "snapshots", "engine", "review_checkouts"], \
-        "an open generation runs every step, the working copies' retirers after the delegated runs"
+    assert done == ["reap", "reconcile", "cursor"], "an open generation runs every step"
 
     done.clear()
     closed = threading.Event()
@@ -309,9 +306,6 @@ def test_a_raising_reap_still_reaches_the_delegated_reconcile_and_a_clean_pass_r
     monkeypatch.setattr(pc, "reap_orphaned_processes", failing_reap)
     monkeypatch.setattr(sm, "_reconcile_delegated_runs", lambda live, **kw: done.append("reconcile"))
     monkeypatch.setattr(sm, "_cursor_refresh_settled_terminals", lambda live=None: done.append("cursor"))
-    for name in ("_prune_worktrees", "_prune_delegated_snapshots", "_prune_engine_runtimes"):
-        monkeypatch.setattr(sm, name, lambda: None)
-    monkeypatch.setattr(sm, "_prune_review_checkouts", lambda stop_event=None: None)
 
     for streak in (1, 2):
         done.clear()
@@ -355,9 +349,6 @@ def test_a_failing_read_below_the_real_reconcile_and_cursor_steps_is_named_faile
     monkeypatch.setattr(delegate_terminal, "refresh_recently_settled_terminals", lower_read("cursor"))
     for name in ("recoverable_handles", "continuation_handles"):
         monkeypatch.setattr(delegate_recovery, name, lambda *a: set())
-    for name in ("_prune_worktrees", "_prune_delegated_snapshots", "_prune_engine_runtimes"):
-        monkeypatch.setattr(sm, name, lambda: None)
-    monkeypatch.setattr(sm, "_prune_review_checkouts", lambda stop_event=None: None)
     steps = ("reconcile_delegated_runs", "cursor_refresh_settled_terminals")
 
     with caplog.at_level(logging.INFO, logger=sm.log.name):
@@ -390,9 +381,6 @@ def receipt_sweep(quiet_tick, monkeypatch):
     monkeypatch.setattr(process_scope, "settle_task_scopes", lambda *a: None)
     monkeypatch.setattr(sm, "_reconcile_delegated_runs", lambda *a, **kw: None)
     monkeypatch.setattr(claudexor_exit_facts, "refresh_route_health", lambda: later_steps.append("route_health"))
-    for name in ("_prune_worktrees", "_prune_delegated_snapshots", "_prune_engine_runtimes",
-                 "_release_finished_scratch", "_prune_review_checkouts", "_record_engine_pass"):
-        monkeypatch.setattr(sm, name, lambda *a, **kw: None)
 
     def run_pass():
         latch = sm._CUSTODY_SWEEP_LOCK

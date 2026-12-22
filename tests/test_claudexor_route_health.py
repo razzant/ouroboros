@@ -272,9 +272,6 @@ def custody_sweep(monkeypatch, tmp_path):
     monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     monkeypatch.setattr(sm, "_reconcile_delegated_runs", lambda *a, **k: calls.append("delegated_runs"))
     monkeypatch.setattr(sm, "_cursor_refresh_settled_terminals", lambda *a, **k: None)
-    for name in ("_prune_worktrees", "_prune_delegated_snapshots", "_prune_engine_runtimes"):
-        monkeypatch.setattr(sm, name, lambda: None)
-    monkeypatch.setattr(sm, "_prune_review_checkouts", lambda stop_event=None: None)
     monkeypatch.setattr(facts, "refresh_route_health", lambda *a, **k: calls.append("route_health"))
 
     def run(stop_event=None):

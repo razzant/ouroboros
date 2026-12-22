@@ -100,7 +100,7 @@ types match its encoding. No network work runs in the transaction.
   the writer census that the local reply arrived, including when the
   first write of a terminal job bill fails or a complete rejected Z.ai tool
   reply has a disputed bill. The response ended while accounting stays open.
-  A finished unbound send can also keep this fact when exception evidence
+  A finished unbound video send can also keep this fact when exception evidence
   could not be written; the tool owns its work until it returns. Job settlement
   records the observed terminal `provider_job_status` and any failure. A later
   bill refines the same attempt.

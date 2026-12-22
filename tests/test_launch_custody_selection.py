@@ -480,6 +480,69 @@ def test_a_leftover_executor_record_reads_what_its_launch_owes_from_every_store(
         _settle(record.local_proc, identities=[(pid, birth)])
 
 
+# --------------------------------------------------------------------------- an executor entry whose record file is gone
+# The executor unlinks a finished command's record file before its entry leaves the set, and that removal may not
+# have landed: the entry is then all that is left, and the retention reader answers from what it still names.
+
+
+@pytest.mark.parametrize(("case", "held"), [
+    ("file gone, local pid gone", []),
+    ("file gone, local pid gone, stop unconfirmed", []),
+    ("file gone, local pid not provably gone", [("t-a", _PID, "pending")]),
+    ("file torn, local pid gone", [("t-a", 0, "unreadable")]),
+    ("file gone, docker", [("t-a", 0, "unreadable")]),
+])
+def test_an_executor_entry_whose_record_file_is_gone_answers_by_what_it_still_names(tmp_path, monkeypatch, case, held):
+    """Absent is not unreadable. A local entry without its file is over once its recorded PID is provably gone, even
+    with a stop stamped on it (nothing is left to stop by), and pending until then. A file that exists and cannot be
+    read stays unknown, and so does a Docker-backed entry without its file: no host PID proves a backend's end."""
+    from ouroboros import launch_custody, owned_shutdown, platform_layer
+
+    docker = "docker" in case
+    path = tmp_path / "state" / "workspace_executor_processes" / "foreground-left.json"
+    record = {"id": path.stem, "schema_version": 1, "owner": "ouroboros_workspace_executor", "record_type": "foreground",
+              "executor_type": "docker_exec" if docker else "local", "executor_id": "host", "task_id": "t-a",
+              "host_pid": 0 if docker else _PID, "created_at": "t",
+              **({"container_name": "bench", "backend_pidfile": "/tmp/ouroboros-exec-left.pid"} if docker else {})}
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(record), encoding="utf-8")
+    assert owned_shutdown.record_executor_process(path, record)
+    if "unconfirmed" in case:
+        assert owned_shutdown._stamp(tmp_path, "unconfirmed_since", lambda entry: True)
+    if "torn" in case:
+        path.write_text("{torn", encoding="utf-8")
+    else:
+        path.unlink()
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: "not provably gone" not in case)
+
+    custody = launch_custody.read_custody(tmp_path, every_drive=True)
+    assert launch_custody.retained_processes(tmp_path, custody, matches=lambda *_: True) == held
+
+
+def test_a_finished_family_is_not_held_by_a_stale_foreground_entry(tmp_path, monkeypatch):
+    """The drive-level consequence. A sibling's finished command left its entry in the set: its record file was
+    unlinked and the set's removal did not land. Until its PID is provably gone the family's drive waits as
+    exit-unconfirmed, never as unreadable custody; then the drive goes, with the entry still named in the set."""
+    from ouroboros import drive_use, owned_shutdown, platform_layer
+    from ouroboros.task_results import write_task_result
+    from tests._child_drive_fixtures import TASK, _drive, _pending_foreground, _settle as settle_drive
+
+    root = tmp_path / "data"
+    drive, sibling = _drive(root, "task_drives", TASK), _drive(root, "task_drives", "sibling")
+    write_task_result(root, "lead", "completed")
+    for task, path in ((TASK, drive), ("sibling", sibling)):
+        write_task_result(root, task, "completed", parent_task_id="lead", root_task_id="lead", child_drive_root=str(path))
+    pid, gone = 7_455_321, []
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda read_pid: read_pid == pid and bool(gone))
+    record = _pending_foreground(root, monkeypatch, pid)
+    record.unlink()  # the executor's order: the file first, then the set's entry
+
+    assert settle_drive(root, drive)["reason"] == drive_use.PROCESS_PENDING
+    gone.append(pid)
+    assert settle_drive(root, drive)["status"] == "removed"
+    assert [entry["host_pid"] for entry in owned_shutdown.owned_records(root)] == [pid], "only its hold is gone"
+
+
 # --------------------------------------------------------------------------- batching
 
 

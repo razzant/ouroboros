@@ -645,26 +645,26 @@ def settle_task_mailbox(canonical_root: Any, task_id: str, mailbox_root: Any, *,
 
 def _write_custody_fields(canonical_root: Any, task_id: str, observed: Dict[str, Any],
                           fields_for: Callable[[Dict[str, Any]], Dict[str, Any]],
-                          basis: Optional[tuple] = None, applied: Optional[List[bool]] = None,
-                          closed: Optional[Callable[[], bool]] = None) -> None:
-    """Same-status write of the custody fields ``fields_for(CURRENT)`` yields for the
-    row-locked CURRENT (never a row read earlier): a changed attempt basis aborts, a covered
-    projection writes nothing (no timestamp churn), a generation ``closed()`` at the commit
-    retains. ``applied`` gets True on a real write."""
+                          basis: Optional[tuple] = None, closed: Optional[Callable[[], bool]] = None) -> None:
+    """Same-status write of the custody fields ``fields_for(CURRENT)`` yields for the row-locked CURRENT (never a row
+    read earlier): a changed attempt basis aborts, a generation ``closed()`` at the commit retains, and a covered
+    projection writes nothing: no timestamp churn, and no fold of the tree for a swarm receipt only a write changes."""
+    wrote = [False]  # the projector's last run produced a patch (the store may run it more than once for one write)
     def project(current: Dict[str, Any], _incoming: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        wrote[0] = False
         if closed is not None and closed():
             raise _Retained("generation_closed")  # re-asked at the commit itself, not only before the walk
         if not current or (basis is not None and attempt_basis(current) != basis):
             return None
         patch = {key: value for key, value in fields_for(current).items() if current.get(key) != value}
-        if not patch:
-            return None
-        if applied is not None:
-            applied.append(True)
-        return {**patch, "status": current["status"]}
+        wrote[0] = bool(patch)
+        return {**patch, "status": current["status"]} if patch else None
 
-    write_task_result(canonical_root, task_id, str(observed.get("status") or ""), _field_projector=project,
-                      strict_existing_dict=True)
+    stored = write_task_result(canonical_root, task_id, str(observed.get("status") or ""), _field_projector=project,
+                               strict_existing_dict=True, _refresh_swarm_receipt=False)
+    if wrote[0]:  # the receipt folds its whole tree: only for a row this write changed
+        from ouroboros.swarm_receipt import refresh_for_task
+        refresh_for_task(canonical_root, stored)
 
 
 # ------------------------------------------------------------ store view (pure)

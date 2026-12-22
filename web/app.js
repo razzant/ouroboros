@@ -736,7 +736,7 @@ function cancelProjectPaint(pid, inst) {
 }
 
 // A Project room that is left keeps its content while it leaves and while it is away (room_retire.js); app.js says when.
-const rooms = createRoomRetirement({ instances: projectInstances, cancelPaint: cancelProjectPaint, restorePlaces, latestState: () => stateSnapshots.latest?.() });
+const rooms = createRoomRetirement({ instances: projectInstances, cancelPaint: cancelProjectPaint, restorePlaces, latestSnapshot: stateSnapshots.latestSnapshot });
 
 // Main is away while nothing of it shows (behind another page, covered by a Project); back, it returns. A hidden window
 // changes neither: Main shown in it stays live (chat.js reconciles it quietly once shown), Main away waits to be shown.

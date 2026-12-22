@@ -12,7 +12,7 @@ declared outputs there no complete capture consumed hold it the same way (``kept
 and so does a finished child's own scratch while its parent line still waits on its result (``parent_hold``);
 new records name an ``obs-*`` container with an ordinary nonce marker beside its empty ``w/`` workspace.
 This module owns identity and shared directory checks (allocation: ``session_scratch_allocation``, called directly by ``workspace_preflight._session_scratch``); ``workspace_preflight`` serializes preparation and runs the
-custody pass over finished tasks.
+release over finished tasks (``release_finished_scratch``, on the server's copy-retirement pass).
 """
 from __future__ import annotations
 

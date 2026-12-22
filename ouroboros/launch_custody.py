@@ -361,9 +361,11 @@ def _executor_retention(record, pid):
 
 def retained_processes(drive_root, custody, *, matches, watch=None, checkpoint=lambda: None, read_spared_roots=None):
     """Read-only retirement facts ``(owner, pid, live|pending|unreadable)``. Absence of a ledger
-    copy or a launch marker does not undo an executor, a legacy row or a pending stop. This
+    copy or a launch marker does not undo an executor, a legacy row or a pending stop; a local executor
+    entry whose own record file is gone (``owned_shutdown._record_gone``) answers by its recorded PID alone. This
     selection is for folder retention only; it grants neither stop scope nor signal authority."""
     from ouroboros import workspace_executor as executor
+    from ouroboros.owned_shutdown import _record_gone
     from ouroboros.process_census import read_identities
 
     if not custody.readable or custody.blind:
@@ -385,6 +387,10 @@ def retained_processes(drive_root, custody, *, matches, watch=None, checkpoint=l
         record_id = entry.get("record_id")
         if record_id in custody.damaged:
             found.append((owner, pid, "unreadable"))
+        if entry.get("executor_type") == "local" and _record_gone(entry):
+            if leftover := _executor_retention(entry, pid):
+                found.append((owner, pid, leftover))
+            continue  # a stop stamped on it has nothing left to stop by
         if entry.get("unconfirmed_since"):
             found.append((owner, pid, "pending"))
         ledger = entry.get("ledger_entry")

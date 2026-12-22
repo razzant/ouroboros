@@ -463,6 +463,39 @@ def test_a_held_seat_lock_keeps_the_home_waiting_until_it_is_free(data, recorded
     assert maintenance_jobs.job(data, job.JOB)["waiting"]["seats"] == []
 
 
+@pytest.mark.parametrize("layout", ["thread", "successor"])
+def test_a_home_whose_copy_another_home_keeps_is_compressed_in_place_under_that_homes_lock(data, recorded, layout):
+    """A thread's copy, and one handed to a successor, keep their receipt in the home of the operation they name.
+    The owner's removal leaves that home alone while the copy lives; compressing it changes no path and no byte the
+    receipt is read by, so the job does not wait for the copy. It does wait for a worker at the home that keeps the
+    copy: that home's lock, never this home's own, serializes every writer of this evidence."""
+    from ouroboros import review_checking, review_checking_prune
+    from ouroboros.task_results import write_task_result
+
+    write_task_result(data, "done", "completed")
+    home, files = _seat(data, "done", "turn")
+    pointer, keeper = (({"thread_seat": "plan:critic"}, "thread:plan:critic") if layout == "thread"
+                       else ({"held_home": "stopped"}, "stopped"))
+    (home / "checking.json").write_text(json.dumps({"schema": 1, "task_id": "done", "operation_id": "turn", **pointer}),
+                                        encoding="utf-8")
+    keeper = review_checking.seat_dir(data, "done", keeper)  # its copy is present and names the turn
+    _write(keeper / "area.noindex" / "big.log")
+    (keeper / "checking.json").write_text(json.dumps(
+        {"schema": 1, "task_id": "done", "operation_id": "turn", **pointer} if layout == "thread" else
+        {"schema": 1, "task_id": "done", "operation_id": "stopped", "holder_operation_id": "turn"}), encoding="utf-8")
+    removal = {found.name: verdict for found, verdict, _task in review_checking_prune.finished_seat_homes(
+        data, lambda _task_id: False, lambda: False)}
+    assert removal == {home.name: "in_use", keeper.name: "in_use"}, "Storage -> Free keeps both"
+    with review_checking._seat_locked(keeper) as held:
+        assert held
+        _run(data)
+    assert not recorded and maintenance_jobs.job(data, job.JOB)["waiting"]["seats"] == sorted([home.name, keeper.name])
+    write_task_result(data, "other", "completed")  # the next pass
+    _run(data)
+    assert {path for path, _owned in recorded} == {files["evidence"], files["test"]}
+    assert maintenance_jobs.job(data, job.JOB)["waiting"]["seats"] == [keeper.name]
+
+
 def test_an_unreadable_listing_fails_the_run_and_marks_nothing_covered(data, recorded, monkeypatch):
     _evidence(data, "done", live_files=False)
     real, refused = os.scandir, data / "task_results" / "artifacts"

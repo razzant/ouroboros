@@ -601,7 +601,7 @@ def test_addressed_read_late_answer_keeps_the_selected_terms_without_reading_the
     row = _late_quiz_row(quiz, text=comment or "2. Proceed")
     follower = {"chat_id": 1, "direction": "in", "ts": ts(3), "text": "Later words"}
     chat(tmp_path, [row, follower])
-    monkeypatch.setattr(owner_quiz, "quiz_states", lambda *_: pytest.fail("an exact read reopened the current card"))
+    monkeypatch.setattr(owner_quiz, "quiz_states", lambda *_, **kw: pytest.fail("an exact read reopened the current card"))
     ctx, address = ctx_for(tmp_path), addr(row)
 
     exact = _memory_read(ctx, rows=True, **{"from": address, "to": address})
