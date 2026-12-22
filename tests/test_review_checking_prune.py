@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import time
 from pathlib import Path
 
@@ -16,9 +17,11 @@ import pytest
 from ouroboros import delegate_custody_current as current
 from ouroboros import review_checking as rc
 from ouroboros import review_checking_prune as rp
+from ouroboros import review_continuation
 from ouroboros import server_maintenance as sm
 from ouroboros.delegate_custody import RunCustody
 from ouroboros.utils import utc_now_iso
+from tests import _worlds
 from tests.test_review_checkout_lifecycle import (
     EDIT, LOG, TASK, _boom, _frozen, _seat, _thread, _work, directory_source,
 )
@@ -852,6 +855,184 @@ def test_a_seat_without_a_receipt_keeps_its_only_copy_when_its_stage_is_lost_and
     assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
     assert [entry["type"] for entry in _residual_entries(root, ".cache/calibration.bin")] == ["file"]
     assert _saved_residual(root, cache)
+
+
+# ---- the strict residual capture: the only save of a copy no receipt describes -------------------------------------
+
+FINDING = b"the reviewer's own finding\n"
+
+
+def _lay_subject(folder):
+    """An author's repository that ignores the reviewer's evidence folder, as this body's own ``.gitignore`` does."""
+    repo = folder / "author"
+    repo.mkdir()
+    for args in (("init", "-q"), ("config", "user.email", "a@b"), ("config", "user.name", "a")):
+        _git(repo, *args)
+    (repo / ".gitignore").write_text(f"*.log\n{rc.EVIDENCE_DIRNAME}/\n", encoding="utf-8")
+    (repo / "f.txt").write_bytes(b"v0\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "init")
+
+
+def _kept_copy(tmp_path, layout="one_shot", *, seat="plan_review:seat"):
+    """A local Git copy of a staged candidate with everything a reviewer can leave in it, as ``(root, copy, the
+    operation that holds it)``. ``thread``: a sticky thread's current turn; ``successor``: a stopped seat's copy handed
+    to its explicit successor; ``..._home_gone``: a cleanup removed the home of the operation that holds it."""
+    root, repo = tmp_path / "data", tmp_path / "author"
+    _worlds.clone_repository(_worlds.world("review-copy-subject", _lay_subject) / "author", repo)
+    (repo / "candidate.txt").write_bytes(b"the author's staged candidate\n")
+    _git(repo, "add", "candidate.txt")
+    source = rc.freeze_checking_source(repo, data_root=root, subject=rc.SUBJECT_INDEX)
+    operation = "turn-1" if layout.startswith("thread") else "op-1"
+    area = Path(rc.thread_seat_area(root, TASK, seat, source, operation_id=operation) if layout.startswith("thread")
+                else rc.prepare_seat_area(root, TASK, operation, source))
+    if layout.startswith("successor"):
+        (area / "first.txt").write_bytes(b"the stopped run's file\n")
+        rc.terminal_seat_evidence(root, TASK, operation, {"summary": {"state": "interrupted"}}, hold=True)
+        operation = "op-2"
+        review_continuation.transfer_checking_copy(root, TASK, "op-1", operation)
+    (area / "committed.txt").write_bytes(b"committed work\n")
+    _git(area, "add", "committed.txt")
+    _git(area, "commit", "-qm", "the reviewer's commit")
+    (area / "f.txt").write_bytes(b"edited\n")
+    (area / "note.txt").write_bytes(b"a new file\n")
+    (area / "run.log").write_bytes(b"an ignored output\n")
+    (area / rc.EVIDENCE_DIRNAME).mkdir()
+    (area / rc.EVIDENCE_DIRNAME / "finding.txt").write_bytes(FINDING)
+    if layout.endswith("home_gone"):
+        shutil.rmtree(rc.seat_dir(root, TASK, operation))
+    return root, area, operation
+
+
+def _saved(root, receipt):
+    """What RECEIPT's residual capture holds, through the container's own reader: ``(each saved file's bytes by path,
+    the ignored entries it only lists, the commit bundle)``."""
+    from ouroboros import task_source_store as tss
+
+    capture, read = receipt["residual_capture"], lambda rel: tss.get_source_bytes(root, TASK, rel)
+    files = {rel: read(entry["blob"]) for rel, entry in json.loads(read(capture["manifest"]))["files"].items()
+             if entry["type"] == "file"}
+    return files, [row["path"] for row in json.loads(read(capture["receipt"]))["released_ignored"]], read(capture["bundle"])
+
+
+def _held(report):
+    return [row["class"] for row in report["holds"]]
+
+
+@pytest.mark.parametrize("layout", ["one_shot", "thread", "thread_home_gone", "successor", "successor_home_gone"])
+def test_a_copy_without_a_receipt_goes_once_everything_it_holds_reads_back(tmp_path, monkeypatch, layout):
+    """A copy whose own capture failed, or found no operation home, has one save left. It holds what the reviewer
+    changed, added and committed and the evidence folder the host promises to keep, though the repository ignores it;
+    other ignored outputs are listed. Its receipt stands where the pass reads it, in the home of the operation that
+    holds the copy (made again when a cleanup removed it), never on the predecessor's receipt."""
+    root, area, operation = _kept_copy(tmp_path, layout)
+    predecessor, tip = rc._receipt(root, TASK, "op-1"), _git(area, "rev-parse", "HEAD")
+    source = json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))["source"]
+    monkeypatch.setattr(rc, "_git_delta", _boom)
+    _custody(monkeypatch, settled=[area])
+
+    report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
+    assert (report["released"], report["errors"]) == (1, []) and not area.exists()
+    receipt = rc._receipt(root, TASK, operation)
+    assert (receipt["status"], receipt["auto_captured"], receipt["source"]) == ("retained", True, source)
+    files, listed, bundle = _saved(root, receipt)
+    assert (files["f.txt"], files["note.txt"]) == (b"edited\n", b"a new file\n")
+    assert files[f"{rc.EVIDENCE_DIRNAME}/finding.txt"] == FINDING and listed == ["run.log"]
+    elsewhere = tmp_path / "elsewhere"  # a repository that never had the commit: only the bundle can bring it
+    _git(tmp_path, "clone", "-q", "--no-local", str(tmp_path / "author"), str(elsewhere))
+    (tmp_path / "commits.bundle").write_bytes(bundle)
+    _git(elsewhere, "fetch", "-q", str(tmp_path / "commits.bundle"), "HEAD")
+    assert _git(elsewhere, "rev-parse", "FETCH_HEAD") == tip
+    assert _git(elsewhere, "show", "FETCH_HEAD:committed.txt") == "committed work"
+    if layout.startswith("successor"):
+        assert predecessor["status"] == "retained" and rc._receipt(root, TASK, "op-1") == predecessor
+
+
+@pytest.mark.parametrize("lost", ["a_saved_file", "the_receipt"])
+def test_a_save_that_does_not_read_back_keeps_the_copy_and_is_never_overwritten(tmp_path, monkeypatch, lost):
+    """The save answered, yet what it wrote is not there when it is read back: a file's row in the container (each row
+    was verified as it was written), or the receipt itself. Nothing is left that a later pass could release the copy on,
+    and the copy and its marker stay as they were. The next pass saves the copy and lets it go; every row that survived
+    stands as first saved."""
+    from ouroboros import task_source_store as tss
+    from ouroboros import workspace_residual as wr
+
+    root, area, operation = _kept_copy(tmp_path)
+    marker, gone = (area.parent / "checking.json").read_bytes(), set()
+    monkeypatch.setattr(rc, "_git_delta", _boom)
+    _custody(monkeypatch, settled=[area])
+    name = "capture_workspace_to_container" if lost == "a_saved_file" else "prepare_review_seat_release"
+    real = getattr(wr, name)
+
+    def loses(*args, **kwargs):
+        done = real(*args, **kwargs)
+        if lost == "the_receipt":
+            (Path(done["receipt"]["evidence_dir"]) / "summary.json").unlink()
+        else:
+            gone.add(json.loads(tss.get_source_bytes(root, TASK, done["manifest"]))["files"]["note.txt"]["blob"])
+            assert all(tss.retire_source(root, TASK, row, reason="lost after its write was verified") for row in gone)
+        return done
+
+    def rows():
+        return {row["path"]: (row["sha256"], row["stored_at"])
+                for row in tss.list_sources(root, TASK, category="workspace_residual")}
+
+    with monkeypatch.context() as fault:
+        fault.setattr(wr, name, loses)
+        report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
+    assert (report["released"], _held(report)) == (0, ["capture_unproven"])
+    assert rc._receipt(root, TASK, operation).get("status") not in rc._RECEIPTED
+    assert (area / "note.txt").read_bytes() == b"a new file\n" and (area.parent / "checking.json").read_bytes() == marker
+    first = rows()
+
+    assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
+    assert _saved(root, rc._receipt(root, TASK, operation))[0]["note.txt"] == b"a new file\n"
+    again = rows()
+    assert first and {path: again[path] for path in first} == first and gone <= set(again)
+
+
+def test_an_interrupted_removal_never_lands_on_the_save_that_allowed_it(tmp_path, monkeypatch):
+    """A removal that stops half way leaves a remnant under the receipt its save wrote. Its release at a later pass
+    saves nothing again: a second capture would put "missing" over the reviewer's files."""
+    from ouroboros import subagent_worktrees as sw
+
+    root, area, operation = _kept_copy(tmp_path)
+    monkeypatch.setattr(rc, "_git_delta", _boom)
+    _custody(monkeypatch, settled=[area])
+
+    def half(path):
+        for name in ("f.txt", "note.txt") if Path(path) == area else ():
+            (area / name).unlink()
+
+    with monkeypatch.context() as stopped:
+        stopped.setattr(sw, "_force_rmtree", half)
+        report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
+    assert _held(report) == ["removal_failed"] and area.is_dir() and not (area / "note.txt").exists()
+    first = _saved(root, rc._receipt(root, TASK, operation))
+    assert (first[0]["f.txt"], first[0]["note.txt"]) == (b"edited\n", b"a new file\n")
+    assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
+    assert _saved(root, rc._receipt(root, TASK, operation)) == first
+
+
+def test_a_copy_never_takes_the_receipt_of_the_copy_its_operation_keeps(tmp_path, monkeypatch):
+    """A crash between a thread's refreshed copy and its new marker leaves two copies one operation names: its own work,
+    moved aside into the operation's home, and the fresh one in the thread's home. The fresh copy's save must not become
+    the receipt of the other, whose work would then go unsaved; it waits for that copy to go on its own save."""
+    root = tmp_path / "data"
+    seat = next(name for name in (f"plan_review:{number}" for number in range(64))  # the pass meets the fresh copy first
+                if rc.seat_dir(root, TASK, f"thread:{name}").name < rc.seat_dir(root, TASK, "turn-1").name)
+    root, area, operation = _kept_copy(tmp_path, "thread", seat=seat)
+    marker = json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))
+    aside = rc.seat_dir(root, TASK, operation) / area.name
+    rc._move_area(area, aside, marker["git"])
+    rc._materialize(area, marker["source"])
+    monkeypatch.setattr(rc, "_git_delta", _boom)
+    _custody(monkeypatch, settled=[area, aside])
+
+    report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
+    assert (report["released"], _held(report)) == (1, ["capture_unproven"]) and area.is_dir() and not aside.exists()
+    assert _saved(root, rc._receipt(root, TASK, operation))[0]["note.txt"] == b"a new file\n"
+    assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
 
 
 @pytest.mark.parametrize("release", ["terminal", "prune"])
