@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 
 from ouroboros.contracts.realtime import (
-    RealtimeInput, RealtimeSetupError, canonical_json, sha256,
+    MODEL_UNAVAILABLE, RealtimeInput, RealtimeSetupError, canonical_json, sha256,
 )
 from ouroboros.extension_registry_state import (
     _extensions, _lock, _realtime_providers, _unloading,
@@ -276,17 +276,29 @@ def sheet_sentence(code, sentence):
     return {"detail": detail, "notice": sheet_notice(said)}
 
 
+# These producers use a phrase without a period on the sheet. Keep their existing, fixed room keys.
+_ENDING_SENTENCES = {
+    ("model_unavailable", MODEL_UNAVAILABLE): MODEL_UNAVAILABLE + ".",
+    ("not_connected", "no one joined the call"): "no one joined the call.",
+}
+
+
 def _refusal_ending(code, words, refusal, lead, *tail):
     """``words`` said as clauses around a refusal's own typed phrase, so the room row and history read that sentence
-    in the reader's language (under the live sheet's own key when the producer's template ends in a period).
-    ``None`` when there is no such phrase, or when the clauses would not spell exactly the stored English."""
-    if not (refusal and refusal.get("template")):
+    in the reader's language. Keep a complete producer sentence as written; for a known undotted phrase use its
+    fixed counterpart. Return ``None`` without one or if the clauses do not match the stored English exactly."""
+    template = refusal.get("template") if isinstance(refusal, dict) else None
+    if not isinstance(template, str):
+        return None
+    if not template.endswith("."):
+        template = _ENDING_SENTENCES.get((str(refusal.get("code")), template))
+    if not template:
         return None
     from ouroboros.host_notice import composed
 
     english, said = composed(code, [
         {"template": lead},
-        {**refusal, "template": refusal["template"].rstrip(".") + "."},
+        {**refusal, "template": template},
         *({"template": clause} for clause in tail)])
     return said if english == words else None
 

@@ -851,6 +851,27 @@ def test_a_split_custody_row_never_inherits_the_answers_notice():
     assert rows and "notice" not in rows[0]["progress_meta"]
 
 
+def test_only_a_retained_row_with_a_typed_notice_carries_one():
+    from copy import deepcopy
+
+    from supervisor.events_chat_delivery import RETAINED_WORK_FIELD, bundled_rows
+
+    typed = host_notice.lines_fields("retained_work", [[host_notice.clause("Work was kept.")]])["notice"]
+    for extra in ({}, {"notice": "words"}, {"notice": typed}):
+        event = {"type": "send_message", "chat_id": 7, "task_id": "t-k", "delivery_id": "final:task:t-k",
+                 "text": "Done.", "progress_meta": host_notice.fields("answer_notice"),
+                 RETAINED_WORK_FIELD: {"id": "retained-work:turn:one", "text": "Work was kept.", **extra}}
+        before = deepcopy(event)
+        answer, (row,) = bundled_rows(event)
+        meta = row["progress_meta"]
+        assert meta["terminal_receipt"] == "retained_work"
+        if extra.get("notice") == typed:
+            assert meta["notice"] == typed
+        else:
+            assert "notice" not in meta
+        assert answer["progress_meta"] == before["progress_meta"] and event == before
+
+
 def test_a_version_switch_chooses_its_words_by_its_typed_cause_and_its_step_by_who_pressed(tmp_path, monkeypatch):
     """RV4 20 and 21: free text that happens to equal a known sentence is Git's output, kept whole in details; an
     automatic rollback has no "press it again"."""
