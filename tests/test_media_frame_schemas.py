@@ -14,6 +14,7 @@ _SHARED_OPTIONAL = set("""
     caption download_url download_url_compat content source sender_label sender_session_id
     client_message_id transport chat_id task_id project_thread row_address row_client_message_id
     reply_author_label reply_author_default reply_to relay reply_to_relay kind room_revisions
+    pending_row stored_history_id
 """.split())
 
 
@@ -37,6 +38,8 @@ def test_published_media_frame_fields_requiredness_and_type(tmp_path, name, fram
     assert schema["properties"]["type"] == {"enum": [frame_type]}
     assert schema["properties"]["role"] == {"enum": ["user", "assistant"]}
     assert schema["properties"][payload] == {"type": "string"}
+    for key in ("pending_row", "stored_history_id"):
+        assert schema["properties"][key] == {"type": "string"}
 
     media = {"type": frame_type, "role": "assistant", "mime": "application/octet-stream",
              "ts": "2026-11-25T12:00:00Z", payload: "YWJj", **required_extra}

@@ -4,13 +4,13 @@
 // lists stays a route of its own source, never dropped or rewritten. A route's identity is its whole string, source
 // included, so one model through two sources is two rows.
 import {
-    API_PROVIDER_ORDER, apiProviderLabel, cacheWriteWords, composeModelSource, connectionParts, parseModelSource, modelPriceWords,
-    unavailableConnectionState,
+    API_PROVIDER_ORDER, apiBareLabel, apiProviderLabel, cacheWriteWords, composeModelSource, connectionParts, parseModelSource,
+    modelPriceWords, unavailableConnectionState,
 } from './route_editor_primitives.js';
 import { fmt } from './i18n.js';
 import { API_PROVIDER_LABELS, sourcePresentation } from './harness_presentation.js';
 import { ownSourceMark, sourceMark } from './model_source_mark.js';
-import { KIMI_CODE_PAY, kimiCodeSource } from './kimi_code_preset.js';
+import { KIMI_CODE_PAY, kimiPayment } from './kimi_code_preset.js';
 
 export const MAIN_CHOICE = Object.freeze({ kind: 'main' });
 /** The owner's model rules as a chat's choice (model_routing.js): no model of its own until a task starts. Saved, it
@@ -23,7 +23,18 @@ const SUBSCRIPTION = 'subscription:';
 // computer's own catalog (`remoteEngines`, computers.js `readRemoteEngines`), never from this computer's.
 const REMOTE = 'remote:';
 // How a source is paid for, in the owner's words (a local model is neither).
-export const PAY_WORDS = Object.freeze({ subscription: 'subscription', remote: 'subscription', api: 'paid by key', local: 'on this computer' });
+export const PAY_WORDS = Object.freeze({ subscription: 'subscription', remote: 'subscription', api: 'paid by key', local: 'on this computer',
+    unknown: 'payment plan unknown' });
+
+/** Only a named compatible key can carry a payment plan that the catalog does not publish. */
+export const settingsPlanSource = (id) => id.startsWith('openai-compatible@');
+
+function paymentFacts(id, lane, connections, plansKnown = Array.isArray(connections)) {
+    const fromSettings = settingsPlanSource(id);
+    const payment = fromSettings && !plansKnown ? '' : kimiPayment(id, connections);
+    const payKind = payment === KIMI_CODE_PAY ? 'membership' : payment ? 'payg' : fromSettings && !plansKnown ? 'unknown' : lane;
+    return { payment, payKind, pay: payment || PAY_WORDS[payKind] };
+}
 
 /** The canonical room choice; anything unreadable follows Main, which is what the room then runs as. */
 export function normalizeChoice(raw) {
@@ -157,7 +168,7 @@ export function routeWords(value, { local = false, account = '', follows = 'Main
     const harness = source.startsWith('subscription:') ? source.slice(13) : '';
     const kind = source.split('@')[0];
     if (!harness) return { name: shortModel(model), mark: '', label: '',
-        source: kimiCodeSource(source, connections) ? `${apiProviderLabel(source, {}, connections)} · ${KIMI_CODE_PAY}`
+        source: kimiPayment(source, connections) ? apiProviderLabel(source, {}, connections)  // its label says what pays
             : `${API_PROVIDER_LABELS[kind] || kind}${source.includes('@') ? ` (${source.split('@')[1]})` : ''} · by API key` };
     // The one visual answer of the source's name (harness_presentation.sourcePresentation); the id's spelling
     // alone never picks a brand.
@@ -225,10 +236,12 @@ export function compareNewerFirst(a, b) {
  * gap kept from an earlier read, or from another engine store, stays in the list and proves nothing. An account
  * that was not read, listed nothing, or whose list is one a program ships says nothing either way, and an empty
  * transport list is no list.
+ * `connectionPlansKnown` says whether the settings' payment plans still stand; other connection facts stay in view.
  * `cacheTier` is the cache tier the settings name: a row's cache-write figure is said only for that tier.
- * @param {{catalog?: object, connections?: ?Array, cacheTier?: ?string}} input
+ * @param {{catalog?: object, connections?: ?Array, connectionPlansKnown?: boolean, cacheTier?: ?string, remoteEngines?: Array}} input
  */
-export function buildModelIndex({ catalog = {}, connections = null, cacheTier = null, remoteEngines = [] } = {}) {
+export function buildModelIndex({ catalog = {}, connections = null, connectionPlansKnown = Array.isArray(connections),
+    cacheTier = null, remoteEngines = [] } = {}) {
     const sources = new Map();
     const rows = new Map();
     const descriptors = Array.isArray(catalog.model_sources) ? catalog.model_sources : [];
@@ -257,11 +270,11 @@ export function buildModelIndex({ catalog = {}, connections = null, cacheTier = 
                 : lane === 'remote' ? sourcePresentation(sub, [remote.get(id)?.entry].filter(Boolean)) : null;
             const { kind, name } = connectionParts(id);
             const branded = lane === 'subscription' || lane === 'remote';
-            const membership = kimiCodeSource(id, connections);
             sources.set(id, {
-                id, lane, payKind: membership ? 'membership' : lane, pay: membership ? KIMI_CODE_PAY : PAY_WORDS[lane],
+                id, lane, ...paymentFacts(id, lane, connections, connectionPlansKnown),
                 leads: false, count: 0, problems: [],
-                label: lane === 'local' ? 'Local' : presented ? presented.label : apiProviderLabel(id, {}, connections || []),
+                // The source's name, never what pays: the list's facts say that once, from `pay`, whoever named the source.
+                label: lane === 'local' ? 'Local' : presented ? presented.label : apiBareLabel(id, {}, connections || []),
                 // The program whose mark presents it: never the id's spelling.
                 harness: presented ? presented.harnessId : '',
                 kind: lane === 'api' ? kind : '', named: lane === 'api' && Boolean(name),
@@ -354,7 +367,7 @@ export function buildModelIndex({ catalog = {}, connections = null, cacheTier = 
         firstOfKind.add(kindKey);
     }
     return {
-        problems, connections, priced, cacheFigures, cacheTier,
+        problems, connections, connectionPlansKnown, priced, cacheFigures, cacheTier,
         modelSources: descriptors,
         sources: sorted,
         source: (id) => sources.get(id) || null,
@@ -486,22 +499,29 @@ export function describeRoute(index, raw, { tier } = {}) {
     const lane = laneOf(id);
     // This is a published route: its flag, not the spelling of the model ID, says which transport runs it.
     const own = index?.source(id);
-    const payKind = own?.payKind || (kimiCodeSource(id, index?.connections) ? 'membership' : lane);
-    const pay = payKind === 'membership' ? KIMI_CODE_PAY : PAY_WORDS[lane];
+    const { payment, payKind, pay } = own || paymentFacts(id, lane, index?.connections, index?.connectionPlansKnown);
     const listed = index?.row(route) || null;
     // The one visual answer of a subscription source's name and mark (harness_presentation.sourcePresentation),
     // read from whatever the index holds; an API source keeps its connection's own label.
     const presented = lane === 'subscription' ? sourcePresentation(id.slice(SUBSCRIPTION.length), index?.modelSources)
         : lane === 'remote' && !own?.label ? sourcePresentation(remoteParts(id).sub, []) : null;  // an engine's own source word
+    const namedCompatible = settingsPlanSource(id);
+    const keysKnown = Array.isArray(index?.connections) && (!namedCompatible || index.connectionPlansKnown);
     // Settings' own decision (model_roles.js keyNote): a source no enabled key holding its credential serves.
-    const cannotSend = lane === 'api' && Array.isArray(index?.connections)
+    const cannotSend = lane === 'api' && keysKnown
         && !index.connections.some((entry) => entry.id === id && entry.enabled && entry.configured);
+    // Only an exact, explicitly disabled entry can keep its earlier warning. An omission from an unconfirmed
+    // document tells nothing; the warning describes the last observation, without deciding current availability.
+    const lastOff = !keysKnown && namedCompatible
+        && index?.connections?.some((entry) => entry.id === id && entry.enabled === false);
     const base = lane === 'local' ? 'Local' : presented ? presented.label
-        : own?.label || apiProviderLabel(id, {}, index?.connections || []);
+        : own?.label || apiBareLabel(id, {}, index?.connections || []);
     // An engine's source is its own source's word (`Codex`) with the engine beside it, never a key that cannot send.
     const remote = lane === 'remote' ? remoteParts(id) : null;
-    const sourceLabel = cannotSend ? `${base} (${unavailableConnectionState(id, index.connections)})`
-        : remote ? own?.label || base : base;
+    // Details and the capsule use sourceLabel alone. The list translates the plan separately. Both keep key status.
+    const bareLabel = cannotSend ? `${base} (${unavailableConnectionState(id, index.connections)})`
+        : lastOff ? fmt('{source} (last seen off)', { source: base }) : base;
+    const sourceLabel = payment ? `${bareLabel} · ${payment}` : bareLabel;
     const window = windowWords(listed?.window);
     // A catalog figure is Standard's: a context on another tier is told neither its price, nor the condition its
     // published entry prices it under, nor its cache write.
@@ -509,7 +529,7 @@ export function describeRoute(index, raw, { tier } = {}) {
     const showCatalogRate = lane !== 'local' && !tierPriced;
     // On Standard a kind whose replies price its calls says so, listed or not, for a key known to send: the settings'
     // connections once read, else the current catalog's own source; a saved route's name alone promises nothing.
-    const sends = Array.isArray(index?.connections) ? !cannotSend : Boolean(own?.leads);
+    const sends = keysKnown ? !cannotSend : Boolean(own?.leads);
     const priceKind = lane === 'api' && showCatalogRate && sends ? connectionParts(id).kind : '';
     const listedPrice = showCatalogRate ? modelPriceWords(listed, { kind: priceKind }) : '';
     const omitted = tier === '' && connectionParts(id).kind === 'openrouter';
@@ -517,7 +537,7 @@ export function describeRoute(index, raw, { tier } = {}) {
     return {
         route, key: routeKey(route), id: modelPart(route), short: shortName(route), source: id, lane,
         // Said only while the settings name the cache tier the figure is of (`cacheTier`, model_catalog_store.js).
-        sourceLabel, cannotSend, pay, payKind, price,
+        sourceLabel, bareLabel, cannotSend, pay, payKind, price,
         cacheWrite: !showCatalogRate || omitted ? '' : cacheWriteWords(listed?.price, index?.cacheTier),
         window, listed: Boolean(listed),
         available: listed?.available ?? null,
@@ -526,7 +546,7 @@ export function describeRoute(index, raw, { tier } = {}) {
         harness: lane === 'remote' ? own?.harness || '' : presented ? presented.harnessId : own?.harness || '',
         kind: lane === 'api' ? own?.kind || connectionParts(id).kind : '',
         computer: remote?.engine || '', computerLabel: own?.computerLabel || remote?.engine || '',
-        facts: [sourceLabel, price || pay, window ? `${window} window` : '', own?.computerLabel || remote?.engine || '']
+        facts: [sourceLabel, price || (payment ? '' : pay), window ? `${window} window` : '', own?.computerLabel || remote?.engine || '']
             .filter(Boolean).join(' · '),
     };
 }

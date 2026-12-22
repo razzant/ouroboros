@@ -160,6 +160,25 @@ test('the words of a fact follow its basis; a follower says nothing beside its m
     assert.equal(leadView({ basis: 'main' }), null, 'a fact without a model is no fact');
 });
 
+test('the card’s actionable Main row names the plan of Main’s key, independent of the work’s own route', async (t) => {
+    t.after(closeCardModel);
+    const kind = 'openai-compatible', name = 'main-key', id = `${kind}@${name}`;
+    for (const [profile, model, pay] of [['kimi-code', 'k3.1-pro', 'membership key'], ['kimi-payg', 'kimi-k3', 'pay as you go']]) {
+        const c = card({ settings: { OUROBOROS_MODEL: `${id}::${model}`, OUROBOROS_CONNECTIONS: [{ kind, name, profile }],
+            _meta: { connections: [{ id, kind, name, configured: true, display: 'Custom Main key' }] } } });
+        c.paint({ main: route(`${id}::${model}`), lead: lead(GLM, 'owner'), tiers: STANDARD });
+        c.fact().click();
+        assert.equal(c.rows()[0].facts, 'this work will follow Main · payment plan unknown');
+        await flush();
+        assert.deepEqual([c.rows()[0].key, c.rows()[0].facts, c.rows()[0].selected, c.reads.settings],
+            ['main', `this work will follow Main · ${pay}`, false, 1]);
+        assert.equal(c.record.lead.model, GLM, 'the available action is about a different route than the acting model');
+        await c.take('main'); await flush();
+        assert.deepEqual(c.calls, [['t1', { action: 'follow' }]], 'the plan is display only; the action still follows Main');
+        c.unfollow();
+    }
+});
+
 test('a fallback names where it came from, since when and what it left', () => {
     const fell = lead(OPUS, 'fallback', { role: 'fallback:1', primary: lead(ASTRA, 'owner'), since: '2026-11-11T02:14:00Z', cause: 'subscription_window_exhausted' });
     const said = leadView(fell, { since: '02:14' });

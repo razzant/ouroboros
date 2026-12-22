@@ -1,14 +1,10 @@
-"""Durable physical attempts: ``usage_store`` owns money in ``state/usage.sqlite``.
-
-Each transition updates its row and admission/display summaries atomically with the budget check.
-Events and state project attempts, never charge twice; pricing and network I/O stay outside.
-"""
+"""``usage_store`` owns money in ``state/usage.sqlite``. Each physical attempt's row and summaries move
+atomically with the budget check. Events and state only project them; pricing and network I/O stay outside."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import contextvars
 import copy
 import hashlib
 import logging
@@ -17,6 +13,7 @@ import pathlib
 import threading
 import time
 import uuid
+from contextvars import ContextVar
 from dataclasses import InitVar, asdict, dataclass, field, replace
 from typing import Any, Callable, Dict, Iterator, Literal, Optional, Tuple, get_args
 
@@ -40,6 +37,7 @@ from ouroboros.usage_ledger import (  # noqa: F401 — re-exported substrate
 from ouroboros import _usage_settlement, usage_store
 from ouroboros.usage_origin import UsageScope
 from ouroboros.usage_store import hold as _locked  # noqa: F401 — the money acquisition primitive
+from ouroboros.zai_chat import interrupted_batch_end, private_batch_diagnostic
 from ouroboros._usage_rows import (  # noqa: F401  (re-exported substrate vocabulary)
     BINDING_KEYS, REVIEW_ATTRIBUTION_KEYS, _summary, _with_integrity, _with_limit)
 log = logging.getLogger(__name__)
@@ -62,17 +60,13 @@ __all__ = (
     "usage_writer_snapshot", "read_usage_records",
     "review_wave_admission",
 )
-def _context_var(name: str) -> contextvars.ContextVar:
-    """One named context variable with a None default, as this module's bindings declare."""
-    return contextvars.ContextVar(name, default=None)
-
-_CURRENT_SCOPE: contextvars.ContextVar[Optional["UsageScope"]] = _context_var("ouroboros_usage_scope")
-_ATTEMPT_COLLECTOR: contextvars.ContextVar[Optional[list[str]]] = _context_var("ouroboros_usage_attempt_collector")
-_PHYSICAL_LIMIT: contextvars.ContextVar[Optional["_AttemptLimit"]] = _context_var("ouroboros_physical_attempt_limit")
-_PHYSICAL_CONTEXT: contextvars.ContextVar[Optional["PhysicalAttemptContext"]] = _context_var("ouroboros_physical_attempt_context")
-_PHYSICAL_PREDICATE: contextvars.ContextVar[Optional[Callable[["AttemptRequest"], Any]]] = _context_var("ouroboros_physical_attempt_predicate")
-_LAST_PHYSICAL_ATTEMPT: contextvars.ContextVar[Optional["PhysicalAttemptCapture"]] = _context_var("ouroboros_last_physical_attempt")
-_PHYSICAL_DRIVE_ROOT: contextvars.ContextVar[Optional[Tuple[str, pathlib.Path]]] = contextvars.ContextVar("ouroboros_physical_drive_root", default=None)
+_CURRENT_SCOPE: ContextVar[Optional["UsageScope"]] = ContextVar("ouroboros_usage_scope", default=None)
+_ATTEMPT_COLLECTOR: ContextVar[Optional[list[str]]] = ContextVar("ouroboros_usage_attempt_collector", default=None)
+_PHYSICAL_LIMIT: ContextVar[Optional["_AttemptLimit"]] = ContextVar("ouroboros_physical_attempt_limit", default=None)
+_PHYSICAL_CONTEXT: ContextVar[Optional["PhysicalAttemptContext"]] = ContextVar("ouroboros_physical_attempt_context", default=None)
+_PHYSICAL_PREDICATE: ContextVar[Optional[Callable[["AttemptRequest"], Any]]] = ContextVar("ouroboros_physical_attempt_predicate", default=None)
+_LAST_PHYSICAL_ATTEMPT: ContextVar[Optional["PhysicalAttemptCapture"]] = ContextVar("ouroboros_last_physical_attempt", default=None)
+_PHYSICAL_DRIVE_ROOT: ContextVar[Optional[Tuple[str, pathlib.Path]]] = ContextVar("ouroboros_physical_drive_root", default=None)
 _ROOT_ACCOUNTING_TELEMETRY: Dict[str, Dict[str, Any]] = {}
 _ROOT_ACCOUNTING_TELEMETRY_LOCK = threading.Lock()
 _ROOT_ACCOUNTING_TELEMETRY_CAP = 64
@@ -346,10 +340,12 @@ class PhysicalAttemptCapture:
     api_surface: str = ""  # the dispatched request's receipt binding, not the fit plan
     settled_price: Optional[Dict[str, Any]] = None  # the amount a pinned tariff settled (``pinned_reply_price``)
     connection_revision: InitVar[str] = ""  # live refusal attribution even without a fit; never serialized
+    connection_profile: InitVar[Optional[str]] = None  # same private capture; '' means ordinary, None unobserved
     density_scope: Optional[str] = None  # the answer's observed scope, never its prepared target
 
-    def __post_init__(self, connection_revision: str) -> None:
+    def __post_init__(self, connection_revision: str, connection_profile: Optional[str]) -> None:
         object.__setattr__(self, "connection_revision", connection_revision)
+        object.__setattr__(self, "connection_profile", connection_profile)
 
 @contextlib.contextmanager
 def usage_scope(scope: UsageScope) -> Iterator[UsageScope]:
@@ -1000,13 +996,13 @@ def _transition_once(reservation: AttemptReservation, state: str, **fields: Any)
         if state == "released" and current.get("state") == "dispatched" and not allow_release:
             raise UsageAccountingError("dispatched attempts require a typed pre-dispatch release")
         if state == "dispatched":
+            from ouroboros.llm_attempt import _PhysicalSendNotStarted
             scope = UsageScope(drive_root=reservation.drive_root,
                 non_task_operation=current.get("non_task_operation") is True, **{key: current.get(key) for key in
                 ("task_id", "root_task_id", "parent_task_id", "root_limit_usd", "root_limit_source", "root_limit_revision", "billing_group_id",
                  "billing_group_limit_usd", "billing_group_limit_source", "billing_group_limit_revision")})
             from ouroboros.owner_pause import member_fence
             if fence := member_fence(scope):
-                from ouroboros.llm_attempt import _PhysicalSendNotStarted
                 raise _PhysicalSendNotStarted(str(fence.get("reason") or "owner_pause"))
             fields.update({key: getattr(scope, key) for key in ("root_limit_usd", "root_limit_source", "root_limit_revision",
                 "billing_group_id", "billing_group_limit_usd", "billing_group_limit_source", "billing_group_limit_revision")})
@@ -1050,7 +1046,6 @@ def _transition_once(reservation: AttemptReservation, state: str, **fields: Any)
             except OwnerPauseRefused as exc:
                 if isinstance(exc, LaunchBusy) and exc.reason == "contention":
                     raise
-                from ouroboros.llm_attempt import _PhysicalSendNotStarted
                 raise _PhysicalSendNotStarted(str(exc) or "owner_pause") from exc
         else:
             appended = view.write(row, current)
@@ -1340,18 +1335,21 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
         _transition(reservation, "settled", cost_usd=0.0, cost_final=True, settle_reason=reason,
                     **physical_timing_fields(exc, reservation.attempt_id))
         return "settled"
-    if (not tier_conflict and not usage.get("_failure_price_disputed")
-            and isinstance(stream_usage, dict) and stream_usage and not any(
-            isinstance(frame, dict) and frame.get("object") == "response" for frame in getattr(exc, "stream_prior_usage", None) or ())):
-        _, _, billed = usage_from_response({"usage": stream_usage}, provider=provider, opencode_go=reservation.opencode_go)
-        if not billed or provider == "aimlapi" and isinstance(getattr(exc, "_assembled_chat_usage", None), dict):
+    interrupted = getattr(exc, "interrupted_tool_batch", False)
+    unpriced = interrupted and interrupted_batch_end(exc, reservation.attempt_id)
+    if not tier_conflict and not usage.get("_failure_price_disputed"):
+        if not interrupted and isinstance(stream_usage, dict) and stream_usage and not any(
+                isinstance(frame, dict) and frame.get("object") == "response" for frame in getattr(exc, "stream_prior_usage", None) or ()):
+            _, _, billed = usage_from_response({"usage": stream_usage}, provider=provider, opencode_go=reservation.opencode_go)
             # An accepted AI/ML assembly may keep its counters after a failed close, but never a rejected price.
-            # An estimate uses the frame's own facts and its bound send's TTL; an empty TTL means unbound.
+            unpriced = not billed or provider == "aimlapi" and isinstance(getattr(exc, "_assembled_chat_usage", None), dict)
+        if unpriced:  # Estimates use the frame's own facts and its bound send's TTL; an empty TTL means unbound.
             settle_attempt(reservation, {**named, **usage}, cost_usd=None, cost_final=False, token_source=exc,
                            estimate_cache_ttl=_usage_settlement.frame_estimate_ttl(reservation, request, exc))
             return "settled"
     mark_unresolved(reservation, _usage_settlement.failure_description(exc), token_source=exc, **named,
-                    cost_invalid=provider == "aimlapi" and bool(usage.get("cost_invalid")))
+                    cost_invalid=bool(usage.get("cost_invalid")) and (provider == "aimlapi" or interrupted or provider == "zai" and isinstance(receipt, dict)),
+                    _response_end={"local_response_ended": True} if unpriced else None)
     return "unresolved"
 
 
@@ -1366,6 +1364,7 @@ def _record_attempt_capture(
     density_scope: Optional[str] = None,
 ) -> PhysicalAttemptCapture:
     status, code, error_type, error = _provider_exception_facts(exc) if exc is not None else (None, "", "", "")
+    private = private_batch_diagnostic(exc)
     capture = PhysicalAttemptCapture(
         attempt_id=reservation.attempt_id,
         model=reservation.model,
@@ -1382,10 +1381,11 @@ def _record_attempt_capture(
         candidate_manifest_ref=dict(candidate_manifest_ref) if candidate_manifest_ref else None,
         physical_context=request.physical_context,
         connection_revision=reservation.connection_revision,
+        connection_profile=request.connection_profile if request.connection else None,
         provider_status_code=status,
-        provider_code=code,
-        provider_error_type=error_type,
-        provider_error=error,
+        provider_code="" if private else code,
+        provider_error_type="" if private else error_type,
+        provider_error=private or error,
         route_is_loopback=bool(request.route_is_loopback),
         settled_price=settled_price,
         provider_reported_cost_only=request.provider_reported_cost_only,
@@ -1401,10 +1401,8 @@ def _record_attempt_capture(
     _LAST_PHYSICAL_ATTEMPT.set(capture)
     _PHYSICAL_DRIVE_ROOT.set((reservation.attempt_id, reservation.drive_root))
     if exc is not None:
-        try:
+        with contextlib.suppress(Exception):
             setattr(exc, "physical_attempt_capture", capture)
-        except Exception:
-            pass
     if state == "released":
         _observe_dispatched(capture)
     report_attempt_end(capture, exc, response_payload)

@@ -677,13 +677,13 @@ def send_counts(capture: Any, error: Any) -> Optional[Dict[str, Any]]:
     return None if read is None else counts(capture, *read)
 
 
-def body_counts(capture: Any, body_error: Any) -> Optional[Dict[str, Any]]:
-    """Read a received body's error, whose own codes are never the HTTP status."""
+def body_counts(capture: Any, body_error: Any, *, body: Optional[dict] = None) -> Optional[Dict[str, Any]]:
+    """Read the received body when available; its error codes are never the HTTP status."""
     from ouroboros._usage_response import provider_answer
 
     if not _observed(capture):
         return None
-    answer = provider_answer({"error": body_error})
+    answer = provider_answer(body if body is not None else {"error": body_error})
     read = _answer_read(answer, answer.status)
     return None if read is None else counts(capture, *read)
 
@@ -715,8 +715,8 @@ def response_counts(capture: Any, payload: dict) -> Optional[Dict[str, Any]]:
             if classify_llm_exception(error).basis == "typed":
                 return send_counts(capture, error)
         return None
-    if body := provider_body_error(payload):
-        return body_counts(capture, body)
+    if error := provider_body_error(payload):
+        return body_counts(capture, error, body=payload)
     first = _first_chat_choice(payload)
     finish = response_finish_reason({}, first or payload)[1]
     if str(finish or "").strip().lower() not in CONTEXT_OVERFLOW_CODES:

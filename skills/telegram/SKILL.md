@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.12
+version: 1.6.13
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -83,7 +83,9 @@ until Telegram reaches that second; a host behind can accept retained commands. 
 boundary second are accepted. The owner's Panic cancels earlier commands and Mind presses in that
 batch that would start work. If the app exits before saving the poll position, that cancellation still
 holds when Telegram delivers the same unconfirmed batch after relaunch. Ordinary pending replies can
-still arrive. Other slash commands keep their command-mode rules even in replies. Allowed global commands such as
+still arrive. An update whose sender cannot be read binds no chat and cancels nothing; the log names
+only its error class, after that batch's commands. Other slash commands keep their command-mode rules
+even in replies. Allowed global commands such as
 `/status` still run without a quote if the Project target is unavailable. Quote a literal command as code or
 include it inside an explanation to send it as a quiz answer.
 

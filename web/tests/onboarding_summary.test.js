@@ -298,6 +298,26 @@ test('Kimi Code alone hides the API budget and says the owner tries again; a Fal
         `Subscriptions: ${CODEX_WAIT.replace('In Auto', 'in Auto')} Kimi Code key: waits for you to try again after the reset`]]);
 });
 
+// A reviewer on a Kimi key, here the key's only use: named by the key and what pays, as a role on it is, and its effort
+// as the Agents editor says it (the setup contract's table): what its call sends, an older pin kept in view.
+test('a reviewer on a Kimi key names its plan and the effort its call sends, keeping an older pin in view', () => {
+    const kimi = { kind: 'openai-compatible', name: 'kimi-code', label: 'Kimi Code', profile: 'kimi-code',
+        base_url: 'https://api.kimi.ai/coding/v1', api_key: 'fixture-membership-key' };
+    const entry = (id, model, extra = {}) => ({ subagent_id: id, review_eligible: true,
+        route: { kind: 'api_model', target_id: `openai-compatible@kimi-code::${model}` }, ...extra });
+    const catalog = { enabled: true, items: [entry('older', 'k3', { effort: 'medium' }), entry('auto', 'k3.1-pro'),
+        entry('fixed', 'kimi-for-coding-highspeed'), entry('level', 'k3', { effort: 'max' }), entry('lane', 'k3 (local)', { effort: 'medium' })] };
+    const plan = 'OpenAI-compatible endpoint · Kimi Code · membership key';
+    const tail = 'Processing: Route default (inherited)';
+    assert.equal(rows(summaryOf({ connections: [kimi] }, { catalog }).step.html(), 'assignments').at(-1)[1], [
+        `${plan} · k3 · Effort: Medium (saved; sends High) · ${tail}`,
+        `${plan} · k3.1-pro · Effort: Auto · ${tail}`,
+        `${plan} · kimi-for-coding-highspeed · Effort: Fixed by the model · ${tail}`,
+        `${plan} · k3 · Effort: Max · ${tail}`,
+        `openai-compatible@kimi-code::k3 (local) · Effort: medium · ${tail}`,  // the local lane is not the key's
+    ].join('; '));
+});
+
 // Before the first preview answers, or once it was refused, the list is a placeholder: no count and no "reviews alone",
 // as the Access note says. A read list, empty included, is said as before; a late read repaints the rows in place.
 test('a list not read yet is said in words on Summary, never as a zero', () => {

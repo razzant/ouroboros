@@ -133,7 +133,7 @@ export function createMediaRows({ apply, retire, knownReceipt, holdsOverlay, has
     }
 
     // A save can address a held drawing now. The room's release handler owns the remaining DOM merge.
-    function confirm(receipt) {
+    function confirmReceipt(receipt) {
         const pending = mediaPending(receipt);
         if (!mediaAddress(receipt).startsWith('row:')) return false;
         const node = (pending && find({ ...receipt, row_address: '', stored_history_id: '' })) || findSaved(receipt);
@@ -163,7 +163,8 @@ export function createMediaRows({ apply, retire, knownReceipt, holdsOverlay, has
         return true;
     }
 
-    return { note, find, complete, confirm, adoptFallback, hasPendingRow, canEnrich, hasSavedTwin, hasCard: id => keys.has(`widget:${id}`),
+    return { note, find, complete, confirm: confirmReceipt, adoptFallback, hasPendingRow, canEnrich, hasSavedTwin,
+        hasCard: id => keys.has(`widget:${id}`),
         release(root) {
             forget(root);
             for (const node of root.querySelectorAll?.(`.chat-bubble, ${TILE}`) || []) forget(node);

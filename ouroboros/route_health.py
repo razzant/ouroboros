@@ -33,6 +33,7 @@ from ouroboros.provider_connections import (
 )
 from ouroboros.provider_models import parse_model_route
 from ouroboros.utils import atomic_write_json, json_update_lock, read_json_dict, utc_now_iso
+from ouroboros.zai_chat import private_batch_diagnostic
 
 log = logging.getLogger(__name__)
 
@@ -99,8 +100,12 @@ def api_key_refusal_reason(status: Optional[int], codes: List[str], *, provider:
             or declared & (_CONTENT_POLICY_CODES | {"openrouter_in_flight_budget"})
             or provider_content_refusal(answer, status)):
         return ""
-    if provider == "openai-compatible" and status == 429 and kimi_kind == "quota_exhausted":
-        return API_KEY_BILLING  # the Kimi Code profile's own verdict, never a substring on an arbitrary key
+    if provider == "openai-compatible" and status == 429:
+        # The Code profile's own verdict outranks generic codes such as insufficient_quota.
+        if kimi_kind == "subscription_window_exhausted":
+            return ""
+        if kimi_kind == "quota_exhausted":
+            return API_KEY_BILLING
     if declared & {"rate_limit_exceeded", "rate_limit_error"}:
         return ""
     if status == 401 or (status in {None, 400, 403} and declared & _KEY_AUTH_CODES):
@@ -121,40 +126,58 @@ def api_key_refusal_reason(status: Optional[int], codes: List[str], *, provider:
 
 
 class ApiKeyBodyRefusal(RuntimeError):
-    """A completed, empty reply with a typed key refusal; the full body already belongs to its attempt.
+    """A completed, empty reply with a typed access refusal; the full body already belongs to its attempt.
 
-    Its codes are read both ways a compatible key's answer can mean (``readings``: a generic key's, then a QwenCloud
-    profile row's); ``bind`` keeps the one its own send's target names, which that lane marks on its body error."""
+    The private capture names the profile. For legacy QwenCloud captures, ``bind`` can still read its lane's own
+    body-error stamp. A membership window can only be established by the capture itself."""
 
-    def __init__(self, capture, answer, readings):
+    def __init__(self, capture, answer, readings, kimi_refusal):
         from ouroboros.qwencloud import qwencloud_refusal
         from ouroboros.utils import sanitize_tool_result_for_log
 
         super().__init__(sanitize_tool_result_for_log(answer.innermost()[1] or "Provider refused API key access"))
         self.readings, self.reason = readings, readings[0]
-        # Keep only the recognized diagnostic. The compatible lane will bind its origin.
+        self.kimi_code_refusal = ((kimi_refusal[0], sanitize_tool_result_for_log(kimi_refusal[1]), str(self))
+                                  if kimi_refusal else None)
         self._profile_refusal = qwencloud_refusal(answer.status, answer.own_codes()) if readings[1] == API_KEY_BILLING else ("", "")
         self.profile_refusal = ("", "")
         self.physical_attempt_capture, self.status_code = capture, answer.status
         self.body = {"error": {"code": answer.status, "message": str(self)}}
 
     def bind(self, qwencloud: bool):
+        from ouroboros.qwencloud import KIND, PROFILE
+
+        capture = self.physical_attempt_capture
+        if capture.connection_profile is not None:
+            qwencloud = capture.provider == KIND and capture.connection_profile == PROFILE
         self.reason = self.readings[1 if qwencloud else 0]
         self.profile_refusal = self._profile_refusal if qwencloud else ("", "")
-        return self if self.reason else None
+        return self if self.reason or self.kimi_code_refusal else None
 
     @classmethod
     def from_received(cls, capture, payload):
+        from ouroboros import kimi_code
         from ouroboros._usage_response import provider_answer
         from ouroboros.transport_custody import returned_refusal_conflicts
 
         if not api_key_error_body(payload):
             return None
         answer = provider_answer(payload)
-        readings = tuple(api_key_refusal_reason(answer.status, answer.own_codes(), provider=capture.provider, qwencloud=profile, answer=answer)
+        kimi_refusal = kimi_code.returned_refusal(capture.provider, capture.connection_profile, answer)
+        readings = tuple(api_key_refusal_reason(answer.status, answer.own_codes(), provider=capture.provider,
+                         qwencloud=profile, answer=answer, kimi_kind=kimi_refusal[0] if kimi_refusal else "")
                          for profile in (False, True))
-        if any(readings) and answer.walk_complete and not returned_refusal_conflicts(capture, payload, answer.status):
-            return cls(capture, answer, readings)
+        if (kimi_refusal or any(readings)) and answer.walk_complete and not returned_refusal_conflicts(capture, payload, answer.status):
+            return cls(capture, answer, readings, kimi_refusal)
+
+
+def received_resource_wait_reason(error: Exception, *, model: str) -> str:
+    """The send observer can offer a returned subscription window or a key refusal to the wait owner."""
+    from ouroboros.failure_classification import confirmed_api_key_refusal, confirmed_subscription_refusal
+
+    if isinstance(error, ApiKeyBodyRefusal) and confirmed_subscription_refusal(error, model=model):
+        return "quota"
+    return confirmed_api_key_refusal(error, model=model, use_local=False)
 
 
 def _health_path(drive_root: Any) -> pathlib.Path:
@@ -271,12 +294,15 @@ def extract_provider_words(
     *,
     limit: int = _WORDS_LIMIT,
 ) -> str:
-    """Bounded, redacted single-line verbatim sentence from the provider's refusal."""
-    if getattr(exc, "numeric_stream_403", False):
-        return str(exc.display_message)[:limit]  # the closed stream-403 wording, never its private frame
+    """Bounded provider words or a closed host diagnostic when the rejected body must stay private."""
+    if closed := private_batch_diagnostic(exc):
+        return closed[:limit]
     from ouroboros._usage_response import provider_answer
+    from ouroboros.llm_stream import ProviderStreamError
     from ouroboros.observability import redact_projection
 
+    if isinstance(exc, ProviderStreamError) and (closed := exc.display_message):
+        return closed[:limit]
     text = ""
     source = exc if exc is not None else (payload if isinstance(payload, Mapping) else None)
     if source is not None:
@@ -314,6 +340,8 @@ def extract_openrouter_attempts(
     limit: int = _UPSTREAM_LIMIT,
 ) -> List[List[Any]]:
     """Extract bounded ``[provider, status]`` pairs from OpenRouter failure metadata."""
+    if private_batch_diagnostic(exc):
+        return []  # Rejected tool-batch envelopes are private, including provider-shaped sidecars.
     from ouroboros._usage_response import provider_failure_payload
 
     body = payload if isinstance(payload, Mapping) else None
@@ -618,7 +646,8 @@ def observe_attempt_outcome(
     """Best-effort hook from physical attempt settlement to ``route_health.json``."""
     try:
         provider = str(getattr(reservation, "provider", "") or "").strip().lower()
-        if provider not in PROVIDER_KINDS:
+        if provider not in PROVIDER_KINDS or private_batch_diagnostic(exc):
+            # A rejected generation cannot testify about whether this connection admits requests.
             return
         drive_root = getattr(reservation, "drive_root", None)
         connection = str(getattr(reservation, "connection", "") or "")
@@ -630,7 +659,7 @@ def observe_attempt_outcome(
             return
         from ouroboros._usage_response import provider_answer, typed_values
         from ouroboros.failure_classification import raised_refusal_conflicts
-        from ouroboros.kimi_code import PROFILE as KIMI_PROFILE
+        from ouroboros import kimi_code
         from ouroboros.llm_stream import ProviderStreamError
         from ouroboros.qwencloud import KIND, PROFILE, qwencloud_refusal
         from ouroboros.transport_custody import http_response_on_chain, returned_refusal_conflicts, stream_refusal_pre_output
@@ -665,13 +694,15 @@ def observe_attempt_outcome(
         codes = typed_values(exc, answer) if exc is not None and not stream else answer.own_codes()
         qwencloud = provider == KIND and connection_profile == PROFILE
         vendor_kind, vendor_code = qwencloud_refusal(status, codes) if qwencloud else ("", "")
-        kimi_kind = (getattr(exc, "kimi_code_refusal", None) or ("",))[0] if connection_profile == KIMI_PROFILE else ""
+        kimi_refusal = (kimi_code.returned_refusal(provider, connection_profile, answer) if exc is None and api_key_error_body(body)
+                        else getattr(exc, "kimi_code_refusal", None) if connection_profile == kimi_code.PROFILE else None)
+        kimi_kind = kimi_refusal[0] if kimi_refusal else ""
         if vendor_kind == "rate" or kimi_kind in {"subscription_window_exhausted", "provider_transient"}:
             return
         reading = api_key_refusal_reason(None if unnumbered else status, codes, provider=provider, qwencloud=qwencloud,
                                          answer=answer, kimi_kind=kimi_kind)
         http = not stream and reading and http_response_on_chain(exc)
-        if http and raised_refusal_conflicts(exc, status, payload=body):
+        if http and raised_refusal_conflicts(exc, status, payload=body, provider=provider):
             return  # an actual received reply with contrary work must not open a key episode
         key_reason = reading if stream or http or (exc is None and api_key_error_body(body)) else ""
         kind = {API_KEY_AUTH: "auth_error", API_KEY_BILLING: "quota_exhausted"}.get(key_reason, "")
@@ -746,6 +777,19 @@ def announce_api_key_wait(waiter: Any, error: Exception, model: str, reason: str
                  "connection_revision": refused,
                  "provider_display": {"_last_llm_provider_message": extract_provider_words(exc=error)}},
     )
+
+
+def connection_refusal_conflict(error: BaseException, status: int | None) -> bool | None:
+    """Whether work contradicts a raised connection refusal; None leaves legacy non-wire errors unchanged."""
+    from ouroboros.failure_classification import raised_refusal_conflicts
+    from ouroboros.llm_stream import ProviderStreamError
+    from ouroboros.transport_custody import http_response_on_chain
+
+    if private_batch_diagnostic(error):  # an interrupted direct tool batch is evidence of work
+        return True
+    if isinstance(error, ProviderStreamError) or http_response_on_chain(error):
+        return raised_refusal_conflicts(error, status)
+    return None
 
 
 def failure_health(drive_root: Any, route: Any, failure: Mapping[str, Any]) -> tuple[bool, Optional[dict]]:

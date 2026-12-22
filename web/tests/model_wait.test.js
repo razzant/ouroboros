@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { activeModelWaits, createModelWaitController, isModelWaitReference, MAIN_KEEPS_TIER, MODEL_WAIT_REASONS, mergeModelWaits, modelWaitAction, modelWaitReasonLabel, modelWaitRoleLabel, pendingRequest, unsavedPersistenceNotice } from '../modules/model_wait.js';
+import { activeModelWaits, createModelWaitController, isModelWaitReference, MAIN_KEEPS_TIER, MODEL_WAIT_REASONS, mergeModelWaits, modelWaitAction, modelWaitReasonLabel, modelWaitRoleLabel, pendingRequest, pickerDocument, unsavedPersistenceNotice } from '../modules/model_wait.js';
 import { desiredLiveCardPhase } from '../modules/task_phase_chip.js';
 import { emptyWorkState, roomStatusView } from '../modules/work_status.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
 import { setup as setupSettingsDom } from './dashboard_dom_fixture.js';
 import { room } from './work_fixture.js';
 import { applyPayload, currentPayload, pendingMisses } from '../modules/i18n.js';
+import { adoptConnectionLabels } from '../modules/connection_labels.js';
 
 const row = (patch = {}) => ({ wait_id: 'wait-light', revision: 1, task_attempt: 1,
     role: 'light', model: 'claudexor::source-a=same-model', source: 'source-a',
@@ -444,16 +445,15 @@ test('the card words a wait and offers sign-in from the access its refusal prove
     auth.controller.destroy();
 });
 
-test('the picker tells its role editor the tier the waiting call pays, and no other setting', async () => {
-    const { pickerDocument } = await import('../modules/model_wait.js');
-    const settings = { OPENROUTER_API_KEY: 'k', OUROBOROS_MODEL: 'anthropic/claude-opus-5.5' };
+test('the picker tells its role editor the tier the waiting call pays, and no unrelated setting', () => {
+    const settings = { OPENROUTER_API_KEY: '***set***', OUROBOROS_MODEL: 'anthropic/claude-opus-5.5' };
     const tier = (patch) => pickerDocument(settings, row(patch)).OUROBOROS_MODEL_PROCESSING_PREFERENCES.main;
     assert.equal(tier({ processing_preference: 'economy' }), 'economy', 'a Fast or Economy call: the editor names no catalog price');
     assert.equal(tier({ processing_preference: 'standard' }), 'standard', 'the call pays Standard');
     assert.equal(tier({ processing_preference: '' }), '', 'the route default, as captured');
     assert.equal(tier({}), '', 'a row without a captured tier takes route default');
     const loaded = pickerDocument(settings, row({ processing_preference: 'standard' }));
-    assert.equal(loaded.OPENROUTER_API_KEY, 'k');
+    assert.equal(loaded.OPENROUTER_API_KEY, '***set***');
     assert.equal(loaded.model, row().model);
     assert.deepEqual(loaded.OUROBOROS_MODEL_ACCOUNTS, { main: 'personal' });
     assert.equal('OUROBOROS_MODEL' in loaded, false, 'no other setting reaches the draft');
@@ -633,6 +633,83 @@ test('the wait picker retries a Settings document flagged unreadable rather than
     assert.ok(model(), 'a fresh readable document mounts the model editor');
     assert.equal(model().getAttribute('value'), 'wait-model');
     assert.equal(document.activeElement, model(), 'the mounted editor takes focus');
+});
+
+test('distinct wait pickers share only in-flight Settings and keep open Kimi drafts', async (t) => {
+    const { document } = setupSettingsDom(t);
+    const root = document.createElement('div'), timelineEl = document.createElement('div');
+    root.append(timelineEl);
+    document.body.append(root);
+    const member = { kind: 'openai-compatible', name: 'member-studio', label: 'Studio subscription', profile: 'kimi-code', api_key: 'synthetic-member' };
+    const payg = { kind: 'openai-compatible', name: 'metered-studio', label: 'Studio tokens', profile: 'kimi-payg', api_key: 'synthetic-metered' };
+    const settings = (...rows) => ({ OUROBOROS_CONNECTIONS: rows, _meta: { connections: rows.map(({ kind, name, label }) => ({
+        id: `${kind}@${name}`, kind, name, display: `OpenAI-compatible endpoint · ${label}`, configured: true, enabled: true,
+    })) } });
+    let reads = 0, reply;
+    const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }),
+        store: { snapshot: {}, accountsKnown: true, subscribe: () => () => {} },
+        read: async (url) => {
+            if (url !== '/api/settings') return { items: [], errors: [], model_sources: [] };
+            reads++;
+            return new Promise((resolve) => { reply = resolve; });
+        } });
+    t.after(() => { controller.destroy(); adoptConnectionLabels([]); });
+    const waiting = { model: 'openai-compatible@member-studio::k3.1-pro', connection_profile: 'kimi-code',
+        refusal_code: 'subscription_window_exhausted', availability_observation: 'unavailable', credential_profile_id: '' };
+    const open = async (id) => {
+        controller.observe('task', { model_waits: { [id]: row({ ...waiting, wait_id: id }) } });
+        const view = controller.shownAt('task', id);
+        await view.querySelector('[data-wait-change]').fire('click');
+        return view;
+    };
+    const choices = (view) => view.querySelector('[data-model-role-source]').querySelectorAll('option')
+        .filter(option => option.getAttribute('value').startsWith('api:openai-compatible@'))
+        .map(option => [option.getAttribute('value'), option.textContent, option.disabled]);
+    const membership = ['api:openai-compatible@member-studio', 'Kimi Membership · Studio subscription', false];
+    const first = await open('first'), overlapping = await open('overlapping');
+    assert.equal(reads, 1, 'concurrent openings join one pending Settings read');
+    reply(settings(member));
+    await settlePost();
+    assert.deepEqual(choices(first), [membership]);
+    assert.deepEqual(choices(overlapping), [membership]);
+    const model = (view) => view.querySelector('[data-model-role-model]');
+    const draft = model(first);
+    draft.value = 'unsaved-model';
+
+    const later = await open('later');
+    assert.equal(reads, 2, 'an independent opening after settlement reads again');
+    reply(settings(member, payg));
+    await settlePost();
+    assert.deepEqual(choices(later), [membership, ['api:openai-compatible@metered-studio', 'Kimi Pay as you go · Studio tokens', false]]);
+    await first.querySelector('[data-wait-change]').fire('click');
+    assert.equal(reads, 2, 'reopening the same editor does not read again');
+    assert.equal(model(first), draft);
+    assert.equal(draft.value, 'unsaved-model');
+    assert.doesNotMatch(JSON.stringify(pickerDocument(settings(member, payg), waiting)), /api_key|synthetic-/);
+});
+
+test('a collapsed key refusal names the payment plan only from the wait row', (t) => {
+    const { document } = setupSettingsDom(t);
+    const root = document.createElement('div'), timelineEl = document.createElement('div');
+    root.append(timelineEl);
+    document.body.append(root);
+    const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }) });
+    t.after(() => { controller.destroy(); adoptConnectionLabels([]); });
+    const connection = 'openai-compatible@studio';
+    adoptConnectionLabels([{ id: connection, name: 'studio', label: 'Studio key' }]);
+    for (const [patch, label] of [
+        [{ reason: 'connection_unavailable', connection_profile: 'kimi-code' }, 'Studio key · membership key'],
+        [{ reason: 'auth', refusal_code: 'api_key_auth', connection_profile: 'kimi-code' }, 'Studio key · membership key'],
+        [{ reason: 'unavailable', refusal_code: 'api_key_billing', connection_profile: 'kimi-payg' }, 'Studio key · pay as you go'],
+        [{ reason: 'unavailable', refusal_code: 'api_key_billing' }, 'Studio key'],
+    ]) {
+        const waiting = row({ ...patch, connection, model: `${connection}::kimi-test`,
+            availability_observation: 'unavailable', credential_profile_id: '' });
+        controller.forget('task');
+        controller.observe('task', { model_waits: { [waiting.wait_id]: waiting } });
+        assert.equal(root.querySelector('[data-wait-picker]').hidden, true);
+        assert.equal(root.querySelector('[data-wait-model]').textContent, `kimi-test · ${label}`);
+    }
 });
 
 test('live wait -> terminal refusal -> retry live wait transitions cleanly and deep-links key path', (t) => {

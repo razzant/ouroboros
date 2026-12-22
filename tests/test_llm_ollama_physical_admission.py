@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 
 import httpx
+import openai
 import pytest
 
 from tests._ollama import MESSAGES, TARGET, GatewayHTTP, LlamaCppHTTP, OllamaHTTP, _chat_completion
@@ -58,7 +59,9 @@ def test_a_repaired_resend_is_decided_by_its_own_read(install_http, world, tmp_p
         sent.append(candidate)
         if len(sent) == 1:
             change()
-            raise RuntimeError("unsupported parameter: cache")
+            refusal = {"error": {"message": "Unsupported parameter: cache", "param": "cache"}}
+            response = httpx.Response(400, json=refusal, request=httpx.Request("POST", GATEWAY + "/chat/completions"))
+            raise openai.BadRequestError(refusal["error"]["message"], response=response, body=refusal)
         return _answer("repaired")
 
     async def create_async(**candidate):

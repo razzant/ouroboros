@@ -1,3 +1,5 @@
+import { effortLabel } from './effort_levels.js';
+import { kimiEffort } from './kimi_code_preset.js';
 /**
  * The Model capsule (docs/DESIGN.md "Composer owner controls"): the first capsule of the composer's row, before
  * Subagents, Context and Effort, and one of their family closed. It holds the model the next work in its room starts
@@ -49,7 +51,8 @@ import { computerMarkHtml, computersOf, connected, engineOf } from './computers.
 import { apiRouteParts } from './harness_presentation.js';
 import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
 import {
-    MAIN_CHOICE, RULES_CHOICE, catalogLocalRoute, describeRoute, normalizeChoice, normalizeRoute, routeSource, sameRoute, sourceUnlisted,
+    MAIN_CHOICE, RULES_CHOICE, catalogLocalRoute, describeRoute, normalizeChoice, normalizeRoute, routeKey, routeSource, sameRoute,
+    settingsPlanSource, sourceUnlisted,
 } from './chat_model_routes.js';
 
 /** Whether two saved choices are one: both follow Main, both are the rules over one ordinary choice, or both name the
@@ -82,7 +85,7 @@ export function createModelControl({
     el, row, projectId = '', chatId = projectId ? null : 1, save = apiClient.ownerChatModel,
     saveTier = apiClient.ownerChatProcessing, openSettings = () => {},
     showToast = () => {}, refreshState = () => {}, onLayout, onSettled, onNewWork = () => {},
-    askTier = confirmChatUltrafast, askRecipients = openConfirmDialog, store = modelCatalog,
+    askTier = confirmChatUltrafast, askRecipients = openConfirmDialog, store = modelCatalog, onEffortSourceChange = () => {},
     isStack = () => isStackLayout(), isCoarse = () => isCoarsePointer(),
     // Anchored to the row, as the hint is to its capsule: the composer under it never moves.
     place = (sheet) => bindPopoverPosition(sheet, { anchor: row, align: 'start' }),
@@ -137,6 +140,11 @@ export function createModelControl({
     let armed = null, flight = null, picked = null, unanswered = null;
     let sheet = null, markKey = null, nameWords = null;
     let detailAsked = null;  // the routed value whose own endpoints the open sheet asked for
+    // The Effort capsule's Kimi words stand on a settings document read for its opening, or for the model that came
+    // under it since: another window may have added, replaced or removed that key. `effortAsk` holds the route key
+    // and how many documents the store had adopted before the ask. Until a later one stands (a failed read leaves
+    // none), the hint claims nothing.
+    let effortAsk = null;
 
     // Whether the rules choose for a saved choice: saved ones, or ones that cannot be read, on which no task starts until
     // the owner answers. Removed, they leave the ordinary choice kept beside them, which runs (route_rules.py).
@@ -266,11 +274,11 @@ export function createModelControl({
                 : 'Model for new work here and in new rooms: {model}, {source}.', facts)
                 : fmt(follows() ? 'Model for new work here: {model}, {source}. Set in Settings › Models.'
                     : 'Model for new work here: {model}, {source}.', facts));
-        // The settings document, read only when it changes a word: why a saved API source this catalog did not list
-        // cannot send.
-        if (said && store.status().read && !store.status().failed && sourceUnlisted(store.index(), shown())) void store.readConnections();
         syncDetail();
         sheet?.paint();
+        // The open sheet may already have asked for a fresh document. Otherwise read it only when it changes a word:
+        // why an unlisted saved API source cannot send.
+        if (said && store.status().read && !store.status().failed && sourceUnlisted(store.index(), shown())) void store.readConnections();
     }
 
     /* --- the sheet's words: what a pick leaves behind, what the tier strip applies to --- */
@@ -604,12 +612,44 @@ export function createModelControl({
         snapClosed() { closeSheet(); },
         destroy() {},
     };
-    const unsubscribe = store.subscribe(() => { if (!state.destroyed) render(); });
+    let observedSettings = store.settingsSeen?.(), observedPlans = store.index()?.connectionPlansKnown;
+    const unsubscribe = store.subscribe(() => {
+        if (state.destroyed) return;
+        const seen = store.settingsSeen?.();
+        const plans = store.index()?.connectionPlansKnown;
+        if (seen !== observedSettings || plans !== observedPlans) {
+            observedSettings = seen;
+            observedPlans = plans;
+            onEffortSourceChange();  // repaint only; the capsule open/route-change path owns its reads
+        }
+        render();
+    });
     render();
 
     return {
         el,
         capsule: control,
+        /** Effort opened (`opened`), or the room's state was read while it is open. A model on a named OpenAI-compatible
+         *  key (a Kimi key's plan and rules are the settings') gets one fresh settings read for that opening, or for that
+         *  model coming under the open capsule. Returns true if the hint should be cleared for a new route; an adopted
+         *  document repaints it through the store subscription above. */
+        readEffortSource(opened = false) {
+            const route = shown(), key = routeKey(route);
+            if (!opened && effortAsk?.key === key) return false;
+            effortAsk = { key, seen: store.settingsSeen?.() ?? 0 };
+            if (settingsPlanSource(routeSource(route))) void store.readConnections({ fresh: true });
+            return true;
+        },
+        effortHint(tier) {
+            const route = shown(), source = routeSource(route);
+            const index = store.index();
+            if (!settingsPlanSource(source) || !index?.connectionPlansKnown || effortAsk?.key !== routeKey(route)
+                || !((store.settingsSeen?.() ?? 0) > effortAsk.seen)) return '';
+            // What a Kimi key sends for this tier by the server's rules, the model as Main names it (never the local lane's).
+            const effort = kimiEffort(index.connections.find((entry) => entry.id === source), describe(route)?.id);
+            const level = effort?.level(tier);
+            return !effort ? '' : effort.fixed ? 'Kimi: fixed effort.' : level ? `Kimi: ${effortLabel(level)}.` : '';
+        },
         /** One `/api/state` body (or a room's own read): what Main is now, this room's own model and tier, and the
          *  server engines (`computers`). A save in flight answers for this room's own model and tier; a body without a
          *  field keeps what was last read. */

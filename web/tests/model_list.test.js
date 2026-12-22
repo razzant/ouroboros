@@ -11,6 +11,7 @@ import { GENERIC_HARNESS_MARK } from '../modules/harness_presentation.js';
 import { applyPayload } from '../modules/i18n.js';
 import { createModelList, modelSearchField, routeFacts } from '../modules/model_list.js';
 import { SHELL_ICONS } from '../modules/page_icons.js';
+import { apiConnections } from '../modules/route_editor_primitives.js';
 import { modelSheetOutline, modelSheetRows } from './composer_controls_fixture.js';
 import { domDouble } from './dom_double.js';
 
@@ -35,9 +36,10 @@ const SOURCES = { model_sources: [{ id: 'codex', label: 'Codex', credentialHarne
         item('moonshotai/kimi-k3', 'openrouter'), item('gpt-6'),
         { provider_id: 'local', provider: 'Local', id: 'qwen3.gguf', name: 'qwen3.gguf', value: 'local::qwen3.gguf', use_local: true, context_window: 32768 }] };
 
-/* The window's catalog store as the list reads it: the index, the read status and the owner's pins. */
-function storeOf({ catalog = ONE_SOURCE, pins = [], status = { read: true } } = {}) {
-    const index = buildModelIndex({ catalog });
+/* The window's catalog store as the list reads it: the index (with the settings' API connections, when given), the read
+   status and the owner's pins. */
+function storeOf({ catalog = ONE_SOURCE, connections = null, pins = [], status = { read: true } } = {}) {
+    const index = buildModelIndex({ catalog, connections });
     const store = { pinned: [...pins], index: () => index, status: () => status, pins: () => store.pinned,
         isPinned: (seen) => store.pinned.some((pinned) => sameRoute(pinned, seen)) };
     return store;
@@ -299,6 +301,59 @@ test('a saved route follows its published flag even with a local suffix, includi
         assert.deepEqual([l.said.pins, l.said.routes], [[[saved, false]], [saved]]);
     } finally {
         applyPayload({ language: 'en', english: true, entries: {} });
+    }
+});
+
+// A Kimi key's label ends with what pays (apiConnections) and the facts of a route say it too, from the plan: the words
+// stand once on a row, in the route's line, on its source and on the row that uses an unlisted model as typed, whoever
+// names the source (the connection or the server's catalog), whether the catalog lists the model, and whatever the key
+// is called. Two keys are called after the other plan's words: the plan says what pays, never a word of a name.
+test('a Kimi key\'s payment is said once, whoever names its source and whatever the key is called', () => {
+    const KEYS = [['kimi-code', 'kimi-code', 'Kimi Code', 'membership key'], ['kimi-payg', 'kimi-payg', 'Kimi Open Platform', 'pay as you go'],
+        ['work', 'kimi-code', 'pay as you go', 'membership key'], ['team', 'kimi-payg', 'membership key', 'pay as you go']];
+    const address = { 'kimi-code': 'https://api.kimi.ai/coding/v1', 'kimi-payg': 'https://api.moonshot.ai/v1' };
+    const rows = KEYS.map(([name, profile, label]) => ({ kind: 'openai-compatible', name, label, profile, base_url: address[profile], api_key: 'k' }));
+    const source = (name) => `openai-compatible@${name}`;
+    const named = (label) => `OpenAI-compatible endpoint · ${label}`;
+    const items = KEYS.map(([name]) => item('k3.1-pro', source(name)));
+    const routes = KEYS.map(([name]) => route(`${source(name)}::k3.1-pro`));
+    // The settings as the server lists the keys and as a first-run draft holds them: both name a key through apiConnections.
+    const documents = { listed: { OUROBOROS_CONNECTIONS: rows, _meta: { connections: rows.map(({ name, label }) => ({
+        id: source(name), kind: 'openai-compatible', name, configured: true, display: named(label) })) } }, draft: { OUROBOROS_CONNECTIONS: rows } };
+    const catalogs = { 'no catalog': {}, 'named by the connection': { items },
+        'named by the server': { api_sources: KEYS.map(([name, , label]) => ({ id: source(name), label: named(label) })), items } };
+    const facts = KEYS.map(([, , label, pay]) => `${named(label)} · ${pay}`);
+    for (const [shape, settings] of Object.entries(documents)) {
+        for (const [provenance, catalog] of Object.entries(catalogs)) {
+            const at = `${shape}, ${provenance}`;
+            const store = storeOf({ catalog, connections: apiConnections(settings) });
+            const l = mountList({ store, main: routes[0], mainRow: false, follows: false, recents: routes });
+            assert.deepEqual(routes.map((seen) => l.entry(key(seen)).facts), facts, `${at}: a row`);
+            assert.deepEqual(routes.map((seen) => routeFacts(describeRoute(store.index(), seen))), facts, `${at}: a route's line`);
+            assert.deepEqual(routes.map((seen) => describeRoute(store.index(), seen).facts), facts, `${at}: route summary`);
+            const off = buildModelIndex({ catalog, connections: apiConnections(settings).map((entry) => ({ ...entry, enabled: false })) });
+            assert.deepEqual(routes.map((seen) => routeFacts(describeRoute(off, seen))),
+                KEYS.map(([, , label, pay]) => `${named(label)} (off) · ${pay}`), `${at}: plan and availability`);
+            // The closed capsule and Details read `sourceLabel` alone (composer_model.js, card_model.js): it carries
+            // what pays by itself, unlike the facts line above, which says it beside a bare name of its own.
+            assert.deepEqual(routes.map((seen) => describeRoute(store.index(), seen).sourceLabel), facts,
+                `${at}: sourceLabel alone, for the closed capsule and Details`);
+            if (!catalog.items) continue;  // a catalog that lists nothing leads no source
+            l.press('sources');
+            assert.deepEqual(KEYS.map(([name]) => [l.entry(`source:${source(name)}`).name, l.entry(`source:${source(name)}`).facts]),
+                KEYS.map(([, , label, pay]) => [named(label), `1 model · ${pay}`]), `${at}: a source`);
+            // A model the catalog does not list, typed in a key's source: its row names the source, then what pays, and is a pick.
+            for (const [name, , label, pay] of KEYS) {
+                const typing = mountList({ store, main: routes[0], mainRow: false, follows: false });
+                typing.press('sources');
+                typing.press(`source:${source(name)}`);
+                typing.type('unlisted-model');
+                const typed = route(`${source(name)}::unlisted-model`);
+                assert.equal(typing.entry(`typed:${key(typed)}`).facts, `${named(label)} · ${pay}`, `${at}: typed in ${name}`);
+                typing.press(`typed:${key(typed)}`);
+                assert.deepEqual(typing.said.routes, [typed], `${at}: a pick of it`);
+            }
+        }
     }
 });
 

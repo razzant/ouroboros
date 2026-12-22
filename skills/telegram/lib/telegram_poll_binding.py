@@ -212,6 +212,19 @@ class PollCursor:
         tmp.replace(self.path)
 
 
+async def _from_owner(authorize, api, client, update, owner, lang) -> bool:
+    """Whether a lookahead may count this update as the bound owner's. One whose ids cannot be read is nobody's here,
+    and its own turn reports it; a token change or a cancellation is never read as "nobody"."""
+    from .telegram_api import TelegramTokenMissing
+
+    try:
+        return bool(await authorize(api, client, update, owner, lang))
+    except TelegramTokenMissing:
+        raise  # a ValueError too, but it means a wait for a token
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
+
+
 async def _owner_panic_behind_groups(api, client, updates, cursor, pinned_chat, lang, *, authorize, is_panic,
                                      on_group, panic_is_current=None) -> bool:
     """Whether a private Panic of the bound owner, not handled before, waits in this batch behind a group update.
@@ -226,8 +239,8 @@ async def _owner_panic_behind_groups(api, client, updates, cursor, pinned_chat, 
         if group_chat(update) is not None:
             behind_group = True
         elif (behind_group and not update.get("callback_query") and is_panic(update)
-              and (panic_is_current is None or panic_is_current(update))
-              and not cursor.is_replay(update) and await authorize(api, client, update, pinned_chat, lang)):
+              and (panic_is_current is None or panic_is_current(update)) and not cursor.is_replay(update)
+              and await _from_owner(authorize, api, client, update, pinned_chat, lang)):
             return True
     return False
 
@@ -263,7 +276,11 @@ async def handle_poll_batch(api, client, updates, cursor, binding, generation, p
     it; private updates keep their order and, once past that point, are remembered as early replays
     (``remember_early``). The next delivery then gives the groups their turn and repeats no control: the handled
     Panic is a replay there, which never holds a batch again. Groups held by the write limit, the ordinary limit or
-    that priority keep their first observed period in the normal cursor save, with no write ahead of Panic."""
+    that priority keep their first observed period in the normal cursor save, with no write ahead of Panic.
+
+    A failure before its update's sender is known leaves only its class name. That line, and the line for an update
+    left for redelivery, are logged after this batch's commands and cursor save: ``api.log`` is a synchronous write,
+    and the owner's Panic may be waiting behind it."""
     from .telegram_api import TelegramBindingChanged, _LOCALIZED_TEXTS
     from .telegram_group_feed import group_chat
 
@@ -275,6 +292,10 @@ async def handle_poll_batch(api, client, updates, cursor, binding, generation, p
     group_writes, group_deferred = 0, False
     panic_seen = False
     mind_cancelled_for = None
+    late_logs = []
+
+    def failure_log(name):
+        return "warning", f"Telegram update processing failed ({name})."
 
     async def owner_panic_ahead(index, owner, language, *, retiring=False):
         # The same unconfirmed batch can come back after immediate exit, with no cursor save. A retained Panic
@@ -284,7 +305,7 @@ async def handle_poll_batch(api, client, updates, cursor, binding, generation, p
         for candidate in updates[index + 1:]:
             if (not candidate.get("callback_query") and group_chat(candidate) is None and is_panic(candidate)
                     and (retiring or (panic_is_current(candidate) and not cursor.is_replay(candidate)))
-                    and await authorize(api, client, candidate, owner, language)):
+                    and await _from_owner(authorize, api, client, candidate, owner, language)):
                 return True
         return False
 
@@ -309,7 +330,7 @@ async def handle_poll_batch(api, client, updates, cursor, binding, generation, p
             if replay:
                 handled.append(key)
             elif (not group and pinned_chat and starts_work and starts_work(update, command_mode)
-                  and await authorize(api, client, update, pinned_chat, lang)
+                  and await _from_owner(authorize, api, client, update, pinned_chat, lang)
                   and await owner_panic_ahead(index, pinned_chat, lang, retiring=True)):
                 cursor.remember_early(update)  # retire this control without confirming the intervening ordinary Reply
                 cursor.retire_target(key)
@@ -381,7 +402,7 @@ async def handle_poll_batch(api, client, updates, cursor, binding, generation, p
                     deferred = True  # save even if rotation interrupted the only update of the batch
                 if not changed:
                     deferred = True
-                    api.log("info", "A Telegram update is waiting to be delivered again.")
+                    late_logs.append(("info", "A Telegram update is waiting to be delivered again."))
                     continue
                 api.log("info", "Telegram bot token changed while an update was handled; it stays unconfirmed.")
             elif changed:
@@ -392,8 +413,10 @@ async def handle_poll_batch(api, client, updates, cursor, binding, generation, p
             if changed:
                 break
         except Exception as exc:
-            api.log("warning", f"Telegram update processing failed ({type(exc).__name__}).")
-            if authorized_chat:
+            if not authorized_chat:
+                late_logs.append(failure_log(type(exc).__name__))
+            else:
+                api.log(*failure_log(type(exc).__name__))
                 try:
                     await client.send_message(int(authorized_chat), _LOCALIZED_TEXTS[lang]["update_failed"])
                 except Exception:
@@ -407,4 +430,6 @@ async def handle_poll_batch(api, client, updates, cursor, binding, generation, p
         cursor.settle_cancelled_callbacks(updates, handled, lambda row: is_mind_switch(row, mind_cancelled_for))
     if updates and (handled or deferred or offset != cursor.offset or group_deferred):
         cursor.save(offset, handled)
+    for line in late_logs:
+        api.log(*line)
     return deferred, lang

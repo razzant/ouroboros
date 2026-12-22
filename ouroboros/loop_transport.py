@@ -1109,12 +1109,13 @@ def owner_provider_answer(failure: Any, classification: Any = None) -> Dict[str,
     An HTTP 200 body error brings the record its transport seam read from the whole object (``answer``). Exception
     repr belongs to ``llm_api_error`` and ``_last_llm_error`` diagnostics, not owner text. Claudexor's composed
     display (stage/cause/engine/capability facts) and private body are excluded; only its
-    ``owner_provider_fields`` speak. ``_provider_quote`` bounds the owner's quote. A numeric 403 stream frame (#4284)
-    stamps no words: its text and fields may carry the refused request, and only its display kind speaks.
+    ``owner_provider_fields`` speak. ``_provider_quote`` bounds the owner's quote. Numeric stream 403s and
+    errors carried by interrupted tool replies stamp no owner quotation.
     """
     from ouroboros._usage_response import provider_answer
+    from ouroboros.zai_chat import private_batch_diagnostic
 
-    if isinstance(failure, ProviderStreamError) and failure.numeric_stream_403:
+    if private_batch_diagnostic(failure) or (isinstance(failure, ProviderStreamError) and failure.display_message):
         return {}
     if isinstance(failure, dict) and isinstance(failure.get("answer"), dict):
         return failure["answer"]
@@ -1559,6 +1560,9 @@ def provider_recovery_hint(accumulated_usage: Dict[str, Any], *, kind: str | Non
             "A later request may reach another one; when none can, the owner chat names them "
             "and Accounts shows any temporary marks."
         )
+    failure = deciding_failure(accumulated_usage)
+    if failure.get("interrupted_tool_batch") and kind in ("quota_exhausted", "auth_error"):
+        return " This response does not establish a problem with the configured key or account."
     if guidance := {
         "quota_exhausted": "The provider rejected the request for quota/billing reasons; retrying the same request will not help until the key/account limit changes.",
         "auth_error": "Authentication or authorization was refused; retrying the same request will not help until the configured key, account or provider access is fixed.",
@@ -1567,12 +1571,10 @@ def provider_recovery_hint(accumulated_usage: Dict[str, Any], *, kind: str | Non
         "context_overflow": "The context overflowed the model window; retrying the same request will not help without reducing context or changing model capacity.",
         "model_substituted": "The route answered with a different model than the one requested, so the answer was not accepted. Another account may serve the requested model right away; the engine ranks this one lower for a while after this.",
     }.get(kind):
-        failure = deciding_failure(accumulated_usage)
         if kind in ("quota_exhausted", "auth_error") and failure.get("model") and not failure.get("use_local"):
             from ouroboros.route_health import api_connection_recovery_hint
             return f" {guidance}{api_connection_recovery_hint(failure)}"
         return f" {guidance}"
-    failure = deciding_failure(accumulated_usage)
     if failure.get("model") and not failure.get("use_local"):
         from ouroboros.route_health import api_connection_recovery_hint, is_connection_refusal_episode
         if is_connection_refusal_episode(status_code=failure.get("status_code"), error_kind=kind,

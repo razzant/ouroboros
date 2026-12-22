@@ -148,6 +148,10 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
     target = {"provider": provider, "resolved_model": resolved_model, "usage_model": usage_model,
             **_kind_target(provider, get, route.connection, configured),
             "connection": route.connection, **compatible_profiles.target_profile(provider, get, route.connection)}
+    if kimi_code.uses_kimi_reasoning_echo(target):
+        target["requires_reasoning_echo"] = True
+    if kimi_code.known_adjustable_effort(target):
+        target["effort_is_contracted"] = True
     if overridden:
         target["_explicit_settings"] = True
     if require_configured and not route.connection:
@@ -165,7 +169,7 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
                            else capability_base_url(model, snapshot, use_local=False))  # the route this target sends
     target["capability_route"] = {"provider": provider, "model": model,
         "base_url": capability_endpoint, "dispatch_base_url": endpoint,
-        **({"profile": target["profile"]} if kimi_code.is_kimi_code(target) else {})}
+        **({"profile": target["profile"]} if kimi_code.is_kimi_profile(target) else {})}
     if include_queue_aliases and provider == "openai-compatible" and (aliases := _queue_aliases(target, configured, rows)):
         target["_queue_aliases"] = aliases
     if witnessed is not None:
@@ -305,7 +309,7 @@ class OriginalNotHeld(ProviderNotDispatched):
 
 def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -> Tuple[Any, Dict[str, str]]:
     """The keepalive client and default headers for ``target``'s SDK client. Dedicated OpenRouter, OpenCode Go, a send
-    carrying an attached original and each profiled client (``net_transport.profiled_client``: QwenCloud, Kimi Code,
+    carrying an attached original and each profiled client (``net_transport.profiled_client``: compatible profiles,
     AI/ML API) refuse an SDK fallback; other routes may drop app identity to take the SDK's default. The person's own
     model takes a client whose sends can be cut (``net_transport.sdk_http_client``)."""
     from ouroboros.net_transport import sdk_http_client
