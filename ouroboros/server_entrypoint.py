@@ -321,14 +321,58 @@ def _main_port_address_rule() -> int:
     return getattr(socket, "SO_EXCLUSIVEADDRUSE", -5) if platform_layer.IS_WINDOWS else socket.SO_REUSEADDR
 
 
-def _can_bind_port(host: str, port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, _main_port_address_rule(), 1)
-        try:
+def _bind_refusal(host: str, port: int) -> OSError | None:
+    """The system's own answer when ``host:port`` does not open for the main listener, else None."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, _main_port_address_rule(), 1)
             sock.bind((host, port))
-        except OSError:
-            return False
-    return True
+    except OSError as exc:
+        return exc
+    except OverflowError as exc:  # a number no port has
+        return OSError(errno.ERANGE, str(exc))
+    except (TypeError, ValueError) as exc:  # text no resolver takes
+        return OSError(errno.EINVAL, str(exc))
+    return None
+
+
+def _refusal_is_about(refusal: OSError) -> tuple[bool, bool]:
+    """``(the port, it may pass)``: another port can help only when the port is held or not allowed to this user;
+    waiting only while a holder may let go (on Windows an exclusive holder is answered as access denied) or the
+    address may still come up, as at a boot whose network starts after this server. Any other answer is about the
+    address as written and stays."""
+    from ouroboros import platform_layer
+
+    if isinstance(refusal, socket.gaierror):  # its codes are the resolver's own numbers, not errno's
+        return False, refusal.errno == socket.EAI_AGAIN
+    held = refusal.errno == errno.EADDRINUSE or platform_layer.IS_WINDOWS and refusal.errno == errno.EACCES
+    return held or refusal.errno in (errno.EACCES, errno.ERANGE), held or refusal.errno == errno.EADDRNOTAVAIL
+
+
+def bind_refusal_words(args: argparse.Namespace, refusal: OSError) -> str:
+    """Why the server did not start: its last log line, which a failed start's window and a terminal show."""
+    from ouroboros import config
+    from ouroboros.settings_integrity import SettingsDocumentUnknown, read_settings_json_strict
+
+    said, (about_port, held) = refusal.strerror or str(refusal), _refusal_is_about(refusal)
+    if about_port:
+        return f"{said}. {'Stop what holds them, or give' if held else 'Give'} another port in OUROBOROS_SERVER_PORT."
+    try:  # the document alone: every other reader merges the environment into it
+        saved = str((read_settings_json_strict(config.SETTINGS_PATH) or {}).get("OUROBOROS_SERVER_HOST") or "").strip()
+    except SettingsDocumentUnknown:
+        saved = ""
+    environment = os.environ.get("OUROBOROS_SERVER_HOST", "").strip()
+    if saved == environment and os.environ.get("OUROBOROS_MANAGED_BY_LAUNCHER") == "1":
+        environment = ""  # the launcher handed its child the saved address
+    source = ("--host" if args.host_explicit else
+              "OUROBOROS_SERVER_HOST in this process's environment, where `ouroboros server --host` puts it" if environment
+              else f"OUROBOROS_SERVER_HOST in {config.SETTINGS_PATH}" if saved else "the default")
+    about = (" This computer does not have that address." if refusal.errno == errno.EADDRNOTAVAIL else
+             "" if not isinstance(refusal, socket.gaierror) else
+             " The name could not be looked up now: start again when the network is up." if refusal.errno == socket.EAI_AGAIN
+             else " It must be an IPv4 address or a name of this computer, without http:// and without a port.")
+    return (f"{args.host} port {args.port} did not open: {said}.{about} The address is {source}. 127.0.0.1 opens Ouroboros "
+            "on this computer only; 0.0.0.0 opens it on every network this computer is on, so set a Network Password first.")
 
 
 def reserved_service_ports() -> set:
@@ -348,25 +392,42 @@ def find_free_port(host: str, start: int = 8765, max_tries: int = 10,
                    wait_retries: int = 20, wait_interval: float = 0.5, reserved=()) -> int:
     """Prefer the old port during restart before scanning nearby fallbacks.
 
-    ``reserved`` names this installation's other service endpoints; a fallback
+    Only an answer about the port (``_refusal_is_about``) leads to another one. An answer about the address is raised
+    as the system gave it: at once, or after the old port's own wait while the address may still come up, its reason
+    logged at the first refusal. ``reserved`` names this installation's other service endpoints; a fallback
     never lands on one (the requested port itself is the operator's choice).
     """
     for attempt in range(wait_retries):
-        if _can_bind_port(host, start):
+        refusal = _bind_refusal(host, start)
+        if refusal is None:
             return start
+        about_port, may_pass = _refusal_is_about(refusal)
+        if attempt == 0 and not about_port:
+            log.warning("%s port %d does not open: %s", host, start, refusal)
+        if not may_pass:
+            break
         if attempt < wait_retries - 1:
             time.sleep(wait_interval)
+    if not about_port:
+        raise refusal
 
     # Fallback ports may also be winding down; retry the whole range.
     fallback_ports = [port for port in range(start + 1, start + max_tries) if port not in set(reserved)]
     for attempt in range(wait_retries):
+        winding_down = False
         for port in fallback_ports:
-            if _can_bind_port(host, port):
+            refusal = _bind_refusal(host, port)
+            if refusal is None:
+                log.info("Port %d busy on %s, using %d instead", start, host, port)
                 return port
+            winding_down |= _refusal_is_about(refusal)[1]
+        if not winding_down:
+            break
         if attempt < wait_retries - 1:
             time.sleep(wait_interval)
 
-    raise OSError(f"No free port available in range {start}-{start + max_tries - 1}")
+    raise OSError(refusal.errno, f"No free port available in range {start}-{start + max_tries - 1} on {host} "
+                                 f"({refusal.strerror or refusal})")
 
 
 def parse_server_args(default_host: str, default_port: int, *, argv: list[str] | None = None) -> argparse.Namespace:
