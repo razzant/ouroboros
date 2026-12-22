@@ -973,6 +973,7 @@ def _named_message_reasoning_content(
 _HINT_REFUSAL_MARKERS = (*_CAPABILITY_REJECTION_MARKERS, *_VALUE_REJECTION_MARKERS, "unknown field", "extra_forbidden")
 # A request-schema validator's own wording: with no field of ours named it may still mean a marker.
 _SCHEMA_VALIDATION_MARKERS = ("extra inputs", "extra_forbidden", "input should be")
+_TOOL_CACHE_HINT_MENTION = re.compile(r"\btools\W+(?:\d+\W+)?cache_control\b")
 
 
 def _named_cache_hint(payload: Mapping[str, Any], evidence: WireRejection, low: str, *, exact=False) -> tuple[str, str]:
@@ -1006,9 +1007,12 @@ def _named_cache_hint(payload: Mapping[str, Any], evidence: WireRejection, low: 
     named = f"{evidence.param} {low}"  # retain the older bound validator's family-level diagnostic
     if "cache_control" not in named:
         return "", ""
+    tool_hint = _TOOL_CACHE_HINT_MENTION.search(named) is not None
+    if tool_hint and not _field_is_present(payload, "tools.cache_control"):
+        return "", ""
     for field, implicated in (
         ("cache_control.ttl", "ttl" in _error_tokens(named)),
-        ("tools.cache_control", re.search(r"\btools\W+(?:\d+\W+)?cache_control\b", named) is not None),
+        ("tools.cache_control", tool_hint),
         ("cache_control", True),
     ):
         if implicated and _field_is_present(payload, field):
@@ -1024,8 +1028,8 @@ def _field_less_hint_drop(
     if evidence.status not in {400, 422} or not any(marker in low for marker in _SCHEMA_VALIDATION_MARKERS):
         return None
     _, at = cache_hint_address(evidence.typed_param or _unknown_field_path(low) or diagnostic_field_path(low.strip()))
-    if at == "tools" or at.startswith("tools."):
-        return None  # A named tool cache field cannot authorize a blind drop of message markers.
+    if at == "tools" or at.startswith("tools.") or _TOOL_CACHE_HINT_MENTION.search(low):
+        return None  # Even a quoted tool cache path rules out a blind drop of message markers.
     if _field_is_present(payload, "cache_control") and (not evidence.typed_param or "content" in evidence.typed_param.split(".")):
         return _field_drop("cache_control")
     if (provider == "openai-compatible" and not evidence.typed_param and not UNKNOWN_FIELD.search(low)

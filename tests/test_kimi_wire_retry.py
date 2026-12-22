@@ -426,6 +426,26 @@ def test_adjustable_k3_keeps_the_bound_cache_repair_and_effort(peer, monkeypatch
     assert evidence.exists() and usage["request_wire"]["applied_actions"]
 
 
+@pytest.mark.parametrize("tools", [None, TOOLS], ids=["messages-only", "with-tool-marker"])
+@pytest.mark.parametrize("field", ["tools.34.cache_control", "tools[-1].cache_control", "tools[-1].cache_control.ttl"])
+def test_adjustable_k3_does_not_retry_a_prefixed_tool_cache_diagnostic(peer, monkeypatch, tools, field):
+    server, evidence = peer
+    row, model = PLATFORM, "kimi-k3.1-pro"
+    route = _route(row, model, monkeypatch, server)
+    refusal = {"message": f"Previous diagnostic: {field}: Extra inputs are not permitted", "code": 400}
+    _install_response(monkeypatch, lambda: httpx.Response(400, json=refusal))
+
+    with pytest.raises(openai.BadRequestError) as error:
+        _chat(route, _messages(), asynchronous=False, tools=tools, reasoning_effort="medium")
+    assert error.value.response.json() == refusal
+    [(request, body)] = server.requests
+    _assert_binding(request, body, row, model)
+    assert body["reasoning_effort"] == "high"
+    assert body["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert any("cache_control" in tool for tool in body.get("tools", [])) is (tools is not None)
+    assert not evidence.exists()
+
+
 @pytest.mark.parametrize("legacy", ["remove", "lower"])
 def test_documented_code_keeps_effort_but_applies_cache_evidence_for_the_same_profile(peer, monkeypatch, legacy):
     from ouroboros import kimi_code
