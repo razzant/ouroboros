@@ -550,10 +550,6 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     if (exc.stream_403_display_kind == "content_filter" if stream else
             status_code == 403 and http_response_on_chain(exc) and provider_content_refusal(provider_answer(exc), status_code)):
         return LlmErrorClassification("content_filter", False, status_code, "content_filter")
-    if (stream and exc.private_batch and exc.explicit_timeout and status_code is not None
-            and (status_code in (408, 429) or 500 <= status_code <= 599)):
-        # The typed timeout already selects the ordinary transient rail; echoed text cannot choose another one.
-        return LlmErrorClassification("provider_transient", True, status_code, retry_after_sec=extract_retry_after_sec(exc))
     reason = model_wait_reason(exc)
     if not reason and ((stream and not exc.explicit_timeout and refusal_status in {None, 400})
                        or (not stream and refusal_status == 400 and http_response_on_chain(exc))):

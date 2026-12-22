@@ -650,7 +650,8 @@ def test_zai_trailing_error_reconciles_every_terminal_bill(isolated, earlier_bil
 
 
 @pytest.mark.parametrize('case', ['mixed', 'trailing', 'standalone', 'compatible'])
-def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monkeypatch, case):
+@pytest.mark.parametrize('configured_api_child', [False, True], ids=['primary', 'api-child'])
+def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monkeypatch, case, configured_api_child):
     from ouroboros import loop_llm_call
     from ouroboros.llm_stream import ProviderStreamError
     from ouroboros.loop_transport import owner_provider_answer
@@ -669,7 +670,7 @@ def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monke
     call = {'index': 0, 'id': 'one', 'type': 'function', 'function': {'name': 'capture', 'arguments': '{}'}}
     vendor_type, vendor_words, upstream = 'fixture_vendor_type', 'Fixture vendor sentence', 'fixture_upstream_label'
     if case == 'trailing':
-        vendor_words = 'Fixture echoed text: quota exceeded'  # The typed 408 remains the failure.
+        vendor_words = 'Fixture echoed text: quota exceeded'  # The original ladder files this 408 as non-retryable quota.
     reported = {'code': 408, 'type': vendor_type, 'message': vendor_words, 'provider': upstream, 'usage': {'cost': 0.25}}
     final = {'error': reported, 'openrouter_metadata': {'attempts': [{'provider': upstream, 'status': 408}]}}
     prefix = [chunk({'tool_calls': [call]})]
@@ -682,6 +683,11 @@ def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monke
                    asynchronous=case == 'trailing')
 
     failure = caught.value
+    ordinary = loop_llm_call.classify_llm_exception(ProviderStreamError(failure.body))
+    classified = loop_llm_call.classify_llm_exception(failure)
+    expected = ('quota_exhausted', False) if case == 'trailing' else ('provider_transient', True)
+    assert (ordinary.kind, ordinary.retry_same_request) == expected
+    assert (classified.kind, classified.retry_same_request) == expected
     row, = rows(isolated)
     public = row['physical_failure']
     assert public['provider_status_code'] == 408 and not public['stream_rejected']
@@ -693,12 +699,16 @@ def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monke
     monkeypatch.setattr(loop_llm_call, 'append_jsonl', lambda _path, event, **kw: events.append(event) or True)
     monkeypatch.setattr(loop_llm_call, 'has_log_sink', lambda: True)
     monkeypatch.setattr(loop_llm_call, 'canonical_owner_root', lambda _root: isolated)
-    loop_llm_call._record_llm_call_error(failure, loop_llm_call._LlmErrorContext(
+    stop = loop_llm_call._record_llm_call_error(failure, loop_llm_call._LlmErrorContext(
         task_id='attr-task', task_type='task', execution_id='exec', round_id='round', llm_call_id='call',
         round_idx=2, attempt=0, model=model, use_local=False, request_ref=None, drive_logs=isolated / 'logs',
-        event_queue=None, accumulated_usage=usage, configured_api_child=True))
+        event_queue=None, accumulated_usage=usage, configured_api_child=configured_api_child))
     api, = (event for event in events if event['type'] == 'llm_api_error')
-    assert api['error_kind'] == 'provider_transient' and api['retry_same_request']
+    # A child with received output keeps its separate typed timeout repeat; primary has no such exception.
+    will_retry = ordinary.retry_same_request or configured_api_child
+    assert api['error_kind'] == ordinary.kind and api['retry_same_request'] is will_retry
+    assert stop is (not will_retry)
+    assert api['physical_attempt_id'] == row['attempt_id']
     assert api['status_code'] == 408 and api['explicit_timeout'] and api['model_output_received']
     attempt_facts = failed_attempt_facts(usage, model, False)
     assert 'HTTP 408' in attempt_facts
