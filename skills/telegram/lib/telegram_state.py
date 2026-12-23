@@ -763,6 +763,16 @@ _SUBAGENT_LABELS_EN = {"scheduled": "queued", "running": "running", "update": "r
     "cancelled": "stopped", "rejected": "rejected (duplicate)",
     "interrupted": "interrupted", "_title": "subagent"}
 _SUBAGENT_LABELS = Index("subagent", _SUBAGENT_LABELS_EN, "the status words of a subagent card")
+# A finished helper's icon and word are its outcome's, as in the app, never those of the lifecycle event that told it.
+_SUBAGENT_ENDED_AS = {"done": "completed", "warn": "completed_warn", "error": "failed", "cancelled": "cancelled"}
+
+
+def _told_event(event: Dict[str, Any], sub_event: str) -> str:
+    if sub_event not in {"completed", "failed"}:
+        return sub_event
+    from ouroboros.project_dialogue import outcome_phase
+
+    return _SUBAGENT_ENDED_AS.get(outcome_phase({}, event), sub_event)  # a frame without its facts keeps its own word
 
 
 def _subagent_card_text(event: Dict[str, Any], sub_event: str, lang: str) -> str:
@@ -775,7 +785,7 @@ def _subagent_card_text(event: Dict[str, Any], sub_event: str, lang: str) -> str
     fresh content — so the message updates in place instead of Telegram
     rejecting an identical edit and forcing a brand-new bubble. Sent verbatim
     as plain text (no HTML parse risk)."""
-    labels = _SUBAGENT_LABELS[lang]
+    labels, sub_event = _SUBAGENT_LABELS[lang], _told_event(event, sub_event)
     icon = _SUBAGENT_ICONS.get(sub_event, "🟡")
     role = str(event.get("subagent_role") or "").strip()
     child_ref = str(event.get("subagent_task_id") or event.get("task_id") or "").strip()

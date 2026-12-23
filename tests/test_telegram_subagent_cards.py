@@ -66,6 +66,21 @@ def test_subagent_gets_one_edited_bubble(tmp_path, monkeypatch, silent):
     assert "done" in _Rec.edited[0][2] and "$0.04" in _Rec.edited[0][2]
 
 
+@pytest.mark.parametrize(("event", "facts", "head"), [
+    ("failed", {"status": "failed", "reason_code": "provider_unavailable",
+                "outcome_axes": {"execution": {"status": "infra_failed"}}}, "🚫 reader — stopped"),
+    ("completed", {"status": "completed", "outcome_axes": {"review": {"status": "fail"}}}, "❌ reader — failed"),
+    ("completed", {"status": "completed", "outcome_axes": {"execution": {"status": "degraded"}}}, "⚠️ reader — done (warn)"),
+    ("completed", {"status": "completed", "outcome_axes": {"execution": {"status": "ok"}}}, "✅ reader — done"),
+    ("failed", {}, "❌ reader — failed"),  # an older frame without its facts keeps its own word
+])
+def test_a_finished_helpers_bubble_says_its_outcome_as_the_app_does(tmp_path, monkeypatch, event, facts, head):
+    plugin, api = _setup(tmp_path, monkeypatch)
+    asyncio.run(plugin._make_outbound(api)({"text": "Its line.", "is_progress": True, "subagent_event": event,
+                                            "subagent_task_id": "abc123", "subagent_role": "reader", **facts}))
+    assert _Rec.sent[0][1].splitlines()[0] == f"{head} [abc123]"
+
+
 def test_generic_progress_hidden_by_default(tmp_path, monkeypatch):
     plugin, api = _setup(tmp_path, monkeypatch)
     handle = plugin._make_outbound(api)
