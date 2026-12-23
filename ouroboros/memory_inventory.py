@@ -1208,7 +1208,8 @@ def _own_period(record: Mapping[str, Any], units: Mapping[str, LegacyUnit]) -> P
             return Period(dict(span) if span.get("start") or span.get("end") else None, -1, "stated")
         raw = covers.get("raw_range") if isinstance(covers.get("raw_range"), Mapping) else {}
         span, pos = raw.get("ts_span") if raw.get("status") == "exact" else None, _exact_range(record)
-        return _rows_period(span, [pos[0], pos[-1] - 1] if pos else pos)._replace(source="block")  # its end is not a row
+        ends = [pos[0], pos[1] - 1 if pos[0] < pos[1] else -1] if pos else ()  # its end is not a row; a block without one has no last
+        return _rows_period(span, ends)._replace(source="block")
     return _rows_period(covers.get("ts_span"), covers.get("stream_span"))
 
 

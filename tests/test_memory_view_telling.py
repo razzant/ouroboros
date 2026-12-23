@@ -773,12 +773,15 @@ def test_the_longest_untouched_steps_first_so_a_matter_i_carry_on_outlasts_one_c
         assert order.index(untouched) < order.index(carried), name
 
 
-def test_an_account_over_the_old_memorys_blocks_ages_by_their_newest_row_not_by_when_i_wrote_it(tmp_path):
+def test_an_account_over_the_old_memorys_blocks_ages_by_their_newest_row_not_by_when_i_wrote_it(tmp_path, monkeypatch):
     """The import keeps where its rows stood. Two blocks hold rows of one Project: my account of the later block, written
     first, outlasts the one of the earlier block; an account over that account ages with it; one over a block in which
-    its own room was quiet ages by the block's last row."""
+    its own room was quiet ages by the block's last row, and one over a block without a message has no row to age by."""
     from ouroboros import memory_floor as mf
 
+    blocks = shared.blocks
+    monkeypatch.setattr(shared, "blocks", lambda rooms: [*blocks(rooms), {**blocks(rooms)[1], "message_count": 0, "rooms": [
+        {"room_id": "1", "label": "Main", "message_count": 0, "content": "No message came."}]}])
     alpha, store = shared.world(tmp_path)["alpha"], ChronicleStore(tmp_path)
 
     def account(source):
@@ -786,12 +789,12 @@ def test_an_account_over_the_old_memorys_blocks_ages_by_their_newest_row_not_by_
         assert made.ok and store.select_account(made.record["id"], replaces=[], reason="told", author=shared.MIND).ok
         return made.record["id"]
 
-    quiet, later, earlier = map(account, ("legacy-b01-r1", f"legacy-b01-r{alpha}", f"legacy-b00-r{alpha}"))
+    quiet, later, earlier, empty = map(account, ("legacy-b01-r1", f"legacy-b01-r{alpha}", f"legacy-b00-r{alpha}", "legacy-b02-r1"))
     over = account(later)
     snapshot, _story, _room = story_of(tmp_path)
     order = [ident for step, ident in mf._elements(snapshot).listed if step == "F5l"]
-    assert order == [earlier, later, over, quiet]
-    assert [entry_of(snapshot, ident)["floor_order"][0] for ident in order] == [5, 7, 7, 9]
+    assert order == [empty, earlier, later, over, quiet]
+    assert [entry_of(snapshot, ident)["floor_order"][0] for ident in order] == [-1, 5, 7, 7, 9]
 
 
 def test_a_start_whose_wide_tellings_filled_a_third_of_the_window_gets_its_work_room_back():
