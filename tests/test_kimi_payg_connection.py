@@ -8,7 +8,7 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 
 from ouroboros.gateway import models as provider_api
-from ouroboros.kimi_code import ECHO_OWNER_KEY
+from ouroboros.reasoning_artifacts import ECHO_OWNER_KEY
 from ouroboros.kimi_payg import BASE_URL, PROFILE
 from ouroboros.llm_routing import resolve_target
 from ouroboros.secret_masking import mask_settings_secret
@@ -211,7 +211,7 @@ def test_optional_reasoning_only_echoes_to_the_profile_and_model_that_produced_i
 
 
 def test_platform_reasoning_stays_on_its_own_model_and_key(both):
-    from ouroboros.kimi_code import project_reasoning_echo, stamp_reasoning_echo
+    from ouroboros.reasoning_artifacts import project_reasoning_echo, stamp_reasoning_echo
 
     doc = settings(rows=[ROW, PAYG])
     target = resolve_target(PAYG_ROUTE, doc)
