@@ -134,9 +134,9 @@ def _verified_task(data_dir: Path, skill: str, origin: dict[str, str]) -> tuple[
 def _letter_owed(root: Path, skill: str, payload: dict[str, Any], chat: int) -> dict[str, Any]:
     """What a message that did not arrive owes the work that sent it, as its row of ``obligations.SENT_NOTES``; ``{}``, and
     a line in the log, when that work's own dispatch records hold no call of this skill. What cannot be read now raises,
-    and the report comes again. The letter names the conversation by its ids alone: a place may read it. ``line``: its name,
-    for my human (``steering._refusal_line``). ``quiet``, mail alone: a reaction, or a Panic that stands or held the last
-    restore."""
+    and the report comes again. The letter names the conversation by its ids alone: a place may read it. ``line``: its name
+    for my human (``steering._refusal_line``), and the cause, quoted, so that no word of a provider is ever read as a code
+    of the Host's own table. ``quiet``, mail alone: a reaction, or a Panic that stands or held the last restore."""
     from ouroboros.dialogue_provenance import RoomLabelResolver, _detail_words, reaction_fact
     from ouroboros.extension_surface_names import extension_name_prefix
     from ouroboros.installation_stop import held_input, installation_panic
@@ -163,8 +163,8 @@ def _letter_owed(root: Path, skill: str, payload: dict[str, Any], chat: int) -> 
                 f"The program cannot tell whether the m{about} arrived: {why}. Read that conversation before repeating it."
                 if unknown else f"M{about} was not delivered: {why}.") + said,
             "quiet": bool(reaction_fact(facts) or installation_panic(root) or held_input(root)),
-            "line": {"chat": chat, "whom": name, "said": f': "{first}"' if words else "",
-                     "status": "unconfirmed" if unknown else "failed", "reason": error[:200]}}
+            "line": {"chat": chat, "whom": name, "status": "unconfirmed" if unknown else "failed",
+                     "said": f': "{first}"' if words else "", "reason": quote(error[:200]) if error and not unknown else ""}}
 
 
 class PresenceDeliveryRecorder:

@@ -112,7 +112,7 @@ def test_an_ended_work_of_my_humans_opens_one_turn_in_its_room(desk, door, state
     assert desk.owed() == {} and not letters(desk.mail(TELLER)) and len(history(desk)) == 1
 
 
-@pytest.mark.parametrize("state, cause", [("failed", "Not delivered (channel_not_found)"),
+@pytest.mark.parametrize("state, cause", [("failed", 'Not delivered ("channel_not_found")'),
                                           ("uncertain", "Not confirmed: the message may not have arrived")])
 @pytest.mark.parametrize("who", ["the_turn", "its_helper", "a_call", "the_turn_before_a_restart"])
 def test_my_human_hears_once_whom_a_places_ended_turn_did_not_reach(desk, door, monkeypatch, who, state, cause):
@@ -181,8 +181,8 @@ def test_the_letter_names_a_conversation_by_its_ids_and_mains_row_by_its_name(de
     assert untimed(letter) == (
         f'Message from {teller} to slack D2 was not delivered: bridge reported "Bad Request: \\"{"x" * 186}" at <time> UTC. '
         'It said: "The report is ready for you, and it is long enough\\nthat my human needs only the beginning of it."')
-    row = ('Slack · Board room: "The report is ready for you, and it is long enough that my…" · Not delivered (Bad Request: "'
-           + "x" * 186 + ")")
+    row = ('Slack · Board room: "The report is ready for you, and it is long enough that my…" · Not delivered ("Bad Request: \\"'
+           + "x" * 186 + '")')
     assert [text for _chat, text, _to in shown(events)] == ([row] if sender == "a_place" else [])
 
 
@@ -191,7 +191,7 @@ def test_the_letter_names_a_conversation_by_its_ids_and_mains_row_by_its_name(de
                                        "file_name": "contract.pdf", "confirmed_parts": 2}},
      'to slack D1, thread 17.2, queued <time> UTC, was not delivered: bridge reported "file_too_large" at <time> UTC. It said: '
      '"The report is ready." Its recorded facts: "confirmed_parts 2; file_name contract.pdf; kind document"',
-     'Slack · D1 · thread 17.2: "The report is ready." · Not delivered (file_too_large)'),
+     'Slack · D1 · thread 17.2: "The report is ready." · Not delivered ("file_too_large")'),
     ({"text": "", "message": {"answered": True}},
      "to slack D1, queued <time> UTC, was not delivered: bridge reported no cause at <time> UTC. It had no words.",
      "Slack · Example person · Not delivered")])
@@ -206,6 +206,22 @@ def test_the_letter_ends_with_what_else_was_recorded_and_says_nothing_where_noth
     assert [text for _chat, text, _to in shown(events)] == [row]
 
 
+@pytest.mark.parametrize("state, cause", [("failed", 'Not delivered ("target_not_found")'),
+                                          ("uncertain", "Not confirmed: the message may not have arrived")])
+def test_a_providers_error_is_never_read_as_a_cause_of_the_hosts_own(desk, door, monkeypatch, state, cause):
+    """The Host's table has this very code, and there it says that a project does not exist."""
+    from ouroboros.project_dialogue import ROUTING_REFUSAL_CAUSES
+
+    events = published(desk, monkeypatch)
+    a_places_turn(desk)
+    door.called()
+    desk.end(TELLER)
+    door.report(state, message={"answered": True, "error": "target_not_found"})
+    settle(desk)
+    assert "project" in ROUTING_REFUSAL_CAUSES["target_not_found"]
+    assert [text for _chat, text, _to in shown(events)] == [f'Slack · Example person: "The report is ready." · {cause}']
+
+
 def test_work_a_places_helper_started_is_named_by_the_conversation_its_message_was_for(desk, door, monkeypatch):
     """Its own record names no person: only whose authority it acts by."""
     from ouroboros.dialogue_provenance import presence_binding_authority_metadata
@@ -218,7 +234,7 @@ def test_work_a_places_helper_started_is_named_by_the_conversation_its_message_w
     door.called("own-root")
     door.report(origin={"kind": "tool", "task_id": "own-root"})
     settle(desk)
-    assert shown(events) == [(1, 'Slack · D1: "The report is ready." · Not delivered (channel_not_found)', {})]
+    assert shown(events) == [(1, 'Slack · D1: "The report is ready." · Not delivered ("channel_not_found")', {})]
 
 
 def test_in_a_group_the_row_names_the_chat_and_not_who_opened_the_turn(desk, door, monkeypatch):
@@ -229,7 +245,7 @@ def test_in_a_group_the_row_names_the_chat_and_not_who_opened_the_turn(desk, doo
     desk.end(TELLER)
     door.report()
     settle(desk)
-    assert shown(events) == [(1, 'Slack · Moth club · group: "The report is ready." · Not delivered (channel_not_found)', {})]
+    assert shown(events) == [(1, 'Slack · Moth club · group: "The report is ready." · Not delivered ("channel_not_found")', {})]
 
 
 def test_a_turn_a_letter_opened_tells_its_room_and_opens_no_further_turn(desk, door, monkeypatch):
@@ -239,7 +255,7 @@ def test_a_turn_a_letter_opened_tells_its_room_and_opens_no_further_turn(desk, d
     desk.end(TELLER)
     door.report()
     settle(desk)
-    assert shown(events) == [(1, 'Place slack D1: "The report is ready." · Not delivered (channel_not_found)', {})]
+    assert shown(events) == [(1, 'Place slack D1: "The report is ready." · Not delivered ("channel_not_found")', {})]
     assert desk.turns == [] and desk.owed() == {} and len(letters(desk.mail(TELLER))) == 1
 
 
@@ -453,6 +469,6 @@ def test_mains_row_is_owed_until_it_is_written_also_past_a_restart(desk, door, m
     assert shown(events) == [] and len(desk.owed()) == 1
     restarted(desk)
     settle(desk)
-    said = 'Slack · Example person: "The report is ready." · Not delivered (channel_not_found)'
+    said = 'Slack · Example person: "The report is ready." · Not delivered ("channel_not_found")'
     assert shown(events) == [(1, said, {})] and history(desk)[-1]["text"] == said
     assert desk.owed() == {} and len(letters(desk.mail(TELLER))) == 1
