@@ -868,7 +868,7 @@ def test_boot_fences_saved_assisted_resolver_until_current_proof(pool, tmp_path,
 
     def blocked():
         allowed = workers.repo_writer_task_allowed(row)
-        refusal = _restart_or_update_refusal(queue, row, pool.root, RESOLVER)
+        refusal = _restart_or_update_refusal(queue, row)
         workers.assign_tasks()
         assert (allowed, (refusal or {}).get("error"), _drain(pool.slot), RESOLVER in queue.RUNNING) == (
             False, "update_in_progress", [], False)
@@ -895,7 +895,7 @@ def test_boot_fences_saved_assisted_resolver_until_current_proof(pool, tmp_path,
     monkeypatch.setattr(update_merge, "_observe_assisted_checkout", real_read)
     result = update_merge.finalize_managed_update_on_boot()
     assert workers.repo_writer_task_allowed(row)
-    assert _restart_or_update_refusal(queue, row, pool.root, RESOLVER) is None
+    assert _restart_or_update_refusal(queue, row) is None
     if paused:
         assert result["reason"] == "assisted_precommit_paused"
         workers.assign_tasks()

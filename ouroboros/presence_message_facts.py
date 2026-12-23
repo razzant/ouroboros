@@ -532,7 +532,7 @@ def _late_message(row):
 
 
 def place_call_message(ctx, metadata, name, args, place, ext_tool):
-    """The one place message the proposed action addresses. Use the resolved route or a proved waking-message gesture.
+    """The one place message the proposed action addresses: by the resolved route, or as a tool that names no thread can.
 
     A connector tool supplies its message selector; an automatic reply instead uses the actual covered input.
     No event from another route is shown here, and an unrelated call gets no later context at all.
@@ -542,7 +542,7 @@ def place_call_message(ctx, metadata, name, args, place, ext_tool):
     from ouroboros.own_sends import message_identity
     from ouroboros.presence_continuation import covered_reply_event
     from ouroboros.place_reply import _gesture_on_waking_message
-    from ouroboros.tool_effects import EFFECT_GESTURE, argument_value, connector_of, effect_of
+    from ouroboros.tool_effects import EFFECT_GESTURE, EFFECT_READ, argument_value, connector_of, effect_of
 
     presence = _mapping(metadata.get("presence"))
     event = _mapping(presence.get("event"))
@@ -572,11 +572,13 @@ def place_call_message(ctx, metadata, name, args, place, ext_tool):
     if type(ident) not in (str, int) or not (identity := str(ident).strip()):
         return {}
     if (not same and route and not (place.get("problem") or place.get("places_unreadable"))
-            and effect.effect == EFFECT_GESTURE and not argument_value(args, effect.thread)
+            and effect.effect != EFFECT_READ and not argument_value(args, effect.thread)
             and (connector := connector_of(name, ext_tool)) and connector == presence.get("transport_skill")
-            and _gesture_on_waking_message(metadata, effect, args)):
-        # A threadless gesture can identify the exact waking message, but cannot borrow a different account or
-        # narrow a contradictory resolved route. With no matched place, the call must name the account itself.
+            and (_gesture_on_waking_message(metadata, effect, args) if effect.effect == EFFECT_GESTURE
+                 else str(argument_value(args, effect.conversation) or "") == route[2])):
+        # A threadless gesture can identify the exact waking message; a threadless edit or deletion one message of this
+        # conversation, whose ids name it in any thread. Neither can borrow a different account or narrow a
+        # contradictory resolved route. With no matched place, the call must name the account itself.
         untargeted_thread = (*route[:3], "")
         same = ((not routes or routes == {untargeted_thread})
                 and (str(args.get("account_id") or "") == route[1]
@@ -684,4 +686,4 @@ def _snapshot_target(event, message, identity):
         if selected is not None and selected != candidate:
             return {**field, "text_status": "ambiguous in the captured thread"}
         selected = candidate
-    return selected or {**field, "text_status": "not recorded"}
+    return selected or {**field, "text_status": "not among the messages this turn received"}

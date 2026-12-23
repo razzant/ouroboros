@@ -118,8 +118,8 @@ def offered_subagents(settings: Mapping[str, Any]) -> ConfiguredSubagentsResolut
 
 
 def model_visible_subagent_catalog(settings: Mapping[str, Any], *, local_facts: bool = False) -> dict[str, Any]:
-    """Project saved, dispatchable rows as facts, without probing or ranking them
-    (a switched-on catalog with no rows offers the Main model, :func:`offered_subagents`).
+    """Project saved, dispatchable rows as facts, without probing or ranking them, and apart from them the switched-off
+    ones (a switched-on catalog with no rows offers the Main model, :func:`offered_subagents`).
 
     Choice belongs to the mind (``prompts/SYSTEM.md`` §Delegation). ``subagent_id`` is the tool handle;
     stored keys and roster fingerprints stay host-side. A call may show recorded locality for the
@@ -135,12 +135,8 @@ def model_visible_subagent_catalog(settings: Mapping[str, Any], *, local_facts: 
     from ouroboros.remote_placement import catalog_facts, row_runs_on
 
     handles = roster_handles(config, settings)
-    rows: list[dict[str, Any]] = []
+    rows, switched_off = [], []
     for row in config.items:
-        # An owner-disabled row keeps its saved configuration and stays
-        # editable in Settings; it is simply not offered for a NEW selection.
-        if not row.enabled:
-            continue
         session = row.route.is_session
         handle = handles[row.subagent_id]
         # The row's effort: ``auto`` (the work's level, room primary if unknown, clamped into helper bounds),
@@ -154,6 +150,10 @@ def model_visible_subagent_catalog(settings: Mapping[str, Any], *, local_facts: 
         }
         if row.route.target_id != handle:  # a bare handle already IS the target
             projected["requested_target" if session else "requested_model"] = row.route.target_id
+        # Never offered for a NEW selection, yet named with the owner's reason: left out, it reads as "no such helper".
+        if not row.enabled:
+            switched_off.append({**projected, "recommended_use": row.recommended_use})
+            continue
         if local_facts and not session and model_has_stated_local_engine(row.route.target_id, settings):
             projected["local_engine"] = True
         start = row_runs_on(row.subagent_id, row.route, settings, review=row.review_eligible)  # with no request
@@ -172,7 +172,7 @@ def model_visible_subagent_catalog(settings: Mapping[str, Any], *, local_facts: 
         rows.append(projected)
     if not rows:
         return {}
-    return {"rows": rows, **catalog_facts(rows)}
+    return {"rows": rows, **catalog_facts(rows), **({"switched_off_in_settings": switched_off} if switched_off else {})}
 
 
 def subagents_availability(settings: Mapping[str, Any]) -> str:
@@ -438,7 +438,9 @@ def subagent_catalog_section(catalog: Mapping[str, Any]) -> str:
             + (", reviews" if row.get("review_eligible") else "")
             + (", local_engine=true" if row.get("local_engine") else "")
             + ("\n  recommended_use: " + row["recommended_use"] if row.get("recommended_use") else "")
-            for row in catalog.get("rows", ())]
+            for row in (*catalog.get("rows", ()), *catalog.get("switched_off_in_settings", ()))]
+    if "switched_off_in_settings" in catalog:
+        rows.insert(len(catalog["rows"]), "Switched off in Settings, cannot be started until switched on there:")
     return HostSection("subagents", heading + json.dumps(catalog, ensure_ascii=False, indent=1), heading + "\n".join(rows))
 
 

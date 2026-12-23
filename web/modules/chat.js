@@ -370,7 +370,7 @@ export function createChatInstance({
         onChange: (id) => { ensureLiveCardVisible(liveCardRecords.get(id)); syncChatStatus(); mainWaiting?.refresh(id); },
     });
     const cardRowAnchors = createPlacedCardAnchors({ repaint: record => renderLiveCardTimeline(record),
-        updateCount: updateLiveCardCount, withStableViewport, get: id => liveCardRecords.get(id),
+        updateCount: updateLiveCardCount, withStableViewport, get: (id, own, card = liveCardRecords.get(id)) => own && isPortal(card) ? undefined : card,
         mint: (msg, id) => (learnSubagentLineage(msg), getLiveCardRecord(id)),
         leaveFallback: msg => { const old = childBubbles.fallback(msg); return !old?.isConnected || leaveBubble(msg, old); },
         show: (record, ts, opts) => { reanchorTaskCard(record, ts, opts); ensureLiveCardVisible(record, opts); },

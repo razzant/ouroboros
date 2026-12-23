@@ -264,8 +264,9 @@ def _files_note(ctx: ToolContext, evt: Dict[str, Any], receipt: Dict[str, Any], 
 
 
 def _source_note(ctx: ToolContext, evt: Dict[str, Any], selected: str) -> str:
-    """One sentence for the start's result: which owner message the new work answers (its ``source_ref``), by the
-    handle this run holds for it, else its room and client id, and a short snippet."""
+    """For the start's result: which owner message the new work answers (its ``source_ref``), by the handle this run
+    holds for it, else its room and client id, and a short snippet. An inherited one says how many others this run
+    holds: nothing chose it but being first."""
     from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_PRESS
     from ouroboros.owner_relay import owner_text
     from ouroboros.owner_words import _held_origin
@@ -292,7 +293,10 @@ def _source_note(ctx: ToolContext, evt: Dict[str, Any], selected: str) -> str:
     where = address or (
         f"chat {ref.get('chat_id')} / {ref.get('client_message_id') or ref.get('ts')}")
     what = "the owner's card press" if pressed else "the owner message"
-    return f" It answers {what} {where} ({'selected' if selected else 'inherited'}): {shown}."
+    note = f" It answers {what} {where} ({'selected' if selected else 'inherited'}): {shown}."
+    others = 0 if selected else sum(other is not row and not (other.get("_owner_corpus_rebuilt") or other.get("corpus_answer"))
+                                    for other in held.values())
+    return note + (f" You hold {others} other message(s) of theirs; a start can name one in owner_source." if others else "")
 
 
 def _inherited_project_scope(ctx: ToolContext) -> str:
