@@ -20,9 +20,11 @@ this flow.
 ## 1. Read the Project Before Editing
 
 For a substantive change, ground yourself in the project documents before
-designing or editing. Read [`docs/CHECKLISTS.md`](docs/CHECKLISTS.md) — the
-review checklist single source of truth — **in full**: your change will be
-judged against it. For the other four, build a navigation map from their
+designing or editing. In [`docs/CHECKLISTS.md`](docs/CHECKLISTS.md) read **in
+full** the sections your change will be judged by, `Change Review Checklist`,
+`Ouroboros Body Layer`, `Shared Contract Ownership` and `Coupling questions`,
+and the author's own `Pre-Commit Self-Check`; a change to a skill adds
+`Skill Review Checklist`. For the other four, build a navigation map from their
 headings first, then read every section relevant to your change **in full**
 (skimming a relevant section does not count):
 
@@ -42,9 +44,10 @@ feature usually belongs in a skill: read DEVELOPMENT "Capability placement";
 a pull request that opens a seam ships its first consumer. A useful
 first instruction for a coding agent is:
 
-> Read CONTRIBUTING.md and docs/CHECKLISTS.md in full. Map BIBLE.md,
-> docs/ARCHITECTURE.md, docs/DEVELOPMENT.md, and docs/DESIGN.md by their
-> headings and read every section relevant to the requested change in full.
+> Read in full CONTRIBUTING.md and the docs/CHECKLISTS.md sections that
+> CONTRIBUTING.md section 1 names. Map BIBLE.md, docs/ARCHITECTURE.md,
+> docs/DEVELOPMENT.md, and docs/DESIGN.md by their headings and read every
+> section relevant to the requested change in full.
 > Follow their current architecture and keep the requested change focused.
 
 These documents may themselves be improved, but constitutional changes must
@@ -141,10 +144,15 @@ forwards a focused run. Inside Ouroboros a reviewed commit (`commit_reviewed` /
 is set: the Python floor, changed tests, direct importers of changed code, a
 changed `web/` file's static tests, a changed book's named witnesses and your
 `extra_tests`, with the six-file Node floor (all web tests after a `web/` or
-other Node-input change). Verifier changes and `full_tests` run the whole
-battery (a selected pass is not); post-merge CI selects per commit.
+other Node-input change). A test that is red the same way without your change is
+named and does not count against it; what your change broke stops it. Verifier
+changes and `full_tests` run the whole battery (a selected pass is not);
+post-merge CI selects per commit.
 Ordinary PR/branch cloud CI is disabled: local verification and independent
-review remain.
+review remain. `change-check.yml`, started by hand on a branch, runs the tests and
+screens a change affects on Linux and Windows and says which reds are its own
+([DEVELOPMENT §14](docs/development/14-build-and-ci.md#checking-a-change-before-its-merge));
+no merge waits for it.
 Maintainers may dispatch CI for a reviewed candidate; review outside code before
 that secret-bearing run. Release tags retain the full gate.
 
@@ -186,9 +194,10 @@ instruction:
 ```text
 Review the final pull request diff from <base SHA> to <head SHA>. Do not edit.
 
-Read CONTRIBUTING.md and docs/CHECKLISTS.md in full. Map BIBLE.md,
-docs/ARCHITECTURE.md, docs/DEVELOPMENT.md, and docs/DESIGN.md by their
-headings and read every section relevant to this change in full.
+Read in full CONTRIBUTING.md and the docs/CHECKLISTS.md sections that
+CONTRIBUTING.md section 1 names. Map BIBLE.md, docs/ARCHITECTURE.md,
+docs/DEVELOPMENT.md, and docs/DESIGN.md by their headings and read every
+section relevant to this change in full.
 Inspect the complete diff, touched files, relevant callers, tests, and docs.
 
 Cover the Coupling questions from docs/CHECKLISTS.md exactly:
@@ -308,9 +317,9 @@ test attachment, with the actual gap named. Writing the ZIP precedes readiness;
 packet publication failure gives exit 3 without replacing the judgment.
 `full-output.txt` carries the seat records and retained answers. Before any
 reviewer is paid the lane runs the proposal's hermetic test suite in an
-isolated checkout of the same frozen `base..head` subject: a failure is the
-typed `tests_preflight_blocked` refusal (exit 3, nothing dispatched, no
-record). A pass records `tests.proof: candidate_bound` on that tree and
+isolated checkout of the same frozen `base..head` subject: a test the proposal
+broke is the typed `tests_preflight_blocked` refusal (exit 3, nothing dispatched,
+no record). A pass records `tests.proof: candidate_bound` on that tree and
 `tests.tested`: the proposal's base HEAD, working Git tree and checkout index.
 The review runs no tests, so a record without that attachment
 says `NOT_RUN`; the verification of section 4 is still yours to run and
@@ -360,8 +369,8 @@ commit, push, merge, release, or publication.
 
 - [ ] The PR targets `ouroboros` and is current with its recorded base.
 - [ ] The PR has one coherent purpose and explicit non-goals.
-- [ ] `docs/CHECKLISTS.md` was read in full and every relevant section of the
-      other project documents was read in full.
+- [ ] The `docs/CHECKLISTS.md` sections named in section 1 and every relevant
+      section of the other project documents were read in full.
 - [ ] Relevant tests and UI evidence are recorded honestly.
 - [ ] No release-version carrier was changed.
 - [ ] No secret, runtime state, generated run, or build artifact is in the diff.

@@ -208,6 +208,27 @@ def _json_safe(value: Any) -> Any:
         return str(value)
 
 
+def answer_data(value: Any) -> Any:
+    """A skill's answer as it is now: its words, or its data as JSON carries it (a handler may change its own later).
+    Data that contains itself is JSON to nobody, and the action already happened: its Python text is shown."""
+    if isinstance(value, str):
+        return str.__str__(value)
+    try:
+        return json.loads(json.dumps(_json_safe(value)))
+    except (ValueError, RecursionError):
+        return str(value)
+
+
+def answer_text(value: Any) -> str:
+    """A skill's answer as the text the mind and the host's readers get: its own words as they are, data as JSON.
+    Python's repr of the same data reads as no JSON, so a returned ``{"ok": False}`` was recorded as a success."""
+    data = "" if value is None else answer_data(value)
+    if isinstance(data, str):
+        return data
+    # Half an emoji in a remote answer is no UTF-8: it stays the escape JSON itself writes.
+    return json.dumps(data, ensure_ascii=False).encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def _protocol_json(payload: Dict[str, Any]) -> bytes:
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
@@ -1044,7 +1065,7 @@ def dispatch_extension_tool_subprocess(ext_tool: Dict[str, Any], ctx: ToolContex
     )
     if "result" not in result:
         raise _mark_child_spawned(ExtensionProcessError("extension child omitted tool result"))
-    return str(result["result"] or "")
+    return answer_text(result["result"])
 
 
 def _interaction_publication(name: str, generation: str) -> Dict[str, str]:
@@ -1513,8 +1534,7 @@ def _child_main(input_path: str) -> None:
                         tool = _call_tool(str(payload.get("surface") or ""), dict(payload.get("args") or {}), ctx)
                         value = await await_stop_bound_call(tool, ctx, call)
                     # The wire snapshot owns even a mutable report while the loop finishes cleanup.
-                    frozen = value if type(value) is str else json.loads(json.dumps(_json_safe(value)))
-                    outcome = {"ok": True, "result": frozen}
+                    outcome = {"ok": True, "result": answer_data(value)}
                 except BaseException as exc:
                     outcome = _child_failure(skill_name, exc)
 

@@ -48,6 +48,7 @@ _PAUSE_NOTICE_SWEEP_LOCK = threading.Lock()
 _USAGE_SWEEP_LOCK = threading.Lock()
 _SYNTHESIS_SWEEP_LOCK = threading.Lock()
 _WAL_CHECKPOINT_LOOK_LOCK = threading.Lock()  # the checkpoint lane's look (``store_checkpoint``)
+_STAY_AWAKE_LOCK = threading.Lock()
 _OWNER_PAUSE_SWEEP_LOCK = threading.Lock()
 _CONTINUATION_SWEEP_LOCK = threading.Lock()
 _ARCHIVE_RECOVERY_SWEEP_LOCK = threading.Lock()  # one pass across generations (``queue_snapshot.settle_archive_recovery``)
@@ -238,6 +239,9 @@ def _run_terminal_duty(drive_root: pathlib.Path, step: str, latch: Any,
         elif step == "wal_checkpoint_look":  # the lane's own look reads the WAL logs' backlog (store_checkpoint)
             from ouroboros.maintenance import child
             child.request(lane="checkpoint")
+        elif step == "stay_awake":
+            from supervisor import unfinished_work
+            unfinished_work.look(drive_root, lambda: _serving_generation(stop_event))
         elif step == "copy-retirement":  # in order; last, the engine's own pass as a row for the mind's fact
             for retire in (lambda: _prune_worktrees(stop_event), lambda: _prune_delegated_snapshots(stop_event),
                            _prune_engine_runtimes, lambda: _release_finished_scratch(stop_event), _record_engine_pass):
@@ -371,7 +375,8 @@ def _periodic_supervisor_maintenance(
     once it closes. History-sized work is the maintenance child's (``ouroboros/maintenance.py``):
     a process's first tick, or a job scheduled since (``owed``), reserves its slot here. Last, the
     display projections the loop's event context ``ctx`` marked, and the stall rows this tick queued,
-    go to their duty (``dispatch_display_projections``)."""
+    go to their duty (``dispatch_display_projections``), after the letters refused acts still owe
+    their senders (``steering.return_letters``)."""
     if _stop_requested(stop_event):
         return
     now = time.time()
@@ -472,6 +477,12 @@ def _periodic_supervisor_maintenance(
                 _start_maintenance_thread(duty.latch, duty.name, duty.run, (stop_event, duty.latch))
             else:
                 _duty_busy(duty.latch, stalled)
+    if ctx is not None:  # a refused note or start goes back to its sender; with nothing owed this reads no store
+        try:
+            from supervisor.steering import return_letters
+            return_letters(ctx)
+        except Exception:
+            logging.getLogger(__name__).warning("Refused notes and starts were not returned this tick", exc_info=True)
     dispatch_display_projections(ctx)
 
 
@@ -1217,6 +1228,7 @@ HOST_DUTIES: Tuple[HostDuty, ...] = (
     HostDuty("abandoned_usage_reconciliation", _USAGE_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("post_task_synthesis_recovery", _SYNTHESIS_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("wal_checkpoint_look", _WAL_CHECKPOINT_LOOK_LOCK, _run_terminal_duty),
+    HostDuty("stay_awake", _STAY_AWAKE_LOCK, _run_terminal_duty),
     HostDuty("held_continuation_recheck", _CONTINUATION_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("archive_recovery", _ARCHIVE_RECOVERY_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("owner_pause_settlement", _OWNER_PAUSE_SWEEP_LOCK, _run_terminal_duty),
@@ -1230,7 +1242,7 @@ HOST_DUTIES: Tuple[HostDuty, ...] = (
     HostDuty("schedule-watch", schedule_watch.LATCH, schedule_watch.run_duty),
     *(HostDuty(name, latch, _run_terminal_duty) for name, latch in _COPY_RETIREMENT_LOCKS.items()),
 )
-TWENTY_SECOND_DUTIES = HOST_DUTIES[:7]  # the one cadence stamped by _LAST_CANCEL_INTENT_SWEEP
+TWENTY_SECOND_DUTIES = HOST_DUTIES[:8]  # the one cadence stamped by _LAST_CANCEL_INTENT_SWEEP
 
 
 def host_duty(name: str) -> HostDuty:

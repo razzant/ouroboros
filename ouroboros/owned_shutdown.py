@@ -128,6 +128,11 @@ def shutdown_entry_path(root: Any) -> pathlib.Path:
     return pathlib.Path(root) / "state" / SHUTDOWN_ENTRY_FILENAME
 
 
+def _holds_nothing(text: str) -> bool:
+    """No bytes, or NULs: no writer leaves a file so, a power loss does. It says nothing, as a missing one."""
+    return not text.strip("\0")
+
+
 def _pending_files(root: Any, *, strict: bool = False, only: Optional[set] = None,
                    damaged: Optional[set] = None) -> Dict[pathlib.Path, Dict[str, Any]]:
     """The contended registrations (``*.json``) and removals (``*.forget``: ``_forget``) not folded yet (normally none):
@@ -136,8 +141,9 @@ def _pending_files(root: Any, *, strict: bool = False, only: Optional[set] = Non
     unlinked its registrations and wrote the document, so none meets a registration without the removal that followed
     it. ``strict`` raises on a registration it cannot read, a file named for one of the ``only`` record ids when
     given: another launch's damaged copy says nothing about these. ``damaged`` collects the record ids of every
-    registration that cannot be read. A removal that cannot be read names no process: it removes nothing, makes nothing
-    unknown and stays. A file a concurrent fold just deleted is in the document, read after this."""
+    registration that cannot be read; one with nothing in it (``_holds_nothing``) is an empty entry, which registers
+    nothing and leaves with the next fold. A removal that cannot be read names no process: it removes nothing, makes
+    nothing unknown and stays. A file a concurrent fold just deleted is in the document, read after this."""
     found: Dict[pathlib.Path, Dict[str, Any]] = {}
     removals: Dict[pathlib.Path, Dict[str, Any]] = {}
     try:
@@ -153,7 +159,10 @@ def _pending_files(root: Any, *, strict: bool = False, only: Optional[set] = Non
         record_id = path.name.split(".", 1)[0]
         must = strict and (only is None or record_id in only)
         try:
-            entry = json.loads(path.read_text(encoding="utf-8"))
+            if _holds_nothing(text := path.read_text(encoding="utf-8")) and path.suffix == ".json":
+                found[path] = {}
+                continue
+            entry = json.loads(text)
         except FileNotFoundError:
             continue
         except (OSError, ValueError):
@@ -178,18 +187,19 @@ def _read_document(root: Any, *, pending: Optional[Dict[pathlib.Path, Dict[str, 
                    pid_versions: Optional[list] = None) -> Dict[str, Any]:
     """The stored set with the contended registrations and removals not folded yet. A waiting registration that a
     waiting removal names is never put: no file name then lets an old copy stand over a newer registration of its id
-    and take it along when the removal applies. Only a missing file reads as an empty set, without the import mark,
-    so the next start indexes the records on disk again. Unreadable or anything but a set is unknown, never empty: a
-    strict reader raises, a lenient one (the exit's best effort) sees the pending files alone, and no writer replaces
-    it (``_update``)."""
+    and take it along when the removal applies. A missing file, or one with nothing in it (``_holds_nothing``), reads
+    as an empty set, without the import mark, so the next start indexes the records on disk again. Unreadable or
+    anything but a set is unknown, never empty: a strict reader raises, a lenient one (the exit's best effort) sees
+    the pending files alone, and no writer replaces it (``_update``)."""
     from ouroboros.utils import read_text_across_replace
 
     if pending is None:  # before the document: a concurrent fold-and-delete cannot hide an entry
         pending = _pending_files(root, strict=strict, only=only, damaged=damaged)
     path = owned_processes_path(root)
-    missing = False
     try:
-        document = json.loads(read_text_across_replace(path))
+        text = read_text_across_replace(path)
+        missing = _holds_nothing(text)
+        document = None if missing else json.loads(text)
     except FileNotFoundError:
         document, missing = None, True
     except (OSError, ValueError):
@@ -216,7 +226,7 @@ def _read_document(root: Any, *, pending: Optional[Dict[pathlib.Path, Dict[str, 
             for field in ("stop_requested_at", "unconfirmed_since")}}
     document["records"] = records
     removals = [entry for path, entry in pending.items() if path.suffix == ".forget"]
-    for entry in (entry for path, entry in pending.items() if path.suffix != ".forget"):
+    for entry in (entry for path, entry in pending.items() if entry and path.suffix != ".forget"):
         canonical = _canonical(entry)
         if any(_takes(removal, canonical["record_id"], canonical) for removal in removals):
             continue

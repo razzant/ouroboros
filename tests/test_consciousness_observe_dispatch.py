@@ -239,8 +239,8 @@ def test_place_model_start_keeps_the_existing_level_boundary(focus, monkeypatch,
     reg, _task = _place_model_registry(focus, monkeypatch, level)
     starts = []
     monkeypatch.setattr(control_routing, "_promotion_pool_disabled_from_snapshot", lambda _ctx: "")
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
-                        lambda _ctx, event: (starts.append(event) or "live", {"status": "scheduled"}))
+    monkeypatch.setattr(control_routing, "send_act",
+                        lambda _ctx, event, **_kw: starts.append(event) or {"status": "queued"})
     args = {"objective": "Write the report", "title": "Report", "destination": "place",
             "model": "vendor/chosen", "owner_words": "use the other model"}
     assert ca.observe_argument_refusal(reg._ctx.task_metadata, "start_task", args) == ""

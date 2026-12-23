@@ -519,11 +519,18 @@ export const HIDDEN_WHEN = {
 };
 
 const optionRank = (row, value) => (controlOf(row).options || []).findIndex((option) => String(option.value) === String(value));
+/** The word an empty field says its state in, of a pair by its side; '' for a field that may not be left empty. */
+const emptyOf = (control, index = 0) => (Array.isArray(control.empty) ? control.empty[index] : control.empty) || '';
+
 function valueWords(row, value) {
     const control = controlOf(row);
     if (showsUnlimitedBudget(control, value)) return 'no limit';
     const unit = unitOf(control, value);
-    if (unit) return `${[].concat(value).map((part) => inUnit(unit, part) || control.empty || 'empty').join(' to ')} ${unit.unit}`;  // "5 to 120 min"
+    if (unit) {  // "5 to 120 min", "5 min to no limit"
+        const parts = [].concat(value).map((part) => inUnit(unit, part));
+        return parts.every(Boolean) ? `${parts.join(' to ')} ${unit.unit}`
+            : parts.map((part, i) => part ? `${part} ${unit.unit}` : emptyOf(control, i) || 'empty').join(' to ');
+    }
     if (Array.isArray(value)) return value.map((part) => valueWords(row, part)).join(' to ');
     if (control.noLimit && isUnlimited(value)) return 'no limit';
     const words = (control.options || []).find((option) => String(option.value) === String(value))?.label ?? String(value ?? '');
@@ -1007,7 +1014,8 @@ export function exactInteger(text) {
 function parseTyped(row, text, unit = null) {
     const control = controlOf(row);
     if (control.kind === 'pair') {
-        const sides = text.map((part) => part === undefined ? null : parseTyped({ ...row, control: { ...control, kind: 'number' } }, part, unit));
+        const sides = text.map((part, i) => part === undefined ? null
+            : parseTyped({ ...row, control: { ...control, kind: 'number', empty: emptyOf(control, i) } }, part, unit));
         return sides.find((side) => side?.refuse) || { value: sides.map((side) => side?.value) };
     }
     if (control.kind !== 'number') return { value: text };
@@ -1033,12 +1041,12 @@ function controlHtml(row, control, ctx) {
     const id = rowDomId(row);
     const described = [`${id}-meta`, `${id}-result`, ctx.describedBy?.(row) || ''].filter(Boolean).join(' ');
     // An empty text/number field says its state in its own word ("None"); a `noLimit` field has its adjacent "No limit" button instead.
-    const emptyWord = (control.kind === 'text' || control.kind === 'number') && control.empty ? control.empty[0].toUpperCase() + control.empty.slice(1) : '';
-    const input = (index, label = '') => `<input ${index ? '' : `id="${id}" `}class="ui-control" data-setting-control autocomplete="off"`
+    const wordOf = (index) => ['text', 'number', 'pair'].includes(control.kind) ? emptyOf(control, index).replace(/^./, (letter) => letter.toUpperCase()) : '';
+    const input = (index, label = '', emptyWord = wordOf(index)) => `<input ${index ? '' : `id="${id}" `}class="ui-control" data-setting-control autocomplete="off"`
         + ` type="${control.kind === 'secret' ? 'password' : 'text'}"`
         + `${control.kind === 'number' || control.kind === 'pair' ? ` inputmode="${control.noLimit ? 'numeric' : 'decimal'}"` : ''}`
         + `${!control.noLimit && emptyWord ? ` placeholder="${escapeHtmlAttr(emptyWord)}"` : ''}`
-        + `${control.kind === 'number' && emptyWord && !control.noLimit ? ` size="${emptyWord.length + 1}"` : ''}`  // room for its own word
+        + `${control.kind !== 'text' && emptyWord && !control.noLimit ? ` size="${emptyWord.length + 1}"` : ''}`  // room for its own word
         + `${label ? ` aria-label="${escapeHtmlAttr(label)}"` : ''} aria-describedby="${described}">`;
     const shown = control.units && unitOf(control, currentValue(row));  // the unit its fields read in (paintRow keeps it)
     const word = shown?.unit ?? control.unit;

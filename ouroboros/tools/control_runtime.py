@@ -14,6 +14,7 @@ from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, comple
 import inspect
 import logging
 
+from ouroboros.tools.control_events import _handed_to
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.utils import run_cmd, utc_now_iso
 
@@ -181,9 +182,10 @@ def _request_restart(ctx: ToolContext, reason: str, adopt_commit: str = "") -> s
             adopt_commit = run_cmd(["git", "rev-parse", "HEAD"], cwd=ctx.repo_dir).strip()
         if str(adopt_commit or "").strip():
             handoff = body_adoption.authorize(ctx, adopt_commit, reason=restart_reason)
-            relation = body_adoption.official_relation_text(handoff.get("official_relation") or {})
-            adoption_note = (f" It adopts candidate commit {handoff['cand'][:12]} onto {handoff['branch']} "
-                             "once this generation's readers have stopped." + (f" {relation}" if relation else ""))
+            said = (body_adoption.tests_text(handoff.get("tests") or {}),
+                    body_adoption.official_relation_text(handoff.get("official_relation") or {}))
+            adoption_note = " ".join((f" It adopts candidate commit {handoff['cand'][:12]} onto {handoff['branch']} "
+                                      "once this generation's readers have stopped.", *filter(None, said)))
     except body_adoption.AdoptionRefused as exc:
         return f"⚠️ RESTART_BLOCKED: {exc.code}: {exc.text}"
     if not adoption_note and body_candidate.is_bound(ctx):
@@ -650,7 +652,7 @@ def _send_user_message(ctx: ToolContext, text: str, reason: str = "", destinatio
     reply_meta = {}
     work = str(about_work or "").strip()
     if work:
-        if reply_to_relay is not None or not _confirmed_handoff(ctx, work) or owner_contact_refusal(ctx, chat_id):
+        if reply_to_relay is not None or not _handed_to(ctx, work) or owner_contact_refusal(ctx, chat_id):
             return publish_no_effect(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=(
                 "WORK_REPLY_TARGET_UNVERIFIED: choose a task this owner turn just started or told. Nothing was sent.")))
         reply_meta["about_work_task_id"] = work
@@ -1146,7 +1148,7 @@ def _consciousness_status_facts(ctx: ToolContext) -> str:
     if panic_blocks_wake(path.parent.parent):
         facts["panic_flag_kept"] = "state/panic_stop.flag is unreceived or unreadable: no wake starts until it is received"
     facts["configured_bounds_sec"] = {"min": get_bg_wakeup_min_sec(), "max": get_bg_wakeup_max_sec(),
-                                      "source": "owner settings, not the state file"}
+                                      "source": "owner settings, not the state file; max null: they gave no longest wait"}
     facts["notes"] = [
         "stored_next_wake_at is the last time the clock persisted and fires only while enabled; the running "
         "clock keeps it no sooner than MIN after boot, and no event moves it; a changed daily limit retries "
@@ -1161,8 +1163,9 @@ def _consciousness_status_facts(ctx: ToolContext) -> str:
 
 
 def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | None = None) -> str:
-    """Set the consciousness clock's two facts: ``seconds``, the interval from a wake-up's end to the next (clamped
-    into the owner's ``OUROBOROS_BG_WAKEUP_MIN``/``MAX`` and persisted as ``consciousness_next_interval_sec``), and
+    """Set the consciousness clock's two facts: ``seconds``, the interval from a wake-up's end to the next (never below
+    the owner's ``OUROBOROS_BG_WAKEUP_MIN`` nor above their ``MAX`` when they gave one, persisted as
+    ``consciousness_next_interval_sec``), and
     ``at``, a named time (``consciousness_clock``): at least one, stored in one state write or not at all.
 
     Any turn may call it (a wake-up picks its own rhythm; a Main turn may adjust it); with consciousness off both are
@@ -1185,18 +1188,19 @@ def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | Non
         return refused("⚠️ TOOL_ARG_ERROR (set_next_wakeup): give seconds (the interval), at (a named time) or both; "
                        "nothing was stored.")
     requested = target = None
+    now = time.time()
     if seconds is not None:
         try:
             requested = int(seconds)
-        except (TypeError, ValueError):
-            return f"⚠️ TOOL_ARG_ERROR (set_next_wakeup): invalid seconds={seconds!r}"
-    now = time.time()
+            consciousness_clock.utc_text(now + requested + 2 * 86400)  # its end is a day of every zone's calendar
+        except (TypeError, ValueError, OverflowError, OSError):
+            return refused(f"⚠️ TOOL_ARG_ERROR (set_next_wakeup): invalid seconds={seconds!r}; nothing was stored.")
     if at is not None:
         target, why = consciousness_clock.named_time(at, now=now)
         if target is None:
             return refused(f"⚠️ TOOL_ARG_ERROR (set_next_wakeup): {why}. Nothing was stored.")
     low, high = get_bg_wakeup_min_sec(), get_bg_wakeup_max_sec()
-    interval = None if requested is None else max(low, min(high, requested))
+    interval = None if requested is None else max(low, requested if high is None else min(high, requested))
     try:
         seen = consciousness_clock.store_choice(interval=interval, at=str(at or "").strip(), target=target, now=now)
     except consciousness_clock.PendingWakeKeepsItsTime as held:
@@ -1204,7 +1208,8 @@ def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | Non
     except StateUnavailable as exc:
         return _publish_tool_result(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=(
             f"⚠️ CAPABILITY_UNAVAILABLE: nothing was stored: runtime state is unavailable ({exc.reason}).")))
-    clamp_note = f" (requested {requested} s, clamped into {low}-{high} s)" if interval != requested else ""
+    clamp_note = ("" if interval == requested else f" (requested {requested} s; "
+                  f"my human's {'shortest' if interval > requested else 'longest'} wait is {interval} s)")
     return consciousness_clock.choice_receipt(seen, interval=interval, clamp_note=clamp_note, at=str(at or "").strip(),
                                               target=target, low=low, high=high, now=now) + seen.get("unsaved", "")
 
@@ -1380,13 +1385,6 @@ def _effort_switch(ctx: ToolContext, requested: str) -> tuple[str, str]:
                 "delegated — schedule_subagent(effort=…).")
 
 
-def _confirmed_handoff(ctx: ToolContext | None, work: str) -> bool:
-    from ouroboros.tools.control_routing import ISSUER_OWNER_TURN, _routing_issuer
-
-    return (work in getattr(ctx, "_confirmed_reply_works", ())
-            and _routing_issuer(ctx)["kind"] == ISSUER_OWNER_TURN)
-
-
 def _spoke_live_to_my_human(ctx: ToolContext | None) -> bool:
     """A root with no place binding whose live text message of this run reached a conversation its human reads:
     the reply mark (``owner_delivery._retain_dialogue``), set only for a live ``send_message`` frame that lands there
@@ -1466,14 +1464,16 @@ def completion_request(ctx: ToolContext | None, arguments: object) -> tuple[dict
     ignored = ([*(["summary"] if summary else []), *(["fold_read"] if fold_read else [])]
                if summary and not (self_started or resolve_ctx_lineage(ctx)["is_root_task"]) else [])
     from ouroboros.peer_letters import is_letter_root
+    from ouroboros.promotion_intent import ACT_REFUSED
 
     # A retained legacy binding resolves too; a letter's own root may keep its final from its sender (peer_letters).
     if silent and not (self_started or carrier_now(ctx, metadata) or getattr(ctx, "_admission_author", None)
+                       or bool(getattr(ctx, "is_direct_chat", False)) and metadata.get(ACT_REFUSED)
                        or is_letter_root(metadata, str(getattr(ctx, "task_id", "") or ""))):
         if not _spoke_live_to_my_human(ctx):
             return None, ("silent needs a finish that owes no one words: a self-started run (a consciousness wake's "
                           "own turn, or a schedule-born root without a Presence binding), a task answering its own place "
-                          "conversation, a program's note or the root of a letter from a linked Ouroboros, or a root "
+                          "conversation, a program's note, a refused act or the root of a letter from a linked Ouroboros, or a root "
                           "without a place binding after its live text message of this run reached a conversation its "
                           "human reads (send_user_message, accepted live, not queued; the hidden task record does not "
                           "count)")
@@ -1484,10 +1484,10 @@ def completion_request(ctx: ToolContext | None, arguments: object) -> tuple[dict
                           "answer or an answer protocol), so it finishes visibly: give the answer in finish_task")
     work = arguments.get("about_work")
     if work is not None and not isinstance(work, str):
-        return None, "about_work must name a confirmed task"
+        return None, "about_work must name one task by its id"
     work = (work or "").strip()
-    if work and (action != "finish" or silent or not _confirmed_handoff(ctx, work)):
-        return None, "about_work requires a visible finish and an exact task this owner turn confirmed starting or telling"
+    if work and (action != "finish" or silent or not _handed_to(ctx, work)):
+        return None, "about_work requires a visible finish and an exact task this owner turn started or told"
     if silent and answer is None and not selector:
         answer = ""  # silence needs no words; complete bytes given anyway stay an internal result
     return checked_completion_request(ctx, {

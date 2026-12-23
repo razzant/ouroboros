@@ -32,7 +32,7 @@ function captureRenderedLines() {
     return () => built.map((node) => node.innerHTML).filter((html) => html.includes('class="chat-live-line '));
 }
 
-function openCardChat(fetchImpl, { proven = false, timelineText = false } = {}) {
+function openCardChat(fetchImpl, { proven = false, timelineText = false, main = false } = {}) {
     const { prior, mount } = installDom(fetchImpl, { timelineText });
     const handlers = new Map();
     const ws = {
@@ -44,7 +44,7 @@ function openCardChat(fetchImpl, { proven = false, timelineText = false } = {}) 
         ws, state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 },
         updateUnreadBadge() {}, stateSnapshots: { begin: () => ({ generation: 1, requestedAt: Date.now() }), gate() { return Promise.resolve(this.begin()); },
             isCurrent: () => true, apply() {} },
-        chatId: 2, idPrefix: 'chat', mountEl: mount, asPanel: true,
+        chatId: main ? 1 : 2, idPrefix: 'chat', mountEl: mount, asPanel: !main,
     });
     const working = (taskId) => handlers.get('chat')({
         chat_id: 2, role: 'system', is_progress: true, task_id: taskId,
@@ -97,6 +97,39 @@ test('a placement-stamped row whose task has no card keeps its standalone System
         assert.equal(bubbles.length, 1, 'the fact the page cannot place is still shown');
         assert.match(bubbles[0].innerHTML, /Open delegated execution: run-x\./);
         assert.equal(walkCard(messages(), 't9'), null, 'and it minted no card of its own');
+    } finally { instance?.destroy(); restoreDom(prior); }
+});
+
+// A key without money (owner 22.12.2026) comes as one card: the notice is Main's own System line, about a work it does not
+// belong to, and only the room that shows that work's card keeps it there.
+test('a refusal a work waits on is a line of that work\'s card where the card is, and an ordinary System row anywhere else', () => {
+    const { prior, instance, handlers, working, messages } = openCardChat();
+    try {
+        working('t1');
+        const notice = (about, id) => ({ chat_id: 2, role: 'system', system_type: 'model_capability_notice', task_id: '', about_work_task_id: about,
+            delivery_id: id, row_address: `chat:${id}`, content: 'OpenRouter is refusing requests (HTTP 402).', ts: '2026-12-22T00:05:00Z' });
+        const card = walkCard(messages(), 't1'), lines = timelineLines(card).length;
+        handlers.get('chat')(notice('t1', 'api-connection:a'));
+        assert.deepEqual([systemBubbles(messages()).length, timelineLines(card).length], [0, lines + 1]);
+        handlers.get('chat')(notice('t9', 'api-connection:b'));
+        assert.equal(systemBubbles(messages()).length, 1, 'the work is not in this room: the line stands');
+        assert.equal(walkCard(messages(), 't9'), null, 'and it minted no card');
+        handlers.get('chat')({ ...notice('', 'api-connection:c'), about_work_task_id: undefined });
+        assert.equal(systemBubbles(messages()).length, 2, 'nothing waits on it: the line is all there is to read');
+    } finally { instance?.destroy(); restoreDom(prior); }
+});
+
+test('a Project work\'s portal in Main shows no lines, so the refusal it waits on stands beside it', () => {
+    const { prior, instance, handlers, messages } = openCardChat(undefined, { main: true });
+    try {
+        const row = { chat_id: 1, role: 'system', ts: '2026-12-22T00:05:00Z' };
+        handlers.get('chat')({ ...row, system_type: 'project_started', task_id: 'p1-work', project_id: 'p1', project_name: 'Alpha',
+            task_name: 'Project work', content: 'Started in Alpha' });
+        const portal = walkCard(messages(), 'p1-work'), bubbles = systemBubbles(messages()).length;
+        assert.equal(portal?.dataset.portal, '1');
+        handlers.get('chat')({ ...row, system_type: 'model_capability_notice', task_id: '', about_work_task_id: 'p1-work',
+            delivery_id: 'api-connection:p', row_address: 'chat:p', content: 'OpenRouter is refusing requests (HTTP 402).' });
+        assert.deepEqual([systemBubbles(messages()).length, timelineLines(portal).length], [bubbles + 1, 0]);
     } finally { instance?.destroy(); restoreDom(prior); }
 });
 

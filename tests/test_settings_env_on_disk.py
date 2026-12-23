@@ -251,7 +251,7 @@ def test_the_exemption_sets_are_exactly_the_declared_ones():
     assert cfg.ENDPOINT_AUTHORED_SETTINGS == frozenset(
         {"OUROBOROS_SUBSCRIPTION_PRESET_VERSION", "OUROBOROS_SUBAGENT_PRESET_RECEIPT",
          "OUROBOROS_ONBOARDING_COMPLETED_AT", "OUROBOROS_ONBOARDING_ATTEMPT_ID",
-         "OUROBOROS_ONBOARDING_CONSCIOUSNESS",
+         "OUROBOROS_ONBOARDING_CONSCIOUSNESS", "OUROBOROS_ONBOARDING_SURFACE",
          "OUROBOROS_ONBOARDING_RESET_STARTERS",
          # The Main chat's choice and tier belong to the composer writers; the routing profile has its own writer.
          "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING",

@@ -38,6 +38,12 @@ CALLS_OFF = "Calls (beta) are off."
 SPENDING_LIMIT = "The shared spending limit has been reached."
 
 
+def calls_open() -> bool:
+    """Whether a live call is on in this process, whichever door opened it."""
+    with _active_hosts_lock:
+        return bool(_active_hosts)
+
+
 def end_feature_calls(feature_key, *, reason="calls_disabled", detail=None):
     """Stop this feature's live calls after a confirmed settings write, on every surface."""
     # Only the default host wording is a phrase. A caller's own detail is still literal.
@@ -526,6 +532,8 @@ class ConversationHost:
         """Use the ordinary typed drain; checkpoint before acknowledging content."""
         from ouroboros.live_context_view import take_room_mail
         from ouroboros.loop_round_limits import _drain_incoming_messages
+        from ouroboros.routing_wait import append_sent_acts
+        from ouroboros.tools.control_events import _routing_status_root
 
         if self.incoming is None:
             return []
@@ -541,6 +549,8 @@ class ConversationHost:
                 if controls.get("finalize_now") or controls.get("owner_stop"):
                     # The joined drain owns this control even if its connection waiter is cancelled.
                     self._end_reason = ("owner_stop", "ordinary owner control ended the call")
+                if rows and append_sent_acts(_routing_status_root(self.ctx), landed := [], self.ctx):
+                    rows[:0] = landed  # what my own queued acts became: beside mail only, since a row alone asks for speech
                 rows[:] = take_room_mail(self, rows)  # behind what my held notes owe by now; one answer for both
                 if rows:
                     # Call-owned before the cancellable connection worker gets

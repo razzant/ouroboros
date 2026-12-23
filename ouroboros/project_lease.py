@@ -477,6 +477,8 @@ def mark_task_project(running: Any, pending: Any, tid: Any, pid: Any, *, authori
                                        or bound_at and applied_placement(row) == bound_at):
             continue  # a claim, a retained carrier or the applied stamp already owns this execution
         row["project_id"] = scope
+        if row.get("_presence_turn"):
+            row.pop("_execution_owner", None)  # a returned conversation turn: this Project's work now, in its slot and folder
         if restore is not None:
             for field in ("project_id", "_project_admission"):
                 row.pop(field, None)

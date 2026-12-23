@@ -110,7 +110,7 @@ from ouroboros.runtime_limits import (
     WAKE_DEFAULT_SEC,  # noqa: F401
     _bounded_positive_int_setting,  # noqa: F401
     _clamped_number_setting,  # noqa: F401
-    get_bg_wakeup_max_sec, get_bg_wakeup_min_sec,  # noqa: F401
+    WAKE_RETRY_MAX_SEC, get_bg_wakeup_max_sec, get_bg_wakeup_min_sec,  # noqa: F401
     get_claudexor_harness_install_timeout_sec,  # noqa: F401
     get_claudexor_quota_refresh_timeout_sec,  # noqa: F401
     get_consciousness_autonomy,  # noqa: F401
@@ -818,7 +818,8 @@ def _coerce_setting_value(key: str, value, *, fallback: Any = None, clamp_wake_b
         choice = _CLOSED_CHOICES[key](value)
         return choice if fallback is None or choice == str(value or "").strip().lower() else fallback
     if key in OPTIONAL_VALUE_KEYS:  # a number, else "unlimited" or blank; a typo is finite
-        return document_optional_value(key, value)
+        value = document_optional_value(key, value)
+        return max(60, value) if clamp_wake_bounds and key == "OUROBOROS_BG_WAKEUP_MAX" and value != "" else value
     # Trim so whitespace-only config is not treated as a configured skills repo.
     if key == "OUROBOROS_SKILLS_REPO_PATH":
         return str(value or "").strip()
@@ -841,7 +842,7 @@ def _coerce_setting_value(key: str, value, *, fallback: Any = None, clamp_wake_b
             parsed = cast(value)
             if isinstance(parsed, float) and not math.isfinite(parsed):
                 return default if fallback is None else fallback
-            return max(60, parsed) if clamp_wake_bounds and key in {"OUROBOROS_BG_WAKEUP_MIN", "OUROBOROS_BG_WAKEUP_MAX"} else parsed
+            return max(60, parsed) if clamp_wake_bounds and key == "OUROBOROS_BG_WAKEUP_MIN" else parsed
         except (TypeError, ValueError, OverflowError):
             return default if fallback is None else fallback
     if fallback is not None and key in EFFORT_RANGE_KEYS and str(value or "").strip().lower() not in EFFORT_SCALE:

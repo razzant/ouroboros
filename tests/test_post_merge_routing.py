@@ -7,6 +7,7 @@ head, never retires a newer failure, and returns what is still owed as records.
 """
 from __future__ import annotations
 
+import re
 import urllib.error
 
 import pytest
@@ -24,7 +25,7 @@ REPO = "razzant/ouroboros"
 def test_the_machine_block_round_trips_through_an_issue_body():
     block = {"format": 1, "kind": "culprit", "pr": 2067, "culprit": "c" * 40, "last_good": "b" * 40,
              "ids": ["tests/t.py::test_x[a-->b]", "tests/t.py::test_y[<x>]"]}
-    body = routing.issue_body(block, head=HEAD, run_url="https://example.invalid/run/1", author="dev")
+    body = routing.issue_body(block, head=HEAD, run_url="https://example.invalid/run/1")
     assert "-->" not in routing.machine_block(block)[:-3]
     assert routing.parse_machine_block(body) == block
     assert routing.parse_machine_block("no block here") is None
@@ -55,13 +56,13 @@ def _repo_github(*args, **kwargs):
     return github
 
 
-def test_a_culprit_gets_one_pr_comment_and_one_new_issue():
+def test_a_culprit_gets_one_new_issue_and_no_pr_comment():
     culprit = "c" * 40
     github = FakeGitHub(prs={culprit: [_pr(2066, "d" * 40), _pr(2067, culprit, login="author")]})
     verdicts = [{"id": nodeid, "verdict": "culprit", "culprit": culprit, "last_good": "b" * 40}
                 for nodeid in ("tests/t.py::test_a", "tests/t.py::test_b")]
     record = _route(github, ["tests/t.py::test_a", "tests/t.py::test_b"], verdicts)
-    assert record["created"] == [100] and record["comments"] == [2067] and record["warnings"] == []
+    assert record["created"] == [100] and record["comments"] == record["warnings"] == []
     assert record["untracked"] == []
     assert record["handed"] == [{"ids": ["tests/t.py::test_a", "tests/t.py::test_b"], "pr": 2067, "issue": 100}]
     assert github.posts[0] == ("labels", {"name": routing.LABEL, "color": "b60205",
@@ -71,26 +72,37 @@ def test_a_culprit_gets_one_pr_comment_and_one_new_issue():
     assert routing.parse_machine_block(issue["body"]) == {
         "format": 1, "os": "linux", "kind": "culprit", "pr": 2067, "culprit": culprit, "last_good": "b" * 40,
         "ids": ["tests/t.py::test_a", "tests/t.py::test_b"]}
-    [(number, text)] = github.comments
-    assert number == 2067 and text.startswith("@author ")
-    for fact in ("`tests/t.py::test_a`", "`tests/t.py::test_b`", f"First bad commit: `{culprit}`", "fail on Linux since",
-                 f"last good commit: `{'b' * 40}`", "https://example.invalid/run/7", "Tracking issue: #100.",
+    for fact in ("`tests/t.py::test_a`", "`tests/t.py::test_b`", "fail on Linux since #2067 landed",
+                 f"First bad commit: `{culprit}`", f"last good commit: `{'b' * 40}`", "https://example.invalid/run/7",
                  "blocks nothing and reverts nothing", "fix goes forward in a new pull request"):
-        assert fact in text
+        assert fact in issue["body"]
+    assert "@" not in issue["body"] and "author" not in issue["body"] and github.comments == []
+
+
+def _named_issue(number, block):
+    """An open culprit issue as it was written while its first sentence still named the pull request's author."""
+    issue = _issue(number, block, head=HEAD)
+    issue["body"] = (f"These tests fail on Linux since #{block['pr']} by `dev` landed. First bad commit: "
+                     f"`{block['culprit']}`; last good commit: `{block['last_good']}`.\n\n" + issue["body"])
+    return issue
 
 
 def test_an_open_issue_of_the_same_pull_request_is_extended_not_duplicated():
     culprit = "c" * 40
     github = FakeGitHub(label=True, prs={culprit: [_pr(2067, culprit)]}, issues=[
-        _issue(5, {"kind": "culprit", "pr": 2067, "culprit": culprit, "last_good": "b" * 40,
-                   "ids": ["tests/t.py::test_a"]})])
+        _named_issue(5, {"kind": "culprit", "pr": 2067, "culprit": culprit, "last_good": "b" * 40,
+                         "ids": ["tests/t.py::test_a"]})])
     verdicts = [{"id": "tests/t.py::test_new", "verdict": "culprit", "culprit": culprit, "last_good": "b" * 40}]
     record = _route(github, ["tests/t.py::test_new", "tests/t.py::test_a"], verdicts)
     assert record["created"] == [] and record["updated"] == [5] and record["closed"] == []
-    assert record["untracked"] == []
-    assert routing.parse_machine_block(github.issues[5]["body"])["ids"] == ["tests/t.py::test_a", "tests/t.py::test_new"]
-    assert [number for number, _ in github.comments] == [5, 2067]
+    assert record["untracked"] == [] and record["comments"] == []
+    body = github.issues[5]["body"]
+    assert routing.parse_machine_block(body)["ids"] == ["tests/t.py::test_a", "tests/t.py::test_new"]
+    assert "since #2067 landed." in body and "dev" not in body  # the rewrite drops the name an old opening carried
+    assert [number for number, _ in github.comments] == [5]
     assert "labels" not in [path for path, _ in github.posts]
+    record = _route(github, [], [], recheck=lambda ids: dict.fromkeys(ids, "passed"))
+    assert record["closed"] == [5] and [number for number, _ in github.comments] == [5, 5]
 
 
 def test_a_red_that_stays_red_does_not_comment_on_its_pull_request_again():
@@ -99,10 +111,67 @@ def test_a_red_that_stays_red_does_not_comment_on_its_pull_request_again():
     verdicts = [{"id": "tests/t.py::test_a", "verdict": "culprit", "culprit": culprit, "last_good": "b" * 40}]
     first = _route(github, ["tests/t.py::test_a"], verdicts)
     again = _route(github, ["tests/t.py::test_a"], verdicts)
-    assert first["comments"] == [2067] and first["created"] == [100]
-    assert again["comments"] == [] and again["created"] == again["updated"] == []
+    assert first["created"] == [100] and again["created"] == again["updated"] == []
     assert again["handed"] == [{"ids": ["tests/t.py::test_a"], "pr": 2067, "issue": 100}]
-    assert [number for number, _ in github.comments] == [2067]
+    assert first["comments"] == again["comments"] == [] and github.comments == []
+
+
+@pytest.mark.parametrize("case,issue", [
+    ("list unreadable", None), ("creation refused", None), ("creation unconfirmed", 100), ("label refused", 100),
+    ("update refused", 5), ("update unconfirmed", 5), ("newer observation", None), ("listed without blame", None)])
+def test_a_pull_request_hears_only_of_a_red_its_issue_is_not_confirmed_to_record(case, issue):
+    """The issue number alone proves nothing: its content, as GitHub answered it, decides. The comment names nobody."""
+    culprit, old, new = "c" * 40, "tests/t.py::test_a", ["tests/t.py::test_new", SIZED]
+    refused = {"list unreadable": ("GET", "issues"), "creation refused": ("POST", "issues"),
+               "listed without blame": ("POST", "issues"), "label refused": ("POST", "labels"),
+               "update refused": ("PATCH", "issues/5")}.get(case)
+    block = {"kind": "culprit", "pr": 2067, "culprit": culprit, "last_good": "b" * 40, "ids": [old]}
+    held = [_issue(5, block, head=OLD if case == "newer observation" else HEAD)] if case in (
+        "update refused", "update unconfirmed", "newer observation") else []
+    if case == "listed without blame":  # another issue carries the tests, yet names no merge
+        held = [_issue(6, {"kind": "unattributed", "base": "b" * 40, "ids": [old, *new]})]
+    github = FakeGitHub(label=case != "label refused", prs={culprit: [_pr(2067, culprit, login="author")]},
+                        issues=held, fail=[refused] if refused else [])
+    if case.endswith("unconfirmed"):
+        write = "patch" if case.startswith("update") else "post"
+        real = getattr(github, write)
+        setattr(github, write, lambda path, body: {**real(path, body), "body": "not what was sent"})
+    verdicts = [{"id": node, "verdict": "culprit", "culprit": culprit, "last_good": "b" * 40} for node in (old, *new)]
+    record = _route(github, [old, *new], verdicts)
+    missing = {"ids": sorted(new if case == "update refused" else [old, *new]), "pr": 2067, "issue": None}
+    assert record["handed"] == ([{"ids": [old], "pr": 2067, "issue": 5}, missing]
+                                if case == "update refused" else [missing])
+    assert record["created"] == ([100] if issue == 100 else []) and record["updated"] == [] and record["warnings"]
+    lost = {"listed without blame": [], "update refused": new, "newer observation": new}.get(case, [old, *new])
+    assert record["untracked"] == sorted(lost)  # what no open issue is confirmed to carry stays owed
+    assert record["comments"] == [2067]
+    [(number, text)] = github.comments
+    assert number == 2067 and "@" not in text and "author" not in text
+    assert re.findall(r"#(\d+)", text) == ([str(issue)] if issue else [])
+    for fact in (f"`{old}`", *(f"`{node}`" for node in new), f"`{culprit}`", f"`{'b' * 40}`", f"`{HEAD}`", "on Linux",
+                 "https://example.invalid/run/7", "fix goes forward in a new pull request",
+                 f"`OURO_SIZE_RATCHET_BASE_REF={'b' * 40} python -m pytest -m size_ratchet tests/test_smoke.py`"):
+        assert fact in text
+
+
+def test_a_red_too_long_for_its_issue_still_reaches_its_pull_request():
+    """GitHub refuses any body over 65,536 characters: the comment names what fits, counts the rest, keeps the facts."""
+    culprit, ids = "c" * 40, [f"tests/test_{n:04}.py::test_{'x' * 80}" for n in range(700)]
+    github = FakeGitHub(label=True, prs={culprit: [_pr(2067, culprit)]})
+    accepted = github.post
+
+    def post(path, body):
+        if len(body.get("body", "")) > 65_536:
+            raise OSError("HTTP 422: body is too long")
+        return accepted(path, body)
+    github.post = post
+    record = _route(github, ids, [{"id": node, "verdict": "culprit", "culprit": culprit, "last_good": "b" * 40} for node in ids])
+    assert record["created"] == [] and record["untracked"] == ids and record["comments"] == [2067]
+    [(_, text)] = github.comments
+    named = re.findall(r"^- `(tests/test_\d{4}\.py::\w+)`$", text, re.M)
+    assert 500 < len(named) < 700 and named == ids[:len(named)] and f"- and {700 - len(named)} more, listed in the run" in text
+    for fact in (f"`{culprit}`", f"`{'b' * 40}`", f"`{HEAD}`", "https://example.invalid/run/7", "did not confirm a tracking issue"):
+        assert fact in text
 
 
 def test_issues_whose_tests_pass_at_the_head_are_closed_and_others_stay_open():
@@ -219,14 +288,14 @@ def test_a_long_list_of_passing_tests_is_named_over_comments_within_the_limit(mo
     assert routing.parse_machine_block(github.issues[5]["body"])["ids"] == ["tests/t.py::test_red"]
 
 
-def test_narrowing_a_culprit_issue_keeps_the_author_its_opening_names():
-    block = {"format": 1, "kind": "culprit", "pr": 2067, "culprit": "c" * 40, "last_good": "b" * 40,
-             "ids": ["tests/t.py::test_a", "tests/t.py::test_b"]}
-    github = FakeGitHub(label=True, issues=[{"number": 5, "body": routing.issue_body(block, head=HEAD, run_url="u",
-                                                                                    author="dev")}])
+def test_narrowing_a_culprit_issue_drops_the_name_its_old_opening_carries():
+    github = FakeGitHub(label=True, issues=[_named_issue(5, {
+        "kind": "culprit", "pr": 2067, "culprit": "c" * 40, "last_good": "b" * 40,
+        "ids": ["tests/t.py::test_a", "tests/t.py::test_b"]})])
     _route(github, [], [], recheck=lambda ids: {"tests/t.py::test_a": "passed", "tests/t.py::test_b": "failed"})
     body = github.issues[5]["body"]
-    assert "since #2067 by `dev` landed." in body and routing.parse_machine_block(body)["ids"] == ["tests/t.py::test_b"]
+    assert "since #2067 landed." in body and "dev" not in body
+    assert routing.parse_machine_block(body)["ids"] == ["tests/t.py::test_b"]
 
 
 def test_the_hand_over_is_recorded_before_the_recheck_which_skips_what_this_run_passed():
@@ -240,9 +309,9 @@ def test_the_hand_over_is_recorded_before_the_recheck_which_skips_what_this_run_
     saved, asked = [], []
 
     def recheck(ids):
-        # This run's red already reached its author and an issue before the long session starts.
+        # This run's red already reached an issue before the long session starts.
         [handed] = saved
-        assert handed["created"] == [102] and handed["comments"] == [2067] and handed["complete"] is False
+        assert handed["created"] == [102] and handed["comments"] == [] and handed["complete"] is False
         asked.append(ids)
         return dict.fromkeys(ids, "passed")
 
@@ -255,7 +324,7 @@ def test_the_hand_over_is_recorded_before_the_recheck_which_skips_what_this_run_
     assert record["rechecked"] == {"tests/t.py::test_elsewhere": "passed"}
     assert record["closed"] == [6] and record["complete"] is True and github.issues[7]["state"] == "open"
     assert routing.parse_machine_block(github.issues[7]["body"])["ids"] == ["tests/quiet.py::test_not_run"]
-    assert [number for number, _ in github.comments] == [2067, 6]
+    assert [number for number, _ in github.comments] == [6]
 
 
 def test_a_carried_untracked_red_shares_the_tracking_recheck_batch():
@@ -337,8 +406,7 @@ def test_api_errors_become_warnings_and_the_hand_over_goes_on():
     assert record["untracked"] == ["tests/t.py::test_a"]
     assert record["warnings"] == ["create the post-merge-red label: HTTP 502 Bad Gateway",
                                   "create an issue: HTTP 502 Bad Gateway"]
-    assert "Tracking issue" not in github.comments[0][1]
-    # Unreadable open issues: comments still go out, but no issue that could duplicate one, and no recheck ran.
+    # Unreadable open issues: the pull request still hears, but no issue that could duplicate one, and no recheck ran.
     github = FakeGitHub(prs={culprit: [_pr(2067, culprit)]}, fail={("GET", "issues")})
     record = _route(github, ["tests/t.py::test_a"], verdicts)
     assert record["created"] == [] and record["comments"] == [2067] and len(record["warnings"]) == 1
@@ -352,7 +420,8 @@ def test_api_errors_become_warnings_and_the_hand_over_goes_on():
 def test_the_issue_block_decides_whether_a_red_survives_the_window(failure, untracked):
     github = FakeGitHub(label=True, fail=[failure], issues=[_issue(5, {"kind": "unattributed", "ids": ["old"]})])
     record = _route(github, ["old", "new"], [])
-    assert record["handed"][0]["issue"] == 5 and record["warnings"]
+    assert record["handed"] == [{"ids": ["new"], "pr": None, "issue": None if untracked else 5}]
+    assert record["warnings"]
     assert record["untracked"] == untracked
 
 
@@ -396,8 +465,7 @@ def test_each_leg_extends_and_closes_only_the_issues_of_its_own_system():
     issue = github.issues[102]
     assert issue["title"] == "Post-merge red on Windows: #2067 Change 2067"
     assert routing.parse_machine_block(issue["body"])["os"] == "windows" and "fail on Windows since #2067" in issue["body"]
-    # This run's red reaches its author before the recheck of older issues starts.
-    assert [(number, "fail on Windows since" in text) for number, text in github.comments] == [(2067, True), (6, False)]
+    assert record["comments"] == [] and [number for number, _ in github.comments] == [6]
     record = _route(github, ["tests/t.py::test_b"], verdicts, recheck=lambda ids: asked.append(ids) or {})
     # The Linux leg extends the issue it opened before the legs and leaves the Windows one alone.
     assert asked[-1] == ["tests/t.py::test_a"] and record["updated"] == [5] and record["created"] == []
@@ -453,16 +521,16 @@ def test_a_size_red_is_handed_over_with_the_base_it_was_measured_against():
     verdicts = [{"id": SIZED, "verdict": "culprit", "culprit": culprit, "last_good": "b" * 40},
                 {"id": other, "verdict": "unattributed"}]
     record = _route(github, [SIZED, other], verdicts, classification={"size": {"base": "a" * 40}, "base": "f" * 40})
-    assert record["created"] == [100, 101] and record["comments"] == [2067]
+    assert record["created"] == [100, 101] and record["comments"] == []
     assert record["untracked"] == []
     assert routing.parse_machine_block(github.issues[100]["body"]) == {
         "format": 1, "os": "linux", "kind": "culprit", "pr": 2067, "culprit": culprit, "last_good": "b" * 40,
         "base": "a" * 40, "ids": [SIZED]}
     hint = f"`OURO_SIZE_RATCHET_BASE_REF={'b' * 40} python -m pytest -m size_ratchet tests/test_smoke.py`"
-    assert hint in github.issues[100]["body"] and hint in github.comments[0][1]
+    assert hint in github.issues[100]["body"]
     assert f"`OURO_SIZE_RATCHET_BASE_REF={'a' * 40} python -m pytest -m size_ratchet tests/test_x.py`" in (
         github.issues[101]["body"])
-    assert "(a test of the size check, `pytest -m size_ratchet`)" in github.comments[0][1]
+    assert "(a test of the size check, `pytest -m size_ratchet`)" in github.issues[100]["body"]
     assert "OURO_SIZE_RATCHET_BASE_REF" not in routing.issue_body(
         {"kind": "unattributed", "base": "a" * 40, "ids": ["tests/t.py::test_a"]}, head=HEAD, run_url="u")
     # a book's size id says what a later approved growth does to its base; a module's size id does not
@@ -718,7 +786,7 @@ def test_a_new_failure_and_a_recorded_one_are_not_conflated():
     record = _route(github, ["tests/t.py::test_new_red"], verdicts,
                     recheck=lambda ids: dict.fromkeys(ids, "failed"), ancestor=lambda a, b: a < b,
                     prior_failures=_recorded(["tests/t.py::test_old_red"]), origin={"head": HEAD, "run": 90})
-    assert record["created"] == [100, 101] and record["comments"] == [2067]
+    assert record["created"] == [100, 101] and record["comments"] == []
     assert record["handed"] == [{"ids": ["tests/t.py::test_new_red"], "pr": 2067, "issue": 100},
                                 {"ids": ["tests/t.py::test_old_red"], "pr": None, "issue": 101}]
     assert record["untracked"] == [] and record["awaiting_handoff"] == []

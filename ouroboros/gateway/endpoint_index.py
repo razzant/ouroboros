@@ -796,11 +796,11 @@ HTTP_SHAPES: dict[str, Shape] = {
     "POST /api/local-model/install-runtime": Shape(
         "200:StatusResponse 400,403,409:ErrorResponse", "LocalModelInstallRequest|empty",
         note="installing or already_installing; optional start_after_install starts once after verified success"),
-    "GET /api/mcp/status": Shape("200:McpStatusResponse"),
-    "POST /api/mcp/refresh": Shape("200:McpRefreshResponse 400:ErrorResponse", "McpRefreshRequest", note="safe to repeat"),
-    "POST /api/mcp/sign-in": Shape("200:McpSignInResponse 400,404:ErrorResponse", "McpSignInRequest",
-                                   note="begin answers the provider page; a refused step is 200 with ok false (not_sent: repeat "
-                                        "it once fixed)"),
+    "GET /api/mcp/status": Shape("200:McpStatusResponse 503:ErrorResponse"),
+    "POST /api/mcp/refresh": Shape("200,409:McpRefreshResponse 400,503:ErrorResponse", "McpRefreshRequest", note="safe to repeat"),
+    "POST /api/mcp/sign-in": Shape("200,409:McpSignInResponse 400,404,503:ErrorResponse", "McpSignInRequest",
+                                   note="begin returns the provider page; a refusal is 200 with ok false (not_sent: retry once fixed); "
+                                        "409: stale settings or sign-in; 503: saved settings unreadable"),
     "GET /auth/mcp-client.json": Shape("200:json 404:text",
                                        note="public OAuth client ID metadata document {client_id (this address), client_name, "
                                             "redirect_uris, grant_types, response_types, token_endpoint_auth_method none, "
@@ -812,8 +812,9 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/sign-in/status": Shape("200:SignInStatusResponse 503:SignInStatusProblem",
                                      note="503: a saved sign-in, client or account list cannot be read (reason "
                                           "sign_in_storage_unavailable); the answer is never an empty list"),
-    "POST /api/mcp/test": Shape("200:McpTestResponse 400,404,409:ErrorResponse", "McpTestRequest",
-                                note="connects once and saves nothing; a failed test is 200 with ok false"),
+    "POST /api/mcp/test": Shape("200,409:McpTestResponse 400,404,503:ErrorResponse", "McpTestRequest",
+                                note="probes once without saving settings or publishing tools; a saved server can "
+                                     "record a sign-in challenge. A failed test is 200 with ok false"),
     "POST /api/mcp/import/preview": Shape("200,400:MCPImportPreviewResponse", "MCPImportPreviewRequest",
                                          note="translates pasted client JSON into draft rows; saves nothing"),
     "GET /api/review-pool": Shape("200:ReviewPoolResponse"),

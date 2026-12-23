@@ -1,4 +1,4 @@
-"""Kimi Code's reasoning echo (``kimi_code.stamp_reasoning_echo``, ``project_reasoning_echo``): a reply's reasoning
+"""Kimi Code's reasoning echo (``reasoning_artifacts.stamp_reasoning_echo``, ``project_reasoning_echo``): a reply's reasoning
 goes back only to the membership binding that produced it, on every path that carries or rebuilds the history (a
 fallback trial, a manual wait, a lane change of the same model, a key replaced under the same name); another Kimi
 binding gets "", other routes and the local lane none, and no stamp leaves the host."""
@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from ouroboros import config, kimi_code
+from ouroboros import config, reasoning_artifacts
 from ouroboros.llm import LLMClient
 from ouroboros.llm_routing import resolve_target
 from tests._kimi_code_fixtures import (BODY, MODEL, NAME, ROUTE, ROW, TOOLS, chat, save_document, settings,
@@ -116,8 +116,8 @@ def test_reasoning_stays_with_the_launch_key_that_produced_it(stub, monkeypatch,
     same, _ = chat(messages=history, tools=TOOLS, bypass_response_cache=True)
     monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps([{**ROW, "api_key": "fixture-replaced-membership-key"}]))
     replaced, _ = chat(messages=history, tools=TOOLS, bypass_response_cache=True)
-    stamps = [reply[kimi_code.ECHO_OWNER_KEY] for reply in (first, same, replaced)]
-    assert stamps[0] == stamps[1] == history[1][kimi_code.ECHO_OWNER_KEY] != stamps[2]
+    stamps = [reply[reasoning_artifacts.ECHO_OWNER_KEY] for reply in (first, same, replaced)]
+    assert stamps[0] == stamps[1] == history[1][reasoning_artifacts.ECHO_OWNER_KEY] != stamps[2]
     echoed = [next(row for row in body["messages"] if row["role"] == "assistant").get("reasoning_content")
               for _request, body in server.requests[1:]]
     assert echoed == ["Read it first.", ""]
@@ -125,7 +125,7 @@ def test_reasoning_stays_with_the_launch_key_that_produced_it(stub, monkeypatch,
     assert len(private) == 2 and all(len(digest) == 24 for digest in private)
     for request, body in server.requests:
         wire = json.dumps(body) + json.dumps(dict(request.headers))
-        assert kimi_code.ECHO_OWNER_KEY not in wire and not any(digest in wire for digest in private)
+        assert reasoning_artifacts.ECHO_OWNER_KEY not in wire and not any(digest in wire for digest in private)
 
 
 @pytest.mark.parametrize("receiver", ["producing-membership", "ordinary-same-name"])
@@ -138,7 +138,7 @@ def test_unfinished_kimi_reply_keeps_echo_bound_to_its_producer(stub, monkeypatc
     server.body = {**BODY, "choices": [{**BODY["choices"][0], "finish_reason": "length", "message": {
         "role": "assistant", "content": "Part of the answer.", "reasoning_content": "fixture-reasoning"}}]}
     reply, _ = chat()
-    assert kimi_code.ECHO_OWNER_KEY in reply
+    assert reasoning_artifacts.ECHO_OWNER_KEY in reply
     server.body = BODY
     messages = [{"role": "user", "content": "Write a note."}]
     ctx = SimpleNamespace(messages=messages, accumulated_usage={}, tools=SimpleNamespace(_ctx=SimpleNamespace(
@@ -150,7 +150,7 @@ def test_unfinished_kimi_reply_keeps_echo_bound_to_its_producer(stub, monkeypatc
             "api_key": "fixture-ordinary"}]))
     chat(messages=messages)
     assistant = next(row for row in server.requests[-1][1]["messages"] if row["role"] == "assistant")
-    assert assistant["content"] == "Part of the answer." and kimi_code.ECHO_OWNER_KEY not in assistant
+    assert assistant["content"] == "Part of the answer." and reasoning_artifacts.ECHO_OWNER_KEY not in assistant
     assert assistant.get("reasoning_content") == ("fixture-reasoning" if receiver == "producing-membership" else None)
 
 
@@ -165,14 +165,14 @@ def test_an_output_exhausted_kimi_reply_folds_as_dialogue_without_showing_its_st
         "role": "assistant", "content": "Part of the answer.", "reasoning_content": "fixture-reasoning"}}]}
     reply, _ = chat()
     row = {"role": "assistant", "content": reply["content"], **kept_assistant_fields(reply)}
-    bare = {key: value for key, value in row.items() if key != kimi_code.ECHO_OWNER_KEY}
-    assert kimi_code.ECHO_OWNER_KEY in row
+    bare = {key: value for key, value in row.items() if key != reasoning_artifacts.ECHO_OWNER_KEY}
+    assert reasoning_artifacts.ECHO_OWNER_KEY in row
     opening = [{"role": "system", "content": "System."}, {"role": "user", "content": "Write a note."}]
     (unit,), (plain,) = (context_units([*opening, kept], scope="dialogue") for kept in (row, bare))
     assert unit.start == 2 and unit.raw_sha256 != plain.raw_sha256 and unit.source_text == plain.source_text
     assert "Part of the answer." in unit.source_text and "fixture-reasoning" not in unit.source_text
-    assert kimi_code.ECHO_OWNER_KEY not in unit.source_text
-    assert row[kimi_code.ECHO_OWNER_KEY][-1] not in unit.source_text  # nor its private digest
+    assert reasoning_artifacts.ECHO_OWNER_KEY not in unit.source_text
+    assert row[reasoning_artifacts.ECHO_OWNER_KEY][-1] not in unit.source_text  # nor its private digest
 
 
 def test_echo_is_not_dropped_by_current_or_stored_optional_field_repair(stub, monkeypatch):
@@ -220,20 +220,20 @@ def test_direct_claudexor_request_never_exports_a_kimi_echo_stamp(stub):
     server.exchange = True
     reply, _ = chat(tools=TOOLS)
     wire = _request({"source": "codex", "resolved_model": "fixture"}, [reply], TOOLS, {})
-    assert kimi_code.ECHO_OWNER_KEY in reply and "reasoning_content" in reply
-    assert kimi_code.ECHO_OWNER_KEY not in wire["messages"][0] and "reasoning_content" not in wire["messages"][0]
+    assert reasoning_artifacts.ECHO_OWNER_KEY in reply and "reasoning_content" in reply
+    assert reasoning_artifacts.ECHO_OWNER_KEY not in wire["messages"][0] and "reasoning_content" not in wire["messages"][0]
 
 
 @pytest.mark.parametrize("outcome", ["completed", "incomplete"])
 def test_claudexor_reply_cannot_supply_the_host_echo_stamp(outcome):
-    """Only Kimi's own reply is stamped (``kimi_code.stamp_reasoning_echo``); a response body never is."""
+    """Only a bound Chat reply is stamped (``reasoning_artifacts.stamp_reasoning_echo``); a response body never is."""
     from ouroboros.llm_claudexor import _ModelInvocation
 
     invocation = _ModelInvocation({"usage_model": "claudexor::codex=model"}, {"options": {}}, {})
     reply, _usage = invocation.finish({"outcome": outcome, "message": {
         "role": "assistant", "content": "done", "reasoning_content": "engine reasoning",
-        kimi_code.ECHO_OWNER_KEY: ["openai-compatible", NAME, "fixture-revision", MODEL]}})
-    assert reply["content"] == "done" and kimi_code.ECHO_OWNER_KEY not in reply
+        reasoning_artifacts.ECHO_OWNER_KEY: ["openai-compatible", NAME, "fixture-revision", MODEL]}})
+    assert reply["content"] == "done" and reasoning_artifacts.ECHO_OWNER_KEY not in reply
 
 
 def test_local_sdk_reply_cannot_supply_the_host_echo_stamp(stub, monkeypatch):
@@ -245,13 +245,13 @@ def test_local_sdk_reply_cannot_supply_the_host_echo_stamp(stub, monkeypatch):
     server, _ = stub
     server.body = {**BODY, "choices": [{**BODY["choices"][0], "message": {
         "role": "assistant", "content": "Fixture", "reasoning_content": "local reasoning",
-        kimi_code.ECHO_OWNER_KEY: ["fixture-untrusted-stamp"]}}]}
+        reasoning_artifacts.ECHO_OWNER_KEY: ["fixture-untrusted-stamp"]}}]}
     with OpenAI(api_key="fixture-local", base_url="http://127.0.0.1:63104/v1",
                 http_client=httpx.Client(transport=httpx.MockTransport(server))) as client:
         monkeypatch.setattr(LLMClient, "_get_local_client", lambda _: client)
         reply, _ = chat(use_local=True)
     assert reply["content"] == "Fixture" and reply["reasoning_content"] == "local reasoning"
-    assert kimi_code.ECHO_OWNER_KEY not in reply
+    assert reasoning_artifacts.ECHO_OWNER_KEY not in reply
 
 
 def test_the_host_echo_stamp_adds_nothing_to_the_context_estimate(stub):
@@ -259,8 +259,8 @@ def test_the_host_echo_stamp_adds_nothing_to_the_context_estimate(stub):
     from ouroboros.context_measurement import estimate_context_prompt_tokens
 
     reply = {'role': 'assistant', 'content': 'OK', 'reasoning_content': 'Read it first.'}
-    stamped = kimi_code.stamp_reasoning_echo(dict(reply), resolve_target(ROUTE))
-    assert kimi_code.ECHO_OWNER_KEY in stamped
+    stamped = reasoning_artifacts.stamp_reasoning_echo(dict(reply), resolve_target(ROUTE))
+    assert reasoning_artifacts.ECHO_OWNER_KEY in stamped
     rows = [{'role': 'user', 'content': 'hello'}]
     for chars in (False, True):
         assert (estimate_context_prompt_tokens([*rows, stamped], provider='openai-compatible', chars=chars)

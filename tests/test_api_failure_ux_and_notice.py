@@ -43,8 +43,8 @@ def test_announce_api_connection_refusal_dedups_episode_and_respects_fixed_org_k
         provider="openrouter",
         connection="or-anth",
         connection_revision="api:openrouter@or-anth#rev1",
-        status_code=404,
-        words="No endpoints available matching your guardrail restrictions",
+        status_code=402,
+        words="This key has no credits left",
         upstream=[["Anthropic", 400]],
         model="openrouter@or-anth::anthropic/claude-opus-5.5",
         now="2026-12-09T11:00:00+00:00",
@@ -58,27 +58,27 @@ def test_announce_api_connection_refusal_dedups_episode_and_respects_fixed_org_k
     ok1 = llm_substitution.announce_api_connection_refusal(
         isolated_root,
         model="openrouter@or-anth::anthropic/claude-opus-5.5",
-        failure={"model": "openrouter@or-anth::anthropic/claude-opus-5.5", "status_code": 404, "failure_code": "provider_error"},
+        failure={"model": "openrouter@or-anth::anthropic/claude-opus-5.5", "status_code": 402, "failure_code": "quota_exhausted"},
     )
     ok2 = llm_substitution.announce_api_connection_refusal(
         isolated_root,
         model="openrouter@or-anth::anthropic/claude-opus-5.5",
-        failure={"model": "openrouter@or-anth::anthropic/claude-opus-5.5", "status_code": 404, "failure_code": "provider_error"},
+        failure={"model": "openrouter@or-anth::anthropic/claude-opus-5.5", "status_code": 402, "failure_code": "quota_exhausted"},
     )
     assert ok1 is True and ok2 is True
     assert len(enqueued) == 2
     assert enqueued[0]["delivery_id"] == enqueued[1]["delivery_id"]  # exact episode dedup key for outbox!
     assert enqueued[0]["system_type"] == "model_capability_notice"
     assert "OpenRouter · Claude credits" in enqueued[0]["text"]
-    assert "HTTP 404" in enqueued[0]["text"]
-    assert "guardrail restrictions" in enqueued[0]["text"]
+    assert "HTTP 402" in enqueued[0]["text"]
+    assert "no credits left" in enqueued[0]["text"]
     notice = enqueued[0]["progress_meta"]["notice"]
     assert notice["code"] == "api_connection_refusal"
     assert notice["step"] == "check_api_connection"
     assert "upstream=[['Anthropic', 400]]" in notice["details"]
     # Telegram/Copy one-line view includes both phrase (with connection & reason) and step!
     one_line = host_notice.notice_line({"role": "system", "text": enqueued[0]["text"], "notice": notice})
-    assert "OpenRouter · Claude credits" in one_line and "guardrail restrictions" in one_line
+    assert "OpenRouter · Claude credits" in one_line and "no credits left" in one_line
     assert "Accounts and keys" in one_line
 
     # Org-managed fixed key -> contact_org_admin_key step (no edit instructions!).
@@ -86,10 +86,29 @@ def test_announce_api_connection_refusal_dedups_episode_and_respects_fixed_org_k
     ok3 = llm_substitution.announce_api_connection_refusal(
         isolated_root,
         model="openrouter@or-anth::anthropic/claude-opus-5.5",
-        failure={"model": "openrouter@or-anth::anthropic/claude-opus-5.5", "status_code": 404, "failure_code": "provider_error"},
+        failure={"model": "openrouter@or-anth::anthropic/claude-opus-5.5", "status_code": 402, "failure_code": "quota_exhausted"},
     )
     assert ok3 is True
     assert enqueued[2]["progress_meta"]["notice"]["step"] == "contact_org_admin_key"
+
+    # One refused request on a connection that answers others is told by its own work, never as the connection's news.
+    for status, kind, words in ((404, "provider_error", "No eligible endpoint remains for this request"),
+                                (403, "auth_error", "Model fixture/banned is banned")):
+        assert llm_substitution.announce_api_connection_refusal(isolated_root, model="fixture/banned", failure={
+            "model": "fixture/banned", "status_code": status, "failure_code": kind, "physical_attempt_id": "refused",
+            "provider_display": {"_last_llm_provider_message": words}}) is False
+    # Nor may another failure lend its cause to the open episode the notice would quote.
+    route_health.record_connection_refusal(isolated_root, provider="openrouter", connection_revision="api:openrouter@or-anth#rev1",
+                                           status_code=404, words="No eligible endpoint", model="fixture/banned")
+    assert llm_substitution.announce_api_connection_refusal(isolated_root, model="fixture/banned", failure={
+        "model": "fixture/banned", "status_code": 429, "failure_code": "quota_exhausted"}) is False
+    assert len(enqueued) == 3
+    # The same 403 with a typed key cause is the key's news; a turn that cannot wait types it in its failure row alone.
+    assert llm_substitution.announce_api_connection_refusal(isolated_root, model="fixture/banned", failure={
+        "model": "fixture/banned", "status_code": 403, "failure_code": "auth_error", "provider_code": "",
+        "resource_refusal": route_health.API_KEY_AUTH, "physical_attempt_id": "refused",
+        "provider_display": {"_last_llm_provider_message": "Invalid API key"}}) is True
+    assert "HTTP 403: Invalid API key" in enqueued.pop()["text"]
 
     # Transient 503 on a clean connection MUST NOT emit a connection refusal notice.
     ok_transient = llm_substitution.announce_api_connection_refusal(
@@ -109,7 +128,7 @@ def test_announce_api_connection_refusal_dedups_episode_and_respects_fixed_org_k
     assert specific["delivery_id"] == enqueued[0]["delivery_id"]
     assert "HTTP 402: The primary lacks credits" in specific["text"]
     details = specific["progress_meta"]["notice"]["details"]
-    assert f"model={primary}" in details and "upstream=" not in details and "guardrail restrictions" not in details
+    assert f"model={primary}" in details and "upstream=" not in details and "no credits left" not in details
     terminal = route_health.terminal_connection_refusal_fact(isolated_root, primary, failure)
     assert (terminal["status_code"], terminal["words"]) == (402, "The primary lacks credits")
 
@@ -221,3 +240,47 @@ def test_provider_unavailable_result_emits_notice_on_multi_round_salvage_and_ski
     })
     assert fields["completion_notice"]["connection_refusal"]["connection_id"] == "openrouter@or-anth"
     assert fields["completion_notice"]["connection_refusal"]["org_fixed"] is False
+
+
+def test_a_waiting_works_refusal_is_said_whole_and_names_the_card_that_says_it_too(isolated_root, monkeypatch):
+    """A key without money (owner 22.12.2026): the provider's sentence keeps the link that helps, a nameless work is not
+    «seen in Task», and the line of a refusal that a work waits on names that work, whose card says it too."""
+    enqueued: list[dict] = []
+    monkeypatch.setattr("supervisor.terminal_delivery.enqueue_terminal_delivery_outcome",
+                        lambda root, payload, event_queue=None: enqueued.append(dict(payload)))
+    monkeypatch.setattr("supervisor.schedule_notes.owner_chat_id", lambda root: 1)
+    words = ("This request requires more credits, or fewer max_tokens. You requested up to 65536 tokens, but can only afford 1204. "
+             "To increase, visit https://openrouter.ai/settings/credits and upgrade to a paid account")
+    failure = {"status_code": 402, "failure_code": "quota_exhausted", "provider_code": "api_key_billing", "connection_revision": "",
+               "provider_display": {"_last_llm_provider_message": words}}
+    for waits in (True, False):
+        assert llm_substitution.announce_api_connection_refusal(
+            isolated_root, model="google/gemini-4-hydrogen", task_id="first-work", task={"id": "first-work"}, failure=failure, waits=waits)
+        assert f"(HTTP 402: {words})." in enqueued[-1]["text"] and "First seen" not in enqueued[-1]["text"]
+        row = enqueued[-1]  # Main's own System line for every reader (Telegram, a terminal); only a page may fold it into the card
+        assert row["task_id"] == "" and "card_row" not in row["progress_meta"]
+        assert row["progress_meta"].get("about_work_task_id") == ("first-work" if waits else None)
+
+
+def test_an_address_the_bound_would_cut_short_is_left_out_whole():
+    """The words are a link on the card and in the notice: half an address opens another page."""
+    link = "https://example.org/settings/credits"
+    assert route_health.extract_provider_words(payload={"error": {"message": f"{'x' * 214} {link}"}}) == "x" * 214 + "…"
+    assert route_health.extract_provider_words(payload={"error": {"message": f"Top up at {link}"}}) == f"Top up at {link}"
+
+
+def test_a_reloaded_page_still_knows_the_work_a_refusal_is_about(tmp_path, monkeypatch):
+    """The stored line stays Main's own and names that work, so a reload folds it into the work's card as the live line did."""
+    from supervisor import message_bus
+    from tests._dialogue import confirm_first_use
+    from tests.test_history_read_cost import request
+
+    confirm_first_use(tmp_path)
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(message_bus, "load_state", lambda: {"session_id": "notice"})
+    kind = "model_capability_notice"
+    message_bus.log_chat("system", 1, 1, "OpenRouter is refusing requests.", record_type=kind, require_write=True,
+                         message_meta={"role": "system", "system_type": kind, "about_work_task_id": "held"})
+    status, page = request(tmp_path)
+    [row] = [row for row in page["messages"] if row.get("system_type") == kind]
+    assert status == 200 and (row["task_id"], row["about_work_task_id"]) == ("", "held")

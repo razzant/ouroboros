@@ -189,7 +189,7 @@ def test_tr_and_fmt_read_the_memory_and_fall_back_to_english(tmp_path, monkeypat
     assert memory.fmt("{n} notes", {"n": 2.5}, drive_root=tmp_path) == "2.5 заметок"  # non-integer → other
     assert memory.fmt("Running {name}", {"name": "gpt-x"}, drive_root=tmp_path) == "Выполняется gpt-x"
     assert memory.fmt("Missing {name}", {"name": "x"}, drive_root=tmp_path) == "Missing x"  # English template
-    # English (chosen or not) never touches the disk.
+    # English (chosen or not) with nothing pinned answers its source.
     monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "en")
     assert memory.tr("code:task.headline.done", default="Done", drive_root=tmp_path) == "Done"
     monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "")

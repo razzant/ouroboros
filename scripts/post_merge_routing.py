@@ -1,4 +1,4 @@
-"""The post-merge check's hand-over to GitHub: one comment per culprit pull request, one issue per red.
+"""The post-merge check's hand-over to GitHub: one issue per red; a culprit pull request hears only if that failed.
 
 The `route` step of `.github/workflows/post-merge.yml` (ARCHITECTURE §8) makes these REST calls
 through the workflow token (tests pass a fake). Every leg of the check runs on
@@ -22,6 +22,7 @@ from __future__ import annotations
 from collections import defaultdict
 import hashlib
 import io
+from itertools import accumulate
 import json
 import re
 import urllib.error
@@ -34,23 +35,12 @@ NODE_LANE = "node-lane"
 LINT_PREFIX = "ruff "  # a lint finding's id: "ruff <code> <path> <name>"
 SIZE_PREFIX = "size "  # a size check test's id: "size <nodeid>"
 BOOK_BUDGETS = "tests/test_reference_book_budgets.py"  # the size check's module that measures the books and prompts
-SYSTEMS = {"linux": "Linux", "windows": "Windows"}  # the legs: scripts/post_merge_window.py waits for each
-# Every system that owns issues, by the name its issues read: the legs and the browser check
-# (scripts/post_merge_browser.py), which is no leg; none reads, extends or closes another's issues.
-NAMES = {**SYSTEMS, "browser": "the browser check (Ubuntu)"}
+# The legs: scripts/post_merge_window.py waits for each, and none reads, extends or closes another's issues.
+SYSTEMS = {"linux": "Linux", "windows": "Windows"}
 _BLOCK = re.compile(r"<!-- post-merge-red (\{.*?\}) -->", re.S)
-_AUTHOR = re.compile(r" by `([^`\n]+)` landed\. First bad commit")  # a culprit issue's opening (issue_body)
 _OBSERVED = re.compile(r"^(?:Found failing|Still not passing) at `([0-9a-f]{40})`: ", re.M)
 _FORWARD = "This check blocks nothing and reverts nothing; the fix goes forward in a new pull request."
 _COMMENT_LIMIT = 60_000  # GitHub refuses a comment longer than 65,536 characters
-# Per-test notes of the browser check's base comparison (scripts/post_merge_browser.py), each {test id: value}: what its
-# window's base showed, that base, and the window's merges that touched the files that selected the test (`fallback`:
-# none did, so all of them). A test keeps its own when it joins an issue from a later window. No leg writes them.
-PER_ID = ("at_base", "window", "candidates", "fallback")
-_AT_BASE = {"passed": "passed at its window's base", "absent": "not present at its window's base",
-            "failed": "failed at its window's base", "unknown": "not settled at its window's base",
-            "dependencies": "not compared: uv.lock differs between its window's base and head",
-            "error": "not comparable at its window's base"}
 
 
 class GitHub:
@@ -214,7 +204,7 @@ def _size_hint(block: dict) -> str:
 
 
 def issue_title(block: dict, pr: dict | None) -> str:
-    on = f"Post-merge red on {NAMES[system_of(block)]}"
+    on = f"Post-merge red on {SYSTEMS[system_of(block)]}"
     if block["kind"] == "culprit":
         return (f"{on}: #{pr['number']} {pr.get('title', '')}".strip()[:120] if pr
                 else f"{on}: {block['culprit'][:12]}")
@@ -223,57 +213,26 @@ def issue_title(block: dict, pr: dict | None) -> str:
     return f"{on}: failing tests without a found culprit"
 
 
-def issue_body(block: dict, *, head: str, run_url: str, author: str = "", seen: str = "Found failing") -> str:
-    system = NAMES[system_of(block)]
+def issue_body(block: dict, *, head: str, run_url: str, seen: str = "Found failing") -> str:
+    system = SYSTEMS[system_of(block)]
     if block["kind"] == "culprit":
         merge = f"#{block['pr']}" if block.get("pr") else f"commit `{block['culprit'][:12]}`"
-        opening = (f"Tests on `ouroboros` fail on {system} since {merge}" + (f" by `{author}`" if author else "")
-                   + f" landed. First bad commit: `{block['culprit']}`; last good commit: `{block.get('last_good')}`.")
+        opening = (f"Tests on `ouroboros` fail on {system} since {merge} landed. First bad commit: "
+                   f"`{block['culprit']}`; last good commit: `{block.get('last_good')}`.")
     elif block["kind"] == "pre-existing":
         opening = (f"These tests already failed on {system} at the base of the post-merge check, so no merge "
                    "of its window is blamed.")
     else:
         opening = f"These tests were seen red on `ouroboros` on {system}; no merge is confirmed as their cause."
-        if isinstance(block.get("at_base"), dict) and block["at_base"]:
-            opening += (" Each row says what its own window's base showed and lists that window's candidate merges, "
-                        "none confirmed: the merges that touched the files that selected the test, or all of them "
-                        "where none did. The cause may lie elsewhere.")
-    rows = "\n".join(f"- {_named(nodeid)}{_note(block, nodeid)}" for nodeid in block["ids"])
+    rows = "\n".join(f"- {_named(nodeid)}" for nodeid in block["ids"])
     sized = sum(nodeid.startswith(SIZE_PREFIX) for nodeid in block["ids"])  # a size test is never found gone: `_size_hint`
-    ordinary = system_of(block) in SYSTEMS and any(
-        node != NODE_LANE and not node.startswith((LINT_PREFIX, SIZE_PREFIX)) for node in block["ids"])
+    ordinary = any(node != NODE_LANE and not node.startswith((LINT_PREFIX, SIZE_PREFIX)) for node in block["ids"])
     xfail = " A fully executed expected failure (XFAIL) also leaves the ordinary pytest list; it is not a pass." if ordinary else ""
     gone = ("" if sized == len(block["ids"]) else ", or finds one outside the size check gone" if sized
             else ", or finds it gone")
     return (f"{opening}\n\n{rows}\n\n{seen} at `{head}`: {run_url}\n\n{_FORWARD}{_size_hint(block)} The "
             f"post-merge check takes a test off this list when a check on {system} runs it and it passes{gone}, "
             f"and closes this issue when none is left.{xfail}\n\n{machine_block(block)}\n")
-
-
-def _note(block: dict, nodeid: str) -> str:
-    """A browser red's own comparison with the window's base, if its block keeps one."""
-    at_base, window, candidates, fallback = (block.get(key) if isinstance(block.get(key), dict) else {}
-                                             for key in PER_ID)
-    shown = f" `{window[nodeid][:12]}`" if isinstance(window.get(nodeid), str) and window[nodeid] else ""
-    parts = ([_AT_BASE.get(at_base[nodeid], f"{at_base[nodeid]} at its window's base") + shown]
-             if nodeid in at_base else []) + (
-        ["candidate merges " + ("(none touched the files that selected it, so all of its window's) "
-                                if fallback.get(nodeid) else "") + ", ".join(f"`{sha}`" for sha in candidates[nodeid])]
-        if candidates.get(nodeid) else [])
-    return ": " + "; ".join(parts) if parts else ""
-
-
-def _keep(block: dict, ids) -> dict:
-    """`block` tracking `ids`, its per-test notes (PER_ID) kept for those alone."""
-    ids = list(ids)
-    kept = {**block, "ids": ids}
-    for key in PER_ID:
-        notes = {nodeid: value for nodeid, value in (block.get(key) or {}).items() if nodeid in ids} \
-            if isinstance(block.get(key), dict) else {}
-        kept.pop(key, None)
-        if notes:
-            kept[key] = notes
-    return kept
 
 
 def find_merged_pr(github, sha: str) -> dict | None:
@@ -285,15 +244,14 @@ def find_merged_pr(github, sha: str) -> dict | None:
 
 
 def open_issues(github) -> list[dict]:
-    """Open `post-merge-red` issues that carry a machine block: [{"number", "block", "author"}]."""
+    """Open `post-merge-red` issues that carry a machine block: [{"number", "block", "observed"}]."""
     rows = []
     for item in github.pages(f"issues?state=open&labels={LABEL}"):
         block = parse_machine_block(item.get("body") or "")
         if "pull_request" not in item and block is not None:
-            author = _AUTHOR.search(item.get("body") or "") if block.get("kind") == "culprit" else None
             observation = _OBSERVED.findall(item.get("body") or "")
-            rows.append({"number": item["number"], "block": block, "author": author.group(1) if author else "",
-                        "observed": observation[-1] if observation else None})
+            rows.append({"number": item["number"], "block": block,
+                         "observed": observation[-1] if observation else None})
     return rows
 
 
@@ -366,7 +324,6 @@ def _observation_link(repo: str, head, run, attempt) -> str:
 
 
 def _retirement(answer, *, xfail: bool) -> str | None:
-    # Historical browser handovers can say xfailed without the ordinary tracker's exact execution proof.
     return answer if answer in ("passed", "absent") or (xfail and answer == "xfailed") else None
 
 
@@ -375,10 +332,11 @@ def route(github, *, classification: dict, attribution: dict, head: str, run_url
           removed=None, ancestor=None, owed_same_run=None, prior_failures=(), origin=None) -> dict:
     """Hand each red over, then take off this system's issues what settles at the head.
 
-    A culprit's pull request gets one comment and one open issue per culprit pull request is
-    created or extended; reds without blame not tracked yet get one issue per kind (per base for
-    size tests). `prior_failures` carries the failures earlier attempts could not hand over, one
-    {head, run, attempt, base, ids} group per measurement, and `origin` this run's same metadata;
+    One open issue per culprit pull request is created or extended, and the pull request gets a
+    comment only when that issue is not confirmed to record the red; reds without blame not
+    tracked yet get one issue per kind (per base for size tests). `prior_failures` carries the
+    failures earlier attempts could not hand over, one {head, run, attempt, base, ids} group per
+    measurement, and `origin` this run's same metadata;
     what is still owed after this run returns as `record["awaiting_handoff"]` in that same shape,
     each record keeping its original head, run, attempt and base, while `record["untracked"]`
     stays the ID-only projection for present readers. A recorded red is owed by its exact ID, a
@@ -458,25 +416,25 @@ def route(github, *, classification: dict, attribution: dict, head: str, run_url
         block, pr = {"format": 1, "os": system, "kind": key[0], "ids": sorted(groups[key])}, None
         if base:
             block["base"] = base
-        for field in PER_ID:  # the browser check's per-test base comparison; a leg's verdicts carry none
-            notes = {row["id"]: row[field] for row in verdicts if row["id"] in block["ids"] and row.get(field)}
-            if notes:
-                block[field] = notes
         if key[0] == "culprit":
             pr = call(f"find the pull request of {key[1][:12]}", find_merged_pr, github, key[1])[1]
             block.update(culprit=key[1], last_good=key[2], pr=pr["number"] if pr else None)
         number = _upsert_issue(call, github, issues if known else None, block, pr, head, run_url, record, current)
-        record["handed"].append({"ids": block["ids"], "pr": block.get("pr"), "issue": number})
-        # The author hears when the tracking issue opens or gains tests, not on every run it stays
-        # red; without a tracking issue (the API failed) the hand-over still reaches the author.
-        if pr and (number is None or number in record["created"] + record["updated"]):
-            login = (pr.get("user") or {}).get("login", "")
-            text = ((f"@{login} " if login else "") + f"the post-merge check found tests on `ouroboros` that fail on "
-                    f"{NAMES[system]} since this pull request was merged:\n\n"
-                    + "\n".join(f"- {_named(n)}" for n in block["ids"])
-                    + f"\n\nFirst bad commit: `{block['culprit']}` (this merge); last good commit: "
-                    f"`{block['last_good']}`. Checked at `{head}`: {run_url}\n\n{_FORWARD}{_size_hint(block)}"
-                    + (f" Tracking issue: #{number}." if number else ""))
+        recorded = _record_handoff(record, issues, block, number)
+        if pr and not recorded:
+            opening = ("The post-merge check found tests on `ouroboros` that fail on "
+                       f"{SYSTEMS[system]} since this pull request was merged:\n\n")
+            closing = (f"\n\nFirst bad commit: `{block['culprit']}` (this merge); last good commit: "
+                       f"`{block['last_good']}`. Checked at `{head}`: {run_url}\n\n{_FORWARD}{_size_hint(block)}"
+                       + (f" Issue #{number} was not confirmed to record this." if number
+                          else " GitHub did not confirm a tracking issue for this."))
+            rows = [f"- {_named(n)}" for n in block["ids"]]
+            # A red too long for an issue is too long for one comment as well: name the tests that fit and count the rest.
+            fit = sum(size <= _COMMENT_LIMIT - len(opening) - len(closing)
+                      for size in accumulate(len(row) + 1 for row in rows))
+            if fit < len(rows):
+                rows[fit:] = [f"- and {len(rows) - fit} more, listed in the run below"]
+            text = opening + "\n".join(rows) + closing
             if call(f"comment on #{pr['number']}", github.post, f"issues/{pr['number']}/comments", {"body": text})[0]:
                 record["comments"].append(pr["number"])
     node_flaky = any(row["id"] == NODE_LANE for row in classification.get("flaky", []))
@@ -606,25 +564,15 @@ def _close_green(call, github, issues, failed, node_green, head, run_url, rechec
         if nodeid.startswith(SIZE_PREFIX):  # a growth inside a later base is invisible to that check, and a
             # missing size test proves nothing: only a pass against the base the issue measures takes it off
             return "passed" if (size_status.get(size_base(block)) or {}).get(nodeid) == "passed" else None
-        return _retirement(status.get(nodeid), xfail=system_of(block) in SYSTEMS and nodeid not in retry_passed)
+        return _retirement(status.get(nodeid), xfail=nodeid not in retry_passed)
 
     for issue in issues:
         block, number = issue["block"], issue["number"]
         gone = {nodeid: answer for nodeid in block["ids"] if (answer := retirement(block, nodeid))}
-        system = NAMES[system_of(block)]
-        if gone and system_of(block) == "browser" and _reread(call, github, number) != block:
-            record["warnings"].append(f"issue #{number} changed since it was read (or did not read again): "
-                                      "the next run settles it")
-            continue
         if not gone:
             continue
-        rest = _keep(block, [nodeid for nodeid in block["ids"] if nodeid not in gone])
-        if system_of(block) == "browser" and not rest["ids"]:
-            # The browser reader takes exact IDs from the closed issue's block, not from Markdown.
-            texts = [f"Green at `{head}` on {system}: every test this issue tracks passes on `ouroboros` or no longer "
-                     f"exists ({run_url}). Closing."]
-        else:
-            texts = _retired_comments(gone, head=head, run_url=run_url, system=system, left=len(rest["ids"]))
+        rest = {**block, "ids": [nodeid for nodeid in block["ids"] if nodeid not in gone]}
+        texts = _retired_comments(gone, head=head, run_url=run_url, system=SYSTEMS[system_of(block)], left=len(rest["ids"]))
         if not all(call(f"comment on #{number}", github.post, f"issues/{number}/comments", {"body": text})[0]
                    for text in texts):
             continue
@@ -633,7 +581,7 @@ def _close_green(call, github, issues, failed, node_green, head, run_url, rechec
                     {"state": "closed", "state_reason": "completed"})[0]:
                 record["closed"].append(number)
         elif call(f"narrow #{number}", github.patch, f"issues/{number}", {"body": issue_body(
-                rest, head=head, run_url=run_url, author=issue.get("author", ""), seen="Still not passing")})[0]:
+                rest, head=head, run_url=run_url, seen="Still not passing")})[0]:
             issue["block"] = rest
             record["narrowed"].append({"issue": number, "ids": list(gone)})
     return status
@@ -641,7 +589,7 @@ def _close_green(call, github, issues, failed, node_green, head, run_url, rechec
 
 def _retired_comments(status, *, head: str, run_url: str, system: str, left: int) -> list[str]:
     """The comments that name the ids leaving an issue, each within GitHub's comment limit."""
-    title = "Settled" if "xfailed" in status.values() else "Green"  # browser history reads "Green at"
+    title = "Settled" if "xfailed" in status.values() else "Green"
     opening = f"{title} at `{head}` on {system} ({run_url}): taking these off the unexpected-failure list:\n\n"
     closing = f"\n\nStill tracked here: {left}."
     reasons = {"passed": "passed", "absent": "no longer found", "xfailed": "XFAIL (ran and failed as expected)"}
@@ -662,48 +610,30 @@ def _tracks(issue, block) -> bool:
 def _upsert_issue(call, github, issues, block, pr, head, run_url, record, current) -> int | None:
     if issues is None:
         return None  # the open issues are unknown: a new one could duplicate one of them
-    author = ((pr or {}).get("user") or {}).get("login", "")
-    # A browser red from a stale run never joins an issue that records a newer observation: it gets its own, under
-    # its own head, for the current head's recheck to settle. A leg's red is still refused and stays owed.
     existing = next((issue for issue in issues if issue["number"] not in record["closed"]
-                     and issue_key(issue["block"]) == issue_key(block) and _joins(issue["block"], block)
-                     and (system_of(block) != "browser" or current(issue))), None)
+                     and issue_key(issue["block"]) == issue_key(block) and _joins(issue["block"], block)), None)
     if existing is None:
         ok, issue = call("create an issue", github.post, "issues", {
             "title": issue_title(block, pr), "labels": [LABEL],
-            "body": issue_body(block, head=head, run_url=run_url, author=author)})
+            "body": issue_body(block, head=head, run_url=run_url)})
         if not (ok and isinstance(issue, dict) and issue.get("number")):
             return None
         record["created"].append(issue["number"])
         if _tracks(issue, block):
-            issues.append({"number": issue["number"], "block": block, "author": author, "observed": head})
+            issues.append({"number": issue["number"], "block": block, "observed": head})
         else:
             record["warnings"].append(f"issue #{issue['number']} did not confirm the open {LABEL} hand-over")
         return issue["number"]
     number, known = existing["number"], set(existing["block"]["ids"])
-    if system_of(block) == "browser" and set(block["ids"]) - known:
-        # The browser check's writers are serialized, yet another may have written since this run listed the
-        # issues: merge against the issue as it is now, never an earlier read.
-        fresh = _reread(call, github, number)
-        if fresh is None or issue_key(fresh) != issue_key(block):
-            record["warnings"].append(f"issue #{number} did not read again before its update; its record was kept")
-            return None
-        existing["block"], known = fresh, set(fresh["ids"])
     if added := sorted(set(block["ids"]) - known):
         if not current(existing):
             record["warnings"].append(f"issue #{number} has no observation at or before this head; its record was kept")
             return None
         # What the issue recorded stays; a field its block predates (an issue opened before the
         # legs has no `base`) comes from this run, or a size id added to it could never be measured.
-        merged = {**block, **existing["block"]}
-        for field in PER_ID:  # per test: what the issue recorded stays, an added test brings its own
-            mine, theirs = (value if isinstance(value, dict) else {} for value in (block.get(field),
-                                                                                   existing["block"].get(field)))
-            if mine or theirs:
-                merged[field] = {**mine, **theirs}
-        merged = _keep(merged, sorted(known | set(added)))
-        ok, updated = call(f"update #{number}", github.patch, f"issues/{number}", {"body": issue_body(
-            merged, head=head, run_url=run_url, author=author or existing.get("author", ""))})
+        merged = {**block, **existing["block"], "ids": sorted(known | set(added))}
+        ok, updated = call(f"update #{number}", github.patch, f"issues/{number}",
+                           {"body": issue_body(merged, head=head, run_url=run_url)})
         if ok and _tracks(updated, merged):
             existing.update(block=merged, observed=head)
             record["updated"].append(number)
@@ -715,12 +645,14 @@ def _upsert_issue(call, github, issues, block, pr, head, run_url, record, curren
     return number
 
 
-def _reread(call, github, number: int) -> dict | None:
-    """The machine block of open issue `number` as GitHub holds it now, or None."""
-    ok, item = call(f"read #{number} again", github.get, f"issues/{number}")
-    if not ok or not isinstance(item, dict) or item.get("state") != "open":
-        return None
-    return parse_machine_block(item.get("body") or "")
+def _record_handoff(record, issues, block, number) -> bool:
+    """Name the selected issue only for tests it is confirmed to carry. Another issue may still carry the rest."""
+    confirmed = next((set(issue["block"]["ids"]) for issue in issues if issue["number"] == number), set())
+    ids = set(block["ids"])
+    for nodes, issue in ((ids & confirmed, number), (ids - confirmed, None)):
+        if nodes:
+            record["handed"].append({"ids": sorted(nodes), "pr": block.get("pr"), "issue": issue})
+    return ids <= confirmed
 
 
 def _file_prior_reds(call, github, issues, record, *, system, ancestor, latest, keys) -> None:
@@ -744,7 +676,7 @@ def _file_prior_reds(call, github, issues, record, *, system, ancestor, latest, 
                                _observation_link(repo, head, run, attempt), record,
                                lambda issue, at=head: issue.get("observed") == at
                                or bool(issue.get("observed") and ancestor and ancestor(issue["observed"], at)))
-        record["handed"].append({"ids": block["ids"], "pr": None, "issue": number})
+        _record_handoff(record, issues, block, number)
 
 
 def _awaiting_records(rows, outstanding, unfiled, head, origin, base) -> list:

@@ -340,6 +340,63 @@ def _denied_sibling():
                        "unverified": [{"pid": pid, "birth": birth, "reason": UNVERIFIED_DENIED}]}
 
 
+@pytest.mark.parametrize("returned", ["before the move's proof", "at the guard"])
+def test_what_comes_to_stand_at_a_gone_relatives_address_keeps_the_drive(tmp_path, returned):
+    """A relative whose drive left is asked one thing: whether something stands at its recorded address. A folder that
+    stands there again with a launch still open is read by the move's own proof when it came after the pass's selection,
+    and moves that proof when it came later. With nothing there the drive goes."""
+    from ouroboros import process_scope
+
+    root = tmp_path / "data"
+    drive, sibling, _other = _family(root)
+    away = sibling.rename(tmp_path / "away")
+    process_scope.task_scope_marker(away, "sibling")
+    use = drive_use.DriveUse(root, not_live, before_publish=True)
+    assert not use.observe(drive, [TASK]).reason
+
+    @contextmanager
+    def guard():
+        if away.exists():
+            away.rename(sibling)
+        yield True
+
+    if returned != "at the guard":
+        away.rename(sibling)
+    held = task_custody.settle_child_drive(root, TASK, drive, live=not_live, use=use, guard=guard)
+    assert (held["status"], held["reason"]) == ("retained", drive_use.PROCESS_PENDING) and drive.is_dir()
+    sibling.rename(tmp_path / "gone")
+    assert _settle(root, drive)["status"] == "removed"
+
+
+def test_a_relatives_address_is_followed_before_it_counts_as_gone(tmp_path):
+    """An address whose way in broke still names the folder it stood for, and a launch recorded there holds the family's
+    drives. One outside the installation's own layouts names no relative's drive, whatever stands or comes to stand there."""
+    from ouroboros import process_scope
+
+    root, outside = tmp_path / "data", tmp_path / "former"
+    drive, sibling, _other = _family(root)
+    process_scope.task_scope_marker(sibling, "sibling")
+    broken = root / "task_drives" / "gone" / ".." / "sibling"
+
+    def settled(address, guard=None):
+        write_task_result(root, "sibling", "completed", child_drive_root=str(address))
+        outcome = task_custody.settle_child_drive(root, TASK, drive, live=not_live, guard=guard)
+        return outcome["status"], outcome["reason"]
+
+    @contextmanager
+    def comes_to_stand():
+        outside.mkdir()
+        yield True
+
+    assert settled(broken) == ("retained", drive_use.PROCESS_PENDING)
+    outside.write_text("a file where a data root was", encoding="utf-8")
+    use = drive_use.DriveUse(root, not_live, before_publish=True)
+    write_task_result(root, "sibling", "completed", child_drive_root=str(outside / "task_drives" / "sibling"))
+    assert not use.observe(drive, [TASK]).reason
+    outside.unlink()
+    assert settled(outside, comes_to_stand) == ("removed", "")
+
+
 def test_a_sibling_marker_then_its_local_denied_birth_hold_only_known_execution_addresses(tmp_path, monkeypatch):
     from ouroboros import process_scope
 

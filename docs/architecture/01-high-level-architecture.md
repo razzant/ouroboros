@@ -36,6 +36,8 @@ Directory delegated sessions submit `execution.workspaceKind=directory` on `agen
 
 Host sign-in startup is an owner opt-in (Host computer, §3) whose only authority is the OS registration (`desktop_autostart.py`: Windows HKCU `Run`; macOS LaunchAgent with `--launch-intent automatic` and no `KeepAlive`; Linux systemd unit for deb/rpm, XDG autostart for AppImage/tar; only packaged launchers exporting a new enough `OUROBOROS_APP_VERSION`; states `unavailable`, `off`, `on`, `other_copy`, `disabled_by_os`; Panic and saved-pause keep authority; `context.py` records `runtime_env.autostart` and `keep_running_after_close`). `OUROBOROS_DESKTOP_KEEP_RUNNING` is offered when `OUROBOROS_DESKTOP_BACKGROUND=1` (Windows/macOS); both on gives a hidden sign-in start with an indicator (§9).
 
+The computer is asked not to idle-sleep while there is unfinished work (`stay_awake.py`: a macOS power assertion, a Windows power request, `gnome-session-inhibit` in a GNOME session; no other Linux desktop, server or container). It is one named request per process, no setting: the screen goes dark, a closed lid or Sleep still sleeps, and Windows ends it on battery on Modern Standby laptops. It ends with its process and at most 600 s after its last renewal. The server's `stay_awake` duty decides (§5); the launcher holds one through each restart, whose old server took its own with it. `runtime_env.unattended` tells the mind what work left alone meets here.
+
 `launcher.py` owns PID lock, bootstrap, server, presentation, restart and cleanup outside the managed repo; `server.py` is the self-editable inner runtime (readiness wait has no clock, §2). Opt-in systemd passes `--launch-intent automatic` so Panic survives, with no restart policy: the launcher owns restarts and the crash fuse ([packaging/systemd/README.md](../../packaging/systemd/README.md)). Spawn custody: POSIX starts a new session/group; Windows creates the server suspended in a kill-on-close Job and refuses without Job custody (only the shared daemon requests breakaway). `data/state/server_process.json` pins birth/command identity: signals re-prove identity, an unmeasurable or unconfirmed predecessor keeps its record and blocks the next generation, and forced cleanup/`kill_worker_tree` spare the daemon subtree (§9).
 
 Every server entry (`server.main`, imported app lifespan) holds `<data>/state/server.lock` for life (`server_entrypoint.admit_data_root`), enforcing one server per data root regardless of repo, PID file or port (records and bindings stay evidence; pre-lock servers go undetected). Under the PID lock, each generation first runs `launcher_server_reaper.py` to reap this install's launcher-started strays on `/proc` hosts only (elsewhere it names the same-install candidates it cannot prove, kills none and stays silent when there are none; Windows does not sweep), never on panic or close.
@@ -135,7 +137,7 @@ Default root (overrides: §7). This tree orients; `docs/PERSISTENCE.md` register
 │   │   ├── workspace_executor_processes/
 │   │   ├── headless_tasks/<task_id>/data ← forked/empty child drives
 │   │   ├── custody_staging/ ← unserved settlement copies
-│   │   ├── custody_trash/ ← settled drives, released files
+│   │   ├── custody_trash/ ← settled drives, released files, older skill copies
 │   │   ├── betterleaks/ ← explicit installer
 │   │   ├── cx/ ← Claudexor: immutable `<version>-<sha12>/`, retained `node/<version>-<platform>.g-*`, install.lock
 │   │   ├── skill_grant_receipts.json ← (§13)

@@ -24,7 +24,7 @@ from ouroboros import budget_pause, loop, loop_transport, route_choice
 from ouroboros.artifacts import read_actor_source_bytes
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
 from ouroboros.model_wait import ModelWaitInterrupted
-from tests._native_model_testing import _loop_tools
+from tests._native_model_testing import _loop_tools, result
 from tests._native_model_testing import A, B, C, SIBLING, THIRD, _BAD, _DENIED, _QUOTA, _WORDS, _says, _sibling_main, live_wait as live_wait, main_call as main_call, setup as setup  # noqa: F401 -- the shared scripted engine and its fixtures
 
 REFUSAL_NO_RESEND = "same_route_refusal_no_resend"
@@ -34,7 +34,8 @@ class CardOpen(BaseException):
     """The test's own stop at the moment the owner would press Pause on the open wait card."""
 
 
-def test_a_cold_pause_restore_of_a_denial_round_never_resends_the_declined_model(main_call, monkeypatch):
+@pytest.mark.parametrize("retry_after", [False, True], ids=["ordinary-refusal", "pending-provider-delay"])
+def test_a_cold_pause_restore_of_a_denial_round_never_resends_the_declined_model(main_call, monkeypatch, retry_after):
     ctx, gateway, owner, events, _decide, _observations = main_call
     tools = _sibling_main(monkeypatch, ctx, owner, [SIBLING, THIRD], accounts=("account-b", "account-c"))
     inner = tools._ctx
@@ -42,11 +43,19 @@ def test_a_cold_pause_restore_of_a_denial_round_never_resends_the_declined_model
     inner.task_id = task_id
     inner.budget_drive_root = inner.drive_root
 
-    steps = {A: [_BAD, _BAD, _says("never")], B: [_QUOTA, _says("again")], C: [_DENIED, _says("third")]}
+    first = _BAD
+    if retry_after:
+        busy = result(outcome="failed", problem={"code": "provider_failed", "message": "Provider asked to wait.",
+            "retryable": True, "context": {"httpStatus": 503, "failure": {"cause": "overload", "retryAfterMs": 120_000,
+                                                                       "otherCleanAccountsAvailable": False}}})
+        first = (dict(busy, message=None, usage=None, cost=None), "response_received")
+    steps = {A: [first, _BAD, _says("never")], B: [_QUOTA, _says("again")], C: [_DENIED, _says("third")]}
     waits, sent, create = [], [], gateway.create_model_operation
+    probes = []
 
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda seconds, _wake: waits.append(seconds) or False)
-    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_k: {"kind": "upstream_http", "status_code": 200})
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_k: probes.append(1) or {
+        "kind": "upstream_http", "status_code": 200})
     monkeypatch.setattr("ouroboros.loop_llm_call._sleep_within_deadline", lambda *_a, **_k: True)
     monkeypatch.setattr(ctx.llm, "claudexor_model_catalog",
                         lambda source, account=None, *, requested_model="", **_k: {"source": source, "models": [{"id": requested_model}]})
@@ -128,6 +137,11 @@ def test_a_cold_pause_restore_of_a_denial_round_never_resends_the_declined_model
     saved = json.loads(read_actor_source_bytes(root, task_id, paused["source_ref"]))
     assert "execution_status" not in saved["usage"] and "reason_code" not in saved["usage"]  # the cold park's filter
     assert saved["usage"]["llm_call_refs"] == live["llm_call_refs"]  # the round's denial travels with the source
+    if retry_after:
+        import time
+
+        busy, = [row for row in saved["usage"]["llm_call_refs"] if row.get("status_code") == 503]
+        assert busy["failure_code"] == "provider_transient" and busy["retry_after_until_ts"] > time.time()
 
     # While the work is paused the owner removes B from Settings; a fresh worker then takes the granted Resume.
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", THIRD)
@@ -148,15 +162,16 @@ def test_a_cold_pause_restore_of_a_denial_round_never_resends_the_declined_model
     after = sent[len(before):]
     assert budget_pause.budget_pause_row(root, task_id)["state"] == budget_pause.STATE_RESUMED
     assert usage["budget_pause_resume"]["grant_id"] == "owner-resume-1"  # the same round, resumed cold
-    # (c) After the restore nothing is sent to the declined model, on any account, and no wait is opened; A, which
-    # merely refused, is asked once more and refuses again.
-    assert [model for model, _account in after] == [A] and waits == [], (before, after, waits)
+    # A may be asked once more after an ordinary refusal. With a pending server minimum the round must not ask A
+    # early or reopen an automatic wait after the denial, and C still cannot be asked on any account.
+    assert [model for model, _account in after] == ([] if retry_after else [A]) and waits == [] and probes == [], (before, after, waits, probes)
     # (a) the park dropped both keys; the round's own end after the restore initializes them again.
     assert usage.get("execution_status") == "infra_failed" and usage.get("reason_code"), usage
     # (b) the round ended on its refusals (a refusal no-resend source, no degraded or delivery path), and its notice
     # names the failure.
     source = (trace.get("forced_finalization") or {}).get("source")
-    assert source == REFUSAL_NO_RESEND, source
+    if not retry_after:
+        assert source == REFUSAL_NO_RESEND, source
     notice = usage.get("terminal_provider_notice") or text
     assert _WORDS in notice and C in notice, (notice, text)
     assert usage["terminal_provider_notice"] and text != usage["terminal_provider_notice"]  # the host notice, no summary call

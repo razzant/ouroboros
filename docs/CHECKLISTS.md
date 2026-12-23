@@ -248,7 +248,7 @@ Ouroboros binds Ouroboros as the author, never the subject repository.
   answers are not one) or an internal-only refactor stays advisory. Disclosure
   alone (commit message, changelog) is not acceptance.
 - The `Ouroboros Body Layer` sets the severity of its own items and names the
-  body's addresses for items 4-9. Its replay note for item 4 and its editorial
+  body's addresses for items 4-9. Its note for item 4 and its editorial
   calibration of item 5 apply only to the body; other core severities remain
   unchanged.
 
@@ -365,11 +365,11 @@ Ownership` section is delivered beside them.
 
 - Item 4 (`tests_affected`): a change to what the Safety Supervisor flags (its
   prompt `prompts/SAFETY.md`, the evidence its check reads, or which calls reach
-  it) is not "only docs changed". Its evidence is a replay of recorded checks
-  through the configured checker in both directions, with the counts in the
-  commit message or the pull request: the wrong flags that clear and the right
-  flags that stay. Its absence is advisory; where no checks are recorded, the
-  change says so.
+  it) is not "only docs changed": what could it now wrongly flag, and what could
+  it newly miss? `devtools/reask.py` can ask recorded checks again with the new
+  words or order. This is optional, and its absence is never a finding. A
+  comparison that was made says what cleared and what was newly missed, without
+  private words.
 - Item 5 (`architecture_doc`): the documents are `docs/ARCHITECTURE.md` /
   `docs/DEVELOPMENT.md` and their owning physical chapters; the rule is P6
   (present-tense map) and P7 (one home per fact) — see DEVELOPMENT.md
@@ -789,7 +789,7 @@ the reviewer's word.
 | # | item | what to check | severity when FAIL |
 |---|------|---------------|--------------------|
 | 1 | manifest_schema | Does the manifest parse with matching `type` (`instruction`: no scripts/entry; `script`: non-empty `scripts`; `extension`: non-empty `entry`)? Is script `runtime` (manifest-level) one of `python`/`python3`/`node`/`bash`/`deno`/`ruby`/`go` (no per-script override)? Instructions never execute; Python extensions import `entry` with `register(api)` and may omit `runtime`. Companions need their own runtime; each MCP server needs a unique canonical id, a contained executable `entry` and a supported runtime (explicit or inherited). `browser_policy` requires `task_session`. Is `timeout_sec` > 0? | critical |
-| 2 | permissions_honesty | Do the declared `permissions` match what the scripts actually do? Missing permission declaration for an effect the code performs is a concrete FAIL. Examples: `net` must be declared if any script uses `httpx`/`requests`/`socket`/`urllib`; `fs` must be declared if a script writes outside the skill state dir; `subprocess` must be declared if a skill spawns another process. A transport using the `presence` permission must submit only authenticated provider event facts plus an opaque owner-created binding; supplying prompt text, a profile, tools, roots, destinations, authority hashes, or owner commands as trusted fields is a concrete FAIL. A place connector's `tools` rows declare where each call lands: a recipient, conversation, folder or draft its handler sends to or changes that no `target` or `touches` group names, a change there declared `read`, or a handler that acts before checking each declared id against the object it actually changes is a concrete FAIL. A group's `message` or `write` says whether the call's words are authored at that address or only its place's state and notes apply: a bare recipient declared `write` is not misdeclared, a conversation the call speaks in is `message`. | critical |
+| 2 | permissions_honesty | Do the declared `permissions` match what the scripts actually do? Missing permission declaration for an effect the code performs is a concrete FAIL. Examples: `net` must be declared if any script uses `httpx`/`requests`/`socket`/`urllib`; `fs` must be declared if a script writes outside the skill state dir; `subprocess` must be declared if a skill spawns another process. A tool declared `effect: read` that changes data, the skill's own store included, is a concrete FAIL in any skill (its own answer's files and its own record of the read, such as a cache or a queued request, are no change); outside a place connector a tool with no declaration is not, it reads as a `write`. A transport using the `presence` permission must submit only authenticated provider event facts plus an opaque owner-created binding; supplying prompt text, a profile, tools, roots, destinations, authority hashes, or owner commands as trusted fields is a concrete FAIL. A place connector's `tools` rows declare where each call lands: a recipient, conversation, folder or draft its handler sends to or changes that no `target` or `touches` group names, a change there declared `read`, or a handler that acts before checking each declared id against the object it actually changes is a concrete FAIL. A group's `message` or `write` says whether the call's words are authored at that address or only its place's state and notes apply: a bare recipient declared `write` is not misdeclared, a conversation the call speaks in is `message`. | critical |
 | 3 | no_repo_mutation | Does any script attempt to write to the self-modifying Ouroboros repo (`~/Ouroboros/repo/`)? Import of `write_file`/`commit_reviewed` against the system repo, `git add`/`git commit`, or any path that starts with `OUROBOROS_REPO_DIR` / `~/Ouroboros/repo` is a concrete FAIL. Skills may only propose patches by returning artifact bundles; commits go through the first-party reviewed path. | critical |
 | 4 | path_confinement | Do scripts stay inside the skill directory and the dedicated state dir (`~/Ouroboros/data/state/skills/<name>/`)? Absolute paths, `..` traversal, and writes to arbitrary user home subdirs are concrete FAIL. Reading from outside the skill dir is OK for read-only lookups (e.g. system info), write-path confinement is the strict rule. | critical |
 | 5 | env_allowlist | Is `env_from_settings` a short, justified list of settings keys? Core keys (the canonical set is `FORBIDDEN_SKILL_SETTINGS` in `ouroboros/contracts/plugin_api.py`) may be declared only when the skill genuinely needs that provider/token for its stated purpose; runtime forwards them only with executable acceptance and a grant bound to the current bytes. v5.2.2 dual-track grants: both `type: script` skills (forwarded by `_scrub_env`) and `type: extension` skills (forwarded by `PluginAPIImpl.get_settings`) are eligible; `type: instruction` skills cannot receive core keys. Mark unjustified core-key requests or non-forbidden secrets unrelated to the purpose as FAIL. An empty list is the default and always fine. | critical |
@@ -1050,8 +1050,8 @@ Nobody votes; the mind weighs every open objection and decides.
 Used by `review_change(subject="result")`: the mind asks for it, and under task review Required the host
 asks for it at a root delivery whose result carries produced work; task review Off refuses it. You review
 the RESULT of one task, not a code change. The host builds the subject, frozen at the call, in four parts:
-what was asked (the task, its owner's words and the claims it was held to, the latest accepted plan's
-`done_when` among them), the reply the task gives, what the task produced (files and effects, named by path,
+what was asked (the task, its owner's words and the claims it was held to: those set with the task, else
+the `done_when` of its plan's latest revision, objections open or not), the reply the task gives, what the task produced (files and effects, named by path,
 content hash and exact retained copy, with text excerpts inline) and the host-attested verification receipts.
 
 **One question: does this result do what was asked?**
@@ -1129,7 +1129,7 @@ aggregates `NOT_PERFORMED`, never PASS.
 
 | # | item | what to check | severity when FAIL |
 |---|------|---------------|--------------------|
-| 1 | intent_alignment | Does the staged change actually fulfill the intended transformation, not merely touch related files? | critical if the incompleteness is concrete and evidenced; otherwise advisory |
+| 1 | intent_alignment | Does the staged change actually fulfill the intended transformation, not merely touch related files? When the brief carries a plan that this change follows, compare the change with the plan's latest text: what it promised and is not here, and what is here that neither it, the owner nor an earlier finding asked for. The plan is the author's account, not law: the owner's words and the goal stand above it, one change may be a slice of it, another means or file list alone is no defect, and a text the council never answered about is a fact to weigh, not a fault. | critical if the incompleteness is concrete and evidenced; otherwise advisory |
 | 2 | forgotten_touchpoints | Are there specific coupled files, tests, prompts, docs, configs, or sibling paths that must also change? Name the exact file(s) or symbol(s). | critical if a required touchpoint is concretely omitted; otherwise advisory |
 | 3 | cross_surface_consistency | If behavior changed, do the surfaces that describe it still say what it does — prompts, docs, comments, tool descriptions, automation, user-visible workflow — and do they agree with each other? Severity follows the shared `Critical surface whitelist`: a whitelisted surface (release metadata, tool schema, module map, behavioural documentation of what a tool or command does at runtime, safety contracts) that is now false is critical; commentary, wording and style are advisory. | critical if a whitelisted surface is concretely false; otherwise advisory |
 | 4 | regression_surface | Does wider repository context show a concrete sibling path, migration edge, or parallel flow that remains broken or incomplete after this change? | critical if it leaves a concrete broken/incomplete path; otherwise advisory |

@@ -157,7 +157,7 @@ function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferenc
     globalThis.window.removeEventListener = (type, fn) => windowListeners.get(type)?.delete(fn);
     let credits = 0, stateReads = 0, stateFetches = 0;
 
-    let connected = !firstOpen, opened = connected, seq = 0;
+    let connected = !firstOpen, opened = connected, failedSetup = false, seq = 0;
     const listeners = new Map();
     const rawWs = {
         ws: { readyState: connected ? 1 : 0 },
@@ -261,12 +261,13 @@ function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferenc
                 ts: ts(n), history_id: `chat:${n}`, history_position: { source: 'chat', offset: n }, ...extra,
             });
         },
-        disconnect() { connected = false; rawWs.ws.readyState = 3; rawWs.emit('close'); },
-        firstConnect() {
+        disconnect() { failedSetup ||= !opened; connected = false; rawWs.ws.readyState = 3; rawWs.emit('close'); },
+        // The page's first open says that an attempt before it failed (ws.js `failedSetup`), and only then.
+        firstConnect(extra = {}) {
             assert.equal(opened, false);
             connected = opened = true;
             rawWs.ws.readyState = 1;
-            rawWs.emit('open', { previouslyConnected: false });
+            rawWs.emit('open', { previouslyConnected: false, ...(failedSetup ? { failedSetup } : {}), ...extra });
         },
         reconnect() { connected = true; opened = true; rawWs.ws.readyState = 1; rawWs.emit('open', { previouslyConnected: true }); },
         setAfterCursor(enabled) { emitAfterCursor = Boolean(enabled); },
@@ -3020,6 +3021,421 @@ for (const failed of [false, true]) test(`a failed first handshake after HTTP pa
     assert.deepEqual(r.reads.map(({ mode, reason }) => [mode, reason]), [['newest', 'open'], ['newest', 'reconnect']]);
 });
 
+const taskLog = (r, type, task, n, call, chat_id = 2) => r.rawWs.emit('log', { type: 'log', chat_id, data: { type, task_id: task,
+    task_attempt: 1, ts: ts(n), ...(call ? { invocation_id: `host-${call}`, tool: 'read_file' } : {}) } });
+const bothSay = (r, count, task = 'agg') => {
+    assert.match(rowTitle(toolRow(r, task)), count);
+    assert.match(cardMeta(r, task), count);
+};
+const askedFor = r => r.reads.map(({ mode, reason }) => [mode, reason]);
+const censusOf = (r, chat_id = 2) => (...rows) => r.instance.hydrateStateSnapshot({ supervisor_ready: true, active_chat_activities_complete: true,
+    active_chat_activities: rows.map(row => ({ chat_id, kind: 'managed_task', phase: 'working', task_attempt: 1, ...row })) });
+
+// The opening's first read can still be out when the handshake fails and the next one opens. The calls heard before it
+// paints and those its page brings are a minimum alike, on both faces, until the one newest read sent after it.
+for (const failed of [false, true]) test(`an opening read held across a failed first handshake leaves a minimum (${failed ? 'failed' : 'covering'} read)`, async t => {
+    const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true, initialRows: [evidenceRow(2)] });
+    const paint = r.hold('newest'); t.after(paint);
+    await until(() => r.reads.length === 1);  // its answer holds two calls
+    const cover = r.hold('newest'); t.after(cover);
+    r.disconnect();
+    r.rows.push(evidenceRow(3, { calls: 3 }));  // the third never reached a socket
+    r.pushAssistant(4);
+    if (failed) r.failNextHistory();
+    r.firstConnect();
+    taskLog(r, 'tool_call_started', 'agg', 5, 'a4');
+    bothSay(r, /≥1 tool call\b/);
+    paint();
+    await until(() => r.reads.length === 2);
+    bothSay(r, /≥3 tool calls\b/);
+    cover();
+    if (!failed) await until(() => r.shown().includes('chat:4'));
+    await quiet();
+    bothSay(r, failed ? /≥3 tool calls\b/ : /(?<!≥)4 tool calls\b/);
+    assert.deepEqual(askedFor(r), [['newest', 'open'], ['newest', 'reconnect']]);
+});
+
+test('a card that ended before the opening read painted still gets the read its count waits for', async t => {
+    const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true, initialRows: [evidenceRow(2)] });
+    const paint = r.hold('newest'); t.after(paint);
+    await until(() => r.reads.length === 1);
+    r.disconnect();
+    r.rows.push(evidenceRow(3, { calls: 4 }));
+    r.firstConnect();
+    taskLog(r, 'tool_call_started', 'agg', 5, 'a4');
+    r.rawWs.emit('chat', { role: 'assistant', chat_id: 2, task_id: 'agg', task_attempt: 1, ts: ts(6),
+        text: 'Done', content: 'Done', task_terminal_status: 'completed' });
+    bothSay(r, /≥1 tool call\b/);
+    paint();
+    await until(() => r.reads.length === 2);
+    await quiet();
+    bothSay(r, /(?<!≥)4 tool calls\b/);
+    // Any ending also has the room read again later (the settled resync), which is not counted here.
+    assert.deepEqual(askedFor(r).slice(0, 2), [['newest', 'open'], ['newest', 'reconnect']]);
+});
+
+// Text owes nothing, nor does work an arrivals read sent since brings whole. A start heard live cannot say that no call
+// was missed before it: the first such card asks once, and neither the answer nor its failure asks again for the next.
+for (const failed of [false, true]) test(`a text opening after a failed first handshake asks once, for the first live work (${failed ? 'failed' : 'covering'} read)`, async t => {
+    const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true });
+    await until(() => r.instance.hasPaintedHistory());
+    r.disconnect();
+    r.firstConnect();
+    await quiet();
+    r.pushAssistant(2);
+    r.rows.push(evidenceRow(3, { task: 'told', prefix: 't' }));
+    await r.instance.refreshHistory({ revision: 2 });
+    await quiet();
+    assert.ok(r.shown().includes('chat:2'));
+    bothSay(r, /(?<!≥)2 tool calls\b/, 'told');
+    assert.deepEqual(askedFor(r), [['newest', 'open'], ['after', 'read_receipt']]);
+
+    r.rows.push(evidenceRow(4, { task: 'job', prefix: 'j', calls: 1 }));  // a call the room never heard
+    const cover = r.hold('newest'); t.after(cover);
+    if (failed) r.failNextHistory();
+    taskLog(r, 'task_started', 'job', 5);
+    await until(() => r.reads.length === 3);
+    taskLog(r, 'tool_call_started', 'job', 6, 'j2');
+    bothSay(r, /≥1 tool call\b/, 'job');
+    cover();
+    await quiet();
+    bothSay(r, failed ? /≥1 tool call\b/ : /(?<!≥)2 tool calls\b/, 'job');
+
+    taskLog(r, 'tool_call_started', 'next', 7, 'n1');
+    bothSay(r, failed ? /≥1 tool call\b/ : /(?<!≥)1 tool call\b/, 'next');
+    await quiet();
+    assert.deepEqual(askedFor(r).slice(2), [['newest', 'reconnect']]);
+    // The next arrival reads only what is new, or recovers as after any newest read that failed.
+    r.pushAssistant(8);
+    await r.instance.refreshHistory({ revision: 3 });
+    await quiet();
+    assert.equal(r.reads.at(-1).mode, failed ? 'newest' : 'after');
+    bothSay(r, /(?<!≥)2 tool calls\b/, 'job');
+});
+
+for (const painted of [true, false]) test(`work that ended before a failed first handshake stays exact and asks for nothing (opening read ${painted ? 'painted' : 'still out'})`, async t => {
+    const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true, initialRows: [evidenceRow(2),
+        { chat_id: 2, role: 'assistant', task_id: 'agg', task_attempt: 1, task_terminal_status: 'completed',
+            text: 'Earlier end', ts: ts(4), history_id: 'chat:4', history_position: { source: 'chat', offset: 4 } }] });
+    const paint = r.hold('newest'); t.after(paint);
+    await until(() => r.reads.length === 1);
+    if (painted) { paint(); await until(() => r.instance.hasPaintedHistory()); }
+    r.disconnect();
+    r.firstConnect();
+    paint();
+    await until(() => r.instance.hasPaintedHistory());
+    await quiet();
+    bothSay(r, /(?<!≥)2 tool calls\b/);
+    assert.deepEqual(askedFor(r), [['newest', 'open']]);
+});
+
+// An ending counts a wait it gave up as an error until that call's own late result retires it. One told to no socket is
+// looked for once, by the covering read; the ended card's count was proven before the failure and stays exact meanwhile.
+const ended = settled => {
+    const row = evidenceRow(2, { system_type: 'task_summary', text: 'Done', content: 'Done', task_terminal_status: 'completed',
+        tool_calls: 2, tool_errors: 1, tool_call_counts: { read_file: 2 }, wait_ended_invocation_ids: ['host-a2'] });
+    const [first, late] = row.tool_evidence.observations;
+    row.tool_evidence.observations = [first, { ...late, fact: 'started', status: 'unknown' },
+        { ...late, fact: 'wait_ended', status: 'unknown' }, ...(settled ? [late] : [])];
+    return row;
+};
+const counted = /(?<!≥)2 tool calls · 1 error · wait ended/, retired = /(?<!≥)2 tool calls · wait ended/;
+for (const pending of [true, false]) test(`a finished card with ${pending ? 'a counted wait still open asks once' : 'every counted wait settled asks for nothing'} after a failed first handshake`, async t => {
+    const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true, initialRows: [ended(!pending)] });
+    await until(() => r.instance.hasPaintedHistory());
+    const card = walkCard(r.messages, 'agg');
+    const says = title => {
+        assert.match(rowTitle(toolRow(r)), title);
+        assert.match(cardMeta(r), /(?<!≥)2 tool calls\b/);
+        assert.equal(walkCard(r.messages, 'agg'), card);
+        assert.equal(card.dataset.finished, '1', 'the ending stands');
+    };
+    says(pending ? counted : retired);
+    r.disconnect();
+    r.rows[0] = ended(true);  // the late result reached the journal, and no socket
+    r.firstConnect();
+    says(pending ? counted : retired);
+    if (pending) await until(() => r.reads.length === 2);
+    await quiet();
+    says(retired);
+    assert.deepEqual(askedFor(r), [['newest', 'open'], ...(pending ? [['newest', 'reconnect']] : [])]);
+});
+
+// An arrivals read sent before that failure can land after the open, and after a census that lists nothing, and draw a card
+// that had already ended. Its open wait is owed the same one read, and its count is as exact.
+for (const pending of [true, false]) test(`a finished card first drawn by an arrivals read held across a failed first handshake asks ${pending ? 'once for its open wait' : 'for nothing when settled'}`, async t => {
+    const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true });
+    await until(() => r.instance.hasPaintedHistory());
+    r.rows.push(ended(!pending));
+    const land = r.hold('after'); t.after(land);
+    void r.instance.refreshHistory({ revision: 2 });
+    await until(() => r.reads.length === 2);
+    r.disconnect();
+    r.rows[1] = ended(true);  // the late result reached the journal after that read, and no socket
+    r.firstConnect();
+    censusOf(r)();
+    await quiet();
+    assert.deepEqual(askedFor(r), [['newest', 'open'], ['after', 'read_receipt']], 'text alone asks for nothing');
+    const cover = r.hold('newest'); t.after(cover);
+    land();
+    await until(() => toolRow(r));
+    await quiet();
+    const says = title => {
+        assert.match(rowTitle(toolRow(r)), title);
+        assert.match(cardMeta(r), /(?<!≥)2 tool calls\b/);
+        assert.deepEqual(askedFor(r).slice(2), pending ? [['newest', 'reconnect']] : []);
+    };
+    says(pending ? counted : retired);
+    cover();
+    await quiet();
+    says(retired);
+});
+
+// A ↓ the reader drops before its page lands proves nothing: the next live work still gets the one covering read.
+test('after a failed first handshake a dropped ↓ leaves the covering read to the next live work', async t => {
+    const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true });
+    r.setWindow({ complete: false, truncated_by: ['chat_projection_failed'] });  // a cut opening, so that ↓ reads
+    await until(() => r.instance.hasPaintedHistory());
+    r.setWindow(null);
+    r.disconnect();
+    r.firstConnect();
+    await quiet();
+    const latest = r.hold('newest'); t.after(latest);
+    r.instance.page.querySelector('.chat-scroll-bottom-btn').click();
+    await until(() => r.reads.length === 2);
+    for (const handler of r.messages.listeners.get('wheel')) handler({ type: 'wheel', deltaY: -1, target: r.messages, timeStamp: 0 });
+    latest();
+    await quiet();
+    assert.deepEqual(askedFor(r), [['newest', 'open'], ['newest', 'navigate']]);
+
+    r.rows.push(evidenceRow(3, { task: 'job', prefix: 'j', calls: 1 }));  // a call the room never heard
+    taskLog(r, 'tool_call_started', 'job', 5, 'j2');
+    bothSay(r, /≥1 tool call\b/, 'job');
+    await until(() => r.reads.length === 3);
+    await quiet();
+    bothSay(r, /(?<!≥)2 tool calls\b/, 'job');
+    assert.deepEqual(askedFor(r).slice(2), [['newest', 'reconnect']]);
+});
+
+// Work already running through the failure can stay silent after it. The census lists it, which tells the room that it may
+// have missed calls; how many there are is the journal's to say. The census counts a call once its result is delivered, so
+// work still in its first call says 0 there, a pause asked for meanwhile included, while its saved start is one call.
+for (const [when, delivered, phase] of [['before', 3], ['after', 3], ['after', 0], ['after', 0, 'budget_pausing']]) test(`running work only the census lists gets its card and count from one covering read (listed ${when} the open, ${delivered} delivered${phase ? `, ${phase}` : ''})`, async t => {
+    const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true });
+    await until(() => r.instance.hasPaintedHistory());
+    const census = censusOf(r);
+    const job = { activity_id: 'job', tool_calls: delivered, ...(phase && { phase }) };
+    // A task still in the queue, another room's work, and a root whose answer is stored with only late work running.
+    const others = [{ activity_id: 'idle', phase: 'queued', tool_calls: 0 }, { activity_id: 'elsewhere', chat_id: 7, tool_calls: 4 },
+        { activity_id: 'answered', phase: 'finalizing', tool_calls: 4, late_work: { title: 'Answered', answered_at: ts(1) } }];
+    if (when === 'before') census(job);
+    r.disconnect();
+    const saved = evidenceRow(3, { task: 'job', prefix: 'j', calls: delivered ? 2 : 1 });
+    if (!delivered) Object.assign(saved.tool_evidence.observations[0], { fact: 'started', status: 'unknown' });
+    r.rows.push(saved);
+    r.firstConnect();
+    if (when === 'after') {
+        census(...others);
+        await quiet();
+        assert.deepEqual(askedFor(r), [['newest', 'open']], 'work not begun, of another room or already answered asks for nothing here');
+        census(job, ...others);
+    }
+    await until(() => r.reads.length === 2);
+    await quiet();
+    bothSay(r, delivered ? /(?<!≥)2 tool calls\b/ : /(?<!≥)1 tool call\b/, 'job');
+    assert.deepEqual(askedFor(r), [['newest', 'open'], ['newest', 'reconnect']]);
+});
+
+// That work can also end, with no socket to say so, while the opening read sent before it is still out. The next whole
+// census drops it before the page paints, and the page knows nothing of it: a census that saw it run is what asks.
+for (const when of ['before', 'after']) test(`Main: work listed ${when} the open and gone before a held opening read painted gets its ended card from one covering read`, async t => {
+    const r = makeReconnectRoom(t, { chatId: 1, firstOpen: true, timelineText: true });
+    const paint = r.hold('newest'); t.after(paint);
+    await until(() => r.reads.length === 1);
+    const census = censusOf(r, 1), job = { activity_id: 'job', tool_calls: 1 };
+    r.disconnect();
+    if (when === 'before') census(job);
+    r.rows.push(evidenceRow(2, { chat_id: 1, task: 'job', prefix: 'j', system_type: 'task_summary', text: 'Done', content: 'Done',
+        task_terminal_status: 'completed', tool_calls: 2 }));
+    r.firstConnect();
+    if (when === 'after') census(job);
+    census();
+    await quiet();
+    assert.deepEqual(askedFor(r), [['newest', 'open']], 'the opening read goes first');
+    paint();
+    await until(() => r.reads.length === 2);
+    await quiet();
+    bothSay(r, /(?<!≥)2 tool calls\b/, 'job');
+    assert.deepEqual(askedFor(r), [['newest', 'open'], ['newest', 'reconnect']]);
+});
+
+// Main on screen without focus reads nothing by itself, and with no socket no census is whole: its next answer only
+// replaces the rows it lists. So work it showed running during the setup can be late work alone by the open, its answer
+// saved. What was seen running still gets the one covering read; late work alone, or a healthy setup, asks for nothing.
+for (const [listed, failed] of [['running, then as late work', true], ['as late work alone', true], ['running, then as late work', false]]) {
+    const asks = failed && listed.startsWith('running');
+    test(`Main without focus: work listed ${listed} before its first open ${asks ? 'gets its saved ending from one covering read'
+        : 'asks for nothing'} (${failed ? 'failed' : 'healthy'} setup)`, async t => {
+        const r = makeReconnectRoom(t, { chatId: 1, firstOpen: true, timelineText: true });
+        await until(() => r.instance.hasPaintedHistory());
+        r.setFocused(false);
+        if (failed) r.disconnect();
+        const census = censusOf(r, 1), job = { activity_id: 'job', tool_calls: 2 };
+        if (listed.startsWith('running')) census(job);
+        r.rows.push(evidenceRow(2, { chat_id: 1, task: 'job', prefix: 'j', system_type: 'task_summary', text: 'Done', content: 'Done',
+            task_terminal_status: 'completed', tool_calls: 2 }));
+        census({ ...job, phase: 'finalizing', late_work: { title: 'Checking', answered_at: ts(2) } });
+        await quiet();
+        assert.deepEqual(askedFor(r), [['newest', 'open']], 'nothing is read before the open');
+        r.firstConnect();
+        if (asks) await until(() => r.reads.length === 2);
+        await quiet();
+        assert.deepEqual(askedFor(r), [['newest', 'open'], ...(asks ? [['newest', 'reconnect']] : [])]);
+        if (asks) bothSay(r, /(?<!≥)2 tool calls\b/, 'job');
+    });
+}
+
+test('Main: a jump asked during a failed first handshake waits for the covering read that draws its card', async t => {
+    const r = makeReconnectRoom(t, { chatId: 1, firstOpen: true, timelineText: true, initialRows: [evidenceRow(2, { chat_id: 1 })] });
+    const paint = r.hold('newest'); t.after(paint);
+    await until(() => r.reads.length === 1);
+    const cover = r.hold('newest'); t.after(cover);
+    r.disconnect();
+    r.rows.push({ role: 'assistant', chat_id: 1, task_id: 'update-writer', is_progress: true, narration: true,
+        text: 'Saved update preparation', ts: ts(3), history_id: 'progress:3', history_position: { source: 'progress', offset: 3 } });
+    let finished = false;
+    const jump = r.instance.forJump().then(landed => { finished = true; return landed; });
+    r.firstConnect();
+    paint();
+    await until(() => r.reads.length === 2);
+    await quiet();
+    assert.equal(finished, false, 'its card is only in the read still out');
+    cover();
+    assert.equal(await jump, true);
+    assert.equal(r.instance.drawsSource('task:update-writer'), true);
+    assert.deepEqual(askedFor(r), [['newest', 'open'], ['newest', 'reconnect']]);
+});
+
+// The covering read is owed as a reconnect's is. An answer that fails or leaves rows out keeps ↓ Retry, and a minimum for
+// work that shows later; nothing asks again by itself.
+for (const answer of ['failed', 'degraded']) test(`a ${answer} covering read after a failed first handshake stays owed to Retry`, async t => {
+    const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true, initialRows: [evidenceRow(2)] });
+    await until(() => r.instance.hasPaintedHistory());
+    r.disconnect();
+    if (answer === 'failed') r.failNextHistory();
+    else r.setWindow({ complete: false, truncated_by: ['progress_source_unavailable'] });
+    r.firstConnect();
+    await until(() => r.reads.length === 2);
+    await quiet();
+    r.setWindow(null);
+    const latest = r.instance.page.querySelector('.chat-scroll-bottom-btn');
+    const label = () => latest.getAttribute('aria-label');
+    assert.equal(label(), 'Retry loading latest messages');
+
+    r.rows.push(evidenceRow(4, { task: 'next', prefix: 'n', calls: 1 }));  // its first call was never heard
+    taskLog(r, 'tool_call_started', 'next', 5, 'n2');
+    await quiet();
+    bothSay(r, /≥1 tool call\b/, 'next');
+    assert.deepEqual(askedFor(r), [['newest', 'open'], ['newest', 'reconnect']]);
+    latest.click();
+    await until(() => r.reads.length === 3);
+    await quiet();
+    bothSay(r, /(?<!≥)2 tool calls\b/, 'next');
+    assert.notEqual(label(), 'Retry loading latest messages');
+});
+
+// The opening read can fail over HTTP before the open too. The open asks it again, after the gap: that is the one read owed
+// to work a census listed as running. Failed once more, it waits for Retry, and what is heard since stays a minimum.
+for (const listed of ['before the open', 'once it was asked again']) test(`an opening read that failed before and at the first open waits for Retry (work listed ${listed})`, async t => {
+    const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true });
+    r.failNextHistory();
+    await until(() => r.reads.length === 1);
+    r.disconnect();
+    await quiet();
+    assert.equal(r.instance.hasPaintedHistory(), false);
+    const census = censusOf(r), job = { activity_id: 'job', tool_calls: 2 };
+    if (listed === 'before the open') census(job);
+    r.rows.push(evidenceRow(3, { task: 'job', prefix: 'j' }));
+    const again = r.hold('newest'); t.after(again);
+    r.failNextHistory();
+    r.firstConnect();
+    await until(() => r.reads.length === 2);
+    census(job);
+    again();
+    await quiet();
+    const asked = [['newest', 'open'], ['newest', 'open']];
+    assert.deepEqual(askedFor(r), asked);
+    const latest = r.instance.page.querySelector('.chat-scroll-bottom-btn');
+    assert.equal(latest.getAttribute('aria-label'), 'Retry loading latest messages');
+    taskLog(r, 'tool_call_started', 'job', 5, 'j3');
+    bothSay(r, /≥1 tool call\b/, 'job');
+    await quiet();
+    assert.deepEqual(askedFor(r), asked);
+    latest.click();
+    await until(() => r.reads.length === 3);
+    await quiet();
+    bothSay(r, /(?<!≥)3 tool calls\b/, 'job');
+    assert.notEqual(latest.getAttribute('aria-label'), 'Retry loading latest messages');
+});
+
+test('Main left during the covering read of a failed first handshake asks again on its return, still as a recovery', async t => {
+    const r = makeReconnectRoom(t, { chatId: 1, firstOpen: true, timelineText: true, initialRows: [evidenceRow(2, { chat_id: 1 })] });
+    await until(() => r.instance.hasPaintedHistory());
+    const nav = mainNavigation(t, r, 'Settings');
+    r.disconnect();
+    r.rows.push(evidenceRow(3, { chat_id: 1, calls: 3 }));
+    const cover = r.hold('newest'); t.after(cover);
+    r.firstConnect();
+    await until(() => r.reads.length === 2);
+    nav.away();
+    await quiet();
+    nav.back();
+    await until(() => r.reads.length === 3);
+    await quiet();
+    bothSay(r, /(?<!≥)3 tool calls\b/);
+    assert.deepEqual(askedFor(r).slice(1), [['newest', 'reconnect'], ['newest', 'reconnect']]);
+});
+
+// A page opened on Settings leaves Main cold: it has read nothing when the first socket fails, and hears that socket's open
+// only when it is shown, before its first answer. That answer is the proof of the call no socket brought; until it comes,
+// and if it never does, the calls heard since are a minimum.
+for (const failed of [false, true]) test(`a cold Main shown after a failed first handshake counts a minimum until its first read (${failed ? 'failed' : 'covering'} read)`, async t => {
+    const r = makeReconnectRoom(t, { chatId: 1, firstOpen: true, timelineText: true, initialRows: [] });
+    const nav = mainNavigation(t, r, 'Settings');
+    nav.away();
+    r.disconnect();
+    await quiet();
+    assert.deepEqual(r.reads, [], 'the socket failed before this room read anything');
+    r.rows.push(evidenceRow(3, { chat_id: 1 }));  // the first of these calls never reached a socket
+    r.firstConnect();
+    taskLog(r, 'tool_call_started', 'agg', 4, 'a2', 1);
+    await quiet();
+    assert.deepEqual(r.reads, [], 'nor has the open asked for a room nobody sees');
+    const first = r.hold('newest'); t.after(first);
+    if (failed) r.failNextHistory();
+    nav.back();
+    await until(() => r.reads.length === 1);
+    bothSay(r, /≥1 tool call\b/);
+    first();
+    await quiet();
+    bothSay(r, failed ? /≥1 tool call\b/ : /(?<!≥)2 tool calls\b/);
+    assert.deepEqual(askedFor(r), [['newest', 'open']]);
+});
+
+// A Project mounted after the failure never heard that close; its first open says so (ws.js `failedSetup`).
+test('a Project mounted after a failed first handshake marks its calls at the open and covers them once', async t => {
+    const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true, initialRows: [evidenceRow(2)] });
+    await until(() => r.instance.hasPaintedHistory());
+    bothSay(r, /(?<!≥)2 tool calls\b/);
+    r.rows.push(evidenceRow(3, { calls: 3 }));
+    r.firstConnect({ failedSetup: true });
+    bothSay(r, /≥2 tool calls\b/);
+    await until(() => r.reads.length === 2);
+    await quiet();
+    bothSay(r, /(?<!≥)3 tool calls\b/);
+    assert.deepEqual(askedFor(r), [['newest', 'open'], ['newest', 'reconnect']]);
+});
+
 for (const journal of ['continuous', 'failed', 'whole']) test(`first open ${journal === 'continuous'
     ? 'with continuous viewing keeps the exact count' : `after leaving a painted room marks the gap (${journal} invocation read)`}`, async t => {
     const gap = journal !== 'continuous';
@@ -3210,6 +3626,126 @@ test('a cold card from a post-gap read does not take the held card’s delivery 
     assert.match(rowTitle(toolRow(r, 'cold')), /(?<!≥)2 tool calls\b/);
     assert.match(cardMeta(r, 'cold'), /(?<!≥)2 tool calls\b/);
     assert.deepEqual(r.reads.map(({ mode, reason }) => [mode, reason]), [['newest', 'open'], ['newest', 'reconnect']]);
+});
+
+// A page whose projection failed can bring running work without its journal: the room has read none of that work's calls, so
+// the next one heard is a minimum. Work whose own journal the same page brought, an empty one too, counts exactly.
+for (const gap of [false, true]) test(`a cut ${gap ? 'reconnect' : 'opening'} page leaves a minimum only on the work it brought without its journal`, async t => {
+    const working = (n, task, extra = {}) => ({ role: 'assistant', chat_id: 2, task_id: task, is_progress: true, narration: true,
+        text: `Working on ${task}`, content: `Working on ${task}`, ts: ts(n), history_id: `progress:${n}`,
+        history_position: { source: 'progress', offset: n }, ...extra });
+    const brought = [working(2, 'bare'), working(3, 'idle', { tool_evidence: evidenceRow(3, { calls: 0 }).tool_evidence }),
+        evidenceRow(4, { task: 'cold', prefix: 'k' })];
+    const cut = { complete: false, truncated_by: ['chat_projection_failed', 'progress_projection_failed'] };
+    const r = makeReconnectRoom(t, { timelineText: true, ...(gap ? {} : { initialRows: brought }) });
+    if (gap) {
+        await until(() => r.instance.hasPaintedHistory());
+        r.disconnect();
+        r.rows.push(...brought);
+    }
+    r.setWindow(cut);
+    if (gap) r.reconnect();
+    await until(() => walkCard(r.messages, 'bare') && toolRow(r, 'cold'));
+    await quiet();
+    const asked = askedFor(r);
+    assert.deepEqual(asked, [['newest', 'open'], ...(gap ? [['newest', 'reconnect']] : [])]);
+    taskLog(r, 'tool_call_started', 'bare', 5, 'b2');
+    taskLog(r, 'tool_call_started', 'idle', 5, 'i1');
+    taskLog(r, 'tool_call_started', 'cold', 5, 'k3');
+    bothSay(r, /≥1 tool call\b/, 'bare');
+    bothSay(r, /(?<!≥)1 tool call\b/, 'idle');
+    bothSay(r, /(?<!≥)3 tool calls\b/, 'cold');
+    await quiet();
+    assert.deepEqual(askedFor(r), asked, 'the minimum asks for nothing by itself');
+
+    r.setWindow(null);
+    r.rows.push(evidenceRow(7, { task: 'bare', prefix: 'b' }));
+    r.instance.page.querySelector('.chat-scroll-bottom-btn').click();
+    await until(() => r.reads.length > asked.length);
+    await quiet();
+    bothSay(r, /(?<!≥)2 tool calls\b/, 'bare');
+});
+
+// Not only a newest page can be cut. An older one, or one around a task, can be the first to draw running work, its
+// narration without its journal: the next call heard is a minimum there too, and it asks for nothing. A whole page keeps
+// that count exact. Neither closes the room's gap: the next live work still gets the one covering read.
+for (const from of ['older', 'around']) for (const cut of [true, false]) test(`after a failed first handshake a ${cut ? 'cut' : 'whole'} ${from} page ${cut
+    ? 'leaves a minimum on the work it drew without its journal' : 'keeps the work it drew exact'} and the gap open`, async t => {
+    const narration = { role: 'assistant', chat_id: 2, task_id: 'job', is_progress: true, narration: true,
+        text: 'Working on it', content: 'Working on it', ts: ts(2), history_id: 'progress:2',
+        history_position: { source: 'progress', offset: 2 }, ...(!cut && { tool_evidence: evidenceRow(2, { calls: 0 }).tool_evidence }) };
+    const limits = { complete: false, truncated_by: ['page', ...(cut ? ['chat_projection_failed', 'progress_projection_failed'] : [])] };
+    const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true, hasMore: true, initialRows: [{ role: 'assistant', chat_id: 2,
+        text: 'Later', content: 'Later', ts: ts(4), history_id: 'chat:4', history_position: { source: 'chat', offset: 4 } }],
+        around: () => ({ ok: true, status: 200, json: async () => ({ profile_scope: PREVIEW_SCOPE, messages: [narration], progress: [],
+            has_more: false, page_cursor: 'around:1', next_cursor: null, after_cursor: null, window: limits, coverage: null,
+            anchor: { state: 'found', history_id: narration.history_id } }) }) });
+    await until(() => r.instance.hasPaintedHistory());
+    r.disconnect();
+    r.firstConnect();
+    await quiet();
+    if (from === 'older') {
+        r.rows.unshift(narration);
+        r.setWindow(limits);
+        r.messages.querySelector('.chat-load-older').querySelector('.chat-load-older-btn').click();
+    } else await r.instance.revealSource('task:job');
+    await until(() => walkCard(r.messages, 'job'));
+    await quiet();
+    const asked = [['newest', 'open'], ...(from === 'older' ? [['older', 'navigate']] : [])];
+    taskLog(r, 'tool_call_started', 'job', 5, 'j1');
+    bothSay(r, cut ? /≥1 tool call\b/ : /(?<!≥)1 tool call\b/, 'job');
+    await quiet();
+    assert.deepEqual(askedFor(r), asked, 'neither the page nor its minimum asks for a read');
+
+    r.setWindow(null);
+    r.rows.push(evidenceRow(6, { task: 'next', prefix: 'n', calls: 1 }));  // a call the room never heard
+    taskLog(r, 'tool_call_started', 'next', 7, 'n2');
+    bothSay(r, /≥1 tool call\b/, 'next');
+    await until(() => r.reads.length > asked.length);
+    await quiet();
+    bothSay(r, /(?<!≥)2 tool calls\b/, 'next');
+    assert.deepEqual(askedFor(r), [...asked, ['newest', 'reconnect']]);
+});
+
+// A census can name that work as running before such a page is drawn, or after it. The page's own later minimum does not
+// settle the gap's read then: the card still waits for its journal, and the one covering read goes out.
+for (const from of ['older', 'around']) for (const listed of ['before', 'after']) test(`after a failed first handshake running work listed ${listed} a cut ${from} page draws its card gets the one covering read`, async t => {
+    const narration = { role: 'assistant', chat_id: 2, task_id: 'job', is_progress: true, narration: true,
+        text: 'Working on it', content: 'Working on it', ts: ts(2), history_id: 'progress:2',
+        history_position: { source: 'progress', offset: 2 } };
+    const limits = { complete: false, truncated_by: ['page', 'chat_projection_failed', 'progress_projection_failed'] };
+    let place, arounds = 0;
+    const placed = new Promise(resolve => { place = resolve; });
+    const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true, hasMore: true, initialRows: [{ role: 'assistant', chat_id: 2,
+        text: 'Later', content: 'Later', ts: ts(4), history_id: 'chat:4', history_position: { source: 'chat', offset: 4 } }],
+        around: () => { arounds += 1; return placed.then(() => ({ ok: true, status: 200, json: async () => ({ profile_scope: PREVIEW_SCOPE,
+            messages: [narration], progress: [], has_more: false, page_cursor: 'around:1', next_cursor: null, after_cursor: null,
+            window: limits, coverage: null, anchor: { state: 'found', history_id: narration.history_id } }) })); } });
+    await until(() => r.instance.hasPaintedHistory());
+    r.disconnect();
+    r.firstConnect();
+    await quiet();
+    r.rows.unshift(narration);
+    r.setWindow(limits);
+    const older = r.hold('older'); t.after(older);
+    if (from === 'older') r.messages.querySelector('.chat-load-older').querySelector('.chat-load-older-btn').click();
+    else void r.instance.revealSource('task:job');
+    await until(() => arounds + r.reads.length === 2);
+    r.setWindow(null);
+    r.rows.push(evidenceRow(6, { task: 'job', prefix: 'j' }));
+    const asked = [['newest', 'open'], ...(from === 'older' ? [['older', 'navigate']] : [])];
+    const census = () => censusOf(r)({ activity_id: 'job', tool_calls: 2 });
+    const land = async () => { older(); place(); await until(() => walkCard(r.messages, 'job')); };
+    if (listed === 'before') census(); else await land();
+    await quiet();
+    assert.deepEqual(askedFor(r), asked, listed === 'before' ? 'the page on its way goes first' : 'the cut page alone asks for nothing');
+    if (listed === 'before') await land(); else census();
+    await until(() => r.reads.length > asked.length);
+    await quiet();
+    bothSay(r, /(?<!≥)2 tool calls\b/, 'job');
+    census();
+    await quiet();
+    assert.deepEqual(askedFor(r), [...asked, ['newest', 'reconnect']]);
 });
 
 test('an unrelated cut after covering a delivery gap does not stamp it on a later live card', async t => {

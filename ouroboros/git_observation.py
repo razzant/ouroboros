@@ -5,7 +5,6 @@ from __future__ import annotations
 import codecs
 from contextlib import contextmanager
 from contextvars import ContextVar
-from hashlib import new as new_hash, sha256
 import os
 from pathlib import Path
 import re
@@ -289,78 +288,7 @@ def _regular_stamp(lstat: Callable[[str], os.stat_result], path: str, *, symlink
         return ()
     if not (stat.S_ISREG(info.st_mode) or symlinks and stat.S_ISLNK(info.st_mode)):
         return ()
-    return _stat_stamp(info)
-
-
-def _stat_stamp(info: os.stat_result) -> tuple:
     return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-
-def native_preimage_dirs(root: Path, paths: Iterable[str]):
-    """Hold each native source directory once per pass, anchored at the work mapping when present."""
-    from ouroboros import work_domain
-    from ouroboros.confined_files import confined_directory, native_name
-
-    groups = {}
-    managed = work_domain.managed()
-    if managed and (spelling := work_domain.work_spelling(root)):
-        root = Path(spelling)
-    for relative in paths:
-        *parent, leaf = relative.split("/")
-        if not all(map(native_name, (*parent, leaf))):
-            continue
-        anchor = root
-        if managed:
-            path = root / relative
-            spelling = work_domain.work_spelling(path)
-            # Inside an already bound root, no descendant link chooses a new anchor.
-            if spelling and spelling == os.path.abspath(path):
-                try:
-                    mapped_root, parts = work_domain._anchor(spelling)
-                except work_domain.WorkDomainRefused:
-                    continue
-                if not parts:  # The configured mapping root itself is not a leaf file.
-                    continue
-                anchor, parent = Path(mapped_root), parts[:-1]
-        groups.setdefault((anchor, tuple(parent)), []).append((relative, leaf))
-    for (anchor, parent), names in groups.items():
-        try:
-            with confined_directory(anchor, parent) as directory:
-                def lstat(leaf):
-                    if IS_WINDOWS:
-                        return os.lstat(anchor.joinpath(*parent, leaf))
-                    return work_domain._final_lstat(directory, leaf)
-                yield directory, lstat, names
-        except (OSError, ValueError):
-            continue  # The consumer records a gap for each affected path, not a false equality.
-
-
-def raw_blob_digest(object_format: str, size: int):
-    return new_hash(object_format, f"blob {size}\0".encode("ascii"))
-
-
-def raw_blob_side(directory, name: str, stamp: tuple, object_format: str):
-    """Observe raw Git and file-result identities from one confined regular-file stream, before staging."""
-    source, opened = directory.open_for_read(name)
-    with source:
-        opened_stamp = _stat_stamp(opened)
-        # Windows pathname and CRT descriptor stats can encode volume IDs differently.
-        same = (opened_stamp[3:5] == stamp[3:5] and directory.identity(name) == directory.identity(held=source)
-                if IS_WINDOWS else opened_stamp == stamp)
-        if not same:
-            raise OSError(f"native source changed before reading: {name}")
-        size = remaining = opened.st_size
-        git_digest, file_digest = raw_blob_digest(object_format, size), sha256()
-        while chunk := source.read(min(1024 * 1024, remaining + 1)):
-            remaining -= len(chunk)
-            if remaining < 0:
-                raise OSError(f"native source grew while reading: {name}")
-            git_digest.update(chunk)
-            file_digest.update(chunk)
-        if remaining or _stat_stamp(os.fstat(source.fileno())) != opened_stamp:
-            raise OSError(f"native source changed while reading: {name}")
-    return git_digest.hexdigest().encode("ascii"), {
-        "kind": "file", "size": size, "sha256": file_digest.hexdigest(), "mode": stat.S_IMODE(stamp[2])}
 
 
 def raw_blob_ids(git: Callable[..., bytes], paths: Iterable[str]) -> Dict[str, bytes]:
