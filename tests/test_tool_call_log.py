@@ -362,7 +362,6 @@ def test_a_control_that_ends_the_call_settles_as_interrupted_with_its_reason(tmp
 
 
 @pytest.mark.parametrize("raised, word", [
-    ("PhysicalDispatchInterrupted", "accounting_wait_expired"),          # _usage_wait: the turn's window passed
     ("_PhysicalSendNotStarted", "owner_pause_authority_unreadable"),      # usage_accounting: an unreadable Pause fence
     ("_PhysicalSendNotStarted", "model_sleep_authority_unreadable"),      # owner_pause._validate_launch, wrapped
     ("_PhysicalSendNotStarted", "owner_launch_authority_unavailable"),    # a launch lock lost for a physical reason

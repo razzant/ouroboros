@@ -2262,7 +2262,7 @@ owns that turn; the browser Reply below never opens one.
 A browser Reply to a row the host links to a work goes to that work’s root, which alone answers: one Reply, one
 answerer, no picker. The host decides the link from the row: its card (a child’s card goes to its root), its System
 rows and child lines, its summary and relay notes, an ordinary line of any work but an undetached direct turn in Main,
-the message that confirmed it started or told it, and his earlier Reply to a work. A private contact, a place row and
+the message that said it was started or told (queued counts), and his earlier Reply to a work. A private contact, a place row and
 a host refusal are never linked. An ordinary quote keeps its routing and appearances; a linked row that lost its
 addressee is answered by its source room. The quote stays the exact row he pressed, with its own author; a row inside
 a card has its own Reply, and Resume, Pause and Stop… stay the card’s own.
@@ -2982,9 +2982,12 @@ keeping their actual call count without manufacturing work; failed completion
 calls keep their error. A failed addressing call is an error row and therefore
 content, as is any recorded tool error. A REFUSED addressing act is told where
 the work lives and never in Ouroboros's voice (owner 16.09): the receipt line
-states the cause in the owner's words, the failed call stays the error row
-inside the block, and the tool result carries the typed reason (with the cause
-and repair in `detail` where the producer holds one) so the model narrates; no
+states the cause in the owner's words. A call refused before it was sent stays
+the error row inside the block, its result carrying the typed reason; a start or
+note refused after it was queued comes back to the work that sent it; once that
+is over, to a turn in its room if it was my human's own and ended normally, else
+to the unread mail in its result. The cause (and repair where the producer holds
+one) comes along, so the model narrates; no
 host bubble interrupts a narrating turn. When the host itself issued the act (a
 skill-card repair, a picker click), or a refused steer of my human's words
 carries no owner-message receipt, the host states the refusal as ONE typed
@@ -3676,7 +3679,8 @@ run the host currently observes running, or a review seat not waiting for model
 access. A running run's provider retry inside its engine carries no fact, so it
 reads as running. An intermediate message does not end the cue, and work
 resuming after a wait brings it back with no new start. By itself a question
-waiting for the owner, a wait for model access, a timer- or mail-only wait, a
+waiting for the owner, a wait for model access or for a lost connection to it, a
+timer- or mail-only wait, a
 run queued or paused on its own question, Pause or Stop now renews nothing; a
 handed-off answer stops the subagents too, and background work nobody asked for
 and unknown state never count. An action already sent when the answer leaves

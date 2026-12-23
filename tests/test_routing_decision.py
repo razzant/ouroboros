@@ -1762,53 +1762,40 @@ def test_roomless_picker_with_the_same_client_id_in_two_rooms_stays_open(tmp_pat
     assert chat_annotation_receipt(tmp_path, "cm-1", "tok-1")["status"] == "needs_manual_target"
 
 
-def test_the_turns_own_unconfirmed_acts_report_their_recorded_outcome_once(tmp_path):
-    """An act whose wait ended unconfirmed may still land: the turn kept its exact ids, so the
-    next acting round reads that receipt even where no owner message carries it (its own
-    agent-steer id, a wake's promote that writes no annotation at all) and says it once. Still
-    unconfirmed says nothing new; another attempt's admission confirms nothing; another turn's
-    agent-steer row stays unlisted."""
+def test_the_turns_own_queued_acts_tell_their_landing_once_and_leave_a_refusal_to_its_letter(tmp_path):
+    """A queued act may land any time later: the turn kept its exact ids, so the next acting round reads that receipt
+    even where no owner message carries it (its own agent-steer id, a wake's start that writes no annotation at all)
+    and says it once. Still queued says nothing; another attempt's admission proves nothing; another turn's agent-steer
+    row stays unlisted; a refused act is told by its letter, never here; a move, which has none, tells its refusal here."""
     from ouroboros.routing_wait import append_routing_receipts as _append_routing_receipts
 
-    own = [{"action": "steer_task", "client_message_id": "agent-steer:tok-s", "routing_token": "tok-s",
-            "target": "root-s"},
-           {"action": "promote_chat_to_task", "client_message_id": "", "routing_token": "tok-p", "target": "wake-root"}]
+    own = [{"action": action, "client_message_id": message, "routing_token": token, "target": target,  # as the tools keep it
+            **({"letter": True} if action != "ensure_project_scope" else {})} for action, message, token, target in (
+        ("steer_task", "agent-steer:tok-s", "tok-s", "root-s"), ("steer_task", "agent-steer:tok-r", "tok-r", "root-r"),
+        ("promote_chat_to_task", "", "tok-p", "wake-root"), ("ensure_project_scope", "agent-steer:tok-m", "tok-m", "turn"))]
     messages = [{"role": "system", "content": "s"}]
-    ctx = _boundary(tmp_path, {"routing_contract": {"llm_first": True}}, messages, own=own)
+    ctx = _boundary(tmp_path, {"routing_contract": {"llm_first": True}, "delegation_role": "subagent"}, messages, own=own)
+
+    def told():
+        before = len(messages)
+        shown = _append_routing_receipts(ctx)
+        assert shown is (len(messages) == before + 1)
+        return [line.split(", recorded")[0] for message in messages[before:] for line in message["content"].splitlines()
+                if line.startswith("- ")]
+
     append_chat_annotation(tmp_path, "agent-steer:tok-x", action="steer_task", target="root-x",
                            status="delivered", routing_token="tok-x")  # another turn's act
     _admit(tmp_path, "wake-root", "tok-other")
-    assert _append_routing_receipts(ctx) is False and len(messages) == 1
-    append_chat_annotation(tmp_path, "agent-steer:tok-s", action="steer_task", target="root-s", status="rejected",
-                           routing_token="tok-s", reason="target_not_steerable",
-                           attachment_manifest=[{"ordinal": 0, "label": "a.png", "status": "rejected"}])
-    assert _append_routing_receipts(ctx) is True
-    acts = [line.split(", recorded")[0] for line in messages[-1]["content"].splitlines() if line.startswith("- ")]
-    assert acts == ["- steer_task → root-s: rejected (target_not_steerable), 1 file(s) not attached"]
-    assert "root-x" not in messages[-1]["content"]
-    assert _append_routing_receipts(ctx) is False  # said once
+    assert told() == [] and len(messages) == 1
+    append_chat_annotation(tmp_path, "agent-steer:tok-s", action="steer_task", target="root-s", status="delivered",
+                           routing_token="tok-s", attachment_manifest=[{"ordinal": 0, "label": "a.png", "status": "rejected"}])
+    append_chat_annotation(tmp_path, "agent-steer:tok-r", action="steer_task", target="root-r", status="rejected",
+                           routing_token="tok-r", reason="cancel_pending")
+    assert told() == ["- steer_task → root-s: delivered, 1 file(s) not attached"]
+    assert told() == []  # said once
     _admit(tmp_path, "wake-root", "tok-p")
-    assert _append_routing_receipts(ctx) is True
-    assert "- promote_chat_to_task → wake-root: scheduled" in messages[-1]["content"]
-    assert not hasattr(ctx.tools._ctx, "_confirmed_reply_works")
-
-
-def test_only_this_turns_exact_positive_late_handoff_can_address_a_final(tmp_path):
-    from ouroboros.routing_wait import append_routing_receipts as _append_routing_receipts
-
-    own = [{"action": "promote_chat_to_task", "client_message_id": "", "routing_token": "launch-own",
-            "target": "launched", "about_work": "launched"},
-           {"action": "steer_task", "client_message_id": "owner-reply", "routing_token": "relay-own",
-            "target": "relayed", "about_work": "relayed"}]
-    ctx = _boundary(tmp_path, {"client_message_id": "owner-reply"}, [], own=own)
-    append_chat_annotation(tmp_path, "owner-reply", action="steer_task", target="relayed", status="delivered",
-                           routing_token="relay-other-turn")
-    _admit(tmp_path, "launched", "launch-other-turn")
-    _append_routing_receipts(ctx)
-    assert not hasattr(ctx.tools._ctx, "_confirmed_reply_works")
-    append_chat_annotation(tmp_path, "owner-reply", action="steer_task", target="relayed", status="delivered",
-                           routing_token="relay-own")
-    _admit(tmp_path, "launched", "launch-own")
-    assert _append_routing_receipts(ctx)
-    assert ctx.tools._ctx._confirmed_reply_works == {"launched", "relayed"}
-    assert "finish_task(about_work='launched'" in ctx.messages[-1]["content"]
+    append_chat_annotation(tmp_path, "agent-steer:tok-m", action="ensure_project_scope", target="room",
+                           status="rejected", routing_token="tok-m", reason="project_unavailable")
+    assert sorted(told()) == ["- ensure_project_scope → room: rejected (project_unavailable)",
+                              "- promote_chat_to_task → wake-root: scheduled"]
+    assert told() == [] and all(act["told"] for act in own)

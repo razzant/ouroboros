@@ -4,7 +4,7 @@ I schedule via `server.py::_run_supervisor()`: its pooled tick and lifecycle loc
 
 ### Tick and locks
 
-Tick: liveness, log rotation, worker health, events, bridge intake, `enforce_due_task_timeouts`, maintenance, admission/assignment, queue publication (`start_queue_writer`), alarm, busy-minute `supervisor_load` (`loop_load.py`; Q by site). Outside shutdown (`_SignalStopServer`), bus loss (checked first: `EventBusLost`, `bus_lost`) or three consecutive failures including publication (`loop_failed`) end a ready generation (`server_process.end_generation_on_fault`, §9).
+Tick: liveness, log rotation, worker health, events, bridge intake, `enforce_due_task_timeouts`, maintenance (last, refused acts' letters: §6), admission/assignment, queue publication (`start_queue_writer`), alarm, busy-minute `supervisor_load` (`loop_load.py`; Q by site). Outside shutdown (`_SignalStopServer`), bus loss (checked first: `EventBusLost`, `bus_lost`) or three consecutive failures including publication (`loop_failed`) end a ready generation (`server_process.end_generation_on_fault`, §9).
 
 `drain_foreground`: one deadline, fresh bindings per batch and after input. Serve one even after a slow take. Yield to input/replay; release singly. Restore by sequence and age. Retry busy progress routing for 2s from refusal; wait on inbox if blocked. Log exhaustion. Panic never waits (§9).
 

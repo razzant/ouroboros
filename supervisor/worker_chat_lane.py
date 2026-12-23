@@ -317,6 +317,7 @@ def handle_chat_direct(
             run_inline_turn(chat_id, text, image_data, task_constraint, task_metadata,
                             realtime_turn=realtime_turn, executor=EXECUTOR_INLINE_CALL, execution=execution)
             return
+        _pool().repo_writer_admission_closed()  # a held update gate is waited out here, never under the queue lock
         return admit_owner_turn(chat_id, text, image_data, task_constraint=task_constraint, task_metadata=task_metadata,
                                 admission_author=admission_author)
     finally:
@@ -490,8 +491,7 @@ def admit_owner_turn(
     try:
         with queue._queue_lock, _pool()._repo_writer_gate_lock:
             if report_ref:
-                # Unlike owner input, a program's note cannot use the owner's Restart deferral door.
-                if not owner_conversation_gate_open() or agent_restart_pending() or agent_restart_draining():
+                if wake_gate_refusal():  # unlike owner input, a program's note cannot use the owner's Restart deferral door
                     raise LateResultWaiting("conversation admission is temporarily closed")
                 try:
                     with acquisition_budget(0):
@@ -499,6 +499,8 @@ def admit_owner_turn(
                 except (StoreBusy, StoreMigrating) as exc:
                     raise LateResultWaiting("source admission proof is temporarily unavailable") from exc
                 deferred = False
+            elif (task_metadata or {}).get("act_refused") and wake_gate_refusal():
+                return None  # the program's own turn (``promotion_intent.ACT_REFUSED``): no notice about words nobody sent
             else:
                 gate = None
                 closed_quiz_intake = bool(quiz and queue.RETURNS_NAMED)
@@ -719,12 +721,12 @@ def _degrade_if_no_carrier_can_start(meta: Dict[str, Any]) -> None:
 class ConversationRefusal(Exception):
     """The carrier refuses an admitted turn before model work; only its fixed host wording is translated."""
 
-    def __init__(self, code: str, template: str, **values: Any) -> None:
+    def __init__(self, code: str, template: str, *, quiet: bool = False, **values: Any) -> None:
         super().__init__(code)
         self.code = str(code)
         self.owner_text, meta = phrase(self.code, template, **values)
-        self.usage = {"terminal_origin": "host_notice", "execution_status": "infra_failed", "reason_code": self.code,
-                      "host_notice_row": {"text": self.owner_text, "record": self.owner_text, **meta}}
+        self.usage = {"terminal_origin": "host_notice", "execution_status": "ok" if quiet else "infra_failed", "reason_code": self.code,
+                      **({"wake_silent": True} if quiet else {}), "host_notice_row": {"text": self.owner_text, "record": self.owner_text, **meta}}
 
 
 def _verify_late_turn(root: pathlib.Path, task: dict, report_ref: str, *, admit: bool = False, settling=()) -> None:
@@ -878,7 +880,7 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
     if pid and (deferred_quiz or admitted_folder(basis, pid) is None):
         # Only my human's words make or reopen a room: a program's turn binds the open Project it was sent to,
         # or ends here.
-        program = bool(task.get("admission_author"))
+        program = bool(task.get("admission_author") or task_metadata.get("act_refused"))
         try:
             from ouroboros.project_admission import direct_turn_basis, project_admission_view
             from ouroboros.projects_registry import bind_task_to_project
@@ -903,9 +905,10 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
         except Exception as exc:
             if report_ref:
                 raise ConversationRefusal("late_result_room_unavailable", "The letter was kept without starting a turn.") from exc
+            if task_metadata.get("act_refused"):  # the program opened this turn and nobody waits for it: no word is said
+                raise ConversationRefusal("act_refused_room_closed", "This Project closed before the turn could start.", quiet=True) from exc
             if program:
-                raise ConversationRefusal(
-                    "agent_note_room_unavailable",
+                raise ConversationRefusal("agent_note_room_unavailable",
                     "This Project could not take the agent's note. It was kept without starting a turn.") from exc
             if deferred_quiz:
                 raise ConversationRefusal("update_quiz_project_unavailable",

@@ -3,7 +3,7 @@
 ``task_carrier.inline_execution`` is the CARRIER fact (custody, liveness: a thread of the admitting process)
 and ``conversation_origin`` the ORIGIN fact (an owner's or a correspondent's turn, whatever carries it). An
 owner turn carried by a conversation-lane worker (``executor="worker"``) must keep what the owner's
-foreground turn always had: the interactive outage wait, the chat answer when the budget is exhausted, no
+foreground turn always had: the chat answer when the budget is exhausted, no
 queued-task resume contract or root fence, no terminal-file detour, no workspace capture and no mutation
 baseline. A pooled task keeps the queued-task behaviour in each case.
 """
@@ -26,20 +26,6 @@ def _tool_ctx(root, owner, *, direct):
     return SimpleNamespace(task_id="t", drive_root=root, budget_drive_root=root, owner_wait_callback=None,
                            task_metadata={"_execution_owner": dict(owner)}, task_attempt=None,
                            is_direct_chat=direct, task_contract={})
-
-
-def test_a_carried_owner_turn_keeps_the_interactive_outage_wait(tmp_path):
-    from ouroboros import loop_transport
-
-    def enter(ctx, task_id):
-        return loop_transport.reconcile_transport_wait(
-            None, ctx, msg_present=False, error_kind="transport_unavailable", drive_logs=tmp_path,
-            task_id=task_id, model="m", emit_progress=lambda *_a, **_k: None)
-
-    carried = enter(_tool_ctx(tmp_path, CARRIED, direct=True), "carried")
-    assert carried.interactive is True and carried.wait_bound_sec is not None  # the idle bound, interactive notes
-    pooled = enter(_tool_ctx(tmp_path, POOLED, direct=False), "pooled")
-    assert pooled.interactive is False and pooled.wait_bound_sec is None
 
 
 def test_the_loops_budget_rail_answers_a_carried_owner_turn_and_pauses_a_pooled_task(tmp_path, monkeypatch):

@@ -1010,7 +1010,7 @@ def test_start_task_from_a_place_cites_or_starts_its_own_work(focus, monkeypatch
     # a colleague's line in the same thread reached the run too: its bytes are not my human's
     ctx._owner_directives.append({"source": "place_event_context", "content": "<@U2> look into this"})
     emitted = []
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing", lambda _ctx, evt: emitted.append(evt) or ("live", {"status": "scheduled"}))
+    monkeypatch.setattr(control_routing, "send_act", lambda _ctx, evt, **_kw: emitted.append(evt) or {"status": "queued"})
     monkeypatch.setattr(control_routing, "_finish_swarm_handoff", lambda _ctx, _evt, response, **_kw: response)
     monkeypatch.setattr(control_routing, "_promotion_pool_disabled_from_snapshot", lambda _ctx: "")
     result = control_routing._start_task(ctx, objective="Recheck the economy", title="Economy", destination=destination,
@@ -1027,10 +1027,10 @@ def test_start_task_from_a_place_cites_or_starts_its_own_work(focus, monkeypatch
     if expected_kind == "owner":
         assert cited == [{"source": "place_owner", "content": words, "cited": cite, "basis": "cited", "carried": True,
                           "msg_id": cited[0]["msg_id"]}]  # the whole verified message, the span named
-        assert "Started as your human's work on their cited words." in result and "consciousness_cause" not in evt
+        assert "It is your human's work on their cited words." in result and "consciousness_cause" not in evt
     else:
         assert cited == [] and evt["consciousness_cause"] == "started"
-        assert "Started as your own work (consciousness kind): it draws on the consciousness allowance, and the Off switch stops it." in result
+        assert "It is your own work (consciousness kind): it draws on the consciousness allowance, and the Off switch stops it." in result
     # the citing run's own corpus never gains the row (its owner_source_sha256 must not move mid-batch)
     assert [row["source"] for row in ctx._owner_directives] == [PLACE_CONFIRMED, "initial_text", "place_event_context"]
 

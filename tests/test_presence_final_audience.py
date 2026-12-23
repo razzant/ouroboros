@@ -49,11 +49,9 @@ def _promote(root, monkeypatch, turn_task, registry):
     import supervisor.workers as workers
     from ouroboros.tools.control_routing import _start_task
     from supervisor.events import _handle_promote_chat_to_task
-    from tests.test_promote_chat_flow import _confirm_promote
 
     monkeypatch.setattr(workers, "DRIVE_ROOT", root)
     monkeypatch.setattr(queue, "DRIVE_ROOT", str(root))
-    _confirm_promote(monkeypatch)
     pending, emitted = [], []
     handler = types.SimpleNamespace(
         DRIVE_ROOT=root, WORKERS={0: types.SimpleNamespace()}, PENDING=pending, bridge=None,
@@ -63,7 +61,7 @@ def _promote(root, monkeypatch, turn_task, registry):
     ctx.event_queue = types.SimpleNamespace(
         put_nowait=lambda event: emitted.append(event) or _handle_promote_chat_to_task(event, handler))
     out = _start_task(ctx, "Compile the requested report", title="Report", destination="place")
-    assert out.startswith("OK: task"), out
+    assert out.startswith("Queued to start: separate task"), out
     [evt], [promoted] = emitted, pending
     assert evt["presence"]["event"] == turn_task["metadata"]["presence"]["event"]  # the speaker's carrier
     assert promoted["metadata"]["presence"]["event"] == turn_task["metadata"]["presence"]["event"]

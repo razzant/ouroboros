@@ -152,6 +152,7 @@ def _queue_revision(folder_waits: Optional[dict] = None) -> Tuple[Any, ...]:
     list whole."""
     from supervisor import queue
     from supervisor.queue_publication import queue_revision
+    from supervisor.task_model_wait import connection_wait
 
     pending = [str(task.get("id") or "") for task in list(queue.PENDING) if isinstance(task, dict)]
     running = []
@@ -162,7 +163,7 @@ def _queue_revision(folder_waits: Optional[dict] = None) -> Tuple[Any, ...]:
         if folder_waits is not None and wait:
             folder_waits[str(task_id), attempt] = wait
         live = [(meta.get("active_llm_call") or {}).get("model_activity"), *(meta.get(key) for key in (
-            "context_attempt", "lead", "_lead_request_id", "processing_last")), wait]
+            "context_attempt", "lead", "_lead_request_id", "processing_last")), wait, connection_wait(meta)]
         running.append((str(task_id), attempt, json.dumps(live, sort_keys=True, default=str),
                         str(meta.get("turn_phase") or "")))
     reserved = tuple(sorted((str(tid), str(token)) for tid, token in dict(queue.ADMISSION_RESERVATIONS).items()))
