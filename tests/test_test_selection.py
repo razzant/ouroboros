@@ -368,11 +368,12 @@ def test_a_change_an_inventory_reads_as_data_runs_its_pin_and_stays_selected():
         assert result.node_tests == node, change
 
 
-def test_the_book_and_domain_witnesses_exist_in_this_checkout():
+def test_the_named_witnesses_exist_in_this_checkout():
     """A renamed witness would silently stop running (absent ones are skipped for synthetic trees); the Node floor's
     own check is tests/test_node_floor_static.py."""
     root = Path(__file__).resolve().parents[1]
-    assert all((root / path).is_file() for path in (*selection.BOOK_WITNESSES, *selection.DOMAIN_WITNESSES))
+    assert all((root / path).is_file() for path in (*selection.BOOK_WITNESSES, *selection.DOMAIN_WITNESSES,
+                                                      selection.BOOT_WITNESS))
 
 
 NODE_FLOOR = tuple(sorted(selection.NODE_FLOOR_TESTS))
@@ -621,9 +622,15 @@ def test_an_official_update_is_measured_from_the_version_it_merges_and_no_file_a
     spared = {path: reason for path, reason in chosen.reasons if reason.endswith("does not ask for the whole suite here")}
     assert set(spared) == {"server.py", "tests/conftest.py"} and "cutover" in spared["server.py"]
     record = chosen.record()
-    assert record["rule"] == f"{selection.OFFICIAL_RULE}{selection.SELECTION_RULE}; {selection.NOT_CHOSEN}" and record["official"] is True
+    assert record["rule"].startswith(selection.OFFICIAL_RULE + "a real start of the server + floor") and record["official"] is True
+    assert record["rule"].endswith(selection.NOT_CHOSEN) and not chosen.unstarted
     assert selection.refresh_selection(repo, chosen) == chosen
     assert chosen.scope()["policy"] not in ("", selection.policy_digest())  # no adoption takes it for its own selected run
+    # A tree that has no such test is told apart: the installed version named it, and a later one may call it otherwise.
+    (repo / selection.BOOT_WITNESS).unlink()
+    blind = selection.select_tests(repo, base=official, official=True)
+    assert blind.unstarted and f"NO real start of the server, for this tree lacks {selection.BOOT_WITNESS}" in blind.record()["rule"]
+    write(repo, selection.BOOT_WITNESS)
     # The person's own line would run what the update brought instead, and an ordinary change of these files everything.
     assert set(selection.select_tests(repo).changed) == {"official.py"}
     ordinary = selection.select_tests(repo, base=official)

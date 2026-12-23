@@ -610,7 +610,7 @@ def _whose(args, evidence, named) -> int:
         {name, name.split("::", 1)[0]} & met or any(node.startswith((name + "::", name + "[")) for node in met))]
     notes += [f"{name} by itself: a web test runs with its whole file" for name in named if web and name.startswith("web/") and "::" in name]
     count = {key: len((record or {}).get(key, ())) for key in ("broken", "before", "flaky", "unsettled")}
-    among = ("only the named ones" if named else "only the screens that name a changed file" if args.screens else
+    among = ("only the named ones" if named else "only the screens that name a changed file and the sentinels" if args.screens else
              f"from {len(selection.files):,} of {selection.available:,} test modules"
              + ("" if selection.tier == "full" else f"; {NOT_CHOSEN}"))
     text = "\n".join([*([whose.render(record, 200_000)] if record else []), *(f"DID NOT FINISH: {why}" for why in unfinished),

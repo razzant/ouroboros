@@ -1194,7 +1194,7 @@ def _run_hermetic_pytest(
     runs mint receipts: full ones as full, selected ones only of an exact commit or of such a resolution.
     Skip/no suite returns None without proof; failures return bounded diagnostics.
     Node and the passes share one total budget (``_resolve_preflight_timeout``; the
-    full suite has none). The bytecode warm decides nothing, so it takes none of it:
+    full suite and an official update's have none). The bytecode warm decides nothing, so it takes none of it:
     it is bounded by what the budget still held when it started. The run records
     its budget and how long it took.
 

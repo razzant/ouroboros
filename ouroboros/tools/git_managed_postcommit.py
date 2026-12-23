@@ -162,11 +162,11 @@ def _resume_managed_commit(ctx, tx, started_at):
     for key, value in context.items():
         if key in _REVIEW_FACTS:
             setattr(ctx, key, value)
-    if asked := saved.get("test_request"):
-        from ouroboros.test_selection import inherit_widening
+    from ouroboros.test_selection import inherit_widening
 
-        ctx._commit_test_request = inherit_widening(
-            pathlib.Path(ctx.repo_dir), getattr(ctx, "_commit_test_request", None) or {}, asked)
+    # What either call asked of the tests holds until they end, through one more Pause too.
+    saved["test_request"] = ctx._commit_test_request = inherit_widening(
+        pathlib.Path(ctx.repo_dir), getattr(ctx, "_commit_test_request", None) or {}, saved.get("test_request") or {})
     sha, message = str(tx.get("merge_commit") or ""), str(saved.get("commit_message") or "")
     fingerprints = (saved.get("pre_fingerprint") or {}, saved.get("post_fingerprint") or {})
     lock = _git()._acquire_git_lock(ctx)

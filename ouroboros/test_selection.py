@@ -38,8 +38,7 @@ SELECTION_RULE = ("floor + changed tests + direct importers of changed code, tes
                   "changes + the voice census when a runtime Python source changes + authored widening; "
                   "Node: its floor, or every web test when the lane's inputs change")
 NOT_CHOSEN = "a test that reaches a changed file only through another module, or reads it as text, is not chosen"
-OFFICIAL_RULE = ("changed = what this installation has apart from the official version, no file asking for the whole suite, "
-                 "and one real start of the server; ")
+OFFICIAL_RULE = "changed = what this installation has apart from the official version, no file asking for the whole suite; "
 # An update's resolution becomes the running body with no candidate of its own between, and what would undo it starts with
 # the server: so one real start of the resolved server is proven with it, whatever the person's edits touch.
 BOOT_WITNESS = "tests/test_server_admission.py"
@@ -333,6 +332,11 @@ class TestSelection:
     node_tests: tuple[str, ...] | None = None  # web-relative; None: every web test, (): none in the tree (node_scope)
     official: bool = False  # an official update's resolution: ``base`` is the version it merges (select_tests)
 
+    @property
+    def unstarted(self) -> bool:
+        """An official update's run that proves no real start of the server it resolved."""
+        return self.official and BOOT_WITNESS not in self.files
+
     def scope(self) -> dict:
         """The selection inputs a durable selected record binds beside its workload; an official update's under a policy
         of its own, which no adoption accepts."""
@@ -341,7 +345,10 @@ class TestSelection:
 
     def record(self) -> dict:
         """What a run records of this selection, as its JSON copies read back (lists, never tuples)."""
-        rule = (OFFICIAL_RULE if self.official else "") + SELECTION_RULE + ("" if self.tier == "full" else f"; {NOT_CHOSEN}")
+        rule = SELECTION_RULE + ("" if self.tier == "full" else f"; {NOT_CHOSEN}")
+        if self.official:
+            rule = OFFICIAL_RULE + (f"NO real start of the server, for this tree lacks {BOOT_WITNESS}; "
+                                    if self.unstarted else "a real start of the server + ") + rule
         record = json.loads(json.dumps({**asdict(self), "rule": rule, "omitted_files": self.available - len(self.files)}))
         # A full run would list every module; its count and the rule say the same far smaller.
         record["files"] = record["expected_files"] = list(self.files) if self.tier == "selected" else []
@@ -461,7 +468,7 @@ def select_tests(repo: Path, *, base="HEAD", extra_tests=(), full_tests=False, t
                                test_reason=test_reason, each_commit=each_commit, whole_node=whole_node, escalate=not official)
     if not official:
         return chosen
-    boot = {BOOT_WITNESS} if chosen.tier != "full" and (Path(repo) / BOOT_WITNESS).is_file() else set()
+    boot = {BOOT_WITNESS} if (Path(repo) / BOOT_WITNESS).is_file() else set()
     return replace(chosen, official=True, policy="official update " + chosen.policy,
                    files=tuple(sorted({*chosen.files, *boot})),
                    reasons=tuple(sorted({*chosen.reasons, *((path, "the resolved server really starts") for path in boot)})))

@@ -127,6 +127,19 @@ def test_managed_pause_retains_commit_and_resumes_unfinished_gates(managed_commi
     assert assisted._git(f.repo, "rev-parse", "HEAD").stdout.strip() == commit
 
 
+def test_a_widening_first_asked_after_one_pause_outlives_the_next(managed_commit):
+    f = managed_commit
+    f.ctx._commit_test_request = None
+    assert "OWNER_PAUSE" in git._repo_commit_push(f.ctx, "reviewed managed resolution")
+    f.mode["pause"] = "tests"
+    for asked in (dict(ASKED), None):  # the second Resume names nothing
+        owner_pause.release_fence(f.drive, "resolver", reason="owner_resume")
+        f.ctx._commit_test_request = asked
+        assert "OWNER_PAUSE" in git._repo_commit_push(f.ctx, "reviewed managed resolution")
+        assert f.ctx._commit_test_request == ASKED
+    assert f.effects.count("commit") == 1 and "smoke" not in f.effects
+
+
 @pytest.mark.parametrize("phase", ["tests", "smoke"])
 @pytest.mark.parametrize("pause_during", [False, True])
 def test_real_failed_managed_gates_keep_existing_rollback(managed_commit, phase, pause_during):

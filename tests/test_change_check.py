@@ -176,7 +176,7 @@ def test_a_changes_screens_run_and_answer_the_same_way(cli, capsys):
     code, reds, said = _ask(cli, capsys, "--screens", "--base", "HEAD")
     assert code == 1 and reds["broken"] == ["tests/test_page_browser.py::test_page[webkit]"], said
     assert reds["before"] == ["tests/test_torn_browser.py"]  # a module that imports nowhere here stops none of the others
-    assert FLOOR not in said and "2 Python tests ran, only the screens that name a changed file." in said
+    assert FLOOR not in said and "2 Python tests ran, only the screens that name a changed file and the sentinels." in said
 
 
 def test_a_file_that_escalates_to_the_whole_suite_still_runs_its_own_tests(cli, monkeypatch, capsys):

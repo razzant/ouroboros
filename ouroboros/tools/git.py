@@ -629,7 +629,7 @@ def _run_pre_push_tests(ctx: ToolContext, force: bool = False) -> Optional[str]:
     try:
         from ouroboros.preflight_runner import run_hermetic_pytest
 
-        # Budget: run_hermetic_pytest's; none unless the owner set OUROBOROS_PREFLIGHT_TIMEOUT_SEC for a selected run.
+        # Budget: run_hermetic_pytest's; none unless the owner set OUROBOROS_PREFLIGHT_TIMEOUT_SEC for an ordinary selected run.
         return run_hermetic_pytest(
             pathlib.Path(ctx.repo_dir),
             max_output=MAX_TEST_OUTPUT,
