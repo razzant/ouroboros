@@ -11,6 +11,7 @@ import { ownerRowRoom } from './chat_history_replay.js';
 import { DEFAULT_AUTHOR, createRelayQuote, createReplyQuote, derivedQuoteRaw, normalizeReplyRef, quoteSignatureOf, releaseQuoteFades, replyQuoteSignature,
     replyLine, replySnippet, resayReplyLabel } from './chat_reply_quote.js';
 import { createRelayDecks } from './chat_relay_deck.js';
+import { createEarlierWords } from './earlier_words.js';
 import { fullText } from './text_fit.js';
 import { askedWords, bindBubbleActions } from './message_actions.js';
 import { revealTimelineNode } from './chat_render_batch.js';
@@ -86,10 +87,11 @@ function sayReplyControl(button) {
  * of the navigation the reveal belongs to, from `navigate.claim(press)`, app.js, or a door's that opened this room;
  * `navigate.current(claim)` says whether a later one superseded it). It returns a state or null for cancellation.
  * Neither the quote's stored chat label nor its task chooses the destination.
+ * `kin(id)` names the other attempts the page knows to be the work `id` belongs to (earlier_words.js, in Main).
  */
 export function createChatReplies({ chatId, feed, input, composerArea = null, key = '', reading, history = () => null,
     navigate = null, present = () => true, onDomWrite = (write) => write(), actions = undefined, onDraftChange = () => {},
-    onAdopt = () => {} }) {
+    onAdopt = () => {}, kin }) {
     // The strip is the field's first line: inside the field, right before its text row (composer.js); a bare field (a
     // test fixture) takes it itself.
     const textRow = input.closest('.chat-text-row') || input;
@@ -151,7 +153,14 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
     // the room decides how the address reads (Main is chat 1) and lends a fanned column its reading owner and placement.
     // What of the feed a reader sees below: the composer is drawn over the feed's foot.
     const band = () => readBand(feed, null, composerArea);
-    const decks = createRelayDecks({ feed, chatId, present, onDomWrite, reading, clearance: headerClearance, band, place });
+    // In Main a work's earlier message stands as one line (earlier_words.js); the press outside and the Escape that fold
+    // a group of notes fold it too, and every landing opens it as it opens a tucked note.
+    const earlier = chatId === 1 ? createEarlierWords({ feed, reading, kin, replying: () => staged?.address || '',
+        view: () => ({ top: feed.getBoundingClientRect().top + headerClearance(), bottom: band().bottom }),
+        follow: () => place(null, { follow: true }) }) : null;
+    const decks = createRelayDecks({ feed, chatId, present, onDomWrite, reading, clearance: headerClearance, band, place,
+        beside: () => earlier?.standing() });
+    const surface = (target) => { earlier?.surface(target); return decks.surface(target); };
     // The room's search lands through the same reveal, leaving the keyboard in its field (chat_search.js). Open, it
     // covers the room as its work list does, which its bar says: the room's own news waits (room_notice.js).
     search = createChatSearch({ chatId, feed, present,
@@ -277,7 +286,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         }
         if (!wanted()) return null;
         if (mounted) history()?.pin?.(address, target);
-        target = decks.surface(target) || target;  // a tucked note's deck opens, so the row it lands on shows
+        target = surface(target) || target;  // a tucked note's deck or a folded message opens, so the row it lands on shows
         const words = locate?.(target);  // first: what the search then says of the row may change its sheet's height
         fitSearch();
         revealTimelineNode(target, feed, headerClearance());
@@ -548,6 +557,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
 
     function syncDerivedQuotes(around = null) {
         decks.schedule();  // a landed row may join, split or end a run of notes
+        earlier?.landed(around);
         if (!around) {
             return [...feed.querySelectorAll('.chat-bubble > .chat-quote[data-derived="1"]')]
                 .reduce((changed, quote) => syncDerivedQuote(quote.parentElement) || changed, false);
@@ -628,6 +638,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
             changed = resayReplyLabel(quote) || changed;
         }
         if (strip?.isConnected) changed = resayReplyLabel(strip) || changed;
+        earlier?.retranslate();
         for (const button of feed.querySelectorAll('.chat-message-reply')) changed = sayReplyControl(button) || changed;
         return changed;
     }
@@ -643,6 +654,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
             const address = String(row?.row_address || '');
             if (address) bubble.dataset.rowAddress = address;
             stampAuthor(bubble, row);
+            if (row?.declared_author) bubble.dataset.declaredAuthor = '1';  // a program's letter, not the owner's words
             if (row?.reply_excerpt_disabled) bubble.dataset.replyExcerptDisabled = '1';
             // Work speech another room also shows: its read is shared (read_ahead.js).
             if (row?.room_revisions && typeof row.room_revisions === 'object') bubble.dataset.roomRevisions = JSON.stringify(row.room_revisions);
@@ -717,7 +729,11 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         syncDerivedQuotes,
         reveal,
         draws,
-        surface: decks.surface,
+        surface,
+        // Main's earlier messages (earlier_words.js).
+        joined: (id) => earlier?.joined(id),
+        back: () => earlier?.back(),
+        reopen: (anchor) => earlier?.reopen(anchor),
         /** The room's search of its saved messages (chat_search.js): Cmd+F on a Mac, Ctrl+F elsewhere, and "+". */
         search,
         get revealing() { return revealing !== 0; },
@@ -729,7 +745,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         /** The local echo of a reply, shaped like a row so it draws the same quote (it has no row address yet). */
         echoRow: () => (staged ? { reply_to: staged } : null),
         clear,
-        release: releaseQuoteFades,
+        release(node) { earlier?.release(node); releaseQuoteFades(node); },
         destroy() {
             destroyed = true;
             clearTimeout(targetTimer);

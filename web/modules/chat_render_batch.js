@@ -921,6 +921,8 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             ...(inner ? { innerTop: inner.scrollTop } : {}),
             shift() { const out = { delta: 0 }; restoreVisibleTimelineAnchor(this, { out }); return out.delta; },
             clientMessageId: topNode.dataset?.clientMessageId || '',
+            // A work's earlier message he had open (earlier_words.js): Back opens it again; else its line stands for it.
+            ...(topNode.matches?.('.chat-earlier:not(.is-folded)') ? { opened: true } : {}),
             ts,
             ordinal: ts ? nodes.filter((item) => item.dataset?.ts === ts).indexOf(topNode) : -1,
             offset: flowAt(node, noteContent),
@@ -942,9 +944,11 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             if (!isRendered(node)) return false;
             const nodeRect = node.getBoundingClientRect();
             // A card or bubble its offset would put wholly above the band stands at the band, also when it is only the
-            // nearest place (cardOnly): a card that shrank since (a portal now) is seen, not landed out of sight.
-            let targetOffset = (inPlace || cardOnly) && offset < bandOffset && (node.classList?.contains?.('chat-card-bubble')
-                || node.classList?.contains?.('chat-live-card')) && nodeRect.height / scale + offset <= bandOffset ? bandOffset : offset;
+            // nearest place (cardOnly): a card that shrank since (a portal now) is seen, not landed out of sight. So does
+            // the line of a message that was open.
+            const shrinks = (inPlace || cardOnly) && (node.classList?.contains?.('chat-card-bubble')
+                || node.classList?.contains?.('chat-live-card')) || anchor.opened && node.matches?.('.chat-earlier.is-folded');
+            let targetOffset = shrinks && offset < bandOffset && nodeRect.height / scale + offset <= bandOffset ? bandOffset : offset;
             if (inPlace && node === anchor.node && anchor.scrollBox && anchor.scrollBox !== node
                 && anchor.scrollBox.contains?.(node)) {
                 targetOffset -= anchor.scrollBox.scrollTop - (anchor.boxScrollTop || 0);

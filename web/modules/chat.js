@@ -261,6 +261,7 @@ export function createChatInstance({
     const wsUp = () => ws.isConnected?.() !== false;
     const replies = createChatReplies({ chatId, feed: messagesDiv, input, composerArea: inputArea, key: storeKey('ouro_chat_reply'),
         reading: () => reading, onDomWrite: withStableViewport, history: () => historyReveal,
+        kin: id => [workState.episodes.get(id)?.work_id, ...episodes.chainOf(id)],
         onAdopt: node => rowMenu.refresh(node),
         navigate: revealQuotedSource, present: () => !destroyed && isInstanceVisible(), onDraftChange: () => composer?.invalidateDraft() });
     const chatMedia = createChatMedia({
@@ -548,7 +549,7 @@ export function createChatInstance({
     const currentActivity = (r) => isPortal(r) ? portals.activity(r) : activeDirectActivities.get(r?.groupId);
     const episodes = createTaskEpisodes({ records: liveCardRecords, isMain, reanchor: reanchorTaskCard, portals,
         forget: forgetLiveCard, show: ensureLiveCardVisible, expanded: setLiveCardExpanded, protect: isProtected,
-        renamed: (record) => (portals.relabel(record), syncCardHeadline(record)), activity: currentActivity,
+        renamed: (record) => (portals.relabel(record), syncCardHeadline(record)), activity: currentActivity, joined: replies.joined,
         expand: (record) => { setLiveCardExpanded(record, true); hydrateShownDetails(record); revealChildDetails(record); }, meta: renderLiveCardMeta });
     const flowTop = (node) => reading.flowTop(node);
     const rowMenu = createChatRowMenu({ feed: messagesDiv, replies, cardOf: (id) => liveCardRecords.get(id),
@@ -600,6 +601,7 @@ export function createChatInstance({
         workState = reconcileWorkState(workState, data, chatId, wsUp(), snapshotRequestedAt, dispatchOrder);
         if (Array.isArray(data?.works)) settleAbsentChildren(snapshotRequestedAt);
         withStableViewport(() => applyCardWorkViews(liveCardRecords, workState));
+        for (const id of workState.episodes.keys()) replies.joined(id);
         chatDecision.syncWorks(workState);
         changedOffers(liveCardRecords, before, workState).filter(r => !isPortal(r)).forEach((r) => {
             syncCancelRunButton(r);
@@ -1475,7 +1477,10 @@ export function createChatInstance({
             drawOwedTimelines();
             return replayed;
         }), back, showEvent);
-        if (back) quietCards.back();
+        if (back) {
+            quietCards.back();
+            replies.back();
+        }
         if (back && !opened && canReadLive()) void roomProfile.refreshPreferences();
         rowReceipts.shown();
         reviewHydrator.resume();
@@ -3258,7 +3263,7 @@ export function createChatInstance({
         present: isInstanceVisible, expand: discloseLiveCard, expandLine: discloseLine,
         readReview: (id, missing) => reviewHydrator.pending(id) ?? (missing ? hydrateCardReviews(id) : null),
         reviewReady: reviewHydrator.ready,
-        hydrate: hydrateShownDetails, pin: cardRowAnchors.pin, surface: taskMaps.surface, show: quietCards.show });
+        hydrate: hydrateShownDetails, pin: cardRowAnchors.pin, surface: taskMaps.surface, show: quietCards.show, reopen: replies.reopen });
     roomWork = createRoomWork({ page, asPanel, ws, statusBadge, messagesDiv, reading, stateSnapshots, revealQuestion,
         works: () => workState, liveCardRecords, pendingSubmissions, pendingSuggestedNames,
         cancelRunFromCard, refreshHeaderControlState, captureVisibleTimelineAnchor, restoreVisibleTimelineAnchor,
@@ -3278,7 +3283,10 @@ export function createChatInstance({
         resume,
         ws,
         reflowViewport,
-        captureReading: () => reading.capture(),
+        captureReading() {
+            const back = reading.capture();
+            return () => { back(); replies.reopen(reading.target?.historyAnchor); };
+        },
         showHistoryNotice: () => { if (!destroyed) historyControls.showNotice(); },
         refreshHistory: readReceipt.refresh,
         offerExposedRead, readExposed,

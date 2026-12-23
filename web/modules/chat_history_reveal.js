@@ -161,10 +161,12 @@ export function protectedHistoryRows(feed, records, stamps = historyStamps(feed)
  *   readReview?: (id: string, missing: boolean) => ?Promise<unknown>, // join the owner read, requesting one only if needed
  *   reviewReady?: (id: string) => boolean,
  *   show?: (record: Object) => void, // a card Main keeps no more stands again (task_origin.js createQuietCards)
+ *   reopen?: (anchor: Object) => void, // the earlier message he had open there (earlier_words.js)
  * }} owners
  */
 export function createHistoryReveal({ pager, reading, feed, records, present, expand = () => {}, hydrate = () => {},
-    expandLine = () => {}, readReview = () => null, reviewReady = () => true, pin = () => {}, surface = (node) => node, show = () => {} }) {
+    expandLine = () => {}, readReview = () => null, reviewReady = () => true, pin = () => {}, surface = (node) => node, show = () => {},
+    reopen = () => {} }) {
     // One history read for a navigation (the pager lets a window read in flight finish first): null once
     // the reader has moved on.
     async function read(isCurrent, load, claim = true) {
@@ -384,6 +386,7 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
         async prepareReturn({ anchor, review, notes, full }, current) {
             const wanted = () => current() && present();
             if (!wanted()) return null;
+            reopen(anchor);
             const owner = anchorTaskId(anchor), record = stand(records.get(owner))[0];
             for (const { node } of anchor.fallbacks || []) stand(records.get(node?.dataset.taskId));  // and the cards he had below it
             const body = (anchor.lineKey ? record?.timelineEl : anchor.reviewKey ? record?.reviewsHostEl : null) || record?.root;

@@ -18,7 +18,9 @@ import { RELAY_CARD_LINES } from './chat_reply_quote.js';
 import { BLOCKING_SELECTOR, FIELD_SELECTOR } from './drawer_drag.js';
 import { shellLayers } from './layers.js';
 
-let nextNoteId = 0;
+let nextNoteId = 0, openings = 0;
+/** What opened last in Main's feed is the first to fold on Escape, whoever owns it. */
+export const openedNow = () => ++openings;
 const EDGES = 2;        // at most two ledges behind the front card
 const MAIN_CHAT = 1;
 const LEDGE_INSET = 12; // one stack level: 12px narrower per side, 8px lower (style.css draws it; the fold animates it)
@@ -66,10 +68,11 @@ const thisWork = () => tr('chat.relay.this_work', 'this work');
  * change that moves heights runs inside it. `reading()` is the room's reading-position owner, `clearance()` the height of
  * what covers the feed's top, `band()` the part of the feed a reader sees (its bottom is the composer's top where the
  * composer is drawn over the feed), and `place(row, { follow })` the room's one explicit placement of a row under its
- * header (or its return to the newest message).
+ * header (or its return to the newest message). `beside()` is what else stands open in Main's feed and folds on the same
+ * press outside it and the same Escape (a work's earlier message, earlier_words.js): `{ row, at, fold(keep) }`, or null.
  */
 export function createRelayDecks({ feed, chatId = 0, present = () => true, onDomWrite = (write) => write(), formatTime = formatMsgTime,
-    reading = null, clearance = () => 72, band = null, place = null,
+    reading = null, clearance = () => 72, band = null, place = null, beside = () => null,
     lookupProject = async (room, signal) => {
         const data = await fetchJson(`/api/projects?chat_id=${encodeURIComponent(room)}`, { signal });
         return data?.projects?.length === 1 ? data.projects[0] : null;
@@ -86,7 +89,6 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
     const pictureLayers = new Set();
     const doc = feed.ownerDocument || globalThis.document;
     const frameStarts = new Set();
-    let openSeq = 0;
 
     function selectionTouches(sel, el) {
         if (!sel || sel.isCollapsed) return false;
@@ -355,7 +357,7 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         });
         // A press on the head is the head's: it never starts the card's own row press or selection.
         head.addEventListener('pointerdown', (event) => event.stopPropagation());
-        head.__openedAt = ++openSeq;
+        head.__openedAt = openedNow();
         return head;
     }
 
@@ -935,7 +937,8 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         const active = doc?.activeElement;
         if (active && el.contains(active) && active.matches?.(FIELD_SELECTOR)) return true;
         if (el.dataset.raw === '1' && !el.__relayFoldedRaw) return true;
-        return [...(el.querySelectorAll?.('details[open], [aria-expanded="true"]:not(.chat-relay-act):not(.chat-deck-head)') || [])].some(drawnNow);
+        return [...(el.querySelectorAll?.('details[open], [aria-expanded="true"]:not(.chat-relay-act):not(.chat-deck-head):not(.chat-earlier-line)') || [])]
+            .some(drawnNow);
     }
     function onPressStart(event) {
         letGo();
@@ -945,11 +948,13 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         if (layer?.el?.contains(event.target)) return;
         if (feed.contains(event.target)) hold();
         // A drawn map (its rows, its list, its way back) and a Team door only navigate: their presses fold no group.
-        const members = !heads.size
-            || event.target.closest?.(`.project-panel-backdrop, .nav-drawer-backdrop, .chat-find, .chat-quote--composer, .task-map, [data-team], ${JUMPS}`) ? []
-            : openGroups().filter((head) => !holds(head, event.target) && !head.__deckRun.some(protects))
-                .flatMap((head) => head.__deckRun);
-        if (members.length || caught) press = { id: event.pointerId, x: event.clientX, y: event.clientY, members, row: feedRow(event.target) };
+        const other = beside();
+        const folds = (heads.size || other)
+            && !event.target.closest?.(`.project-panel-backdrop, .nav-drawer-backdrop, .chat-find, .chat-quote--composer, .task-map, [data-team], ${JUMPS}`);
+        const members = !folds ? [] : openGroups().filter((head) => !holds(head, event.target) && !head.__deckRun.some(protects))
+            .flatMap((head) => head.__deckRun);
+        const row = folds && other && !other.row.contains(event.target) && !protects(other.row) ? other.row : null;
+        if (members.length || row || caught) press = { id: event.pointerId, x: event.clientX, y: event.clientY, members, beside: row, row: feedRow(event.target) };
     }
     const moved = (event, start) => Math.hypot(event.clientX - start.x, event.clientY - start.y) > 8;
     // A press that becomes a scroll or a drag lets go, as does one whose button went up where the page did not hear it
@@ -969,7 +974,6 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
     function takePressFolds(run) {
         const pending = pressFolds;
         pressFolds = null;
-        clearTimeout(foldTimer);
         // The click may insert a dated row and split a group before the fold. Follow its members, not the reused head.
         const current = new Set(pending?.members.map((el) => el.parentElement === feed ? el.__deckHead : null));
         return [...current].filter((head) => head?.isConnected && head.__deckRun[0].dataset.deck === 'open'
@@ -987,7 +991,7 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         clearTimeout(letGoTimer);
         if (upFrame) doc.defaultView?.cancelAnimationFrame?.(upFrame);
         upFrame = 0;
-        if (started?.members.length && event.button === 0 && event.detail !== 0 && !moved(event, started)) {
+        if ((started?.members.length || started?.beside) && event.button === 0 && event.detail !== 0 && !moved(event, started)) {
             // The row pressed (held under the press while it glided), else the one the click reached.
             const row = started.row?.isConnected ? started.row : feedRow(event.composedPath().find((el) => el.parentElement === feed));
             // Read as the click is dispatched: a navigation its target makes (the waiting pill's landing) claims a new one.
@@ -997,12 +1001,13 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
             // full native dispatch and its default focus/action finish before the viewport write moves the target.
             clearTimeout(foldTimer);
             foldTimer = setTimeout(() => {
-                const runs = takePressFolds([]);
+                const runs = takePressFolds([]), other = beside();
+                const alone = other?.row === started.beside && !protects(other.row) ? other : null;
                 // A room the press took off the screen (another page, a room over it) folds at once where it lies: the
                 // place it keeps for the reader's return and the focus of what is shown now stay as they are. A room a
                 // menu, a dialog or a layer covers keeps the group for what the press opened.
                 // A hidden window is not a navigation away from its room.
-                if (!runs.length || doc?.hidden) return;
+                if (!(runs.length || alone) || doc?.hidden) return;
                 const left = !roomPresent();
                 if (!left && (roomInert() || popupShown() || selected())) return;
                 // The view belongs to what the click placed: the row its navigation landed (the focus), else the rows in
@@ -1011,8 +1016,9 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
                 const focused = navigated ? feedRow(doc?.activeElement) : null;
                 const tucking = new Set(runs.flatMap((group) => group.slice(0, -1)));
                 const keep = left ? null : focused && !tucking.has(focused) && shows(focused.getBoundingClientRect(), readBand()) ? focused
-                    : navigated ? steadyRow(runs) : row && !tucking.has(row) ? row : keepFor(runs[0]);
-                setOpen(runs[0], false, { auto: true, keep, also: runs.slice(1) });
+                    : navigated ? steadyRow(runs) : row && !tucking.has(row) ? row : runs.length ? keepFor(runs[0]) : null;
+                alone?.fold(left ? null : keep || alone.row);
+                if (runs.length) setOpen(runs[0], false, { auto: true, keep, also: runs.slice(1) });
             }, 0);
         }
         if (caught) letGoTimer = setTimeout(letGo, 0);  // after the click and the fold it owes
@@ -1024,16 +1030,22 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
     // use, a selection). A group the reader left (out of sight, the keyboard elsewhere) folds where it lies, and the
     // view stays.
     function onKeyStart(event) {
-        if (event.key === 'Escape' && heads.size
+        if (event.key === 'Escape' && (heads.size || beside())
             && (!roomShown() || popupShown() || capsuleShown() || shellLayers()?.size() || selected())) ownedKeys.add(event);
     }
     function onKey(event) {
-        if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || ownedKeys.has(event) || !heads.size || !roomShown()) return;
+        if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || ownedKeys.has(event) || !(heads.size || beside()) || !roomShown()) return;
         const at = doc?.activeElement;
         if (at?.matches?.(FIELD_SELECTOR)) return;
-        const groups = openGroups();
+        const groups = openGroups(), other = beside(), own = groups.find((group) => holds(group, at));
+        if (other && !own && (other.row.contains(at) || groups.every((group) => group.__openedAt < other.at))) {
+            if (protects(other.row)) return;
+            event.preventDefault();
+            other.fold(other.row);
+            return;
+        }
         if (!groups.length) return;
-        const head = groups.find((group) => holds(group, at)) || groups.reduce((a, b) => (b.__openedAt > a.__openedAt ? b : a));
+        const head = own || groups.reduce((a, b) => (b.__openedAt > a.__openedAt ? b : a));
         const run = head.__deckRun;
         if (run.some(protects)) return;
         event.preventDefault();
