@@ -18,11 +18,13 @@ from typing import Iterator
 
 # Where the atomic writers place their temp siblings (the data root's own files aside): the
 # temp sweep walks only these, pruning trees with an owner of their own (a child drive goes
-# whole with its drive's GC; checkouts and runtimes are foreign). Never ``observability/``, and
-# never the Project shelves an owner Reset set aside (``projects/.before-reset-*``): they are the
-# owner's record now, no writer of ours works there and nothing automatic removes from them.
+# whole with its drive's GC; checkouts and runtimes are foreign; the custody trash is being
+# deleted, maybe right now). Never ``observability/``, and never the Project shelves an owner
+# Reset set aside (``projects/.before-reset-*``): they are the owner's record now, no writer
+# of ours works there and nothing automatic removes from them.
 ATOMIC_TEMP_DIRS = ("state", "logs", "memory", "projects", "task_results")
-_ATOMIC_TEMP_PRUNED = (("state", "headless_tasks"), ("state", "review_checkouts"), ("state", "cx"))
+_ATOMIC_TEMP_PRUNED = (("state", "headless_tasks"), ("state", "review_checkouts"), ("state", "cx"),
+                       ("state", "custody_trash"))
 
 
 # A file name is at most 255 bytes on the filesystems Ouroboros runs on (a physical limit).
