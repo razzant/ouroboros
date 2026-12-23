@@ -108,6 +108,9 @@ def _effective_task_result(parent: pathlib.Path, task_id: str) -> Dict[str, Any]
 # install created helper drives three to four times faster than the passes released them (a lap of
 # ~10k drives took days, and a transient hold waited the whole lap for its retry).
 DRIVE_SETTLEMENTS_PER_PASS = 64
+# ... or once this long at it, after one attempt at least: only a pass's end records the place it reached, so one that
+# spent hours on slow attempts began again from the same drive after each restart.
+DRIVE_PASS_SEC = 600.0
 
 
 def _prompt_settlement(result: Dict[str, Any]) -> bool:
@@ -253,7 +256,7 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
     """The prune both layouts share: cheap per-name facts select possible work;
     fresh strict canonical status/date and existing checks still decide eligibility.
     Settlement through ``task_custody.settle_child_drive`` runs family by family (``_walk_place``) after ``after``
-    (wrapping), at most ``budget`` attempts per call; ``cursor`` is the place of the last drive that walk attempted and
+    (wrapping), at most ``budget`` attempts or ``DRIVE_PASS_SEC`` per call; ``cursor`` is the place of the last drive that walk attempted and
     never moves back;
     ``deferred`` the unreached rest (no verdict is read and no row decoded for it). A pass's adoption allowance
     (``_ADOPT_PER_PASS_LIMIT`` adoptions, none later than the gate's clock allows after the first one begun:
@@ -369,7 +372,8 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
                     youngest = _earliest(youngest, retention_at if retention_at is not None else task_dir.stat().st_mtime)
                     report["skipped"].append({"task_id": task_id, "reason": "younger_than_retention"})
                     continue
-            if ((stop is not None and stop()) or (budget is not None and attempts >= budget)
+            if ((stop is not None and stop())
+                    or (budget is not None and (attempts >= budget or attempts and time.monotonic() - began > DRIVE_PASS_SEC))
                     or (spent and task_id in ahead)):  # ... or a carried drive behind one that found the allowance spent
                 defer(task_id)
                 continue

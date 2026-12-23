@@ -316,8 +316,9 @@ def test_a_copy_recorded_while_its_sources_drive_retires_holds_it_and_the_move_r
     assert (held["status"], held["reason"]) == ("retained", "copy_source_in_use") and drive.is_dir()
     monkeypatch.setattr(services, "preserve_drive_service_logs", preserve)
     late.unlink()
+    # One that lands after the family is proven moves the records' generation: read again off the lock, it holds.
     changed = settle_child_drive(data, "parent", drive, live=lambda _task: False, guard=guard(True))
-    assert (changed["status"], changed["reason"]) == ("retained", "copy_records_changed") and drive.is_dir()
+    assert (changed["status"], changed["reason"]) == ("retained", "copy_source_in_use") and drive.is_dir()
     # Asked again on the next pass, never laid to rest by a verdict a copy record cannot move (Fable REV3 R3-1).
     assert {"copy_source_in_use", "copy_records_unreadable", "copy_records_changed"} <= task_custody.TRANSIENT_RETENTIONS
     late.unlink()

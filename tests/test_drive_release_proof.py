@@ -176,7 +176,7 @@ def test_launch_reads_that_never_stand_leave_the_next_drive_usable(tmp_path, mon
         churn.setattr(drive_use, "_scope_stamp", stamp)
         outcome = _settle(root, drive, use=use)
     assert (outcome["reason"], outcome["detail"]) == (drive_use.PROCESS_PENDING, drive_use.SHARED_MOVED)
-    taken = [False, *[True] * drive_use.LAUNCH_READS]  # the pass's own read, then the move's bounded reads
+    taken = [False, *[True] * drive_use.LAUNCH_READS * drive_use.MOVE_PROOFS]  # the pass's own read, then the move's bounded reads
     assert reads == taken and drive.is_dir()
     assert not task_custody.drive_use_observation(use, sibling, "sibling").reason
     assert task_custody.settle_child_drive(root, "sibling", sibling, live=not_live, use=use)["status"] == "removed"
@@ -338,6 +338,86 @@ def _denied_sibling():
     pid, birth = 7_455_321, "Fri Nov 22 15:00:00 2019"
     return pid, birth, {"marker_role": "task", "settled": True,
                        "unverified": [{"pid": pid, "birth": birth, "reason": UNVERIFIED_DENIED}]}
+
+
+@contextmanager
+def _last_check(before=lambda: None):
+    """The supervisor's interlock around a move's last check; ``before()`` runs between the proof and it."""
+    from supervisor import queue
+
+    before()
+    with queue.task_settlement_interlock() as allowed:
+        yield allowed
+
+
+def test_the_moves_of_a_pass_read_each_relatives_address_once_and_compare_two_stamps_of_it(tmp_path, monkeypatch):
+    """Every drive of a family is proven against all its members. One pass reads what another member's execution address
+    holds once, however many of the family's drives it moves; each move's last check compares its store and the folder
+    no new file can join unseen. A scope marker that comes there keeps the next drive, and is read then."""
+    from ouroboros import process_scope, store_connections
+    from supervisor import queue
+
+    root = tmp_path / "data"
+    drive, sibling, _other = _family(root)
+    third, fourth, last = (_drive(root, "task_drives", key) for key in ("third", "fourth", "last"))
+    for task, path in (("third", third), ("fourth", fourth), ("last", last)):
+        write_task_result(root, task, "completed", parent_task_id="lead", root_task_id="lead", child_drive_root=str(path))
+        write_task_result(path, task, "completed")
+    use, real, real_stamp, read, compared = (drive_use.DriveUse(root, not_live, before_publish=True),
+                                             drive_use.DriveUse._execution_processes, drive_use._scope_stamp, Counter(), [])
+
+    def execution(self, address, *args, **kwargs):
+        read.update([address.name] if self.moving else [])
+        try:
+            return real(self, address, *args, **kwargs)
+        finally:
+            store_connections.close_connections()  # as the pool lets go of all but its latest: no log stands beside a store
+
+    def stamp(source):
+        if queue._queue_lock._is_owned() and not isinstance(source, tuple):
+            compared.append(source)
+        return real_stamp(source)
+
+    monkeypatch.setattr(drive_use.DriveUse, "_execution_processes", execution)
+    monkeypatch.setattr(drive_use, "_scope_stamp", stamp)
+
+    def settle(task, path, before=lambda: None):
+        read.clear(), compared.clear()
+        return task_custody.settle_child_drive(root, task, path, live=not_live, use=use, guard=lambda: _last_check(before))
+
+    once = {"sibling": 1, "third": 1, "fourth": 1, "last": 1}
+    assert settle(TASK, drive)["status"] == "removed" and read == {TASK: 2, **once}
+    assert settle("sibling", sibling)["status"] == "removed" and read == {"sibling": 2}
+    assert sorted(path.name for path in compared if last in path.parents) == ["current.sqlite", "state"]
+    assert [path for path in compared if path == drive or drive in path.parents] == [drive], "it left: nothing beneath to ask"
+    assert settle("third", third)["status"] == "removed" and read == {"third": 2}, "nor is one that just left thought to stand"
+    held = settle("fourth", fourth, lambda: process_scope.task_scope_marker(last, "last"))
+    assert held["reason"] == drive_use.PROCESS_PENDING and read == {"fourth": 2} and fourth.is_dir()
+    assert settle("fourth", fourth)["reason"] == drive_use.PROCESS_PENDING and read["last"] == 1, "read again since it moved"
+    marker = process_scope.task_scope_record(last, "last")["marker"]
+    assert process_scope._retire_record(process_scope.task_scope_path(last, "last"), marker)
+    assert settle("fourth", fourth)["status"] == "removed"
+
+
+def test_a_log_that_stands_empty_beside_a_relatives_store_is_compared_by_name(tmp_path, monkeypatch):
+    """An empty log reads as none, since a connection that closes can leave or take one. One that fills does not move
+    its folder, whose stamp therefore cannot speak for it."""
+    root = tmp_path / "data"
+    drive, sibling, _other = _family(root)
+    write_task_result(sibling, "sibling", "completed")
+    log, real = sibling / "state" / "current.sqlite-wal", drive_use.DriveUse._execution_processes
+
+    def execution(self, address, *args, **kwargs):
+        answer = real(self, address, *args, **kwargs)
+        if address.name == "sibling":
+            log.touch()  # another connection's, once the store was read
+        return answer
+
+    monkeypatch.setattr(drive_use.DriveUse, "_execution_processes", execution)
+    held = _settle(root, drive, guard=lambda: _last_check(lambda: log.write_bytes(b"a frame")))
+    assert held["reason"] == drive_use.PROCESS_PENDING and drive.is_dir()
+    log.unlink()
+    assert _settle(root, drive, guard=_last_check)["status"] == "removed" and log.exists()
 
 
 @pytest.mark.parametrize("returned", ["before the move's proof", "at the guard"])

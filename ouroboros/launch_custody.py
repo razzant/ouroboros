@@ -40,13 +40,15 @@ class LaunchCustody(NamedTuple):
 
 
 def read_custody(drive_root: Any, *, strict: bool = True, every_drive: bool = False, watch=None,
-                 ledger_reads=None, checkpoint=None, pid_versions=None) -> LaunchCustody:
+                 ledger_reads=None, checkpoint=None, pid_versions=None, owners=None) -> LaunchCustody:
     """A launch's row is its own drive's latest (one read per drive) or, once that is gone, its ownership copy's; what
     the copy names beside it comes with it (``process_custody._launch_target``). Rows are as stored, so a sweep's
     survivors still match its ledger. Without ``every_drive`` a launch of another drive stays out: a sweep compacts
     only this drive's ledger. What cannot be read makes its launch ``unknown``; what no row can attribute (a damaged
     copy of a launch nothing else names, an unreadable set) makes the selection ``blind`` for every owner.
-    ``watch`` sees the exact carriers before each read (shared or a launch's own ledger)."""
+    ``watch`` sees the exact carriers before each read (shared or a launch's own ledger). ``owners`` leaves another
+    work's launch at what its ownership copy says, its own drive unread, unless a damaged copy needs every row to be
+    told whose it is."""
     from ouroboros.owned_shutdown import (
         PENDING_DIRNAME, _ledgered_launch, installation_root, owned_processes_path, owned_records,
     )
@@ -78,6 +80,11 @@ def read_custody(drive_root: Any, *, strict: bool = True, every_drive: bool = Fa
         copy = record["ledger_entry"]
         key = pc.custody_key(copy)
         local = key in ledgers[here][1]
+        owner = str(copy.get("owner_task") or record.get("owner_task") or record.get("task_id") or "")
+        if owners is not None and not (local or damaged) and owner and owner not in owners:
+            rows.append(copy)
+            copies[id(copy)] = pc._copy_names(copy)
+            continue
         home = here if local else pathlib.Path(record.get("drive_root") or here).resolve(strict=False)
         if home != here and not every_drive:
             continue

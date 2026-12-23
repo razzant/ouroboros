@@ -1412,7 +1412,7 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
     generation closed): file census, addressed rechecks and rename under it; database prep and process reads off it.
     ``stop()`` closes a maintenance generation between phases. ``admission_rollback`` excepts one never-started occupant.
     Returns ``{"status": "removed" | "retained", "reason", "published"}``, plus ``detail`` ``drive_use.SHARED_MOVED`` when
-    only installation-wide process carriers moved under the reads and proofs it took (they name no owner). A prune
+    the installation-wide process carriers overtook the last proof it may take (``drive_use.renewed``). A prune
     ``report`` also gets a kept drive, the moved entry (``trash``) and step seconds (``under_q_sec`` per entry of the
     guard, ``move_phases_sec``, in the ``headless_task_drive_prune`` event, not the job row). ``owed``: the pass's one read
     of the kept-output debts (``owed_declarations``) for the first gate; the move rechecks with its own.
@@ -1490,7 +1490,8 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
             if settle_unanswered_owner_words(canonical, item["task_id"]) is None:
                 raise _Retained("owner_receipt_owed")  # a receipt or a lane-held answer is still owed: the next pass
         refusal = prepared[0].get("refusal_stamp") if rollback else None
-        for left in reversed(range(drive_use.MOVE_PROOFS)):  # a fresh proof and barrier while only shared process carriers move
+
+        def proven_move() -> None:
             probe = selection.for_move() if not rollback or refusal is not None else None
             if probe is None:
                 proof = drive_use.Use()
@@ -1561,9 +1562,7 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
                     with measured("store_stamp_recheck"):
                         if recheck_store() != stamp or (_identity(base), _identity(drive)) != drive_identity:
                             raise _Retained("drive_occupant_changed")
-                        if hold := drive_use.process_sources_changed(proof.scopes, proof.shared):
-                            if hold == drive_use.SHARED_MOVED and left:
-                                continue  # only shared carriers moved: leave Q and every lock, then prove this family again
+                        if probe is not None and (hold := probe.sources_changed(proof)):
                             raise _Retained(hold)
                     if closed():
                         raise _Retained("generation_closed")
@@ -1571,7 +1570,8 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
                         os.replace(base, trash)
                     if report is not None and "trash" in report:  # at the move: whatever fails later, the drive is this entry
                         report["trash"][tid] = trash.name
-            break
+
+        drive_use.renewed(proven_move, _Retained)
         outcome.update(status="removed")  # the moved drive is deleted by the maintenance child (remove_custody_trash)
     except _Retained as retained:
         # A fenced write surfaces as its caller's own failure reason: a closed generation names the close.
