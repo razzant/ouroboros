@@ -740,7 +740,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         /** The host resolves the address; the optional citation belongs to the sender. */
         frameField: (ref = staged) => (ref ? { reply_to: ref.address, ...(ref.excerpt ? { reply_excerpt: ref.excerpt } : {}) } : {}),
         canSelect: selection.canSelect,
-        selectText: selection.select,
+        selectText(row, ...at) { earlier?.surface(row); selection.select(row, ...at); },
         refreshSelection: selection.refreshFor,
         /** The local echo of a reply, shaped like a row so it draws the same quote (it has no row address yet). */
         echoRow: () => (staged ? { reply_to: staged } : null),

@@ -13,6 +13,7 @@ import { historyNodeIsHeld } from './chat_history_replay.js';
 import { openedNow } from './chat_relay_deck.js';
 import { replyLine } from './chat_reply_quote.js';
 import { compareTimelineOrder } from './chat_timeline_order.js';
+import { play, sheetTiming } from './motion.js';
 
 const NOTICE = 'main_notice';  // what a work writes to the owner in Main; its ending there never folds
 const WORDS = new Set([NOTICE, 'project_completion_summary']);
@@ -138,6 +139,37 @@ export function createEarlierWords({ feed, reading, kin = () => [], replying = (
         followed = following ? still : null;
     }
 
+    // The rows near the view, outward from `row`, as they are drawn.
+    function near(row, { top, bottom }) {
+        const far = bottom - top, boxes = new Map();
+        for (const step of ['previousElementSibling', 'nextElementSibling']) {
+            for (let el = row; el; el = el[step]) {
+                const box = el.getBoundingClientRect();
+                if (!box.height) continue;
+                boxes.set(el, box);
+                if (box.bottom < top - far || box.top > bottom + far) break;
+            }
+        }
+        return boxes;
+    }
+
+    // The height lands at once, inside the write; the rows around ride to their new places as a group of notes does, and
+    // what changed fades in where it stands. A row not read before sets out as its neighbour does, and none rides past
+    // the content's end, which would grow it.
+    function ride(was, now, changed, duration) {
+        const end = feed.getBoundingClientRect().top + feed.scrollHeight - feed.scrollTop;
+        let way = 0;
+        const ways = [...now].map(([el, box]) => {
+            if (was.has(el)) way = was.get(el).top - box.top;
+            return [el, Math.min(way, end - box.bottom)];
+        });
+        for (const [el, by] of ways) {
+            const from = { transform: `translateY(${by}px)` };
+            if (changed.includes(el)) play(el, [{ ...from, opacity: 0 }, { transform: 'none', opacity: 1 }], duration);
+            else if (Math.abs(by) >= 0.5) play(el, [from, { transform: 'none' }], duration);
+        }
+    }
+
     // One write for both: what stood open folds as another opens. `keep`, the row pressed, holds its place; a message
     // shut from its middle leaves its line at the top of what he sees.
     function turn(next, keep = null) {
@@ -145,6 +177,7 @@ export function createEarlierWords({ feed, reading, kin = () => [], replying = (
         if (prior === next) return;
         const sight = view(), box = keep?.getBoundingClientRect();
         const pressed = Boolean(box) && box.bottom > sight.top && box.top < sight.bottom;
+        const was = pressed ? near(keep, sight) : null;
         if (next && pressed && position.stick) stay(position);
         position.mutate(() => {
             if (prior) shut(prior);
@@ -158,12 +191,14 @@ export function createEarlierWords({ feed, reading, kin = () => [], replying = (
         } else if (pressed) {
             // Near the composer the message rises to be read whole, and never past the bar.
             const { top, bottom } = next.getBoundingClientRect(), by = Math.min(Math.max(0, bottom - sight.bottom), top - sight.top);
-            if (Math.abs(by) <= 1) return;
-            stay(position);
-            feed.scrollTop += by;
-            position.scroll();
-            position.remember(true);
+            if (Math.abs(by) > 1) {
+                stay(position);
+                feed.scrollTop += by;
+                position.scroll();
+                position.remember(true);
+            }
         }
+        if (was) ride(was, near(keep, sight), [prior, next], sheetTiming()[next ? 'open' : 'close']);
     }
 
     const isLine = (row) => Boolean(row && lines.has(row) && row.classList.contains('is-folded'));
