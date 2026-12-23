@@ -660,6 +660,13 @@ def resumes_on_lane(task: Any) -> bool:
                 and not (task.get("detached_at") or metadata.get("detached_at")))
 
 
+def saved_opening(task: Any) -> bool:
+    """My human's words a closed update or Restart door saved, their first step still owed: that turn reads the next
+    words of its chat too, as an admitted one awaiting its carrier does (one author per conversation)."""
+    return (isinstance(task, dict) and bool(task.get(PREPARE_KEY)) and not task.get("admission_author")
+            and resumes_on_lane(task))
+
+
 def saved_carrier(task: Dict[str, Any], drive_root: Any) -> Dict[str, Any]:
     """The carrier record a saved queued row lacks, from the same task's own result; else ``{}``. Never raises.
 

@@ -419,10 +419,14 @@ def repo_writer_admission_fact(*, quiz: bool = False) -> tuple[str, str, dict]:
 
 
 def repo_writer_task_allowed(task: Dict[str, Any]) -> bool:
-    """Only the tx-authorized resolver may dispatch while the gate is closed."""
+    """Only the tx-authorized resolver may dispatch while the gate is closed, and beside it, as a new conversation
+    does, one its lane continues or a closed door saved (``worker_chat_lane.owner_conversation_gate_open``)."""
     metadata = task.get("metadata")
     if not isinstance(metadata, dict) or "managed_update" not in metadata:
-        return not repo_writer_admission_closed()
+        from supervisor.conversation_lane import resumes_on_lane
+        from supervisor.worker_chat_lane import owner_conversation_gate_open
+
+        return not repo_writer_admission_closed() or resumes_on_lane(task) and owner_conversation_gate_open()
     # A restored resolver needs its original transaction even if a foreign/missing checkout has no active marker.
     try:
         from supervisor.update_merge import authorized_assisted_task

@@ -186,7 +186,7 @@ def _route_project_chat_to_running_task(
     """Deliver ordinary room input to its sole live reader, under admission locks.
 
     Queued or paused roots remain explicit tell_task targets, never implicit
-    readers. Zero or several readers starts a fresh head in this room; the
+    readers (but my human's words a closed door saved: ``room_reader.is_reading``). Zero or several readers starts a fresh head in this room; the
     model chooses whether to relay, move, detach, answer or start work. A late
     answer or a press on a finished author's card (``thread_of``: that author)
     reads only a head that a late answer or press of the same author started,
@@ -301,6 +301,9 @@ def _route_main_followup(
                        for meta in (running.get(str(row["task_id"])),)
                        for key in (_owner_turn_key(ctx, row, meta, chat_id),)
                        if key and not _owner_turn_closed(row, meta, key)]
+        if not owner_turns:  # words a closed update or Restart door saved: their turn has not started, and reads these too
+            owner_turns = [(row, None, "") for row in roots.rows(chat_id) if row.get("room_reader")
+                           and row.get("status") == "pending" and str(row.get("task_id") or "") != excluded]
         if len(owner_turns) != 1:
             return ""
         row, meta, key = owner_turns[0]

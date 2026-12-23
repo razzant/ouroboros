@@ -22,9 +22,9 @@ and a registered actor; ``stop_direct_chat_turn`` and the agent-lock arming
 (``workers.arm_direct_chat_turn``) serve only such registered actors — every row,
 inline or carried, is stopped by the pooled custody (finalize intent, then the kill).
 
-Turns are refused while the repo-writer gate is closed for a DESTRUCTIVE update
-window (apply/replace prologue, materialization, rollback), so a managed update
-never races a turn that could touch the checkout mid-reset. While the ONE
+While the repo-writer gate is closed for a DESTRUCTIVE update window (apply/replace
+prologue, materialization, rollback) written words wait in the durable queue and a live
+call is refused, so a managed update never races a turn that could touch the checkout. While the ONE
 authorized assisted resolver holds the repository (``assisted_resolution`` /
 ``committing_assisted``) the lanes stay open: conversation admission is not
 repo-writing permission — the registry's managed-update guard refuses every
@@ -1325,8 +1325,6 @@ def _defer_chat_for_restart(task: dict, chat_id: int, metadata: Optional[dict], 
     from supervisor.active_activity import reply_expected
     from supervisor.conversation_lane import stamp_conversation_seed
 
-    if task.get("image_base64"):
-        _store_inline_image(task, (task.pop("image_base64"), task.get("image_mime") or "image/jpeg"))
     task["drive_root"] = str(_pool().DRIVE_ROOT)
     stamp_conversation_seed(task, str((metadata or {}).get("client_message_id") or ""), quiet=False, census={},
                             reply_expected=reply_expected({"metadata": metadata or {}}))
@@ -1355,8 +1353,8 @@ def _defer_chat_for_restart(task: dict, chat_id: int, metadata: Optional[dict], 
         except Exception:  # the row is accepted all the same: a boot its update did not name it to holds it for Resume
             log.warning("Turn %s is saved, but its update's return did not name it", task["id"], exc_info=True)
     text, said = (phrase("turn_saved_for_restart", "Saved for execution after Restart.") if update is None else
-                  phrase("turn_saved_for_update", "Your message is saved. It starts by itself when the update ends, "
-                         "or after the next Restart."))
+                  phrase("turn_saved_for_update", "Your message is saved. It starts by itself when the update ends; "
+                         "if it does not, press Resume on it."))
     _pool().send_with_budget(chat_id, text, **in_app, **carried(ack, said), role="system", system_type="restart_notice")
 
 
@@ -1568,7 +1566,7 @@ def auto_resume_after_restart() -> None:
         if not (_pool().DRIVE_ROOT / "state" / "pending_restart_verify.json").exists():
             return
 
-        if not conversation_turn_live():
+        if not conversation_turn_live() and owner_conversation_gate_open():  # no one typed it: never saved as my human's
             from ouroboros.places import paused_places_sentence
 
             # The admission is short (the body runs in a carrier): no thread of its own.
