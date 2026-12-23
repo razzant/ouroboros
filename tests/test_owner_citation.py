@@ -472,6 +472,29 @@ def test_a_places_note_keeps_his_whole_message_or_press_as_his_from_any_room(tmp
     assert _configure(work, "add_note", place, text="He agreed.")["notes"][-1]["author"] == places.AUTHOR_OUROBOROS
 
 
+def test_a_word_that_carried_a_call_in_a_places_own_turn_is_told_where_it_can_stay(tmp_path, work):
+    """Shown, his word serves this work alone; in the place's notes it serves the next ones. Said once the call ran, in that
+    place's own turn, until a note there holds the row."""
+    from ouroboros.place_words import with_destination_facts
+    from ouroboros.tools.tool_result import ToolResult
+
+    place, address, ran = _place(tmp_path, "active"), _said(tmp_path, "Write there freely."), ToolResult(status="ok", code="OK", text="Sent.")
+    turn = _work(tmp_path, presence_event_identity="ev-1", focus={"place_id": place.place_id})
+
+    def after(ctx, result=ran, shown=address):
+        return with_destination_facts(ctx, "run_command", RUN, result, shown=shown)
+
+    told = after(turn)
+    filing = {"action": "add_note", "place_id": place.place_id, "owner_words": address}
+    assert json.dumps(filing) in told.text and told.producer_text == "Sent." and told.host_annotations
+    for unrun in (ToolResult(status="blocked", code="SAFETY_RETURNED", text="Not run."), ToolResult(
+            status="unavailable", code="SAFETY_UNAVAILABLE", text="Not read.")):
+        assert after(turn, unrun) is unrun
+    assert after(turn, shown="") is ran and after(work) is ran
+    assert after(_work(tmp_path, focus={"place_id": place.place_id})) is ran  # work it handed off answers nobody there
+    assert _configure(turn, "add_note", place, owner_words=address)["notes"] and after(turn) is ran
+
+
 def test_a_silent_place_and_his_note_change_by_a_cited_word_and_never_without_one(tmp_path, work):
     place = _place(tmp_path)
     assert "Only your human switches a place to Active" in _configure(work, "set_state", place, state="active")
