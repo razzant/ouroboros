@@ -791,9 +791,9 @@ def saved_turn_record(task: Mapping[str, Any], drive_root: Any, *, carried: Any 
             presence = (base.get("metadata") or {}).get("presence") or {}
             base["text"] = str(presence.get("observed_text") or task.get("text") or "")
             contract = base["task_contract"]  # a turn cut before its first call has its files in no transcript yet
-            base.update({key: contract[key] for key in ("attachment_manifest", "attachment_manifest_ref") if contract.get(key)})
             from ouroboros.artifacts import render_attachment_lines
             if files := render_attachment_lines(contract):
+                base["attachment_manifest"] = copy.deepcopy(contract["attachment_manifest"])  # its images, for the first input
                 base["text"] = f"{base['text']}\n\n[ATTACHMENTS]\n{files}\n[END_ATTACHMENTS]".strip()
     if base is None:
         return None
@@ -1178,12 +1178,17 @@ def reenter(ctx: Any) -> _SavedCarrier | None:
     if state is None or state.entered or state.task_id != str(getattr(ctx, "task_id", "") or ""):
         return None
     state.entered = True
+    from ouroboros.local_custody_repair import repair_ended_local_custody
     from ouroboros.presence_continuation import _custody_blockers, _hard_stop_check
 
     stop = _hard_stop_check(ctx)
     if not state.lease.reacquire(stop):
         ctx._presence_conversation_lost = stop.reason or "cancelled"
         return state
+    try:  # its own dead worker's calls, before the look: no wait then depends on the startup sweep
+        repair_ended_local_custody(state.root, [state.task_id], root_task_id=state.task_id)
+    except Exception:
+        log.warning("Presence %s: its dead worker's calls stay held for the startup sweep", state.task_id, exc_info=True)
     while _custody_blockers(state.root, state.task_id, scope=True, over=_CALL_OVER) and not stop():
         time.sleep(_HOLD_POLL_SEC)
     if stop.reason:
@@ -1230,8 +1235,7 @@ def carry_saved_turn(task: dict[str, Any], out_q: Any, repo_dir: Any, drive_root
                  "_is_direct_chat": True, "status": str(ended.get("status") or ""),
                  "reason_code": str(ended.get("reason_code") or ""), "outcome_axes": ended.get("outcome_axes") or {}}]
     if built is not task:  # a seed recovery could not adopt: the turn's own built fields from the row its start wrote
-        task = {**task, **{key: built[key] for key in (*_STORED_FIELDS, "text")
-                           if key in built}}
+        task = {**task, **{key: built[key] for key in (*_STORED_FIELDS, "text", "attachment_manifest") if key in built}}
     task.pop(PRESENCE_RUN_KEY, None)
     metadata = task.get("metadata") if isinstance(task.get("metadata"), Mapping) else {}
     record = stored.get("presence_continuation") if isinstance(stored.get("presence_continuation"), dict) else {}

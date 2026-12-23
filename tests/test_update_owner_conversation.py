@@ -199,6 +199,7 @@ def test_the_next_words_join_the_ones_the_closed_door_saved(tx_repo, tmp_path, m
     """"Do it on Monday", "no, on Tuesday": two authors would act on them side by side once the door opens. As beside a
     turn that awaits its carrier, one turn reads both; words sent as new work still start their own."""
     from ouroboros import owner_mailbox, server_owner_routing
+    from ouroboros.server_routing_context import addressable_roots
     from supervisor import queue
     from tests.test_new_work_choice import ASSIGNED
 
@@ -221,6 +222,9 @@ def test_the_next_words_join_the_ones_the_closed_door_saved(tx_repo, tmp_path, m
     assert next_words("And a separate thing", "third", new_work=ASSIGNED) == ""
     assert [entry["text"] for entry in owner_mailbox.drain_owner_entries(workers.DRIVE_ROOT, row["id"], set())] == ["No, on Tuesday"]
     assert [task["id"] for task in workers.PENDING] == [row["id"]]
+    chosen = addressable_roots(ctx)
+    workers.PENDING.clear()  # my human stops it while the next message is on its way: the words start a turn of their own
+    assert server_owner_routing._route_main_followup(ctx, 1, "Are you there?", "fourth", task_metadata={}, roots=chosen) == ""
 
 
 def test_words_written_after_the_updates_list_was_taken_return_with_it(tx_repo, tmp_path, monkeypatch):

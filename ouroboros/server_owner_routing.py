@@ -204,7 +204,8 @@ def _route_project_chat_to_running_task(
     try:
         steerable = [row for row in (roots if roots is not None else addressable_roots(ctx)).rows(chat_id)
                      if row.get("room_reader") and (not thread_of or row.get("late_input_of") == thread_of)
-                     and _ordinary_room_reader(ctx, row) and not (from_connector and _opened_by_note(ctx, row))]
+                     and _ordinary_room_reader(ctx, row) and not (from_connector and _opened_by_note(ctx, row))
+                     and not (note and row.get("status") == "pending")]  # a saved opening reads my human's words alone
         if thread_of:
             steerable = sorted(steerable, key=_start_order)[:1]
         # Exactly one candidate => unambiguous transport. Zero or many => a routing
@@ -398,7 +399,7 @@ def _deliver_to_reader(
             tid,
             task=task_obj or candidate,
             project_id=str((task_obj or candidate).get("project_id") or ""),
-            fallback="" if owner_key else "Task",
+            fallback="" if owner_key or candidate.get("status") == "pending" else "Task",
         )
         from ouroboros.conversation_lease import author_intake_accepting
         from ouroboros.owner_mailbox import mailbox_drain_ended, write_owner_message
@@ -494,6 +495,11 @@ def _deliver_to_reader(
                 live_meta = getattr(ctx, "RUNNING", {}).get(tid)
                 if isinstance(live_meta, dict):
                     task_obj = live_meta.get("task") if isinstance(live_meta.get("task"), dict) else live_meta
+                else:  # a saved opening, read as it stands under Q: a Stop may have taken it since it was chosen
+                    task_obj = next((row for row in list(getattr(ctx, "PENDING", None) or ())
+                                     if str(row.get("id") or "") == tid), None)
+                    if task_obj is None:
+                        return ""
                 from ouroboros.extension_late_result import restricted_return
                 if restricted_return(task_obj):
                     return ""  # including an explicit follow-up in this Project: the owner gets a normal turn

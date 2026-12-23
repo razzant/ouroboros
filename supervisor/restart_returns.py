@@ -80,16 +80,19 @@ def its_places_alone(task: dict, root: Any) -> bool:
 
 def ends_with_its_place(task: dict, root: Any, named: set) -> bool:
     """Whether boot leaves a queued correspondent's turn out of the queue: no returning door named it (Quit, a crash,
-    Panic). Its row says so here, since a hold may have written it ``scheduled``, which every reader takes for the
-    queue's custody; its place's recovery then ends it as an unnamed RUNNING one. A row that cannot be written stays."""
-    from ouroboros.task_results import STATUS_INTERRUPTED, write_task_result
+    Panic). Its place's recovery then ends it as an unnamed RUNNING one; a hold may have written its row ``scheduled``,
+    which every reader takes for the queue's custody, so that word goes here. A row this server already runs, or one
+    that cannot be read or written, stays."""
+    from ouroboros.task_results import STATUS_INTERRUPTED, STATUS_SCHEDULED, load_task_result, write_task_result
+    from supervisor import queue
 
     task_id = str(task.get("id") or "")
-    if task_id in named or not its_places_alone(task, root):
+    if task_id in named or task_id in queue.RUNNING or not its_places_alone(task, root):
         return False
     try:
-        write_task_result(pathlib.Path(root), task_id, STATUS_INTERRUPTED,
-                          result="The application stopped before this conversation's returned turn could continue.")
+        if (load_task_result(pathlib.Path(root), task_id, strict=True) or {}).get("status") == STATUS_SCHEDULED:
+            write_task_result(pathlib.Path(root), task_id, STATUS_INTERRUPTED,
+                              result="The application stopped before this conversation's returned turn could continue.")
     except Exception:
         log.warning("Returned turn %s stays queued: its end could not be written", task_id, exc_info=True)
         return False

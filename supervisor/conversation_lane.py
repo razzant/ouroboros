@@ -662,9 +662,12 @@ def resumes_on_lane(task: Any) -> bool:
 
 def saved_opening(task: Any) -> bool:
     """My human's words a closed update or Restart door saved, their first step still owed: that turn reads the next
-    words of its chat too, as an admitted one awaiting its carrier does (one author per conversation)."""
+    words of its chat too, as an admitted one awaiting its carrier does (one author per conversation). A deferred card
+    answer is its own (``update_quiz_turn``): a body that cannot read its interval keeps it held."""
+    from ouroboros.answer_facts import WAITING_ANSWER_SEQ
+
     return (isinstance(task, dict) and bool(task.get(PREPARE_KEY)) and not task.get("admission_author")
-            and resumes_on_lane(task))
+            and WAITING_ANSWER_SEQ not in (task.get("metadata") or {}) and resumes_on_lane(task))
 
 
 def saved_carrier(task: Dict[str, Any], drive_root: Any) -> Dict[str, Any]:
