@@ -27,7 +27,7 @@ def standing_story(snapshot):
     story: the same at every level, so sorted once a snapshot."""
     groups = vars(snapshot).get("_standing_story")
     if groups is None:
-        groups = vars(snapshot)["_standing_story"] = told, retold, accounts, pages, standing = {}, [], [], [], []
+        groups = told, retold, accounts, pages, standing = {}, [], [], [], []
         for entry in snapshot.story:
             if teller := entry.get("told_by"):
                 told.setdefault(teller, []).append(entry)
@@ -36,6 +36,7 @@ def standing_story(snapshot):
             else:
                 (accounts if entry["kind"] == "account" else pages).append(entry)
                 standing.append(entry)
+        vars(snapshot)["_standing_story"] = groups  # whole or not at all: a story that cannot be sorted fails each reader
     return groups
 
 
