@@ -40,7 +40,7 @@ admit the exact resulting files as Modified, not grant access. An observation
 alone admits nothing (see "Repair task path scheme and edit tools"). For an owner-requested edit in an ordinary
 task, `skill_owner_action(action="attest")` can carry the owner's Skip for the
 exact revision (`expected_content_hash`, `owner_source`); preflight still runs.
-For blockers and other acceptance bases see the [Skill Review Checklist](CHECKLISTS.md#severity-rules-1).
+For blockers and other acceptance bases see the [Skill Review Checklist](CHECKLISTS.md#severity-rules).
 
 There are three skill types:
 

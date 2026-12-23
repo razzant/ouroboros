@@ -120,12 +120,6 @@ class Service(Notices, Authority):
         """The person disabled this connection (their saved choice, read without the connection lock)."""
         return connection in (self._settings().get("declined") or [])
 
-    def _max_hops(self) -> int:
-        try:
-            return max(1, min(c.HARD_MAX_HOPS, int(self._settings().get("max_hops") or c.DEFAULT_MAX_HOPS)))
-        except (TypeError, ValueError):
-            return c.DEFAULT_MAX_HOPS
-
     # -- list / read ---------------------------------------------------------------------------------
     def list(self, program: str = "all", workspace_path: str = "", include_closed: bool = False,
              limit: int = 20, after: str = "") -> dict:
@@ -355,8 +349,6 @@ class Service(Notices, Authority):
               previous: Optional[dict], notices: list, started: float, ref: str, profile: str,
               verification_ref: str, now_for: str, delivery: str) -> dict:
         hop = int((previous or {}).get("hop") or 0) + 1  # counted from our own records, never from message text
-        if hop > self._max_hops():
-            return _result(c.LOOP_LIMIT_REACHED, f"hop {hop} exceeds max_hops {self._max_hops()}")
         origin = self._origin(ctx)
         if origin.get("unavailable"):  # before any setting change, queue slot or send: no room could take an answer
             return _result(c.FAILED, "this work's Project is closed or its room could not be confirmed "

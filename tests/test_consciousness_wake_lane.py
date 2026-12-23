@@ -950,7 +950,7 @@ def test_wake_affordances_describe_the_real_alarm_and_the_status_audience():
     # The named time: the earlier of it and the interval; the ISO rule lives in its own parameter.
     assert "and/or at, a named time; the earlier wins" in wake
     parameters = schemas["set_next_wakeup"]["parameters"]
-    assert parameters["required"] == [] and set(parameters["properties"]) == {"seconds", "at"}
+    assert parameters["required"] == [] and set(parameters["properties"]) == {"seconds", "at", "keep_awake"}
     assert "ISO 8601 with an explicit UTC offset or Z" in parameters["properties"]["at"]["description"]
     assert "answered to you only" in schemas["toggle_consciousness"]["description"]
     assert "a start does not lift a stop the owner or Panic placed" in schemas["toggle_consciousness"]["description"]

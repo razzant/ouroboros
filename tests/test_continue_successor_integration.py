@@ -94,7 +94,7 @@ def copy_child(w, task_id="child", parent="pred", edit=b"base\nchild\n"):
     (Path(folder) / "a.txt").write_bytes(edit)
     artifacts = task_artifact_dir_path(w.data, task_id, create=True)
     _, manifest = write_workspace_patch_artifacts(Path(folder), artifacts, task=task)
-    assert manifest["status"] == "ready_with_changes", manifest
+    assert manifest["status"] == ("ready_no_changes" if edit == b"base\n" else "ready_with_changes"), manifest
     write_task_result(w.data, task_id, "completed", result="helper finished", artifact_status="ready",
                       **{key: value for key, value in task.items() if key != "id"})
     current = load_effective_task_result(w.data, task_id)
@@ -405,17 +405,19 @@ def test_truly_legacy_hashless_decision_still_covers_every_revision(world, store
     ("shared", "apply", "verified_shared_workspace"),
     ("shared", "reject", "rejected"),
     ("copy", "apply", "applied"),
+    ("empty copy", "apply", "no_changes"),
 ])
 def test_one_decision_stands_for_the_same_successor_and_along_the_chain(world, kind, decision, recorded):
     interrupted_root(world.data)
     if kind == "shared":
         shared_child(world, repo(world.tmp / "shared", {"a.txt": b"base\n"}), task_id="child")
     else:
-        copy_child(world)
+        copy_child(world, **({"edit": b"base\n"} if kind == "empty copy" else {}))
     first = continue_from(world.data)
     out = _integrate_subagent_patch(successor_ctx(world, task_id=first), task_id="child",
                                     decision=decision, reason="the first successor decides")
     assert "owner-Continue successor of pred" in out and "INTEGRATE_DISPOSITION_FAILED" not in out, out
+    assert "Decision recorded" not in out, out  # its own sentence: that task's tree ledger is unchanged
     receipt = verdict(world, first, "child")
     project = (world.project / "a.txt").read_bytes(), git(world.project, "diff", "--cached", "--name-only")
     for again in ("apply", "reject"):  # the same successor repeating either decision changes nothing
