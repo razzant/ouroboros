@@ -88,7 +88,8 @@ def _in_place(root, text=WORDS, *, ident="77.1", minute=12, actor="U-anna", thre
 GONE, ASSIGNED = {"subtype": "message_deleted"}, {"non_text": [{"kind": "state_change", "description": "Assigned Boris."}]}
 
 
-@pytest.mark.parametrize("change", ["edited", "deleted", "deleted without its thread", "its number as a number", "revised under a new id"])
+@pytest.mark.parametrize("change", ["edited", "deleted", "deleted without its thread", "its number as a number", "revised under a new id",
+                                    "deleted after a copy under a new id"])
 def test_a_message_changed_or_deleted_later_opens_only_as_it_stands(tmp_path, work, change):
     """A connected chat stores a change as a row of its own; the row it changed stays, and stops being his word."""
     ident = "77.3" if "without" in change else "77" if "number" in change else "77.1"
@@ -103,7 +104,9 @@ def test_a_message_changed_or_deleted_later_opens_only_as_it_stands(tmp_path, wo
            "deleted": lambda: _in_place(tmp_path, "", minute=17, actor="U-moderator", **GONE),
            "deleted without its thread": lambda: _in_place(tmp_path, "", ident=ident, minute=17, thread="", **GONE),
            "its number as a number": lambda: _in_place(tmp_path, "Hold on.", ident=77, minute=17),
-           "revised under a new id": lambda: _in_place(tmp_path, "Not yet.", ident="", minute=17, previous_source_event_id="ev-77.1-12")}[change]()
+           "revised under a new id": lambda: _in_place(tmp_path, "Not yet.", ident="", minute=17, previous_source_event_id="ev-77.1-12"),
+           "deleted after a copy under a new id": lambda: _in_place(tmp_path, "", ident="", minute=19, previous_source_event_id="ev-77.1-14",
+                                                                    event_kind="message_deleted")}[change]()
     _in_place(tmp_path, "", ident=ident, minute=18, actor="U-peer", **ASSIGNED)  # a state after the change hides neither
     assert row_at(work, first) == (None, f"that message was changed or deleted later, by {now}")
     assert cited_owner_basis(work, first)[0] is None and WORDS not in json.dumps(shown_rows(work), ensure_ascii=False)

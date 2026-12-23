@@ -139,9 +139,10 @@ def later_version(root, row, seq):
     """The address of the newest event stored after ``seq`` that rewrote or deleted the provider message of this place row;
     "" while its words stand, and for a row of no place. Such an event names the message by its provider id, or the
     earlier event it revises (``previous_source_event_id``); one without words counts only where the connector types it as
-    an edit or a deletion (``presence_message_facts.rewrites``): a gesture or a change of state leaves the words. Slack
-    files a deletion that lost its thread under the message's own id or the chat's flow, so those rooms are read too. One
-    pass over the bytes of those rooms' later inbound rows; only a match is decoded."""
+    an edit or a deletion (``presence_message_facts.rewrites``): a gesture or a change of state leaves the words, and
+    after a copy of the same words what followed that copy decides. Slack files a deletion that lost its thread under the
+    message's own id or the chat's flow, so those rooms are read too. One pass over the bytes of those rooms' later
+    inbound rows; only a match is decoded."""
     from ouroboros.held_note_sources import room_of
     from ouroboros.own_sends import message_identity
     from ouroboros.presence_message_facts import exact_route, rewrites
@@ -151,9 +152,9 @@ def later_version(root, row, seq):
     named = message_identity(route[2], transport.get('message')) if route else None
     if route is None or not (named or event):
         return ''
-    rooms, marks = {int(row['chat_id'])}, []
+    rooms, marks = {int(row['chat_id']), room_of({**transport, 'thread_id': ''})}, []
     if named:  # an id may be written as a number or as text
-        rooms |= {room_of({**transport, 'thread_id': thread}) for thread in (named[1], '')}
+        rooms.add(room_of({**transport, 'thread_id': named[1]}))
         marks += [f'"message_id": {json.dumps(named[1], ensure_ascii=False)}', f'"message_id": {named[1]}']
     if event:
         marks.append(f'"previous_source_event_id": {json.dumps(event, ensure_ascii=False)}')
@@ -162,13 +163,15 @@ def later_version(root, row, seq):
                              "AND direction='in' AND chat_id IN (SELECT value FROM json_each(?)) AND seq>? "
                              "AND EXISTS (SELECT 1 FROM json_each(?) WHERE instr(body,value)) ORDER BY seq DESC",
                              (json.dumps(sorted(rooms)), int(seq), json.dumps(marks))).fetchall()
-    for later in (dialogue_store.decode(dialogue_store.body_text(record)) for record in found):
+    for record in found:
+        later = dialogue_store.decode(dialogue_store.body_text(record))
         there = later.get('transport') if isinstance(later.get('transport'), dict) else {}
         message, where = there.get('message') or {}, exact_route(there)
         if where is None or where[:3] != route[:3] or not (str(later.get('text') or '').strip() or rewrites(message)):
             continue
         if named and message_identity(where[2], message) == named or event and message.get('previous_source_event_id') == event:
-            return '' if later.get('text') == row.get('text') else chat_chain.format_address(chat_chain.row_address(later))
+            return (later_version(root, later, record['seq']) if later.get('text') == row.get('text')
+                    else chat_chain.format_address(chat_chain.row_address(later)))
     return ''
 
 
