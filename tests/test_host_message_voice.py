@@ -192,6 +192,7 @@ PROGRESS_SITES = {
     "ouroboros/density_probe.py": (5, "raw probe outcome lines"),
     "ouroboros/failure_classification.py": (1, "the fallback announcer's typed attempt line"),
     "ouroboros/live_context_view.py": (1, "the work-room shortfall evidence line"),
+    "ouroboros/loop_budget.py": (1, "the host's lost-answer count and cost notice on a no-call ending"),
     "ouroboros/loop_delivery.py": (4, "delivery/review outcome lines, frozen str"),
     "ouroboros/loop_forced_finalization.py": (1, "the plan-review gate line, frozen str"),
     "ouroboros/loop_messages.py": (2, "the model's own round narration and reasoning display (narration=True)"),

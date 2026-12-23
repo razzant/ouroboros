@@ -35,10 +35,8 @@ def fallback_candidates(tool_ctx: Any, active_model: str, active_use_local: bool
                       waiter: Any) -> List[Tuple[str, str, bool, bool]]:
     """Configured routes other than the acting binding: ``(model, role, use_local, is_primary)``.
 
-    The task's primary binding comes first whenever another route is acting (a failing
-    adopted fallback may return to it; the owner never duplicates Main in the chain), then
-    the ordered chain. Identity is the complete binding (``model_slots.route_binding``), so
-    a chain entry with Main's model on another account is a real alternative.
+    An adopted fallback may return to the primary before the ordered chain. Group aliases by
+    the full binding: the same model on another account is still an alternative.
     """
     from ouroboros.config import fallback_candidate_targets, runtime_setting
     from ouroboros.failure_classification import retry_key
@@ -97,16 +95,14 @@ def note_owner_choice(usage: dict, model: str, use_local: bool, *, ts=None, kept
 
 
 def chosen_since(usage: dict, row: dict) -> bool:
-    """Whether the owner chose this row's model after it refused: on a card, on the work's sheet, or in the Settings route
-    the work follows. The settled refusal is then asked once more; a Retry-After still runs."""
+    """A later choice on a card, the work sheet or followed Settings lifts a refusal once, never Retry-After."""
     key = _choice_key(model_identity(row.get("model"), bool(row.get("use_local"))))
     return any(str((usage.get(kept) or {}).get(key) or "") > str(row.get("ts") or "")
                for kept in (OWNER_CHOICES_KEY, FOLLOWED_MOVES_KEY))
 
 
 def model_identity(model: str, use_local: bool = False):
-    """``(source, model)`` of a subscription route; a local lane or a direct API copy is its own destination, its
-    connection included (``failure_classification.retry_route``)."""
+    """Subscription route without its account, or the local/API destination including its connection."""
     from ouroboros.failure_classification import retry_route
 
     return route_identity(model, use_local) or retry_route(model, use_local)
