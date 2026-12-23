@@ -640,8 +640,6 @@ item, report every distinct current problem, and make every FAIL actionable
 with file/symbol evidence and a concrete remedy — deleting a mechanism or
 disclosing a residual are remedies too.
 
-{critical_calibration}
-
 ## Answer format
 
 {json_contract}
@@ -692,7 +690,7 @@ def assemble_packet_prompt(*, layer: str, checklist_section: str, governance: An
     """The packet seat's Part-1 prompt: ``(prompt, stable_prefix_len)``. The stable
     governance prefix is byte-identical across rounds and becomes the cache-marked
     block; the change-class governance block opens the dynamic half."""
-    from ouroboros.tools.review_helpers import CRITICAL_FINDING_CALIBRATION, anti_pattern_lock_guard, review_preamble
+    from ouroboros.tools.review_helpers import anti_pattern_lock_guard, review_preamble
     from ouroboros.triad_review import REVIEW_JSON_ARRAY_CONTRACT
 
     stable_inline = str(getattr(governance, "stable_inline", "") or "")
@@ -702,7 +700,7 @@ def assemble_packet_prompt(*, layer: str, checklist_section: str, governance: An
     tail = "\n\n".join(part for part in (str(getattr(governance, "selected_inline", "") or ""),
                                           str(getattr(governance, "navigation", "") or "")) if part.strip())
     stable = PACKET_TEMPLATE_STABLE.format(
-        preamble=review_preamble(layer), critical_calibration=CRITICAL_FINDING_CALIBRATION,
+        preamble=review_preamble(layer),
         json_contract=REVIEW_JSON_ARRAY_CONTRACT, anti_pattern_lock_guard=anti_pattern_lock_guard(layer),
         checklist_section=checklist_section,
     ) + (f"\n{stable_inline}\n" if stable_inline.strip() else "")
