@@ -37,7 +37,7 @@ GATEWAY_TOOL_NAMES: frozenset[str] = frozenset({TOOL_GATEWAY_NAME, MCP_GATEWAY_T
 
 # Unified standing built-in residency seeds (SSOT re-exported by ``ouroboros.tool_policy``).
 # Every new built-in defaults to on-demand automatically unless added here by explicit review.
-# Nano holds the 13-tool floor; Low and Max share the 49-tool standing seed (Nano 13 + 36), and stand
+# Nano holds the 13-tool floor; Low and Max share the 50-tool standing seed (Nano 13 + 37), and stand
 # the session trio (delegate_start, delegate_wait, delegate_message) where external sessions are configured
 # (tool_policy.agent_sessions_configured).
 NANO_STANDING_SEED: tuple[str, ...] = (
@@ -62,8 +62,10 @@ STANDARD_STANDING_SEED: tuple[str, ...] = NANO_STANDING_SEED + (
     # Delegation & task-tree coordination (9; session trio stands conditionally via tool_policy)
     "schedule_subagent", "wait_task", "wait_tasks", "get_task_result", "peek_task",
     "forward_to_worker", "tree_note", "tree_read", "await_messages",
+    # Its own alarm clock (1), beside Main as beside a wake: the two share one cached prefix, tools[] first (owner 23 Dec 2026)
+    "set_next_wakeup",
 )
-# Historical compatibility facade (``ouroboros.tools.registry`` re-exports it): equals the 49 standing built-ins.
+# Historical compatibility facade (``ouroboros.tools.registry`` re-exports it): equals the 50 standing built-ins.
 CORE_TOOL_NAMES: frozenset[str] = frozenset(STANDARD_STANDING_SEED)
 
 # An actor's own working form: which model thinks (switch_model) and how its own
