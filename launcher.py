@@ -90,7 +90,8 @@ from ouroboros.launcher_bootstrap import (
     sync_existing_repo_from_bundle, launch_settings, apply_launcher_bind,
 )
 from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV
-from ouroboros.desktop_media import attach_media_permissions, display_ready as _display_ready, host_environment, route_gtk_browser
+from ouroboros.desktop_media import (attach_media_permissions, display_ready as _display_ready, host_environment,
+                                     prepare_linux_bundle, require_host_gles, route_gtk_browser)
 from ouroboros.desktop_renderer import RendererWatch
 from ouroboros.git_selection import GitUnverified, select_git
 from ouroboros.runtime_venv import PREPARATION_DEPS_TIMEOUT_SEC, RuntimeVenvRefused, mark_ready, prepare_runtime_venv
@@ -1039,9 +1040,8 @@ def _webview_ready() -> tuple[bool, str]:
         return False, "no DISPLAY or WAYLAND_DISPLAY in the environment"
     try:
         if IS_LINUX:
-            from ouroboros.desktop_media import prepare_linux_bundle
-
             prepare_linux_bundle(_bundle_dir())
+            require_host_gles()  # BEFORE initialize(): the shipped libepoxy ABORTS without it
         import webview  # noqa: F401  (can itself fail on bare source checkouts)
         from webview.guilib import initialize
 
