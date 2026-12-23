@@ -602,11 +602,11 @@ def end_owned_processes(targets: Iterable[Mapping[str, Any]], *, spared: Optiona
               for key, (pid, reach) in blind.items()}
     if not prepared:
         return judged
-    lock_wait = custody_lock_budget()
     outcome = end_scope(**terms, grace_sec=TASK_END_GRACE_SEC if graceful else 0.0, term_first=graceful,
                         rescans=2 if graceful else 1, hold_descended=spared is None,
                         census_timeout=None if graceful else _grace_share(),
-                        before_signal=_write_ahead(prepared, spared is None, lock_wait))
+                        before_signal=_write_ahead(prepared, spared is None, custody_lock_budget()))
+    lock_wait = custody_lock_budget()  # settling waits for itself: a slow table read has spent the wait above
     origins, every = outcome.get("origins") or {}, [item["key"] for item in prepared]
     leaders = _unmeasured_leaders(prepared, spared)
 

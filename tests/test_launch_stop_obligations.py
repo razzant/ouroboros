@@ -623,6 +623,110 @@ def test_a_child_a_stop_observed_while_the_ledger_lock_was_held_stays_owed_for_e
     assert _CHILD not in rows, "the next start ends what the contended stop observed"
 
 
+def _busy_ledger(tmp_path, monkeypatch, calls, *, meanwhile=lambda: None):
+    """Another writer holds the ledger's append lock across the pass's publications ``calls`` counts (from 1), and
+    nothing waits for it. ``meanwhile`` happens as that writer takes it."""
+    from ouroboros import process_custody
+    from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
+    from ouroboros.utils import jsonl_append_lock_path
+
+    real, seen = process_custody._publish_owed, []
+    lock_path = jsonl_append_lock_path(process_custody.ledger_path(tmp_path))
+
+    def publish(*args):
+        seen.append(args)
+        if len(seen) not in calls:
+            return real(*args)
+        holder = acquire_exclusive_file_lock(lock_path, timeout_sec=5.0)
+        assert holder is not None
+        try:
+            meanwhile()
+            return real(*args[:-1], 0.0)
+        finally:
+            release_exclusive_file_lock(lock_path, holder)
+
+    monkeypatch.setattr(process_custody, "_publish_owed", publish)
+    return seen
+
+
+@pytest.mark.parametrize("found,why", [
+    ("nothing owed", ""), ("a torn ledger", "custody unavailable"), ("an unreadable set", "custody unavailable"),
+    ("a child to discharge", "custody unavailable"), ("a denied signal", "signal_denied, custody unavailable")])
+def test_a_launch_custody_already_calls_ended_passes_the_update_door_under_anothers_lock(
+        tmp_path, monkeypatch, found, why):
+    """The runner ended and both stores, read whole, owe nothing: there is nothing to write, so another writer's hold
+    on the ledger proves nothing about a process and refuses no update (#5858). A ledger or a set that cannot be read
+    is no such answer, a debt the pass discharged still needs its write, and a process that did not end blocks. The
+    refusal names the service and what its stop recorded."""
+    from ouroboros import owned_shutdown, process_census, process_custody
+
+    rows = {_PID: process_census._Row(_PID, 2, _PID, _OLD_BIRTH, 123.0, "alive", {_MARK_A})}
+    world = _controlled(tmp_path, monkeypatch, rows)
+    owed = {"known_members": [{"pid": _CHILD, "birth": _OLD_BIRTH}]} if found == "a child to discharge" else {}
+    world.spawned({**_launch_row("t-a", purpose="service:web"), **owed})
+    if found == "a denied signal":
+        world.denied.add(_PID)
+    ledger, document = process_custody.ledger_path(tmp_path), owned_shutdown.owned_processes_path(tmp_path)
+
+    def damage():
+        if found == "a torn ledger":
+            with ledger.open("ab") as handle:
+                handle.write(b'{"pid": 7, "known')
+        elif found == "an unreadable set":
+            document.write_bytes(b"{torn")
+
+    seen = _busy_ledger(tmp_path, monkeypatch, {1, 2}, meanwhile=damage)
+    answer = process_custody.quiesce_custodied_services(tmp_path, timeout_sec=0)
+
+    assert seen and answer == ((False, [f"custody_service:{_PID} (service:web): {why}"]) if why else (True, []))
+    assert (_PID in rows) is (found == "a denied signal")
+
+
+def test_a_busy_ledger_before_the_signals_leaves_no_debt_for_the_next_door(tmp_path, monkeypatch):
+    """The runner's child is reached only through its chain, so the pass writes it down before its signals; that
+    write meets another writer's lock and lands as a pending copy. Both processes end and the settling write is free:
+    the ledger row already owes nothing, the copy still names the child, and the pass discharges it there too. The
+    next update meets no launch, instead of one that owes a dead child for good."""
+    from ouroboros import owned_shutdown, process_custody
+
+    rows = _runner_and_hidden_child()
+    world = _controlled(tmp_path, monkeypatch, rows)
+    world.spawned(_launch_row("t-a", purpose="service:web"))
+    seen = _busy_ledger(tmp_path, monkeypatch, {1})
+
+    assert process_custody.quiesce_custodied_services(tmp_path, timeout_sec=0) == (True, [])
+    assert len(seen) == 2 and [item["pid"] for item in seen[0][2]] == [_CHILD] and not rows
+    assert process_custody.quiesce_custodied_services(tmp_path, timeout_sec=0) == (True, [])
+    assert owned_shutdown.owned_records(tmp_path) == [] and process_custody._read_ledger(tmp_path) == []
+
+
+def test_a_slow_process_table_leaves_the_settling_write_its_own_wait(tmp_path, monkeypatch):
+    """A pass reads the table before its signals and again after them. Those reads take longer than the one bounded
+    wait for the ledger lock, and another writer is just finishing as the pass settles: the settling waits for it, so
+    the child it discharged leaves custody and the update goes on."""
+    from types import SimpleNamespace
+
+    from ouroboros import process_custody, process_scope
+
+    rows = _runner_and_hidden_child()
+    world = _controlled(tmp_path, monkeypatch, rows)
+    world.spawned(_launch_row("t-a", purpose="service:web"))
+    clock, census = [1000.0], process_scope.census
+
+    def slow_table(*args, **kwargs):
+        clock[0] += 60.0
+        return census(*args, **kwargs)
+
+    monkeypatch.setattr(process_scope, "census", slow_table)
+    monkeypatch.setattr(process_custody, "_lock_wait", lambda: 30.0)
+    monkeypatch.setattr(process_custody, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=time.sleep))
+    real, waits = process_custody._publish_owed, []
+    monkeypatch.setattr(process_custody, "_publish_owed", lambda *args: waits.append(args[-1]) or real(*args))
+
+    assert process_custody.quiesce_custodied_services(tmp_path, timeout_sec=0) == (True, []) and not rows
+    assert len(waits) == 2 and waits[1] == 30.0, waits
+
+
 # --------------------------------------------------------------------------- damaged custody, controlled identities
 
 
