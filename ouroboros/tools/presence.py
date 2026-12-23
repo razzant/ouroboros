@@ -8,6 +8,8 @@ from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
 
 # Frozen forced-finalization records still decode these wire outcomes.
 PRESENCE_OUTCOMES = ("message", "silent", "tool_delivered", "deferred")
+# What my human's word said elsewhere can order here: filing it, an activation, their own words leaving a place or circle.
+_CITED_ACTS = ("add_note", "set_state", "remove_note", "disconnect", "edit_circle", "delete_circle")
 
 
 def _configure_presence(ctx: ToolContext, action: str, place_id: str = "", owner_words: str = "", **params: Any) -> str:
@@ -25,24 +27,24 @@ def _configure_presence(ctx: ToolContext, action: str, place_id: str = "", owner
     owner_turn = (bool(getattr(ctx, "is_direct_chat", False)) and run_origin({"metadata": metadata})["owner_ingress"]
                   and metadata.get("wake_cause") != "focus" and metadata.get("initiator") != "consciousness")
     basis, refusal = cited_owner_basis(ctx, owner_words)  # their word for this act, wherever they said it
-    if basis and action == "confirm_owner_account":
-        refusal = "their words prove no account; only an owner-door turn confirms one."
-    elif basis and action == "add_note" and params.get("text"):
+    if basis and action == "add_note" and params.get("text"):
         refusal = "with owner_words the note is that whole message; leave text out, or add your own note without owner_words."
+    elif basis and not owner_turn and action not in _CITED_ACTS:
+        refusal = f"owner_words serves {', '.join(_CITED_ACTS)}; leave it out for {action}."
     if refusal:
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=f"ERROR: {refusal}"))
-    ordered = owner = owner_turn or bool(basis)  # an act is ordered by the turn or those words; a text is signed by its composer
     words = params.get("description") if action == "set_description" else params.get("text")
+    owner = owner_turn or bool(basis) and action in ("add_note", "set_state")  # an act is ordered by the turn or those words
     if basis and action == "add_note":
         params["text"] = note_text(ctx, basis)
     elif action in {"add_note", "set_description"} or (action in {"create_circle", "edit_circle"} and words is not None):
-        owner = owner_turn and owner_words_contain(ctx, words)
+        owner = owner_turn and owner_words_contain(ctx, words)  # a text is signed by its composer
     author = places.AUTHOR_OWNER if owner else places.AUTHOR_OUROBOROS
 
     def by() -> dict:  # my human's words leave by their turn's act, or where their own words woke this focus now
         speaking = metadata.get("wake_cause") == "focus" and focus_owner_now(ctx)
         cited = {"owner_words": basis.get("msg_id") or basis["cited"]} if basis else {}
-        return {"owner_turn": ordered, "writer": {**focus_signature(ctx), **cited},
+        return {"owner_turn": owner_turn or bool(basis), "writer": {**focus_signature(ctx), **cited},
                 "owner_speaks_in": str((metadata.get("focus") or {}).get("place_id") or "") if speaking else ""}
     try:
         if action == "list":

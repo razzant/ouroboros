@@ -70,7 +70,7 @@ def schedule_owner_basis(ctx: Any, words: Any, choice: Any, *, watch: bool) -> t
     if not watch:
         return None, "owner_choice applies only when setting or updating watch."
     if not isinstance(words, str) or not words.strip():
-        return None, "With owner_choice, give the complete pressed label in owner_words."
+        return None, "With owner_choice, give the complete pressed label in owner_words, or that press's row address."
     kind, _, key = choice.partition(":") if isinstance(choice, str) else ("", "", "")
     if kind not in {"quiz", "submission"} or not key.strip():
         return None, "Use owner_choice='quiz:<quiz_id>' or 'submission:<key>' from a held answer."

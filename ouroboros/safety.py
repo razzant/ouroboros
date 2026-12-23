@@ -1485,7 +1485,7 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
     # Later owner input earns a reading before release. Only this task can repeat for itself; another's is read afresh.
     kept_rows = (*gate_rows, *other_flags, prior)
     superseded = _superseded_cards(kept_rows)
-    owner_pairs = _owner_rows_with_ids(ctx) if (waits or flag or other or gated) and not same_step else None
+    owner_pairs = _owner_rows_with_ids(OwnerView(ctx, arguments)) if (waits or flag or other or gated) and not same_step else None
     cards = (_owner_card_matches(ctx, subject, rows=owner_pairs, exclude=superseded, fresh=True)
              if waits and release_dangerous and not same_step else [])
     prior_seen = _owner_seen(kept_rows)

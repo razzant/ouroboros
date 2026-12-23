@@ -210,15 +210,14 @@ def owner_rows_with_ids(ctx):
     ``OwnerView``, else from the context now), each paired with short digests of the identities
     ``owner_words.safety_owner_ids`` names, never their words. A host notice that a question closed unanswered
     (``closure_notice``) is no row of theirs here: it earns no reading and releases nothing. A row the work shows
-    (``SHOWN``) earns one, unless its own rows hold it; it answers no card and retires none."""
+    (``SHOWN``) earns one; it answers no card and retires none."""
     from ouroboros.owner_words import safety_owner_ids
 
     view = ctx if isinstance(ctx, OwnerView) else OwnerView(ctx)
-    own = safety_owner_ids(view, with_rows=True)
-    held = {row.get("row_sha256") for row, _ in own}
-    return ([(row, {subject_digest("owner_words", ident)[:12] for ident in ids}) for row, ids in own if not closure_notice(row)]
-            + [(row, {subject_digest(row["source"], row["row_sha256"])[:12]}) for row in (*post_answer_context(view), *(
-                shown for shown in view.shown_owner_rows if shown.get("row_sha256") not in held)) if row.get("row_sha256")])
+    return ([(row, {subject_digest("owner_words", ident)[:12] for ident in ids})
+             for row, ids in safety_owner_ids(view, with_rows=True) if not closure_notice(row)]
+            + [(row, {subject_digest(row["source"], row["row_sha256"])[:12]})
+               for row in (*post_answer_context(view), *view.shown_owner_rows) if row.get("row_sha256")])
 
 
 def owner_seen(kept, listed=()):

@@ -1506,6 +1506,8 @@ Use the connector's ordinary content-hash-bound skill token for:
   (history, the Safety occasion). Whom words address and whether they ask for work is the mind's reading: an order
   exists only where the mind cites it (`owner_words` of `start_task`, `schedule_followup`, `manage_schedules` update)
   and the host verifies the bytes inside a message of theirs that reached that run, or opens that message by its address.
+  An address opens no message changed or deleted since, nor one a program sent for their account: a change names its
+  message (the same `message_id`, or `previous_source_event_id`), an app's post carries `provider_facts.posted_via_app`.
   An `actor` the connector marks `origin: "machine"` (a program it authenticated, such as a named A2A peer) is never
   my human's, even from an account they confirmed, at the turn and on every later read: the fact can only lower
   authority. The room and focus show the recorded program as such, and people counts and owner-account suggestions
