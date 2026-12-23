@@ -228,6 +228,7 @@ def test_one_stands_open_until_a_press_outside_escape_or_its_own_line(room_ui):
     # Answering it keeps it: the composer is where his answer goes on.
     _to(page, A, 100)
     _line(page, A).click()
+    _settled(page)
     _at(page, A).locator(".chat-message-reply").click()
     page.locator("#chat-input").click()
     _settled(page)
@@ -394,15 +395,19 @@ def test_on_his_return_to_main_what_grew_old_meanwhile_is_a_line_at_once(room_ui
     _rest(page)
     frames = page.evaluate("() => { const shown = window.__back; window.__back = null; return shown; }")
     assert frames and all(frames), "no frame of Main on his return shows it whole"
-    # Left by a press outside, what he had open is a line too, where he read it.
+    # The one he was reading as he left stands open where he read it, until an ordinary press outside.
     _to(page, E)
     _line(page, E).click()
-    _wheel(page, 900)
+    _wheel(page, 300)
+    _settled(page)
+    top = _at(page, E).bounding_box()["y"]
     _nav(page, "settings")
     _nav(page, "chat")
-    _rest(page)
-    line, bar = _line(page, E).bounding_box(), page.locator("#page-chat .chat-page-header").bounding_box()
-    assert E in _lines(page) and 0 <= line["y"] - (bar["y"] + bar["height"]) <= 40, (line, bar)
+    _settled(page)
+    assert _lines(page) == [*LINES[:-1], LAST] and abs(_at(page, E).bounding_box()["y"] - top) <= 1, (page.evaluate(_WORDS), top)
+    _to(page, "row:chat:2077", 400)
+    _outside(page, "row:chat:2077")
+    assert _lines(page) == [*LINES, LAST]
 
 
 @pytest.mark.parametrize("text", [FIRST, TALL], ids=["fits", "tall"])

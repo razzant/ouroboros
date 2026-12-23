@@ -13,7 +13,7 @@ const words = (task, at, fields) => ({ task, at, type: NOTICE, ...fields });
 const ending = (task, at) => ({ task, at, type: ENDING });
 const his = (at, fields) => ({ at, his: true, ...fields });
 
-function desk(t, { kin = {}, replying = () => '' } = {}) {
+function desk(t, { kin = {}, answering } = {}) {
     const { doc, el, restore } = installDomDouble();
     const priorFrame = globalThis.requestAnimationFrame, frames = [], tasks = new Set();
     globalThis.requestAnimationFrame = (run) => frames.push(run);
@@ -21,9 +21,9 @@ function desk(t, { kin = {}, replying = () => '' } = {}) {
     const feed = el('div', { className: 'chat-messages' });
     doc.body.append(feed);
     const seen = new Set(), asked = [];
-    const reading = { stick: false, mutate: (write) => write(), whenResting: (task) => tasks.add(task),
-        unseen: (row, room) => { asked.push(room); return !seen.has(row); }, claim: () => () => true, scroll() {}, remember() {} };
-    const earlier = createEarlierWords({ feed, reading: () => reading, kin: (id) => kin[id] || [], replying,
+    const reading = { stick: false, mutate: (write) => write(), whenResting: (task) => tasks.add(task), nearBottom: () => false,
+        unseen: (row, room) => { asked.push(room); return !seen.has(row); } };
+    const earlier = createEarlierWords({ feed, reading: () => reading, kin: (id) => kin[id] || [], answering,
         view: () => ({ top: 0, bottom: 400 }) });
     const rows = new Map();
     /** A row takes its place in the feed (`at`, its minute) and is heard there. */
@@ -35,13 +35,13 @@ function desk(t, { kin = {}, replying = () => '' } = {}) {
         el('div', { className: 'message', text }, ...(inside ? [el('div', { className: inside })] : [])),
         ...(project ? [el('button', { dataset: { intent: 'open-project' } }, el('span', { className: 'chat-live-project-name', text: project }))] : []),
         el('div', { className: 'msg-time', text: `10:0${at}` }),
-        el('div', { className: 'chat-message-actions' }, el('button', { className: 'chat-message-action', attrs: { 'aria-pressed': 'false' } })));
+        el('div', { className: 'chat-message-actions' }, el('button', { className: 'chat-message-reply' })));
         for (const [key, value] of Object.entries(row.dataset)) if (value === null) delete row.dataset[key];
         row.rect = { top: at * 20, bottom: at * 20 + 20, left: 0, right: 100, width: 100, height: 20 };
         const before = [...feed.children].find((other) => Number(other.dataset.ts) > at * 60000);
         feed.insertBefore(row, before || null);
         rows.set(at, row);
-        earlier.landed(row);
+        earlier.landed(row, true);
         return row;
     }
     return {
@@ -143,16 +143,14 @@ test('rows folded together ask for the room they take together', (t) => {
 for (const [name, hold, free] of [
     ['its open menu', (room, row) => { row.dataset.rowMenuOpen = '1'; }, (room, row) => { delete row.dataset.rowMenuOpen; }],
     ['a finger on it', (room, row) => { row.dataset.rowSwipe = 'drag'; }, (room, row) => { delete row.dataset.rowSwipe; }],
-    ['the keyboard in it', (room, row) => row.querySelector('.chat-message-action').focus(), (room) => { room.doc.activeElement = room.doc.body; }],
+    ['the keyboard in it', (room, row) => row.querySelector('.chat-message-reply').focus(), (room) => { room.doc.activeElement = room.doc.body; }],
     ['selected words', (room, row) => { room.doc.selection = { isCollapsed: false, rangeCount: 1, getRangeAt: () => ({ intersectsNode: (node) => node === row,
         startContainer: row, endContainer: row, commonAncestorContainer: row }), containsNode: (node) => node === row, anchorNode: row, focusNode: row }; },
     (room) => { room.doc.selection = null; }],
-    ['a reply being written to it', (room) => { room.replyTo = 'row:1'; }, (room) => { room.replyTo = ''; }],
-    ['its words read aloud', (room, row) => row.querySelector('.chat-message-action').setAttribute('aria-pressed', 'true'),
-        (room, row) => row.querySelector('.chat-message-action').setAttribute('aria-pressed', 'false')],
+    ['the reply he is writing to it', (room, row) => { room.answering = row; }, (room) => { room.answering = null; }],
 ]) test(`a message is held by ${name}`, (t) => {
     let room = null;
-    room = desk(t, { replying: () => room?.replyTo || '' });
+    room = desk(t, { answering: (row) => room?.answering === row });
     room.page(words('a', 1), his(2));
     room.paint();
     hold(room, room.rows.get(1));
@@ -214,12 +212,15 @@ test('the line says when, which Project or place, and the first words; the butto
     assert.equal(parts(1)[0], 'gestern, 10:01');
 });
 
-test('one stands open; a landing and Back open the message they come to, and only a line', (t) => {
+test('one stands open; a landing opens the message it comes to, and only a line', (t) => {
     const room = desk(t), { earlier } = room;
     room.page(words('a', 1), words('a', 2), words('a', 3), his(4));
     assert.equal(earlier.standing(), null);
     room.line(1).click();
     assert.equal(earlier.standing().row, room.rows.get(1));
+    earlier.landed(room.rows.get(1));
+    room.rest();
+    assert.deepEqual(room.lines(), [2], 'its saved row heard again changes nothing of what he opened');
     earlier.surface(room.rows.get(2).querySelector('.message'));
     assert.deepEqual([room.lines(), earlier.standing().row], [[1], room.rows.get(2)], 'the row that holds the target opens, the other folds');
     earlier.surface(room.rows.get(3));
@@ -228,34 +229,39 @@ test('one stands open; a landing and Back open the message they come to, and onl
     assert.deepEqual(room.lines(), [1], 'a whole message has nothing to open');
     earlier.standing().fold(null);
     assert.deepEqual([room.lines(), earlier.standing()], [[1, 2], null]);
-    earlier.reopen({ historyId: 'chat:1' });
-    earlier.reopen(null);
-    assert.deepEqual(room.lines(), [1, 2], 'a place read on its line stays a line');
-    earlier.reopen({ historyId: 'chat:1', opened: true });
-    assert.deepEqual(room.lines(), [2]);
-    earlier.reopen({ node: room.rows.get(2), historyId: 'chat:1', opened: true });
-    assert.deepEqual(room.lines(), [1], 'the row itself, while it still stands');
+    room.line(2).click();
     earlier.release(room.rows.get(2));
     assert.equal(earlier.standing(), null);
 });
 
-test('what he does with an open message keeps it from a press outside, and the keyboard follows a fold', (t) => {
-    let answering = '';
-    const room = desk(t, { replying: () => answering });
+test('the message he answers is not folded by a press outside, and the keyboard follows a fold', (t) => {
+    let answering = null;
+    const room = desk(t, { answering: (row) => row === answering });
     room.page(words('a', 1), words('a', 2), his(3));
-    const row = room.rows.get(1), action = row.querySelector('.chat-message-action');
+    const row = room.rows.get(1);
     room.line(1).click();
-    answering = 'row:1';
-    assert.equal(room.earlier.standing(), null, 'he is answering it');
-    answering = '';
-    action.setAttribute('aria-pressed', 'true');
-    assert.equal(room.earlier.standing(), null, 'its Stop is inside');
-    action.setAttribute('aria-pressed', 'false');
-    action.focus();
-    room.earlier.standing().fold(row);
+    answering = row;
+    assert.equal(room.earlier.standing(), null);
+    answering = null;
+    row.querySelector('.chat-message-reply').focus();
+    room.earlier.standing().fold(null);
     assert.equal(room.doc.activeElement, room.line(1), 'the words that held the keyboard are gone: their line has it');
     room.doc.activeElement = room.doc.body;
     room.line(1).click();
     room.earlier.standing().fold(null);
     assert.equal(room.doc.activeElement, room.doc.body, 'a fold elsewhere takes no focus');
+});
+
+test('opening a message ends the following of the newest; shut at the very end of the feed, it goes on', (t) => {
+    const room = desk(t), { reading } = room;
+    room.page(words('a', 1), words('a', 2), his(3));
+    reading.stick = true;
+    room.line(1).click();
+    assert.equal(reading.stick, false);
+    room.line(1).click();
+    assert.equal(reading.stick, false, 'there is more below');
+    room.line(1).click();
+    reading.nearBottom = () => true;
+    room.line(1).click();
+    assert.equal(reading.stick, true);
 });

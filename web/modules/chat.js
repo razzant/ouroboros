@@ -549,7 +549,7 @@ export function createChatInstance({
     const currentActivity = (r) => isPortal(r) ? portals.activity(r) : activeDirectActivities.get(r?.groupId);
     const episodes = createTaskEpisodes({ records: liveCardRecords, isMain, reanchor: reanchorTaskCard, portals,
         forget: forgetLiveCard, show: ensureLiveCardVisible, expanded: setLiveCardExpanded, protect: isProtected,
-        renamed: (record) => (portals.relabel(record), syncCardHeadline(record)), activity: currentActivity, joined: replies.joined,
+        renamed: (record) => (portals.relabel(record), syncCardHeadline(record)), activity: currentActivity, joined: replies.earlier?.joined,
         expand: (record) => { setLiveCardExpanded(record, true); hydrateShownDetails(record); revealChildDetails(record); }, meta: renderLiveCardMeta });
     const flowTop = (node) => reading.flowTop(node);
     const rowMenu = createChatRowMenu({ feed: messagesDiv, replies, cardOf: (id) => liveCardRecords.get(id),
@@ -601,7 +601,6 @@ export function createChatInstance({
         workState = reconcileWorkState(workState, data, chatId, wsUp(), snapshotRequestedAt, dispatchOrder);
         if (Array.isArray(data?.works)) settleAbsentChildren(snapshotRequestedAt);
         withStableViewport(() => applyCardWorkViews(liveCardRecords, workState));
-        for (const id of workState.episodes.keys()) replies.joined(id);
         chatDecision.syncWorks(workState);
         changedOffers(liveCardRecords, before, workState).filter(r => !isPortal(r)).forEach((r) => {
             syncCancelRunButton(r);
@@ -640,7 +639,7 @@ export function createChatInstance({
 
     const band = () => readBand(messagesDiv, pageHeader, inputArea);
     const { captureVisibleTimelineAnchor, restoreVisibleTimelineAnchor, serializeTimelineAnchor, anchorOwnersReady } =
-        createTimelineAnchors({ messagesDiv, liveCardRecords, band, flowTop });
+        createTimelineAnchors({ messagesDiv, liveCardRecords, band, flowTop, surface: replies.earlier?.surface });
     // Far rows skipped once laid out (style.css); a restyle may change every row's size at once, and the reading owner
     // places the passage again. Main away keeps its feed laid out (style.css), so its rows keep their sleep (`suspend`);
     // a Project put away is hidden, and its rows are laid out anew on its return.
@@ -717,7 +716,7 @@ export function createChatInstance({
                 historyInsertions.set(node, _historyRow);
             }
             noteBubbleKeys(node);
-            replies.syncDerivedQuotes(node);  // a landing row may repeat, or stop repeating, the quote below it
+            replies.syncDerivedQuotes(node, !isMounted);  // a landing row may repeat, or stop repeating, the quote below it
             return true;
         }, {
             forceFollow: Boolean(options.forceStick),
@@ -1477,10 +1476,8 @@ export function createChatInstance({
             drawOwedTimelines();
             return replayed;
         }), back, showEvent);
-        if (back) {
-            quietCards.back();
-            replies.back();
-        }
+        if (back) quietCards.back();
+        if (back) replies.earlier?.back();
         if (back && !opened && canReadLive()) void roomProfile.refreshPreferences();
         rowReceipts.shown();
         reviewHydrator.resume();
@@ -3263,7 +3260,7 @@ export function createChatInstance({
         present: isInstanceVisible, expand: discloseLiveCard, expandLine: discloseLine,
         readReview: (id, missing) => reviewHydrator.pending(id) ?? (missing ? hydrateCardReviews(id) : null),
         reviewReady: reviewHydrator.ready,
-        hydrate: hydrateShownDetails, pin: cardRowAnchors.pin, surface: taskMaps.surface, show: quietCards.show, reopen: replies.reopen });
+        hydrate: hydrateShownDetails, pin: cardRowAnchors.pin, surface: taskMaps.surface, show: quietCards.show });
     roomWork = createRoomWork({ page, asPanel, ws, statusBadge, messagesDiv, reading, stateSnapshots, revealQuestion,
         works: () => workState, liveCardRecords, pendingSubmissions, pendingSuggestedNames,
         cancelRunFromCard, refreshHeaderControlState, captureVisibleTimelineAnchor, restoreVisibleTimelineAnchor,
@@ -3283,10 +3280,7 @@ export function createChatInstance({
         resume,
         ws,
         reflowViewport,
-        captureReading() {
-            const back = reading.capture();
-            return () => { back(); replies.reopen(reading.target?.historyAnchor); };
-        },
+        captureReading: () => reading.capture(),
         showHistoryNotice: () => { if (!destroyed) historyControls.showNotice(); },
         refreshHistory: readReceipt.refresh,
         offerExposedRead, readExposed,

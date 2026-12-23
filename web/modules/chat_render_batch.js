@@ -731,7 +731,7 @@ function updateInnerFade(previous, line) {
 /**
  * Capture the first timestamped node in the read band and restore its exact offset after a mutation.
  */
-export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () => null, flowTop = null }) {
+export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () => null, flowTop = null, surface = () => {} }) {
     // Every offset of the bookmark, a line's inside its timeline too, is where rows lie (`flowTop`), not as drawn: the phone
     // drawer scales the room card, a press a row, and a place saved under one scale comes back under another.
     const flowAt = (node, noteContent = false) => {
@@ -921,8 +921,7 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             ...(inner ? { innerTop: inner.scrollTop } : {}),
             shift() { const out = { delta: 0 }; restoreVisibleTimelineAnchor(this, { out }); return out.delta; },
             clientMessageId: topNode.dataset?.clientMessageId || '',
-            // A work's earlier message he had open (earlier_words.js): Back opens it again; else its line stands for it.
-            ...(topNode.classList.contains('chat-earlier') && !topNode.classList.contains('is-folded') ? { opened: true } : {}),
+            ...(topNode.classList.contains('is-folded') ? { folded: true } : {}),
             ts,
             ordinal: ts ? nodes.filter((item) => item.dataset?.ts === ts).indexOf(topNode) : -1,
             offset: flowAt(node, noteContent),
@@ -944,11 +943,9 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             if (!isRendered(node)) return false;
             const nodeRect = node.getBoundingClientRect();
             // A card or bubble its offset would put wholly above the band stands at the band, also when it is only the
-            // nearest place (cardOnly): a card that shrank since (a portal now) is seen, not landed out of sight. So does
-            // the line of a message that was open.
-            const shrinks = (inPlace || cardOnly) && (node.classList?.contains?.('chat-card-bubble')
-                || node.classList?.contains?.('chat-live-card')) || anchor.opened && node.classList?.contains?.('is-folded');
-            let targetOffset = shrinks && offset < bandOffset && nodeRect.height / scale + offset <= bandOffset ? bandOffset : offset;
+            // nearest place (cardOnly): a card that shrank since (a portal now) is seen, not landed out of sight.
+            let targetOffset = (inPlace || cardOnly) && offset < bandOffset && (node.classList?.contains?.('chat-card-bubble')
+                || node.classList?.contains?.('chat-live-card')) && nodeRect.height / scale + offset <= bandOffset ? bandOffset : offset;
             if (inPlace && node === anchor.node && anchor.scrollBox && anchor.scrollBox !== node
                 && anchor.scrollBox.contains?.(node)) {
                 targetOffset -= anchor.scrollBox.scrollTop - (anchor.boxScrollTop || 0);
@@ -987,6 +984,7 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
         // offset, and a reflowed earlier row only moves the box around it.
         const restoreSaved = (node, noteContent = false) => {
             if (exact && (anchor.lineKey || anchor.reviewKey) && !historyNodeInRoom(node)) return false;
+            if (exact && !anchor.folded) surface(node);  // read whole, a line since (earlier_words.js): it opens again
             const timeline = node.closest?.('[data-live-timeline]'), inner = innerBox(node);
             let settled = true;
             if (Number.isFinite(anchor.timelineOffset)) {

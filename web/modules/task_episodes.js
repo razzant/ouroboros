@@ -314,7 +314,7 @@ export function renderEpisodes(el, episodes = [], portal = false) {
  * A released card's work keeps what this chat still holds (`release`): `show(record, options)` places a card again,
  * `expanded(record, open)` restores the Details its reader left, `forget(id)` lets an unheld one go,
  * and `protect(node)` checks whether the reader still holds a source-less successor.
- * `joined(successorId)` hears each edge as this chat learns it (Main's words of one work, earlier_words.js).
+ * `joined(successorId)` hears each edge this chat learns (Main's words of one work, earlier_words.js).
  */
 export function createTaskEpisodes({ records, isMain = true, reanchor = () => false, activity = () => null, portals = {}, follow = portals.follow,
     expand = () => {}, renamed = () => {}, meta = () => {}, show = () => {}, expanded = () => {}, forget = () => {}, protect = () => false,
@@ -507,18 +507,15 @@ export function createTaskEpisodes({ records, isMain = true, reanchor = () => fa
         return true;
     }
 
-    function join(predecessor, successor) {
-        const known = predecessors.get(successor) === predecessor;
-        predecessors.set(successor, predecessor);
-        successors.set(predecessor, successor);
-        if (!known) joined(successor);
-    }
-
     /** The host's admitted edge from `record` to `successor` (none: '' only syncs the card). */
     function link(record, successor) {
         const linked = Boolean(successor) && successor !== record.groupId;
         const fresh = linked && predecessors.get(successor) !== record.groupId;
-        if (linked) join(record.groupId, successor);
+        if (linked) {
+            predecessors.set(successor, record.groupId);
+            successors.set(record.groupId, successor);
+        }
+        if (fresh) joined(successor);
         const changed = sync(record);
         // A card drawn before the link (a failed successor shows alone) becomes the work's card now: its chrome follows.
         const owner = fresh ? foldedInto(record) : null;
@@ -580,7 +577,9 @@ export function createTaskEpisodes({ records, isMain = true, reanchor = () => fa
         admitted(predecessor, successor, anchor) {
             if (anchor?.groupId === predecessor) return link(anchor, successor);
             // The predecessor isn't mounted: keep its physical edge, not a shortcut from a mounted ancestor.
-            join(predecessor, successor);
+            predecessors.set(successor, predecessor);
+            successors.set(predecessor, successor);
+            joined(successor);
             if (!anchor) return false;  // Back holds the IDs, not cards or detail reads.
             return Boolean(((!isMain || !records.get(successor)?.root?.isConnected) && follow?.(successor, anchor)) || sync(anchor));
         },

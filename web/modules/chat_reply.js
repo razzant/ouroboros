@@ -155,9 +155,9 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
     const band = () => readBand(feed, null, composerArea);
     // In Main a work's earlier message stands as one line (earlier_words.js); the press outside and the Escape that fold
     // a group of notes fold it too, and every landing opens it as it opens a tucked note.
-    const earlier = chatId === 1 ? createEarlierWords({ feed, reading, kin, replying: () => staged?.address || '',
-        view: () => ({ top: feed.getBoundingClientRect().top + headerClearance(), bottom: band().bottom }),
-        follow: () => place(null, { follow: true }) }) : null;
+    const earlier = chatId === 1 ? createEarlierWords({ feed, reading, kin,
+        answering: (row) => Boolean(staged?.address) && staged.address === row.dataset.rowAddress,
+        view: () => ({ top: feed.getBoundingClientRect().top + headerClearance(), bottom: band().bottom }) }) : null;
     const decks = createRelayDecks({ feed, chatId, present, onDomWrite, reading, clearance: headerClearance, band, place,
         beside: () => earlier?.standing() });
     const surface = (target) => { earlier?.surface(target); return decks.surface(target); };
@@ -555,9 +555,9 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         return true;
     }
 
-    function syncDerivedQuotes(around = null) {
+    function syncDerivedQuotes(around = null, fresh = false) {
         decks.schedule();  // a landed row may join, split or end a run of notes
-        earlier?.landed(around);
+        earlier?.landed(around, fresh);
         if (!around) {
             return [...feed.querySelectorAll('.chat-bubble > .chat-quote[data-derived="1"]')]
                 .reduce((changed, quote) => syncDerivedQuote(quote.parentElement) || changed, false);
@@ -730,10 +730,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         reveal,
         draws,
         surface,
-        // Main's earlier messages (earlier_words.js).
-        joined: (id) => earlier?.joined(id),
-        back: () => earlier?.back(),
-        reopen: (anchor) => earlier?.reopen(anchor),
+        earlier,
         /** The room's search of its saved messages (chat_search.js): Cmd+F on a Mac, Ctrl+F elsewhere, and "+". */
         search,
         get revealing() { return revealing !== 0; },

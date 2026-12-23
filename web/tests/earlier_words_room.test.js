@@ -83,14 +83,15 @@ for (const [name, tie, lines] of [
     assert.deepEqual(room.lines(), lines);
 });
 
-test('the census names a Continue after the page was drawn', async (t) => {
+test('a Continue only the census names is the same work by its next word', async (t) => {
     const room = await openRoom(t, [word('first', 1), word('next', 2), said(3)]);
     assert.deepEqual(room.lines(), []);
     const census = { activity_id: 'next', kind: 'managed_task', phase: 'working', chat_id: 1, task_attempt: 1, started_at: 1 };
     room.instance.hydrateStateSnapshot({ active_chat_activities: [census], active_chat_activities_complete: true, supervisor_ready: true,
         ...projection(1, [work(census, { work_id: 'first' })]) });
+    await room.emit('chat', live(word('next', 4)));
     await room.rest();
-    assert.deepEqual(room.lines(), [1]);
+    assert.deepEqual(room.lines(), [1, 2]);
 });
 
 test('live: a newer word folds the one before it, a program\'s letter nothing, his own message the rest', async (t) => {
@@ -136,7 +137,7 @@ test('what grew old while he was in another room is a line as he returns', async
     assert.deepEqual(room.lines(), [1], 'before any rest');
 });
 
-test('the way back to Main opens the message he was reading, and leaves a line he was reading a line', async (t) => {
+test('the way back opens the message he read there, and leaves a line he was at a line', async (t) => {
     const room = await openRoom(t, [word('page', 1), word('page', 2), said(3)]);
     const [first] = room.bubbles(), line = first.children[0];
     const press = () => { for (const run of line.listeners.get('click')) run({ target: line }); };
@@ -150,9 +151,12 @@ test('the way back to Main opens the message he was reading, and leaves a line h
     const toMessage = room.instance.captureReading();
     press();
     assert.deepEqual(room.lines(), [1]);
+    const frame = () => new Promise((resolve) => setTimeout(resolve, 40));
     toMessage();
-    assert.deepEqual(room.lines(), [], 'opened before the place is put back');
+    await frame();
+    assert.deepEqual(room.lines(), [], 'it opens as the place is put back');
     press();
     toLine();
+    await frame();
     assert.deepEqual(room.lines(), [1]);
 });

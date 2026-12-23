@@ -7,7 +7,7 @@
 // a note opens as written. Motion and layout run in the browser lane.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createRelayDecks, openedNow } from '../modules/chat_relay_deck.js';
+import { createRelayDecks } from '../modules/chat_relay_deck.js';
 import { createChatReplies } from '../modules/chat_reply.js';
 import { installDomDouble } from './dom_double.js';
 
@@ -972,7 +972,7 @@ test('Escape leaves a Main group open while a full note in it is drawn, and fold
 const guestIn = (f, folds) => {
     const row = f.row('an earlier message'), other = f.row('another');
     let open = null;
-    const show = (guest) => { open = { row: guest, at: openedNow(), fold: (keep) => { folds.push([guest, keep]); open = null; } }; };
+    const show = (guest) => { open = { row: guest, fold: (keep) => { folds.push([guest, keep]); open = null; } }; };
     return { row, other, show, standing: () => open };
 };
 
@@ -995,11 +995,11 @@ test('the press outside and the Escape that fold a Main group fold what else sta
             await settle();
             assert.deepEqual(folds, [], name);
         }
-        for (const [target, keep] of [[other, other], [composer, row]]) {
+        for (const [target, keep] of [[other, other], [composer, null]]) {
             show(row);
             pressOn(target);
             await settle();
-            assert.deepEqual(folds.splice(0), [[row, keep]], 'the row pressed holds its place, else the message\'s own line does');
+            assert.deepEqual(folds.splice(0), [[row, keep]], 'it hears the row pressed, which holds its place');
         }
         // The press that opens another one is not a press outside that one.
         show(row);
@@ -1017,12 +1017,12 @@ test('the press outside and the Escape that fold a Main group fold what else sta
         assert.deepEqual(folds, []);
         delete other.dataset.rowMenuOpen;
         assert.equal(doc.emit('keydown', { key: 'Escape' }).defaultPrevented, true);
-        assert.deepEqual(folds.splice(0), [[other, other]]);
+        assert.deepEqual(folds.splice(0), [[other, undefined]]);
         assert.notEqual(doc.emit('keydown', { key: 'Escape' }).defaultPrevented, true, 'nothing stands open: the key is left alone');
     } finally { f.close(); }
 });
 
-test('one press folds a Main group and what else stands open; Escape takes the one with the keyboard, else the one opened last', async () => {
+test('one press folds a Main group and what else stands open; Escape folds a group only with the keyboard in it or alone', async () => {
     const folds = [];
     let guest = null;
     const f = fixture({ chatId: 1, beside: () => guest?.standing() || null });
@@ -1048,23 +1048,15 @@ test('one press folds a Main group and what else stands open; Escape takes the o
         await settle();
         assert.deepEqual([a.dataset.deck, b.dataset.deck, folds.splice(0).length], ['closed', 'open', 1]);
         show(row);
-        escape();
-        assert.deepEqual([b.dataset.deck, folds.splice(0).length], ['open', 1], 'opened last');
-        escape();
-        assert.equal(b.dataset.deck, 'closed');
-        show(row);
-        await open(b);
-        escape();
-        assert.deepEqual([b.dataset.deck, folds.length], ['closed', 0], 'opened last');
-        show(row);
-        await open(b);
-        row.focus();
-        escape();
-        assert.deepEqual([b.dataset.deck, folds.splice(0).length], ['open', 1], 'the keyboard is in it');
-        show(row);
         f.feed.querySelector('.chat-deck-head').focus();
         escape();
         assert.deepEqual([b.dataset.deck, folds.length], ['closed', 0], 'the keyboard is in the group');
+        await open(b);
+        f.env.doc.activeElement = f.env.doc.body;
+        escape();
+        assert.deepEqual([b.dataset.deck, folds.splice(0).length], ['open', 1], 'one press, one thing');
+        escape();
+        assert.equal(b.dataset.deck, 'closed');
     } finally { f.close(); }
 });
 
