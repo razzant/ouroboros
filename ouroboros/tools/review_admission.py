@@ -640,8 +640,6 @@ item, report every distinct current problem, and make every FAIL actionable
 with file/symbol evidence and a concrete remedy — deleting a mechanism or
 disclosing a residual are remedies too.
 
-{critical_calibration}
-
 ## Answer format
 
 {json_contract}
@@ -692,7 +690,7 @@ def assemble_packet_prompt(*, layer: str, checklist_section: str, governance: An
     """The packet seat's Part-1 prompt: ``(prompt, stable_prefix_len)``. The stable
     governance prefix is byte-identical across rounds and becomes the cache-marked
     block; the change-class governance block opens the dynamic half."""
-    from ouroboros.tools.review_helpers import CRITICAL_FINDING_CALIBRATION, anti_pattern_lock_guard, review_preamble
+    from ouroboros.tools.review_helpers import anti_pattern_lock_guard, review_preamble
     from ouroboros.triad_review import REVIEW_JSON_ARRAY_CONTRACT
 
     stable_inline = str(getattr(governance, "stable_inline", "") or "")
@@ -702,7 +700,7 @@ def assemble_packet_prompt(*, layer: str, checklist_section: str, governance: An
     tail = "\n\n".join(part for part in (str(getattr(governance, "selected_inline", "") or ""),
                                           str(getattr(governance, "navigation", "") or "")) if part.strip())
     stable = PACKET_TEMPLATE_STABLE.format(
-        preamble=review_preamble(layer), critical_calibration=CRITICAL_FINDING_CALIBRATION,
+        preamble=review_preamble(layer),
         json_contract=REVIEW_JSON_ARRAY_CONTRACT, anti_pattern_lock_guard=anti_pattern_lock_guard(layer),
         checklist_section=checklist_section,
     ) + (f"\n{stable_inline}\n" if stable_inline.strip() else "")
@@ -731,6 +729,7 @@ def change_brief_words(layer: str, *, packet: bool = True, retrieving: bool = Tr
     from ouroboros.review import DIFF_PULSE_QUESTION
     from ouroboros.review_evidence import evidence_material
     from ouroboros.review_history_brief import history_material
+    from ouroboros.tools.plan_delivery import plan_of_work_material
     from ouroboros.tools.review_brief_coupling import retrieving_material
     from ouroboros.tools.review_change import wave_label_material
     from ouroboros.tools.review_file_pack import pack_exclusion_note, pack_omission_note
@@ -740,7 +739,7 @@ def change_brief_words(layer: str, *, packet: bool = True, retrieving: bool = Tr
     from ouroboros.tools.review_subject import managed_material
 
     every = [*intent_material(), *wave_label_material(), *round_material(), *history_material(), *words_material(),
-             *reviewer_words_material(), *execution_material(), *managed_material((True,)),
+             *reviewer_words_material(), *execution_material(), *managed_material((True,)), *plan_of_work_material(),
              *((DIFF_PULSE_QUESTION, BOOK_GROWTH_RULE, CHAPTER_BAND_RULE) if layer == "body" else ())]
     if not packet:
         return every, [], [*retrieving_material(layer), *evidence_material(("session", "native")),
@@ -981,7 +980,8 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     retrieving seat), ``user`` the one user turn every seat opens with, ``sha``
     = ``{"brief", "change_prompt_sha", "coupling_brief_sha"}``.
     ``preflight_execution`` is the frozen test execution exhibit a gate wave renders; the
-    pulse uses the wave's reader; live measurements are not bound to the subject. A retrieving seat's paged and
+    pulse uses the wave's reader; live measurements are not bound to the subject. The reviewing work's plan
+    (``plan_delivery.plan_of_work_section``) is not among its inputs. A retrieving seat's paged and
     history sources are stored under ``source_root``, by default the canonical ``drive_root`` the gate uses.
     """
     from ouroboros.review_ledger import seat_parts

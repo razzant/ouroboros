@@ -23,13 +23,18 @@ from tests.test_consciousness import clock as clock  # the alarm over an in-memo
 # --- a named time (set_next_wakeup(at), consciousness_clock) ------------------------
 
 
-def _call_clock_tool(monkeypatch, *, now, at=None, seconds=None):
-    """``set_next_wakeup`` as the mind calls it at ``now``: from inside a wake or from a Main turn."""
+def _call_clock_tool(monkeypatch, *, now, at=None, seconds=None, alarm=None):
+    """``set_next_wakeup`` as the mind calls it at ``now``: from inside a wake or from a Main turn. With ``alarm`` its
+    event reaches the clock as the supervisor hands it over."""
     from ouroboros.tools import control_runtime
+    from supervisor.events import EVENT_HANDLERS
 
     monkeypatch.setattr(clock_module.time, "time", lambda: now)
-    return control_runtime._set_next_wakeup(SimpleNamespace(task_id="caller"), seconds=seconds,
-                                            at=None if at is None else _iso(at))
+    ctx = SimpleNamespace(task_id="caller", pending_events=[])
+    said = control_runtime._set_next_wakeup(ctx, seconds=seconds, at=None if at is None else _iso(at))
+    for event in ctx.pending_events if alarm is not None else ():
+        EVENT_HANDLERS[event["type"]](event, SimpleNamespace(consciousness=alarm))
+    return said
 
 
 def _wake(clock, monkeypatch, task_id, *, start, end, ok=True, seconds=None, at=None):
@@ -91,12 +96,121 @@ def test_a_wake_pending_when_the_time_was_stored_keeps_it_for_the_next(clock, mo
     _wake(clock, monkeypatch, "wake0001", start=start, end=start + 60)
     pending = clock.clock.next_wake_at
     receipt = _call_clock_tool(monkeypatch, now=start + 120, at=pending + 600)  # a Main turn between the wakes
-    assert f"appointed for {clock_module._iso(pending)[:19]}Z keeps its time and does not consume it" in receipt
+    assert f"does not move the wake-up appointed for {clock_module._iso(pending)[:19]}Z" in receipt
     assert clock.store[WAKE_TARGET_STATE_KEY]["standing_appointment"] == pending
     _wake(clock, monkeypatch, "wake0002", start=pending, end=pending + 900)  # it ran past the named time
     assert clock.store[WAKE_TARGET_STATE_KEY]["at"] == _iso(pending + 600), "the wake that stood appointed keeps it"
     assert clock.clock.next_wake_at == pending + 900 + DEFAULT, "a passed named time shortens nothing"
     _wake(clock, monkeypatch, "wake0003", start=clock.clock.next_wake_at, end=clock.clock.next_wake_at + 60)
+    assert WAKE_TARGET_STATE_KEY not in clock.store
+
+
+WEEK = 7 * 86400
+
+
+@pytest.mark.parametrize("how", ["seconds", "at", "both"])
+def test_a_sooner_choice_reaches_the_sleep_under_way_and_no_choice_moves_it_later(clock, monkeypatch, how):
+    """Owner 23.12: asleep for a week, the mind may still wake sooner than it had appointed, when it is asked to or sees
+    a reason; the sleep never grows, and the wake it brought nearer consumes the time it was named for."""
+    monkeypatch.setenv("OUROBOROS_BG_WAKEUP_MAX", "")
+    alarm, start = clock.clock, T0 + FLOOR + 1
+    _wake(clock, monkeypatch, "wake0001", start=start, end=start + 60, seconds=WEEK)
+    asleep, now = start + 60 + WEEK, start + 2 * 86400
+    assert alarm.next_wake_at == asleep
+    chosen = {"seconds": {"seconds": 3600}, "at": {"at": now + 3600}, "both": {"seconds": 7200, "at": now + 3600}}[how]
+    said = _call_clock_tool(monkeypatch, now=now, alarm=alarm, **chosen)
+    assert f"appointed for {_iso(asleep)[:19]}Z is asked to come at {_iso(now + 3600)[:19]}Z instead" in said
+    assert alarm.next_wake_at == clock.store[NEXT_WAKE_STATE_KEY] == clock.store[APPOINTMENT_STATE_KEY] == now + 3600
+    # A later choice sets what follows that wake and leaves the wake alone, handed to the clock or not.
+    for later in [{"seconds": WEEK}] + [{"at": now + 7200}] * (how == "seconds"):
+        said = _call_clock_tool(monkeypatch, now=now + 60, alarm=alarm, **later)
+        assert "does not move the wake-up" in said and alarm.next_wake_at == now + 3600
+    alarm.bring_nearer(now + 7200, after=start + 60)
+    assert alarm.next_wake_at == now + 3600 and alarm.tick(now + 3599) == "not_due"
+    _wake(clock, monkeypatch, "wake0002", start=now + 3600, end=now + 3660)
+    if how == "seconds":
+        assert alarm.next_wake_at == now + 7200 and WAKE_TARGET_STATE_KEY in clock.store
+    else:  # the record the tool itself wrote: the wake it brought nearer consumes the time it was named for
+        assert WAKE_TARGET_STATE_KEY not in clock.store and alarm.next_wake_at == now + 3660 + WEEK
+
+
+def test_a_sooner_time_leaves_a_named_one_further_ahead_and_a_rhythm_chosen_while_off_counts_from_on(clock, monkeypatch):
+    """Asleep until the Friday it named, asked on Tuesday for Wednesday: it wakes on both. And a shorter rhythm chosen
+    while consciousness is off is not left waiting behind the long sleep Off froze."""
+    monkeypatch.setenv("OUROBOROS_BG_WAKEUP_MAX", "")
+    alarm, start = clock.clock, T0 + FLOOR + 1
+    friday, wednesday = start + 60 + 4 * 86400, start + 60 + 2 * 86400
+    _wake(clock, monkeypatch, "wake0001", start=start, end=start + 60, seconds=WEEK, at=friday)
+    assert alarm.next_wake_at == friday
+    said = _call_clock_tool(monkeypatch, now=start + 86400, at=wednesday, alarm=alarm)
+    assert f"The named time {_iso(friday)} still stands" in said and alarm.next_wake_at == wednesday
+    said = _call_clock_tool(monkeypatch, now=start + 86400 + 60, at=wednesday, alarm=alarm)  # the same request again
+    assert "does not move the wake-up" in said and f"The named time {_iso(friday)} still stands" in said
+    _wake(clock, monkeypatch, "wake0002", start=wednesday, end=wednesday + 60)
+    assert alarm.next_wake_at == friday and clock.store[WAKE_TARGET_STATE_KEY]["at"] == _iso(friday)
+    # One record holds one time: a call that takes the place of another still ahead says which it was.
+    said = _call_clock_tool(monkeypatch, now=wednesday + 90, at=friday + 600, alarm=alarm)
+    assert f"It replaces the named time {_iso(friday)}, still ahead." in said and alarm.next_wake_at == friday
+    alarm.stop(source=clock_module.OWNER_STOP)
+    _call_clock_tool(monkeypatch, now=wednesday + 3600, seconds=1800, alarm=alarm)
+    alarm.start()
+    assert alarm.next_wake_at == clock.store[NEXT_WAKE_STATE_KEY] == wednesday + 3600 + 1800
+
+
+def test_a_sooner_choice_keeps_min_and_moves_no_wait_of_a_skip_nor_a_running_wake(clock, monkeypatch):
+    monkeypatch.setenv("OUROBOROS_BG_WAKEUP_MAX", "")
+    alarm, start = clock.clock, T0 + FLOOR + 1
+    clock.receipt["task_id"] = "wake0001"
+    finished = _launched(clock, now=start)
+    said = _call_clock_tool(monkeypatch, now=start + 30, seconds=WEEK, at=start + 40, alarm=alarm)
+    assert "A wake-up is running: this applies from its end" in said and alarm.next_wake_at <= start
+    monkeypatch.setattr(clock_module.time, "time", lambda: start + 60)
+    finished("wake0001", True)
+    # Requests that arrive late: stored before this wake's end, which has read them, or once the appointment has come.
+    alarm.bring_nearer(start + 7200, after=0.0)
+    assert alarm.next_wake_at == start + 60 + WEEK
+    monkeypatch.setattr(clock_module.time, "time", lambda: start + 60 + WEEK + 5)
+    alarm.bring_nearer(start + 3600, after=start + 60)
+    assert alarm.next_wake_at == alarm._appointment_at == start + 60 + WEEK, "the wake that has come keeps its appointment"
+    _call_clock_tool(monkeypatch, now=start + 90, at=start + 120, alarm=alarm)
+    assert alarm.next_wake_at == start + 60 + FLOOR, "no sooner than MIN after the last wake's end"
+    # The allowance is spent when it comes: that wait is the window's, before and after Off and On.
+    skipped, resets = start + 60 + FLOOR, start + 60 + FLOOR + 6 * 3600
+    monkeypatch.setattr(clock_module, "allowance_window", lambda root, now=None, **_read: {
+        **AVAILABLE, "status": "exhausted", "remaining_usd": 0.0, "resets_at": _iso(resets)})
+    assert alarm.tick(skipped) == "skipped:allowance_exhausted"
+    said = _call_clock_tool(monkeypatch, now=skipped + 60, seconds=1800, alarm=alarm)
+    assert f"is tried again at {_iso(resets)[:19]}Z" in said and "a choice does not move it" in said
+    assert alarm.next_wake_at == resets
+    alarm.stop(source=clock_module.OWNER_STOP)
+    clock.store.pop(WAKE_TARGET_STATE_KEY, None)
+    alarm.start()
+    said = _call_clock_tool(monkeypatch, now=skipped + 120, seconds=1800, alarm=alarm)
+    assert "a wait for the spent allowance keeps its time" in said and alarm.next_wake_at == resets
+
+
+def test_a_choice_just_after_a_boot_waits_for_min_and_a_stopped_clock_takes_none(clock, monkeypatch):
+    monkeypatch.setenv("OUROBOROS_BG_WAKEUP_MAX", "")
+    start = T0 + FLOOR + 1
+    _wake(clock, monkeypatch, "wake0001", start=start, end=start + 60, seconds=WEEK)
+    booted = start + 86400
+    alarm = BackgroundConsciousness(clock.root, clock.root / "repo", lambda: 7, now=booted)
+    monkeypatch.setattr(clock_module.time, "time", lambda: booted + 5)
+    alarm.stop(source=clock_module.OWNER_STOP)
+    alarm.bring_nearer(booted + 60, after=start + 60)
+    assert alarm.next_wake_at == start + 60 + WEEK
+    alarm.start()
+    _call_clock_tool(monkeypatch, now=booted + 10, at=booted + 60, alarm=alarm)
+    assert alarm.next_wake_at == booted + FLOOR
+
+
+def test_the_pending_time_named_again_is_consumed_by_the_wake_that_reaches_it(clock, monkeypatch):
+    start = T0 + FLOOR + 1
+    _wake(clock, monkeypatch, "wake0001", start=start, end=start + 60)
+    pending = clock.clock.next_wake_at
+    _call_clock_tool(monkeypatch, now=start + 120, at=pending, alarm=clock.clock)
+    assert clock.clock.next_wake_at == pending and clock.store[WAKE_TARGET_STATE_KEY]["standing_appointment"] == pending
+    _wake(clock, monkeypatch, "wake0002", start=pending, end=pending + 60)
     assert WAKE_TARGET_STATE_KEY not in clock.store
 
 

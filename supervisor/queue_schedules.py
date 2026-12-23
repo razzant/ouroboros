@@ -74,7 +74,7 @@ _RUNTIME_OWNED_FIELDS: tuple[str, ...] = (
 )
 # Audit only lifecycle and assignment facts, never the private task template.
 _AUDIT_ROW_KEYS: tuple[str, ...] = (
-    "id", "name", "enabled", "source", "skill", "trigger", "timezone",
+    "id", "name", "enabled", "source", "skill", "trigger", "timezone", "keep_awake",
     "created_at", "updated_at", "last_run_at", "last_task_id", "completed_at",
     "next_run_at", "delete_requested_at", "delete_requested_by", "delete_reason", "writer_kind",
     "followup_relation", "followup_origin", "followup_hold", "followup_wait",
@@ -369,7 +369,7 @@ def _schedule_projection_row(raw: Dict[str, Any]) -> Dict[str, Any]:
         row["occurrence"] = {key: str(occurrence.get(key) or "") for key in ("phase", "task_id", "due_at")}
     facts = decorate(raw, datetime.datetime.now(datetime.timezone.utc))
     for key in ("display_name", "kind", "timezone", "destination", "outcome", "previous_run_open", "waiting_detail",
-                "withdrawal", "author", "requires_consciousness", "watch_status"):
+                "withdrawal", "author", "requires_consciousness", "watch_status", "keeps_awake"):
         if key in facts:
             row[key] = facts[key]
     row.update({key: _bounded_projection_text(raw[key], 16) for key in ("own_time_wait", "own_time_observation")

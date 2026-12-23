@@ -27,7 +27,8 @@ nearly spent day. The next
 wake is ``last finish + interval``: the MODEL's choice (``set_next_wakeup(seconds)`` persists
 ``consciousness_next_interval_sec``) or ``WAKE_DEFAULT_SEC``, never below the owner's min nor above
 their max when they gave one (blank by default: how long to sleep is the mind's); a max given or
-lowered later reaches the sleep under way (``_shortened``). A runner failure — or a wake the lane
+lowered later, and a sooner choice of the mind's own (``bring_nearer``, owner 23 Dec), reach the sleep
+under way: it only ever comes nearer. A runner failure — or a wake the lane
 could not admit — doubles it until a wake succeeds, and no wake that did not happen waits longer
 than ``WAKE_RETRY_MAX_SEC``. A time the mind named (``set_next_wakeup(at)``, ``consciousness_clock``) makes it
 sooner while it lies strictly ahead, within the same bounds after that finish (and turning
@@ -390,8 +391,7 @@ class BackgroundConsciousness:
                 return "not_due"
             settled = self._settlement_epoch
         if due is not None:
-            _save_clock(lambda st: st.update({NEXT_WAKE_STATE_KEY: due, APPOINTMENT_STATE_KEY: due}),
-                        current=lambda: self._next_wake_at == self._appointment_at == due and (current is None or current()))
+            self._save_sooner(due, current)
             return "not_due"
         if now >= self._next_wake_at and self._settle_unreported_terminal(current=current):
             return "wake_live"
@@ -514,15 +514,37 @@ class BackgroundConsciousness:
             return self._next_wake_at
         return min(self._next_wake_at, max(skip[2], self._booted_at) + self.floor)
 
+    def _sleeps_past(self, due: float) -> bool:
+        """Whether a sleep is under way that lies further ahead than ``due``. A wait a skip or a refused admission chose
+        is none and keeps its own time: its attempt stands apart from the appointment, or, once Start carried both on
+        together, is the one a money skip named (``_money_skip``)."""
+        return self._next_wake_at == self._appointment_at > due and self._money_skip() is None
+
     def _shortened(self, now: float) -> Optional[float]:
         """The new appointment of a sleep that lies further ahead than the longest wait my human gives, else None: a
-        MAX set or lowered since reaches the sleep under way, counted from now. A wait a skip or a refused admission
-        chose keeps its own time: its attempt stands apart from the appointment, or, once Start carried both on
-        together, is the one a money skip named (``_money_skip``)."""
+        MAX set or lowered since reaches the sleep under way, counted from now."""
         ceiling = self.ceiling
-        if ceiling is None or self._money_skip() or self._next_wake_at != self._appointment_at or self._next_wake_at <= now + ceiling:
-            return None
-        return now + ceiling
+        return now + ceiling if ceiling is not None and self._sleeps_past(now + ceiling) else None
+
+    def _not_before(self) -> float:
+        """MIN after the last wake, boot or skip: no wake starts sooner. A skip this clock inherited is older than its boot."""
+        skipped = parse_deadline_ts(self._last_skip.get("at")) if isinstance(self._last_skip, dict) else None
+        return max(self._last_wake_at, self._booted_at, skipped.timestamp() if skipped is not None else 0.0) + self.floor
+
+    def bring_nearer(self, at: float, after: float) -> None:
+        """A newer choice of the mind's own (``set_next_wakeup``) reaches the sleep under way if it comes sooner (owner
+        23 Dec); no choice moves one later. ``after``: the last wake's end the choice was stored beside; a wake that
+        ended since has read it. An appointment already come is no sleep: that wake's end appoints the next."""
+        with self._lock:
+            due = max(float(at), time.time(), self._not_before())
+            if not self.enabled or self._last_wake_at > after or not self._sleeps_past(due):
+                return
+            self._next_wake_at = self._appointment_at = due
+        self._save_sooner(due)
+
+    def _save_sooner(self, due: float, current=None) -> None:
+        _save_clock(lambda st: st.update({NEXT_WAKE_STATE_KEY: due, APPOINTMENT_STATE_KEY: due}),
+                    current=lambda: self._next_wake_at == self._appointment_at == due and (current is None or current()))
 
     @staticmethod
     def _per_task_cap() -> float:
@@ -854,16 +876,15 @@ class BackgroundConsciousness:
 
             def schedule(st):
                 nonlocal due
-                # Start keeps the attempt Off left, or an earlier named time, bounded by the last wake/boot/skip.
+                # Start keeps the attempt Off left, or comes sooner: a sleep by the rhythm counted from now (one chosen
+                # while off, a MAX lowered, a failure's back-off) or by a named time, bounded by the last wake/boot/skip.
                 now = time.time()
-                due, named = max(self._shortened(now) or self._next_wake_at, now), target_ts(st.get(WAKE_TARGET_STATE_KEY))
+                rhythm, named = now + self._interval(st), target_ts(st.get(WAKE_TARGET_STATE_KEY))
+                due = rhythm if self._sleeps_past(rhythm) else max(self._next_wake_at, now)
                 if isinstance(self._last_skip, dict):
                     st[LAST_SKIP_STATE_KEY] = self._last_skip  # also recover the basis when a skip's own save failed
                 if named is not None and named > now:
-                    skip = st.get(LAST_SKIP_STATE_KEY)
-                    skipped = parse_deadline_ts(skip.get("at")) if isinstance(skip, dict) else None
-                    last = max(self._last_wake_at, self._booted_at, skipped.timestamp() if skipped is not None else 0.0)
-                    due = min(due, max(named, last + self.floor))
+                    due = min(due, max(named, self._not_before()))
                 st.update({NEXT_WAKE_STATE_KEY: due, APPOINTMENT_STATE_KEY: due})
 
             refusal, note = _persist_start(source, shown, stopped_here=self._stopped, already_on=self.enabled,

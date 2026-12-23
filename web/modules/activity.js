@@ -310,6 +310,7 @@ export function scheduleRowHtml(s, expanded = false, viewerZone = viewerTimeZone
         own ? 'Ouroboros’s assignment' : s.author === 'owner' ? 'Your assignment'
             : s.author === 'peer' ? 'Assignment from a linked Ouroboros' : 'Assignment author unknown',
         s.requires_consciousness === true ? 'Runs only while Consciousness is on' : '',
+        status === 'active' && s.keeps_awake === true ? 'Keeps this computer from falling asleep on mains power' : '',
         `relation ${esc(relation)}${binding}${address}`,
         s.deadline_at ? `deadline ${scheduleInstantHtml(s.deadline_at, { timeZone, includeYear: true })}` : '',
         s.completed_at && !watch ? 'already fired' : '', s.skill ? `from skill ${esc(s.skill)}` : '', withdrawalDetail,

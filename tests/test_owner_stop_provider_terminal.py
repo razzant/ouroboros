@@ -1,5 +1,6 @@
 """An accepted Stop in the unknown-provider wait survives the real terminal writer."""
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
@@ -20,8 +21,9 @@ from tests._shared import saved_settings
 
 
 def _stop_during_unknown_wait(root, monkeypatch, button, task=None):
-    """Stub only model/network/timing seams; publish real intent and mailbox control (``button`` None: no control, the
-    outage's own wait bound ends it). ``task``: the admitted task the real terminal writer receives."""
+    """Stub only model/network/timing seams; publish real intent and mailbox control. The turn has a deadline, the only
+    rail that ends an outage by itself (``button`` None: no control, so it does). ``task``: the admitted task the real
+    terminal writer receives."""
     write_task_result(root, "t-death", "running", chat_id=1, _is_direct_chat=True)
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
@@ -33,11 +35,13 @@ def _stop_during_unknown_wait(root, monkeypatch, button, task=None):
     ctx = kwargs["tools"]._ctx
     ctx.task_id, ctx.task_attempt, ctx.budget_drive_root = "t-death", 1, root
     ctx.is_direct_chat, ctx.route_wait_on_primary = True, True
-    ctx.task_metadata = {"root_task_id": "t-death"}
+    ctx.task_metadata = {"root_task_id": "t-death",
+                         "deadline_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()}
     accepted = {}
-    clock = [loop_transport.time.monotonic()]
+    opened, wall = loop_transport.time.monotonic(), loop_transport.time.time
+    clock = [opened]
     monkeypatch.setattr(loop_transport, "time", SimpleNamespace(
-        monotonic=lambda: clock[0], time=loop_transport.time.time))
+        monotonic=lambda: clock[0], time=lambda: wall() + clock[0] - opened))
 
     def press():
         assert not accepted
@@ -64,10 +68,10 @@ def _stop_during_unknown_wait(root, monkeypatch, button, task=None):
     def recovered(*_args, **_kwargs):
         assert button != "wrap_up"
         if button is None:
-            clock[0] += 3600000  # the outage alone: upstream still unobserved when the real wait bound expires
+            clock[0] += 3600000  # the outage alone: upstream still unobserved when the turn's deadline passes
             return None
         press()  # after the first peek, before the physical continuation is granted
-        clock[0] += 3600000  # the real wait bound expires before its next iteration
+        clock[0] += 3600000  # the deadline passes before the next iteration drains the control
         return {"kind": "upstream_http", "status_code": 200}
 
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", sleep)

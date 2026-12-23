@@ -102,7 +102,12 @@ def _pressing() -> Dict[str, Any]:
 
 
 def term(git_dir: Any) -> str:
-    """How long Git keeps an object no name holds, as this repository's own configuration says; "" where it does not."""
+    """How long Git keeps an object no name holds, as this repository's own configuration says; "" where it does not, and
+    for one in the work domain, whose files the service never opens."""
+    from ouroboros import work_domain
+
+    if work_domain.is_work(git_dir):
+        return ""
     try:
         text = (pathlib.Path(git_dir) / "config").read_text(encoding="utf-8", errors="replace")
     except OSError:  # Git looks once more before the term is written, and says why when it cannot

@@ -280,10 +280,11 @@ turn's `0` going on as `1`, its late proof too), Stop and crash ending, read for
 both keys; the owner's Place history marks only the `place_arrival` row that opened the work.
 
 `active_chat_activities[]`, `active_direct_turns[]` and `works[]` optionally carry `lead`:
-`{model, use_local, basis, cited?, copied?, role?, primary?: {model, use_local, basis, cited?, copied?}, since?, cause?, pending?: {model, use_local, basis?}}`.
+`{model, use_local, basis, cited?, copied?, own?, role?, primary?: {model, use_local, basis, cited?, copied?, own?}, since?, cause?, pending?: {model, use_local, basis?, own?}}`.
 `basis` names a followed role, `room`, `owner`, `owner_words`, `owner_press`, `place`, `circle`, `presence` (a non-Place Light model captured at turn start, not a live follower; older clients render an unfamiliar basis as a followed role), `mind`, `fallback` or `rules`.
 A lead chosen by the router or by the policy's default has `basis: "rules"`. Its selection and actual execution are separate facts.
 A `room` primary its owner did not choose there, the model the room started with, carries `copied: true`.
+A `mind` primary, the work's own model by Ouroboros's decision (Cyber Pro only), carries `own: true`; its passing switch does not.
 An `owner_words` primary cites a verified span. An `owner_press` primary cites the complete option label the owner
 pressed. Both carry `cited: {text, clipped}` with the first 1,024 Unicode characters of the citation and `clipped: true`
 only if more remain. The durable lead keeps the whole citation. The cite sits on `lead` on the primary and

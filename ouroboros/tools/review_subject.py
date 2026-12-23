@@ -622,7 +622,7 @@ def build_triad_session_task(*, goal_section: str, scope_section: str,
                              subject_root: Optional[Any] = None,
                              subject_section: Optional[str] = None) -> str:
     """The commit-triad task in SESSION delivery (5.2/5.3): the SAME preamble,
-    calibration, checklist and goal/scope/history the api pack carries — but no
+    checklist and goal/scope/history the api pack carries — but no
     assembled evidence. The subject is a pointer (the session takes the staged
     diff itself) — except for a managed resolution, whose authoritative delta
     artifact is inlined — unless the caller renders the subject slot itself
@@ -635,7 +635,6 @@ def build_triad_session_task(*, goal_section: str, scope_section: str,
     from ouroboros.context_layout import book_navigation, generate_doc_nav_map
     from ouroboros.reference_books import BOOK_ENTRYPOINTS, load_reference_book
     from ouroboros.tools.review_helpers import (
-        CRITICAL_FINDING_CALIBRATION,
         anti_pattern_lock_guard,
         review_preamble,
     )
@@ -688,7 +687,6 @@ def build_triad_session_task(*, goal_section: str, scope_section: str,
             "evidence of what it promises — read them with your own tools.")
     return "\n\n".join(part for part in [
         review_preamble(layer),
-        CRITICAL_FINDING_CALIBRATION,
         anti_pattern_lock_guard(layer),
         checklist_section,
         governance.stable_inline if governance is not None else "",

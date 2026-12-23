@@ -591,12 +591,13 @@ def _verify_preflight_plugins(agent_python: str, probe_root: pathlib.Path) -> li
     return _probe_plugins(agent_python, probe_root, env=env)
 
 
-def _full_tier(selection, pytest_args) -> bool:
-    """The whole default suite: a selection says so itself; without one, a run with no argv of its caller's."""
-    return selection.tier == "full" if selection is not None else pytest_args is None
+def _unbounded(selection, pytest_args) -> bool:
+    """What the owner's time limit for a selected run leaves alone: the whole default suite (a selection says so itself;
+    without one, a run with no argv of its caller's) and an official update's resolution, which no repeat gets past it."""
+    return selection.tier == "full" or getattr(selection, "official", False) if selection is not None else pytest_args is None
 
 
-def _resolve_preflight_timeout(timeout: Optional[int] = None, *, full: bool = False) -> Optional[int]:
+def _resolve_preflight_timeout(timeout: Optional[int] = None, *, unbounded: bool = False) -> Optional[int]:
     """The total budget, in seconds, of the lanes that decide a run (Node, the passes and what is asked again); None,
     the default, is no budget.
 
@@ -604,10 +605,10 @@ def _resolve_preflight_timeout(timeout: Optional[int] = None, *, full: bool = Fa
     proof on a slow computer red, whatever the change did (owner 5A for the full suite; #2110 and a four-core server
     for a selection). A run therefore ends by its tests' own 300 s bound, the containment proof and the owner's Stop,
     and records how long it took. A bounded run (a selected tier, an explicit pytest argv) takes the env override
-    (`OUROBOROS_PREFLIGHT_TIMEOUT_SEC`, one SSOT across callers), then the caller's own; the full suite only the
+    (`OUROBOROS_PREFLIGHT_TIMEOUT_SEC`, one SSOT across callers), then the caller's own; an ``unbounded`` one only the
     latter. The residual: nothing bounds a run's collection or its bytecode warm, so a candidate whose test import
     blocks holds the gate until Stop."""
-    raw = None if full else os.environ.get("OUROBOROS_PREFLIGHT_TIMEOUT_SEC")
+    raw = None if unbounded else os.environ.get("OUROBOROS_PREFLIGHT_TIMEOUT_SEC")
     if raw:
         try:
             parsed = int(float(raw))
@@ -1131,20 +1132,22 @@ def _pass_block(spec, result, elapsed, remaining, timeout, inventory_error, in_f
     return None, None
 
 
-def _starting_commits(repo: pathlib.Path, phase: str, base: Optional[str], ctx) -> list:
-    """The commits the tested change started from, where its red tests are asked again: where a candidate left the
-    serving line (``base`` once it is committed; what an earlier commit of its own broke is its change), else its own
-    parent. An official update being resolved has two, the person's HEAD and the official version: a test red in either
-    on this computer is not the resolution's. Whatever else a merge brings in is its change. What Git cannot name is
-    left out, and a red with no starting commit stays unsettled."""
+def _starting_commits(repo: pathlib.Path, phase: str, base: Optional[str], ctx) -> tuple:
+    """``(starts, official)``. STARTS: the commits the tested change started from, where its red tests are asked again:
+    where a candidate left the serving line (``base`` once it is committed; what an earlier commit of its own broke is
+    its change), else its own parent. An official update being resolved has two, the person's HEAD and the official
+    version: a test red in either on this computer is not the resolution's. Whatever else a merge brings in is its
+    change. What Git cannot name is left out, and a red with no starting commit stays unsettled. OFFICIAL: that second
+    commit, from which the resolution's own tests are chosen; "" when Git cannot name it, None for any other run."""
     from ouroboros import body_candidate
     from ouroboros.tools.registry_guards import _authorized_managed_update_resolver
 
     names = ["HEAD", "MERGE_HEAD"] if phase == PRE_COMMIT_PHASE else ["HEAD^1", "HEAD^2"]
-    if ctx is None or not _authorized_managed_update_resolver(ctx):
+    if ordinary := ctx is None or not _authorized_managed_update_resolver(ctx):
         names = [base or (body_candidate.adoption_base(ctx) if ctx is not None and body_candidate.is_bound(ctx) else names[0])]
-    found = (_run_git(repo, ["rev-parse", "--verify", "--quiet", f"{name}^{{commit}}"]) for name in names if name)
-    return list(dict.fromkeys(proc.stdout.strip() for proc in found if proc.returncode == 0))
+    found = [_run_git(repo, ["rev-parse", "--verify", "--quiet", f"{name}^{{commit}}"]) for name in names if name]
+    starts = [proc.stdout.strip() if proc.returncode == 0 else "" for proc in found]
+    return list(dict.fromkeys(filter(None, starts))), None if ordinary else starts[1]
 
 
 def _accept_reused(ctx, evidence, phase, receipt, proof, inventory) -> None:
@@ -1186,11 +1189,12 @@ def _run_hermetic_pytest(
     """Run Node and both pytest lanes in one disposable candidate checkout.
 
     A full run is the default; reviewed ordinary commits request ``selected`` against
-    ``base`` (default HEAD before commit, HEAD~1 after) plus authored widening. Green
-    runs mint receipts: full ones as full, selected ones only of an exact commit.
+    ``base`` (default HEAD before commit, HEAD~1 after) plus authored widening, an official
+    update's resolution against the version it merges, whatever ``base`` says. Green
+    runs mint receipts: full ones as full, selected ones only of an exact commit or of such a resolution.
     Skip/no suite returns None without proof; failures return bounded diagnostics.
     Node and the passes share one total budget (``_resolve_preflight_timeout``; the
-    full suite has none). The bytecode warm decides nothing, so it takes none of it:
+    full suite and an official update's have none). The bytecode warm decides nothing, so it takes none of it:
     it is bounded by what the budget still held when it started. The run records
     its budget and how long it took.
 
@@ -1262,7 +1266,10 @@ def _run_hermetic_pytest(
         baseline = base or ("HEAD" if phase == PRE_COMMIT_PHASE else "HEAD~1")
         request = {"base": baseline, "extra_tests": extra_tests, "full_tests": full_tests, "test_reason": test_reason}
         from ouroboros.commit_admission import PreflightTestProof, preflight_proof_disclosure
-        starts = _starting_commits(repo, phase, base, ctx)
+        starts, official = _starting_commits(repo, phase, base, ctx)
+        if official is not None:  # what this installation has apart from the version it merges (``select_tests``)
+            request.update({"base": official, "official": True} if official else
+                           {"full_tests": True, "test_reason": "Git could not name the official version being merged"})
         proof = previous_proof if isinstance(previous_proof, PreflightTestProof) and whose.still_holds(
             preflight_proof_disclosure(ctx, previous_proof, previous=True).get("not_this_change"), starts) else None
         packages = preflight_packages.RunPackages(functools.partial(_ready_interpreter, max_output=max_output),
@@ -1319,7 +1326,7 @@ def _run_hermetic_pytest(
         if pytest_args is None:  # every pass of the gate's own recipe records what it ran, a full one too
             passes = selection_passes(selection, probe_module=probe_module, temp_root=temp_root, inventory_dir=evidence["path"])
         # The tier is known only now: a selection may have widened to the whole suite.
-        timeout = evidence["budget_seconds"] = _resolve_preflight_timeout(timeout, full=_full_tier(selection, pytest_args))
+        timeout = evidence["budget_seconds"] = _resolve_preflight_timeout(timeout, unbounded=_unbounded(selection, pytest_args))
 
         describe = functools.partial(
             capture_preflight_test_subject, worktree, timeout=timeout, pytest_args=pytest_args, passes=passes,

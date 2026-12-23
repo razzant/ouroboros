@@ -372,6 +372,8 @@ _BODY_DECODERS = {
     "ouroboros/place_arrivals.py::project_source": "every Row reader: identity and words; whole_rows hands rows on",
     "ouroboros/place_arrivals.py::heard_replay": "stored row, identity and import marker only",
     "ouroboros/place_arrivals.py::record_heard": "stored row, identity only",
+    "ouroboros/place_arrivals.py::_inbound_since": "inbound rows: route, sender, message facts and words only (never the thread)",
+    "ouroboros/place_arrivals.py::_chat_since": "one chat's inbound rows: route, sender, message facts and words only (never the thread)",
     "ouroboros/place_arrivals.py::_room_details": "stored row, scalar title/name only",
     "ouroboros/place_arrivals.py::retain_focus_source": "stored row, its address only",
     "ouroboros/dialogue_word_index.py::_post_segment": "stored row, its typed word fields only (never the thread)",

@@ -1597,6 +1597,7 @@ def test_start_names_the_day_of_a_far_wake_and_keeps_within_a_longest_wait_given
     monkeypatch.setenv("OUROBOROS_BG_WAKEUP_MAX", "")
     monkeypatch.setattr("ouroboros.consciousness_view._DISPLAY_ZONE", datetime.timezone.utc)
     clock.clock._next_wake_at = clock.clock._appointment_at = T0 + WEEK
+    clock.store[INTERVAL_STATE_KEY] = WEEK  # the choice that made this sleep
     assert "next wake at Jan 22 " in clock.clock.start(), "a clock alone would name an hour of today"
     clock.clock.stop()
     monkeypatch.setenv("OUROBOROS_BG_WAKEUP_MAX", "3600")

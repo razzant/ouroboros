@@ -264,6 +264,7 @@ export function createChatInstance({
     const wsUp = () => ws.isConnected?.() !== false;
     const replies = createChatReplies({ chatId, feed: messagesDiv, input, composerArea: inputArea, key: storeKey('ouro_chat_reply'),
         reading: () => reading, onDomWrite: withStableViewport, history: () => historyReveal,
+        kin: id => [workState.episodes.get(id)?.work_id, ...episodes.chainOf(id)], retained: () => self?.keptRanges,
         onAdopt: node => rowMenu.refresh(node),
         navigate: revealQuotedSource, present: () => !destroyed && isInstanceVisible(), onDraftChange: () => composer?.invalidateDraft() });
     const chatMedia = createChatMedia({
@@ -335,7 +336,6 @@ export function createChatInstance({
 
     const seenMessageKeys = new Set();
     const messageKeyOrder = [];
-    const pendingUserBubbles = new Map();
     // A source read has painted the room (the saved preview never counts).
     let historyLoaded = false;
     let historySyncPromise = null;
@@ -552,7 +552,7 @@ export function createChatInstance({
     const currentActivity = (r) => isPortal(r) ? portals.activity(r) : activeDirectActivities.get(r?.groupId);
     const episodes = createTaskEpisodes({ records: liveCardRecords, isMain, reanchor: reanchorTaskCard, portals,
         forget: forgetLiveCard, show: ensureLiveCardVisible, expanded: setLiveCardExpanded, protect: isProtected,
-        renamed: (record) => (portals.relabel(record), syncCardHeadline(record)), activity: currentActivity,
+        renamed: (record) => (portals.relabel(record), syncCardHeadline(record)), activity: currentActivity, joined: replies.earlier?.joined,
         expand: (record) => { setLiveCardExpanded(record, true); hydrateShownDetails(record); revealChildDetails(record); }, meta: renderLiveCardMeta });
     const flowTop = (node) => reading.flowTop(node);
     const rowMenu = createChatRowMenu({ feed: messagesDiv, replies, cardOf: (id) => liveCardRecords.get(id),
@@ -605,6 +605,7 @@ export function createChatInstance({
         if (Array.isArray(data?.works)) settleAbsentChildren(snapshotRequestedAt);
         withStableViewport(() => applyCardWorkViews(liveCardRecords, workState));
         chatDecision.syncWorks(workState);
+        for (const [id, work] of workState.episodes) if (work.work_id !== before.episodes.get(id)?.work_id) replies.earlier?.joined(id);
         changedOffers(liveCardRecords, before, workState).filter(r => !isPortal(r)).forEach((r) => {
             syncCancelRunButton(r);
             if (r.finished) ensureLiveCardVisible(r);  // a hold keeps an ended card
@@ -642,7 +643,7 @@ export function createChatInstance({
 
     const band = () => readBand(messagesDiv, pageHeader, inputArea);
     const { captureVisibleTimelineAnchor, restoreVisibleTimelineAnchor, serializeTimelineAnchor, anchorOwnersReady } =
-        createTimelineAnchors({ messagesDiv, liveCardRecords, band, flowTop });
+        createTimelineAnchors({ messagesDiv, liveCardRecords, band, flowTop, surface: replies.earlier?.surface });
     // Far rows skipped once laid out (style.css); a restyle may change every row's size at once, and the reading owner
     // places the passage again. Main away keeps its feed laid out (style.css), so its rows keep their sleep (`suspend`);
     // a Project put away is hidden, and its rows are laid out anew on its return.
@@ -719,7 +720,7 @@ export function createChatInstance({
                 historyInsertions.set(node, _historyRow);
             }
             noteBubbleKeys(node);
-            replies.syncDerivedQuotes(node);  // a landing row may repeat, or stop repeating, the quote below it
+            replies.syncDerivedQuotes(node, !isMounted);  // a landing row may repeat, or stop repeating, the quote below it
             return true;
         }, {
             forceFollow: Boolean(options.forceStick),
@@ -1482,6 +1483,7 @@ export function createChatInstance({
             return replayed;
         }), back, showEvent);
         if (back) quietCards.back();
+        if (back) replies.earlier?.back();
         if (back && !opened && canReadLive()) void roomProfile.refreshPreferences();
         rowReceipts.shown();
         reviewHydrator.resume();
@@ -2022,7 +2024,7 @@ export function createChatInstance({
         if (isMain) reconcilePortalNotes(messagesDiv, bubble);
         rememberMessageKey(messageKey); noteBubbleKeys(bubble);
         if (deliveryKey) rememberMessageKey(deliveryKey);
-        if (opts.pending && meta.clientMessageId) pendingUserBubbles.set(meta.clientMessageId, bubble);
+        if (opts.pending) ownerSends.sent(meta.clientMessageId, bubble);
         return bubble;
 
         function recordBubble(node) {
@@ -2034,27 +2036,7 @@ export function createChatInstance({
     }
 
     const ownerSends = createOwnerSendReceipts({ feed: messagesDiv, chatId, unconfirmed, replies, composer: () => composer,
-        sessionId: chatSessionId, delivered: markPendingDelivered, pending: pendingSubmissions });
-
-    function markPendingDelivered(clientMessageId, dropped = false) {
-        const bubble = pendingUserBubbles.get(clientMessageId || '');
-        if (!bubble) return false;
-        return withStableViewport(() => {
-            const note = bubble.querySelector('.msg-pending');
-            if (dropped) {
-                if (note) { const word = tr('chat.pending.not_delivered', 'Not delivered — send again');
-                    note.dataset.pendingCode = 'chat.pending.not_delivered';
-                    note.textContent = word; }
-            } else {
-                bubble.classList.remove('pending');
-                note?.remove();
-            }
-            pendingUserBubbles.delete(clientMessageId);
-            return true;
-        });
-    }
-
-    const markPendingDropped = (clientMessageId) => markPendingDelivered(clientMessageId, true);
+        sessionId: chatSessionId, write: withStableViewport, pending: pendingSubmissions });
 
     // Host-owned empty state: never a bubble, a history row or a model reply.
     const emptyWelcome = isMain ? mountEmptyChatWelcome(messagesDiv) : null;
@@ -2433,7 +2415,7 @@ export function createChatInstance({
             return (direction === 'latest' || result.error?.body?.reason_code === 'history_view_changed') && current() ? historyPager.latest(null, RECEIPT) : result;
         },
         present: current => historyPager.whenIdle().then(() => current() && historyPager.getState().canNewer && historyPager.latest(null, RECEIPT)),
-        land: (latest, token) => reading.land(() => newestMessageOffset(latest, newestFacts), token),
+        land: (latest, token) => reading.land(() => { replies.earlier?.surface(historyNodes(latest?.history_id)[0]); return newestMessageOffset(latest, newestFacts); }, token),
     });
 
     function reconcileSavedSends(word) {
@@ -3163,7 +3145,7 @@ export function createChatInstance({
         const cid = String(msg?.clientMessageId || '');
         if (!cid) return;
         unconfirmed.flushed(cid);  // the kept frame offers Send again from now on
-        markPendingDropped(cid);
+        ownerSends.dropped(cid);
         if (pendingSubmissions.delete(cid)) syncChatStatus();
     });
 
@@ -3195,7 +3177,7 @@ export function createChatInstance({
             unconfirmed.flushed(cid);
             // A socket write is not durable acceptance (2A): settle the
             // bubble only; `Sending...` retires on authoritative evidence.
-            markPendingDelivered(cid);
+            ownerSends.delivered(cid);
             syncChatStatus();
         }
     });
@@ -3403,7 +3385,7 @@ export function createChatInstance({
             reviewHydrator.clear();
             // The buffered collections go last; a page replay never clears the subagent lineage, only this does.
             for (const held of [explicitCardExpansion, reviewDisclosureByTask, pendingSuggestedNames, subagentChildParents,
-                subagentTerminalChildren, cancelableTaskIds, missingManagedTaskIds, managedTaskDetailReads, pendingUserBubbles,
+                subagentTerminalChildren, cancelableTaskIds, missingManagedTaskIds, managedTaskDetailReads, ownerSends,
                 seenMessageKeys, pageHistoryIds, historicalTerminals, pendingHistoryEvictions,
                 pendingHistoryUpserts, pendingLiveEvictions, pendingCardLanes]) held.clear();
             messageKeyOrder.length = 0;

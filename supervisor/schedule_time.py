@@ -211,6 +211,22 @@ def pass_due(root: Any, now: float) -> bool:
     return wake["observe"] and now >= wake["at"] + BODY_MAINTENANCE_INTERVAL_SEC
 
 
+def keeps_awake(row: Dict[str, Any]) -> bool:
+    """Whether this computer stays awake on mains power for the row's next hour: its author's choice, ``keep_awake``;
+    None, unsaid: a one-time hour does, a recurring one does not. A row older than the choice has no such field and
+    holds nothing: nobody decided. A watch has no hour."""
+    trigger, chosen = row.get("trigger"), row.get("keep_awake")
+    kind = str((trigger.get("type") if isinstance(trigger, dict) else "") or "cron").strip().lower()
+    return "keep_awake" in row and kind in ("cron", "once") and (chosen if isinstance(chosen, bool) else kind == "once")
+
+
+def named_hour(root: Any, *, own: bool) -> Optional[float]:
+    """The nearest hour of an enabled schedule nothing holds that ``keeps_awake``, as the last pass read the table.
+    ``own``: the mind's own schedules count too (they wait while consciousness is off)."""
+    hours = (_WAKES.get(str(root)) or {}).get("hours") or {}
+    return min((at for mine, at in hours.items() if at is not None and (own or not mine)), default=None)
+
+
 def note_pass(root: Any, data: Dict[str, Any], identity: Any, retention_sec: float,
               now_utc: datetime.datetime, *, observe_legacy: bool = False) -> None:
     """Record, from the table a completed pass decided on, when the next one is due.
@@ -219,12 +235,13 @@ def note_pass(root: Any, data: Dict[str, Any], identity: Any, retention_sec: flo
     previous run still open, unknown queue state, a hold, a contended read) waits on other
     facts, which the observation cadence re-reads. Legacy unrun bindings (including a
     failed inventory of them) need the same cadence even on otherwise quiet disabled rows."""
+    from ouroboros.consciousness_authority import schedule_requires_own_time
     from supervisor.followup_policy import relation_kind
     from supervisor.queue_schedules import _needs_outcome_scan
     from supervisor.schedule_lifecycle import needs_skill_adoption
     from supervisor.schedule_watch import due_at as watch_due, note as note_watch
 
-    utc, instants = datetime.timezone.utc, []
+    utc, instants, hours = datetime.timezone.utc, [], {False: [], True: []}
     retention = datetime.timedelta(seconds=retention_sec)
     observe = observe_legacy or bool(data.get("followup_restart"))
     for row in data.get("tasks") or []:
@@ -245,15 +262,20 @@ def note_pass(root: Any, data: Dict[str, Any], identity: Any, retention_sec: flo
             continue
         trigger = row.get("trigger") if isinstance(row.get("trigger"), dict) else {}
         kind, tz = str(trigger.get("type") or "cron").strip().lower(), timezone_for_schedule(row)
+        named = None
         if kind == "cron" and str(trigger.get("expr") or row.get("cron") or "").strip():
-            instants.append(parse_schedule_time(row.get("next_run_at"), tz) or now_utc)
+            named = parse_schedule_time(row.get("next_run_at"), tz) or now_utc
         elif kind == "once" and not row.get("completed_at"):
-            instants.append(parse_schedule_time(trigger.get("run_at"), tz))  # unreadable: its error is recorded
+            named = parse_schedule_time(trigger.get("run_at"), tz)  # unreadable: its error is recorded
         elif kind == "watch" and (observed := watch_due(row, now_utc)):
             instants.append(parse_schedule_time(observed, utc))  # due now: the observation cadence retries it
+        instants.append(named)
+        if named is not None and keeps_awake(row) and not (hold or row.get("followup_hold") or row.get("followup_wait")):
+            hours[schedule_requires_own_time(row)].append(named.timestamp())
     cutoff = now_utc.timestamp()
     due_times = [at.timestamp() for at in instants if at is not None]
     _WAKES[str(root)] = {"identity": identity, "at": cutoff,
                          "observe": observe or any(at <= cutoff for at in due_times),
-                         "due_at": min((at for at in due_times if at > cutoff), default=None)}
+                         "due_at": min((at for at in due_times if at > cutoff), default=None),
+                         "hours": {own: min((at for at in named if at > cutoff), default=None) for own, named in hours.items()}}
     note_watch(root, data, identity, now_utc)  # the watch reader's wake from the same table
