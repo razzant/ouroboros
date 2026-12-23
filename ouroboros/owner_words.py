@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 from ouroboros.answer_facts import (
     AFTER_ANSWER, ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, OWNER_CARD_INPUT, OWNER_PRESS, accepted_answer_stamp, answer_input_view,
     answer_limits_text, answered_card, answered_card_reply, answered_card_source,
-    card_input, card_reference, card_reference_view, carried_form_reading, entry_unrecorded, flat_answer_view,
+    card_input, card_reference, card_reference_view, carried_form_reading, flat_answer_view,
     fuller_reading, has_living_card, is_answered_card, is_card_input_row as _card_input_row, preferred_form_reading, press_record,
     qualify_reconstructed_card_reference, retained_card_input, retained_reads_more,
     row_source, same_form_citation as _same_form_citation, selected_card_reading, submitted_fields_line,
@@ -34,6 +34,7 @@ from ouroboros.owner_source import (
     read_held_answer, safety_reading_id, same_answer_submission, same_corpus_answer, WORD_CLOCK_FIELDS, word_clock_facts,
     place_source_rows,
 )
+from ouroboros.owner_citation import cited_owner_basis as cited_owner_basis
 from ouroboros.owner_source import same_corpus_source as _same_corpus_source
 
 log = logging.getLogger(__name__)
@@ -708,88 +709,6 @@ def place_confirmed_words(confirmed: bool, text: Any, message: Any) -> str:
 
     words = str(text or "")
     return words if confirmed is True and words.strip() and not forwarded_message(message) else ""
-
-
-def _my_post(ctx: Any, item: Mapping[str, Any]) -> bool:
-    """A confirmed place row whose provider identity my send receipts now name: my own echo, never my human's."""
-    identity = (str(item.get("conversation_id") or ""), str(item.get("message_id") or ""))
-    if not all(identity) or not getattr(ctx, "drive_root", None):
-        return False
-    from ouroboros.own_sends import sent_identities
-    from ouroboros.tool_access import canonical_data_root
-
-    return identity in sent_identities(canonical_data_root(ctx))
-
-
-def cited_owner_basis(ctx: Any, owner_words: Any, *, call_speech: bool = False,
-                      select_press: Any = None, press_only: bool = False) -> Tuple[Dict[str, Any] | None, str]:
-    """``(basis, error)`` for words a run cites as my human's order for the work it starts.
-
-    Verify only provenance: ``quote_in`` matches exact words (emphasis aside) inside one owner message that
-    reached THIS run. Keep it whole with its source, ``basis: cited`` and the selected span in ``cited``.
-    Accept owner-door ``OWNER_WORD_SOURCES`` or a confirmed place account (``place_owner``; never forwarded,
-    unauthenticated or our own echo per ``_my_post`` at citation time). A wordless choice can cite the whole
-    pressed label: carry the card and act together, never attribute the label to the owner. Keep any later limits.
-    The citing mind judges applicability. No citation: ``(None, "")``, my work. No match: refusal, no start.
-    ``select_press`` resolves matching presses to ``(match, error)``; ``press_only`` excludes prose.
-    The owner's decision of 11 November 2026 admits their own call speech only for a model choice:
-    its caller opts in with ``call_speech`` and carries the returned ``live_call`` span only on the lead,
-    never as the new work's owner corpus (the caption rules of 7 November otherwise stand)."""
-    from ouroboros.chronicle_quotes import quote_in
-    from ouroboros.owner_held_state import post_answer_context
-
-    wanted = str(owner_words or "").strip()
-    if not wanted:
-        return None, ""
-    for row in () if press_only else directive_owner_rows(ctx):  # owner-door rows that reached this run (never a reply target's words)
-        fact = _mapping(row.get("answer_input"))
-        if row["source"] in OWNER_WORD_SOURCES and quote_in(wanted, word_spans(row["text"], fact)):
-            if row["source"] == "owner_quiz_answer" or fact.get("quiz_id") or fact.get("card_id"):
-                for item, _, ref, _ in _dated_directives(ctx):
-                    if (item["source"] == row["source"] and item.get("content") == row["text"]
-                            and (ref or row_ref(item)) == row["ref"] and item.get("row_sha256") == row.get("row_sha256")
-                            and all(not fact.get(key) or fact[key] == item.get(key) for key in ("quiz_id", "source_task_id"))):
-                        return with_answer_limits({**accepted_answer_stamp(row, retained=True), **item, "cited": wanted,
-                                                   "basis": CITED, "carried": True}, post_answer_context(ctx)), ""
-            return {"source": row["source"], "content": row["text"], "cited": wanted, "basis": CITED, "carried": True,
-                    **({"msg_id": row["ref"]} if row.get("ref") else {}), **copy_facts(row, cited=True)}, ""
-    presses = []
-    for item, _, _, _ in _dated_directives(ctx):
-        if (item["source"] != OWNER_PRESS or not isinstance(item.get("content"), str)
-                or entry_unrecorded(OWNER_PRESS, item.get("reply_to"))):
-            continue
-        # A quiz bubble has the host's one-based display prefix. A living action's label is already whole.
-        if item.get("quiz_id") or is_answered_card(item.get("reply_to")):
-            number, sep, label = item["content"].partition(". ")
-            if not sep or not number.isascii() or not number.isdecimal() or number.startswith("0"):
-                continue
-        else:
-            label = _mapping(item.get("reply_to")).get("pressed_label")
-        if isinstance(label, str) and wanted == label.strip():
-            presses.append((item, label))
-            if not select_press:
-                break
-    match, error = select_press(presses) if select_press else (presses[0] if presses else None, "")
-    if error or (press_only and not match):
-        return None, error or "owner_choice has no held press of the complete label in owner_words."
-    if match:
-        item, label = match
-        return with_answer_limits({**item, "cited": label, "basis": CITED, "carried": True}, post_answer_context(ctx)), ""
-    for item in getattr(ctx, "_owner_directives", None) or []:  # confirmed place events, with what they replied to
-        if (isinstance(item, dict) and item.get("source") == PLACE_CONFIRMED
-                and quote_in(wanted, str(item.get("content") or "")) and not _my_post(ctx, item)):
-            return {"source": "place_owner", "content": str(item.get("content") or ""), "cited": wanted, "basis": CITED,
-                    "carried": True, **{key: item[key] for key in ("msg_id", "reply_to") if item.get(key)}}, ""
-    # Only the own-call owner-caption branch records live_call directives; heard speech and
-    # Presence calls do not. A model choice may cite it without granting authority to the work.
-    for item in (getattr(ctx, "_owner_directives", None) or []) if call_speech else ():
-        if (isinstance(item, dict) and item.get("source") == "live_call"
-                and quote_in(wanted, str(item.get("content") or ""))):
-            return {"source": "live_call", "cited": wanted,
-                    **({"msg_id": item["msg_id"]} if item.get("msg_id") else {})}, ""
-    return None, ("owner_words were not found verbatim in any message of your human that reached this run (their "
-                  "confirmed account, not forwarded). Copy their exact words or the complete label they pressed, or "
-                  "omit owner_words to start the work as your own.")
 
 
 def owner_words_contain(ctx: Any, text: Any) -> bool:
