@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from itertools import groupby
 import json
 import logging
 from pathlib import Path
@@ -147,9 +148,9 @@ def _inbound_since(root, rooms, since):
 
 def message_now(root, row, seq):
     """What its chat stored of this place row's message since it was sent: ``(now, words, original)``. ``now``: the event
-    that holds the words standing now; ``words``: those words, None once deleted; ``original``: the event of the message as
-    it was sent, None where only later ones were stored (whoever changes a message is not its author). None for a row of
-    no place.
+    that wrote the words standing now (a copy of them after it did not); ``words``: those words, None once deleted;
+    ``original``: the event of the message as it was sent, None where only later ones were stored (whoever changes a message
+    is not its author). None for a row of no place.
 
     Its events name it by the provider's id, or each other by ``previous_source_event_id``. Whatever order they came in, a
     deletion stands, else the change written last (its ``edited_at``, else its arrival), else the original. No version: a
@@ -175,13 +176,14 @@ def message_now(root, row, seq):
     here, message, names = told(row)
     if not here:
         return None
-    rooms = {int(row['chat_id'])} | {room_of({**row['transport'], 'thread_id': thread})
-                                     for thread in ('', str(message.get('message_id') or '').strip())}
     since = min(reading_key(row, seq)[0], dialogue_store.facts(row)['ts'])
-    events = {at: (event, *told(event)) for at, event in _inbound_since(root, rooms, since)} | {seq: (row, here, message, names)}
-    mine = {seq}
-    while more := {at for at, (_, there, _, tied) in events.items() if at not in mine and there == here and names & tied}:
-        mine, names = mine | more, names.union(*(events[at][3] for at in more))
+    events, mine, read = {seq: (row, here, message, names)}, {seq}, set()
+    # An event may teach another id of the message, and under each id is a room where its events can be filed.
+    while rooms := {int(row['chat_id']), *(room_of({**row['transport'], 'thread_id': name[0]}) for name in {('',), *names}
+                                           if isinstance(name, tuple))} - read:
+        events, read = {at: (event, *told(event)) for at, event in _inbound_since(root, rooms, since)} | events, read | rooms
+        while more := {at for at, (_, there, _, tied) in events.items() if at not in mine and there == here and names & tied}:
+            mine, names = mine | more, names.union(*(events[at][3] for at in more))
 
     versions = []  # (deleted, changed, when it was written, coordinate, words, whether that change is told for sure)
     for at in mine:
@@ -198,7 +200,8 @@ def message_now(root, row, seq):
     versions = sorted(version for version in versions if version[5] or version[4] not in said)
     if not versions:
         return None
-    gone, _changed, _when, at, words, _sure = versions[-1]
+    *_, standing = (list(run) for _, run in groupby(versions, lambda version: (version[0], version[4])))
+    gone, _changed, _when, at, words, _sure = standing[0]
     return events[at][0], None if gone else words, next((events[at][0] for _, changed, _, at, *_ in versions if not changed), None)
 
 

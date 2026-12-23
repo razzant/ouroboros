@@ -67,14 +67,17 @@ def _opened(ctx: Any, address: str, accounts: Mapping[str, Any]) -> Tuple[Option
         return None, f"that room's history cannot be read now ({type(exc).__name__}); try again"
     if row is None:
         return None, f"no stored row has that address ({found['status']})"
+
+    def by_them(event: Mapping[str, Any]) -> bool:
+        return owner_confirmed_row({**event, "historical_import": None}, accounts) and not sent_by_program(event)
+
     now, words, original = told or (row, str(row.get("text") or "").strip(), None)
     # The original tells whose a message is, also when a later edit forgets to say so.
-    author = {**(original or now), "historical_import": None}
     if (row.get("source") == "live_call" or not quotable_owner_row(row, root, accounts=accounts) or sent_by_program(row)
-            or told and (sent_by_program(author) or not owner_confirmed_row(author, accounts))):
+            or told and not by_them(original or now)):
         return None, ("that row is not my human's own message or answer (another author's, a program's, a forward, "
                       "speech heard in a call, or an account its place does not confirm as theirs)")
-    if words != str(row.get("text") or "").strip():
+    if words != str(row.get("text") or "").strip() or told and not by_them(now):  # nor when another hand put their old words back
         return None, f"that message was changed or deleted later, by {format_address(row_address(now))}"
     if not owner_text(row).strip():
         return None, "that message holds no words of theirs, only a file"

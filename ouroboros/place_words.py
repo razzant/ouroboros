@@ -116,12 +116,14 @@ def _told(ctx: Any, records: Any, place: Any, letter: bool = False) -> str:
 
 def _can_stay(ctx: Any, root: Any, address: str) -> str:
     """What a place's own turn hears once a word of my human's it showed has carried a call: it serves this work alone, and
-    where it would serve the next ones. "" elsewhere and once a note there holds that row. Whether the word covers more
-    than this call is the mind's to judge."""
+    where it would serve the next ones. "" elsewhere, for a row no note may stand on, and once a note there holds it. Whether
+    the word covers more than this call is the mind's to judge."""
     if not address:
         return ""
+    from ouroboros.owner_citation import row_at
+
     place = next(filter(lambda place: _own_place(ctx, place), places.place_records(root).places.values()), None)
-    if place is None or any(address in note.text for note in place.notes):
+    if place is None or any(address in note.text for note in place.notes) or row_at(ctx, address)[0] is None:
         return ""
     filing = json.dumps({"action": "add_note", "place_id": place.place_id, "owner_words": address}, ensure_ascii=False)
     return ("[Host] Safety has that word of your human's for this work alone; the next work here will have to show it again. If it "

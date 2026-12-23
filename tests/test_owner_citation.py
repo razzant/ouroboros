@@ -167,6 +167,12 @@ def test_a_version_counts_by_the_moment_it_was_written_and_only_when_the_words_c
     _in_place(tmp_path, "Release nothing.", ident="71.6", minute=42)
     fell.append(edit("Release it.", "71.6", 43, 42, "2026-03-04T10:43:00+00:00"))
     stands.append(edit("Release nothing.", "71.6", 44, 42, previous_source_event_id="ev-71.6-43"))  # put back, by nobody named and at no time
+    fell.append(_in_place(tmp_path, "Ship.", ident="71.7", minute=45))
+    edit("Hold it.", "71.7", 46, 45, "2026-03-04T10:46:00+00:00")
+    edit("Ship.", "71.7", 47, 45, "2026-03-04T10:47:00+00:00", actor="U-peer")  # another hand put the old words back: not his word again
+    _in_place(tmp_path, "Reply.", ident="71.8", minute=48)
+    fell.append(edit("Go on.", "", 49, 48, previous_source_event_id="ev-71.8-48"))  # an edit that lost the message's id
+    _in_place(tmp_path, "", ident="71.8", minute=50, thread="71.8", **GONE)  # and its deletion, filed under that id
     assert [row_at(work, address)[1] for address in stands] == [""] * len(stands)
     assert all("changed or deleted later" in row_at(work, address)[1] for address in fell)
 
@@ -491,6 +497,7 @@ def test_a_word_that_carried_a_call_in_a_places_own_turn_is_told_where_it_can_st
             status="unavailable", code="SAFETY_UNAVAILABLE", text="Not read.")):
         assert after(turn, unrun) is unrun
     assert after(turn, shown="") is ran and after(work) is ran
+    assert after(turn, shown=_in_place(tmp_path, ident="78.1", minute=14, provider_facts={"posted_via_app": True})) is ran  # no note may stand on it
     assert after(_work(tmp_path, focus={"place_id": place.place_id})) is ran  # work it handed off answers nobody there
     assert _configure(turn, "add_note", place, owner_words=address)["notes"] and after(turn) is ran
 
