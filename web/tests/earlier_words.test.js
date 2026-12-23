@@ -116,6 +116,17 @@ test('a work and its Continue are one work only where the page knows it', (t) =>
     assert.deepEqual(late.lines(), [0, 1, 2], 'an older page brings the first attempt\'s words');
 });
 
+test('a work continued twice is one work, though each attempt was tied to the first alone', (t) => {
+    const kin = {}, room = desk(t, { kin });
+    kin.second = ['first'];  // as the census names it: a work by its first attempt
+    room.earlier.joined('second');
+    room.page(words('third', 7), his(8));
+    kin.third = ['first'];
+    room.earlier.joined('third');
+    room.page(words('first', 1), words('second', 2));
+    assert.deepEqual(room.lines(), [1, 2]);
+});
+
 test('a message he may have seen folds at rest, out of sight', (t) => {
     const room = desk(t);
     room.page(words('a', 1), words('b', 2), his(3));

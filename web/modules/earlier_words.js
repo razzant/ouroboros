@@ -36,10 +36,11 @@ export function createEarlierWords({ feed, reading, kin = () => [], answering = 
     let answered = null;          // where his last message stands
     let open = null, rides = [];
 
-    // One work, whichever attempts the page knows: accounts it could not tie before join here.
+    // One work, whichever attempts the page knows: accounts it could not tie before join here, with every attempt they hold.
     function workOf(id) {
         const attempts = [id, ...kin(id)].filter(Boolean);
         const [work = {}, ...others] = new Set(attempts.map((task) => works.get(task)).filter(Boolean));
+        if (others.length) for (const [task, account] of works) if (others.includes(account)) works.set(task, work);
         for (const task of attempts) works.set(task, work);
         for (const { place, row } of others) hear(work, place, row);
         return work;
