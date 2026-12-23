@@ -387,7 +387,7 @@ def test_the_rooms_row_gives_the_cause_its_letter_gave(desk, monkeypatch, target
 
 
 @pytest.mark.parametrize("cut", ["on_the_bus", "being_admitted", "before_its_letter_was_read", "a_note"])
-def test_past_a_restart_a_start_is_told_from_its_own_record_and_a_note_by_its_letter_alone(desk, monkeypatch, cut):
+def test_past_a_restart_a_start_is_told_from_its_own_record_and_a_note_from_its_owed_row(desk, monkeypatch, cut):
     from supervisor import worker_promotion
 
     desk.work(TARGET, title="Moths")
@@ -412,9 +412,9 @@ def test_past_a_restart_a_start_is_told_from_its_own_record_and_a_note_by_its_le
     desk.tick()
     line = {"on_the_bus": ("task_not_started", "East case · Not started (the program restarted before it was admitted)"),
             "being_admitted": ("task_start_unconfirmed", "East case · Not confirmed: the task may or may not have started"),
-            "before_its_letter_was_read": ("task_not_started", "East case · Not started: the task record could not be read")}
-    assert [(row["chat_id"], row["system_type"], row["text"]) for row in desk.notices] == (
-        [(1, *line[cut])] if cut in line else [])
+            "before_its_letter_was_read": ("task_not_started", "East case · Not started: the task record could not be read"),
+            "a_note": ("steer_not_delivered", "Ouroboros → Moths · Not delivered: that task is no longer running")}
+    assert [(row["chat_id"], row["system_type"], row["text"]) for row in desk.notices] == [(1, *line[cut])]
     assert desk.turns == [] and desk.owed() == {} and len(letters(desk.mail(TELLER))) == 1
 
 
@@ -591,14 +591,14 @@ def test_my_humans_private_work_that_a_place_started_is_named_alone_and_told_onc
                   "facts": ["direct_message"]}, "Telegram · Example person"),
     ("", {"provider": "slack", "actor": {"platform_actor_id": "U1"}, "facts": ["direct_message"]}, "slack · U1"),
     ("Telegram", {"actor": {"display_name": "Example\nperson"}, "facts": ["mention"], "conversation": {"title": "Moth\nclub"}},
-     "Telegram · Moth club, after a message from Example person"),
+     "Telegram · Moth club, turn opened by Example person"),
     ("Moth club (7)", {"actor": {"username": "moth_keeper"}, "conversation": {"title": "Moth club"}},
-     "Moth club (7) · after a message from moth_keeper"),
+     "Moth club (7) · turn opened by moth_keeper"),
     ("Telegram", {"conversation": {"title": 7}}, "Telegram · 7"),
-    ("Slack", {"actor": {"display_name": "Example person"}}, "Slack · after a message from Example person"),
+    ("Slack", {"actor": {"display_name": "Example person"}}, "Slack · turn opened by Example person"),
     ("", {}, "A place")])
 def test_main_names_a_place_and_only_the_person_it_knows(label, event, named):
-    """In a group another person may have asked for the work: whose message opened the turn is all the program knows."""
+    """In a group another person may have asked for the work: who opened the turn is all the program knows."""
     assert steering.place_name({"presence": {"place": {"label": label}, "event": event}}) == named
 
 
@@ -666,8 +666,7 @@ def test_a_row_waits_for_a_busy_history_and_a_restart_in_between_loses_nothing(d
         desk.tick()
     assert shown() == ([], []) and len(desk.owed()) == 1
     assert waits and not any(waits), "the supervisor's loop never stands before a busy store"
-    if act == "a_places_start":  # a note of the last process keeps its letter alone
-        restarted(desk)
+    restarted(desk)
     desk.tick()
     desk.tick()
     live, kept = shown()

@@ -606,8 +606,8 @@ def _my_humans(work: Dict[str, Any]) -> bool:
 
 def place_name(source: Dict[str, Any]) -> str:
     """The conversation of a place's work (its metadata), or of a start it sent (its event), as my human reads it: the
-    place and the person of a direct chat; elsewhere another person may have asked, so the chat's own name and whose
-    message opened that turn. Names are their owners' words: one line each, and none twice."""
+    place and the person of a direct chat; elsewhere another person may have asked, so the chat's own name and who opened
+    that turn. Names are their owners' words: one line each, and none twice."""
     def named(facts: Any, *keys: str) -> str:
         return next(filter(None, (" ".join(str((facts or {}).get(key) or "").split()) for key in keys)), "")
 
@@ -615,10 +615,10 @@ def place_name(source: Dict[str, Any]) -> str:
     event = presence.get("event") or {}
     actor, place = event.get("actor"), named(presence.get("place"), "label") or named(event, "provider") or "A place"
     who = (named(actor, "display_name", "username")
-           or f'{named(actor, "first_name")} {named(actor, "last_name")}'.strip() or named(actor, "platform_actor_id"))
+           or f'{named(actor, "first_name")} {named(actor, "last_name")}'.strip() or named(actor, "platform_actor_id", "id"))
     if "direct_message" not in (event.get("facts") or ()):
         chat = named(event.get("conversation"), "title", "name")
-        who = ", ".join(filter(None, (chat if chat not in place else "", who and f"after a message from {who}")))
+        who = ", ".join(filter(None, (chat if chat not in place else "", who and f"turn opened by {who}")))
     return place if not who or f" · {place}".endswith(f" · {who}") else f"{place} · {who}"
 
 
@@ -674,10 +674,9 @@ def _refusal_line(ctx: Any, room: Dict[str, Any], token: str, debt: Dict[str, An
     acts, so nobody waits for what did not start, and the next turn there reads it too. It goes where my human's turn
     answered, never where the act's target was asked; a place's goes to Main and is of a start alone, which a person may
     have been promised (my human's own private work, started there from their answer, is named alone). A start's receipt
-    has told their phone already, so the row says so and is no second notice there. A start is told from its own record,
-    which keeps its title and the verdict its letter gives, past a restart too. A note of the last process left only its
-    letter, and a quote of my human's words has its own receipt under them: those get no row. A row left unwritten raises:
-    the debt stays, and the next tick writes it."""
+    has told their phone already, so the row says so and is no second notice there. A start is told from its own record
+    and a note from its owed row, past a restart too; a quote of my human's words has its own receipt under them, and gets
+    no row. A row left unwritten raises: the debt stays, and the next tick writes it."""
     from ouroboros.chat_references import TURN_ADDRESS
     from ouroboros.project_dialogue import chat_annotation_receipt, routing_target_label
     from ouroboros.task_results import load_task_result
@@ -777,8 +776,9 @@ def _pay(ctx: Any, token: str) -> None:
                         del _owed(ctx)[token]
                         return
                     debt["letter"] = (row or {}).get("letter") or debt["letter"]  # the one written with that verdict
-                    txn.put_row(SENT_NOTES, token, {key: debt[key] for key in ("teller", "target", "letter", "ts", "quiet")
-                                                    if key in debt})
+                    told_from = () if debt.get("start") else ("event", "outcome", "reason")  # a start has its own record
+                    txn.put_row(SENT_NOTES, token, {key: debt[key] for key in (
+                        "teller", "target", "letter", "ts", "quiet", *told_from) if key in debt})
                 debt["kept"] = True
         if not debt["teller"] or _hand_over(ctx, token, debt):  # an act without a sender has nobody to tell
             del _owed(ctx)[token]
