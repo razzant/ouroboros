@@ -512,7 +512,7 @@ def test_one_broad_place_keeps_both_accounts_in_the_safety_brief(tmp_path, monke
         "B": [conversation_key("mail", "B", EMITTED, EMITTED)]}
     notes = brief_evidence(prompts[0])["standing_delegation"]["place_notes"]
     assert [note["text"] for note in notes] == ["Shared account guidance."]
-    assert result["result"].count("[DESTINATION] Mail · All accounts:") == 1
+    assert result["result"].count("[DESTINATION] Mail · All accounts (any mailer chat without a place of its own):") == 1
     lease = _authoring(root, conversation_key("mail", "B", EMITTED, EMITTED))
     try:
         held = _run(registry, root, "send", args, "held")
