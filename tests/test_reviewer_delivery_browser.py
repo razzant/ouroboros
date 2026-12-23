@@ -1,6 +1,6 @@
 """Actual Settings renderer: a reviewer's delivery survives its page's Save and a reload, and through the real
-settings gateway the Agents list reads passively, an unrelated row writes only its own key, and a Reviewer mark
-round-trips."""
+settings gateway the Agents list reads passively, an unrelated row writes only its own key, a Reviewer mark
+round-trips, and a choice of who reviews outlives both of the server's refusals."""
 import json
 from urllib.parse import urlparse
 
@@ -198,3 +198,84 @@ def test_a_marked_row_round_trips_through_the_real_gateway(subscription_ui, sett
     # A chip's words and count as read (flex items: innerText breaks the line between them).
     assert " ".join(settings_page(page, "agents").locator('[data-agents-filter="reviewers"]').inner_text().split()) == "Reviewers 1"
     roles.capture(page, "reviewer-real-gateway-marked")
+
+
+def test_a_choice_of_who_reviews_outlives_both_refusals_of_the_real_gateway(subscription_ui, settings_gateway):
+    """Taking the last reviewer out is refused and asked about: No leaves the choice as it was made, Yes sends the same
+    body with the flag. A list another device saved between this page's read and its write is refused too: the choice
+    stays, over that list, and the next Save adds its mark there, with the gateway's own warning of a pool that reads
+    packets alone. No agent is switched on or off by any of it."""
+    from playwright.sync_api import expect
+
+    ui, gateway, writes = subscription_ui, settings_gateway, []
+    key, door = "OUROBOROS_SUBAGENTS", "**/api/owner/safety-model"
+    second, off = ({**_OWNER_ROW, "subagent_id": name, "route": {"kind": "api_model", "target_id": f"openai-compatible::{name}"}}
+                   for name in ("second-row", "off-row"))
+    _install(gateway, {"enabled": True, "items": [{**_OWNER_ROW, "review_eligible": True}, {**second, "delivery": "packet"},
+                                                  {**off, "enabled": False}]})
+    _serve_through(ui, gateway, writes)
+    page = ui["page"]
+    page.goto(ui["url"] + "/#settings")
+    level = open_settings(page, "agents")
+    save, result = level.locator('[data-subagent-field="reviewers-save"]'), level.locator("[data-reviewers-result]")
+    said, dialog = level.locator("[data-reviewers-said]"), page.locator(".confirm-dialog")
+
+    def stored():
+        return {row["subagent_id"]: row for row in json.loads(_stored(gateway)[key])["items"]}
+
+    def reviewing():
+        return [row["subagent_id"] for row in gateway.client.get("/api/review-pool").json()["pool"]]
+
+    def answered(status):
+        """Press Save and return what the real server answered it."""
+        with page.expect_response(door) as answer:
+            save.click()
+        assert answer.value.status == status, answer.value.text()
+        return answer.value.json()
+
+    before, installed = stored(), gateway.path.read_bytes()
+    level.locator('[data-agents-filter="reviewers"]').click()
+    level.locator('[data-subagent-field="reviewers-edit"]').click()
+    level.locator('[data-entry-id="owner-row"]').click()
+    for answer in ("cancel", "ok"):
+        assert answered(400)["code"] == "empty_review_pool" and gateway.path.read_bytes() == installed
+        dialog.locator(f"[data-confirm-{answer}]").click()
+        if answer == "cancel":
+            expect(save).to_be_enabled()
+            expect(level.locator(".agents-choice .ui-status"), "nobody is chosen: the main model alone").to_be_visible()
+            expect(said).to_be_hidden()
+            assert len(writes) == 1 and not level.locator('[data-entry-id="owner-row"] input').is_checked()
+    expect(result).to_have_text("Saved · applies to new tasks")
+    assert writes[1] == writes[0] and writes[2:] == [{**writes[0], "allow_empty_review_pool": True}]
+    assert stored() == {**before, "owner-row": {field: value for field, value in before["owner-row"].items() if field != "review_eligible"}}
+    assert reviewing() == [] and level.locator("[data-entry-id]").count() == 0
+    expect(said).to_have_text("No agent reviews now, so the main model reviews alone: one model, no second opinion")
+
+    def another_device(route):
+        """A save of another device that lands after this page's read and before its write."""
+        shown = gateway.client.get("/api/settings").json()
+        roster = json.loads(shown[key])
+        roster["items"][0]["recommended_use"] = "Rewritten on another device."
+        elsewhere.append(gateway.client.post("/api/owner/safety-model", json={
+            "settings": {key: roster}, "if_unchanged": {key: shown["_meta"]["tokens"][key]}, "allow_empty_review_pool": True}))
+        route.fallback()
+
+    elsewhere = []
+    page.route(door, another_device, times=1)
+    level.locator('[data-subagent-field="reviewers-edit"]').click()
+    level.locator('[data-entry-id="second-row"]').click()
+    assert answered(409)["code"] == "settings_changed_elsewhere" and elsewhere[0].status_code == 200, elsewhere[0].text
+    expect(result).to_have_text("Not saved. Settings changed elsewhere. Your draft is still here.")
+    expect(level.locator('[data-entry-id="owner-row"] .agents-head-use')).to_have_text("Rewritten on another device.")
+    assert level.locator('[data-entry-id="second-row"] input').is_checked() and "review_eligible" not in stored()["second-row"]
+    roles.capture(page, "reviewers-choice-real-gateway-refused")
+    warnings = answered(200).get("warnings")
+    assert warnings, "a Packet row is the only reviewer left: the gateway says what such a pool cannot answer"
+    expect(result).to_have_text(f"Saved · applies to new tasks. {' '.join(warnings)}")
+    expect(result).to_have_attribute("data-tone", "warn")
+    expect(said).to_have_text("1 of 1 enabled for review")
+    after = stored()
+    assert after["owner-row"]["recommended_use"] == "Rewritten on another device." and reviewing() == ["second-row"]
+    assert {name: row.get("enabled", True) for name, row in after.items()} == {
+        name: row.get("enabled", True) for name, row in before.items()}
+    assert len(writes) == 5 and "allow_empty_review_pool" not in writes[4], "a Save refused for a newer list is not sent again by itself"

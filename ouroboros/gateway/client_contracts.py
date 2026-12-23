@@ -564,6 +564,7 @@ class OwnerSafetyModelRequest(TypedDict):
 
 class OwnerSafetyModelResponse(SettingsReceipt):
     ok: bool
+    warnings: NotRequired[List[str]]  # the review pool's, as in ``SettingsSaveResponse``
 
 
 class OwnerEnabledRequest(TypedDict):

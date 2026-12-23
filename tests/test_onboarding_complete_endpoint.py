@@ -623,6 +623,25 @@ def test_a_first_run_start_carrying_its_preview_read_saves(onboarding):
     assert onboarding.saved()[SUBAGENTS_SETTING]
 
 
+def test_a_first_run_start_stands_on_the_automatic_roster_its_preview_read(onboarding):
+    """With no saved roster the read is of the automatic one. The language setup saves on its way leaves it in place;
+    access saved by another window moves it, so the old selection is refused and a fresh read starts."""
+    from ouroboros.gateway.owner_settings import _owner_update_settings
+
+    preview, language = _preview(onboarding).json(), "OUROBOROS_UI_LANGUAGE"
+    _owner_update_settings(lambda live: {**live, language: "ru"}, authored_keys=(language,))
+    assert _preview(onboarding).json()[_GUARD] == preview[_GUARD]
+    _elsewhere(onboarding, ANTHROPIC_API_KEY="sk-ant-present-key")
+    document = onboarding.settings_path.read_bytes()
+
+    refused = _start(onboarding, preview)
+
+    assert (refused.status_code, refused.json()["code"]) == (409, "settings_changed_elsewhere"), refused.text
+    assert onboarding.settings_path.read_bytes() == document and onboarding.calls["supervisor"] == 0
+    done = _start(onboarding, _preview(onboarding).json())
+    assert done.status_code == 200, done.text
+
+
 def test_the_guard_covers_only_the_active_assignment_keys(onboarding):
     without = _preview(onboarding).json()[_GUARD]
     with_tier = _preview(onboarding, OUROBOROS_PROCESSING_PREFERENCE="fast").json()[_GUARD]
