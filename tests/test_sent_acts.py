@@ -511,7 +511,7 @@ def test_my_human_hears_once_what_a_places_ended_turn_could_not_start(desk, monk
     from supervisor import worker_promotion
 
     events = published(desk, monkeypatch)
-    ctx, place = a_places_turn(desk)
+    ctx, place = a_places_turn(desk, **({"execution_transport": {"kind": "live_conversation"}} if who == "a_call" else {}))
     if who == "its_helper":
         inherited = presence_binding_authority_metadata(ctx.task_metadata)
         write_task_result(desk.root, "helper", "completed", chat_id=place, parent_task_id=TELLER, root_task_id=TELLER,
@@ -539,7 +539,8 @@ def test_my_human_hears_once_what_a_places_ended_turn_could_not_start(desk, monk
     assert row_rooms(1, row, frozenset(), lambda *_a: 0) == {1}, "Main shows it, though the work was a place's"
     receipts = [event for event in events if event.get("annotation_type") == "routing_ack"]
     assert [(event["chat_id"], event["client_message_id"], event["cause"]) for event in receipts] == {
-        "the_turn": [(arrival["chat_id"], arrival["client_message_id"], cause)], "its_helper": [(place, "", cause)]}.get(who, [])
+        "its_helper": [(place, "", cause)], "the_turn_before_a_restart": []}.get(
+            who, [(arrival["chat_id"], arrival["client_message_id"], cause)])
     assert [(event["chat_id"], event["text"], event["transport"]) for event in events if event not in receipts] == [(1, said, {})]
     assert desk.turns == [] and desk.owed() == {} and not letters(desk.mail("talking"))
     assert "did not start" in json.dumps(capture_unread_mail(desk.root, ctx.task_id)["rows"])
@@ -588,7 +589,7 @@ def test_main_names_a_place_and_its_person_once(label, person, named):
     assert steering._place_name({"focus": {"place_id": "p", "actor": person}, "presence": {"place": {"label": label}}}) == named
 
 
-@pytest.mark.parametrize("case", ["a_note", "still_reading", "stopped", "a_call", "after_a_panic"])
+@pytest.mark.parametrize("case", ["a_note", "still_reading", "stopped", "after_a_panic"])
 def test_no_other_refusal_of_a_place_reaches_my_human(desk, monkeypatch, case):
     """``still_reading``: the turn itself hears it and can tell the person."""
     from ouroboros import installation_stop
@@ -596,7 +597,7 @@ def test_no_other_refusal_of_a_place_reaches_my_human(desk, monkeypatch, case):
     from supervisor import worker_promotion
 
     events = published(desk, monkeypatch)
-    ctx, _place = a_places_turn(desk, **({"execution_transport": "realtime"} if case == "a_call" else {}))
+    ctx, _place = a_places_turn(desk)
     if case == "a_note":
         assert _tell_task(ctx, "never-heard-of", "Hello.").startswith("Queued")
     else:
