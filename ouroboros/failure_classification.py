@@ -1003,7 +1003,7 @@ def carry_round_wait(limit: Any, episode: Any, pause: Mapping[str, Any]) -> Any:
 
 # The drain's typed evidence that asks for the next request now: an ask of this very work (``asks_this_work``), my human's
 # addressed reply, a place arrival that wakes it (a context-only one sets no key) and Hurry up. Other mail only drains.
-_LAP_ENDING_CONTROLS = ("owner_words", "owner_carried_addressed", "place_event", "hurry")
+_LAP_ENDING_CONTROLS = ("asks_this_work", "owner_carried_addressed", "place_event", "hurry")
 
 
 def interrupted_retry_after(limit: Any, episode: Any, controls: Mapping[str, Any]) -> Any:
