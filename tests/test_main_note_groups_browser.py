@@ -1,7 +1,8 @@
-"""Unified Main background deck & Turn-into-project gating in the real SPA (docs/DESIGN.md "Replies").
+"""Main's groups of notes between works in the real SPA (docs/DESIGN.md "Replies"): the group's head, a press outside it,
+Escape, the jumps into and across it, and the glide of its cards.
 
-Exercises real `/api/chat/history` hydration + real `chat_relay_deck.js`, `work_portal.js`, `chat_row_menu.js`,
-and `web/style.css` over an isolated server in headless Chromium across dark, light, phone (390px), and narrow (320px).
+Exercises real `/api/chat/history` hydration + real `chat_relay_deck.js`, `chat_reply.js` and `web/style.css` over an
+isolated server in headless Chromium and WebKit, on a desk and a phone.
 """
 from __future__ import annotations
 
@@ -16,466 +17,48 @@ from ouroboros import dialogue_store as ds
 from ouroboros.chat_references import reference_from_row
 from ouroboros.projects_registry import create_project
 from tests._shared import producer_evidence_dir
-from tests._store_shared import seed_result
 from tests.test_chat_history_paging_browser import _FRAMES, _open, MAIN
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
 
 pytestmark = [pytest.mark.ui_browser]
 
 
-def _seed_main_quiet_feed(root: Path) -> None:
+def _seed_main_notes(root: Path) -> None:
+    """The owner's request, five notes between works after it (Main's first group; one carries his words), then an
+    ordinary message of Ouroboros's own. Ordinary messages before and after give the feed room to scroll: a group that
+    folds can hold a line where it is only while the feed has as much above or below it."""
     sender = create_project(root, "bg-sender", name="Release checks", origin="owner_ui")
     start = datetime(2026, 10, 22, 10, 0, tzinfo=timezone.utc)
 
-    owner_msg = {
-        "chat_id": 1,
-        "ts": start.isoformat(),
-        "direction": "in",
-        "text": "Check the release pipeline and report back.",
-        "client_message_id": "owner-msg-1",
-    }
-    ds.append(root, "chat", owner_msg, feed=True)
-    origin_ref = reference_from_row(owner_msg)
+    def say(minute: float, text: str) -> None:
+        ds.append(root, "chat", {"chat_id": 1, "ts": (start + timedelta(minutes=minute)).isoformat(), "direction": "out",
+                                 "type": "proactive_message", "text": text}, feed=True)
 
-    def add_task_card(task_id: str, minute: int, text: str, result_fields: dict, summary_fields: dict | None = None) -> None:
-        ts = (start + timedelta(minutes=minute)).isoformat()
-        seed_result(root, task_id, {
-            "task_id": task_id,
-            "status": "completed",
-            "chat_id": 1,
-            "outcome_phase": "done",
-            "result": text,
-            **result_fields,
-        })
-        ds.append(root, "progress", {
-            "chat_id": 1,
-            "ts": ts,
-            "task_id": task_id,
-            "text": text,
-            "direction": "out",
-            "is_progress": True,
-        }, feed=True)
+    for index in range(8):
+        say(index - 30, f"Progress of the release, part {index + 1}. " + "The page builds and its links resolve. " * 6)
+    ds.append(root, "chat", {"chat_id": 1, "ts": start.isoformat(), "direction": "in",
+                             "text": "Check the release pipeline and report back.", "client_message_id": "owner-msg-1"}, feed=True)
+    room = {"id": sender["id"], "name": sender["name"], "chat_id": sender["chat_id"]}
+    for index, (minute, summary) in enumerate((
+        (5, "The group question is answered."), (9, "Checklist verified; ready for final sign-off."),
+        (14, "Everything clean; nothing needs attention."), (19, "All services healthy; no alerts."),
+        (21, "The nightly checks are summed up."),
+    ), start=1):
         ds.append(root, "chat", {
-            "chat_id": 1,
-            "ts": ts,
-            "direction": "system",
-            "type": "task_summary",
-            "task_id": task_id,
-            "status": "completed",
-            "text": text,
-            **(summary_fields or {}),
+            "chat_id": 1, "ts": (start + timedelta(minutes=minute)).isoformat(), "direction": "out",
+            "type": "relay_entry", "client_message_id": f"first-relay-{index}",
+            "text": f"First-group note {index}: the check finished and its evidence is saved.",
+            "relay": {"relay_id": f"first-relay-{index}", "sender": room if index == 2 else {"name": "Main", "chat_id": 1},
+                      "summary": summary,
+                      **({"quotes": [{"text": "Keep the release notes concise and factual.",
+                                      "source": {"chat_id": 1, "label": "Main", "ts": start.isoformat()}}]} if index == 2 else {})},
         }, feed=True)
-
-    # 1. Ordinary owner task in Main: stays unstacked AND keeps Turn into project (button + row menu).
-    owner_tid = "owner-task-1"
-    add_task_card(
-        owner_tid,
-        minute=1,
-        text="Pipeline checks are green.",
-        result_fields={
-            "text": owner_msg["text"],
-            "title": "Release pipeline check",
-            "origin_message_ref": origin_ref,
-            "metadata": {"work_kind": "owner"},
-        },
-        summary_fields={"title": "Release pipeline check"},
-    )
-
-    # 2. Four consecutive clean completed background rows in Main (all derived by the real server):
-    #    Presence root + relay note with owner words + quiet own-clock wake + quiet schedule run.
-    presence_meta = {
-        "work_kind": "presence",
-        "focus": {
-            "place_id": "tg:abstract-chat",
-            "actor": {"display_name": "Wernisag"},
-            "matched_wakes": ["reply"],
-            "matched_labels": {"reply": "reply to it"},
-        },
-        "presence": {
-            "place": {"label": "Abstract Ouroboros Chat"},
-            "event": {"provider": "Telegram"},
-        },
-    }
-    add_task_card(
-        "bg-presence-1",
-        minute=5,
-        text="Answered the group question concisely.",
-        result_fields={
-            "wake_silent": False,
-            "quiet_effective": False,
-            "main_message_sent": False,
-            "title": "Replied to Wernisag in Abstract Ouroboros Chat",
-            "wake_summary": "Answered the group question concisely.",
-            "outcome_axes": {
-                "lifecycle": {"status": "completed"},
-                "execution": {"status": "ok"},
-                "objective": {"status": "solved", "warnings": ["receipt_absent"]},
-            },
-            "metadata": presence_meta,
-        },
-        summary_fields={"wake_silent": False, "quiet_effective": False},
-    )
-
-    ds.append(root, "chat", {
-        "chat_id": 1,
-        "ts": (start + timedelta(minutes=9)).isoformat(),
-        "direction": "out",
-        "type": "relay_entry",
-        "client_message_id": "bg-relay-1",
-        "text": "Verified the checklist items and noted the remaining release check.",
-        "relay": {
-            "relay_id": "bg-relay-1",
-            "sender": {"id": sender["id"], "name": sender["name"], "chat_id": sender["chat_id"]},
-            "target": {"task_id": owner_tid, "title": "Release pipeline check"},
-            "summary": "Checklist verified; ready for final sign-off.",
-            "quotes": [{
-                "text": "Keep the release notes concise and factual.",
-                "source": {"chat_id": 1, "label": "Main", "ts": start.isoformat()},
-            }],
-        },
-    }, feed=True)
-
-    add_task_card(
-        "bg-wake-1",
-        minute=14,
-        text="Everything clean; nothing needs attention.",
-        result_fields={
-            "wake_silent": True,
-            "quiet_effective": True,
-            "main_message_sent": False,
-            "title": "Checked repo drift and nightly logs",
-            "wake_summary": "Everything clean; nothing needs attention.",
-            "metadata": {"initiator": "consciousness", "wake_cause": "own_clock", "work_kind": "consciousness"},
-        },
-        summary_fields={"wake_silent": True, "quiet_effective": True},
-    )
-
-    add_task_card(
-        "bg-sched-1",
-        minute=19,
-        text="All services healthy; no alerts.",
-        result_fields={
-            "wake_silent": True,
-            "quiet_effective": True,
-            "main_message_sent": False,
-            "schedule_name": "Hourly health sweep",
-            "title": "Hourly health sweep",
-            "wake_summary": "All services healthy; no alerts.",
-            "metadata": {"schedule_occurrence": "occ-1", "schedule_name": "Hourly health sweep", "work_kind": "owner"},
-        },
-        summary_fields={"schedule_name": "Hourly health sweep", "wake_silent": True, "quiet_effective": True},
-    )
-
-    # 2b. Clean speaking consciousness wake (owner 2A): its proactive_message bubble stays an unstacked visible anchor
-    #     AFTER its clean green Done card, while its clean green Done card folds alongside adjacent background cards!
-    add_task_card(
-        "bg-speaking-wake-1",
-        minute=21,
-        text="Shared a short morning note in Main.",
-        result_fields={
-            "wake_silent": False,
-            "quiet_effective": False,
-            "owner_message_sent": True,
-            "main_message_sent": True,
-            "title": "Morning check-in note",
-            "wake_summary": "Shared a short morning note in Main.",
-            "metadata": {"initiator": "consciousness", "wake_cause": "own_clock", "work_kind": "consciousness"},
-        },
-        summary_fields={"initiator": "consciousness", "main_message_sent": True},
-    )
-    ds.append(root, "chat", {
-        "chat_id": 1,
-        "ts": (start + timedelta(minutes=21, seconds=30)).isoformat(),
-        "direction": "out",
-        "type": "proactive_message",
-        "task_id": "bg-speaking-wake-1",
-        "text": "Good morning — the nightly checks finished cleanly.",
-    }, feed=True)
-
-    # 3. Unclean quiet wake with an independent review override must NEVER fold into the stack!
-    add_task_card(
-        "bg-review-warn-1",
-        minute=23,
-        text="Completed with a recorded review override.",
-        result_fields={
-            "wake_silent": True,
-            "quiet_effective": True,
-            "main_message_sent": False,
-            "title": "Nightly audit with review override",
-            "wake_summary": "Completed with a recorded review override.",
-            "review_overrides": {
-                "count": 1,
-                "latest": {"at": (start + timedelta(minutes=23)).isoformat(), "reason": "fail", "task_id": "bg-review-warn-1", "text": "Checklist item failed"},
-            },
-            "metadata": {"initiator": "consciousness", "wake_cause": "own_clock", "work_kind": "consciousness"},
-        },
-        summary_fields={"initiator": "consciousness", "wake_silent": True, "quiet_effective": True},
-    )
-
-    # 4. Genuine unfinished Presence turn (Bug #3, R2-07): seeded AFTER boot as a real running result + chat anchor
-    #    + tools.jsonl row (zero competing progress/summary rows) so real GET /api/chat/history synthesizes
-    #    system_type='task_evidence', task_phase='unfinished', convertible_to_project=False, and place_origin.
-    live_tid = "bg-presence-live-1"
-    live_ts = (start + timedelta(minutes=25)).isoformat()
-    seed_result(root, live_tid, {
-        "task_id": live_tid,
-        "status": "scheduled",
-        "chat_id": 1,
-        "title": "Checking reply in Abstract Ouroboros Chat",
-        "metadata": presence_meta,
-    })
-    ds.append(root, "chat", {
-        "chat_id": 1,
-        "ts": live_ts,
-        "role": "assistant",
-        "direction": "out",
-        "type": "proactive_message",
-        "task_id": live_tid,
-        "text": "Checking the group thread now.",
-    }, feed=True)
-    (root / "logs").mkdir(exist_ok=True)
-    with (root / "logs" / "tools.jsonl").open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps({
-            "task_id": live_tid,
-            "ts": live_ts,
-            "type": "tool_call",
-            "tool": "read_file",
-            "invocation_id": "presence-live-tool-1",
-            "is_error": False,
-        }) + "\n")
+    say(21.5, "Good morning — the nightly checks finished cleanly.")
+    for index in range(3):
+        say(23 + index, f"After the checks, part {index + 1}. " + "The archive is signed and the notes are drafted. " * 3)
 
 
-def _save_shot(page, tmp_path: Path, name: str) -> None:
-    dest = producer_evidence_dir(tmp_path, "main-background-deck")
-    dest.mkdir(parents=True, exist_ok=True)
-    page.screenshot(path=str(dest / f"{name}.png"), animations="disabled", scale="css")
-
-
-def test_main_unified_background_deck_and_convert_gating(direct_server_with_data, tmp_path):
-    from playwright.sync_api import sync_playwright
-
-    root = Path(direct_server_with_data["data_dir"])
-    _seed_main_quiet_feed(root)
-    errors: list[dict] = []
-    http_errors: list[dict] = []
-
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True)
-        page = browser.new_page(viewport={"width": 1280, "height": 800})
-        page.on("pageerror", lambda exc: errors.append({"kind": "pageerror", "text": str(exc)}))
-        page.on("console", lambda msg: msg.type == "error" and errors.append({
-            "kind": "console", "text": msg.text, "location": msg.location,
-        }))
-        history_payloads: list[dict] = []
-
-        def _capture_history(resp):
-            if resp.status >= 400:
-                http_errors.append({"url": resp.url, "status": resp.status})
-            if urlsplit(resp.url).path == "/api/chat/history" and resp.status == 200:
-                try:
-                    history_payloads.append(resp.json())
-                except Exception:
-                    pass
-
-        page.on("response", _capture_history)
-        try:
-            _open(page, direct_server_with_data["url"])
-            page.locator(f'{MAIN} .chat-live-card[data-task-id="bg-speaking-wake-1"][data-deck="closed"]').wait_for(
-                state="visible", timeout=10000
-            )
-            page.evaluate(_FRAMES)
-
-            # 0. Verify real GET /api/chat/history itself synthesized unfinished task_evidence for bg-presence-live-1 (no route stub!).
-            live_rows = [
-                row
-                for payload in history_payloads
-                for row in (payload.get("messages") or [])
-                if row.get("task_id") == "bg-presence-live-1" and row.get("system_type") == "task_evidence"
-            ]
-            assert live_rows, history_payloads
-            assert live_rows[-1].get("task_phase") == "unfinished", live_rows[-1]
-            assert live_rows[-1].get("convertible_to_project") is False, live_rows[-1]
-            assert (live_rows[-1].get("place_origin") or {}).get("place_id") == "tg:abstract-chat", live_rows[-1]
-
-            # 1. Owner task anchor: NOT stacked, keeps visible Turn into project button AND row-menu item.
-            owner_card = page.locator(f'{MAIN} .chat-live-card[data-task-id="owner-task-1"]')
-            assert owner_card.get_attribute("data-deck") is None
-            assert owner_card.get_attribute("data-bg-foldable") is None
-            owner_convert = owner_card.locator("button").filter(has_text="Turn into project")
-            assert owner_convert.count() >= 1 and owner_convert.first.is_visible()
-
-            # 1a. Speaking wake's proactive_message bubble (owner 2A) stays visible & unstacked beside the deck!
-            proactive_bubble = page.locator(f'{MAIN} .chat-bubble.assistant').filter(
-                has_text="Good morning — the nightly checks finished cleanly."
-            )
-            assert proactive_bubble.count() == 1 and proactive_bubble.first.is_visible()
-            assert proactive_bubble.first.get_attribute("data-deck") is None
-
-            # 1b. Unclean quiet wake with review override: stays OUTSIDE the stack and visible!
-            warn_card = page.locator(f'{MAIN} .chat-live-card[data-task-id="bg-review-warn-1"]')
-            assert warn_card.is_visible()
-            assert warn_card.get_attribute("data-deck") is None
-            assert warn_card.get_attribute("data-bg-foldable") is None
-
-            # 1c. Genuine unfinished Presence task_evidence (Bug #3): NOT failed, stays unstacked, NEVER flashes Turn into project.
-            live_presence = page.locator(f'{MAIN} .chat-live-card[data-task-id="bg-presence-live-1"]')
-            assert live_presence.is_visible()
-            assert live_presence.get_attribute("data-finished") == "0"
-            assert "error" not in (live_presence.locator(".chat-live-phase").get_attribute("class") or "")
-            assert live_presence.get_attribute("data-deck") is None
-            assert live_presence.locator("button").filter(has_text="Turn into project").count() == 0
-            live_presence.click(button="right")
-            page.evaluate(_FRAMES)
-            live_menu_items = [t.strip() for t in page.locator(".chat-row-menu button, .chat-row-menu [role='menuitem']").all_inner_texts()]
-            assert "Turn into project" not in live_menu_items, live_menu_items
-            page.keyboard.press("Escape")
-            page.evaluate(_FRAMES)
-
-            # 2. Unified 5-item background stack (incl. receipt_absent Presence card + speaking wake 2A):
-            #    front card closed with 2 ledges, '5 updates' pill, time span, blue mark, native card color, no Turn into project.
-            front = page.locator(f'{MAIN} .chat-live-card[data-task-id="bg-speaking-wake-1"]')
-            assert front.get_attribute("data-deck") == "closed"
-            assert front.get_attribute("data-deck-edges") == "2"
-            act = front.locator(":scope > .chat-live-foot .chat-relay-act")
-            assert act.is_visible()
-            assert act.inner_text().strip() == "5 updates"
-            span = front.locator(".chat-bg-deck-span")
-            assert span.is_visible() and "–" in span.inner_text()
-            words_mark = front.locator(":scope > .chat-relay-words-inside")
-            assert words_mark.is_visible()
-            assert "Your words in 1 earlier note" in words_mark.inner_text()
-            assert front.locator("button").filter(has_text="Turn into project").count() == 0
-            # Stacked card face keeps native .chat-live-card background colour (no shift to relay-note tint).
-            bg_parity = page.evaluate("""() => {
-                const owner = document.querySelector('#chat-messages .chat-live-card[data-task-id="owner-task-1"]');
-                const face = document.querySelector('#chat-messages .chat-live-card[data-task-id="bg-speaking-wake-1"] > .chat-relay-face');
-                return { ownerBg: getComputedStyle(owner).backgroundColor, faceBg: getComputedStyle(face).backgroundColor };
-            }""")
-            assert bg_parity["faceBg"] == bg_parity["ownerBg"], bg_parity
-
-            tucked = page.locator(f'{MAIN} [data-deck-tucked="1"]')
-            assert tucked.count() == 4
-
-            _save_shot(page, tmp_path, "01_dark_1280_closed")
-
-            # 3. Right-click owner card -> Turn into project IS in row menu.
-            owner_card.click(button="right")
-            page.evaluate(_FRAMES)
-            menu_items = [t.strip() for t in page.locator(".chat-row-menu button, .chat-row-menu [role='menuitem']").all_inner_texts()]
-            assert "Turn into project" in menu_items, menu_items
-            page.keyboard.press("Escape")
-            page.evaluate(_FRAMES)
-
-            # 4. The capsule opens the stack. The count, range and caret form one heading that folds it.
-            #    A click on the open card body leaves the stack open.
-            act.click()
-            page.evaluate(_FRAMES)
-            assert page.locator(f'{MAIN} [data-deck-tucked="1"]').count() == 0
-            first_card = page.locator(f'{MAIN} .chat-live-card[data-task-id="bg-presence-1"]')
-            assert first_card.get_attribute("data-deck") == "open"
-            assert first_card.get_attribute("data-deck-first") == "1"
-            assert first_card.locator(":scope > .chat-live-foot .chat-relay-act").is_hidden()
-            show_less = page.locator(f'{MAIN} .chat-deck-head')
-            assert show_less.count() == 1 and show_less.is_visible()
-            assert show_less.locator(".chat-deck-head-count").inner_text().strip() == "5 updates"
-            assert "–" in show_less.locator(".chat-deck-head-span").inner_text()
-            assert show_less.get_attribute("aria-expanded") == "true"
-            assert show_less.evaluate("(head) => head.parentElement?.dataset.taskId") == "bg-presence-1"
-            assert front.locator(":scope > .chat-relay-words-inside").count() == 0
-            assert page.locator(f'{MAIN} .chat-bg-deck-card button').filter(has_text="Turn into project").count() == 0
-
-            _save_shot(page, tmp_path, "02_dark_1280_open")
-
-            # Open card body click must NOT collapse the deck (Doors vs. Containers).
-            front.locator(".chat-live-title").click()
-            page.evaluate(_FRAMES)
-            assert front.get_attribute("data-deck") == "open"
-
-            # Right-click background Presence card -> NO Turn into project in row menu.
-            first_card.click(button="right")
-            page.evaluate(_FRAMES)
-            bg_menu_items = [t.strip() for t in page.locator(".chat-row-menu button, .chat-row-menu [role='menuitem']").all_inner_texts()]
-            assert "Turn into project" not in bg_menu_items, bg_menu_items
-            _save_shot(page, tmp_path, "03_dark_1280_bg_menu")
-            page.keyboard.press("Escape")
-            page.evaluate(_FRAMES)
-
-            # Collapse back via the group's head.
-            show_less.click()
-            page.evaluate(_FRAMES)
-            assert front.get_attribute("data-deck") == "closed"
-            assert page.locator(f'{MAIN} [data-deck-tucked="1"]').count() == 4
-
-            # 5. Light theme desktop (closed + open) + 390px phone (closed + open) + 320px narrow overflow checks & vision shots.
-            page.evaluate("() => { document.documentElement.dataset.theme = 'light'; }")
-            page.evaluate(_FRAMES)
-            _save_shot(page, tmp_path, "04_light_1280_closed")
-            act.click()
-            page.evaluate(_FRAMES)
-            _save_shot(page, tmp_path, "04b_light_1280_open")
-            show_less.click()
-            page.evaluate(_FRAMES)
-
-            for width, height, tag in ((390, 844, "05_dark_390_closed"), (320, 700, "06_dark_320_closed")):
-                page.evaluate("() => { document.documentElement.dataset.theme = 'dark'; }")
-                page.set_viewport_size({"width": width, "height": height})
-                page.evaluate(_FRAMES)
-                overflow = page.evaluate("""() => {
-                    const feed = document.querySelector('#chat-messages');
-                    return { vw: innerWidth, docW: document.documentElement.scrollWidth,
-                             feedW: feed ? feed.clientWidth : 0, feedSW: feed ? feed.scrollWidth : 0 };
-                }""")
-                assert overflow["docW"] <= overflow["vw"] + 1, (tag, overflow)
-                assert overflow["feedSW"] <= overflow["feedW"] + 1, (tag, overflow)
-                _save_shot(page, tmp_path, tag)
-                if width == 390:
-                    act.click()
-                    page.evaluate(_FRAMES)
-                    overflow_open = page.evaluate("""() => {
-                        const feed = document.querySelector('#chat-messages');
-                        return { vw: innerWidth, docW: document.documentElement.scrollWidth,
-                                 feedW: feed ? feed.clientWidth : 0, feedSW: feed ? feed.scrollWidth : 0 };
-                    }""")
-                    assert overflow_open["docW"] <= overflow_open["vw"] + 1, ("05b_dark_390_open", overflow_open)
-                    assert overflow_open["feedSW"] <= overflow_open["feedW"] + 1, ("05b_dark_390_open", overflow_open)
-                    _save_shot(page, tmp_path, "05b_dark_390_open")
-                    show_less.click()
-                    page.evaluate(_FRAMES)
-
-            maintenance = "/api/claudexor/maintenance/harnesses"
-            unexpected_console = [
-                e for e in errors
-                if not (
-                    e.get("kind") == "console"
-                    and urlsplit((e.get("location") or {}).get("url", "")).path == maintenance
-                    and "503" in str(e.get("text") or "")
-                )
-            ]
-            unexpected_http = [
-                e for e in http_errors
-                if not (urlsplit(e["url"]).path == maintenance and e["status"] == 503)
-            ]
-            assert not unexpected_console, {"console": unexpected_console, "http": http_errors}
-            assert not unexpected_http, unexpected_http
-        finally:
-            dest = producer_evidence_dir(tmp_path, "main-background-deck")
-            dest.mkdir(parents=True, exist_ok=True)
-            try:
-                page.screenshot(path=str(dest / "last.png"), animations="disabled", scale="css")
-                dom_diag = page.evaluate("""() => [...document.querySelectorAll('#chat-messages > *')].map(el => ({
-                    cls: el.className, task: el.dataset.taskId || '', deck: el.dataset.deck || '',
-                    foldable: el.dataset.bgFoldable || '', finished: el.dataset.finished || '',
-                    phase: el.querySelector('.chat-live-phase')?.className || '',
-                    text: (el.innerText || '').slice(0, 120)
-                }))""")
-                (dest / "dom_diag.json").write_text(json.dumps(dom_diag, indent=2), encoding="utf-8")
-            except Exception:
-                pass
-            (dest / "errors.json").write_text(json.dumps(errors), encoding="utf-8")
-            browser.close()
-
-
-FRONT_A = f'{MAIN} .chat-live-card[data-task-id="bg-speaking-wake-1"]'
+FRONT_A = f'{MAIN} .chat-relay-note[data-track="front-a"]'
 ACT_A = f'{FRONT_A} .chat-relay-act'
 FRONT_B = f'{MAIN} .chat-relay-note[data-track="front-b"]'
 HEAD = f'{MAIN} .chat-deck-head'
@@ -483,7 +66,7 @@ OWNER_ROW = f'{MAIN} .chat-bubble.user'
 
 
 def _seed_second_stack(root: Path) -> None:
-    """After the quiet feed: the owner's question, then three notes between works (Main's second, note-only stack)."""
+    """After the first group: the owner's question, then three more notes between works (Main's second group)."""
     start = datetime(2026, 10, 22, 10, 40, tzinfo=timezone.utc)
     ds.append(root, "chat", {"chat_id": 1, "ts": start.isoformat(), "direction": "in",
                              "text": "Anything else from the works?", "client_message_id": "owner-msg-2"}, feed=True)
@@ -613,21 +196,25 @@ _SETTLED = """() => new Promise((done, fail) => {
     tick();
 })"""
 _TAG = """() => {
-    const feed = document.querySelector('#chat-messages');
+    const feed = document.querySelector('#chat-messages'), notes = [...feed.querySelectorAll(':scope > .chat-relay-note')];
     const shown = (el) => el && !el.hidden && el.getClientRects().length;
-    const front = feed.querySelector('.chat-live-card[data-task-id="bg-speaking-wake-1"]');
-    let below = front.nextElementSibling;
-    while (below && !shown(below)) below = below.nextElementSibling;
-    front.dataset.track = 'front-a';
-    if (below) below.dataset.track = 'below-a';
-    const notes = [...feed.querySelectorAll(':scope > .chat-relay-note')];
-    notes[notes.length - 1].dataset.track = 'front-b';
-    notes[notes.length - 2].dataset.track = 'b2';
-    notes[notes.length - 3].dataset.track = 'b1';
-    let above = notes[notes.length - 3].previousElementSibling;
-    while (above && !shown(above)) above = above.previousElementSibling;
-    above.dataset.track = 'above-b';
+    const beside = (el, step) => { do el = el[step]; while (el && !shown(el)); return el; };
+    const tag = (el, name) => { if (el) el.dataset.track = name; };
+    notes.slice(0, 5).forEach((el, i) => tag(el, i === 4 ? 'front-a' : `a${i + 1}`));
+    tag(beside(notes[4], 'nextElementSibling'), 'below-a');
+    if (notes.length < 8) return;
+    notes.slice(5).forEach((el, i) => tag(el, ['b1', 'b2', 'front-b'][i]));
+    tag(beside(notes[5], 'previousElementSibling'), 'above-b');
 }"""
+
+
+def _open_groups(page, url: str) -> None:
+    """Main with its groups closed, their rows named for this test (`data-track`)."""
+    _open(page, url)
+    page.locator(f'{MAIN} .chat-relay-note[data-deck="closed"]:not([data-deck-tucked])').first.wait_for(state="visible", timeout=10000)
+    page.evaluate(_TAG)
+
+
 # The pictures of a fold held in flight, and from the next gesture's click on A's front (after its own handler) every
 # painted frame until they go: where each is drawn, when it went, and where B's front card is.
 _CARRY = """() => {
@@ -760,7 +347,7 @@ def test_main_group_head_outside_press_escape_and_motion(direct_server_with_data
     from playwright.sync_api import sync_playwright
 
     root = Path(direct_server_with_data["data_dir"])
-    _seed_main_quiet_feed(root)
+    _seed_main_notes(root)
     _seed_second_stack(root)
     touch = viewport[0] < 600
     evidence = producer_evidence_dir(tmp_path, "main-deck-group")
@@ -773,10 +360,8 @@ def test_main_group_head_outside_press_escape_and_motion(direct_server_with_data
                                 has_touch=touch, is_mobile=touch)
         page.on("pageerror", lambda exc: errors.append(str(exc)))
         try:
-            _open(page, direct_server_with_data["url"])
-            page.locator(f'{FRONT_A}[data-deck="closed"]').wait_for(state="visible", timeout=10000)
-            page.locator(f'{MAIN} .chat-relay-note[data-deck="closed"]').last.wait_for(state="visible")
-            page.evaluate(_TAG)
+            _open_groups(page, direct_server_with_data["url"])
+            page.locator(f'{FRONT_B}[data-deck="closed"]').wait_for(state="visible")
             # Clicks that reached their targets, as the page saw them (bubbling, after every capture handler).
             page.evaluate("""() => { window.__reached = [];
                 document.addEventListener('click', (e) => window.__reached.push(e.target.closest('.chat-bubble, textarea')?.className || ''));
@@ -837,8 +422,7 @@ def test_main_group_head_outside_press_escape_and_motion(direct_server_with_data
             # 5. What takes the first press or Escape: a selection (read as the press starts), a menu, a staged reply.
             page.locator(ACT_A).click()
             page.evaluate(_SETTLED)
-            select = """() => { const at = document.querySelector('#chat-messages [data-task-id="bg-wake-1"] .chat-live-title')
-                || document.querySelector('#chat-messages [data-task-id="bg-wake-1"]');
+            select = """() => { const at = document.querySelector('#chat-messages [data-track="a3"] .chat-relay-gist');
                 const range = document.createRange(); range.selectNodeContents(at);
                 getSelection().removeAllRanges(); getSelection().addRange(range); }"""
             page.evaluate(select)
@@ -850,7 +434,7 @@ def test_main_group_head_outside_press_escape_and_motion(direct_server_with_data
             assert _deck(page, FRONT_A) == "open", "Escape with a selection is the selection's"
             page.evaluate("() => getSelection().removeAllRanges()")
             if not touch:
-                page.locator(f'{MAIN} [data-task-id="bg-wake-1"]').click(button="right")
+                page.locator(f'{MAIN} [data-track="a3"]').click(button="right")
                 page.locator(".chat-row-menu").wait_for(state="visible")
                 _press(page, OWNER_ROW, touch)
                 page.evaluate(_SETTLED)
@@ -978,7 +562,7 @@ def test_main_group_head_outside_press_escape_and_motion(direct_server_with_data
                 assert abs(end - front) <= 6 and (hi - lo <= 8 or any(lo + 2 < top < hi - 2 for top in path)), \
                     (name, "the picture travels to its front card", start, end, front, path)
             assert flips == {"a": ["open"], "b": ["closed"]}, flips
-            assert head.count() == 1 and head.locator(".chat-deck-head-count").inner_text() == "5 updates"
+            assert head.count() == 1 and head.locator(".chat-deck-head-count").inner_text() == "5 notes"
             # ...and the other group's capsule pressed while this one is open: its own click comes first, then one write
             # opens it and folds this one.
             page.locator(FRONT_B).evaluate("n => n.scrollIntoView({ block: 'center' })")
@@ -1223,12 +807,12 @@ def test_main_group_head_outside_press_escape_and_motion(direct_server_with_data
 def test_main_group_yields_to_the_control_that_owns_the_gesture(direct_server_with_data):
     from playwright.sync_api import expect, sync_playwright
 
-    _seed_main_quiet_feed(Path(direct_server_with_data["data_dir"]))
+    _seed_main_notes(Path(direct_server_with_data["data_dir"]))
     with sync_playwright() as pw:
         browser = pw.webkit.launch(headless=True)
         page = browser.new_page(viewport={"width": 1720, "height": 860}, reduced_motion="reduce")
         url = direct_server_with_data["url"]
-        _open(page, url)
+        _open_groups(page, url)
         field, front, head = page.locator("#chat-input"), page.locator(FRONT_A), page.locator(HEAD)
         staged = page.locator("#page-chat .chat-quote--composer:not([inert])")
 
@@ -1299,29 +883,26 @@ def test_main_group_yields_to_the_control_that_owns_the_gesture(direct_server_wi
         search.press("Escape")
 
         open_group()
-        details = page.locator(f'{MAIN} [data-task-id="bg-presence-1"] [data-live-disclosure]')
-        more = page.locator(f'{MAIN} .chat-relay-more')
-        for control in (details, more):
-            control.click()
-            press_field()
-            stays_open()
-            expect(control).to_have_attribute("aria-expanded", "true")
-            if control is more:
-                # The keyboard on the full note's `more`: Escape keeps what the note shows, and the group with it.
-                more.focus()
-                page.keyboard.press("Escape")
-                stays_open()
-                expect(more).to_have_attribute("aria-expanded", "true")
-                expect(more).to_be_focused()
-            control.click()
+        more = page.locator(f'{MAIN} [data-track="a2"] .chat-relay-more')
+        more.click()
+        press_field()
+        stays_open()
+        expect(more).to_have_attribute("aria-expanded", "true")
+        # The keyboard on the full note's `more`: Escape keeps what the note shows, and the group with it.
+        more.focus()
+        page.keyboard.press("Escape")
+        stays_open()
+        expect(more).to_have_attribute("aria-expanded", "true")
+        expect(more).to_be_focused()
+        more.click()
         head.press("Escape")
         expect(front).to_have_attribute("data-deck", "closed")
-        # Only what is drawn holds the group: a timeline line left expanded under closed Details is not.
+        # Only what is drawn holds the group: a disclosure left open in the words a closed note does not show is not.
         open_group()
-        timeline = page.locator(f'{MAIN} [data-task-id="bg-presence-1"] .chat-live-timeline')
-        expect(timeline).to_be_hidden()
-        timeline.evaluate("""n => { const line = document.createElement('div');
-            line.className = 'chat-live-line-toggle'; line.setAttribute('aria-expanded', 'true'); n.append(line); }""")
+        words = page.locator(f'{MAIN} [data-track="a2"] > .message')
+        expect(words).to_be_hidden()
+        words.evaluate("""n => { const line = document.createElement('div');
+            line.className = 'probe'; line.setAttribute('aria-expanded', 'true'); n.append(line); }""")
         press_field()
         expect(front).to_have_attribute("data-deck", "closed")
 
@@ -1345,38 +926,39 @@ def test_main_group_yields_to_the_control_that_owns_the_gesture(direct_server_wi
         browser.close()
 
 
-def test_main_map_pick_does_not_open_its_stack_or_fold_the_neighbor(tmp_path):
+def test_a_press_on_a_cards_map_folds_no_group(tmp_path):
     from tests.test_task_card_b_browser import _at, _done, _history, _say, _skip_without_smoke, card_room
 
     playwright = _skip_without_smoke()
-    parent = "bg-speaking-wake-1"
-    frames = []
-    for task_id, minute in (("early-check", 30), (parent, 31), ("other-check", 33), ("late-check", 34)):
-        frames += [_say(task_id, "Scheduled verification complete.", _at(f"22:{minute}:00"), suggested_name=task_id),
-                   _done(task_id, _at(f"22:{minute}:50"), quiet_effective=True)]
-    frames.append(("chat", {"chat_id": 1, "role": "user", "ts": _at("22:32"), "text": "Anything else?"}))
+    parent = "wide-team"
+    frames = [_say(parent, "The checks are complete.", _at("22:31:00"), suggested_name="Morning checks"),
+              _done(parent, _at("22:31:50"))]
     # A settled team this wide waits behind its Team door; its list names every member, one row each.
     for i in range(24):
         child = f"morning-check-{i}"
         frames.append(_say(child, "Check complete.", _at(f"22:31:{i + 1:02d}"), subagent_task_id=child,
                            subagent_event="completed", parent_task_id=parent, root_task_id=parent,
                            delegation_role="subagent", subagent_role=f"Check {i + 1}", status="completed"))
+    rows = [*_history(frames), {"chat_id": 1, "role": "user", "ts": _at("22:32"), "text": "Anything else?"}]
+    rows += [{"chat_id": 1, "role": "assistant", "system_type": "relay_entry", "ts": _at(f"22:{33 + i}"),
+              "row_address": f"row:{i}@beside#{i}", "text": f"Note {i + 1}: the check finished and its evidence is saved.",
+              "relay": {"relay_id": f"beside-{i}", "sender": {"name": "Main", "chat_id": 1}, "summary": f"Check {i + 1} finished."}}
+             for i in range(3)]
 
     expect = playwright.expect
-    with playwright.sync_playwright() as pw, card_room(pw, "chromium", "dark", 390, 844, coarse=True,
-                                                       rows=_history(frames)) as room:
+    with playwright.sync_playwright() as pw, card_room(pw, "chromium", "dark", 390, 844, coarse=True, rows=rows) as room:
         page = room["page"]
         page.emulate_media(reduced_motion="reduce")
         page.set_default_timeout(5000)
-        front = page.locator(FRONT_A)
-        expect(front).to_have_attribute("data-deck", "closed")
-        front.locator(f'[data-team="{parent}"][aria-expanded="false"]').tap()
-        hits = front.locator('.task-map-roster:not([hidden]) .task-map-member')
+        card = page.locator(f'{MAIN} > .chat-live-card[data-task-id="{parent}"]')
+        group = page.locator(f'{MAIN} > .chat-relay-note').last
+        expect(group).to_have_attribute("data-deck", "closed")
+        group.locator('.chat-relay-act').tap()
+        expect(group).to_have_attribute("data-deck", "open")
+        card.locator(f'[data-team="{parent}"][aria-expanded="false"]').tap()
+        hits = card.locator('.task-map-roster:not([hidden]) .task-map-member')
         expect(hits.first).to_be_visible()
-        second = page.locator(f'{MAIN} > .chat-live-card[data-task-id="late-check"]')
-        second.locator('.chat-relay-act').tap()
-        expect(second).to_have_attribute("data-deck", "open")
-        expect(front).to_have_attribute("data-deck", "closed")
+        expect(group).to_have_attribute("data-deck", "open")
 
         # Record the trusted browser hit, not merely the selector asked of the driver.
         page.evaluate("""() => { window.__mapPress = [];
@@ -1386,37 +968,28 @@ def test_main_map_pick_does_not_open_its_stack_or_fold_the_neighbor(tmp_path):
             }, true);
         }""")
         hits.first.scroll_into_view_if_needed()
-        _save_shot(page, tmp_path, "map-before-press")
         hit = hits.first.evaluate("""n => { const r = n.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2;
             return {x, y, exact: n.contains(document.elementFromPoint(x, y))}; }""")
         assert hit["exact"], hit
         page.touchscreen.tap(hit["x"], hit["y"])
-        plate = front.locator('.chat-live-card.subagent[data-map-place="plate"]')
+        plate = card.locator('.chat-live-card.subagent[data-map-place="plate"]')
         page.evaluate(_SETTLED)
-        trace = {"press": page.evaluate("window.__mapPress"), "plate": plate.is_visible(),
-                 "states": [front.get_attribute("data-deck"), second.get_attribute("data-deck")]}
-        dest = producer_evidence_dir(tmp_path, "main-background-deck")
+        trace = {"press": page.evaluate("window.__mapPress"), "plate": plate.is_visible(), "group": group.get_attribute("data-deck")}
+        dest = producer_evidence_dir(tmp_path, "main-note-groups")
+        dest.mkdir(parents=True, exist_ok=True)
         (dest / "map-press.json").write_text(json.dumps(trace, indent=2), encoding="utf-8")
-        _save_shot(page, tmp_path, "map-after-press")
+        page.screenshot(path=str(dest / "map-after-press.png"), animations="disabled", scale="css")
         assert any(e["type"] == "pointerdown" and e["pointer"] == "touch" and e["trusted"] for e in trace["press"]), trace
         assert any(e["type"] == "click" and e["member"] and e["trusted"] for e in trace["press"]), trace
-        assert trace["plate"], trace
-        assert trace["states"] == ["closed", "open"], trace
+        assert trace["plate"] and trace["group"] == "open", trace
 
-        # The map's own Back gives the list back, opening and folding no stack either.
-        front.locator('.task-map-head > [data-back]').tap()
+        # The map's own Back gives the list back and folds nothing either; a press on the card's face does.
+        card.locator('.task-map-head > [data-back]').tap()
         expect(hits.first).to_be_visible()
         expect(plate).to_have_count(0)
-        expect(front).to_have_attribute("data-deck", "closed")
-        expect(second).to_have_attribute("data-deck", "open")
-        # The timestamp is plain card face, and the explicit capsule still opens the same stack.
-        front.locator('.chat-bg-deck-span').tap()
-        expect(front).to_have_attribute("data-deck", "open")
-        expect(second).to_have_attribute("data-deck", "closed")
-        page.locator(HEAD).tap()
-        expect(front).to_have_attribute("data-deck", "closed")
-        front.locator('.chat-relay-act').tap()
-        expect(front).to_have_attribute("data-deck", "open")
+        expect(group).to_have_attribute("data-deck", "open")
+        card.locator('[data-live-title]').first.tap()
+        expect(group).to_have_attribute("data-deck", "closed")
 
 
 def _seed_jump_feed(root: Path) -> dict[str, str]:
@@ -1886,7 +1459,7 @@ def test_main_group_keeps_a_jump_and_the_reading_place(direct_server_with_data, 
 def test_waiting_pill_folds_both_halves_of_the_group_it_splits(direct_server_with_data, tmp_path):
     from playwright.sync_api import sync_playwright
 
-    _seed_main_quiet_feed(Path(direct_server_with_data["data_dir"]))
+    _seed_main_notes(Path(direct_server_with_data["data_dir"]))
     question = {"task_id": "split-question", "quiz_id": "split", "quiz_state": "open", "project_id": "build",
                 "project_name": "Build", "project_chat_id": 12, "question": "Keep this output?",
                 "options": ["Yes", "No"], "ts": "2026-10-22T10:10:00Z"}
@@ -1905,7 +1478,7 @@ def test_waiting_pill_folds_both_halves_of_the_group_it_splits(direct_server_wit
             "question_rooms": {"split": {"state": "known", "chat_id": 12, "project_id": "build"}},
             "owner_quiz": {"split": {**question, "state": "open", "asked_at": question["ts"]}}}))
         try:
-            _open(page, direct_server_with_data["url"])
+            _open_groups(page, direct_server_with_data["url"])
             page.locator(ACT_A).click()
             page.evaluate(_SETTLED)
             assert page.locator(HEAD).count() == 1 and _deck(page, FRONT_A) == "open"
@@ -1948,7 +1521,7 @@ def test_main_group_pictures_stay_out_of_the_interface_translation(direct_server
     from playwright.sync_api import sync_playwright
 
     root = Path(direct_server_with_data["data_dir"])
-    _seed_main_quiet_feed(root)
+    _seed_main_notes(root)
     _seed_second_stack(root)
     url = direct_server_with_data["url"]
     reported: list[str] = []

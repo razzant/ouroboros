@@ -673,6 +673,22 @@ test('a card crossing the top with nothing anchorable inside keeps the reader on
     assert.equal(messages.scrollTop, 260, 'the reader stays on the same message');
 });
 
+test('a saved place at a card that left the feed is exact on the row that followed it; one no longer known is not', () => {
+    const row = { isConnected: true, dataset: { historyId: 'chat:9' }, bounds: { top: 40, width: 600, height: 80 },
+        getBoundingClientRect() { return this.bounds; }, getClientRects() { return [this.bounds]; } };
+    const messages = { scrollTop: 500, offsetHeight: 400, children: [row], getBoundingClientRect: () => ({ top: 0, bottom: 400, height: 400 }),
+        contains: node => node === row, querySelectorAll: selector => (selector === '[data-history-id]' ? [row] : []) };
+    const gone = { isConnected: false, dataset: { taskId: 'wake' } }, records = new Map([['wake', { root: gone }]]);
+    const { restoreVisibleTimelineAnchor } = createTimelineAnchors({ messagesDiv: messages, liveCardRecords: records });
+    // The reader left with the card at the top of the screen and that row 200 px below it (serializeTimelineAnchor).
+    const saved = { historyId: '', lineKey: '', reviewKey: '', anchorRole: '[data-live-title]', offset: 12,
+        cardChain: [{ taskId: 'wake', offset: 0 }], fallbacks: [{ historyId: 'chat:9', offset: 200 }] };
+    assert.equal(restoreVisibleTimelineAnchor(saved, { exact: true }), true);
+    assert.equal(messages.scrollTop, 340, 'the row stands where it was read');
+    records.clear();
+    assert.equal(restoreVisibleTimelineAnchor(saved, { exact: true }), false, 'a card paged out may come back: its read decides');
+});
+
 test('a restore that finds its node in place writes nothing to the feed', () => {
     // Even a write of the same scrollTop stops a scroll WebKit animates (End, PageDown).
     let scrollTop = 500, writes = 0;

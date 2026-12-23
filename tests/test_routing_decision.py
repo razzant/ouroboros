@@ -349,6 +349,7 @@ def test_promote_click_confirms_from_the_admission_record(tmp_path, monkeypatch,
                         lambda *a, **k: {"status": "unconfirmed"})
         pending = client.post("/api/decisions", json=click)
     assert pending.status_code == 503 and pending.json()["error"] == "dispatch_unconfirmed"
+    assert (pending.json()["state"], pending.json()["reason"]) == ("unconfirmed", "confirmation_timeout")  # only queued
     assert queue._on_put is dispatch and workers.PENDING == []
     pending_row = chat_annotation_receipt(tmp_path, "cm-1", card["routing_token"])
     assert pending_row["status"] == "dispatch_pending"
@@ -1124,7 +1125,8 @@ def test_a_steer_refused_after_its_click_timed_out_reopens_the_card_live(tmp_pat
     monkeypatch.setattr(routing_wait, "_confirm_wait_sec", lambda _timeout: 0)
     first = client.post("/api/decisions", json={**click, "option_index": 0})
     assert first.status_code == 503, first.text
-    assert (first.json()["error"], first.json()["state"]) == ("dispatch_unconfirmed", "unconfirmed")
+    assert (first.json()["error"], first.json()["state"], first.json()["reason"]) == (
+        "dispatch_unconfirmed", "unconfirmed", "confirmation_timeout")
     assert chat_annotation_receipt(tmp_path, "cm-1", token)["status"] == "dispatch_pending"
     dispatch(held.pop())  # the supervisor reads the steer only now: t-live is not a running work
     dispatch_token, _ = _derived_identity("cm-1", token, 0)
