@@ -169,15 +169,17 @@ def own_choice_refusal(ctx) -> str:
     """Why this work may not take a model by my own decision (``switch_model(primary="set")``), "" where it may: in
     Cyber Pro alone, marked as mine on its card (the owner's decision of 21 December 2026), and never over the model my
     human chose for this very work."""
-    from ouroboros.route_choice import BINDING_REFUSAL, WORK_CHOICES, lead_snapshot
+    from ouroboros.route_choice import BINDING_REFUSAL, lead_snapshot
+    from ouroboros.route_rules import work_choice
 
     if not cyber_pro(ctx):
         return ("primary='set' is my own choice of this work's model, and only Cyber Pro allows it. Here cite your human's "
                 "words, press or its row address in owner_words, or pass an available model without primary.")
-    lead = lead_snapshot((getattr(ctx, "task_metadata", None) or {}).get("lead")) or {}
-    picked = getattr(getattr(ctx, "model_wait_context", None), "overrides", None) or {}  # their pick on this work's wait card
-    theirs = lead.get("source") in WORK_CHOICES or (getattr(ctx, "primary_route", None) or {}).get("role") in picked
-    return BINDING_REFUSAL.format(where="this work") if theirs else ""  # an explicit Follow is on the document: ``owner_model``
+    picked = getattr(getattr(ctx, "model_wait_context", None), "overrides", None) or {}  # their picks on this work's wait cards:
+    theirs = (work_choice(lead_snapshot((getattr(ctx, "task_metadata", None) or {}).get("lead")))
+              or (getattr(ctx, "primary_route", None) or {}).get("role") in picked  # one for the primary, or one acting now
+              or (getattr(ctx, "route_choice", None) or {}).get("source") == "wait_card")
+    return BINDING_REFUSAL.format(where="this work") if theirs else ""
 
 
 def _new_room_choice(ctx, choice: dict, scope: str, cited: bool) -> tuple[dict, str]:

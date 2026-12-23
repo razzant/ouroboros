@@ -382,7 +382,7 @@ function nextChoice({ lead, said, main }) {
     const pending = normalizeRoute(lead.pending);
     const basis = pending ? lead.pending.basis : said.basis;
     const follows = basis === 'main';
-    const own = pending ? basis === 'mind' : lead.own === true;  // a passing switch is never pending on the record
+    const own = (pending ? lead.pending : lead).own === true;
     return { route: pending || (follows && main) || said.said?.route || null, follows, pending,
         explicit: (own || EXPLICIT_LEADS.has(basis)) && Boolean(pending || lead.cause !== 'wait_card') };
 }

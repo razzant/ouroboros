@@ -129,6 +129,7 @@ class WorkPendingRoute(ChatModelRoute):
     """The next route's scope, when known separately from the acting route's."""
 
     basis: NotRequired[str]
+    own: NotRequired[Literal[True]]
 
 
 # Departures by fallback, mind switch or owner wait-card switch carry `since` and `cause`, with

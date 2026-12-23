@@ -280,7 +280,7 @@ turn's `0` going on as `1`, its late proof too), Stop and crash ending, read for
 both keys; the owner's Place history marks only the `place_arrival` row that opened the work.
 
 `active_chat_activities[]`, `active_direct_turns[]` and `works[]` optionally carry `lead`:
-`{model, use_local, basis, cited?, copied?, own?, role?, primary?: {model, use_local, basis, cited?, copied?, own?}, since?, cause?, pending?: {model, use_local, basis?}}`.
+`{model, use_local, basis, cited?, copied?, own?, role?, primary?: {model, use_local, basis, cited?, copied?, own?}, since?, cause?, pending?: {model, use_local, basis?, own?}}`.
 `basis` names a followed role, `room`, `owner`, `owner_words`, `owner_press`, `place`, `circle`, `presence` (a non-Place Light model captured at turn start, not a live follower; older clients render an unfamiliar basis as a followed role), `mind`, `fallback` or `rules`.
 A lead chosen by the router or by the policy's default has `basis: "rules"`. Its selection and actual execution are separate facts.
 A `room` primary its owner did not choose there, the model the room started with, carries `copied: true`.

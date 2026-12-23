@@ -64,7 +64,7 @@ REVISION_KEY = "routing_revision"  # ctx.task_metadata: the confirmed revision `
 APPROVAL_KEY = "routing_approval"  # metadata beside the ruled lead: the approval its sends stand on (``lead_send``)
 STATUSES = ("selected", "default", "unavailable")
 DECISION_DEADLINE_SEC = 300.0
-_OWNER_ACTS = route_choice.WORK_CHOICES
+_OWNER_ACTS = ("owner", *route_choice.CITED_LEAD_SOURCES)
 _WORDS = {
     "abstained": "The router chose no option, so the default option runs.",
     "paid_default": "The router chose no option; the total budget is spent, and the default option's model would be "
@@ -559,6 +559,12 @@ def _patch(root: Any, task_id: str, mutate: Callable[[dict], Optional[dict]]) ->
 
 def _lead(row: Optional[Mapping]) -> Optional[dict]:
     return route_choice.lead_snapshot(((row or {}).get("metadata") or {}).get(route_choice.LEAD_KEY))
+
+
+def work_choice(lead: Optional[Mapping]) -> bool:
+    """A lead my human chose for this very work: their model, one their words or press chose, or their own Follow of
+    Main. Only their next act changes it. A room's or Main's model the work merely inherited is none."""
+    return bool(lead) and (lead.get("source") in _OWNER_ACTS or lead.get("chosen") is True)
 
 
 def owner_act(row: Optional[Mapping]) -> bool:

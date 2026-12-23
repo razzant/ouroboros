@@ -197,7 +197,7 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
     decision returns its original answer without rewriting either carrier.
     """
     mine = source == "mind"  # my own choice in Cyber Pro (``switch_model(primary="set")``): it answers for nobody's words
-    if source not in route_choice.WORK_CHOICES and not mine:
+    if source not in ("owner", *route_choice.CITED_LEAD_SOURCES) and not mine:
         raise ValueError("A work model act requires an owner source or my own choice")
     from ouroboros.lead_fact import project_lead
     from ouroboros.route_rules import APPROVAL_KEY, INTENT_KEY, LOCAL_KEY, owner_chose
@@ -248,7 +248,7 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
                         root, task_id, main_model, main_local, category,
                         own=False, role="main", task=row, durable=True, owner_facing=True):
                     raise recipients.RecipientsUnconfirmed({"needed": True, "recipients": [], "fingerprint": ""}, refusal)
-                carrier = {"source": "main"}
+                carrier = {"source": "main", "chosen": True}  # their own Follow, told apart from Main inherited
             elif action in {"set", "keep"}:
                 if action == "keep" and "_expected_keep" in body:
                     exp_model, exp_local = body["_expected_keep"]
@@ -329,17 +329,17 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
 
 def _own_act_refusal(row: Mapping, carrier: Any, body: Mapping) -> str:
     """Why the model I set myself may not land on this document as it stands now, "" when it may: the work's access has
-    left Cyber Pro since the call, my human's own choice for this work landed first (a model, a press, an explicit
-    Follow), or its rules keep it on this computer."""
+    left Cyber Pro since the call, my human's own choice for this work landed first, or its rules keep it on this
+    computer."""
     from types import SimpleNamespace
 
-    from ouroboros.route_rules import keeps_local, owner_act
+    from ouroboros.route_rules import keeps_local, work_choice
     from ouroboros.tools.control_models import cyber_pro
 
     work = SimpleNamespace(task_metadata=row.get("metadata") or {})
     if not cyber_pro(work):
         return "own_model_choice_needs_cyber_pro"
-    if (carrier or {}).get("source") in route_choice.WORK_CHOICES or owner_act(row):
+    if work_choice(carrier):
         return "owner_choice_binds"
     return "routing_rules_keep_local" if keeps_local(work, body["model"], bool(body.get("use_local")), row=row) else ""
 

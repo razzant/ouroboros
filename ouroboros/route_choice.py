@@ -74,8 +74,7 @@ from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETT
 
 #: Why an acting route is the task's own: the record names the chooser, never a model string.
 CITED_LEAD_SOURCES = ("owner_words", "owner_press")
-WORK_CHOICES = ("owner", *CITED_LEAD_SOURCES)  # my human chose the model of this very work
-OWNER_LEAD_SOURCES = ("room", *WORK_CHOICES)
+OWNER_LEAD_SOURCES = ("room", "owner", *CITED_LEAD_SOURCES)
 LEAD_SOURCES = (*OWNER_LEAD_SOURCES, "mind", "place", "circle", "rules")  # rules: ``route_rules``
 ROUTE_SOURCES = ("task_argument", "configured_row", "switch_model", "wait_card", "fallback", "presence", *LEAD_SOURCES)
 LEAD_KEY = "lead"  # host-minted primary, including a recorded follow
@@ -432,12 +431,12 @@ def configured_references() -> dict:
 
 
 def lead_snapshot(value: Any) -> Optional[dict]:
-    """Validate the host carrier: a recorded follow, owner choice or Cyber Pro primary."""
+    """Validate the host carrier: a recorded follow (``chosen``: my human's own act), owner choice or Cyber Pro primary."""
     if not isinstance(value, Mapping):
         return None
     source = value.get("source")
     if source == "main":
-        return {"source": "main"}
+        return {"source": "main", **({"chosen": True} if value.get("chosen") is True else {})}
     if (source not in LEAD_SOURCES
             or not isinstance(value.get("model"), str) or not value["model"].strip()
             or not isinstance(value.get("use_local"), bool)):
