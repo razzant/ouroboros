@@ -166,13 +166,13 @@ def _linux_on_mains() -> Optional[bool]:
 
 def unattended_fact() -> str:
     """What a work left alone for hours meets on this computer: the mind's own words to its human start from it
-    (``context.py`` ``runtime_env.unattended``, beside ``autostart``). Where nobody can be asked, no code can tell a
-    server from a laptop, so the sentence names both."""
+    (``context.py`` ``runtime_env.unattended``, beside ``autostart``). Where this module asks nobody, no code can tell a
+    server from a laptop, so the sentence names both; the mind may still ask by its own hand (KDE, a phone)."""
     from ouroboros.platform_layer import is_container_env
 
     if not supported():
-        return (f"I cannot ask {'the computer under this container' if is_container_env() else 'this computer'} to stay awake. "
-                "A server never sleeps by itself; a PC or laptop may, and work waits.")
+        return (f"Nothing keeps {'the computer under this container' if is_container_env() else 'this computer'} awake. "
+                "A server never sleeps by itself; a PC, laptop or phone may, and work waits.")
     power = {True: "mains", False: "battery"}.get(on_mains(), "unknown")
     return ("This computer stays awake while work runs; for a one-time hour or keep_awake schedule, only on mains "
             f"(now: {power}). A closed lid, Sleep or reboot stops it; after a reboot I start only with autostart on."

@@ -302,7 +302,7 @@ def awake_words(stored: Dict[str, Any]) -> str:
     from supervisor.schedule_time import keeps_awake
 
     if not supported():
-        return " I cannot ask this computer to stay awake, so keep_awake changes nothing here." if stored.get("keep_awake") else ""
+        return " Nothing here asks this computer to stay awake, so keep_awake changes nothing." if stored.get("keep_awake") else ""
     kind = (stored.get("trigger") or {}).get("type")
     if kind == "watch":
         return " A watch has no hour of its own: this computer is not kept awake for it." if stored.get("keep_awake") else ""
