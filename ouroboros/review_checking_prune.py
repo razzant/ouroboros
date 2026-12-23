@@ -885,8 +885,8 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
         for home in homes:
             if home.name <= after or not _copy_present(home):
                 continue
-            if stopped():
-                return {**report, "skipped": "stopped", "rested": True}
+            if stopped():  # what it released is on record; one that judged nothing rested
+                return {**report, "skipped": "stopped", "rested": not seen, "partial": True}
             if seen and enough is not None and enough():
                 return {**report, "partial": True}
             visit(home, judge=True)
@@ -895,7 +895,7 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
             if home.name > after:
                 break
             if stopped():
-                return {**report, "skipped": "stopped", "rested": True}
+                return {**report, "skipped": "stopped", "rested": not seen, "partial": True}
             if _copy_present(home):
                 visit(home)
         if checkouts and not unread and not busy and not unknown_source and not stopped():

@@ -438,7 +438,8 @@ def test_a_lap_goes_on_from_the_copy_the_last_pass_reached(tmp_path, monkeypatch
     _custody(monkeypatch, running=[kept], settled=done)
     turn, reached = {"after": "", "lap": []}, []
     for left in (3, 2, 1, 0):
-        report = rp.prune_review_checkouts(root, set(), views_since=time.time() + 1, enough=lambda: True, **turn)
+        report = rp.prune_review_checkouts(root, set(), views_since=time.time() + 1, now=time.time() + LATER,
+                                           enough=lambda: True, **turn)
         turn = {"after": report["cursor"], "lap": json.loads(json.dumps(report["lap"]))}
         reached.append(report["cursor"])
         assert report["errors"] == [] and report.get("partial", False) is bool(left) is not ("views_done" in report)
@@ -465,13 +466,15 @@ def test_a_restart_does_not_begin_the_lap_again(tmp_path, monkeypatch):
     monkeypatch.setattr(rp, "_copy_present", lambda home: judged[-1:] == areas[1:2] and stopping.set() or home.is_dir())
     sm._prune_review_checkouts(stop_event=stopping)
     assert judged == areas[:2] and not areas[1].exists(), "the second pass went on, and a Restart ended it"
+    row = maintenance_jobs.job(root, "review_checkout_prune")
+    assert (row["cursor"], row["released"]) == (areas[1].parent.name, 1), "with what it released on record"
     sm._prune_review_checkouts()
     assert judged == areas and [area.is_dir() for area in areas] == [True, False, False, False]
     row = maintenance_jobs.job(root, "review_checkout_prune")
     assert row["cursor"] == "" and row["lap"] == [] and [(hold["class"], hold["count"]) for hold in row["holds"]] == [("run_open", 1)]
 
 
-@pytest.mark.parametrize("pointer", ["kept", "overwritten"])
+@pytest.mark.parametrize("pointer", ["kept", "overwritten", "junction"])
 def test_git_takes_a_linked_copy_whole_in_its_own_process(tmp_path, monkeypatch, pointer):
     """The server's threads share one interpreter: unlinked there, a copy of thousands of files took minutes."""
     from ouroboros import subagent_worktrees
@@ -480,10 +483,12 @@ def test_git_takes_a_linked_copy_whole_in_its_own_process(tmp_path, monkeypatch,
     marker = json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))
     if pointer == "overwritten":  # by the reviewer: Git refuses such a copy, and its files go here
         (area / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
-    left, remove = [], subagent_worktrees._force_rmtree
-    monkeypatch.setattr(subagent_worktrees, "_force_rmtree", lambda path: left.append(Path(path).exists()) or remove(path))
-    rc._remove_checking_area(area, marker["git"])
-    assert left == [pointer == "overwritten"] and not area.exists()
+    if pointer == "junction":  # what ``Path.is_symlink`` does not see on Windows
+        monkeypatch.setattr(rc.delegate_named_evidence, "linked", lambda path: Path(path) == area)
+    here, remove = [], subagent_worktrees._force_rmtree
+    monkeypatch.setattr(subagent_worktrees, "_force_rmtree", lambda path: here.append(path) or remove(path))
+    assert rc._release_area(area, {}, marker["git"]) == {} and not area.exists()
+    assert here == ([] if pointer == "kept" else [area])
     assert str(area) not in _git(tmp_path / "author", "worktree", "list", "--porcelain")
 
 
@@ -492,13 +497,13 @@ def test_a_copy_replaced_by_a_link_never_takes_the_worktree_it_names(tmp_path):
     git, own = json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))["git"], tmp_path / "own"
     _git(tmp_path / "author", "worktree", "add", "-q", "--detach", str(own))
     area.rename(tmp_path / "aside")
+    _git(tmp_path / "author", "worktree", "prune")  # now only the other worktree answers to that path
     try:
         area.symlink_to(own, target_is_directory=True)
     except OSError:
         pytest.skip("no link can be made here")
-    with pytest.raises(rc.CheckingAreaUnavailable):
-        rc._remove_checking_area(area, git)
-    assert (own / "f.txt").is_file() and area.is_symlink()
+    assert rc._release_area(area, {}, git) == {}
+    assert (own / "f.txt").is_file() and not area.is_symlink()
 
 
 def test_a_stop_among_the_homes_without_a_copy_leaves_a_whole_lap(tmp_path, monkeypatch):

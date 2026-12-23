@@ -93,21 +93,16 @@ def _worktree(common: Optional[pathlib.Path], *args: str) -> bool:
 
 
 def _remove_checking_area(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None) -> None:
-    """Reuse read-only-file recovery, requiring deletion proof. Git takes a linked worktree's files with its
-    registration, in a process of its own: in the server each of a copy's thousands of unlinks waits for the
-    interpreter behind the other threads. Never through a link, which Git would follow to whatever worktree it names.
-    What Git refuses or leaves goes here, files first."""
+    """Reuse read-only-file recovery, requiring deletion proof before git worktree deregistration."""
     from ouroboros.subagent_worktrees import _force_rmtree
     from ouroboros.work_domain_commands import checkpoint
 
     common = _common_dir(path, git)  # read before the files, and a copy's own pointer, go
     checkpoint()
-    removed = not path.is_symlink() and _worktree(common, "remove", "--force", "--force", str(path))
     _force_rmtree(path)  # best-effort; its return value is not a deletion receipt
     if _checking_area_present(path):  # dangling links and unreadable paths are not absence
         raise CheckingAreaUnavailable(f"checking cleanup unverified or residual at {path}")
-    if not removed:
-        _worktree(common, "remove", "--force", "--force", str(path))
+    _worktree(common, "remove", "--force", "--force", str(path))
 
 
 def _persist_kept_summary(data_root: Any, summary: Dict[str, Any], area: pathlib.Path, reason: str) -> Dict[str, Any]:
@@ -161,13 +156,17 @@ def _move_area(source: pathlib.Path, target: pathlib.Path, git: Optional[Mapping
 
 def _release_area(area: pathlib.Path, summary: Dict[str, Any],
                   git: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
-    """Delete a copy whose receipt is durable (``git``: its marker's facts); a residual is named and retried later."""
+    """Delete a copy whose receipt is durable (``git``: its marker's facts); a residual is named and retried later.
+    Git takes a linked worktree whole first, in a process of its own: in the server each of a copy's thousands of
+    unlinks waits for the interpreter behind the other threads. Never a link, a Windows junction included: Git would
+    follow it to whatever worktree it names."""
     if not _checking_area_present(area):
         return summary
     try:
         if area.is_symlink():
             area.unlink()  # the link itself, never its target
-        else:
+        elif delegate_named_evidence.linked(area) or not _worktree(
+                _common_dir(area, git), "remove", "--force", "--force", str(area)) or _checking_area_present(area):
             _remove_checking_area(area, git)
     except (CheckingAreaUnavailable, OSError) as exc:
         log.warning("captured review checking copy %s was not removed", area, exc_info=True)
