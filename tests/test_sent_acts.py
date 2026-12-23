@@ -594,11 +594,15 @@ def test_my_humans_private_work_that_a_place_started_is_named_alone_and_told_onc
      "Telegram · Moth club, turn opened by Example person"),
     ("Moth club (7)", {"actor": {"username": "moth_keeper"}, "conversation": {"title": "Moth club"}},
      "Moth club (7) · turn opened by moth_keeper"),
+    ("Telegram · Moth club (-1007)", {"conversation": {"title": "Moth club"}}, "Telegram · Moth club (-1007)"),
+    ("Telegram · DevOps", {"conversation": {"title": "Ops"}}, "Telegram · DevOps · Ops"),
     ("Telegram", {"conversation": {"title": 7}}, "Telegram · 7"),
+    ("Slack", {"actor": {"display_name": "Example\u202e\x00person"}, "facts": ["direct_message"]}, "Slack · Example person"),
     ("Slack", {"actor": {"display_name": "Example person"}}, "Slack · turn opened by Example person"),
     ("", {}, "A place")])
 def test_main_names_a_place_and_only_the_person_it_knows(label, event, named):
-    """In a group another person may have asked for the work: who opened the turn is all the program knows."""
+    """In a group another person may have asked for the work: who opened the turn is all the program knows. A title is left
+    out only where the label holds it whole."""
     assert steering.place_name({"presence": {"place": {"label": label}, "event": event}}) == named
 
 

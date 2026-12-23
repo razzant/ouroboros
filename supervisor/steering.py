@@ -16,7 +16,7 @@ import pathlib
 import uuid
 from typing import Any, Dict, Optional, Tuple
 
-from ouroboros.utils import utc_now_iso
+from ouroboros.utils import one_line, utc_now_iso
 
 log = logging.getLogger(__name__)
 
@@ -621,7 +621,7 @@ def place_name(source: Dict[str, Any]) -> str:
     place and the person of a direct chat; elsewhere another person may have asked, so the chat's own name and who opened
     that turn. Names are their owners' words: one line each, and none twice."""
     def named(facts: Any, *keys: str) -> str:
-        return next(filter(None, (" ".join(str((facts or {}).get(key) or "").split()) for key in keys)), "")
+        return next(filter(None, (one_line((facts or {}).get(key)) for key in keys)), "")
 
     presence = source.get("presence") or {}
     event = presence.get("event") or {}
@@ -630,7 +630,8 @@ def place_name(source: Dict[str, Any]) -> str:
            or f'{named(actor, "first_name")} {named(actor, "last_name")}'.strip() or named(actor, "platform_actor_id", "id"))
     if "direct_message" not in (event.get("facts") or ()):
         chat = named(event.get("conversation"), "title", "name")
-        who = ", ".join(filter(None, (chat if chat not in place else "", who and f"turn opened by {who}")))
+        said = f" · {place} · {place.rpartition(' (')[0]} · "  # the parts of its label, and its title before " (id)"
+        who = ", ".join(filter(None, ("" if f" · {chat} · " in said else chat, who and f"turn opened by {who}")))
     return place if not who or f" · {place}".endswith(f" · {who}") else f"{place} · {who}"
 
 
