@@ -237,6 +237,9 @@ def test_a_drive_is_held_while_any_copy_names_a_source_in_it_and_unknown_records
     monkeypatch.setattr(subagent_worktrees, "_parse_record", real)
     assert workspace_copies.copy_source_hold(data, other) == ""  # the unknown answer was not remembered
     assert workspace_copies.copy_source_hold(data, other) == ""  # a complete reading is kept for the next check
+    with subagent_worktrees._record_lock("/copies/elsewhere", data, op="a maintenance pass's look"):
+        assert workspace_copies.copy_source_hold(data, other, fresh=False) == ""  # a lock moves no record
+    assert workspace_copies.copy_source_hold(data, other, fresh=False) == ""
     for unknown in (private_copy_read.RecordsRead(unlistable=True), private_copy_read.RecordsRead(import_pending=True)):
         record(f"moved-{len(unknown.rows)}-{unknown.unlistable}")  # the folder moves: the next check reads again
         monkeypatch.setattr(private_copy_read, "read_records", lambda _data, read=unknown: read)
