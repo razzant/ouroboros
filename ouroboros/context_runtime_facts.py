@@ -15,6 +15,7 @@ unchanged; ``round_clock_fact`` is the per-round time segment of the facts line
 
 from __future__ import annotations
 
+import json
 import logging
 import pathlib
 from typing import Any, Dict, Optional, Tuple
@@ -209,41 +210,43 @@ def round_clock_fact(ctx: Any, now: Optional[float] = None, *,
 
 def _person_clock(ctx: Any, meta: Dict[str, Any], now: float, carried: Optional[Dict[str, str]],
                   delta_state: Optional[Dict[str, Any]]) -> str:
-    """The clock of a turn that answers a person: how long ago they wrote (a correspondent as the connector recorded
-    it and the frame shows it, my human as the room log accepted it), how long the message was on its way to me and
-    whether this turn wrote there. The date and the way are said once. "" for a program's message or a mere change,
+    """The clock of a place's turn a person opened: how long ago they wrote (as the connector recorded it, by the
+    arrival's own rule: a time later than its receipt is none), how long the message was on its way to me and whether
+    this turn tried to write there. The date and the way are said once. "" for a program's message or a mere change,
     for any other work and for a message whose time nobody recorded. A fact without a threshold or advice: what the
     wait asks of me is my judgment."""
-    from ouroboros.dialogue_provenance import MACHINE_ORIGIN
+    from ouroboros.dialogue_provenance import AUTHOR_LABEL_MAX, MACHINE_ORIGIN
     from ouroboros.place_guard import message_calls
     from ouroboros.place_intake import observed_change
     from ouroboros.presence_history import instant
-    from supervisor.active_activity import turn_execution
+
+    presence = meta.get("presence") if meta.get("presence_event_identity") else None
+    if not isinstance(presence, dict):
+        return ""
+    event = presence.get("event") or {}
+    message, actor = event.get("message") or {}, (meta.get("focus") or {}).get("actor") or event.get("actor") or {}
+    if actor.get("is_bot") or actor.get("origin") == MACHINE_ORIGIN or observed_change(message):
+        return ""
+    wrote, reached = instant(message.get("sent_at")), instant(presence.get("recorded_at"))
+    if wrote and reached and wrote > reached:
+        wrote = None
+    since = wrote or reached
+    if since is None:
+        return ""
 
     def minutes(at: Any) -> str:
         return f"{max(0.0, now - at.timestamp()) / 60:.1f} min ago"
 
-    who, wrote, reached, mine = "my human", None, None, ""
-    presence = meta.get("presence") if meta.get("presence_event_identity") else None
-    if isinstance(presence, dict):
-        event = presence.get("event") or {}
-        message, actor = event.get("message") or {}, (meta.get("focus") or {}).get("actor") or event.get("actor") or {}
-        if actor.get("is_bot") or actor.get("origin") == MACHINE_ORIGIN or observed_change(message):
-            return ""
-        who = str(actor.get("display_name") or actor.get("username") or actor.get("platform_actor_id") or "the author")
-        wrote, reached = instant(message.get("sent_at")), instant(presence.get("recorded_at"))
-        calls = message_calls(ctx, str(event.get("conversation_key") or ""))
-        if last := instant(calls[-1].get("at")) if calls else None:
-            mine = f"; this turn's last message call here was {minutes(last)}"
-        elif not calls and int(getattr(ctx, "task_attempt", None) or 1) == 1:  # a returned turn may have sent what no save kept
-            mine = "; this turn has not written here yet"
-    elif (execution := turn_execution(str(getattr(ctx, "task_id", "") or ""))) is not None and execution.owner_turn:
-        wrote = instant(execution.accepted_at)
-    since = wrote or reached
-    if since is None:
-        return ""
+    name = str(actor.get("display_name") or actor.get("username") or actor.get("platform_actor_id") or "the author")
+    who = json.dumps(" ".join(name.replace("|", "/").split())[:AUTHOR_LABEL_MAX], ensure_ascii=False)  # their words, as data
+    calls, mine = message_calls(ctx, str(event.get("conversation_key") or "")), ""
+    if last := instant(calls[-1].get("at")) if calls else None:
+        mine = f"; this turn last tried to write here {minutes(last)}"  # a call, not proof of delivery
+    elif not calls and int(getattr(ctx, "task_attempt", None) or 1) == 1 and not (
+            getattr(ctx, "_restored_send_unknown", False) or getattr(ctx, "_message_address_unknown", False)):
+        mine = "; no message from this turn here is on record yet"  # unsaid where one may have left unseen
     at = since.strftime("%Y-%m-%dT%H:%M:%SZ")
-    head = f"{who} wrote {minutes(since)}" if wrote else f"{who}'s message reached me {minutes(since)}"
+    head = f"opened by {who}, " + (f"who wrote {minutes(since)}" if wrote else f"whose message reached me {minutes(since)}")
     if carried is not None and delta_state is not None and carried.get("clock_start") == at:
         return head + mine
     if delta_state is not None:

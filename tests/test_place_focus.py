@@ -694,6 +694,26 @@ def test_a_built_turn_keeps_when_its_message_was_recorded(focus):
     assert load_task_result(root, captured["id"])["metadata"]["presence"]["recorded_at"] == row["ts"]
 
 
+def test_a_quota_successor_counts_from_the_message_its_first_id_captured(focus, monkeypatch):
+    from ouroboros import presence_runner
+    from ouroboros.presence_runner import PresenceTurnGate, _live_task_rows, run_presence_turn
+    from ouroboros.task_results import load_task_result
+    root, _place, admission, event = focus
+    captured = capture_presence_event(admission, event, drive_root=root)
+    [row] = _live_task_rows(root, captured["id"], event.conversation_key)
+    successor = captured["id"] + "-next"
+    monkeypatch.setattr(presence_runner, "_retry_target", lambda *_a, **_k: successor)
+
+    class Agent:
+        def handle_task(self, _task):
+            raise RuntimeError("the built turn is enough")
+
+    with pytest.raises(RuntimeError, match="is enough"):
+        run_presence_turn(admission=admission, event=event, repo_dir=root, drive_root=root,
+                          agent_factory=lambda **_kwargs: Agent(), gate=PresenceTurnGate(2, state_root=root / "state"))
+    assert load_task_result(root, successor)["metadata"]["presence"]["recorded_at"] == row["ts"]
+
+
 @pytest.mark.usefixtures("lone_host_world")  # its Host serves alone over the focus root
 def test_off_retry_keeps_unknown_attempt_custody(focus, monkeypatch):
     from starlette.testclient import TestClient

@@ -469,6 +469,11 @@ def _note_response_call(ctx: Any, name: str, args: Mapping[str, Any], keys: list
     from ouroboros.utils import utc_now_iso
 
     if not keys:
+        if effect.effect == EFFECT_MESSAGE:
+            try:
+                ctx._message_address_unknown = True  # words left and no conversation is known for them
+            except AttributeError:  # a context that takes no attributes keeps no record
+                pass
         return
     calls = getattr(ctx, "_place_message_calls", None)
     if not isinstance(calls, list):
