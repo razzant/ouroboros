@@ -63,7 +63,7 @@ def running_row(meta: Any) -> str:
     return "lane" if meta.get("lane") == "conversation" and not returned else "running"
 
 
-def copy_queue_custody_inputs(drive_root: Path, *, queue_deadline: float = 0.0):
+def copy_queue_custody_inputs(drive_root: Path):
     """Freeze just the whereabouts of IDs; the history worker still reads durable custody."""
     from ouroboros.utils import in_worker_process
     from supervisor import queue as q
@@ -73,19 +73,13 @@ def copy_queue_custody_inputs(drive_root: Path, *, queue_deadline: float = 0.0):
         return None
     if Path(q.DRIVE_ROOT).resolve() != drive_root.resolve() or saved_queue_decision() is True:
         return "saved"
-    if not q._queue_lock.acquire(**q.queue_read_options(queue_deadline)):
-        if saved_queue_decision() is True:  # restore may have claimed the saved queue between the checks
-            return "saved"
-        raise q.QueueReadTimeout("live queue custody unavailable for the history reader")
-    try:
+    with q._queue_lock:
         decision = saved_queue_decision()
-        if decision is True:
+        if decision is True:  # restore claimed the saved queue meanwhile
             return "saved"
         rows = {tid: running_row(meta) for tid, meta in q.RUNNING.items()}
         rows.update((str(row.get("id") or ""), "pending") for row in q.PENDING)
         return {"live": rows, "saved_path": str(q.QUEUE_SNAPSHOT_PATH) if decision is None else ""}
-    finally:
-        q._queue_lock.release()
 
 
 def copied_queue_row(drive_root: Path, task_id: str, root: str, snapshot):

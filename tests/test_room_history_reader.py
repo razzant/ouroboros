@@ -7,7 +7,8 @@ import json
 import os
 import sys
 import threading
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -113,9 +114,7 @@ def test_actual_reader_reuses_bytes_and_reports_fallback(isolated_runtime, reade
     assert drain() == {}
 
 
-def test_actual_reader_waits_for_short_queue_contention_and_falls_back_on_timeout(
-    isolated_runtime, reader, monkeypatch, caplog,  # noqa: F811
-):
+def test_actual_reader_waits_out_a_held_queue_in_the_child(isolated_runtime, reader, monkeypatch, caplog):  # noqa: F811
     from ouroboros.gateway import state
     from supervisor import queue, queue_snapshot
 
@@ -126,113 +125,59 @@ def test_actual_reader_waits_for_short_queue_contention_and_falls_back_on_timeou
                                          "ts": "2026-11-25T19:00:00Z"})
     monkeypatch.setattr(queue_snapshot, "saved_queue_decision", lambda: False)
     endpoint = make_chat_history_endpoint(root)
+    lock, long_hold = queue._queue_lock, 0.8  # seconds
 
-    async def get(path):
+    async def get(path, **params):
         observed = []
         token = history_reader.READ_PATH.set(observed.append)
         try:
-            response = await endpoint(SimpleNamespace(query_params={}))
+            response = await endpoint(SimpleNamespace(query_params=params))
         finally:
             history_reader.READ_PATH.reset(token)
         assert (response.status_code, observed) == (200, [path])
         return response.body
 
-    async def contended_get(position, *, sustained=False):
-        loop = asyncio.get_running_loop()
-        caller = threading.get_ident()
-        arm, tried, fallback = asyncio.Event(), asyncio.Event(), asyncio.Event()
-        held, capture_thread = threading.Event(), None
-        lock, capture, inline = queue._queue_lock, history_live.capture, reader._fallback
-        acquire, attempts = lock.acquire, []
-
-        def observe_capture(*args):
-            nonlocal capture_thread
-            assert threading.get_ident() != caller
-            capture_thread = threading.get_ident()
-            try:
-                return capture(*args)
-            finally:
-                capture_thread = None
-
-        def observe_acquire(blocking=True, timeout=-1):
-            if threading.get_ident() == capture_thread:
-                attempts.append(timeout)
-                if len(attempts) == position:
-                    loop.call_soon_threadsafe(arm.set)
-                    assert held.wait(5), "the test must own Q before the capture tries"
-                    if not blocking:
-                        # Keep Q held until the old nonblocking path has actually missed.
-                        result = acquire(blocking=False)
-                        loop.call_soon_threadsafe(tried.set)
-                        return result
-                    assert not acquire(blocking=False), "observe real contention before releasing Q"
-                    loop.call_soon_threadsafe(tried.set)
-            return acquire(blocking, timeout)
-
-        def observe_fallback(*args):
-            loop.call_soon_threadsafe(fallback.set)
-            return inline(*args)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(history_live, "capture", observe_capture)
-            patch.setattr(lock, "acquire", observe_acquire)
-            patch.setattr(reader, "_fallback", observe_fallback)
-            patch.setattr(history_live, "_QUEUE_WAIT_SECONDS", 0.05 if sustained else 3.0, raising=False)
-            task = asyncio.create_task(get("server" if sustained else "child"))
-            try:
-                await asyncio.wait_for(arm.wait(), 5)
-                with lock:
-                    held.set()
-                    await asyncio.wait_for((fallback if sustained else tried).wait(), 5)
-            finally:
-                held.set()
-                body = await task
-        assert len(attempts) == 2 and 0 < attempts[1] <= attempts[0]
-        return body
-
     async def exercise():
-        expected = await get("server")
-        assert b"kept" in expected
+        newest = await get("server")
+        assert b"kept" in newest
+        anchor = {"around": json.loads(newest)["messages"][0]["row_address"]}
+        around = await get("server", **anchor)
         reader.start(root, Path(__file__).resolve().parents[1])
         assert await asyncio.to_thread(reader.ready.wait, 8), reader._failure
-        # Use the unwrapped lock for this read: the supervisor and the Q I/O inventory
-        # both derive their lexical site from the actual acquisition frame.
-        queue._queue_lock.drain()
-        assert await get("child") == expected
-        sites = queue._queue_lock.drain()["hold_by_site"]
+        lock.drain()
+        assert await get("child") == newest
+        sites = lock.drain()["hold_by_site"]
         for site in ("ouroboros/presence_recovery.py in copy_queue_custody_inputs",
                      "ouroboros/gateway/state.py in copy_activity_inputs"):
             assert sites.get(site, {}).get("count") == 1, sites
 
         caplog.clear()
-        assert await contended_get(1) == expected  # Presence custody sample
-        assert await contended_get(2) == expected  # active-owner sample
-        assert "room_history_reader_fallback" not in caplog.text
-        assert await contended_get(2, sustained=True) == expected
-        assert "room_history_reader_fallback cause=live_queue_timeout" in caplog.text
+        with lock:  # held before either page's first sample, the custody a jump to a row copies too
+            waiting = [asyncio.create_task(get("child")), asyncio.create_task(get("child", **anchor))]
+            await asyncio.sleep(long_hold)
+            assert not any(task.done() for task in waiting)
+        assert await asyncio.gather(*waiting) == [newest, around]
 
-        # Advance the acquisition clock between the two phases. With no time
-        # left, an available second Q lease still admits the child immediately.
-        acquire = queue._queue_lock.acquire
-        clock, waits = [10.0], []
+        # Held only once the custody was copied: the owner census is a second sample of Q.
+        loop, asked, held, census = asyncio.get_running_loop(), asyncio.Event(), threading.Event(), state.copy_activity_inputs
 
-        def observe_wait(blocking=True, timeout=-1):
-            waits.append((blocking, timeout))
-            clock[0] += 5
-            return acquire(blocking, timeout)
+        def after_custody(*args, **kwargs):
+            loop.call_soon_threadsafe(asked.set)
+            assert held.wait(5)
+            return census(*args, **kwargs)
 
         with monkeypatch.context() as patch:
-            patch.setattr(history_live, "time", SimpleNamespace(monotonic=lambda: clock[0], time=history_live.time.time))
-            patch.setattr(queue, "_monotonic", lambda: clock[0])
-            patch.setattr(queue._queue_lock, "acquire", observe_wait)
-            assert await get("child") == expected
-            assert waits == [(True, 0.5), (False, -1)]
-            waits.clear()
-            history_live.capture(root, {"cursor": None, "around": "old row"})
-            assert waits == [(False, -1)], "looking up an anchor must never wait for the queue"
+            patch.setattr(state, "copy_activity_inputs", after_custody)
+            waiting = asyncio.create_task(get("child"))
+            await asyncio.wait_for(asked.wait(), 5)
+            with lock:
+                held.set()
+                await asyncio.sleep(long_hold)
+                assert not waiting.done()
+            assert await waiting == newest
+        assert "room_history_reader_fallback" not in caplog.text
 
-        # With Q available, a real gap from the owner census still falls back
-        # without calling it a lock timeout.
+        # With Q available, a real gap from the owner census still builds the page in the server.
         original = state._presence_turns_snapshot_safe
 
         def incomplete(*args, availability, **kwargs):
@@ -241,7 +186,6 @@ def test_actual_reader_waits_for_short_queue_contention_and_falls_back_on_timeou
             return original(*args, availability=availability, **kwargs)
 
         monkeypatch.setattr(state, "_presence_turns_snapshot_safe", incomplete)
-        caplog.clear()
         assert (json.loads(await get("server"))["messages"][0]["text"]) == "kept"
         assert "room_history_reader_fallback cause=live_inputs_unavailable" in caplog.text
 
@@ -1085,7 +1029,7 @@ def test_anchored_read_copies_saved_custody_without_touching_unneeded_live_censu
     monkeypatch.setattr(queue, "DRIVE_ROOT", root)
     monkeypatch.setattr(queue, "QUEUE_SNAPSHOT_PATH", root / "state" / "queue_snapshot.json")
     monkeypatch.setattr(queue_snapshot, "_RESTORING", {str(queue.QUEUE_SNAPSHOT_PATH.absolute()): -1})
-    monkeypatch.setattr(queue, "_queue_lock", SimpleNamespace(acquire=lambda **_kw: pytest.fail("unneeded lock")))
+    monkeypatch.setattr(queue, "_queue_lock", None)  # any use of the lock fails the capture
     monkeypatch.setattr(state, "copy_activity_inputs", lambda *a, **kw: pytest.fail("unneeded live census"))
     live = history_live.capture(root, {**selectors(), "around": "row:synthetic-anchor"})
     assert live["activities"] is None
@@ -1093,16 +1037,21 @@ def test_anchored_read_copies_saved_custody_without_touching_unneeded_live_censu
     assert copied_queue_row(root, "unlisted", live["custody_root"], live["queue_custody"]) == ""
 
 
-def test_unavailable_live_custody_is_not_copied_as_an_empty_queue(isolated_runtime, monkeypatch):  # noqa: F811
+def test_live_custody_waits_for_the_queue_and_copies_what_its_holder_left(isolated_runtime, monkeypatch):  # noqa: F811
     from ouroboros.presence_recovery import copy_queue_custody_inputs
     from supervisor import queue, queue_snapshot
 
     root = isolated_runtime
     monkeypatch.setattr(queue, "DRIVE_ROOT", root)
+    monkeypatch.setattr(queue, "PENDING", [])
     monkeypatch.setattr(queue_snapshot, "saved_queue_decision", lambda: False)
-    monkeypatch.setattr(queue, "_queue_lock", threading.Lock())
-    with queue._queue_lock, pytest.raises(RuntimeError, match="live queue custody unavailable"):
-        copy_queue_custody_inputs(root)
+    with ThreadPoolExecutor(1) as pool:
+        with queue._queue_lock:
+            copied = pool.submit(copy_queue_custody_inputs, root)
+            with pytest.raises(FutureTimeout):
+                copied.result(timeout=0.2)
+            queue.PENDING.append({"id": "admitted-meanwhile"})
+        assert copied.result(timeout=5)["live"] == {"admitted-meanwhile": "pending"}
 
 
 def test_handoff_disallows_new_inline_reads_and_refusal_cannot_undo_shutdown(tmp_path, reader, monkeypatch):
@@ -1584,27 +1533,20 @@ def test_each_lease_releases_canonical_and_nested_root_handles(isolated_runtime)
 
 
 
-def test_live_lane_rows_share_one_nonblocking_queue_lease(tmp_path, monkeypatch):
+def test_live_lane_rows_share_one_queue_lease(tmp_path, monkeypatch):
     from ouroboros.gateway import state
     from supervisor import active_activity, conversation_lane, queue
 
     class QueueLease:
-        held = False
-        calls = []
-
-        def acquire(self, blocking=True):
-            self.calls.append(blocking)
-            assert not blocking, "the live lane read must not enter a blocking acquisition"
-            if self.held:
-                return False
-            self.held = True
-            return True
-
-        def release(self):
-            self.held = False
+        held, leases = False, 0
 
         def __enter__(self):
-            return self.acquire()
+            assert not self.held
+            self.held = True
+            self.leases += 1
+
+        def __exit__(self, *_exc):
+            self.held = False
 
     lock = QueueLease()
     for module in (queue, conversation_lane):
@@ -1629,14 +1571,10 @@ def test_live_lane_rows_share_one_nonblocking_queue_lease(tmp_path, monkeypatch)
     monkeypatch.setattr(state, "_presence_turns_snapshot_safe", presence)
     availability = {"complete": True}
     direct, _, _, running, _, _ = state.copy_activity_inputs(
-        tmp_path, owners_only=True, availability=availability, queue_deadline=0.0)
+        tmp_path, owners_only=True, availability=availability)
     assert [row["activity_id"] for row in direct] == ["inline", "carried"]
     assert [item[0] for item in running] == ["carried"] and availability["complete"]
-    assert lock.calls == [False] and not lock.held
-    lock.held = True
-    with pytest.raises(RuntimeError, match="live activity inputs unavailable"):
-        state.copy_activity_inputs(tmp_path, owners_only=True, queue_deadline=0.0)
-    assert lock.calls == [False, False] and lock.held
+    assert lock.leases == 1 and not lock.held
 
 
 @pytest.fixture
