@@ -206,7 +206,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_EFFORT_DEEP_SELF_REVIEW | (migrated) | Consumed into deep-review helper row |
 | OUROBOROS_RETURN_REASONING | true | Request OpenRouter reasoning (stripped on direct/local) |
 | OUROBOROS_REASONING_SUMMARY | auto | Display-only reasoning summary (never in history/provider) |
-| OUROBOROS_TASK_IDLE_TIMEOUT_SEC | 900 | Silence-attention threshold (§5) and direct-chat outage/wait bound (§6) |
+| OUROBOROS_TASK_IDLE_TIMEOUT_SEC | 900 | Silence-attention threshold (§5); the accounting wait of a call's unopened replacement connection (§13) |
 | OUROBOROS_TASK_ABS_CEILING_SEC | unlimited | Activity-independent task lifetime (s) |
 | OUROBOROS_SUPERVISOR_LIVENESS_DEADLINE_SEC | 90 | Liveness watchdog (alerts `/restart`, never frees wedged locks) |
 | LOCAL_MODEL_SOURCE | "" | HF repo or path |

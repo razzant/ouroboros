@@ -50,12 +50,11 @@ HOST_SETTLED_STATUSES = frozenset({"host_error", HOST_INTERRUPTED})
 TOOL_NOT_STARTED = "not_started"  # a member its cut batch never reached: no attempt, so only its answer
 _HANDLED_TOOL_REFUSALS = frozenset({"git_error", "review_blocked"})
 # Words the interruption types also carry when the host itself failed and no control of the work ended the call: an
-# authority the send needs could not be read (the owner-Pause fence, the model-sleep authority, the launch lock) or the
-# accounting wait outlived the turn's window. The loop ends or parks such work on its technical rails
-# (``loop_round_limits._handle_model_wait_control``), and ``tool_result.launch_refusal_result`` reads the same
-# authority words as an authority it could not read.
-_HOST_FAILURE_WORDS = frozenset({"accounting_wait_expired", "owner_pause_authority_unreadable",
-                                 "model_sleep_authority_unreadable", "owner_launch_authority_unavailable"})
+# authority the send needs could not be read (the owner-Pause fence, the model-sleep authority, the launch lock). The
+# loop parks such work on its technical rail (``loop_round_limits._handle_model_wait_control``), and
+# ``tool_result.launch_refusal_result`` reads the same words as an authority it could not read.
+_HOST_FAILURE_WORDS = frozenset({"owner_pause_authority_unreadable", "model_sleep_authority_unreadable",
+                                 "owner_launch_authority_unavailable"})
 _FROZEN_KEYS = ("invocation_id", "tool_call_id", "task_attempt", "execution_id", "round_id", "llm_call_id", "args_source_ref", "args_source_status", "chronicle_lead_rule")
 _ACTIVE_CALL = ContextVar("active_tool_call", default=None)
 

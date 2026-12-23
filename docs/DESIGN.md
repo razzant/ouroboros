@@ -3680,7 +3680,8 @@ run the host currently observes running, or a review seat not waiting for model
 access. A running run's provider retry inside its engine carries no fact, so it
 reads as running. An intermediate message does not end the cue, and work
 resuming after a wait brings it back with no new start. By itself a question
-waiting for the owner, a wait for model access, a timer- or mail-only wait, a
+waiting for the owner, a wait for model access or for a lost connection to it, a
+timer- or mail-only wait, a
 run queued or paused on its own question, Pause or Stop now renews nothing; a
 handed-off answer stops the subagents too, and background work nobody asked for
 and unknown state never count. An action already sent when the answer leaves

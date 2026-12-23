@@ -371,7 +371,6 @@ def _remember_act(ctx: ToolContext, evt: Dict[str, Any], *, about_work: str = ""
             "target": str(evt.get("task_id") or evt.get("target_task_id") or ""),
             **relay_receipt_scope(evt),
             **({"target_label": label} if label else {}),
-            **({"by_id": True} if "presence_binding_id" in evt else {}),  # a place's note: its landing names no title
             **({"about_work": about_work} if about_work else {}),
             **({"letter": True} if letter else {}),
         })

@@ -747,7 +747,7 @@ def test_released_repair_does_not_hide_the_original_sent_call(wire_env, monkeypa
         return error
 
     if case == "final-redial":
-        monkeypatch.setattr(loop_transport, "_episode_remaining_window", lambda *a: (5.0 - loop_transport.time.monotonic(), False))
+        monkeypatch.setattr(loop_transport, "dispatch_window", lambda *a: 5.0 - loop_transport.time.monotonic())
         first = []
     elif case == "mixed-fallback":
         saved_settings(monkeypatch, wire_env, OUROBOROS_MODEL_FALLBACKS="vendor/spare")

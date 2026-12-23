@@ -607,7 +607,7 @@ def _presence_forced_contract(ctx: _RoundLimitContext, tools_ctx: Any) -> str:
     except Exception:
         sent = "unknown (receipts unreadable)"
     handoff = getattr(tools_ctx, "_swarm_handoff_attempt", None) if _handoff_ref(tools_ctx) else {}
-    started = {"scheduled": " (it is scheduled)", "queued": " (it is queued)"}.get(str(handoff.get("status") or ""), " (none)")
+    started = {"scheduled": " (it is scheduled)", "queued": " (it was queued)"}.get(str(handoff.get("status") or ""), " (none)")
     return (
         "\n\n[PRESENCE_DELIVERY]\n"
         + ("This task answers a Presence conversation. Your answer is its internal record for the "

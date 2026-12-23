@@ -1480,7 +1480,7 @@ def test_forced_door_compares_a_retained_selector_against_the_final_child_sample
 
     monkeypatch.setattr(task_tree_ledger, "child_result_disposition_row", ledger)
     monkeypatch.setattr(loop, "_current_delivery_candidate", current)
-    monkeypatch.setattr("ouroboros.tools.control_runtime._confirmed_handoff", lambda _ctx, work: work == "linked-work")
+    monkeypatch.setattr("ouroboros.tools.control_runtime._handed_to", lambda _ctx, work: work == "linked-work")
     dispatched = []
     monkeypatch.setattr("ouroboros.tools.control_runtime.commit_forced_work_replies",
                         lambda *_args: dispatched.append(True))

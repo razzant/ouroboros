@@ -480,16 +480,6 @@ def test_cap_reduction_after_reservation_refuses_send_and_returns_claim(root, mo
     assert ua.usage_projection(root)["accounted_usd"] == 1.0  # the known $1 only; the claim returned
 
 
-def test_interactive_window_expiry_is_typed_and_never_quota_wait(root, short_acquisitions, monkeypatch):
-    from ouroboros import config
-    monkeypatch.setattr(config, "get_task_idle_timeout_sec", lambda: .08)
-    with owner(root, task={"_is_direct_chat": True, "_presence_turn": True}), held_lock(root):
-        with pytest.raises(PhysicalDispatchInterrupted) as error:
-            ua.execute_physical_attempt(request(root), lambda: pytest.fail("sent"))
-    assert error.value.control_reason == "accounting_wait_expired"
-    assert rows(root) == []
-
-
 @pytest.mark.parametrize("reason", ["kernel_refused", "permission", "unknown"])
 def test_negative_acquisition_facts_are_never_cooperatively_retried(root, monkeypatch, reason):
     calls = []
@@ -749,21 +739,18 @@ def test_real_loop_round_two_wait_keeps_tool_and_live_leaf(root, short_acquisiti
     assert [row["state"] for row in rows(root)] == ["settled"] * 2
 
 
-@pytest.mark.parametrize("cause, settled", [("accounting_wait_expired", ("host_error", None)),
-                                            ("owner_pause_authority_unreadable", ("host_error", None)),
+@pytest.mark.parametrize("cause, settled", [("owner_pause_authority_unreadable", ("host_error", None)),
                                             ("owner_pause", ("interrupted", "owner_pause"))])
 def test_a_tool_whose_own_send_meets_a_host_failure_journals_the_hosts_failure(root, short_acquisitions, monkeypatch,
                                                                                cause, settled):
-    """The real producers of two words for the host's own failure, a direct turn's accounting wait past its window and
-    an owner-Pause fence the send cannot read, end a tool's own model send through the interruption type, under the
-    task's own usage scope as the agent's body binds it (``model_wait.dispatch_control_reason`` reads the fence there).
-    The tool's journal row is the host's failure, never an interruption the feed would show as no error (Carbon on
+    """The real producer of a word for the host's own failure, an owner-Pause fence the send cannot read, ends a tool's
+    own model send through the interruption type, under the task's own usage scope as the agent's body binds it
+    (``model_wait.dispatch_control_reason`` reads the fence there). The tool's journal row is the host's failure, never an interruption the feed would show as no error (Carbon on
     #3211); the exception keeps its word for the loop's technical rails. A closed owner Pause stays an interruption."""
-    from ouroboros import config, owner_pause
+    from ouroboros import owner_pause
     from ouroboros.tool_call_log import logical_calls
     from tests._tool_call_log_shared import _Registry, _call, _rows
 
-    monkeypatch.setattr(config, "get_task_idle_timeout_sec", lambda: .08)
     if cause == "owner_pause_authority_unreadable":
         monkeypatch.setattr(owner_pause, "read_fence", lambda *_a, **_k: (_ for _ in ()).throw(OSError("fence unreadable")))
     elif cause == "owner_pause":
@@ -773,8 +760,7 @@ def test_a_tool_whose_own_send_meets_a_host_failure_journals_the_hosts_failure(r
         ua.execute_physical_attempt(request(root), lambda: pytest.fail("sent"))
 
     scope = ua.UsageScope(task_id="child", root_task_id="dominant", drive_root=root)
-    with owner(root, task={"_is_direct_chat": True}), ua.usage_scope(scope), (
-            held_lock(root) if cause == "accounting_wait_expired" else contextlib.nullcontext()):
+    with owner(root, task={"_is_direct_chat": True}), ua.usage_scope(scope):
         with pytest.raises(PhysicalDispatchInterrupted) as error:
             _call(_Registry(root, tool), root, name="web_search", args={"query": "q"})
     assert error.value.control_reason == cause
@@ -793,54 +779,6 @@ def test_async_unowned_maintenance_wait_is_bounded(root, short_acquisitions, mon
                 await ua.execute_physical_attempt_async(request(root), lambda: pytest.fail("sent"))
     asyncio.run(run())
     assert not rows(root)
-
-
-def test_interactive_expiry_rejoins_real_loop_no_call_terminal(root, short_acquisitions, monkeypatch):
-    import ouroboros.loop as loop
-    from ouroboros import config
-    from ouroboros.model_wait import propagate_model_control
-    from ouroboros.tools.registry import ToolRegistry
-    from tests.test_loop_transport_wait import _loop_kwargs
-
-    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
-    monkeypatch.setattr(config, "get_task_idle_timeout_sec", lambda: .06)
-    calls = []
-    def call(*args, **kwargs):
-        calls.append(1)
-        try:
-            ua.execute_physical_attempt(request(root), lambda: pytest.fail("sent"))
-        except Exception as exc:
-            propagate_model_control(exc)  # real call_llm_with_retry's typed boundary
-            raise
-    monkeypatch.setattr(loop, "call_llm_with_retry", call)
-    registry = ToolRegistry(repo_dir=root, drive_root=root)
-    kwargs = _loop_kwargs(root, registry, [])
-    ua.usage_projection(root, root_task_id="dominant")
-    with owner(root, task={"_is_direct_chat": True}) as events, held_lock(root):
-        text, usage, trace = loop.run_llm_loop(**kwargs)
-    assert calls == [1] and not rows(root)
-    assert usage["reason_code"] == "accounting_wait_expired"
-    assert usage["execution_status"] == "infra_failed"
-    assert "Accounting access" in text
-    waits = [item["data"] for item in list(events.queue)
-             if item.get("data", {}).get("checkpoint_kind") == "usage_lock_wait"]
-    assert [item["phase"] for item in waits] == ["entered", "ended"]
-    assert all(item["owner_visible"] for item in waits)
-    assert waits[-1]["elapsed_sec"] >= waits[0]["elapsed_sec"]
-    assert trace["forced_finalization"]["control_reason"] == "accounting_wait_expired"
-    # The terminal this producer records is a technical interruption the owner may Continue
-    # (``owner_continue.TECHNICAL_REASON_CODES``), never retried automatically.
-    from ouroboros.agent_task_pipeline import _durable_terminal_status
-    from ouroboros.outcomes import derive_loop_outcome
-    from ouroboros.owner_continue import continuation_eligibility
-
-    outcome = derive_loop_outcome(text, usage, trace)
-    status = _durable_terminal_status(SimpleNamespace(drive_root=root), {"id": "child"},
-                                      outcome["outcome_axes"]["execution"]["status"], existing={})
-    assert (status, outcome["reason_code"]) == ("failed", "accounting_wait_expired")
-    assert continuation_eligibility({"status": status, "reason_code": outcome["reason_code"],
-                                     "root_task_id": "r"}, "r") == {
-        "eligible": True, "cause": "accounting_wait_expired", "refusal": ""}
 
 
 def test_unreadable_named_identity_is_not_positive_contention(root, monkeypatch):

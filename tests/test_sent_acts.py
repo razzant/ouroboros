@@ -25,6 +25,7 @@ from ouroboros.tools.tool_context import ToolContext
 from ouroboros.utils import utc_now_iso
 from supervisor import queue, steering, workers
 from supervisor.events import EVENT_HANDLERS
+from supervisor.worker_chat_lane import admit_owner_turn  # the real door, taken before the host fixture closes the lane
 from tests._shared import write_queue_document
 from tests._swarm_host import host  # noqa: F401 -- the real queue, pool and admission of one supervisor
 
@@ -275,8 +276,9 @@ def test_a_finished_works_refusal_opens_exactly_one_turn_in_its_own_room(desk, m
     assert completion_request(opened, {"action": "finish", "silent": True})[1] == "", "it owes nobody words"
 
 
-@pytest.mark.parametrize("talk", ["my_human", "an_agents_note", "a_place", "a_wake", "another_room"])
+@pytest.mark.parametrize("talk", ["my_human", "returned", "an_agents_note", "a_place", "a_wake", "another_room"])
 def test_only_my_humans_live_turn_in_that_room_hears_it_instead_of_a_new_one(desk, talk):
+    """``returned``: a restart brought that turn back to its lane, and no carrier has taken it yet."""
     from ouroboros.task_carrier import LANE_CONVERSATION
 
     desk.work(TARGET)
@@ -286,12 +288,16 @@ def test_only_my_humans_live_turn_in_that_room_hears_it_instead_of_a_new_one(des
     desk.end(TELLER)
     desk.work("talking", chat=2 if talk == "another_room" else 1, metadata={
         "a_place": {"presence": {"binding_id": "example-place"}},
-        "a_wake": {"initiator": "consciousness", "work_kind": "consciousness"}}.get(talk, {"work_kind": "owner"}))
+        "a_wake": {"initiator": "consciousness", "work_kind": "consciousness"}}.get(talk, {
+            "work_kind": "owner", "origin_message_ref": {"chat_id": 1, "client_message_id": "owner-words"}}))
     desk.running["talking"].update(lane=LANE_CONVERSATION)
     if talk == "an_agents_note":  # what that turn says never reaches a chat outside the app
         desk.running["talking"]["task"]["admission_author"] = {"author": {"kind": "agent", "label": "example"}}
+    if talk == "returned":
+        desk.pending.append({**desk.running.pop("talking")["task"], "_is_direct_chat": True,
+                             "_execution_owner": {"kind": "direct", "lane": LANE_CONVERSATION}})
     desk.catch_up()
-    heard = talk == "my_human"
+    heard = talk in {"my_human", "returned"}
     assert (len(letters(desk.mail("talking"))), len(desk.turns)) == ((1, 0) if heard else (0, 1)) and desk.owed() == {}
 
 
@@ -357,8 +363,8 @@ def test_a_closed_gate_is_waited_for(desk, monkeypatch, closed):
     assert len(desk.turns) == 1 and desk.owed() == {}
 
 
-@pytest.mark.parametrize("case", ["own", "place", "stopped", "closed", "hidden"])
-def test_a_refusal_with_nobody_to_wake_stays_as_unread_mail(desk, case):
+@pytest.mark.parametrize("case", ["own", "place", "stopped", "closed", "hidden", "a_calls_helper"])
+def test_a_refusal_with_nobody_to_wake_stays_as_unread_mail(desk, monkeypatch, case):
     from ouroboros.task_custody import capture_unread_mail
 
     metadata = {"own": {"initiator": "consciousness", "work_kind": "consciousness"},
@@ -368,6 +374,10 @@ def test_a_refusal_with_nobody_to_wake_stays_as_unread_mail(desk, case):
         chat = create_project(desk.root, "shut-room", name="Shut Room")["chat_id"]
     desk.work(TARGET)
     desk.work(TELLER, chat=chat, metadata=metadata)
+    if case == "a_calls_helper":  # its own record names no call; its root's does
+        desk.work("call", metadata={**metadata, "execution_transport": "realtime"})
+        desk.end("call")
+        monkeypatch.setattr("ouroboros.work_reply.letter_readers", lambda _ctx, tid: [(tid, "call")])
     if case == "closed":
         bind_task_to_project(desk.root, TELLER, "shut-room", chat, origin={"absent": "system"})
     ctx = desk.teller(chat=chat, **({} if case == "place" else metadata))
@@ -396,6 +406,32 @@ def test_a_refused_admission_of_the_turn_is_never_asked_again(desk):
     for _ in range(3):
         desk.tick()
     assert len(asked) == 1 and len(letters(desk.mail(TELLER))) == 1 and desk.owed() == {}
+
+
+def test_a_gate_that_closes_under_the_turn_says_nothing_to_my_human_and_is_waited_for(desk, monkeypatch):
+    """The door saves my human's own words for after the update and says so. This turn has none of theirs: the real
+    door answers quietly, and the letter opens its turn once the gate is open again."""
+    from ouroboros import server_restart
+
+    desk.work(TARGET)
+    desk.work(TELLER, metadata={"work_kind": "owner"})
+    _tell_task(desk.teller(work_kind="owner"), TARGET, "Wait.")
+    desk.end(TARGET)
+    desk.end(TELLER)
+    opens, said = desk.ctx.handle_chat_direct, []
+    monkeypatch.setattr(workers, "send_with_budget", lambda *a, **k: said.append(a))
+
+    def closing(chat, text, image, **kwargs):  # the update takes the gate between the letter's look and the door's
+        monkeypatch.setitem(server_restart._AGENT_RESTART, "status", "ready")
+        return admit_owner_turn(chat, text, image, **kwargs)
+
+    desk.ctx.handle_chat_direct = closing
+    desk.catch_up()
+    assert (said, desk.pending, len(desk.owed()), letters(desk.mail(TELLER))) == ([], [], 1, [])
+    monkeypatch.delitem(server_restart._AGENT_RESTART, "status")
+    desk.ctx.handle_chat_direct = opens
+    desk.tick()
+    assert len(desk.turns) == 1 and desk.owed() == {}
 
 
 # --- 4. a busy store ----------------------------------------------------------------------------------------------
@@ -501,23 +537,26 @@ def test_a_queued_note_survives_a_restart_and_lands_once_with_its_sending_time(d
     assert f", sent {entry['sent_at']} UTC]\nHello." in messages[0]["content"]
 
 
-@pytest.mark.parametrize("proof", ["receipt", "mailbox"])
-def test_a_note_that_landed_before_the_restart_is_never_told_as_refused(desk, monkeypatch, proof):
+@pytest.mark.parametrize("receipt", [True, False], ids=["with_its_receipt", "before_its_receipt"])
+def test_a_note_that_landed_before_the_restart_is_neither_refused_nor_doubled(desk, monkeypatch, receipt):
+    """Its receipt settles it, though the work has ended since; without one it is sent again and its mailbox keeps one."""
     desk.work(TARGET)
     desk.work(TELLER)
     _tell_task(desk.teller(), TARGET, "Hello.")
     with monkeypatch.context() as crash:  # the process ends after the append: its row is still there
         crash.setattr(steering, "_drop_row", lambda *a: None)
-        if proof == "mailbox":
+        if not receipt:
             crash.setattr(steering, "_steer_receipt", lambda *a, **k: {})
         desk.catch_up()
-    if proof == "receipt":  # each proof stands without the other
-        monkeypatch.setattr(steering, "_held_relay", lambda *a: {})
-    assert len(desk.owed()) == 1
-    desk.end(TARGET)
+    assert len(desk.owed()) == 1 and len(desk.mail(TARGET)) == 1
+    if receipt:
+        desk.end(TARGET)
     restarted(desk)
     desk.tick()
-    assert desk.lane == [] and desk.owed() == {} and not letters(desk.mail(TELLER))
+    assert len(desk.lane) == (0 if receipt else 1)
+    desk.catch_up()
+    desk.tick()
+    assert desk.owed() == {} and not letters(desk.mail(TELLER)) and (receipt or len(desk.mail(TARGET)) == 1)
 
 
 def test_a_refusal_recorded_before_the_restart_becomes_its_letter_and_no_second_act(desk, monkeypatch):
@@ -559,7 +598,7 @@ def test_a_start_the_restart_cut_is_told_and_never_started(desk, claimed):
 @pytest.mark.parametrize("began", [False, True], ids=["never_claimed", "claimed"])
 def test_a_start_its_handler_gave_up_is_settled_as_soon_as_the_store_allows(desk, monkeypatch, began):
     """Unclaimed, its record proves that it never began, so nobody sleeps on it until the next restart; claimed, only a
-    restart may judge it."""
+    restart may judge it, and says nothing more to a sender that was told."""
     from ouroboros import promotion_intent
     from ouroboros.model_sleep import wake_reason
     from ouroboros.tools.control_task_results import _get_task_result
@@ -594,6 +633,8 @@ def test_a_start_its_handler_gave_up_is_settled_as_soon_as_the_store_allows(desk
     if began:
         assert f"started: its admission could not be confirmed: {why}. get_task_result(" in letter["text"], letter["text"]
         assert "elapsed time alone cannot prove this work was not started" in read and "queued since" not in read
+        assert reconcile_promotion_intents(desk.root, protected=set())["held"] == [tid] and desk.owed() == {}, (
+            "a later start holds it and tells nobody a second time")
         return
     assert f"did not start: {why}. Its whole assignment is kept" in letter["text"], letter["text"]
     assert f"Task {tid}: not_started." in read and '"objective": "Draw the east case."' in read
@@ -602,6 +643,24 @@ def test_a_start_its_handler_gave_up_is_settled_as_soon_as_the_store_allows(desk
     refused = _tell_task(ctx, tid, "Are you there?")
     assert refused.startswith(f"TELL_REJECTED: {tid}: target_not_started. Nothing was delivered."), "it never ran to finish"
     assert wake_reason(ctx, {"tasks": [tid]}, seen={letter["msg_id"]}), "a second wait on it ends at once"
+
+
+def test_a_start_refused_after_its_claim_is_settled_at_once_and_told_once(desk, monkeypatch):
+    """The supervisor could not read the record it had just claimed, so it refused the start and left the row as it was."""
+    from ouroboros.tools.control_task_results import _get_task_result
+    from supervisor import worker_promotion
+
+    desk.work(TELLER)
+    ctx = desk.teller()
+    _start_task(ctx, "Draw the east case.", title="East case")
+    tid = desk.lane[0]["task_id"]
+    monkeypatch.setattr(worker_promotion, "_promote_duplicate_reason", lambda *a, **k: "task_id_lookup_failed")
+    desk.catch_up()
+    [letter] = letters(desk.mail(TELLER))
+    assert "did not start: the task record could not be read" in letter["text"], letter["text"]
+    assert load_task_result(desk.root, tid)["promotion_admission"]["status"] == "not_started"
+    assert f"Task {tid}: not_started." in _get_task_result(ctx, tid)
+    assert reconcile_promotion_intents(desk.root, protected=set()) == {"not_started": [], "held": []} and desk.owed() == {}
 
 
 def test_after_a_panic_nothing_is_sent_again_and_no_turn_opens(desk, monkeypatch):
@@ -637,7 +696,8 @@ def test_the_first_tick_judges_only_the_last_processes_acts_and_no_bad_row_stops
             ctx, evt, TARGET, target_label="", status="needs_manual_target") and ("refused", ""))
         desk.catch_up()
     restarted(desk)
-    obligations.add(desk.root, obligations.SENT_NOTES, "unreadable", {"event": {"ts": before["ts"], "message": "?"}})
+    obligations.add(desk.root, obligations.SENT_NOTES, "unreadable", {"event": {
+        "type": "steer_task", "relay_id": "unreadable", "chat_id": "no number", "ts": before["ts"], "message": "?"}})
     desk.work("still-here")
     _tell_task(desk.teller(), "still-here", "After.")
     desk.tick()
@@ -825,21 +885,24 @@ def test_a_queued_act_is_a_work_this_owner_turn_may_reply_about(desk):
     assert "about_work" in completion_request(ctx, {"action": "finish", "answer": "x", "about_work": "never-sent"})[1]
 
 
-@pytest.mark.parametrize("act", ["note", "start", "start_the_boot_settled"])
+@pytest.mark.parametrize("act", ["note", "a_places_note", "start", "start_the_boot_settled", "start_an_older_boot_settled"])
 def test_an_act_in_a_wait_saved_before_letters_tells_its_refusal_once(desk, act):
-    """The version that saved the wait wrote no letter for it, so the resumed turn reads the recorded refusal itself."""
+    """The version that saved the wait wrote no letter for it, so the resumed turn reads the recorded refusal itself; a
+    place reads the foreign work it named by its id, though the old receipt names its title."""
     from ouroboros.owner_wait import continuation_state, restore_continuation_state
     from ouroboros.project_dialogue import append_chat_annotation
 
     desk.work(TELLER)
+    note = act.endswith("note")
     asked = desk.teller()
-    asked.unconfirmed_routing_acts = [{"action": "steer_task" if act == "note" else "promote_chat_to_task", "target": TARGET,
-                                       "client_message_id": "agent-steer:old" if act == "note" else "", "routing_token": "old"}]
+    asked.unconfirmed_routing_acts = [{"action": "steer_task" if note else "promote_chat_to_task", "target": TARGET,
+                                       "client_message_id": "agent-steer:old" if note else "", "routing_token": "old"}]
     state = json.loads(json.dumps(continuation_state(asked, [], {}, {}, 1, [], set())))
     state["confirmed_reply_works"] = []  # that version always wrote it
-    if act == "note":
+    if note:
         assert append_chat_annotation(desk.root, "agent-steer:old", source_chat_id=1, action="steer_task", target=TARGET,
-                                      status="needs_manual_target", reason="target_finished", routing_token="old")
+                                      target_label="Moths", status="needs_manual_target", reason="target_finished",
+                                      routing_token="old")
     elif act == "start":
         write_task_result(desk.root, TARGET, "failed", promotion_admission={
             "status": "rejected", "routing_token": "old", "reason": "worker_pool_unavailable"})
@@ -847,15 +910,22 @@ def test_an_act_in_a_wait_saved_before_letters_tells_its_refusal_once(desk, act)
         prepare_promotion_intent(desk.root, {"type": "promote_chat_to_task", "task_id": TARGET, "routing_token": "old",
                                              "objective": "Draw it.", "objective_author": {"task_id": TELLER}})
         assert reconcile_promotion_intents(desk.root, protected=set())["not_started"] == [TARGET]
-    resumed = desk.teller()
+        if act == "start_an_older_boot_settled":  # it gave the same verdict and wrote nobody
+            admission = {key: value for key, value in load_task_result(desk.root, TARGET)["promotion_admission"].items()
+                         if key != "letter"}
+            write_task_result(desk.root, TARGET, "failed", promotion_admission=admission)
+            obligations.remove(desk.root, obligations.SENT_NOTES, "old")
+    resumed = desk.teller(**({"presence": {"binding_id": "example-place"}} if act == "a_places_note" else {}))
     restore_continuation_state(SimpleNamespace(_ctx=resumed), state, [], {}, {}, set())
     shown, messages = boundary(desk, resumed)
     desk.tick()
     if act == "start_the_boot_settled":
         assert not shown and len(letters(desk.mail(TELLER))) == 1, "its letter alone tells it"
         return
-    reason = "needs_manual_target (target_finished)" if act == "note" else "rejected (worker_pool_unavailable)"
-    assert shown and f"→ {TARGET}: {reason}" in messages[0]["content"], messages
+    named, outcome = {"note": (f"Moths ({TARGET})", "needs_manual_target (target_finished)"),
+                      "a_places_note": (TARGET, "needs_manual_target (target_finished)"),
+                      "start": (TARGET, "rejected (worker_pool_unavailable)")}.get(act, (TARGET, "not_started"))
+    assert shown and f"→ {named}: {outcome}" in messages[0]["content"], messages
     assert boundary(desk, resumed, messages)[0] is False and not letters(desk.mail(TELLER))
 
 

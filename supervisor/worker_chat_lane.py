@@ -317,6 +317,7 @@ def handle_chat_direct(
             run_inline_turn(chat_id, text, image_data, task_constraint, task_metadata,
                             realtime_turn=realtime_turn, executor=EXECUTOR_INLINE_CALL, execution=execution)
             return
+        _pool().repo_writer_admission_closed()  # a held update gate is waited out here, never under the queue lock
         return admit_owner_turn(chat_id, text, image_data, task_constraint=task_constraint, task_metadata=task_metadata,
                                 admission_author=admission_author)
     finally:
@@ -490,8 +491,7 @@ def admit_owner_turn(
     try:
         with queue._queue_lock, _pool()._repo_writer_gate_lock:
             if report_ref:
-                # Unlike owner input, a program's note cannot use the owner's Restart deferral door.
-                if not owner_conversation_gate_open() or agent_restart_pending() or agent_restart_draining():
+                if wake_gate_refusal():  # unlike owner input, a program's note cannot use the owner's Restart deferral door
                     raise LateResultWaiting("conversation admission is temporarily closed")
                 try:
                     with acquisition_budget(0):
@@ -499,6 +499,8 @@ def admit_owner_turn(
                 except (StoreBusy, StoreMigrating) as exc:
                     raise LateResultWaiting("source admission proof is temporarily unavailable") from exc
                 deferred = False
+            elif (task_metadata or {}).get("act_refused") and wake_gate_refusal():
+                return None  # the program's own turn (``promotion_intent.ACT_REFUSED``): no notice about words nobody sent
             else:
                 gate = None
                 closed_quiz_intake = bool(quiz and queue.RETURNS_NAMED)

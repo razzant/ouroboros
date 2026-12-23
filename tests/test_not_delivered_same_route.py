@@ -593,17 +593,18 @@ def test_an_addressed_letter_never_asks_the_held_account_early(setup, monkeypatc
     assert text == "answered" and any("1 lost answer" in line for line in case.notes)
 
 
-def test_continuation_retry_respects_the_live_wait_bound_and_control(monkeypatch):
+def test_continuation_retry_respects_the_owner_deadline_and_control(monkeypatch):
     from types import SimpleNamespace
     from ouroboros.failure_classification import PrimaryContinuationRetry
     from ouroboros.model_wait import ModelWaitInterrupted
 
-    episode = loop_transport.TransportWaitEpisode(started_monotonic=time.monotonic(), wait_bound_sec=2.0)
+    episode = loop_transport.TransportWaitEpisode(started_monotonic=time.monotonic())
     control = []
     monkeypatch.setattr("ouroboros.model_wait.current_model_wait", lambda: SimpleNamespace(
         control_reason=lambda: "", pre_dispatch_pause=lambda: control[-1] if control else ""))
     retry = PrimaryContinuationRetry(episode, None, "main", (MODEL, False, ""))
-    assert not retry.sleep(4.0, None, None, lambda *_a, **_kw: pytest.fail("wait beyond the episode"))
+    near = time.time() + loop_transport.get_finalization_grace_sec() + 2.0
+    assert not retry.sleep(4.0, near, None, lambda *_a, **_kw: pytest.fail("wait beyond the owner deadline"))
 
     def wait(_delay, _deadline, *, wake_check):
         control.append("owner_pause")

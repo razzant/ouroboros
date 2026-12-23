@@ -159,12 +159,12 @@ def reconcile_promotion_intents(root: Any, *, protected: set[str], debt: str = "
     """At boot with prior workers proved gone: settle only proven unadmitted intent. ``debt``: an obligation set that
     gets, in the same transaction, a row for each ``not_started`` picker intent (its claim id, empty if prepared before).
     A start another work sent owes that work a letter, written with the verdict as well (``obligations.SENT_NOTES``).
-    ``given_up``: the id, token, reason and detail of the one start the running supervisor's handler has left; only a
-    record that still proves its admission never began settles it, with that cause."""
+    ``given_up``: the id, token, outcome, reason and detail of the one start the running supervisor's handler has left:
+    settled with that cause when it was refused, or its record still proves that its admission never began."""
     from ouroboros.task_results import list_task_results
 
     report = {"not_started": [], "held": []}
-    only, its_token, *cause = given_up or ("", "", "the program restarted before it was admitted")
+    only, its_token, outcome, *cause = given_up or ("", "", "", "the program restarted before it was admitted")
     for row in ([load_task_result(root, only, strict=True) or {}] if only else
                 list_task_results(root, statuses=["requested"], strict=True)):
         tid = str(row.get("task_id") or row.get("id") or "")
@@ -182,20 +182,21 @@ def reconcile_promotion_intents(root: Any, *, protected: set[str], debt: str = "
             if (current.get("status") != "requested" or actual.get("status") != "emitted"
                     or actual.get("routing_token") != token):
                 return None
-            unadmitted = (actual.get("phase") == "prepared" and bool(current.get("promotion_intent"))
+            unadmitted = ((actual.get("phase") == "prepared" or outcome == "refused") and bool(current.get("promotion_intent"))
                           and not any(current.get(key) for key in (
                               "admitted_dispatch", "admitted_dispatch_mark", "execution_owner", "started_at")))
-            if only and not unadmitted:
-                return None  # it may still land: only a boot, with every worker gone, may hold it
+            if only and not unadmitted:  # it may still land: only a boot, with every worker gone, may hold it
+                return {"promotion_admission": {**actual, "letter": True}} if letters else None
             status = "not_started" if unadmitted else "unconfirmed"
             text = ("This work was not started. Retry explicitly with start_task using the saved promotion_intent."
                     if unadmitted else "Admission may have started. This intent is held for reconciliation; no automatic retry.")
             return {"status": "failed" if unadmitted else "requested", "result": text,
                     "reason_code": "promotion_not_started" if unadmitted else "promotion_admission_unknown",
                     "promotion_admission": {**actual, "status": status, "retry_available": unadmitted,
-                                            "reconciled_at": utc_now_iso(), "detail": text}}
+                                            "reconciled_at": utc_now_iso(), "detail": text,
+                                            **({"letter": True} if letters else {})}}  # its sender hears it by that alone
 
-        def owe(txn, _current, document):
+        def owe(txn, current, document):
             admission = document.get("promotion_admission") or {}
             intent = document.get("promotion_intent") or {}
             picker = admission.get("claim_id") or (  # a picker intent prepared before claim ids (base 275a31a5)
@@ -204,7 +205,7 @@ def reconcile_promotion_intents(root: Any, *, protected: set[str], debt: str = "
                 and intent.get("source_ref"))
             if debt and admission.get("status") == "not_started" and picker:
                 txn.put_row(debt, tid, {"claim_id": str(admission.get("claim_id") or "")})
-            elif letter := letters.get(admission.get("status")):
+            elif (letter := letters.get(admission.get("status"))) and not (current.get("promotion_admission") or {}).get("letter"):
                 txn.put_row(SENT_NOTES, str(token), {"teller": start_sender(intent), "target": tid, "letter": letter})
             return document
 
