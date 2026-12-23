@@ -11,7 +11,7 @@
 import { fmt, tr } from './i18n.js';
 import { formatMsgTime } from './utils.js';
 import { fitText, fullText } from './text_fit.js';
-import { motionMs, reducedMotion } from './motion.js';
+import { play, reducedMotion, sheetTiming as timing } from './motion.js';
 import { projectReference } from './project_reference.js';
 import { fetchJson } from './api_client.js';
 import { RELAY_CARD_LINES } from './chat_reply_quote.js';
@@ -27,7 +27,6 @@ const LEDGE_INSET = 12; // one stack level: 12px narrower per side, 8px lower (s
 const LEDGE_DROP = 8;
 // Everything that moves here rides the one sheet curve, the emerging cards of a fanned stack included (owner question
 // 5, B: no overshoot anywhere).
-const SHEET_CURVE = 'cubic-bezier(0.32, 0.72, 0, 1)';  // --ease-sheet's own value, should the stylesheet not answer
 export const ARROW = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"'
     + ' stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 8h11"></path>'
     + '<path d="M9.5 4.5 13.5 8l-4 3.5"></path></svg>';
@@ -114,27 +113,6 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         if (active && el.contains?.(active) && active !== actOf(el)) return true;
         return selectionTouches(globalThis.document?.getSelection?.(), el) || (el.dataset?.raw === '1' && !el.__relayFoldedRaw);
     }
-
-    const timing = () => {
-        let ease = '';
-        try {
-            ease = globalThis.window.getComputedStyle(globalThis.window.document.documentElement).getPropertyValue('--ease-sheet').trim();
-        } catch { ease = ''; }
-        return { open: motionMs('--motion-open'), close: motionMs('--motion-close'), ease: ease || SHEET_CURVE };
-    };
-    // Position and opacity only. Reduced motion keeps a short fade of what fades and lets nothing travel; no engine
-    // plays nothing.
-    const play = (el, frames, duration, { delay = 0, easing = '', fill = 'backwards' } = {}) => {
-        if (!el || typeof el.animate !== 'function' || !duration) return null;
-        let keyframes = frames;
-        if (reducedMotion()) {
-            keyframes = frames.filter((frame) => 'opacity' in frame).map(({ opacity, offset }) => (offset == null ? { opacity } : { opacity, offset }));
-            duration = motionMs('--motion-fade');
-            delay = 0;
-            if (keyframes.length < 2 || !duration) return null;
-        }
-        try { return el.animate(keyframes, { duration, delay, easing: easing || timing().ease, fill }); } catch { return null; }
-    };
 
     /* ---- a note: the relay bubble dressed as a card ------------------------------------------------------------- */
     function noteOf(row, quoted, hasPanel, bubble) {
