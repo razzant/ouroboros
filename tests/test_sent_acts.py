@@ -276,6 +276,27 @@ def test_a_finished_works_refusal_opens_exactly_one_turn_in_its_own_room(desk, m
     assert completion_request(opened, {"action": "finish", "silent": True})[1] == "", "it owes nobody words"
 
 
+@pytest.mark.parametrize("listening", [False, True], ids=["nobody_talks", "my_human_talks"])
+def test_a_turn_a_letter_opened_opens_no_further_turn_by_its_own_refusal(desk, listening):
+    """What it sent was refused after it had ended: my human's live turn there hears it, else it stays as its unread mail."""
+    from ouroboros.task_carrier import LANE_CONVERSATION
+    from ouroboros.task_custody import capture_unread_mail
+
+    desk.work(TARGET)
+    desk.work(TELLER, metadata={"work_kind": "owner", "act_refused": "an earlier act"})
+    _tell_task(desk.teller(work_kind="owner", act_refused="an earlier act"), TARGET, "Once more.")
+    desk.end(TARGET)
+    desk.end(TELLER)
+    if listening:
+        desk.work("talking", metadata={"work_kind": "owner", "origin_message_ref": {"chat_id": 1, "client_message_id": "w"}})
+        desk.running["talking"].update(lane=LANE_CONVERSATION)
+    desk.catch_up()
+    desk.tick()
+    assert desk.turns == [] and desk.owed() == {}
+    assert len(letters(desk.mail("talking"))) == int(listening)
+    assert ("Once more." in json.dumps(capture_unread_mail(desk.root, TELLER) or {})) is not listening
+
+
 @pytest.mark.parametrize("talk", ["my_human", "returned", "an_agents_note", "a_place", "a_wake", "another_room"])
 def test_only_my_humans_live_turn_in_that_room_hears_it_instead_of_a_new_one(desk, talk):
     """``returned``: a restart brought that turn back to its lane, and no carrier has taken it yet."""

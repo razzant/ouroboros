@@ -596,13 +596,15 @@ def _my_humans(work: Dict[str, Any]) -> bool:
 
 def _senders_room(root: Any, teller: str, logical: str) -> Optional[Dict[str, Any]]:
     """Where an ended work of my human's is answered now: its room (chat, project) and, when its root's turn answered a
-    Telegram chat, that address without its anchor. ``{}`` while its end or a hold over it is not settled. None when it
-    was stopped or failed, was not my human's (``_my_humans``), or its room is closed, deleted or hidden."""
+    Telegram chat, that address without its anchor; ``again``: a letter opened that turn, so its own refusal opens no
+    further one. ``{}`` while its end or a hold over it is not settled. None when it was stopped or failed, was not my
+    human's (``_my_humans``), or its room is closed, deleted or hidden."""
     from ouroboros.chat_references import reply_transport_from_metadata
     from ouroboros.dialogue_store import OWNER_ROOMS
     from ouroboros.extension_late_result import letter_source_state
     from ouroboros.project_admission import reserved_project_for_chat
     from ouroboros.projects_registry import PROJECT_ACTIVE, RoomResolver
+    from ouroboros.promotion_intent import ACT_REFUSED
     from ouroboros.task_results import load_task_result
     from ouroboros.task_status import SETTLED_STATUSES
 
@@ -617,8 +619,9 @@ def _senders_room(root: Any, teller: str, logical: str) -> Optional[Dict[str, An
     if (type(chat) is not int or not OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1]
             or project and (project.get("lifecycle") != PROJECT_ACTIVE or "closed" in project)):
         return None
-    return {"chat": chat, "project_id": str(project.get("id") or ""),
-            "address": reply_transport_from_metadata(root, head.get("metadata") or {}, anchor=False)}
+    metadata = head.get("metadata") or {}
+    return {"chat": chat, "project_id": str(project.get("id") or ""), "again": bool(metadata.get(ACT_REFUSED)),
+            "address": reply_transport_from_metadata(root, metadata, anchor=False)}
 
 
 def _live_turns(ctx: Any, room: Dict[str, Any]) -> list:
@@ -663,7 +666,7 @@ def _hand_over(ctx: Any, token: str, debt: Dict[str, Any]) -> bool:
         for tid in _live_turns(ctx, room) if room else ():
             if (heard := mail_letter(ctx, tid, tid, letter, states=("reading",), **facts)) != "not_reading":
                 return heard == "taken"
-        if room is None:
+        if room is None or room["again"]:
             return write_task_message(root, letter, teller, **facts)
     if wake_gate_refusal():
         return False  # asked first, so nobody reads a refusal of a message they never sent
