@@ -92,85 +92,94 @@ def _call_name(func):
     return ""
 
 
-def _runtime_trees():
-    """Read current runtime source; callers own the trees, with no global cache."""
-    files = [REPO / "server.py"]
-    files += list((REPO / "ouroboros").rglob("*.py"))
-    files += list((REPO / "supervisor").rglob("*.py"))
-    trees = {}
+def _sources():
+    """Each readable runtime source with its tree, for a caller that keeps what it reads and not the tree."""
+    for path in (REPO / "server.py", *(REPO / "ouroboros").rglob("*.py"), *(REPO / "supervisor").rglob("*.py")):
+        try:
+            tree = parse(path.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError):
+            continue
+        yield path, tree
+
+
+def _handed_to(call):
+    """Whom a call hands its arguments: the supervisor (``event``), a worker (``command``) or nobody read here."""
+    if _call_name(call.func) in _WRAPPER_FUNCS:
+        return "event"
+    if not isinstance(call.func, ast.Attribute):
+        return ""
+    attr, receiver = call.func.attr, _receiver_name(call.func).lower()
+    if receiver.endswith("in_q"):  # a worker's input queue: commands only
+        return "command" if attr in ("put", "put_nowait") else ""
+    # Receiver-AGNOSTIC (the narrow name hints missed a real registered emitter, `q.put_nowait` in delegate_progress):
+    # any `.put`/`.put_nowait` whose argument is a dict with a literal string `type` is scanned. A non-supervisor
+    # queue that happens to match falls to the reasoned allowlist.
+    return "event" if attr in ("put", "put_nowait") or attr == "append" and "pending_events" in receiver else ""
+
+
+def _read(files):
+    """The constants, returned dict literals and queue calls of ``files``: what one file names, another may resolve.
+
+    Each tree goes as soon as it is read. Held together the runtime's trees take 1.3 GB, and the Linux post-merge pass
+    kept meeting its memory limit on them (#6040).
+    """
+    constants, returned, calls = {}, [], []
     collecting = gc.isenabled()
     gc.disable()  # AST nodes are acyclic; avoid a full heap walk between files.
     try:
-        for path in files:
-            try:
-                trees[path] = parse(path.read_text(encoding="utf-8"))
-            except (OSError, SyntaxError):
-                continue
+        for path, tree in files:
+            for name, value in _string_constants([tree]).items():
+                constants.setdefault(name, value)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    returned += [(node.name, inner.value) for inner in ast.walk(node)
+                                 if isinstance(inner, ast.Return) and isinstance(inner.value, ast.Dict)]
+                elif isinstance(node, ast.Call) and (reader := _handed_to(node)):
+                    site = f"{path.relative_to(REPO).as_posix()}:{node.lineno}"  # one spelling on every OS
+                    calls.append((reader, site, node.args))
     finally:
         if collecting:
             gc.enable()
-    return trees
+    return constants, returned, calls
 
 
-def _builder_returns(trees, constants):
+def _builder_returns(returned, constants):
     """Function name -> event types of the dict literals it returns: one hop, by name, and not a dataflow
     analyser. A dict assigned to a local and put later stays out of its reach, as it does for the literal scan."""
     builders = {}
-    for tree in trees.values():
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                for inner in ast.walk(node):
-                    if isinstance(inner, ast.Return):
-                        event_type = _dict_type(inner.value, constants)
-                        if event_type:
-                            builders.setdefault(node.name, set()).add(event_type)
+    for name, literal in returned:
+        event_type = _dict_type(literal, constants)
+        if event_type:
+            builders.setdefault(name, set()).add(event_type)
     return builders
 
 
-def _emitted_types(trees=None, constants=None, *, commands=False):
-    """Supervisor events, or with ``commands`` the supervisor->worker input commands.
+def _handed(read, reader, constants=None):
+    """Type -> the sites that hand it to ``reader``, by the constants read with them unless a caller names others."""
+    known, returned, calls = read
+    constants = known if constants is None else constants
+    builders = _builder_returns(returned, constants)
+    handed = {}
+    for whose, site, args in calls:
+        if whose != reader:
+            continue
+        for arg in args:
+            built = builders.get(_call_name(arg.func), ()) if isinstance(arg, ast.Call) else ()
+            for event_type in {_dict_type(arg, constants), *built} - {None}:
+                handed.setdefault(event_type, []).append(site)
+    return MappingProxyType({kind: tuple(sites) for kind, sites in handed.items()})
+
+
+def _emitted_types(trees=None, constants=None):
+    """Supervisor events of the runtime, or of the ``trees`` given.
 
     A put into a worker's ``in_q`` is answered by ``worker_main``, never by a
     supervisor handler: it is neither an event nor an allowlist excuse.
     """
-    trees = _runtime_trees() if trees is None else trees
-    constants = _string_constants(trees.values()) if constants is None else constants
-    emitted = {}
-    builders = _builder_returns(trees, constants)
-    for path, tree in trees.items():
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            candidates = []
-            if isinstance(node.func, ast.Attribute):
-                attr = node.func.attr
-                receiver = _receiver_name(node.func).lower()
-                if receiver.endswith("in_q"):  # a worker's input queue: commands only
-                    candidates = node.args if commands and attr in ("put", "put_nowait") else []
-                elif commands:
-                    candidates = []
-                elif attr == "append" and "pending_events" in receiver:
-                    candidates = node.args
-                elif attr in ("put", "put_nowait"):
-                    # Receiver-AGNOSTIC (the narrow name hints missed a real
-                    # registered emitter, `q.put_nowait` in delegate_progress):
-                    # any `.put`/`.put_nowait` whose argument is a dict with a
-                    # literal string `type` is scanned. A non-supervisor queue
-                    # that happens to match falls to the reasoned allowlist.
-                    candidates = node.args
-            if not commands and _call_name(node.func) in _WRAPPER_FUNCS:
-                candidates = node.args
-            for arg in candidates:
-                built = builders.get(_call_name(arg.func), ()) if isinstance(arg, ast.Call) else ()
-                for event_type in {_dict_type(arg, constants), *built} - {None}:
-                    emitted.setdefault(event_type, []).append(  # one spelling on every OS
-                        f"{path.relative_to(REPO).as_posix()}:{node.lineno}"
-                    )
-    return MappingProxyType({kind: tuple(sites) for kind, sites in emitted.items()})
+    return _handed(_read(_sources() if trees is None else trees.items()), "event", constants)
 
 
-def _registered_types(trees=None):
-    trees = _runtime_trees() if trees is None else trees
+def _registered_types():
     registered = set()
     for name in (
         "supervisor/events.py",
@@ -178,8 +187,7 @@ def _registered_types(trees=None):
         "supervisor/events_chat_delivery.py",
         "supervisor/telemetry_events.py",
     ):
-        tree = trees[REPO / name]
-        for node in ast.walk(tree):
+        for node in ast.walk(parse((REPO / name).read_text(encoding="utf-8"))):
             if not isinstance(node, ast.Assign):
                 continue
             if not any(
@@ -205,13 +213,8 @@ class EventIndex(NamedTuple):
 @pytest.fixture(scope="session")
 def event_index():
     """Read this candidate once; share only immutable facts, never mutable ASTs."""
-    trees = _runtime_trees()
-    constants = _string_constants(trees.values())
-    return EventIndex(
-        _emitted_types(trees, constants),
-        _emitted_types(trees, constants, commands=True),
-        _registered_types(trees),
-    )
+    read = _read(_sources())
+    return EventIndex(_handed(read, "event"), _handed(read, "command"), _registered_types())
 
 
 def test_every_emitted_literal_type_has_a_handler(event_index):
