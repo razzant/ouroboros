@@ -20,14 +20,14 @@ from ouroboros.presence_runner import presence_chat_id
 from ouroboros.task_custody import capture_unread_mail
 from ouroboros.task_results import write_task_result
 from ouroboros.tool_call_log import new_invocation, persist_dispatch_source
-from supervisor import workers
+from supervisor import steering, workers
 from tests._host_service_shared import _seed_token
 from tests._swarm_host import host as host
 from tests.test_sent_acts import AGAIN, TELLER, a_places_turn, hang_up, letters, phoned, published, restarted
 from tests.test_sent_acts import desk as desk
 
 OWNERS = {"work_kind": "owner"}
-UNSENT = ('Message from example-teller to slack D1, sent <time> UTC, was not delivered: bridge reported "channel_not_found" '
+UNSENT = ('Message from example-teller to slack D1, queued <time> UTC, was not delivered: bridge reported "channel_not_found" '
           'at <time> UTC. It said: "The report is ready."')
 REACTION = {"kind": "operation", "method": "setMessageReaction", "error": "REACTION_INVALID", "answered": True, "reaction": {
     "schema_version": 1, "operation": "set", "new": [{"type": "emoji", "value": "👍"}],
@@ -49,7 +49,7 @@ def door(desk):
             "account_id": "acme", "conversation_id": "D1", "thread_id": "", "text": "The report is ready.", "format": "mrkdwn",
             "message": {"error": "channel_not_found", "answered": True}, "origin": {"kind": "tool", "task_id": TELLER}, **changes})
 
-    return SimpleNamespace(called=called, report=report)
+    return SimpleNamespace(called=called, report=report, recorder=client.app.state.host_service_context.presence_deliveries)
 
 
 def untimed(text):
@@ -95,9 +95,9 @@ def test_the_turn_that_sent_it_reads_one_letter(desk, door, monkeypatch, sender)
 
 
 @pytest.mark.parametrize("state, letter", [
-    ("failed", 'Message from "Coordinator" (example-teller) to slack D1, sent <time> UTC, was not delivered: bridge reported '
+    ("failed", 'Message from "Coordinator" (example-teller) to slack D1, queued <time> UTC, was not delivered: bridge reported '
                '"channel_not_found" at <time> UTC. It said: "The report is ready."'),
-    ("uncertain", 'The program cannot tell whether the message from "Coordinator" (example-teller) to slack D1, sent <time> UTC, '
+    ("uncertain", 'The program cannot tell whether the message from "Coordinator" (example-teller) to slack D1, queued <time> UTC, '
                   'arrived: bridge reported "channel_not_found" at <time> UTC. Read that conversation before repeating it. '
                   'It said: "The report is ready."')])
 def test_an_ended_work_of_my_humans_opens_one_turn_in_its_room(desk, door, state, letter):
@@ -112,7 +112,7 @@ def test_an_ended_work_of_my_humans_opens_one_turn_in_its_room(desk, door, state
     assert desk.owed() == {} and not letters(desk.mail(TELLER)) and len(history(desk)) == 1
 
 
-@pytest.mark.parametrize("state, cause", [("failed", "Not delivered: channel_not_found"),
+@pytest.mark.parametrize("state, cause", [("failed", "Not delivered (channel_not_found)"),
                                           ("uncertain", "Not confirmed: the message may not have arrived")])
 @pytest.mark.parametrize("who", ["the_turn", "its_helper", "a_call", "the_turn_before_a_restart"])
 def test_my_human_hears_once_whom_a_places_ended_turn_did_not_reach(desk, door, monkeypatch, who, state, cause):
@@ -149,34 +149,76 @@ def test_my_human_hears_once_whom_a_places_ended_turn_did_not_reach(desk, door, 
     assert "channel_not_found" in json.dumps(capture_unread_mail(desk.root, sender)["rows"])
 
 
-@pytest.mark.parametrize("sender", ["a_place", "my_human"])
-def test_another_conversation_is_named_to_my_human_and_by_its_ids_to_a_place(desk, door, monkeypatch, sender):
-    """A place's turn talks to people outside: its letter names no conversation it did not name itself. Two calls of the
-    skill leave the time of the send unknown, so the letter gives none. The provider's words are one quoted, short line."""
+@pytest.mark.parametrize("sender", ["a_place", "its_running_helper", "my_human"])
+def test_the_letter_names_a_conversation_by_its_ids_and_mains_row_by_its_name(desk, door, monkeypatch, sender):
+    """A place's turn talks to people outside, and the saved row of its running helper does not say it is a place's. The
+    names are other people's words. Two calls of the skill leave it unknown when this one was queued."""
     from ouroboros import places
 
-    events = published(desk, monkeypatch)
-    if sender == "a_place":
-        a_places_turn(desk)
-    else:
+    events, teller = published(desk, monkeypatch), "helper" if sender == "its_running_helper" else TELLER
+    if sender == "my_human":
         places.connect_place(desk.root, connector="bridge", provider="slack", account_id="acme", label="Slack")
         desk.work(TELLER, metadata=OWNERS)
+    else:
+        _ctx, place = a_places_turn(desk)
+    if sender == "its_running_helper":
+        write_task_result(desk.root, teller, "running", chat_id=place, parent_task_id=TELLER, root_task_id=TELLER,
+                          delegation_role="subagent")
+        desk.running[teller] = {"task": {"id": teller, "root_task_id": TELLER, "chat_id": place}, "attempt": 1}
     route = {"provider": "slack", "account_id": "acme", "conversation_id": "D2", "thread_id": ""}
     dialogue_store.append(desk.root, "chat", {
         "ts": "2031-05-04T10:00:00Z", "chat_id": presence_chat_id("slack:acme:D2:0"), "direction": "in", "text": "Hello.",
-        "transport": {**route, "conversation": {"title": "Board\nroom"}}})
-    door.called()
+        "transport": {**route, "conversation": {"title": "Board\u202e\nroom"}}})
+    door.called(teller)
+    door.called(teller)
+    if teller == TELLER:
+        desk.end(TELLER)
+    text = "The report is ready for you, and it is long enough\nthat my human needs only the beginning of it."
+    door.report(conversation_id="D2", text=text, message={"answered": True, "error": 'Bad Request:\n"' + "x" * 300},
+                origin={"kind": "tool", "task_id": teller})
+    settle(desk)
+    letter = desk.turns[0][1].split("\n", 1)[1] if sender == "my_human" else letters(desk.mail(teller))[0]["text"]
+    assert untimed(letter) == (
+        f'Message from {teller} to slack D2 was not delivered: bridge reported "Bad Request: \\"{"x" * 186}" at <time> UTC. '
+        'It said: "The report is ready for you, and it is long enough\\nthat my human needs only the beginning of it."')
+    row = ('Slack · Board room: "The report is ready for you, and it is long enough that my…" · Not delivered (Bad Request: "'
+           + "x" * 186 + ")")
+    assert [text for _chat, text, _to in shown(events)] == ([row] if sender == "a_place" else [])
+
+
+@pytest.mark.parametrize("report, ending, row", [
+    ({"thread_id": "17.2", "message": {"answered": True, "error": "file_too_large", "kind": "document",
+                                       "file_name": "contract.pdf", "confirmed_parts": 2}},
+     'to slack D1, thread 17.2, queued <time> UTC, was not delivered: bridge reported "file_too_large" at <time> UTC. It said: '
+     '"The report is ready." Its recorded facts: "confirmed_parts 2; file_name contract.pdf; kind document"',
+     'Slack · D1 · thread 17.2: "The report is ready." · Not delivered (file_too_large)'),
+    ({"text": "", "message": {"answered": True}},
+     "to slack D1, queued <time> UTC, was not delivered: bridge reported no cause at <time> UTC. It had no words.",
+     "Slack · Example person · Not delivered")])
+def test_the_letter_ends_with_what_else_was_recorded_and_says_nothing_where_nothing_was(desk, door, monkeypatch, report, ending, row):
+    events = published(desk, monkeypatch)
+    a_places_turn(desk)
     door.called()
     desk.end(TELLER)
-    long = "The report is ready for you, and it is long enough\nthat my human needs only the beginning of it."
-    door.report(conversation_id="D2", text=long, message={"answered": True, "error": 'Bad Request:\n"' + "x" * 300})
+    door.report(**report)
     settle(desk)
-    whom = "slack D2" if sender == "a_place" else '"Slack · Board room" (slack D2)'
-    letter = desk.turns[0][1].split("\n", 1)[1] if sender == "my_human" else letters(desk.mail(TELLER))[0]["text"]
-    assert untimed(letter) == (f'Message from example-teller to {whom} was not delivered: bridge reported "Bad Request: \\"{"x" * 186}" '
-                               f'at <time> UTC. It said: "{long}"')
-    row = 'Slack · Board room: "The report is ready for you, and it is long enough that my…" · Not delivered: Bad Request: "'
-    assert [text for _chat, text, _to in shown(events)] == ([row + "x" * 186] if sender == "a_place" else [])
+    assert untimed(letters(desk.mail(TELLER))[0]["text"]) == f"Message from example-teller {ending}"
+    assert [text for _chat, text, _to in shown(events)] == [row]
+
+
+def test_work_a_places_helper_started_is_named_by_the_conversation_its_message_was_for(desk, door, monkeypatch):
+    """Its own record names no person: only whose authority it acts by."""
+    from ouroboros.dialogue_provenance import presence_binding_authority_metadata
+
+    events = published(desk, monkeypatch)
+    ctx, place = a_places_turn(desk)
+    write_task_result(desk.root, "own-root", "completed", chat_id=place, root_task_id="own-root", delegation_role="root",
+                      metadata=presence_binding_authority_metadata(ctx.task_metadata), result="done",
+                      terminal_origin="model_final", outcome_axes={"execution": {"status": "ok"}})
+    door.called("own-root")
+    door.report(origin={"kind": "tool", "task_id": "own-root"})
+    settle(desk)
+    assert shown(events) == [(1, 'Slack · D1: "The report is ready." · Not delivered (channel_not_found)', {})]
 
 
 def test_in_a_group_the_row_names_the_chat_and_not_who_opened_the_turn(desk, door, monkeypatch):
@@ -187,7 +229,7 @@ def test_in_a_group_the_row_names_the_chat_and_not_who_opened_the_turn(desk, doo
     desk.end(TELLER)
     door.report()
     settle(desk)
-    assert shown(events) == [(1, 'Slack · Moth club · group: "The report is ready." · Not delivered: channel_not_found', {})]
+    assert shown(events) == [(1, 'Slack · Moth club · group: "The report is ready." · Not delivered (channel_not_found)', {})]
 
 
 def test_a_turn_a_letter_opened_tells_its_room_and_opens_no_further_turn(desk, door, monkeypatch):
@@ -197,7 +239,7 @@ def test_a_turn_a_letter_opened_tells_its_room_and_opens_no_further_turn(desk, d
     desk.end(TELLER)
     door.report()
     settle(desk)
-    assert shown(events) == [(1, 'Place slack D1: "The report is ready." · Not delivered: channel_not_found', {})]
+    assert shown(events) == [(1, 'Place slack D1: "The report is ready." · Not delivered (channel_not_found)', {})]
     assert desk.turns == [] and desk.owed() == {} and len(letters(desk.mail(TELLER))) == 1
 
 
@@ -234,13 +276,32 @@ def test_around_a_panic_nobody_is_woken_and_the_letter_is_kept(desk, door, monke
     assert desk.turns == [] and shown(events) == [] and desk.owed() == {} and len(letters(desk.mail(TELLER))) == 1
 
 
+@pytest.mark.parametrize("first", ["the_repeated_report", "the_scan"])
+@pytest.mark.parametrize("sender", ["my_humans", "a_places"])
+def test_the_last_processs_letter_stays_mail_after_a_panic_whichever_the_supervisor_sees_first(
+        desk, door, monkeypatch, sender, first):
+    """It was saved before the Panic, so it does not say it is quiet: the scan of the last process's rows asks."""
+    events = published(desk, monkeypatch)
+    desk.work(TELLER, metadata=OWNERS) if sender == "my_humans" else a_places_turn(desk)
+    door.called()
+    desk.end(TELLER)
+    door.report()
+    restarted(desk)
+    monkeypatch.setattr(installation_stop, "held_input", lambda _root: {"received": "example"})
+    assert door.report().json()["duplicate"] is True and len(desk.lane) == 1
+    if first == "the_scan":
+        desk.tick()
+    settle(desk)
+    assert desk.turns == [] and shown(events) == [] and desk.owed() == {} and len(letters(desk.mail(TELLER))) == 1
+
+
 # --- when nothing is owed -----------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("case", ["no_mark", "told_by_the_tool", "automatic", "no_sender", "delivered", "accepted",
-                                  "never_called", "another_skill_called", "another_work_called"])
-def test_only_a_bad_end_after_the_answer_of_this_works_own_call_comes_back(desk, door, case):
-    """The history row is written as before in each."""
+@pytest.mark.parametrize("case", ["no_mark", "told_by_the_tool", "a_word", "a_number", "nothing", "automatic", "no_sender",
+                                  "delivered", "accepted", "never_called", "another_skill_called", "another_work_called"])
+def test_only_a_bad_end_after_the_answer_of_this_works_own_call_comes_back(desk, door, caplog, case):
+    """The history row is written as before in each. A mark no call stands behind leaves one line in the log."""
     desk.work(TELLER)
     desk.work("another-work")
     called = {"never_called": None, "another_skill_called": {"skill": "another"}, "another_work_called": {"tid": "another-work"}}
@@ -248,10 +309,13 @@ def test_only_a_bad_end_after_the_answer_of_this_works_own_call_comes_back(desk,
         door.called(**facts)
     answer = door.report(**{
         "no_mark": {"message": {"error": "channel_not_found"}}, "told_by_the_tool": {"message": {"answered": False}},
+        "a_word": {"message": {"answered": "yes"}}, "a_number": {"message": {"answered": 1}}, "nothing": {"message": {"answered": None}},
         "automatic": {"origin": {"kind": "automatic", "task_id": TELLER}}, "no_sender": {"origin": {"kind": "tool"}},
         "delivered": {"state": "delivered"}, "accepted": {"state": "accepted"}}.get(case, {}))
     assert answer.json()["duplicate"] is False and [row["type"] for row in history(desk)] == ["presence_delivery"]
     assert desk.lane == [] and desk.owed() == {}
+    assert [record.name for record in caplog.records if "is on record" in record.getMessage()] == (
+        ["ouroboros.presence_delivery"] if "called" in case else [])
 
 
 def test_records_that_cannot_be_read_now_are_asked_again_and_a_broken_one_is_passed_over(desk, door):
@@ -287,6 +351,47 @@ def test_a_repeated_report_is_told_again_only_while_its_letter_waits(desk, door,
     assert (len(desk.turns), len(shown(events))) == ((1, 0) if sender == "my_humans" else (0, 1)) and desk.owed() == {}
 
 
+def test_a_repeated_report_is_not_proved_again(desk, door):
+    desk.work(TELLER, metadata=OWNERS)
+    door.called()
+    desk.end(TELLER)
+    door.report()
+    records = call_manifest_directory(desk.root, TELLER)
+    records.rename(records.with_name("aside"))
+    records.write_text("", encoding="utf-8")  # it stands there, and nobody can list it
+    assert door.report().json()["duplicate"] is True and len(desk.lane) == 2
+    settle(desk)
+    assert len(desk.turns) == 1 and desk.owed() == {}
+
+
+def test_the_last_processs_letter_is_told_once_though_a_report_comes_early_and_its_row_leaves_late(desk, door, monkeypatch):
+    monkeypatch.setattr(custody_owed, "_FACTS", {})
+    events = published(desk, monkeypatch)
+    a_places_turn(desk)
+    door.called()
+    desk.end(TELLER)
+    door.report()
+    restarted(desk)
+    door.report()
+    with monkeypatch.context() as busy:
+        failing(busy, obligations, "remove", store.StoreBusy("another writer", reason="contention"))
+        settle(desk)
+    assert len(desk.owed()) == 1 and custody_owed.drain() == 0
+    settle(desk)
+    assert len(shown(events)) == 1 and desk.owed() == {} and len(letters(desk.mail(TELLER))) == 1
+
+
+def test_a_clock_set_back_after_the_start_delays_no_letter(desk, door, monkeypatch):
+    """How old a row is matters only until the last process's rows are read."""
+    desk.work(TELLER)
+    door.called()
+    desk.tick()
+    monkeypatch.setattr(steering, "_BORN", "2999-01-01T00:00:00+00:00")
+    door.report()
+    settle(desk)
+    assert len(letters(desk.mail(TELLER))) == 1 and desk.owed() == {}
+
+
 def test_a_letter_already_told_is_not_told_again_while_its_row_is_still_leaving(desk, door, monkeypatch):
     monkeypatch.setattr(custody_owed, "_FACTS", {})
     desk.work(TELLER, metadata=OWNERS)
@@ -303,12 +408,15 @@ def test_a_letter_already_told_is_not_told_again_while_its_row_is_still_leaving(
 
 
 def test_a_hand_off_to_the_supervisor_that_fails_waits_for_the_next_report(desk, door, monkeypatch):
+    """And holds up no other receipt meanwhile."""
     desk.work(TELLER)
     door.called()
+    held = []
     with monkeypatch.context() as lost:
-        lost.setattr(workers, "get_event_q", lambda **_k: SimpleNamespace(put=lambda _event: 1 / 0))
+        lost.setattr(workers, "get_event_q", lambda **_k: SimpleNamespace(
+            put=lambda _event: held.append(door.recorder._lock.locked()) or 1 / 0))
         assert door.report().status_code == 503
-    assert len(history(desk)) == 1 and desk.lane == []
+    assert len(history(desk)) == 1 and desk.lane == [] and held == [False]
     assert door.report().json()["duplicate"] is True
     settle(desk)
     assert len(letters(desk.mail(TELLER))) == 1 and desk.owed() == {}
@@ -345,6 +453,6 @@ def test_mains_row_is_owed_until_it_is_written_also_past_a_restart(desk, door, m
     assert shown(events) == [] and len(desk.owed()) == 1
     restarted(desk)
     settle(desk)
-    said = 'Slack · Example person: "The report is ready." · Not delivered: channel_not_found'
+    said = 'Slack · Example person: "The report is ready." · Not delivered (channel_not_found)'
     assert shown(events) == [(1, said, {})] and history(desk)[-1]["text"] == said
     assert desk.owed() == {} and len(letters(desk.mail(TELLER))) == 1
