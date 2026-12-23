@@ -462,7 +462,7 @@ def _count_forms(snapshot, level):
             add("retold" if entry.get("standing") or form == "lead" else "emergency", "room records", 1 if form == "address" else
                 _kept(snapshot, ("label lines", "F4", id(entry)), lambda: len(mv._page_label(entry).splitlines())), 1)
     for step, entries, aggregate_step, label in (
-            ("F5", standing_story(snapshot)[-1], "F5a", "story"),
+            ("F5", [e for e in snapshot.story if not e.get("told_by")], "F5a", "story"),
             ("F8", room.get("notes", ()), "F8a", "notes")):
         aggregated = [e for e in entries if e["id"] in gone.get(step, ())] if gone.get(aggregate_step) else []
         grouped_ids = {e["id"] for e in aggregated}
