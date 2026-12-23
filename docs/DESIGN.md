@@ -2338,7 +2338,7 @@ The closed front card speaks for the stack: the time range (a shared day said on
 N more rooms` when several rooms wrote, and the capsule `N notes` with the time as one
 right-hand unit that wraps whole. Pressing the capsule or the face fans the stack
 downward into a column in time order; in a Project, `Show less` on the first card folds it. In Main the
-column has one quiet head (`N notes` or `N updates`, the time range and shared caret): the head or an unclaimed
+column has one quiet head (`N notes`, the time range and shared caret): the head or an unclaimed
 Escape folds it. A plain press outside folds it after the target acts (one gesture with a group it opens), holding its navigation's landing or the row pressed; one that leaves Main folds it where it lies, as Escape
 does for a group the keyboard left out of sight. A quote's or a row
 link's jump folds nothing until the next plain press: its row lands in sight, in a group or past one. A drawn open
@@ -2356,17 +2356,7 @@ ledges settle under the front card, while in Main every row in sight glides on o
 (reversals and pictures on their way included, held while pressed): tucking cards slide under the front card as pictures riding the feed's scroll, fading on arrival, and the closed
 card's picture rides under the opening one, so no gap opens between rows; a new note slides 24 px in from the side its room
 lies on (Main from the left, a Project arriving in Main from the right); reduced motion
-fades and lets nothing travel. In Main, clean completed background work cards (external
-place turns, own-clock wake-ups, and scheduled runs with no material warnings or
-review flags — even when that run posted its own unstacked message bubble to Main;
-detail-only `Details` warnings stay in the card without holding folding, and
-convertible Main root cards never fold) join the same chronological stack beside relay
-notes (`chat_relay_deck.js`): a stack with background cards reads `N updates` (or `N+ updates`
-when the topmost stack touches the loaded history edge; relay-only stacks stay `N notes`),
-keeps the blue `Your words in N earlier notes` mark on the closed front card whenever a
-tucked note holds owner words, preserves open Details/Reviews/focus without auto-tucking,
-and keeps open cards as containers whose own controls act (`Details`, `Reviews N`, row menu).
-The capsules are real buttons with the touch hit area, the
+fades and lets nothing travel. The capsules are real buttons with the touch hit area, the
 face is not a second tab stop, focus follows the stack's one control only when it had it,
 the ledges are hidden from assistive technology, and a column fanned at the bottom of a
 room that does not fit scrolls its first card under the header, folding returning to the

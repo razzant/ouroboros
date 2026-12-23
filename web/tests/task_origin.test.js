@@ -498,13 +498,11 @@ test('a nested child\'s origin is its parent\'s: it shows no line and no rows of
 });
 
 
-test('isCardConvertible fails closed and syncBackgroundFoldable folds clean background runs (incl. detail-only warnings and Main-speaking bg runs) while guarding convertible/material-caveat cards', async () => {
-    const { isCardConvertible, noteOrigin, syncBackgroundFoldable } = await import('../modules/task_origin.js');
-    const { syncReviewGateItem } = await import('../modules/review_gate_card.js');
-    const { syncHistoryRetentionItem } = await import('../modules/history_retention.js');
-    const { cardMetaKeys, syncCandidateRemainderItem } = await import('../modules/chat_activity.js');
+test('isCardConvertible fails closed until the server says otherwise, and a new attempt starts without the last one\'s facts', async () => {
+    const { isCardConvertible, noteOrigin } = await import('../modules/task_origin.js');
+    const { cardMetaKeys } = await import('../modules/chat_activity.js');
     const { historicalTerminalFacts, selectCardAttempt } = await import('../modules/settled_card.js');
-    const { summarizeChatLiveEvent, taskTerminalSummary } = await import('../modules/log_events.js');
+    const { summarizeChatLiveEvent } = await import('../modules/log_events.js');
 
     const makeRec = (overrides = {}) => {
         const phase = { classes: new Set(['chat-live-phase', 'done']), contains(c) { return this.classes.has(c); } };
@@ -579,120 +577,9 @@ test('isCardConvertible fails closed and syncBackgroundFoldable folds clean back
     assert.equal(histFacts.main_message_sent, true);
     assert.equal(histFacts.schedule_report_only, true);
 
-    // Clean completed background classes fold in Main — including speaking Presence/consciousness/schedule runs (owner 2A)
-    // and historical quiet runs whose initiator was absent on disk:
-    for (const clean of [
-        makeRec({ placeOrigin: { placeId: 'tg:1' } }),
-        makeRec({ placeOrigin: { placeId: 'tg:1' }, mainMessageSent: true }),
-        makeRec({ initiator: 'consciousness', quietEffective: true }),
-        makeRec({ initiator: 'consciousness', quietEffective: false, mainMessageSent: true }),
-        makeRec({ scheduleName: 'Morning check', quietEffective: true }),
-        makeRec({ scheduleName: 'Morning check', quietEffective: false, mainMessageSent: true }),
-        makeRec({ historicalTerminal: { quiet_effective: true } }),
-        makeRec({ scheduleReportOnly: true }),
-    ]) {
-        syncBackgroundFoldable(clean, true);
-        assert.equal(clean.root.dataset.bgFoldable, '1');
-    }
-
-    // Bug #1: DETAIL_ONLY_WARNINGS (receipt_absent, verification_red_unreconciled, children_undecided) and
-    // previous_revision_accepted keep activityPreview for ordinary cards (DESIGN.md:2746) yet set materialCause=false
-    // so clean green Done background cards still fold!
-    for (const warning of ['receipt_absent', 'verification_red_unreconciled', 'children_undecided']) {
-        const sum = taskTerminalSummary({
-            task_id: 'presence-detail', status: 'completed', outcome_phase: 'done', outcome_final: true,
-            outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok' }, objective: { status: 'solved', warnings: [warning] } },
-        });
-        assert.ok(sum.activityPreview, `ordinary collapsed cause preserved for ${warning}`);
-        assert.equal(sum.materialCause, false, `detail-only ${warning} must not hold background folding`);
-        const bg = makeRec({ placeOrigin: { placeId: 'tg:1' }, causeHeld: true });
-        noteOrigin(bg, sum);
-        syncBackgroundFoldable(bg, true);
-        assert.equal(bg.root.dataset.bgFoldable, '1', `${warning} on green Done Presence folds`);
-    }
-    const prevRevSum = taskTerminalSummary({
-        task_id: 'presence-prev-rev', status: 'completed', outcome_phase: 'done', outcome_final: true,
-        outcome_axes: {
-            lifecycle: { status: 'completed' }, execution: { status: 'ok' }, objective: { status: 'solved' },
-            review: { acceptance_decision: { status: 'accepted', reason: 'previous_revision_accepted' } },
-        },
-    });
-    assert.equal(prevRevSum.materialCause, false);
-
-    // Real material caveats (open_obligations, artifacts_unavailable, partial_result, plan_review_awaiting) MUST hold!
-    for (const evt of [
-        { outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok' }, objective: { status: 'solved' }, review: { acceptance_decision: { status: 'accepted', open_obligations: ['fix test'] } } } },
-        { outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok' }, objective: { status: 'solved' }, artifacts: { status: 'missing' } } },
-        { outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok' }, objective: { status: 'best_effort' } } },
-        { outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok', plan_review: 'awaiting' }, objective: { status: 'solved' } } },
-    ]) {
-        const sum = taskTerminalSummary({ task_id: 'presence-mat', status: 'completed', outcome_phase: 'done', outcome_final: true, ...evt });
-        assert.equal(sum.materialCause, true);
-        const held = makeRec({ placeOrigin: { placeId: 'tg:1' }, causeHeld: true });
-        noteOrigin(held, sum);
-        syncBackgroundFoldable(held, true);
-        assert.equal(held.root.dataset.bgFoldable, undefined);
-    }
-
-    // Attempt reset clears mainMessageSent & materialCauseHeld; explicit quietEffective=false overrides stale historicalTerminal.
     const retried = makeRec({ cardAttempt: 0, mainMessageSent: true, materialCauseHeld: true, historicalTerminal: { quiet_effective: true } });
     selectCardAttempt(retried, 1);
     assert.equal(retried.mainMessageSent, false);
     assert.equal(retried.materialCauseHeld, undefined);
     assert.equal(retried.quietEffective, false);
-    syncBackgroundFoldable(retried, true);
-    assert.equal(retried.root.dataset.bgFoldable, undefined, 'explicit quietEffective=false beats stale historical quiet_effective');
-
-    // Real warning writers prevent folding:
-    const reviewWarn = makeRec({ placeOrigin: { placeId: 'tg:1' } });
-    assert.equal(syncReviewGateItem(reviewWarn, {
-        review_overrides: { count: 1, latest: { at: '2026-12-06T10:00:00Z', reason: 'fail', text: 'Missing test' } },
-    }), true);
-    syncBackgroundFoldable(reviewWarn, true);
-    assert.equal(reviewWarn.root.dataset.bgFoldable, undefined);
-
-    const storageWarn = makeRec({ placeOrigin: { placeId: 'tg:1' } });
-    assert.equal(syncHistoryRetentionItem(storageWarn, {
-        history_retention: { status: 'problem', problem_reasons: [{ reason: 'disk full', count: 1 }] },
-    }), true);
-    syncBackgroundFoldable(storageWarn, true);
-    assert.equal(storageWarn.root.dataset.bgFoldable, undefined);
-
-    const remainderWarn = makeRec({ placeOrigin: { placeId: 'tg:1' } });
-    assert.equal(syncCandidateRemainderItem(remainderWarn, {
-        outcome_axes: { execution: { mutation_attribution: { uncommitted_remainder: { state: 'known', count: 2, paths: ['a.py', 'b.py'] } } } },
-    }), true);
-    syncBackgroundFoldable(remainderWarn, true);
-    assert.equal(remainderWarn.root.dataset.bgFoldable, undefined);
-
-    const runningChild = makeRec({
-        placeOrigin: { placeId: 'tg:1' },
-        root: { dataset: { finished: '1' }, querySelector: (sel) => (sel.includes('subagent[data-finished="0"]') ? {} : null) },
-    });
-    syncBackgroundFoldable(runningChild, true);
-    assert.equal(runningChild.root.dataset.bgFoldable, undefined);
-
-    const unconfirmed = makeRec({ placeOrigin: { placeId: 'tg:1' }, historicalUnconfirmed: true });
-    syncBackgroundFoldable(unconfirmed, true);
-    assert.equal(unconfirmed.root.dataset.bgFoldable, undefined);
-
-    const nonMain = makeRec({ placeOrigin: { placeId: 'tg:1' } });
-    syncBackgroundFoldable(nonMain, false);
-    assert.equal(nonMain.root.dataset.bgFoldable, undefined);
-
-    // Convertible cards (owner tasks AND external program notes with quietEffective=true) NEVER fold!
-    const ownerTask = makeRec({ convertibleToProject: true });
-    syncBackgroundFoldable(ownerTask, true);
-    assert.equal(ownerTask.root.dataset.bgFoldable, undefined);
-
-    const convertibleQuiet = makeRec({ convertibleToProject: true, quietEffective: true });
-    syncBackgroundFoldable(convertibleQuiet, true);
-    assert.equal(convertibleQuiet.root.dataset.bgFoldable, undefined);
-
-    // R2-03: legacy sparse replay with only completion_notice.review_gate (no structured review_overrides) stays unstacked!
-    const legacyOverride = makeRec({ initiator: 'consciousness', quietEffective: true });
-    assert.equal(syncReviewGateItem(legacyOverride, { completion_notice: { review_gate: 'Review: FAIL or no verdict 1× (latest: critical findings)' } }), true);
-    assert.equal(legacyOverride.reviewGateLine, 'Review: FAIL or no verdict 1× (latest: critical findings)');
-    syncBackgroundFoldable(legacyOverride, true);
-    assert.equal(legacyOverride.root.dataset.bgFoldable, undefined);
 });

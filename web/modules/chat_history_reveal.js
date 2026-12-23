@@ -302,7 +302,6 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
         },
         pin,
         surface,
-        canOlder: () => Boolean(pager?.getState?.()?.canOlder),
         // Reply's caller claims once before any I/O and carries that intent across destination lookup.
         // Task references keep their work-card semantics; only row references require an exact node.
         // A failed read keeps its typed error (the host's reason code); `left`: a page was drawn without it.

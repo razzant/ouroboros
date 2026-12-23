@@ -163,36 +163,3 @@ export function isCardConvertible(record, work = null) {
     return !record.placeOrigin && record.initiator !== 'consciousness'
         && !record.scheduleReportOnly && !record.scheduleName && !quiet;
 }
-
-const UNCLEAN_BG_SELECTOR = '.model-fallback, .chat-live-card.subagent[data-finished="0"]';
-
-/** Stamp ``data-bg-foldable="1"`` on a clean completed background Main root card for unified stacking in chat_relay_deck.js. */
-export function syncBackgroundFoldable(record, isMain) {
-    const root = record?.root;
-    if (!root) return false;
-    const phase = record.phaseEl?.classList;
-    const remainderKey = `candidate-remainder|${record.groupId}`;
-    const hasRemainder = Array.isArray(record.items) && record.items.some((item) => item?.dedupeKey === remainderKey);
-    const blockedByCause = typeof record.materialCauseHeld === 'boolean' ? record.materialCauseHeld : Boolean(record.causeHeld);
-    const cleanDone = Boolean(isMain && !record.isSubagent && root.dataset.portal !== '1'
-        && record.finished && root.dataset.finished === '1'
-        && phase?.contains('done') && !phase.contains('warn') && !phase.contains('error') && !phase.contains('cancelled')
-        && !blockedByCause && !record.cancelRunBtn?.isConnected && !record.resumeRunBtn?.isConnected
-        && !isCardConvertible(record)
-        && !record.reviewGateTotal && !record.reviewGateLine
-        && !record.historyRetentionProblem && !hasRemainder
-        && !record.historicalUnavailable && !record.historicalUnconfirmed && !root.dataset.receipt
-        && !root.querySelector?.(UNCLEAN_BG_SELECTOR));
-    const quiet = typeof record.quietEffective === 'boolean'
-        ? record.quietEffective : record.historicalTerminal?.quiet_effective === true;
-    const positiveBg = Boolean(record.placeOrigin)
-        || record.initiator === 'consciousness'
-        || Boolean(record.scheduleName)
-        || quiet
-        || record.scheduleReportOnly === true;
-    const wanted = cleanDone && positiveBg;
-    if (wanted === (root.dataset.bgFoldable === '1')) return false;
-    if (wanted) root.dataset.bgFoldable = '1';
-    else delete root.dataset.bgFoldable;
-    return true;
-}
