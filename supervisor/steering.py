@@ -662,11 +662,12 @@ def _refusal_line(ctx: Any, room: Dict[str, Any], token: str, debt: Dict[str, An
     """The one System row of a refusal that opens no turn (``_senders_room``), by the writers of my human's own refused
     acts, so nobody waits for what did not start, and the next turn there reads it too. It goes where my human's turn
     answered, never where the act's target was asked; a place's goes to Main and is of a start alone, which a person may
-    have been promised. A start is told from its own record, which keeps its title and the verdict its letter gives, past
-    a restart too. A note of the last process left only its letter, and a quote of my human's words has its own receipt
-    under them: those get no row."""
+    have been promised. My human's own private work, started there from their answer, is named alone, and where its
+    receipt answered them their phone needs no second notice. A start is told from its own record, which keeps its title
+    and the verdict its letter gives, past a restart too. A note of the last process left only its letter, and a quote of
+    my human's words has its own receipt under them: those get no row."""
     from ouroboros.chat_references import TURN_ADDRESS
-    from ouroboros.project_dialogue import routing_target_label
+    from ouroboros.project_dialogue import chat_annotation_receipt, routing_target_label
     from ouroboros.store import acquisition_budget
     from ouroboros.task_results import load_task_result
     from supervisor.events_project_routing import _notify_host_initiated_refusal, _owner_message_receipt
@@ -682,12 +683,14 @@ def _refusal_line(ctx: Any, room: Dict[str, Any], token: str, debt: Dict[str, An
     if not evt or not start and (room.get("place") or _owner_message_receipt(evt.get("client_message_id"))):
         return
     evt = {**evt, "chat_id": room["chat"], **({TURN_ADDRESS: room["address"]} if room["address"] else {})}
-    if room.get("place"):
+    private = evt.get("destination") == "owner"
+    if room.get("place") and not private:
         evt["title"] = f'{room["place"]}: {evt.get("title") or "Task"}'
     status = "unconfirmed" if unknown else "needs_manual_target"
     if start:
-        _notify_host_initiated_refusal(ctx, {**evt, "host_initiated": True},
-                                       {"status": status, "reason": reason, "task_id": target})
+        told = private and chat_annotation_receipt(root, evt["client_message_id"], token)
+        _notify_host_initiated_refusal(ctx, {**evt, "host_initiated": True}, {
+            "status": status, "reason": reason, "task_id": target}, "routing_ack" if told else "")
     else:
         whose = f'Ouroboros → {routing_target_label(root, "steer_task", target)}'  # its own note, not my human's words
         _refusal_row(ctx, evt, target, whose, status, reason,

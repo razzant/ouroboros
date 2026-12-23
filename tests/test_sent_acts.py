@@ -533,6 +533,41 @@ def test_my_human_hears_once_what_a_places_ended_turn_could_not_start(desk, monk
     assert "did not start" in json.dumps(capture_unread_mail(desk.root, ctx.task_id)["rows"])
 
 
+@pytest.mark.parametrize("cut", [False, True], ids=["refused", "cut_by_a_restart"])
+def test_my_humans_private_work_that_a_place_started_is_named_alone_and_told_once(desk, monkeypatch, cut):
+    """They asked for it in their answer to a private question; the person whom that turn answers did not. Their phone
+    hears of it once: by the receipt on that answer, or by the row where a restart left no receipt."""
+    from ouroboros.owner_relay import held_owner_messages
+    from ouroboros.presence_owner_contact import contact_origin
+    from supervisor import worker_promotion
+
+    events = published(desk, monkeypatch)
+    ctx, _place = a_places_turn(desk)
+    now = utc_now_iso()
+    answer = {"chat_id": 1, "ts": now, "task_id": TELLER, "direction": "system", "type": "quiz_answer",
+              "source": "owner_quiz_answer", "client_message_id": "quiz_answer:example", "text": "Review my plan.", "quiz": {
+                  "quiz_id": "example", "state": "answered", "question": "Anything else?", "comment": "Review my plan.",
+                  "answered_at": now, "presence_contact": contact_origin(ctx)}}
+    dialogue_store.append(desk.root, "chat", answer)
+    retain_owner_message(ctx, answer)
+    [handle] = held_owner_messages(ctx)
+    assert _start_task(ctx, "Review my plan.", title="Plan review", destination="owner", owner_quote=handle).startswith("Queued")
+    desk.end(TELLER)
+    said = "Plan review · Not started: the working folder can't be used"
+    if cut:
+        said = "Plan review · Not started (the program restarted before it was admitted)"
+        reconcile_promotion_intents(desk.root, protected=set())
+        restarted(desk)
+    else:
+        monkeypatch.setattr(worker_promotion, "_promote_duplicate_reason", lambda *a, **k: "workspace_unusable")
+        desk.catch_up()
+    desk.tick()
+    desk.tick()
+    assert [(event["chat_id"], event["text"]) for event in events if event.get("role") == "system"] == [(1, said)]
+    assert phoned(desk, monkeypatch, events) == [said]
+    assert desk.turns == [] and desk.owed() == {}
+
+
 @pytest.mark.parametrize("label, person, named", [
     ("Slack", {"display_name": "Example person", "platform_actor_id": "U1"}, "Slack · Example person"),
     ("Slack · Example person", {"display_name": "Example person"}, "Slack · Example person"),
