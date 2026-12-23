@@ -107,6 +107,38 @@ def test_an_outage_past_the_silence_window_is_waited_out_alike_whatever_opened_t
         assert turn.notes.incidents == [None] * len(turn.notes.texts)
 
 
+@pytest.mark.parametrize("fails, awaited", [(3, True), (7, True), (7, False)],
+                         ids=["a short break", "an outage", "an outage of a turn nobody awaits"])
+def test_a_messenger_is_told_once_that_the_awaited_reply_waits_and_once_that_it_is_back(tmp_path, monkeypatch, fails, awaited):
+    """A messenger hides progress and has no card of the wait. The owner's own turn marks the note at which its quick
+    redials are spent and the one that the model answers; a break shorter than that marks nothing (that week a chat turn's
+    request failed once and went through hundreds of times)."""
+    from ouroboros.model_wait import task_model_wait_scope
+
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "1")
+    monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
+    task = {"id": "t", "_is_direct_chat": True, "metadata": {"origin_message_ref": {"chat_id": 1}} if awaited else {}}
+    with task_model_wait_scope(task=task, drive_root=tmp_path, event_queue=None, worker_slot_held=False):
+        turn = _ride_out(tmp_path / "turn", monkeypatch, CONVERSATIONS["chat"], fails)
+    said = list(zip((text.split(" after ")[0] for text in turn.notes.texts), turn.notes.incidents))
+    if fails == 7 and awaited:
+        assert said == [(ENTRY, None),
+                        ("🌐 Still waiting for a provider connection — 1 min elapsed, 4 redials; will resume automatically.",
+                         {"reply_wait": "entered"}),
+                        ("🌐 Provider connection restored", {"reply_wait": "recovered"})]
+    else:
+        assert said == [(ENTRY, None), ("🌐 Provider connection restored", None)]
+
+
+def test_a_told_wait_stays_told_through_a_pause_and_a_long_pause_is_told_at_once(monkeypatch):
+    monkeypatch.setattr("ouroboros.model_wait.owner_awaits_current_call", lambda: True)
+    episode = loop_transport.TransportWaitEpisode(started_monotonic=0.0)
+    assert episode.reply_wait(59) is None and episode.reply_wait(1200) == {"reply_wait": "entered"}
+    restored = loop_transport.TransportWaitEpisode.resumed(episode.carried(10.0, 10.0), 20.0, 20.0)
+    assert restored.reply_wait_told and restored.reply_wait(1200) is None
+
+
 @pytest.mark.parametrize("deadline_in", [None, 7200, "now"], ids=["no deadline", "a deadline two hours off", "at its deadline"])
 def test_a_last_lap_saved_under_the_old_bound_goes_on(tmp_path, monkeypatch, deadline_in):
     """A Pause or a planned restart could save a chat turn's wait in the final lap before its old 15-minute bound. That

@@ -141,6 +141,38 @@ def test_a_key_without_money_reaches_the_bot_with_progress_off(tmp_path, monkeyp
     assert len(_Rec.sent) == 2 and all("https://openrouter.ai/settings/credits" in text for _chat, text, *_rest in _Rec.sent)
 
 
+def test_a_reply_that_waits_for_its_model_says_so_where_it_was_asked(tmp_path, monkeypatch):
+    """Typing goes dark while the model is out of reach and progress is hidden here, so the host's two lines about it come
+    through, on their way from the turn to the bot: that the reply waits, and that the model answers. The wait's other notes
+    stay on its card, and so does everything of a chat last written to from the web."""
+    import queue
+
+    from ouroboros.agent import OuroborosAgent
+    from ouroboros.utils import append_jsonl
+    from supervisor import events_chat_delivery as delivery, message_bus
+
+    plugin, api = _setup(tmp_path, monkeypatch, TELEGRAM_MIRROR_PROGRESS="off")
+    handle = plugin._make_outbound(api)
+    bridge = message_bus.LocalChatBridge({})
+    bridge._chat_transports[42] = {"kind": "telegram", "conversation_id": "42"}
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(message_bus, "get_bridge", lambda: bridge)
+    monkeypatch.setattr(message_bus, "load_state", lambda: {"owner_id": 7})
+    monkeypatch.setattr(message_bus, "publish_event", lambda _topic, event: asyncio.run(handle(dict(event))))
+    host = types.SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, append_jsonl=append_jsonl,
+                                 send_with_budget=message_bus.send_with_budget)
+    events = queue.Queue()
+    for chat in (42, 1):
+        turn = types.SimpleNamespace(_last_progress_ts=None, _event_queue=events, _current_chat_id=chat, _current_task_id=f"turn-{chat}",
+                                     tools=types.SimpleNamespace(_ctx=types.SimpleNamespace(task_attempt=0)),
+                                     _subagent_progress_meta=lambda _event: {})
+        for text, mark in (("The request did not reach the provider", None), ("Still waiting", {"reply_wait": "entered"}),
+                           ("Another loss", None), ("Connection restored", {"reply_wait": "recovered"})):
+            OuroborosAgent._emit_progress(turn, text, incident=mark)
+            delivery._handle_send_message(events.get_nowait(), host)
+    assert [(chat, text) for chat, text, *_rest in _Rec.sent] == [(42, "💬 Still waiting"), (42, "💬 Connection restored")]
+
+
 def test_real_reply_is_sent(tmp_path, monkeypatch):
     plugin, api = _setup(tmp_path, monkeypatch)
     handle = plugin._make_outbound(api)
