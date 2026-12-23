@@ -770,7 +770,7 @@ def announce_api_key_wait(waiter: Any, error: Exception, model: str, reason: str
     status = error.status_code if isinstance(error, ApiKeyBodyRefusal) else (
         None if getattr(error, "stream_rejected", False) is True else exception_status_code(error))
     announce_api_connection_refusal(
-        waiter.canonical_root, model=model, task_id=waiter.task_id, task=waiter.task, event_queue=waiter.event_queue,
+        waiter.canonical_root, model=model, task_id=waiter.task_id, task=waiter.task, event_queue=waiter.event_queue, waits=True,
         failure={"ts": utc_now_iso(), "status_code": status, "provider_code": reason,
                  "physical_attempt_id": getattr(capture, "attempt_id", ""), "upstream": extract_openrouter_attempts(exc=error),
                  "failure_code": "auth_error" if reason == API_KEY_AUTH else "quota_exhausted",

@@ -221,3 +221,22 @@ def test_provider_unavailable_result_emits_notice_on_multi_round_salvage_and_ski
     })
     assert fields["completion_notice"]["connection_refusal"]["connection_id"] == "openrouter@or-anth"
     assert fields["completion_notice"]["connection_refusal"]["org_fixed"] is False
+
+
+def test_a_waiting_works_refusal_is_said_whole_and_names_the_card_that_says_it_too(isolated_root, monkeypatch):
+    """A key without money (owner 22.12.2026): the provider's sentence keeps the link that helps, a nameless work is not
+    «seen in Task», and the line of a work that waits goes into its card; a failed one leaves nothing else to read."""
+    enqueued: list[dict] = []
+    monkeypatch.setattr("supervisor.terminal_delivery.enqueue_terminal_delivery_outcome",
+                        lambda root, payload, event_queue=None: enqueued.append(dict(payload)))
+    monkeypatch.setattr("supervisor.schedule_notes.owner_chat_id", lambda root: 1)
+    words = ("This request requires more credits, or fewer max_tokens. You requested up to 65536 tokens, but can only afford 1204. "
+             "To increase, visit https://openrouter.ai/settings/credits and upgrade to a paid account")
+    failure = {"status_code": 402, "failure_code": "quota_exhausted", "provider_code": "api_key_billing", "connection_revision": "",
+               "provider_display": {"_last_llm_provider_message": words}}
+    for waits in (True, False):
+        assert llm_substitution.announce_api_connection_refusal(
+            isolated_root, model="google/gemini-4-hydrogen", task_id="first-work", task={"id": "first-work"}, failure=failure, waits=waits)
+        assert f"(HTTP 402: {words})." in enqueued[-1]["text"] and "First seen" not in enqueued[-1]["text"]
+        row = enqueued[-1]
+        assert (row["task_id"], row["progress_meta"].get("card_row")) == (("first-work", "timeline") if waits else ("", None))

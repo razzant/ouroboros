@@ -1068,7 +1068,7 @@ class TaskModelWait:
                "model": kwargs["model"], "source": source,
                **({"connection": conn_id} if conn_id else {}),
                **({"connection_profile": profile} if profile in {kimi_code.PROFILE, kimi_payg.PROFILE} else {}),
-               **({"refusal_code": api_reason} if api_reason else {"refusal_code": "subscription_window_exhausted"}
+               **({"refusal_code": api_reason, "refusal_words": route_health.extract_provider_words(exc=error)} if api_reason else {"refusal_code": "subscription_window_exhausted"}
                    if profile == kimi_code.PROFILE and failure_classification.confirmed_subscription_refusal(
                        error, model=kwargs["model"], use_local=bool(kwargs.get("use_local"))) else {}),
                # The tier this call captured before waiting, which its continuation pays (the picker's catalog price).

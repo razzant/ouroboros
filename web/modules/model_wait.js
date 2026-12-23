@@ -14,6 +14,7 @@ import { CONNECTIONS_KEY, connectionRows, keyPath } from './settings_connections
 import { enginePath } from './settings_engine_connections.js';
 import { KIMI_CODE, kimiPlan } from './kimi_code_preset.js';
 import { fmt, tx, withPassiveLookups } from './i18n.js';
+import { linkify } from './chat_markdown.js';
 
 /** Settings deep-link path for an API ``connection_id`` (``openrouter`` or ``openrouter@name``); empty for non-API rows. */
 export function connectionSettingsPath(connectionId = '') {
@@ -514,6 +515,8 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
             : windowSpent ? tx('Kimi Code membership key') : !observesAccess ? tx('Configured API access')
                 : row.credential_profile_id ? fmt('Account: {id}', { id: row.credential_profile_id }) : tx('Auto rotation');
         sayAt('[data-wait-model]', fmt('{model} · {access}', { model: route.model || row.model || tx('Model'), access }));
+        const own = node.querySelector('[data-wait-words]'), said = String(row.refusal_words || '');  // the provider's sentence, its links live
+        if (own.dataset.said !== said) { Object.assign(own, { innerHTML: linkify(said), hidden: !said }); own.dataset.said = said; changed = true; }
         const reset = row.reset_at ? new Date(row.reset_at) : null;
         const at = reset && Number.isFinite(reset.getTime()) ? reset.toLocaleString() : '';
         // The organization's Supervisor (deployment_policy, projected on every served row) is never switched here:
@@ -817,7 +820,7 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
         const editorId = `model-wait-editor-${++serial}-${requestIdentity()}`;
         const view = { node, row, editorId, editor: null, loading: false, ended: false, error: '', choice: null, replay: null };
         node.innerHTML = `<div class="model-wait-heading"><strong data-wait-role></strong><span class="ui-status" data-tone="neutral" data-wait-reason></span></div>
-            <div class="model-wait-meta" data-wait-model></div><div class="model-wait-meta" data-wait-reset></div>
+            <div class="model-wait-meta" data-wait-model></div><div class="model-wait-meta settings-key-refusal" data-wait-words data-i18n-skip hidden></div><div class="model-wait-meta" data-wait-reset></div>
             <label class="model-wait-auto"><input class="ui-checkbox" type="checkbox" data-wait-auto> <span data-wait-auto-label></span></label>
             <div class="model-wait-actions"><button class="btn btn-default" type="button" data-wait-change></button>
                 <button class="btn btn-default" type="button" data-wait-login></button>

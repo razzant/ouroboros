@@ -4,11 +4,19 @@
  * Deliberately no device taxonomy — the model classifies from raw facts. */
 import { isStackLayout } from './layout.js';
 import { getInterfaceSize } from './interface_size.js';
+import { currentLanguage } from './i18n.js';
 
 /** Spread-ready chat-frame field: `{}` when the snapshot failed. */
 export function clientSurfaceField() {
     const snap = clientSurfaceSnapshot();
     return snap ? { client_surface: snap } : {};
+}
+
+/** What the press of Start tells of its page: a message's own snapshot, and the language to greet in, which no message
+ *  has carried yet: the one chosen on that page, else the page's, else the device's. */
+export function startSurface(chosen = '') {
+    const language = String(chosen || currentLanguage() || globalThis.navigator?.language || '').trim();
+    return { ...clientSurfaceSnapshot(), ...(language ? { language } : {}) };
 }
 
 export function clientSurfaceSnapshot() {

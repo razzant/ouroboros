@@ -1709,7 +1709,23 @@ test('a late local list redraws a role held on the local runtime that is not tic
     assert.equal(page.status(), 'Uses the local runtime.');
     local.done({ items: [{ use_local: true, value: 'fixture.gguf', max_context_window: 32768 }], read_state: 'ok' });
     await page.settle();
-    assert.equal(page.status(), 'Uses the local runtime. 33K window.');
+    assert.equal(page.status(), 'Uses the local runtime. Its window is 33K. Ouroboros needs about 45K to start and 80K to work.');
+});
+
+// A newcomer hears it before Start (owner 22.12.2026): under Main alone, only of a window somebody stated, and nothing is
+// forbidden. An unsaved server holds the host's own reading of it, not what its list says of this very model.
+test('Main with a stated window under what Ouroboros needs says so in the warning tone; enough, unknown or another role does not', async (t) => {
+    const model = 'openai-compatible::qwen3-32b';
+    const row = (window) => ({ items: [{ id: 'qwen3-32b', value: model, provider_id: 'openai-compatible', ...(window && { context_window: window }) }],
+        model_sources: [], read_state: 'ok' });
+    for (const [slot, window, warned] of [['main', 32768, '33K'], ['main', 64000, '64K'], ['main', 80000, ''], ['main', 0, ''], ['light', 32768, '']]) {
+        const page = await readsPage(t, { [slot === 'main' ? 'OUROBOROS_MODEL' : 'OUROBOROS_MODEL_LIGHT']: model, OPENAI_COMPATIBLE_BASE_URL: 'http://127.0.0.1:1/v1' },
+            { only: false, slots: [slot], responseHold: () => 'This connection is not saved yet.', answer: () => row(window) });
+        const status = page.host.querySelector('[data-model-role-status]');
+        assert.equal(status.dataset.tone, warned ? 'warn' : undefined, `${slot} ${window}`);
+        assert.equal(page.status().includes(`Its window is ${warned || 'x'}. Ouroboros needs about 45K to start and 80K to work.`), Boolean(warned), page.status());
+        page.close();
+    }
 });
 
 test('a local fallback shows no subscription account but keeps its saved choice', async (t) => {

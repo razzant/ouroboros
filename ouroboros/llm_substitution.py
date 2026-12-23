@@ -837,19 +837,20 @@ class CapabilityRetry:
 
 def _enqueue_owner_route_notice(*, root: Any, delivery_id: str, text: str,
                                 event_queue: Any = None, notice_fields: dict | None = None,
-                                label: str = "") -> None:
-    """Single durable-outbox producer for ``model_capability_notice`` (engine and API connection episodes)."""
+                                label: str = "", card_of: str = "") -> None:
+    """Single durable-outbox producer for ``model_capability_notice`` (engine and API connection episodes). ``card_of``:
+    the work whose card already says it whole; a room that shows that card keeps the line inside it."""
     from supervisor.schedule_notes import owner_chat_id
     from supervisor.terminal_delivery import enqueue_terminal_delivery_outcome
 
     body = text + (f"\nFirst seen in {label}." if label else "")
     payload = {
-        "type": "send_message", "chat_id": owner_chat_id(root), "task_id": "",
+        "type": "send_message", "chat_id": owner_chat_id(root), "task_id": card_of,
         "text": body, "role": "system",
         "system_type": "model_capability_notice", "delivery_id": delivery_id,
     }
     if notice_fields:
-        payload["progress_meta"] = dict(notice_fields)
+        payload["progress_meta"] = {**notice_fields, **({"card_row": "timeline", "card_row_id": delivery_id} if card_of else {})}
     enqueue_terminal_delivery_outcome(root, payload, event_queue=event_queue)
 
 
@@ -895,8 +896,10 @@ def announce_api_connection_refusal(
     event_queue: Any = None,
     task_id: str = "",
     task: Any = None,
+    waits: bool = False,
 ) -> bool:
-    """Emit one episode-deduplicated Main System notice when an API connection refused and work could not continue.
+    """Emit one episode-deduplicated Main System notice when an API connection refused and work could not continue
+    (``waits``: the work holds on that refusal, and its own card says so where it is shown).
 
     Funnels through ``_enqueue_owner_route_notice`` (keeping ``model_capability_notice`` as the single producer)
     and ``host_notice.phrase``, placing ``connection_display`` and a bounded 1-line provider reason in the
@@ -936,13 +939,11 @@ def announce_api_connection_refusal(
     ):
         return False
     conn_disp = route_health.connection_display_for_id(parsed.kind, parsed.connection) or cid
-    short_words = " ".join(words.split()).strip()
-    if len(short_words) > 140:
-        short_words = short_words[:139].rstrip() + "…"
+    words = " ".join(words.split())  # whole, as ``extract_provider_words`` bounds them: a link cut short leads nowhere
     status_tag = f"HTTP {status}" if isinstance(status, int) else (
         {route_health.API_KEY_AUTH: "API key rejected", route_health.API_KEY_BILLING: "Provider declined billing"}.get(code)
         or code or err_kind or "refusal")
-    reason = f"{status_tag}: {short_words}" if short_words else status_tag
+    reason = f"{status_tag}: {words}" if words else status_tag
     step = "contact_org_admin_key" if route_health.is_org_fixed_connection(cid) else "check_api_connection"
     observed_model = ep.get("model") if from_episode else model
     detail_parts = [f"connection={cid}"] + ([f"model={observed_model}"] if observed_model else [])
@@ -961,7 +962,7 @@ def announce_api_connection_refusal(
         try:
             from ouroboros.projects_registry import task_presentation_snapshot
 
-            label = task_presentation_snapshot(drive_root, task_id, task=task).get("target_label") or ""
+            label = task_presentation_snapshot(drive_root, task_id, task=task, fallback="").get("target_label") or ""
         except Exception:
             label = ""
     template = "{connection} refused this request ({reason})." if bound == "" else "{connection} is refusing requests ({reason})."
@@ -982,7 +983,7 @@ def announce_api_connection_refusal(
     try:
         _enqueue_owner_route_notice(
             root=drive_root, delivery_id=delivery_id, text=text,
-            event_queue=event_queue, notice_fields=notice_fields, label="",
+            event_queue=event_queue, notice_fields=notice_fields, label="", card_of=str(task_id) if waits else "",
         )
         return True
     except Exception:
