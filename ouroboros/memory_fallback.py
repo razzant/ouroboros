@@ -293,17 +293,22 @@ def max_room_units(store: ChronicleStore) -> Iterator[FallbackUnit]:
 
 def candidate_units(root: Any, store: ChronicleStore, shortage: Optional[ShortageFact], *,
                     allow_legacy: bool) -> Iterator[FallbackUnit]:
-    """Units in consideration order: the shortage's disjoint runs, then old periods."""
-    root = pathlib.Path(root)
-    if shortage is not None and shortage.kind in ("open_rows", "other_room"):
+    """Units in consideration order: the shortage's disjoint runs, then old periods. Where no record it names can be
+    folded here (a telling or an account across rooms is the mind's), the room its view folded is offered instead."""
+    root, room = pathlib.Path(root), ""
+    if shortage is not None and shortage.kind == "narrative":
+        room = shortage.folded_room
+        for unit in _narrative_units(store, shortage.pointer_records):
+            room = ""
+            yield unit
+    elif shortage is not None and shortage.kind in ("open_rows", "other_room"):
+        room = shortage.room_id
+    if room:
         # Oldest run first; a later run only when an older one has no readable input or a receipt.
-        for segment in memory_inventory.open_segments(root, store, shortage.room_id,
-                                                      until=shortage.newest_addressed_row):
+        for segment in memory_inventory.open_segments(root, store, room, until=shortage.newest_addressed_row):
             first = segment.rows[0][0]["row_sha256"][:12]
             yield FallbackUnit("page", segment.room_id, f"open:{segment.room_id}:{first}", segment=segment,
                                head_sequence=segment.head_sequence)
-    elif shortage is not None and shortage.kind == "narrative":
-        yield from _narrative_units(store, shortage.pointer_records)
     if allow_legacy:
         yield from _legacy_units(root, store)
 
