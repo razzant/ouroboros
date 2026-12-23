@@ -16,7 +16,7 @@ from typing import NamedTuple
 
 import pytest
 
-from ouroboros import body_git_store, maintenance, maintenance_jobs
+from ouroboros import body_git_store, maintenance, maintenance_jobs, store
 from ouroboros.process_census import INSTALL_SCOPE_PREFIX, mint_marker
 from supervisor import git_ops
 
@@ -110,6 +110,7 @@ def world(tmp_path, monkeypatch):
         f"M 100644 inline f{n % 7}.txt\ndata {len(str(n))}\n{n}\n" for n in range(40)))
     git(tmp_path, "clone", "-q", server.as_uri(), str(body))
     git(body, "config", "maintenance.auto", "false")  # a test's own fetch starts no upkeep in the background
+    git(body, "config", "gc.pruneExpire", "never")  # a pass was here before
     (body / ".git" / "ouroboros-managed.json").write_text(json.dumps(
         {"managed_repo_dir": str(body), "managed_remote_url": server.as_uri()}), encoding="utf-8")
     (root / "state").mkdir(parents=True)
@@ -175,7 +176,8 @@ def test_an_object_nobody_can_bring_keeps_the_mark_and_waits_for_new_packs(world
 
 def test_nothing_a_marked_store_holds_is_pruned(world):
     """Git takes what a filtered commit names for the remote's promise, also when the store holds it and that remote is
-    gone, and prunes it after two weeks although it is in use."""
+    gone, and prunes it by the person's term although it is in use."""
+    git(world.body, "config", "gc.pruneExpire", "2.weeks.ago")
     named = world.foreign("named")
     world.filtered(f"{named}:refs/remotes/x/named")
     old = [git(world.body, "hash-object", "-w", "--stdin", data=text).stdout.strip() for text in ("named\n", "idle\n")]
@@ -187,7 +189,59 @@ def test_nothing_a_marked_store_holds_is_pruned(world):
             world.one_more_pack(f"object {last} {n}\n")
         assert world.pass_() == "done" and not world.marked() and world.reads(named, "named")
         held = git(world.body, "cat-file", "-e", old[1], check=False).returncode == 0
-        assert held is not last, "what nothing refers to goes by Git's rule once the store is whole"
+        assert held is not last, "what nothing refers to goes by the person's term once the store is whole"
+
+
+@pytest.mark.parametrize("by_hand", [False, True])
+def test_what_a_shared_clone_uses_stays_whoever_collects(world, tmp_path, by_hand):
+    """A branch the clone was made from is deleted here, and its commits grow older than Git's two weeks."""
+    git(world.body, "config", "--unset", "gc.pruneExpire")
+    assert world.due() and world.pass_() == "done" and not world.due(), "a store at rest gets the setting, once"
+
+    git(world.body, "fetch", "-q", "--no-tags", world.url, f"{world.foreign('work')}:refs/heads/work")
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "-q", "--shared", "--branch", "work", str(world.body), str(clone))
+    git(clone, "commit", "-q", "--allow-empty", "-m", "the clone's own")
+    git(clone, "remote", "remove", "origin")
+    git(world.body, "branch", "-D", "work")
+    objects = world.body / ".git" / "objects"
+    for entry in objects.rglob("*"):
+        if entry.is_file():
+            os.utime(entry, (1700000000, 1700000000))
+    world.crowd()
+    if by_hand:
+        git(world.body, "gc", "-q")  # as any Git command in the checkout starts it
+    assert world.pass_() == "done" if not by_hand else True
+    assert len(world.packs()) <= 2
+    git(clone, "fsck", "--connectivity-only")
+    assert git(clone, "show", "HEAD:new/work.txt").stdout == "work\n"
+
+
+def test_a_clock_that_cannot_be_stopped_is_named_and_does_not_run_in_the_pass(world):
+    git(world.body, "config", "--unset", "gc.pruneExpire")
+    idle = git(world.body, "hash-object", "-w", "--stdin", data="idle\n").stdout.strip()
+    os.utime(world.body / ".git" / "objects" / idle[:2] / idle[2:], (1700000000, 1700000000))
+    lock = world.body / ".git" / "config.lock"  # what a killed `git config` leaves
+    lock.touch()
+    world.crowd()
+    assert world.pass_() == "failed" and len(world.packs()) <= 2 and not world.due()
+    assert world.row()["errors"][0].startswith("old history can still go by Git's clock: ")
+    git(world.body, "cat-file", "-e", idle)
+    lock.unlink()
+    world.one_more_pack("later")
+    assert world.due() and world.pass_() == "done" and not world.due() and not world.row()["errors"]
+
+
+def test_the_row_of_a_long_pass_waits_for_a_busy_store(world, monkeypatch):
+    record, refusals = maintenance_jobs.record, iter([True, True])
+
+    def busy_twice(*args, **facts):
+        if next(refusals, False):
+            raise store.StoreBusy("busy")
+        return record(*args, **facts)
+    monkeypatch.setattr(maintenance_jobs, "record", busy_twice)
+    world.crowd()
+    assert world.pass_() == "done" and world.row()["left"]["packs"] <= 2
 
 
 def test_completing_a_store_changes_no_ref_whatever_the_persons_fetch_settings_say(world):
@@ -483,7 +537,7 @@ def test_a_store_is_collected_past_a_pack_whose_removal_was_killed(world):
     git(world.body, "multi-pack-index", "write")
     gone((pack / goes).with_suffix(".idx"))
     refused = git(world.body, "-c", "gc.autoDetach=false", "gc", "--auto", "--quiet", check=False)
-    assert "unable to add cruft objects" in refused.stderr and len(world.packs()) > body_git_store.PACKS
+    assert "failed to run repack" in refused.stderr and len(world.packs()) > body_git_store.PACKS
 
     assert world.pass_() == "done" and len(world.packs()) <= 3 and not world.due() and not world.row()["errors"]
 
