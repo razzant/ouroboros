@@ -376,7 +376,7 @@ def addressed_media_route(task: dict, task_id: str, refs: Any, *, root: Any) -> 
         selected = status in ("selected", "default")
         ruled = lead is not None and lead["source"] == route_rules.SOURCE
         with route_choice.live_route_scope() as read:
-            if ruled or (selected and not steered):
+            if ruled or (selected and not steered and (lead or {}).get("source") != "mind"):  # my own choice left the ruled one
                 approval = held.get(route_rules.APPROVAL_KEY)
                 if (not approval or not ruled or not selected or lead["model"] != result.get("model")
                         or lead != route_choice.lead_snapshot(held.get(route_choice.LEAD_KEY))

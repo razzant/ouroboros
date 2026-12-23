@@ -195,6 +195,7 @@ def reconcile_promotion_intents(root: Any, *, protected: set[str], debt: str = "
                     "reason_code": "promotion_not_started" if unadmitted else "promotion_admission_unknown",
                     "promotion_admission": {**actual, "status": status, "retry_available": unadmitted,
                                             "reconciled_at": utc_now_iso(), "detail": text,
+                                            **({"reason": cause[0]} if unadmitted else {}),
                                             **({"letter": True} if letters else {})}}  # its sender hears it by that alone
 
         def owe(txn, current, document):
