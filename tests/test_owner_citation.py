@@ -170,7 +170,7 @@ def test_what_he_wrote_in_that_chat_afterwards_is_shown_as_it_was_written_and_ne
     assert [(item["msg_id"], item.get("content"), item.get("changes")) for item in followed] == [
         (stop, "Stop, wait for me.", None), (again, "Go on then.", stop), (older, "Do not touch stand six.", None),
         (reply, "And only that one.", None), (gone, None, reply), (lifted, None, older)]
-    flow, thread, deleted = "the owner, in that chat's flow", "the owner, in that thread", "about a message of the owner's; not the owner's words"
+    flow, thread, deleted = "the owner, after that message, in that chat's flow", "the owner, after that message, in that thread", "about a message of the owner's; not the owner's words"
     assert [item["author"] for item in followed] == [flow, f"{flow}: their message changed", f"{flow}: their message changed", thread,
                                                      f"that chat, in that thread, {deleted}", f"that chat, in that chat's flow, {deleted}"]
     assert all(item["source"] == SHOWN and item["row_sha256"] and item["follows"] == shown and ("said_as" in item) is ("told" not in item) for item in followed)
@@ -204,6 +204,8 @@ def test_later_words_stand_in_the_order_they_were_written_whatever_came_first(tm
     taken = _post(tmp_path, "", "", 24, thread="71.1", sent=22, previous_source_event_id="ev-71.1-23", **GONE)
     _post(tmp_path, "Never.", "71.2", 25, forward_origin={"sender_user": {"id": "U-peer"}})
     _post(tmp_path, "Never.", "", 26, sent=25, edited=26, previous_source_event_id="ev-71.2-25", subtype="message_changed")  # a forward's later edit, which lost its mark
+    _post(tmp_path, "Never.", "71.2", 27, sent=25, subtype="message_changed")
+    _post(tmp_path, "Never ever.", "", 28, sent=25, edited=28, previous_source_event_id="ev-71.2-27", subtype="message_changed")  # and one that names only its preview
     assert evidence_refusal(work, shown) is None
     _row, *followed = shown_rows(work)
     assert [(item["msg_id"], item.get("changes")) for item in followed] == [
@@ -247,6 +249,14 @@ def test_a_busy_account_or_a_later_connection_hides_no_later_word_and_a_limit_is
     monkeypatch.setattr(place_arrivals, "CHAT_SCAN_CAP", 1)  # the busiest account: the walk ends before it reaches the stop, and says so
     row, *followed = shown_rows(work)
     assert [item["msg_id"] for item in followed] == [cancel] and "too far back to read" in row["host_note"]
+
+
+def test_what_follows_two_shown_messages_names_the_newest_and_keeps_what_it_changes(tmp_path, work):
+    first, stop, second = _post(tmp_path, WORDS, "70.2", 12), _post(tmp_path, "Stop.", "70.3", 13), _post(tmp_path, "Stand five too.", "70.4", 15)
+    go = _post(tmp_path, "Go on then.", "70.3", 17, sent=13, edited=17, subtype="message_changed")
+    assert all(evidence_refusal(work, address) is None for address in (first, second))
+    rows = {row["msg_id"]: row for row in shown_rows(work)}
+    assert (rows[stop]["follows"], rows[go]["follows"], rows[go]["changes"]) == (first, second, stop) and set(rows) == {first, second, stop, go}
 
 
 def test_later_words_in_main_are_not_looked_for(tmp_path, work):

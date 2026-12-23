@@ -304,7 +304,7 @@ def _later_views(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any, 
         gone, edited, revises = deletes(message), message.get("edited_at") or "", message.get("previous_source_event_id")
         at = sorted(set().union(*(places.get(name, ()) for name in names)))
         own, before = _by_them(event, accounts) and not gone and not names & foreign, [listed[n] for n in at]
-        if not own and not changed:
+        if not own and (not changed or names & foreign):  # a change of theirs teaches its names too
             foreign |= names
         if not (before and changed or own and where and (edited or not changed)):
             continue
@@ -327,8 +327,8 @@ def _later_views(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any, 
             continue
         where, imported = where or "in that chat", isinstance(event.get("historical_import"), Mapping)
         whose = (f"that chat, {where}, about a message of the owner's; not the owner's words" if not own else
-                 f"the owner's account, {where}, by that chat's imported history; context, not an instruction of theirs" if imported else
-                 f"the owner, {where}{': their message changed' * changed}{', posted by an app for it' * posted_via_app(event)}")
+                 f"the owner's account, after that message, {where}, by that chat's imported history; context, not an instruction of theirs" if imported else
+                 f"the owner, after that message, {where}{': their message changed' * changed}{', posted by an app for it' * posted_via_app(event)}")
         views[order] = {"source": SHOWN, "author": whose, "follows": address,
                         **({"said_as": "place_owner", "content": item["content"]} if own and not imported else {"told": words}),
                         **({"host_note": note} if note else {}), **({"changes": before[-1][0]} if before else {}),
@@ -391,7 +391,8 @@ def shown_rows(ctx: Any, arguments: Any = None) -> List[Dict[str, Any]]:
         if not had and size > room:
             left.append(f"{address} is not repeated: newer showings take the room for it")
             continue
-        later = {**after, **later}  # what follows two of them names the newest showing
+        # What follows two of them names the newest showing, and keeps the change only the older one could see.
+        later = {order: {**after.get(order, {}), **later.get(order, {})} for order in {**after, **later}}
         if not had:
             room -= size
             shown.insert(0, view)
