@@ -781,6 +781,39 @@ def test_a_slow_process_table_leaves_the_settling_write_its_own_wait(tmp_path, m
     assert len(waits) == 2 and waits[1] == 30.0, waits
 
 
+def test_the_records_of_several_ended_services_are_removed_within_one_wait(tmp_path, monkeypatch):
+    """A lock another process holds for good costs a stop of several held services one bounded wait for the removals
+    of their records, not one for each."""
+    from types import SimpleNamespace
+
+    from ouroboros import owned_shutdown, process_census, process_custody, process_scope
+    from tests._launch_stop_shared import _MARK_B, _OTHER
+
+    rows = {pid: process_census._Row(pid, 2, pid, _OLD_BIRTH, 123.0, "alive", {marker})
+            for pid, marker in ((_PID, _MARK_A), (_OTHER, _MARK_B))}
+    world = _controlled(tmp_path, monkeypatch, rows)
+    held = []
+    for pid, marker in ((_PID, _MARK_A), (_OTHER, _MARK_B)):
+        row = _launch_row("t-a", marker=marker, pid=pid)
+        world.spawned(row)
+        held.append({"key": pid, "proc": _Held(pid, rows), "birth": _OLD_BIRTH, "markers": [marker],
+                     "drive_root": tmp_path, "custody": (tmp_path, row)})
+    clock, waits = [1000.0], []
+
+    def busy(_root, _rows, *, timeout_sec):
+        waits.append(timeout_sec)
+        clock[0] += timeout_sec
+        return False
+
+    monkeypatch.setattr(owned_shutdown, "forget_ledgered_rows", busy)
+    monkeypatch.setattr(process_custody, "_lock_wait", lambda: 30.0)
+    monkeypatch.setattr(process_custody, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=time.sleep))
+    answers = process_scope.end_held_processes(held, graceful=False)
+
+    assert not rows and all(answer["facts"]["exit_confirmed"] for answer in answers.values())
+    assert waits == [30.0, 0.0]
+
+
 # --------------------------------------------------------------------------- damaged custody, controlled identities
 
 

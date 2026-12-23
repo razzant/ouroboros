@@ -920,10 +920,9 @@ def end_held_processes(held: Iterable[Mapping[str, Any]], *, others: Iterable[Ma
         if facts["exit_confirmed"] and outcome.get("row"):
             # Beside a record step of the same launch, each retires the row it left: whichever publishes last, it goes.
             from ouroboros.owned_shutdown import forget_ledgered_rows
-            from ouroboros.process_custody import _lock_wait
 
             with contextlib.suppress(Exception):  # a record left behind only costs the next stop a look
-                forget_ledgered_rows(item["drive_root"], [outcome["row"]], timeout_sec=_lock_wait())
+                forget_ledgered_rows(item["drive_root"], [outcome["row"]], timeout_sec=lock_wait())
     for item in held:  # a confirmed leader is a corpse to reap; any other is polled, never waited for
         with contextlib.suppress(Exception):
             item["proc"].wait(timeout=5) if answers[item["key"]]["facts"]["exit_confirmed"] else item["proc"].poll()
