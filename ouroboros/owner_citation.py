@@ -280,8 +280,9 @@ def _later_views(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any, 
     Each event is judged by itself: a message or a dated edit of theirs in the shown message's thread or the chat's flow, where
     this focus may read it; then whatever changes or deletes a message listed here, whoever did it and wherever it was filed.
     Told as their words like the shown row; a deletion, another hand's change and an imported message as what they are. Not
-    listed: the same words told again (a link's preview), and what the work already holds. Which words stand is Safety's to
-    judge. Main and Projects are not looked through: a word there reaches running work itself."""
+    listed: a change of a message read here as another author's, the same words at no other time by a change that names
+    nothing it revises (a link's preview), and what the work already holds. Which words stand is Safety's to judge. Main and Projects are not looked through: a word there reaches
+    running work itself."""
     from ouroboros.chat_chain import format_address, row_address
     from ouroboros.dialogue_provenance import place_message_facts, row_provenance
     from ouroboros.held_notes import tool_restriction
@@ -296,40 +297,50 @@ def _later_views(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any, 
         events, whole = later_in_chat(canonical_data_root(ctx), row)
     except (StoreError, OSError, PlaceError) as exc:
         return {}, f"What they wrote in that chat since then cannot be read now ({type(exc).__name__})."
-    views, listed, had, closed = {}, {}, False, False  # ``listed``: a message's name → its (address, words, edited_at) here
-    for order, event, names, where, changed, sure in events:
+    views, listed, foreign, had, closed = {}, [], set(), False, False
+    places: Dict[Any, set] = {}  # a message's name → where in ``listed`` its (address, words, edited_at) stand
+    for order, event, names, where, changed in events:
         message, words = _mapping(event["transport"].get("message")), str(event.get("text") or "")
-        gone, edited = deletes(message), message.get("edited_at") or ""
-        own, before = _by_them(event, accounts) and not gone, [one for name in names for one in listed.get(name, ())]
-        if not (before and changed or own and where and sure) or not gone and any(words == said and edited in ("", at) for _, said, at in before):
+        gone, edited, revises = deletes(message), message.get("edited_at") or "", message.get("previous_source_event_id")
+        at = sorted(set().union(*(places.get(name, ()) for name in names)))
+        own, before = _by_them(event, accounts) and not gone and not names & foreign, [listed[n] for n in at]
+        if not own and not changed:
+            foreign |= names
+        if not (before and changed or own and where and (edited or not changed)):
             continue
         read = {"room_id": str(event["chat_id"]), "rows": True}
         if not before and tool_restriction(ctx, "memory_read", read) != (read, ""):
             closed = True
             continue
         found = format_address(row_address(event))
+        again = not gone and any(words == said and (when == edited if edited else not revises) for _, said, when in before)
+        if not again:
+            at = [len(listed)]
+            listed.append((found, words, edited))
+        for name in names:  # a repeat's too: the next change may name it
+            places.setdefault(name, set()).add(at[-1])
+        if again:
+            continue
         item, note = _corpus_item(ctx, found, event, accounts), revision_note(message)
-        for name in names:
-            listed.setdefault(name, []).append((found, words, edited))
         if held & _row_ids(event, item["row_sha256"]):
             had = True
             continue
         where, imported = where or "in that chat", isinstance(event.get("historical_import"), Mapping)
-        whose = (f"that chat, later {where}, about a message of the owner's; not the owner's words" if not own else
-                 f"the owner's account, later {where}, by that chat's imported history; context, not an instruction of theirs" if imported else
-                 f"the owner, later {where}{': their message changed' * changed}{', posted by an app for it' * posted_via_app(event)}")
+        whose = (f"that chat, {where}, about a message of the owner's; not the owner's words" if not own else
+                 f"the owner's account, {where}, by that chat's imported history; context, not an instruction of theirs" if imported else
+                 f"the owner, {where}{': their message changed' * changed}{', posted by an app for it' * posted_via_app(event)}")
         views[order] = {"source": SHOWN, "author": whose, "follows": address,
                         **({"said_as": "place_owner", "content": item["content"]} if own and not imported else {"told": words}),
                         **({"host_note": note} if note else {}), **({"changes": before[-1][0]} if before else {}),
                         **({"chat_facts": facts} if not (words or note) and (facts := place_message_facts(event)) else {}),
                         **({"edited_at": edited} if edited else {"reported_at": event["ts"]} if changed else {}),
                         **{key: item[key] for key in ("msg_id", "ts", "reply_to", "row_sha256") if item.get(key)}}
-    since = ("What that account wrote in this chat since then, and what became of it, follows as rows of their own, in the order it was written"
-             if views else "What that account wrote in this chat since then stands among this work's own rows" if had else
-             "This chat reported nothing that account wrote since then" if whole and not closed else
-             "Nothing that account wrote since then was found in the part of this chat that was read")
+    wrote = "that account wrote in this thread and the chat's flow since that message was sent"
+    since = (f"What {wrote}, and what became of it, follows as rows of their own, in the order it was written" if views else
+             f"What {wrote} stands among this work's own rows" if had else
+             f"Nothing {wrote} was {'reported' if whole and not closed else 'found in the part that was read'}")
     return views, (f"{since}{'' if whole else '; the oldest of it was too far back to read'}"
-                   f"{'; threads closed to this work were left out' * closed}; other rooms were not searched.")
+                   f"{'; threads closed to this work were left out' * closed}; other threads and rooms were not searched.")
 
 
 def _shown_view(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any, since: str = "") -> Tuple[Dict[str, Any], int]:
@@ -376,17 +387,18 @@ def shown_rows(ctx: Any, arguments: Any = None) -> List[Dict[str, Any]]:
             continue
         after, since = _later_views(ctx, address, row, accounts, held)
         view, size = _shown_view(ctx, address, row, accounts, since)
-        later.update(after)
-        if held & _row_ids(row, view["row_sha256"]):
-            continue
-        if size > room:
+        had = held & _row_ids(row, view["row_sha256"])
+        if not had and size > room:
             left.append(f"{address} is not repeated: newer showings take the room for it")
             continue
-        room -= size
-        shown.insert(0, view)
-    named, followed, cut = {view["row_sha256"] for view in shown}, [], []
+        later = {**after, **later}  # what follows two of them names the newest showing
+        if not had:
+            room -= size
+            shown.insert(0, view)
+    named, followed, cut = {view["row_sha256"]: view for view in shown}, [], []
     for _at, view in sorted(later.items(), reverse=True):  # the newest first; a row shown by name stands once
-        if view.get("row_sha256") in named:
+        if twin := named.get(view.get("row_sha256")):
+            twin.update({key: view[key] for key in ("changes",) if key in view})
             continue
         size = len(json.dumps(view, ensure_ascii=False, default=str))
         if size > room:

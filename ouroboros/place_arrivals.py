@@ -249,12 +249,12 @@ def _chat_since(root, row, here, since):
 
 def later_in_chat(root, row):
     """The events of this place row's chat written since its message, in the order they were written: ``(events, whole)``,
-    ``whole`` False where the chat could not be read back to that message. Each is ``(key, event, names, where, changed,
-    sure)``: what sorts it (the time it was written, the provider's order within one second); the row; the names that tie it to
-    its message; ``"in that thread"`` for the shown message's thread or the one opened under it, ``"in that chat's flow"`` (a
-    connector may give each post of a flow a thread of its own, named by the post), "" for another thread; whether it changes
-    or deletes a message, and whether it says so for sure (``_version``: a link's preview does not). Left out: the shown
-    message's own events (``message_now``) and what writes no words. Whose each is, and which words stand, is not told here."""
+    ``whole`` False where the chat could not be read back to that message. Each is ``(key, event, names, where, changed)``:
+    what sorts it (the time it was written, the provider's order within one second); the row; the names that tie it to its
+    message; ``"in that thread"`` for the shown message's thread or the one opened under it, ``"in that chat's flow"`` (a
+    connector may give each post of a flow a thread of its own, named by the post), "" for another thread; and whether it
+    changes or deletes a message. Left out: the shown message's own events (``message_now``) and what writes no words. Whose
+    each is, and which words stand, is not told here."""
     here, message, names = _told(row)
     if not here or not _dialogue_indexes(root):
         return [], True
@@ -266,12 +266,12 @@ def later_in_chat(root, row):
     for at, (event, there, message, tied) in events.items():
         if at in own or there != here or not (version := _version(event, at, message)):
             continue
-        _gone, changed, when, _, _words, sure = version
+        _gone, changed, when, *_ = version
         place, thread = reading_key(event, at)[1], str(event['transport'].get('thread_id') or '')
         if when < said or when == said and not changed and -1 < place < order:
             continue
         where = "in that thread" if thread in threads else "in that chat's flow" if thread in ('', str(message.get('message_id') or '')) else ""
-        later.append(((when, changed, place, at), event, tied, where, changed, sure))
+        later.append(((when, changed, place, at), event, tied, where, changed))
     return sorted(later, key=lambda item: item[0]), whole
 
 
