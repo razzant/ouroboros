@@ -1078,10 +1078,10 @@ def _origin_ref(root, task_id: str):
     else:
         with queue._queue_lock:
             running = queue.RUNNING.get(task_id)
-        ref = ((running or {}).get("task") or {}).get("origin_message_ref")
+        task = (running or {}).get("task") or {}
         if running is None:
             task = load_effective_task_result(root, task_id, materialize_artifacts=False) or {}
-            ref = task.get("origin_message_ref") or (task.get("metadata") or {}).get("origin_message_ref")
+        ref = task.get("origin_message_ref") or (task.get("metadata") or {}).get("origin_message_ref")
     return ref if isinstance(ref, dict) else None
 
 
@@ -1231,13 +1231,22 @@ def live_transport(root, meta: dict, room_binding: Callable[[], dict], task_id: 
     and its root's address, which alone needs the room's binding read. With a binding, the address rides
     beside it (``telegram_root``, read only by the bundled bridge, so another connector bound there keeps
     the row); an exact Reply's turn's progress gets where its answer goes but without the anchor, so Silent
-    mode replaces it as before; ``{}`` for any other row. An ordinary host status has a room even without a
-    live turn and never reloads completed work to reconstruct a Telegram route."""
+    mode replaces it as before; the two lines about an awaited reply whose model is out of reach (``reply_wait``) go to
+    the bot and chat that took the owner message its turn began with, and only there: the room's binding may change
+    or be forgotten between them. That address carries the mark, so a reply asked for in the app shows none; ``{}``
+    for any other row. An ordinary host status has a room even without a live turn and never reloads completed work
+    to reconstruct a Telegram route."""
     if _helper_card(meta, role, system_type, is_progress=is_progress):
         root_id = str(meta.get("root_task_id") or meta.get("parent_task_id") or "")
         if address := turn_reply_transport(root, root_id, anchor=False) or telegram_root_address(root, root_id):
             return _mirror_helper(room_binding(), address)
-    return turn_reply_transport(root, task_id, anchor=False, live_only=role == "system") if is_progress and task_id else {}
+    if not (is_progress and task_id):
+        return {}
+    address = turn_reply_transport(root, task_id, anchor=False, live_only=role == "system")
+    if wait := meta.get("reply_wait"):
+        address = address or telegram_root_address(root, task_id)
+        return {**address, ADDRESS: REPLY_ADDRESS, "reply_wait": wait} if address else {}
+    return address
 
 
 def delegated_activity_transport(root, task_id: str, bound: dict, meta: dict, *, role: str, system_type: str) -> dict | None:

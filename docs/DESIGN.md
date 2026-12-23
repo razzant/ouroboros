@@ -3695,7 +3695,10 @@ waiting for the owner, a wait for model access or for a lost connection to it, a
 timer- or mail-only wait, a
 run queued or paused on its own question, Pause or Stop now renews nothing; a
 handed-off answer stops the subagents too, and background work nobody asked for
-and unknown state never count. An action already sent when the answer leaves
+and unknown state never count. The chat has no card to say why it fell silent, so
+when a minute of redials does not bring the model back, a reply asked for in
+Telegram says there, and only there, that it waits, and once more that the model
+answers; a shorter break says nothing. An action already sent when the answer leaves
 may still be accepted after it, and Telegram may show the last action for up
 to five seconds more; no message, card, percentage or Stop button is added.
 

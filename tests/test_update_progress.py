@@ -166,6 +166,7 @@ def test_rejected_competing_executor_cannot_clear_or_advance_owner():
     @progress.observe_result
     def refused():
         progress.advance("applying")
+        progress.refuse("someone else's", ["theirs"])
         return JSONResponse({"error": "update lock is held"}, status_code=409)
 
     thread = threading.Thread(target=refused)
@@ -224,10 +225,18 @@ def test_a_restarted_server_reads_the_attempt_and_names_a_missing_conclusion(iso
 def test_an_interrupted_executor_is_never_shown_running_by_a_later_server(isolated_progress, monkeypatch):
     progress.begin()
     progress.advance("stopping_workers")  # the process died here: _finish never ran
+    stopping = dict(progress._current)
     _next_server(isolated_progress, monkeypatch)
     progress._boot_settled.set()
     view = progress.snapshot({})
     assert view["active"] is False and view["outcome"] == "unknown"
+    # One that died while its refused stop gave the work back had already said why it did not land.
+    monkeypatch.setattr(progress, "_current", stopping)
+    progress.refuse("update_writer_fence_blocked", ["service:web"])
+    _next_server(isolated_progress, monkeypatch)
+    view = progress.snapshot({})
+    assert (view["active"], view["outcome"], view["reason"], view["blockers"]) == (
+        False, "not_applied", "update_writer_fence_blocked", ["service:web"])
 
 
 
