@@ -163,7 +163,8 @@ def _alike(here, there) -> bool:
     if not cause or (phase, cause) == (phase0, cause0):
         return bool(cause)
     steps = zip_longest(cause, cause0, *(within or [[]]), *(within0 or [[]]), fillvalue="")
-    return (phase, text) == (phase0, text0) and all(step == step0 or _edited(step, step0, *bodies) for step, step0, *bodies in steps)
+    return (phase, len(cause), text) == (phase0, len(cause0), text0) and all(
+        step == step0 or _edited(step, step0, *bodies) for step, step0, *bodies in steps)
 
 
 def same_failure(here: list, there: list) -> bool:
@@ -294,9 +295,10 @@ def _failed(row: dict) -> str:
     return f"({phase}, {label(', '.join(cause[:2]) if phase == LOST else cause[0]) if cause else 'cause unread'})"
 
 
-def _at(failure: list) -> str:
-    """The step a failure stood at: two of them can say the same words."""
-    step = next((step for step in reversed(failure[1]) if "::" in step), "")
+def _at(failure: list, other: Optional[list] = None) -> str:
+    """The step to look at, for two failures can say the same words: the first one the ``other`` lacks, else the last."""
+    steps = [step for step in failure[1] if "::" in step]
+    step = next((step for step in steps if other and step not in other[1]), steps[-1] if steps else "")
     return f" [{_said([step])}]" if step else ""
 
 
@@ -311,9 +313,9 @@ def _entries(record: dict) -> list:
     if rows := record["broken"]:
         found.append((f"BROKEN BY THIS CHANGE ({len(rows)})", [
             f"{label(row['id'])} {_failed(row)}; without the change: {', '.join(dict.fromkeys(row['without'].values()))}\n    "
-            + _said(_texts(row["failures"])) + _at(row["failures"][0])
-            + (f"\n    without the change: {_said(_texts(row['failures_without']))}{_at(row['failures_without'][0])}"
-               if row.get("failures_without") else "")
+            + _said(_texts(row["failures"])) + _at(row["failures"][0], (row.get("failures_without") or [None])[0])
+            + (f"\n    without the change: {_said(_texts(row['failures_without']))}"
+               + _at(row["failures_without"][0], row["failures"][0]) if row.get("failures_without") else "")
             for row in rows]))
     if rows := record["unsettled"]:
         why = "; ".join(f"{commit[:12]} could not be asked ({_said([problem])})" for commit, problem in record.get("unasked", {}).items())
@@ -382,7 +384,7 @@ function statement(place, line, name) {  // `place`: a path or a file URL, as No
 const FRAME = /^\s*at (?:(.*?) \()?((?:file:\/\/|\/|[A-Za-z]:\\).*?):(\d+):\d+\)?$/;
 // What differs between two runs of one tree: this checkout's folder and temporary ones.
 const literal = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const FOLDERS = new RegExp([literal(root + sep), ...[tmpdir(), real(tmpdir())].map((place) => `${literal(place)}[^\\s'"]*[/\\\\]`)].join('|'), 'g');
+const FOLDERS = new RegExp([`${literal(root)}(?:[/\\\\]|(?![\\w.-]))`, ...[tmpdir(), real(tmpdir())].map((place) => `${literal(place)}[^\\s'"]*[/\\\\]`)].join('|'), 'g');
 const clean = (text) => String(text ?? '').replace(FOLDERS, '');
 const chain = (stack) => String(stack ?? '').split('\n').map((line) => line.match(FRAME)).filter(Boolean)
   .flatMap(([, name, place, line]) => statement(place, line, name)).reverse();  // what raised it last, as Python has it
@@ -392,7 +394,7 @@ const chain = (stack) => String(stack ?? '').split('\n').map((line) => line.matc
 const told = (error, own = true) => {
   const frames = chain(error?.stack), members = Array.isArray(error?.errors) ? error.errors : [];
   return [error?.name ?? typeof error, ...(frames.length || !own ? frames : [clean(error?.message ?? error)]),
-    ...members.flatMap((member) => told(member)), ...(error?.cause ? told(error.cause, false) : [])];
+    ...members.flatMap((member) => told(member, own)), ...(error?.cause ? told(error.cause, false) : [])];
 };
 
 // What ended a file: Node names the place, quotes its line, then prints the error and its stack.
@@ -410,8 +412,10 @@ export default async function* gate(source) {
   for await (const { type, data } of source) {
     const place = real(data?.file ?? '');  // relative to web/ where a file's output is reported, absolute elsewhere
     if (type === 'test:stderr') { said.set(place, (said.get(place) ?? '') + data.message); continue; }
-    if (type === 'test:diagnostic') {  // a promise nobody took is told here, with the line it was made at
-      noted.set(place, [...(noted.get(place) ?? []), clean(data.message).replace(/:\d+:\d+/g, '')]);
+    if (type === 'test:diagnostic') {  // a promise nobody took is told here, with the line it was made at, among a test's own notes
+      if (/unhandledRejection|uncaughtException/.test(data.message)) {
+        noted.set(place, [...(noted.get(place) ?? []), clean(data.message).replace(/:\d+:\d+/g, '')]);
+      }
       continue;
     }
     if (type === 'test:start') { open.set(place, [...(open.get(place) ?? []).slice(0, data.nesting), data.name]); continue; }

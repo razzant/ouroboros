@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import subprocess
 
 import pytest
 
@@ -403,6 +404,10 @@ def test_a_refusal_shows_the_case_that_broke_not_the_one_that_was_red_already():
     device, picture = (["call of kind=" + kind, BUG[1], f"assert None == '{kind}'"] for kind in ("device", "picture"))
     record = whose.judge({"t": [("red", [device, picture])] * 2}, [], [("start", {"t": ("red", [device])})])
     text = whose.render({**record, "starts": ["start"]}, 2000)
+    # Two failures that end in one helper with one text are told apart by the call that differs.
+    twice = whose.judge({"t": [("red", [FIRST])] * 2}, [], [("start", {"t": ("red", [SECOND])})])
+    said = whose.render({**twice, "starts": ["start"]}, 2000)
+    assert "no such device [t.py::test: wait(first)]" in said and "no such device [t.py::test: wait(second)]" in said
     assert "call of kind=picture" in text and "assert None == 'picture' [tests/t.py::test: assert found == []]" in text
     assert "device" not in text
 
@@ -485,12 +490,14 @@ def test_an_interpreter_kept_inside_the_checkout_is_no_part_of_a_failure(tmp_pat
     monkeypatch.setenv("OUROBOROS_TEST_TEMP_ROOT", str(tmp_path / "run"))
     cause, within, words = plugin["_cause"](Group(
         f"\x1b[91m<f at 0x7f1a>\x1b[39;49;00m of {root / 'tests/test_a.py'} in {tmp_path / 'run/w/gw3/out.txt'}"))
-    assert words.endswith("Group: <f at 0x> of tests/test_a.py in out.txt; over OSError: left open; over KeyError: 'name'")
+    assert words.endswith(f"Group: <f at 0x> of {pathlib.Path('tests/test_a.py')} in out.txt; over OSError: left open; over KeyError: 'name'")
     assert cause[2:] == ["OSError", "OSError: left open", "KeyError", "KeyError: 'name'"] and len(within) == len(cause)
     # An error under another one, which no statement of the tree led to, is its type: a library's words name a port.
     outer = ValueError("the service did not answer")
     outer.__cause__ = OSError("port=56392")
     assert plugin["_cause"](outer)[0] == ["ValueError", "ValueError: the service did not answer", "OSError"]
+    outer.__cause__ = Group("port=56559")  # nor do the members of a group that lies there
+    assert plugin["_cause"](outer)[0] == ["ValueError", "ValueError: the service did not answer", "Group", "OSError", "KeyError"]
     # Two methods of one name are told apart by their classes, and a test by each of the names it may be asked by.
     source = root / "product.py"
     source.write_text("class Backup:\n    def name(self): raise KeyError('name')\nclass Folder(Backup): pass\n", encoding="utf-8")
@@ -545,6 +552,30 @@ def test_what_a_recovered_module_brings_is_asked_too_even_when_its_session_ended
         return early if ids == ["t.py"] else early._replace(expected=frozenset(ids), finished=frozenset(ids))
     tries, unanswered = whose.attempts(red, None, alone)
     assert asked == [["t.py"], ["t.py::b"]] and unanswered == [] and tries["t.py::b"] == [("passed", [])]
+
+
+NOTES = '''const test = require('node:test');
+test('a note of its own', (t) => t.diagnostic(`took ${process.pid} ${process.hrtime()} ms`));
+Promise.reject(new TypeError('nobody took this'));
+'''
+
+
+@pytest.mark.skipif(not _usable_node(), reason="needs the gate's Node")
+def test_a_web_file_is_told_by_the_promise_nobody_took_not_by_what_its_tests_note(tmp_path):
+    from ouroboros.preflight_node import resolve_node
+
+    (tmp_path / "web/tests").mkdir(parents=True)
+    (tmp_path / "gate.mjs").write_text(whose.NODE_REPORTER, encoding="utf-8")
+    seen = []
+    for text in (NOTES, NOTES.replace("\ntest", "\n\n\ntest"), NOTES.replace("this'", "that'")):  # again, some lines lower, another one
+        (tmp_path / "web/tests/notes.test.js").write_text(text, encoding="utf-8")
+        journal = tmp_path / f"journal-{len(seen)}.jsonl"
+        done = subprocess.run([resolve_node(), "--test", f"--test-reporter={(tmp_path / 'gate.mjs').as_uri()}",
+                               f"--test-reporter-destination={journal}", "tests/notes.test.js"], cwd=tmp_path / "web", timeout=120)
+        session = whose.read_session(journal, done.returncode)
+        assert session.whole, session
+        seen.append(session.failures["web/tests/notes.test.js"])
+    assert whose.same_failure(seen[1], seen[0]) and not whose.same_failure(seen[2], seen[0])
 
 
 def test_a_test_that_never_ran_with_the_change_stops_it():

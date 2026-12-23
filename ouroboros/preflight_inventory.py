@@ -137,7 +137,7 @@ def _cause(error, own=True):
     under = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
     for inner in (*(members if isinstance(members, (tuple, list)) else ()), under):
         if isinstance(inner, BaseException):
-            more = _cause(inner, own=inner is not under)
+            more = _cause(inner, own=own and inner is not under)
             cause, within, words = cause + more[0], within + more[1], f"{words}; over {more[2]}"
     return cause, within, words
 
