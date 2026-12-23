@@ -15,8 +15,10 @@ def test_overview_receipt_prices_body_before_after_and_next_capture(tmp_path):
     old = store.write_knowledge_note(address, '---\ntype: note\nsummary: Metadata stays outside the body count.\n---\n'
                                     '# Overview\n\n' + 'Дословное понимание. ' * 4500 + 'x').current
     before = build_knowledge_sections(env)[0]
+    # The resident revision suffices even when the log is longer than a knowledge_read page.
+    revision = before.split('Revision of this overview: ')[-1].strip().removesuffix('.')
     reply = _knowledge_write(ctx, 'overview', content='# Overview\n\nA smaller authored map.', mode='overwrite',
-                             expected_revision=old.revision)
+                             expected_revision=revision)
     assert reply.startswith('✅')
     receipt = json.loads(reply.split('\n', 2)[1])
     current = store.read_knowledge_note(address)
@@ -44,6 +46,9 @@ def test_overview_receipt_prices_body_before_after_and_next_capture(tmp_path):
     unchanged = _knowledge_write(ctx, 'overview', content=current.text, mode='overwrite',
                                  expected_revision=current.revision)
     assert 'delta +0.00 tokens' in unchanged
+    # A rewrite is reversible from its receipt, including the original frontmatter.
+    assert _knowledge_write(ctx, **receipt['knowledge_revert']['arguments']).startswith('✅')
+    assert store.read_knowledge_note(address).text == old.text
 
 
 def test_ordinary_notes_remain_on_demand_and_overview_creation_prices_zero(tmp_path):
