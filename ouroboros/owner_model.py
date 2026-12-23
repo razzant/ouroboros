@@ -346,7 +346,7 @@ def _own_act_refusal(row: Mapping, carrier: Any, body: Mapping) -> str:
     work = SimpleNamespace(task_metadata=row.get("metadata") or {})
     if not cyber_pro(work):
         return "own_model_choice_needs_cyber_pro"
-    if work_choice(carrier):
+    if work_choice(carrier) or primary_choice_id(row.get("owner_model") or {}):  # a Follow from before the lead kept it
         return "owner_choice_binds"
     return "routing_rules_keep_local" if keeps_local(work, body["model"], bool(body.get("use_local")), row=row) else ""
 

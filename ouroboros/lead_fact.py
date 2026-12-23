@@ -258,10 +258,10 @@ def project_lead(fact: Any = None, task: Mapping | None = None, *, queued: bool 
             binding_changed = basis != "main" if pending_basis == "main" else not acting_on_lead
         moved = binding_changed or (model, local) != (result["model"], result["use_local"])
         if citation := cited_fields(carrier):
-            result = {key: value for key, value in result.items() if key not in ("cited", "own")}
+            result.pop("cited", None)
             # A fallback may be the primary's own model on another account: only an accepted reply ends it.
             if basis != "fallback" and not moved:
-                result.pop("primary", None)
+                result = {key: value for key, value in result.items() if key not in ("primary", "own")}
                 result.update(basis=carrier["source"], **citation)
             else:
                 result["primary"] = {"model": model, "use_local": local, "basis": carrier["source"], **citation}

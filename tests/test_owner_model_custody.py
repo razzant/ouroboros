@@ -1467,6 +1467,7 @@ def test_their_follow_of_main_and_their_pick_on_the_wait_card_hold_my_own_choice
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
     if theirs == "follow":
         from ouroboros.route_choice import lead_snapshot
+        from ouroboros.task_store import patch_document
 
         assert act(host, "follow").status_code == 200
         assert '"error": "owner_choice_binds"' in _switch_model(ctx, B, primary="set")
@@ -1474,6 +1475,9 @@ def test_their_follow_of_main_and_their_pick_on_the_wait_card_hold_my_own_choice
         assert held == lead_snapshot(held) == {"source": "main", "chosen": True}  # as a Continue carries it to the next work
         _tools, resumed = turn(host, monkeypatch, {"lead": lead_snapshot(held)})
         assert "model choice for this work binds" in _switch_model(resumed, B, primary="set")
+        write = load_task_result(host[0], "work")["owner_model"]  # a Follow recorded before the lead kept the mark
+        patch_document(host[0], "work", lambda row: {**row, "metadata": {**row["metadata"], "lead": {"source": "main"}}, "owner_model": write})
+        assert '"error": "owner_choice_binds"' in _switch_model(ctx, B, primary="set")
         return
     if theirs == "wait card":
         ctx.model_wait_context = SimpleNamespace(overrides={ctx.primary_route["role"]: {"model": A, "use_local": False}})
@@ -1483,6 +1487,21 @@ def test_their_follow_of_main_and_their_pick_on_the_wait_card_hold_my_own_choice
     ctx.model_wait_context.overrides.clear()
     ctx.route_choice = {"source": "room"}
     assert '"ok": true' in _switch_model(ctx, B, primary="set")  # a room's model alone never holds a work it opened
+
+
+def test_the_card_names_whose_choice_the_work_runs_on_and_whose_comes_next():
+    """His words for the model I chose make it his at once; for another model mine stays named while it still answers."""
+    def shown(fact, lead):
+        return lead_fact.project_lead({"use_local": False, **fact}, {
+            "metadata": {"lead": {"use_local": False, **lead}}, "owner_model": {"request_id": "r2", "action": "set"}})
+
+    mine, his = {"model": B, "basis": "mind", "own": True}, {"source": "owner_words", "cited": "Use it."}
+    same, other = shown(mine, {**his, "model": B}), shown(mine, {**his, "model": C})
+    assert same["basis"] == "owner_words" and "own" not in same and "pending" not in same
+    assert (other["basis"], other["own"], other["pending"]["model"]) == ("mind", True, C) and "own" not in other["pending"]
+    following = shown({"model": A, "basis": "main"}, {"source": "mind", "model": B})
+    assert following["pending"] == {"model": B, "use_local": False, "basis": "mind", "own": True} and "own" not in following
+    assert lead_fact._lead_primary_role(following["pending"]) == "lead"
 
 
 def test_the_supervisor_judges_cyber_pro_again_and_local_only_rules_outlive_my_choice(host, monkeypatch):
