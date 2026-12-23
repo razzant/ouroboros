@@ -661,7 +661,7 @@ def _compare_shared_wire(ci, sent, physical, meter, capture, spans, *, old_frame
     assert heads > 0
     expected = _wire_frame(ci, meter, meter_model, (floor.view_tokens(spans["story"]),
         floor.view_tokens("\n\n".join(spans[key] for key in ("late_reviews", "marks", "floor_note"))),
-        "1 story pages by first sentence", f"; held note heads: {heads:,} tokens stand whole"), reference=True)
+        "1 story records by first sentence", f"; held note heads: {heads:,} tokens stand whole"), reference=True)
     (page,) = [entry for entry in snapshot.story if entry["id"] == lead_id]
     lead = "\n" + _page_short(page, lead=True)
     (selected,) = [step for step in ("F5", "F5l") if lead_id in receipt["floor"].get("pointer_records", ())

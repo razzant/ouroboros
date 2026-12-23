@@ -48,7 +48,7 @@ _LIST_FORMS = {'F7a': ('F2', 'F7p', 'F7'), 'F5a': ('F5',), 'F8a': ('F8',)}
 _SHOWN = (("F2", "{} of my replies"), ("F7", "{} owner rows"), ("F7p", "{} other spoken rows"),
           ("F6w", "{} words of my other conversations"), ("F6g", "{} other conversations as their lines"),
           ("F6a", "{} count line of my other conversations (the window's last rung)"), ("F4", "{} room records"),
-          ("F5l", "{} story pages by first sentence"), ("F5", "{} pages or parts of my story"), ("F3", "{} retold rooms"),
+          ("F5l", "{} story records by first sentence"), ("F5", "{} pages or parts of my story"), ("F3", "{} retold rooms"),
           ("F1", "{} task fact lines"))
 _SHOWN += (("F7a", "{} aggregate row ranges"), ("F5a", "{} aggregate story lists"))
 _SHOWN += (("F8", "{} unsealed notes by label"), ("F8a", "{} aggregate note lists"))
@@ -220,7 +220,7 @@ def _elements(snapshot: mv.MemoryViewSnapshot) -> _Elements:
 
 
 def floor_elements(snapshot: mv.MemoryViewSnapshot) -> Tuple[Tuple[str, str, str, str], ...]:
-    """Ordered addressable forms, oldest first; F5 by covered-period start then sequence, across kinds.
+    """Ordered addressable forms, the longest untouched first: a story record by its newest row then its sequence, across kinds.
     Display order is independent. Core and governing words have no rung. F7 holds a project root's
     sealed rows of its human before the open ones: dated addresses, never a retelling. The elements are the
     snapshot's table's (``_elements``, listed once); their texts, which the table does not keep, are drawn here."""
