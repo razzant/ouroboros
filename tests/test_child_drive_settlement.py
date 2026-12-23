@@ -624,6 +624,7 @@ def test_carriers_that_never_answer_keep_the_drive_after_a_bound_and_say_so(tmp_
 
 
 @pytest.mark.parametrize(("fact", "takings"), [
+    ("a writer of the canonical store", [1]),  # no one waits for that store while the family's files are compared
     ("another work's copy is torn", [1]),  # its launch stands in the set under that work's name: it says nothing of this one
     ("a launch lands as the carriers are read", [1, 2]),  # that read could have missed one of the family: proven again
 ])
@@ -631,7 +632,21 @@ def test_what_the_last_check_finds_beside_a_launch_elsewhere(tmp_path, monkeypat
     data, drive = _finished_family(tmp_path, "task_drives")
     _process_table(monkeypatch)
     elsewhere, real = _Elsewhere(data, "ownership_set"), launch_custody.read_custody
+    real_check, real_ledger = drive_use.DriveUse.sources_changed, process_custody._read_ledger_records
     elsewhere()
+
+    def check(self, proof):
+        if fact.startswith("a writer"):
+            with store.acquisition_budget(0):
+                write_task_result(data, "neighbour", "completed")
+        return real_check(self, proof)
+
+    def ledger(root, **kwargs):
+        assert not queue._queue_lock._is_owned() or Path(root) == data, "another work's ledger opened under the queue lock"
+        return real_ledger(root, **kwargs)
+
+    monkeypatch.setattr(drive_use.DriveUse, "sources_changed", check)
+    monkeypatch.setattr(process_custody, "_read_ledger_records", ledger)
 
     def read(*args, **kwargs):
         custody = real(*args, **kwargs)
@@ -651,6 +666,64 @@ def test_what_the_last_check_finds_beside_a_launch_elsewhere(tmp_path, monkeypat
 
     guard = _queue_guard(beside)
     assert _settle(data, drive, guard=guard)["status"] == "removed" and guard.entries == takings
+
+
+def _ended(owner, command):
+    """An unmarked process of ``owner`` that has ended. All share one PID and one second, and differ in what they ran."""
+    return {"pid": 7_455_321, "owner_task": owner, "purpose": "query_data", "scope": "task",
+            "fingerprint": {"start_time": "Wed Dec 23 16:36:00 2026", "cmd_sha256": command}}
+
+
+@pytest.mark.parametrize(("seen", "reason"), [
+    ("its own ledger, beside a copy made elsewhere", drive_use.PROCESS_PENDING),
+    ("a process given an ended one's number within its second", drive_use.PROCESS_PENDING),
+    ("a torn copy two works could own", drive_use.PROCESS_UNKNOWN),
+    ("a stop's mark while the rows are read", drive_use.PROCESS_PENDING),
+    ("a commit in the drive's own store while the rows are read", "drive_occupant_changed"),
+])
+def test_what_a_move_has_seen_of_its_family_is_not_forgotten_by_a_fresh_proof(tmp_path, monkeypatch, seen, reason):
+    """The files were saved before the first proof. Whatever sends the move back for another, a sign that the family
+    wrote since keeps the drive, though the writer has ended and the next proof alone would find nothing."""
+    data, drive = _finished_family(tmp_path, "task_drives")
+    _process_table(monkeypatch)
+    _copy_recorded_elsewhere(data)
+    shared, real_rows = process_custody.ledger_path(data), drive_use.DriveUse.recheck
+    if seen.startswith("a process given"):
+        assert append_jsonl(shared, _ended("sibling", "first"))
+    elif seen.startswith("a torn copy"):
+        assert append_jsonl(shared, _ended("elsewhere", "first"))
+        assert owned_shutdown.record_ledgered_process(drive, _ended("sibling", "second"))
+    elif seen.startswith("a stop's mark"):
+        assert owned_shutdown.record_ledgered_process(data, _ended("sibling", "first"))
+    else:
+        write_task_result(drive, TASK, "completed")
+
+    def before_the_last_check(entry):
+        if entry != 1:
+            return
+        if seen.startswith("its own ledger"):
+            assert append_jsonl(process_custody.ledger_path(drive), _ended(TASK, "first"))
+            _copy_recorded_elsewhere(data)
+        elif seen.startswith("a process given"):
+            assert append_jsonl(shared, _ended("sibling", "second"))
+        elif seen.startswith("a torn copy"):
+            torn = owned_shutdown.installation_root(data) / "state" / owned_shutdown.PENDING_DIRNAME / "pid-7455321.torn.json"
+            torn.parent.mkdir(parents=True, exist_ok=True)
+            torn.write_text("{", encoding="utf-8")
+
+    def rows(self, proof, txn):
+        if seen.startswith("a stop's mark"):
+            assert owned_shutdown._stamp(data, "unconfirmed_since", lambda entry: entry.get("owner_task") == "sibling")
+        elif seen.startswith("a commit"):
+            outside = sqlite3.connect(store.store_path(drive), isolation_level=None)
+            outside.execute("INSERT INTO tasks(task_id, status) VALUES ('late', 'running')")
+            outside.close()
+        return real_rows(self, proof, txn)
+
+    monkeypatch.setattr(drive_use.DriveUse, "recheck", rows)
+    guard = _queue_guard(before_the_last_check)
+    outcome = _settle(data, drive, guard=guard)
+    assert (outcome["status"], outcome["reason"]) == ("retained", reason) and drive.is_dir() and guard.entries == [1]
 
 
 def test_a_late_write_in_the_drives_own_store_is_not_proven_away(tmp_path, monkeypatch):

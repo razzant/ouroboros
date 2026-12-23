@@ -290,7 +290,7 @@ class DriveUse:
         self._scope_reads = {}
         self._quiet = [None, {}]  # moves: the family last proven, and {address: (its owners, stamps)} where nothing held
         self._named = {}  # a move's probe: {task: what the custody union its proof rests on names it with}
-        self._stores = {}  # {drive: what the first proof of its move read of its own store}
+        self._first = {}  # {drive: the first proof of its move}: a later one never forgets what it has seen
         self._underived = None
         self._underived_read = False
         self._ownership = None
@@ -305,7 +305,7 @@ class DriveUse:
         probe._facts, probe._launches, probe._drive_ledgers = self._facts, self._launches, self._drive_ledgers
         probe._known = self._launches.get("read")
         probe._scope_reads, probe._underived = self._scope_reads, self._underived
-        probe._quiet, probe._stores = self._quiet, self._stores
+        probe._quiet, probe._first = self._quiet, self._first
         if probe.queue is not None and self.live is task_settlement_liveness:
             probe._ownership = TaskOwnershipRead(self.root, signed_result=probe._ownership_row)
         return probe
@@ -530,7 +530,7 @@ class DriveUse:
         found = retained_processes(self.root, custody, matches=lambda owner, _root: owners is None or str(owner) in owners,
                                    watch=owned_path, checkpoint=self._checkpoint)
         return _LaunchUse(_process_holds(found), stamps, common, inputs, ledgers, {id(row) for row in custody.rows},
-                          _launches_named(custody), importing)
+                          _launches_named(custody, owners), importing)
 
     def _launch_sample(self, use):
         """The custody union this proof may use, and why no read of it stood (``""`` when one did).
@@ -718,13 +718,17 @@ class DriveUse:
             why, proof.execution_store = self._execution_processes(drive, occupants, proof)
             if why:
                 return Use(reason=why)
-            if self.moving and self._stores.setdefault(drive, proof.execution_store) != proof.execution_store:
-                return Use(reason=PROCESS_PENDING)  # written since the first proof: what this move published is older
             # D08 drains/checkpoints this store after the off-Q read. Its
             # logical witness and drained stamp are rechecked by the mover.
             # The other stores' untouched physical stamps stay in the proof.
             for path in _execution_store_paths(drive):
                 proof.scopes.pop(path)
+            # What this move published was read before its first proof: a file of the family's, or this store, written
+            # since that proof holds as it would at its own last check, whatever sent the move back for another.
+            first = self._first.setdefault(drive, proof) if self.moving else proof
+            if first.execution_store != proof.execution_store or any(
+                    proof.scopes.get(path) != stamp for path, stamp in first.scopes.items() if path not in first.shared):
+                return Use(reason=PROCESS_PENDING)
             return proof
         except (OSError, ValueError, TypeError, AttributeError, KeyError, StoreError) as exc:
             return Use(reason="store_busy" if isinstance(exc, StoreBusy) else PROCESS_UNKNOWN)
@@ -749,7 +753,7 @@ class DriveUse:
         """One drive's gate; during selection never retain full result bodies in the pass."""
         proof, seen = Use(), set()
         if not self.moving:
-            self._stores.pop(drive, None)  # a new attempt publishes from what it finds now
+            self._first.pop(drive, None)  # a new attempt publishes from what it finds now
         try:
             self._reuse_rows(occupants)
             # Establish each occupant's own read separately, before a family's read can
@@ -821,16 +825,20 @@ class DriveUse:
         try:
             custody = read_custody(self.root, every_drive=True, owners=proof.stamps,
                                    watch=lambda *paths, shared=False: stamps.update((path, _scope_stamp(path)) for path in paths))
-            named = _launches_named(custody)
+            named = _launches_named(custody, proof.stamps)
         except (OSError, ValueError, TypeError, AttributeError, KeyError):
             return hold
         if _first_seen(named, self._named if self._known is None else self._known.named, proof.stamps):
             return PROCESS_PENDING  # said here, before anything that asks for another proof: by then it can be gone
-        others = {launch for owner, launches in named.items() if owner not in proof.stamps for launch, _birth in launches}
-        if not custody.readable or custody.blind or custody.damaged - others or process_sources_changed(stamps):
+        ours, others = ({launch for owner, launches in named.items() if (owner in proof.stamps) is mine for launch, _birth in launches}
+                        for mine in (True, False))
+        if (not custody.readable or custody.blind or custody.damaged - (others - ours)
+                or process_sources_changed(stamps)
+                or any(said - self._named.get(task, {}).get(launch, _NO_LAUNCH)
+                       for task in proof.stamps for launch, said in named.get(task, {}).items())):
             return hold
-        return "" if all(said <= self._named.get(task, {}).get(launch, _NO_LAUNCH)
-                         for task in proof.stamps for launch, said in named.get(task, {}).items()) else hold
+        proof.scopes.update((path, stamps[path]) for path in proof.shared)  # as they were last read
+        return ""
 
     def recheck(self, proof, txn):
         """Under Q, claim locks and the store barrier: only addressed canonical facts."""
@@ -848,6 +856,8 @@ class DriveUse:
                 return "canonical_changed"
         if drive_work_open(self.root, proof.trees, proof.stamps, transaction=txn):
             return RELATED_ACTIVE
+        if process_sources_changed({path: proof.scopes[path] for path in proof.shared}):
+            raise Overtaken(SHARED_MOVED)  # since ``sources_changed``, while the rows were read
         return ""
 
 
@@ -908,21 +918,27 @@ _PROCESS_REASONS = {"": "", "pending": PROCESS_PENDING, "live": PROCESS_LIVE, "u
 _PROCESS_ORDER = {reason: rank for rank, reason in enumerate(("", SHARED_MOVED, *list(_PROCESS_REASONS.values())[1:]))}
 
 
-def _launches_named(custody):
-    """{task: {(id, birth): the rows and records that name it by this launch in this read, whole}}. The birth, since an
-    unmarked row's id is its PID, which a later process can be given; whole, since what a stop still owes, or a
-    member it found, comes to stand beside an unchanged id, as does a ledger that could not be read."""
+def _launches_named(custody, owners=None):
+    """{task: {(id, birth): the rows and records that name it by this launch in this read, whole}}. The birth is all that
+    was measured of the process, since an unmarked row's id is its PID, which a later one can be given; whole, since
+    what a stop still owes, or a member it found, comes to stand beside an unchanged id, as does a ledger that could
+    not be read. With ``owners`` other works' launches are told by id and birth alone."""
     from ouroboros.process_custody import custody_record_id
+
+    def whole(value):
+        return json.dumps(value, sort_keys=True, default=str)
 
     named = defaultdict(lambda: defaultdict(set))
     for row in custody.rows:
-        if row.get("owner_task"):
-            launch = custody_record_id(row), str((row.get("fingerprint") or {}).get("start_time") or "")
-            named[str(row["owner_task"])][launch].add(json.dumps([row, id(row) in custody.unknown], sort_keys=True, default=str))
+        if owner := str(row.get("owner_task") or ""):
+            said = named[owner][custody_record_id(row), whole([row.get("fingerprint"), row.get("kernel_birth")])]
+            if owners is None or owner in owners:
+                said.add(whole([row, id(row) in custody.unknown]))
     for entry in custody.records:
         if owner := str(entry.get("owner_task") or entry.get("task_id") or ""):
-            launch = str(entry.get("record_id") or ""), str(entry.get("birth") or "")
-            named[owner][launch].add(json.dumps(entry, sort_keys=True, default=str))
+            said = named[owner][str(entry.get("record_id") or ""), str(entry.get("birth") or "")]
+            if owners is None or owner in owners:
+                said.add(whole(entry))
     return named
 
 

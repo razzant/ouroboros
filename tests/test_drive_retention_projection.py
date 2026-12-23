@@ -279,17 +279,15 @@ def test_a_pass_stopped_in_its_first_layout_records_the_place_it_reached(tmp_pat
 
     root, stopping = tmp_path / "data", []
     _families(root, {"lead": ["a", "c"]})
-    real = headless.prune_task_drives
     monkeypatch.setattr(server_maintenance, "DATA_DIR", root)
     monkeypatch.setattr(server_maintenance, "_stop_requested", lambda _event: bool(stopping))
     monkeypatch.setattr(headless, "prune_headless_task_drives", lambda *_a, **_k: (stopping.append(True), {
         "cursor": "lead/helper", "pruned": [{"task_id": "helper"}], "skipped": [], "errors": [], "arrivals": []})[1])
-    monkeypatch.setattr(headless, "prune_task_drives", lambda *args, **kwargs: real(*args, **kwargs))
+    monkeypatch.setattr(headless, "prune_task_drives", lambda *_a, **_k: pytest.fail("a layout begun after the stop"))
 
     server_maintenance._run_drive_custody_pass()
 
     assert maintenance_jobs.job(root, "drive_settlement")["cursor"]["headless"] == "lead/helper"
-    assert (root / "task_drives" / "a").is_dir(), "the layout it had not begun is left as it was"
 
 
 def test_a_pass_reads_a_family_once_for_all_its_drives(tmp_path, monkeypatch):

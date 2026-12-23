@@ -1555,16 +1555,17 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
                     with measured("service_logs_recheck"):
                         if not drive_service_logs_current(drive, occupants, logs):
                             raise _Retained("service_logs_uncustodied")
+                    stands = lambda: recheck_store() == stamp and (_identity(base), _identity(drive)) == drive_identity
                     with measured("store_stamp_recheck"):
-                        if recheck_store() != stamp or (_identity(base), _identity(drive)) != drive_identity:
+                        if not stands():
                             raise _Retained("drive_occupant_changed")
                         if probe is not None and (hold := probe.sources_changed(proof)):
                             raise (drive_use.Overtaken if hold == drive_use.SHARED_MOVED else _Retained)(hold)
                     if probe is not None:  # last: no writer of the canonical store waits while a large family's files are compared
                         if hold := probe.recheck(proof, stack.enter_context(drive_use.barrier(canonical))):
                             raise _Retained(hold)
-                    if closed():
-                        raise _Retained("generation_closed")
+                    if closed() or not stands():  # the drive itself once more, after the rows
+                        raise _Retained("generation_closed" if closed() else "drive_occupant_changed")
                     with measured("rename"):
                         os.replace(base, trash)
                     if report is not None and "trash" in report:  # at the move: whatever fails later, the drive is this entry
