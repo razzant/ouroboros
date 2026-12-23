@@ -101,12 +101,16 @@ def test_the_previous_wake_says_what_it_cost_and_whose_answer_was_its_last(tmp_p
     assert previous.partition("; its line: ")[0].endswith(f" ago{said}"), previous
 
 
-@pytest.mark.parametrize("status,word", [("completed", "Done"), ("failed", "Failed"),
-                                        ("cancelled", "Stopped")])
+@pytest.mark.parametrize("status,word", [
+    ("completed", "Done"),
+    ("failed", "Stopped (cut off, nobody stopped it) at an unknown time; cause: The task was cut off before it could finish, "
+               "and no cause was recorded"),
+    ("cancelled", "Stopped (who stopped it is not recorded) at an unknown time; cause: not recorded")])
 def test_previous_wake_uses_card_outcome_words_and_never_guesses_completion_time(tmp_path, status, word):
     row = seed_wake(tmp_path, status=status, outcome_axes={}, terminal_time=None)
     previous = wake.previous_wake_text(tmp_path, row["task_id"], now=T0)
-    assert previous.startswith(f"{row['task_id']}, {word} at an unknown time{UNPRICED}; its line: no line;")
+    said = word if "unknown time" in word else f"{word} at an unknown time"
+    assert previous.startswith(f"{row['task_id']}, {said}{UNPRICED}; its line: no line;")
     assert previous.endswith(f"its note: «{row['result']}»")
 
 
@@ -2433,7 +2437,7 @@ def test_terminals_no_chat_row_announced_reach_the_next_wake_once(tmp_path):
     assert second.window["transitions_basis"] == "accepted_inventory"
     assert [(kind, offset) for kind, offset, _line in second.events] == [("task_terminal", None)] * 2
     lines = _lines(second)
-    assert lines[0].startswith("- child task kid1 of root1 Failed, completion time not recorded (last updated 8 min ago)")
+    assert lines[0].startswith("- child task kid1 of root1 Stopped (cut off, nobody stopped it), completion time not recorded (last updated 8 min ago)")
     assert lines[1].startswith("- task root1 Done, completion time not recorded (last updated 6 min ago)")
     assert "Recorded in task results with no chat row in this window" in second.full_text()
     assert not any("old" in line.split()[2] for line in lines)
@@ -2955,7 +2959,7 @@ def test_first_wake_uses_late_publication_when_old_readiness_debt_remains(tmp_pa
            terminal_time={"occurred_at": _iso(T0 - 86400), "source": "executor_terminal"})
     first = _wake(tmp_path, None, T0)
     assert len(first.events) == 1 and first.events[0][0] == "task_terminal"
-    assert "task late Failed" in first.events[0][2]
+    assert "task late Stopped (cut off, nobody stopped it)" in first.events[0][2]
     assert _wake(tmp_path, first.boundary, T0 + 600).events == ()
 
 

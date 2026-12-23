@@ -105,3 +105,9 @@ def recorded_phase(row: Dict[str, Any]) -> str:
     ending = outcome_ending(row, {})
     today = DISPLAY_PHASE.get(ending, ending)
     return today if today in {"cancelled", "warn"} else phase
+
+
+def recorded_notice(row: Dict[str, Any]) -> Dict[str, Any]:
+    """The ``completion_notice`` a saved ending row shows, its phase read by today's rule (``recorded_phase``)."""
+    notice = dict(row["completion_notice"])
+    return {**notice, "phase": recorded_phase(row)} if notice.get("phase") else notice

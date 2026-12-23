@@ -27,7 +27,7 @@ from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID, is_a2a_chat_id
 from ouroboros.deployment_policy import managed_model_roles, served_wait
 from ouroboros.dialogue_provenance import agent_note_text, declared_author
 from ouroboros.host_notice import project_notice_display
-from ouroboros.outcome_ending import recorded_phase
+from ouroboros.outcome_ending import recorded_notice
 from ouroboros.project_registry_recovery import recovery_notice
 from ouroboros.room_archive import registry_reservations
 from ouroboros.gateway._helpers import coerce_int
@@ -823,9 +823,7 @@ def _collect_chat_rows(
                 rec["text"] = strip_markdown(rec["text"])
                 for key in ("terminal_time", "completion_notice", "outcome_axes"):
                     if isinstance(entry.get(key), dict):
-                        rec[key] = dict(entry[key])
-                if rec.get("completion_notice", {}).get("phase"):
-                    rec["completion_notice"]["phase"] = recorded_phase(entry)
+                        rec[key] = recorded_notice(entry) if key == "completion_notice" else dict(entry[key])
                 for key in ("project_id", "project_name", "task_name", "target_label", "status", "completion_answer",
                             "completion_reason", "delivery_id", "handoff_id", "wake_summary", "project_row_address"):
                     if key in entry:

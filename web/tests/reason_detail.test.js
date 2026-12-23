@@ -920,8 +920,9 @@ test('the child shows this attempt’s required-book refusal and keeps a receipt
     const untyped = summarizeChatLiveEvent({ ...evt, reason_code: '', completion_notice: undefined });
     assert.equal(untyped.childFailure?.text, 'raw diagnostic');
     const noError = summarizeChatLiveEvent({ ...evt, reason_code: '', completion_notice: undefined, error: '' });
-    assert.equal(noError.childFailure?.text, taskReasonPhrase('cause_unrecorded'), 'never a bare Stopped');
-    assert.match(noError.fullBody, /Partial findings\./);
+    assert.equal(noError.childFailure, null);
+    assert.equal(noError.activityPreview, 'Partial findings.');
+    assert.ok(noError.fullBody.includes(taskReasonPhrase('cause_unrecorded')), 'its details say that no cause was recorded');
     const unknown = summarizeChatLiveEvent({ ...evt, reason_code: 'future_failure', completion_notice: undefined });
     assert.equal(unknown.childFailure?.text, 'raw diagnostic');
     assert.deepEqual(unknown.childFailure.source, { kind: 'literal', value: 'raw diagnostic' });

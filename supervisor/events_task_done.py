@@ -102,13 +102,13 @@ def _finished_with_warnings(
 def _completed_lifecycle_display(
     task_done_event: Dict[str, Any], result: Dict[str, Any] | None = None,
 ) -> str | None:
-    """The verb for a `completed` lifecycle whose OUTCOME is not clean.
+    """The verb for a `completed` or `failed` lifecycle whose OUTCOME says another word.
 
     #1087: the card and Telegram fold the axes into one phase; the chat line
     must speak the same word. A completed lifecycle can still end `error` (a
-    failed review, objective or artifacts), and `_finished_with_warnings`
-    deliberately answers False for that phase — so answering only "warnings"
-    let such a child read "✅ … completed". Returns None for a clean outcome.
+    failed review or objective), and a failed one mostly was cut off, which
+    reads Stopped; `_finished_with_warnings` deliberately answers False for
+    both phases. Returns None where the lifecycle's own word stands.
     Lifecycle-keyed fields (`subagent_event`, progress_meta `status`) are never
     touched: only what the human line SAYS follows the phase.
     """
@@ -662,7 +662,7 @@ def _finish_task_done_dispatch(
                 STATUS_INTERRUPTED: (STATUS_INTERRUPTED, STATUS_INTERRUPTED),
             }.get(status)
             subagent_event, verb = status_display or (status or "done", status or "finished")
-            if status == STATUS_COMPLETED:
+            if status in {STATUS_COMPLETED, STATUS_FAILED}:
                 # The verb only: `subagent_event` and progress_meta `status` stay the
                 # lifecycle values every card and Telegram consumer keys on.
                 verb = _completed_lifecycle_display(task_done_event, effective_result) or verb

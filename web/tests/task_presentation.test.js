@@ -59,10 +59,11 @@ const terminalCases = [
     // The debt list rides along: the host twin states this cause only while the
     // row still owes it, so a fixture without it would describe a record the
     // durable writers no longer render this way.
-    ['Failed', {
+    ['Failed', { status: 'completed', outcome_axes: { review: { status: 'fail' } } }, { phase: 'error', headline: 'Failed' }],
+    ['cut off', {
         status: 'failed', reason_code: 'delegated_custody_unreconciled',
         delegated_runs_unreconciled: ['run-a1'],
-    }, { phase: 'error', headline: 'Failed' }],
+    }, { phase: 'cancelled', headline: 'Stopped' }],
     ['Stopped', { status: 'cancelled' }, { phase: 'cancelled', headline: 'Stopped' }],
 ];
 
@@ -105,9 +106,9 @@ test('live task_done and replay/log task truth have phase and headline parity', 
     assert.deepEqual({ phase: finalizing.phase, terminal: finalizing.terminal }, { phase: 'working', terminal: false });
 });
 
-test('typed terminal status drives an error phase on live and replay cards', () => {
+test('typed terminal status drives the ending phase on live and replay cards', () => {
     const failed = { task_terminal_status: 'failed' };
-    assert.equal(taskTerminalPhase(failed), 'error');
+    assert.equal(taskTerminalPhase(failed), 'cancelled');
     assert.equal(taskDoneIsTerminal(failed), true);
     assert.match(
         chatSource,
@@ -119,10 +120,10 @@ test('typed terminal status drives an error phase on live and replay cards', () 
 test('canonical replay status wins over a stale row without erasing open post-work', () => {
     const record = { status: 'running', task_terminal_status: 'failed' };
     assert.equal(taskDoneIsTerminal(record), true);
-    assert.equal(taskTerminalPhase(record), 'error');
+    assert.equal(taskTerminalPhase(record), 'cancelled');
     const waiting = { ...record, root_phase_checkpoint: { post_task_synthesis: 'running' } };
     assert.equal(taskDoneIsTerminal(waiting), false);
-    assert.equal(taskTerminalPhase(waiting), 'error');
+    assert.equal(taskTerminalPhase(waiting), 'cancelled');
 });
 
 test('interrupted task_done remains retryable and cannot finish a root card', () => {
@@ -160,7 +161,7 @@ test('history keeps one ending per task: a later lifecycle wins, detail refines 
     const final = { task_id: 't', role: 'assistant', text: 'Stopped.', ts: '2026-09-05T00:00:10Z' };
     const newer = select([progress, { ...final, task_terminal_status: 'completed' }]);
     assert.deepEqual([newer.phase, newer.drawn], ['done', true], 'the newer final of another lifecycle is the last word');
-    assert.equal(select([progress, { ...final, task_terminal_status: 'failed' }]).phase, 'error', 'the same lifecycle keeps its detail');
+    assert.equal(select([progress, { ...final, task_terminal_status: 'failed' }]).phase, 'cancelled', 'the same lifecycle keeps its detail');
     const answer = select([{ ...final, task_terminal_status: 'completed', outcome_axes: { execution: { status: 'ok' } } }]);
     assert.deepEqual([answer.phase, answer.rich, answer.drawn], ['done', true, false], 'an answer applies its facts, draws no row');
     // An unnumbered receipt cannot lend its quiet effect to a known attempt in the same physical task.
@@ -204,7 +205,7 @@ test('owner soft-stop is factual Done and keeps its marker in details', () => {
     assert.doesNotMatch(live.headline, /owner_requested_finalization/);
 });
 
-test('failed child remains a compact local fact without owner-alarm semantics', () => {
+test('a cut-off child remains a compact local fact without owner-alarm semantics', () => {
     const child = summarizeChatLiveEvent({
         type: 'send_message', is_progress: true, delegation_role: 'subagent',
         parent_task_id: 'root-working', subagent_task_id: 'child-failed',
@@ -213,9 +214,9 @@ test('failed child remains a compact local fact without owner-alarm semantics', 
         // Like the parity fixture above: the custody cause is named only while its debt is owed (#1583).
         delegated_runs_unreconciled: ['run-a1'],
     });
-    assert.equal(child.phase, 'error');
+    assert.equal(child.phase, 'cancelled');
     assert.equal(child.terminal, true);
-    // Identity only; the chip carries `Failed` (DESIGN.md §4), the headline never does.
+    // Identity only; the chip carries `Stopped` (DESIGN.md §4), the headline never does.
     assert.equal(child.headline, 'researcher');
     assert.doesNotMatch(child.body, /delegated_custody_unreconciled/);
     assert.match(child.fullBody, /Some delegated work was never reconciled\./);
@@ -226,7 +227,7 @@ test('failed child remains a compact local fact without owner-alarm semantics', 
         subagent_role: 'researcher', subagent_event: 'failed', status: 'failed',
         error: 'daemon unreachable', reason_code: 'delegated_custody_unreconciled',
     });
-    assert.equal(settled.phase, 'error');
+    assert.equal(settled.phase, 'cancelled');
     assert.doesNotMatch(settled.fullBody, /never reconciled/);
     assert.match(settled.fullBody, /daemon unreachable/);
     assert.doesNotMatch(child.fullBody, /Reason: /, 'no machine label in front of the owner sentence');
@@ -323,17 +324,17 @@ test('#1110 an observed outcome owns the chip while Finalizing states itself bes
     // status settled — NEVER from a failed tool call, which is diagnostics.
     assert.equal(taskTerminalSummary({
         status: 'failed', task_phase: 'finalizing',
-    }).observedOutcome, 'error');
+    }).observedOutcome, 'cancelled');
     assert.equal(taskTerminalSummary({ status: 'failed', task_phase: 'finalizing' }).terminal, false);
     // R1 (#1110): a finalizing REPLAY row often carries no stamp — history merges
     // the result's canonical axes, not `task_terminal_status`. The settled
-    // lifecycle inside those axes is the same knowledge: the Failed is painted,
+    // lifecycle inside those axes is the same knowledge: the Stopped is painted,
     // the hold stays secondary. A still-running lifecycle stays unobserved.
     const unstampedFailed = taskTerminalSummary({
-        task_phase: 'finalizing', outcome_final: false, outcome_phase: 'error',
+        task_phase: 'finalizing', outcome_final: false, outcome_phase: 'cancelled',
         outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed', reason_code: 'provider_unavailable' } },
     });
-    assert.equal(unstampedFailed.observedOutcome, 'error');
+    assert.equal(unstampedFailed.observedOutcome, 'cancelled');
     assert.equal(unstampedFailed.terminal, false);
     assert.equal(taskTerminalSummary({
         task_phase: 'finalizing', outcome_axes: { lifecycle: { status: 'running' } },
@@ -692,7 +693,7 @@ test('ordinary early-final handler consumes producer status without ending lifec
     });
     try {
         for (const [kind, fact, expectedPhase, label, tail] of [
-            ['failure', { task_terminal_status: 'failed' }, 'error', 'Failed', 'Finalizing…'],
+            ['cut-off', { task_terminal_status: 'failed' }, 'cancelled', 'Stopped', 'Finalizing…'],
             ['warning', { task_terminal_status: 'completed', outcome_axes: { execution: { status: 'degraded' } } },
                 'warn', 'Done with warnings', 'Finalizing…'],
             ['no-outcome', {}, 'working', 'Finalizing…', ''],

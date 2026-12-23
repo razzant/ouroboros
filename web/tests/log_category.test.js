@@ -17,7 +17,11 @@ const logEventsSource = readFileSync(new URL('../modules/log_events.js', import.
 // [name, event, expected phase, expected category]
 const TABLE = [
     // genuine failures with typed facts
-    ['failed task_done', { type: 'task_done', task_id: 't', status: 'failed', reason_code: 'tool_failure' }, 'error', 'errors'],
+    // A task cut off reads Stopped, calm, and stays a failure of the log; a person's Stop is none.
+    ['cut-off task_done', { type: 'task_done', task_id: 't', status: 'failed', reason_code: 'tool_failure' }, 'cancelled', 'errors'],
+    ['rejected task_done', { type: 'task_done', task_id: 't', status: 'completed', outcome_axes: { review: { status: 'fail' } } }, 'error', 'errors'],
+    ['task_done of a pressed Wrap up', { type: 'task_done', task_id: 't', status: 'failed', reason_code: 'owner_requested_finalization',
+        outcome_axes: { execution: { status: 'failed' } }, cancel_origin: { source: 'http_graceful', stop_policy: 'finalize_then_cancel' } }, 'cancelled', 'tasks'],
     ['live tool failure', { type: 'tool_call_finished', tool: 'run_command', is_error: true }, 'error', 'errors'],
     ['tool timeout', { type: 'tool_call_timeout', tool: 'delegate_wait', timeout_sec: 30 }, 'timeout', 'errors'],
     ['LLM call failure (live)', { type: 'llm_round_error', error: 'boom' }, 'error', 'errors'],
@@ -45,7 +49,7 @@ const TABLE = [
     ['unknown quiet event', { type: 'future_scheduler_tick' }, 'info', 'system'],
 ];
 
-test('Logs category is derived from the typed phase of the same projection', () => {
+test('Logs category is derived from the typed failure of the same projection, never from a colour', () => {
     for (const [name, evt, phase, category] of TABLE) {
         const view = summarizeLogEvent(evt);
         assert.equal(view.phase, phase, `${name}: phase`);

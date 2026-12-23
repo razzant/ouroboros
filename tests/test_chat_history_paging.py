@@ -493,7 +493,7 @@ def test_progress_keeps_the_executor_attempt_recorded_at_the_event(tmp_path, obs
         assert frame["tool_calls"] == 9
     else:
         assert not {"task_terminal_status", "reason_code", "model_execution", "suggested_name", "tool_calls"} & frame.keys()
-        assert (frame["current_outcome"]["task_attempt"], frame["current_outcome"]["outcome_phase"]) == (2, "error")
+        assert (frame["current_outcome"]["task_attempt"], frame["current_outcome"]["outcome_phase"]) == (2, "cancelled")
 
 
 @pytest.mark.parametrize("field", ["task_outcome", "current_outcome"])
@@ -702,7 +702,7 @@ def test_retry_on_an_older_page_shows_the_current_answers_outbox_disposition(tmp
             assert f"a copy of the answer is saved at {pointer}" in detail
         else:
             assert "saved copy for this answer could not be verified" in detail and current_path not in detail
-        assert outcome["outcome_phase"] == ("error" if debt == "adopted-answer" else "warn")
+        assert outcome["outcome_phase"] == ("cancelled" if debt == "adopted-answer" else "warn")
     elif debt.startswith("unidentified-"):
         assert outcome["terminal_delivery"] == {"state": "exhausted", "scope": "task"}
         assert outcome["outcome_phase"] == "warn" and "terminal_delivery_exhausted" in warnings

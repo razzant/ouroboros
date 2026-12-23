@@ -246,9 +246,10 @@ const selectedChildAttempt = record => Math.max(record.cardAttempt ?? -1, record
 export function reconcileFailedChildDetail(record, id, detail, settleChildFrom) {
     const attempt = attemptOf(detail) ?? -1;
     if (!record?.isSubagent || detail?.task_id !== id || !isTerminalTaskDetail(detail)
-            || !taskFellShort(detail) || attempt !== selectedChildAttempt(record)) return false;
+            || attempt !== selectedChildAttempt(record)) return false;
     const prior = record.childFailure?.attempt === attempt ? record.childFailure : null;
-    const next = childLineCause({ ...detail, subagent_event: 'failed' }).failure;
+    const next = childLineCause({ ...detail, subagent_event: detail.status }).failure;
+    if (next === undefined) return false;  // this ending owes its line no cause
     if (record.finished && record.phaseEl?.dataset.phase === taskTerminalPhase(detail) && (!next || prior && (next.priority < prior.priority
             || next.priority === prior.priority && next.source.kind === prior.source.kind
                 && next.source.value === prior.source.value))) return false;

@@ -1278,14 +1278,14 @@ test('live rows without a stored address are one row only by every fact they sha
 });
 
 test('a failed child\'s untyped host notice never reads Done: by its own stamp, a lifecycle row\'s, or with no known ending (#4549)', async () => {
-    const FAILED = { task_terminal_status: 'failed', outcome_phase: 'error', outcome_final: true,
+    const FAILED = { task_terminal_status: 'failed', outcome_phase: 'cancelled', outcome_final: true,
         outcome_axes: { lifecycle: { status: 'failed' } } };
     const notice = (extra = {}) => kidRow(20, 'KID_HOST_NOTICE', { role: 'system', ...extra });
     for (const [name, rows] of [['its own stamp', [notice(FAILED)]], ['a lifecycle row\'s', [{ ...CARRIER, ...FAILED }, notice()]]]) {
         await kidRoom(() => ({ messages: rows }), async (room) => {
             await room.refresh();
             assert.equal(room.card().dataset.finished, '1', name);
-            assert.equal(room.phase(), 'error', name);
+            assert.equal(room.phase(), 'cancelled', name);
             room.lines();
             assert.equal(phasedLines(room.card(), 'done').length, 0, `${name}: no line of it says Done either`);
             assert.ok(room.says('KID_HOST_NOTICE'));
@@ -1323,7 +1323,7 @@ test('a finished child\'s earlier words delivered again leave its answer the col
 });
 
 test('another attempt\'s ending takes no earlier attempt\'s report for its answer (CLIENT_CONTRACT §5, #4549)', async () => {
-    const failed = { task_id: 'kid', task_attempt: 2, task_terminal_status: 'failed', outcome_phase: 'error',
+    const failed = { task_id: 'kid', task_attempt: 2, task_terminal_status: 'failed', outcome_phase: 'cancelled',
         outcome_final: true, outcome_axes: { lifecycle: { status: 'failed' } } };
     const report = kidRow(20, 'KID_REPORT', { ...ENDED, task_attempt: 1, current_outcome: failed });
     await kidRoom(() => ({ messages: [report] }), async (room) => {
@@ -1332,9 +1332,9 @@ test('another attempt\'s ending takes no earlier attempt\'s report for its answe
             const lines = room.lines();
             assert.equal(lines[0], 'history-chat-20', `${read}: the earlier report is a line of its own`);
             assert.equal(lines.length, 2, `${read}: beside the later attempt's ending, drawn once`);
-            assert.deepEqual(phasedLines(room.card(), 'error').map((line) => line.dataset.liveLineKey), [lines[1]],
+            assert.deepEqual(phasedLines(room.card(), 'cancelled').map((line) => line.dataset.liveLineKey), [lines[1]],
                 `${read}: the failure is that ending's own line, never the report's`);
-            assert.equal(room.phase(), 'error', `${read}: the card ends as the later attempt did`);
+            assert.equal(room.phase(), 'cancelled', `${read}: the card ends as the later attempt did`);
             assert.ok(room.says('KID_REPORT'));
         }
         // A still later attempt's final is no earlier attempt's words: it takes the answer.
@@ -1465,14 +1465,14 @@ test('a live answer a saved one replaces keeps its place and words, an ordinary 
 
 test('an answer is a row of its card\'s ending\'s attempt, whichever read brings that ending (CLIENT_CONTRACT §5, #4549)', async () => {
     const failed = (attempt) => ({ task_id: 'kid', ...(attempt === undefined ? {} : { task_attempt: attempt }),
-        task_terminal_status: 'failed', outcome_phase: 'error', outcome_final: true, outcome_axes: { lifecycle: { status: 'failed' } } });
+        task_terminal_status: 'failed', outcome_phase: 'cancelled', outcome_final: true, outcome_axes: { lifecycle: { status: 'failed' } } });
     const numbered = (n, offset, text, extra = {}) => kidRow(offset, text, { ...ENDED, task_attempt: n, ...extra });
     // One side numbered, either side: the ending speaks for another attempt than the report's.
     for (const [publication, outcome] of [[{}, failed(2)], [{ task_attempt: 1 }, failed()]]) {
         await kidRoom(() => ({ messages: [{ ...REPORT, ...publication, current_outcome: outcome }] }), async (room) => {
             await room.refresh();
             assert.equal(room.lines()[0], 'history-chat-20', `${JSON.stringify(publication)}: the report is a line of its own`);
-            assert.equal(room.phase(), 'error');
+            assert.equal(room.phase(), 'cancelled');
         });
     }
     // A later read's ending of another attempt, without the report again: the answer it showed becomes a line.
@@ -1484,7 +1484,7 @@ test('an answer is a row of its card\'s ending\'s attempt, whichever read brings
         await room.refresh();
         assert.ok(room.lines().includes('history-chat-20'), 'the report, its own line');
         assert.ok(!room.lines().includes('answer chat:20'), 'no longer the answer of attempt 2\'s failure');
-        assert.equal(room.phase(), 'error');
+        assert.equal(room.phase(), 'cancelled');
     });
     // An earlier row of the ending's attempt takes the answer from a later row of another: time orders one attempt's rows.
     rows = [numbered(1, 30, 'KID_FIRST_TRY')];
@@ -1588,8 +1588,8 @@ test('an unnumbered live end accepted for attempt 1 keeps that attempt\'s report
         assert.deepEqual(room.lines(), ['answer chat:20']);
         assert.equal(collapsedOf(room), 'KID_REPORT_SAME_ATTEMPT');
         room.log({ type: 'task_done', task_id: 'kid', status: 'failed', ts: '2026-06-05T00:00:40Z',
-            outcome_final: true, outcome_phase: 'error', outcome_axes: { lifecycle: { status: 'failed' } } });
-        assert.equal(room.phase(), 'error', 'the legacy end was accepted');
+            outcome_final: true, outcome_phase: 'cancelled', outcome_axes: { lifecycle: { status: 'failed' } } });
+        assert.equal(room.phase(), 'cancelled', 'the legacy end was accepted');
         assert.deepEqual(room.lines(), ['answer chat:20']);
         assert.equal(collapsedOf(room), 'KID_REPORT_SAME_ATTEMPT');
     });
@@ -1601,7 +1601,7 @@ test('a later attempt\'s live end takes the earlier attempt\'s report off the an
         assert.deepEqual(room.lines(), ['answer chat:20']);
         room.log({ type: 'task_done', task_id: 'kid', task_attempt: 2, status: 'failed', ts: '2026-06-05T00:00:40Z',
             outcome_axes: { lifecycle: { status: 'failed' } } });
-        assert.equal(room.phase(), 'error', 'the card ends as attempt 2 did');
+        assert.equal(room.phase(), 'cancelled', 'the card ends as attempt 2 did');
         const lines = room.lines();
         assert.ok(lines.includes('history-chat-20') && !lines.includes('answer chat:20'), `the report, a line by its row (${lines})`);
         assert.notEqual(collapsedOf(room), 'KID_REPORT', 'and no longer the collapsed answer');
@@ -1856,7 +1856,7 @@ test('words shown with their result\'s ending stay its attempt\'s answer when th
     // As the endpoint emits them (tests/test_history_tool_carriers.py): `outcome_attempt` is the result's, null where none is recorded.
     const shown = (attempt) => kidRow(20, 'KID_REPORT', { ...ENDED, outcome_attempt: attempt });
     const notice = (attempt, extra = {}) => ({ ...NOTICE, task_attempt: attempt, ...extra });
-    const failed = { task_terminal_status: 'failed', status: 'failed', subagent_event: 'failed', outcome_phase: 'error',
+    const failed = { task_terminal_status: 'failed', status: 'failed', subagent_event: 'failed', outcome_phase: 'cancelled',
         outcome_axes: { lifecycle: { status: 'failed' } } };
     for (const [name, newest, older] of [['its notice on the older page', shown(1), notice(1)], ['the report on the older page', notice(1), shown(1)],
         ['a result of no ordinal', shown(null), notice(1)], ['an earlier attempt\'s failure on the older page', shown(2), notice(1, failed)]]) {
@@ -1928,7 +1928,7 @@ test('a saved #4549 report keeps its placement across a wordless retry, live ech
         });
     const first = kidRow(20, 'KID_FIRST_REPORT: every finding in full.');
     const notice = { ...NOTICE, task_attempt: 1 };
-    const failure = { task_terminal_status: 'failed', outcome_phase: 'error', outcome_final: true,
+    const failure = { task_terminal_status: 'failed', outcome_phase: 'cancelled', outcome_final: true,
         outcome_axes: { lifecycle: { status: 'failed' } } };
     const time = { v: 1, source: 'executor_terminal', occurred_at: AT(40), attempt: { task_attempt: 2 } };
     const endRetry = (room) => room.log({ type: 'task_done', task_id: 'kid', status: 'failed', ts: AT(40), task_attempt: 2,
@@ -1941,7 +1941,7 @@ test('a saved #4549 report keeps its placement across a wordless retry, live ech
             assert.deepEqual(lines(room), ['answer chat:20']);
             assert.equal(collapsedOf(room), first.text);
             endRetry(room);
-            assert.equal(room.phase(), 'error');
+            assert.equal(room.phase(), 'cancelled');
             const wordless = collapsedOf(room);
             assert.notEqual(wordless, first.text);
             const firstStays = (when) => {
@@ -2015,12 +2015,12 @@ test('a saved #4549 report keeps its placement across a wordless retry, live ech
             assert.match(html, /class="chat-live-line done(?: |")/);
             assert.ok(!html.includes(first.text), 'the added line is status, not another report');
             endRetry(room);
-            assert.equal(room.phase(), 'error');
+            assert.equal(room.phase(), 'cancelled');
             const wordless = collapsedOf(room);
             assert.notEqual(wordless, first.text, 'A2 fails without reporting, before any history read');
             const assertWordless = when => {
                 assert.deepEqual(mountedRows(room).map(row => row.key), [line, lifecycle], when);
-                assert.match(drawnLine(room, lifecycle), /class="chat-live-line error(?: |")/, when);
+                assert.match(drawnLine(room, lifecycle), /class="chat-live-line cancelled(?: |")/, when);
                 assert.match(drawnLine(room, line), /class="chat-live-line working(?: |")/, when);
                 assert.deepEqual(mountedRows(room).filter(row => row.html.includes(first.text)).map(row => row.key), [line], when);
                 assert.equal(collapsedOf(room), wordless, when);
@@ -2028,7 +2028,7 @@ test('a saved #4549 report keeps its placement across a wordless retry, live ech
             assertWordless('A2 ends without words; its lifecycle and the demoted A1 report are the two mounted rows');
             endFirst(room, attempt);
             room.live(liveFirst);
-            assert.equal(room.phase(), 'error', 'the stale A1 end cannot replace A2');
+            assert.equal(room.phase(), 'cancelled', 'the stale A1 end cannot replace A2');
             assertWordless('the stale end and identical frame neither add a line nor make the report current');
 
             rows = [{ ...first, ...failure, outcome_attempt: 2, ...(terminal_time && { terminal_time }) }];

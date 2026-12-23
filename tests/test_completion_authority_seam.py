@@ -81,7 +81,7 @@ def test_actual_authority_fallback_reaches_phone_as_failure_not_money_or_review(
     assert record == before
     print("\nCASE", case, "PHASE", summary["outcome_phase"], "NOTICE", summary["completion_notice"],
           "\nREASON_DETAIL", summary.get("reason_detail"))
-    assert summary["outcome_phase"] == "error"
+    assert summary["outcome_phase"] == "cancelled"
     notice = summary["completion_notice"]
     assert notice["neutral"] is False
     assert dialogue.TASK_CAUSE_PHRASES[code] in notice["detail"]  # human phrase, not the raw code

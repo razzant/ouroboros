@@ -190,7 +190,8 @@ def _wake_record(row: Dict[str, Any], task_id: str, now: float) -> str:
     ago = ago_text(now - stamp) if stamp is not None else "at an unknown time"
     line = f"«{row['wake_summary']}»" if row.get("wake_summary") else "no line"
     outcome = told_outcome(row)
-    cause = f"; cause: {_completion_verdict(row, {}, include_review_details=False) or 'not recorded'}" if stopped_by(row) else ""
+    verdict = _completion_verdict(row, {}, include_review_details=False).rstrip(".")
+    cause = f"; cause: {verdict or 'not recorded'}" if stopped_by(row) else ""
     ending = wake_authorship(row)
     shown = "" if ending == "authored" else _shown_reader(row)
     return (f"{task_id}, {outcome} {ago}{cause}{_wake_cost(row)}; its line: {line}; {_ENDING_WORDS[ending]}: «{row.get('result') or ''}»"

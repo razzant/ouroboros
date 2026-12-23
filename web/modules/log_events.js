@@ -169,8 +169,8 @@ export function childFailureText({ kind, value }) {
 }
 
 const childEvent = evt => String(evt.subagent_event || '').toLowerCase();
-// A frame that says only `failed`, without a status, is an ending by that word: it was cut off.
-const statedEnding = evt => childEvent(evt) === 'failed' && !evt.status ? { ...evt, status: 'failed' } : evt;
+// A `failed` frame ends by its own word, which a missing or contrary status never overrides.
+const statedEnding = evt => childEvent(evt) === 'failed' && !['completed', 'failed'].includes(evt.status) ? { ...evt, status: 'failed' } : evt;
 
 // A helper's ending by the fold every card reads, '' for a frame that ends nothing; its own word stands where its facts say less.
 function childOutcome(evt) {
@@ -566,14 +566,13 @@ function taskReasonView(evt, codes, { includeDetails = true, leftoverFiles = tru
         ...acceptanceIncidentClauses(decision, reason, causePhraseLookup),
         ...terminalLimitations(record, reason, held, authorStop), custody ? taskReasonPhrase(custody) : '',
         terminalDeliveryClause(record.terminal_delivery)].filter(Boolean);  // the host twin appends the delivery clause last too
-    const unrecorded = outcome === 'cut' && !clauses.length;  // never a bare Stopped
-    if (unrecorded) clauses.push(taskReasonPhrase('cause_unrecorded'));
+    // Never a bare Stopped. A helper's own line keeps its report or error text instead: this names no cause to lead with.
+    if (outcome === 'cut' && !clauses.length && !shortText(record.error)) clauses.push(taskReasonPhrase('cause_unrecorded'));
     const projection = { clauses, punctuate: stop || !!(remainderSlot || cleanupClause) };
-    // Lost files, and a cut whose record names nothing, speak only where no more specific cause does.
-    const last = unrecorded ? 'cause_unrecorded' : artifactCause && !clause && !reviewCause ? ARTIFACT_FAILURE_CAUSE : '';
     const primary = clause && priority ? { text: clause, priority, source: source ?? { kind: 'literal', value: clause } }
-        : last && !shortText(record.error)
-            ? { text: taskReasonPhrase(last), priority: 1, source: { kind: 'code', value: last } } : null;
+        // Lost files lead a helper's line only where no more specific cause does.
+        : artifactCause && !clause && !reviewCause && !shortText(record.error)
+            ? { text: artifactCause, priority: 1, source: { kind: 'code', value: ARTIFACT_FAILURE_CAUSE } } : null;
     return { detail: renderTaskReason(projection), primary, remainderReason: remainderSlot ? projection : null };
 }
 
