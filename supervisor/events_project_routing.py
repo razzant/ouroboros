@@ -136,8 +136,8 @@ def _routing_notice_ack_fields(ctx: Any, evt: Dict[str, Any], fields: Dict[str, 
     An ACK whose id names none annotates no chat row, so it is never the carrier: it names ``system``, the System
     row its act's path writes where the host owns the notice (a host-issued act, a steer of my human's words) and
     every client shows; a tool act tied to no owner message writes none, and the model narrates its tool result.
-    A place's refused start is such an act, since its id is its provider's event: the turn that sent it hears of it, and
-    once that turn has ended Main reads a row led by the place's name (``steering._refusal_line``).
+    A place's refused start is such an act, since its id is its provider's event (its note's names my human's words it
+    quotes, and keeps their ACK): the turn hears of it and, once that has ended, Main (``steering._refusal_line``).
     An ACK answering an owner-bot Reply whose room the host decided also names that Reply's own ``transport``.
     No field is a row field, and none proves that a transport delivered anything."""
     if not _routing_notice_carried(fields["status"], str(fields.get("cause") or ""), fields.get("options"),
@@ -145,7 +145,7 @@ def _routing_notice_ack_fields(ctx: Any, evt: Dict[str, Any], fields: Dict[str, 
         return {}
     message = _owner_message_receipt(evt.get("client_message_id"))
     unplaced = _receipt_unplaced(fields)
-    if not message or fields.get("cause") and (presence_metadata_binding(evt) is not None or (
+    if not message or fields.get("cause") and (not evt.get("quotes") and presence_metadata_binding(evt) is not None or (
             (unplaced or message.startswith("quiz_answer:")) and _system_row_follows(evt, fields))):
         # No chat bubble wears an unplaced receipt or an answered quiz's hidden answer row: where the act's own path
         # writes the System row its receipt selects, that row carries the notice, never a second standalone one.

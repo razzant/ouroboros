@@ -450,22 +450,34 @@ def test_the_rooms_row_goes_where_the_ended_turn_answered(desk, monkeypatch, act
     assert desk.turns == [] and desk.owed() == {}
 
 
-def test_a_quote_of_my_humans_words_is_told_under_them_and_by_no_second_row(desk):
+@pytest.mark.parametrize("who", ["a_turn_a_letter_opened", "a_places_turn"])
+def test_a_quote_of_my_humans_words_is_told_under_them_and_by_no_second_row(desk, monkeypatch, who):
+    """On their phone too: the receipt answers their own message, whichever turn passed it on."""
+    from ouroboros.dialogue_provenance import PRESENCE_BINDING_RELATION_KEY
+
+    events = published(desk, monkeypatch)
     row = {"chat_id": 1, "direction": "in", "ts": "2031-05-04T10:00:00Z", "text": "Move the moths.", "source": "web",
            "client_message_id": "owner-words"}
     dialogue_store.append(desk.root, "chat", row)
-    desk.work(TARGET, title="Moths")
-    desk.work(TELLER, metadata=AGAIN)
-    ctx = desk.teller(**AGAIN)
+    if who == "a_places_turn":  # it may tell only work of its own place
+        ctx, _place = a_places_turn(desk)
+        related = {PRESENCE_BINDING_RELATION_KEY: {"binding_id": ctx.task_metadata["presence"]["binding_id"]}}
+    else:
+        desk.work(TELLER, metadata=AGAIN)
+        ctx, related = desk.teller(**AGAIN), {}
+    desk.work(TARGET, title="Moths", metadata={"work_kind": "owner", **related})
     retain_owner_message(ctx, row)
     assert _tell_task(ctx, TARGET, "", quote=[format_address(row_address(row))]).startswith("Queued")
     desk.end(TARGET)
     desk.end(TELLER)
     desk.catch_up()
     desk.tick()
-    assert [(ack["client_message_id"], ack["cause"]) for ack in desk.ctx.bridge.acks if ack.get("cause")] == [
-        ("owner-words", "Not delivered: that task is no longer running")]
-    assert desk.notices == [] and desk.turns == [] and desk.owed() == {} and len(letters(desk.mail(TELLER))) == 1
+    said = "Not delivered: that task is no longer running"
+    assert [(event["client_message_id"], event["cause"]) for event in events if event.get("annotation_type") == "routing_ack"] == [
+        ("owner-words", said)]
+    assert phoned(desk, monkeypatch, events) == [f"Moths · {said}"]
+    assert not [event for event in events if event.get("role") == "system"]
+    assert desk.turns == [] and desk.owed() == {} and len(letters(desk.mail(TELLER))) == 1
 
 
 def a_places_turn(desk, **facts):
@@ -487,7 +499,7 @@ def a_places_turn(desk, **facts):
     return desk.teller(chat=task["chat_id"], **metadata), task["chat_id"]
 
 
-@pytest.mark.parametrize("who", ["the_turn", "its_helper", "the_turn_before_a_restart"])
+@pytest.mark.parametrize("who", ["the_turn", "its_helper", "a_call", "the_turn_before_a_restart"])
 def test_my_human_hears_once_what_a_places_ended_turn_could_not_start(desk, monkeypatch, who):
     """A person there may have been promised it, and nobody else would know. One System row in Main, the one line on the
     phone too, names the place, the person, the work and the cause. Their conversation gets no word: in the app their
