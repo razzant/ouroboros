@@ -146,7 +146,7 @@ def test_early_acknowledgement_is_shown_and_does_not_suppress_the_result(tmp_pat
     assert (result["outcome"], result["text"]) == ("message", "Here are the Q1 figures.")
 
 
-@pytest.mark.parametrize("status,said", [("queued", "it is queued"), ("scheduled", "it is scheduled")], ids=["queued", "saved-before"])
+@pytest.mark.parametrize("status,said", [("queued", "it was queued"), ("scheduled", "it is scheduled")], ids=["queued", "saved-before"])
 def test_declared_useful_partial_survives_failure_and_owed_child_stays_pollable(tmp_path, monkeypatch, status, said):
     handoff = {"status": status, "task_id": "later-work", "routing_token": "tok-later"}
     result, stored, calls, _text = _run(tmp_path, monkeypatch, _forced("deferred", "Started the full audit."),

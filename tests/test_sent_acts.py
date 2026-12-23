@@ -594,6 +594,8 @@ def test_a_start_its_handler_gave_up_is_settled_as_soon_as_the_store_allows(desk
     if began:
         assert f"started: its admission could not be confirmed: {why}. get_task_result(" in letter["text"], letter["text"]
         assert "elapsed time alone cannot prove this work was not started" in read and "queued since" not in read
+        assert reconcile_promotion_intents(desk.root, protected=set())["held"] == [tid] and desk.owed() == {}, (
+            "a later start holds it and tells nobody a second time")
         return
     assert f"did not start: {why}. Its whole assignment is kept" in letter["text"], letter["text"]
     assert f"Task {tid}: not_started." in read and '"objective": "Draw the east case."' in read
@@ -825,21 +827,24 @@ def test_a_queued_act_is_a_work_this_owner_turn_may_reply_about(desk):
     assert "about_work" in completion_request(ctx, {"action": "finish", "answer": "x", "about_work": "never-sent"})[1]
 
 
-@pytest.mark.parametrize("act", ["note", "start", "start_the_boot_settled"])
+@pytest.mark.parametrize("act", ["note", "a_places_note", "start", "start_the_boot_settled", "start_an_older_boot_settled"])
 def test_an_act_in_a_wait_saved_before_letters_tells_its_refusal_once(desk, act):
-    """The version that saved the wait wrote no letter for it, so the resumed turn reads the recorded refusal itself."""
+    """The version that saved the wait wrote no letter for it, so the resumed turn reads the recorded refusal itself; a
+    place reads the foreign work it named by its id, though the old receipt names its title."""
     from ouroboros.owner_wait import continuation_state, restore_continuation_state
     from ouroboros.project_dialogue import append_chat_annotation
 
     desk.work(TELLER)
+    note = act.endswith("note")
     asked = desk.teller()
-    asked.unconfirmed_routing_acts = [{"action": "steer_task" if act == "note" else "promote_chat_to_task", "target": TARGET,
-                                       "client_message_id": "agent-steer:old" if act == "note" else "", "routing_token": "old"}]
+    asked.unconfirmed_routing_acts = [{"action": "steer_task" if note else "promote_chat_to_task", "target": TARGET,
+                                       "client_message_id": "agent-steer:old" if note else "", "routing_token": "old"}]
     state = json.loads(json.dumps(continuation_state(asked, [], {}, {}, 1, [], set())))
     state["confirmed_reply_works"] = []  # that version always wrote it
-    if act == "note":
+    if note:
         assert append_chat_annotation(desk.root, "agent-steer:old", source_chat_id=1, action="steer_task", target=TARGET,
-                                      status="needs_manual_target", reason="target_finished", routing_token="old")
+                                      target_label="Moths", status="needs_manual_target", reason="target_finished",
+                                      routing_token="old")
     elif act == "start":
         write_task_result(desk.root, TARGET, "failed", promotion_admission={
             "status": "rejected", "routing_token": "old", "reason": "worker_pool_unavailable"})
@@ -847,15 +852,22 @@ def test_an_act_in_a_wait_saved_before_letters_tells_its_refusal_once(desk, act)
         prepare_promotion_intent(desk.root, {"type": "promote_chat_to_task", "task_id": TARGET, "routing_token": "old",
                                              "objective": "Draw it.", "objective_author": {"task_id": TELLER}})
         assert reconcile_promotion_intents(desk.root, protected=set())["not_started"] == [TARGET]
-    resumed = desk.teller()
+        if act == "start_an_older_boot_settled":  # it gave the same verdict and wrote nobody
+            admission = {key: value for key, value in load_task_result(desk.root, TARGET)["promotion_admission"].items()
+                         if key != "letter"}
+            write_task_result(desk.root, TARGET, "failed", promotion_admission=admission)
+            obligations.remove(desk.root, obligations.SENT_NOTES, "old")
+    resumed = desk.teller(**({"presence": {"binding_id": "example-place"}} if act == "a_places_note" else {}))
     restore_continuation_state(SimpleNamespace(_ctx=resumed), state, [], {}, {}, set())
     shown, messages = boundary(desk, resumed)
     desk.tick()
     if act == "start_the_boot_settled":
         assert not shown and len(letters(desk.mail(TELLER))) == 1, "its letter alone tells it"
         return
-    reason = "needs_manual_target (target_finished)" if act == "note" else "rejected (worker_pool_unavailable)"
-    assert shown and f"→ {TARGET}: {reason}" in messages[0]["content"], messages
+    named, outcome = {"note": (f"Moths ({TARGET})", "needs_manual_target (target_finished)"),
+                      "a_places_note": (TARGET, "needs_manual_target (target_finished)"),
+                      "start": (TARGET, "rejected (worker_pool_unavailable)")}.get(act, (TARGET, "not_started"))
+    assert shown and f"→ {named}: {outcome}" in messages[0]["content"], messages
     assert boundary(desk, resumed, messages)[0] is False and not letters(desk.mail(TELLER))
 
 

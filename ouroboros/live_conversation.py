@@ -543,8 +543,7 @@ class ConversationHost:
                 if controls.get("finalize_now") or controls.get("owner_stop"):
                     # The joined drain owns this control even if its connection waiter is cancelled.
                     self._end_reason = ("owner_stop", "ordinary owner control ended the call")
-                if rows and append_sent_acts(_routing_status_root(self.ctx), landed := [],
-                                             getattr(self.ctx, "unconfirmed_routing_acts", None) or []):
+                if rows and append_sent_acts(_routing_status_root(self.ctx), landed := [], self.ctx):
                     rows[:0] = landed  # what my own queued acts became: beside mail only, since a row alone asks for speech
                 rows[:] = take_room_mail(self, rows)  # behind what my held notes owe by now; one answer for both
                 if rows:

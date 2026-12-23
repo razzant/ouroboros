@@ -378,14 +378,17 @@ def routing_act_lines(acts: Any) -> list:
 SENT_ACTS_HEADER = "[SENT_ACTS]"
 
 
-def append_sent_acts(root: Path, messages: list, sent: list[dict]) -> bool:
+def append_sent_acts(root: Path, messages: list, ctx: Any) -> bool:
     """Tell this work once what became of each act it queued (``control_events.send_act``, read by its exact token even
     where no owner message carries it), then read that act no more. A refused or unknown note or start is told by its
     letter (``supervisor.steering``), so it only leaves this list. An act without one tells its refusal here: a move, or
-    an act in a wait saved before there were letters, unless this version's boot settled that start and wrote one."""
-    told = []
-    for ref in sent:
-        if ref.get("told"):
+    an act in a wait saved before there were letters, unless a boot wrote one with its verdict on that start. A place
+    reads a note's target by id alone, whichever version kept the act."""
+    from ouroboros.dialogue_provenance import presence_caller_binding
+
+    told, place = [], presence_caller_binding(ctx) is not None
+    for ref in getattr(ctx, "unconfirmed_routing_acts", None) or []:
+        if not isinstance(ref, dict) or ref.get("told"):
             continue
         message = str(ref.get("client_message_id") or "")
         try:
@@ -393,7 +396,9 @@ def append_sent_acts(root: Path, messages: list, sent: list[dict]) -> bool:
             settled = _settled_act(root, message, row)
             if not settled.get("status") or settled.get("reason") == "confirmation_timeout":
                 continue  # nothing recorded yet: it is still queued
-            act = {**routing_act_fields(row, settled), **({"target_label": ""} if ref.get("by_id") else {})}
+            act = routing_act_fields(row, settled)
+            if place and act["action"] == "steer_task":
+                act["target_label"] = ""
             queued = settled.get("queue_snapshot_persisted") is True  # admitted, whatever its receipt line did
             if act["status"] == "scheduled" or queued:
                 act.update(_landed_start_facts(root, act["target"], settled), status="scheduled")
@@ -401,7 +406,7 @@ def append_sent_acts(root: Path, messages: list, sent: list[dict]) -> bool:
             log.debug("a sent act's receipt was not read at this boundary", exc_info=True)
             continue
         ref["told"] = True
-        if act["status"] in {"scheduled", "delivered", "read"} or not (ref.get("letter") or settled.get("reconciled_at")):
+        if act["status"] in {"scheduled", "delivered", "read"} or not (ref.get("letter") or settled.get("letter")):
             told.append(act)
     if told:
         messages.append({"role": "user", "content": "\n".join([
@@ -441,7 +446,7 @@ def append_routing_receipts(ctx: Any) -> bool:
     if not root:
         return False
     root = Path(str(root))
-    told = append_sent_acts(root, ctx.messages, sent)
+    told = append_sent_acts(root, ctx.messages, tool_ctx)
     if not sources or str(meta.get("delegation_role") or "") == "subagent":
         return told  # a helper answers no owner message
     try:
