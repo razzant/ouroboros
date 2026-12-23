@@ -440,9 +440,8 @@ def drain_repo_writers(timeout: Optional[float] = None) -> List[str]:
     return get_direct_activity_registry().wait_until_empty(float(REPO_WRITER_DRAIN_SEC if timeout is None else timeout))
 
 
-def _repo_writer_turn_allowed(chat_id: int, client_message_id: str = "", local_only: bool = False,
-                              *, closed_reason: str | None = None) -> bool:
-    if not (repo_writer_admission_closed() if closed_reason is None else closed_reason):
+def _repo_writer_turn_allowed(chat_id: int, client_message_id: str = "") -> bool:
+    if not repo_writer_admission_closed():
         return True
     try:
         from ouroboros.host_notice import carried, phrase
@@ -453,7 +452,6 @@ def _repo_writer_turn_allowed(chat_id: int, client_message_id: str = "", local_o
             chat_id,
             f"🔒 {text}",
             **carried(host_operation_reply_kwargs(None, "", client_message_id), said),
-            **({"local_only": True} if local_only else {}),
             role="system", system_type="managed_update_notice")
     except Exception:
         log.debug("Could not report managed-update writer gate", exc_info=True)
@@ -1533,7 +1531,7 @@ def kill_workers(
         for w in doomed:
             if WORKERS.get(w.wid) is w:
                 WORKERS.pop(w.wid)
-        orphaned_ids, drained_ids, terminalization_retry_ids, preserved_successors = [], [], [], []
+        orphaned_ids, drained_ids, terminalization_retry_ids, preserved_successors, retained_running_ids = [], [], [], [], []
         # Exact pauses retain their queued marker and durable row across stops;
         # restore revalidates the same task instead of cancelling it as interrupted.
         retained_paused_ids: list = []
@@ -1744,6 +1742,10 @@ def kill_workers(
         log.warning("Failed to persist queue snapshot after worker shutdown", exc_info=True)
     if not snapshot_ok:
         log.error("Worker shutdown completed without a durable final queue snapshot")
+    from ouroboros.presence_carrier import settle_ended_turn
+
+    for task_id in (*retained_running_ids, *preserved_successors):  # kept work gets no ``task_done``: the request
+        settle_ended_turn(task_id)  # waiting on a correspondent's turn ends here, and its resend reads the queue's custody
     global _LAST_WORKER_EXIT_CENSUS
     _LAST_WORKER_EXIT_CENSUS = {
         "ts": utc_now_iso(),

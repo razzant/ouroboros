@@ -61,19 +61,6 @@ def read_selected_return_result(read, root, task_id):
         return _retry_return_read(None, task_id, read, root, task_id, strict=True)
 
 
-def retain_selected_binding(read, /, *args) -> bool:
-    """Keep a named row for boot on a read gap; this is custody, never proof of a move."""
-    from ouroboros.store import acquisition_budget
-
-    with acquisition_budget(0):  # Teardown holds Q: boot owns the retry, not the stop door.
-        try:
-            return bool(read(*args))
-        except Exception as exc:
-            if not return_read_gap(exc):
-                raise
-            return True
-
-
 def queued_stopped_seed(task: dict, meta: dict, seed: dict) -> dict:
     """D5 after confirmed slot death and a zero-call proof; older boot reads the pending attempt."""
     from ouroboros.model_wait import stamp_execution_handoff

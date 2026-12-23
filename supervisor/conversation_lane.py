@@ -638,22 +638,26 @@ def readmit_after_crash(task: Dict[str, Any], prior: Dict[str, Any], *, placemen
 
 def resumes_on_lane(task: Any) -> bool:
     """A queued row this lane carries again: an owner or agent-note room turn, returned by a stop door, a Resume
-    or its own sleep (owner choice of 9 November 2026: the conversation path survives every permitted return).
+    or its own sleep (owner choice of 9 November 2026: the conversation path survives every permitted return), or a
+    correspondent's turn a stop door returned (``presence_carrier.adopt_saved_records`` stamps this lane on it).
 
     The facts the host stamped, as ``conversation_lease.owner_conversation_key`` reads them for Main: the direct
     origin with the owner door's ingress or the host's admission author (neither a wake nor an auto-resume),
-    this lane as its recorded carrier, any executor but a live call's. A Presence turn, a turn the mind sent to the
-    pool (``detached_at``) and pooled work keep their project slot."""
+    this lane as its recorded carrier, any executor but a live call's. A Presence turn moved to a Project, a turn the
+    mind sent to the pool (``detached_at``) and pooled work keep their project slot."""
     from ouroboros.dialogue_provenance import admission_note, is_presence_task, run_origin
+    from ouroboros.presence_carrier import text_turn
     from ouroboros.task_carrier import EXECUTOR_INLINE_CALL, carrier_executor, execution_kind, execution_owner
 
     if not isinstance(task, dict):
         return False
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
-    return bool(execution_kind(task) == "direct" and execution_owner(task).get("lane") == LANE_CONVERSATION
+    presence = is_presence_task(task)
+    return bool(execution_kind(task) == ("presence" if presence else "direct")
+                and execution_owner(task).get("lane") == LANE_CONVERSATION
                 and carrier_executor(task) != EXECUTOR_INLINE_CALL
-                and (run_origin(task)["owner_ingress"] or admission_note(task))
-                and not is_presence_task(task) and not (task.get("detached_at") or metadata.get("detached_at")))
+                and (text_turn(metadata) if presence else run_origin(task)["owner_ingress"] or admission_note(task))
+                and not (task.get("detached_at") or metadata.get("detached_at")))
 
 
 def saved_carrier(task: Dict[str, Any], drive_root: Any) -> Dict[str, Any]:

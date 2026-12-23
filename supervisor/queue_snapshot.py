@@ -411,6 +411,7 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
     from supervisor.events_budget import (HOLD_OWNER_RESTART, HOLD_PANIC, HOLD_RESTORE_REFUSED_PREFIX,
                                           budget_hold_fact, hold_budget_row, hold_restored_budget_pause)
     from supervisor.restart_returns import hold_stopped_queue, require_return_read_answer, return_read_gap, return_reader
+    from supervisor.restart_retention import presence_turn
     from supervisor.restart_retention import (hold_after_stop, never_started, park_saved_pause, pause_ids,
                                               recover_saved_running, resettle_pause, returned_before_body, retained_pending,
                                               saved_step_refusal, HOLD_SAVED_SLEEP_RECOVERY, unseen_pause)
@@ -471,6 +472,8 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
     retained = []
     consumed: list = []
     for task in snapshot_pending + direct_wait_handoffs + parked:
+        if str(task.get("id") or "") not in returning_queue | named_tasks and presence_turn(task, _queue().DRIVE_ROOT):
+            continue  # unnamed: nobody in its place could press Resume; its place's recovery ends it, as an unnamed RUNNING one
         if owner_restart and isinstance(wait := task.get("_owner_wait_resume"), dict):
             # The question can return through another Update; its pre-Restart runs did not come with it.
             task["_owner_wait_resume"] = {**wait, "without_delegates": True}

@@ -451,6 +451,22 @@ def _chat_cursor(drive_root: Path) -> dict:
             "after_archive": "", "at": utc_now_iso()}
 
 
+def saved_cursor(root: Path, task: Mapping[str, Any], stored: Mapping[str, Any], yielded: Any) -> dict:
+    """Where a returned author's facts start: its recorded yield, or the later save a stop cut it at (it yielded
+    nothing then, and never saw what followed that save, its own letter's receipt included)."""
+    from ouroboros import dialogue_store as ds
+
+    cursor = dict(yielded) if isinstance(yielded, Mapping) else {}
+    at = str((task.get("_working_recovery") or {}).get("saved_at") or ("" if cursor else stored.get("started_at") or ""))
+    if at <= str(cursor.get("at") or ""):
+        return cursor
+    end = _chat_cursor(root)  # read first: a message that lands during the search below is still after it
+    with ds.transaction(root, write=False) as conn:
+        seq = conn.execute("SELECT min(seq) FROM dialogue WHERE stream='chat' AND chat_id=? AND ts>=?",
+                           (task.get("chat_id"), at)).fetchone()[0]
+    return {**end, **({"offset": seq} if seq is not None else {}), "at": at}
+
+
 def _cursor_position(root: Path, cursor: Mapping[str, Any]) -> int:
     from ouroboros import dialogue_store as ds
 
@@ -611,7 +627,7 @@ def _arrivals_in_mail(binding: ReviewWaitBinding, ctx: Any) -> set | None:
 
 
 _PARKED_BY = {"review": "While you waited for the review", "pause": "While the Pause kept your work parked",
-              "restart": "While your saved work waited through the application's restart"}
+              "restart": "While your work waited out a restart or an update of the application"}
 
 
 def record_reentry_contribution(ctx, row, observation):

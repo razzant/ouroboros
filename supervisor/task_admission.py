@@ -383,19 +383,19 @@ SEED_RETURN = "_seed_return"  # D5: a returning stop gave back a turn cut before
 
 
 def seed_returnable(root: Any, task: dict, attempt: int) -> bool:
-    """An owner text turn of the conversation lane cut before its first model call (D5). Every tool batch and answer
+    """A text turn of the conversation lane cut before its first model call (D5). Every tool batch and answer
     follows a model call, which the usage ledger records apart from the working file: zero recorded calls is the positive
     proof that nothing took effect, a lost file included. No working file (a saved turn returns from it), park, owed or
-    delivered final or Stop, and a non-terminal result complete it; a later attempt, continuation, wake, call, Presence,
+    delivered final or Stop, and a non-terminal result complete it; a later attempt, continuation, wake, call,
     child or any unreadable fact keeps the interrupted path."""
     from ouroboros.consciousness_authority import wake_cause
     from ouroboros.working_checkpoint import checkpoint_path, final_answer_registered, live_park
-    from supervisor.restart_retention import _cancel_intent_active, presence_turn
+    from supervisor.restart_retention import _cancel_intent_active
 
     task_id, root = str(task.get("id") or ""), pathlib.Path(root)
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     if (not task_id or not task.get("_is_direct_chat") or attempt != 1 or governing_continuation(task)
-            or wake_cause(metadata) or presence_turn(task, root) or metadata.get("execution_transport") is not None
+            or wake_cause(metadata) or metadata.get("execution_transport") is not None
             or task.get("configured_subagent") or task.get("parent_task_id") not in (None, "", task_id)):
         return False
     try:

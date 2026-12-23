@@ -115,6 +115,10 @@ def _previous_turn_line(previous: Mapping[str, Any]) -> str:
             work = f" Its deferred work (task {ref}) has no task row."
         else:
             work = f" Work continues as task {ref} (status {status})."
+    if previous.get("continuing") and previous.get("returned"):  # a restart cut it and brought it back
+        return (f"Previous turn in this conversation (task {previous.get('task_id')}, stopped {finished}) was cut by the "
+                f"application's restart before its end; what it did here so far: {body}.{work} "
+                "It is back as the same turn, is still the responsible author and may reply; do not redo its work.")
     if previous.get("continuing"):
         return (f"Previous turn in this conversation (task {previous.get('task_id')}, yielded {finished}) left the "
                 f"conversation while its result awaits review, outcome so far {previous.get('outcome')}: {body}.{work} "
@@ -473,21 +477,6 @@ def build_presence_context_section(drive_root: Path, value: Any, task_id: str = 
         parts.append("## Previous turn (host-authored facts)\n\n" + _previous_turn_line(previous))
     if continuing := _continuing_section(value):
         parts.append(continuing)
-    attempt = value.get("previous_attempt")
-    if isinstance(attempt, Mapping):
-        delivered = attempt.get("delivered")
-        if not isinstance(delivered, list):
-            detail = "whether it already sent anything is unknown (no delivery receipts are readable for that attempt)"
-        else:
-            uncertain = int(attempt.get("uncertain_count") or 0)
-            detail = f"it had already delivered {'at least ' if uncertain else ''}{attempt.get('delivered_count')} message(s)" + (
-                ": " + " / ".join(json.dumps(str(text), ensure_ascii=False) for text in delivered) if delivered else "") + (
-                f"; {uncertain} more part(s) may have landed (the provider never confirmed them)" if uncertain else "")
-        parts.append(
-            "## Previous attempt of this same event (host-authored facts)\n\n"
-            f"The host lost an earlier attempt of this event before it finished; {detail}. "
-            "Do not resend what was already delivered."
-        )
     try:
         own_work = _own_work_section(root, value, task_id)
     except Exception:

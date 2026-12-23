@@ -338,15 +338,16 @@ def _stop_owned_work(ctx: Any) -> list:
     from ouroboros.claudexor_daemon import read_owned_gateway
     from ouroboros.delegate_custody import reconcile_orphaned_runs
     from ouroboros.owned_shutdown import begin_owned_stop
-    from supervisor.restart_retention import census_without_saved_pauses
+    from supervisor.restart_retention import census_without_saved_pauses, presence_turn
     from supervisor.update_quiz_turn import requires_quiz_reader
     from supervisor.workers import direct_chat_turns
 
     _OWNER_STOP_BEGAN.set()  # owner Rollback/Apply Update also restart as the owner, but never get here
     begin_owned_stop(DATA_DIR, cause="owner_restart")  # the grace starts here; cause and every pending stop are recorded before its waits
     returning, owner_waits = _prepare_owner_restart_returns(ctx)
-    _LAST_RETURNING.clear()
-    _LAST_RETURNING.update(returning)
+    _LAST_RETURNING.clear()  # what the owner's notice counts: their works, never a correspondent's turn
+    _LAST_RETURNING.update(tid for tid in returning
+                           if not presence_turn((dict(ctx.RUNNING or {}).get(tid) or {}).get("task"), DATA_DIR))
     # owner 2026-10-08 (quiz d2f7532b): this Restart returns saved work instead of stopping it
     census = _owned_live_task_ids(ctx, saved_pauses=True)  # the kept saved pauses too: their runs end below
     withheld = set()

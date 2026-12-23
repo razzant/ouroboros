@@ -442,6 +442,8 @@ def drain_before_completion(tools: Any, ctx: Any, *, pending_candidate: bool, dr
     selected = getattr(live, "_completion_selected", None)
     controls = (drain or _drain_incoming_messages)(ctx.messages, ctx.incoming_messages, ctx.drive_root, ctx.task_id,
         ctx.event_queue, ctx.owner_msg_seen, owner_ctx=live, defer_content_ack=True, place_live_runs=True)
+    if getattr(live, "_presence_returned", False):  # a restart cut this conversation (``presence_carrier``): what came
+        live._presence_returned, controls["agent_note"] = False, True  # since is read before an answer it had ready
     candidate = getattr(live, "_delivery_candidate", None)
     if pending_candidate and controls.get("owner_carried_addressed") and candidate is not None:
         candidate.finalization_control = "owner_revision_required"

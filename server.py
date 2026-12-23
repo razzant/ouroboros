@@ -718,12 +718,12 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
             or recovered_files["protected"] or recovered_files["errors"]), recovery_report=recovered_files))
 
         previous_fault = previous_fault_parts(held_saved_work_count(PENDING))  # the last generation's fault, if one
-        if restored_pending > 0 or interrupted_running or previous_fault:
+        parts = restored_queue_parts(restored_pending, PENDING, DATA_DIR)
+        if parts or interrupted_running or previous_fault:
             st_boot = load_state()
             if st_boot.get("owner_chat_id"):
                 # The second clause states an INTENT, not an outcome: restore only fences an interrupted task with a
                 # durable cancel intent; cancellation custody writes its terminal a watchdog window later (task_lifecycle._INTENT_WATCHDOG_MIN_AGE_SEC).
-                parts = restored_queue_parts(restored_pending, PENDING, DATA_DIR)
                 if interrupted_running:
                     count = len(interrupted_running)
                     noun = "task that was" if count == 1 else "tasks that were"
