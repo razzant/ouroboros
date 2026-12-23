@@ -476,17 +476,18 @@ def test_a_restart_does_not_begin_the_lap_again(tmp_path, monkeypatch):
 
 def test_a_stop_among_the_checkouts_leaves_the_laps_end_to_the_next_pass(tmp_path, monkeypatch):
     root, source = _frozen(tmp_path)
-    done = _seat(root, source, "op-done")
-    _custody(monkeypatch, settled=[done])
-    (root / "state" / "review_checkouts" / "a-checkout").mkdir()
-    stopping, asked = threading.Event(), []
-    monkeypatch.setattr(rp, "_retire_checkouts", lambda *_args: asked.append(1) or stopping.set())
+    done, running = _seat(root, source, "op-done"), _seat(root, source, "op-running")
+    _custody(monkeypatch, settled=[done], running=[running])
+    for name in ("a-checkout", "b-checkout"):  # nobody recorded whose they are: each is held
+        (root / "state" / "review_checkouts" / name).mkdir()
+    stopping, hold, asked = threading.Event(), rp._checkout_hold, []
+    monkeypatch.setattr(rp, "_checkout_hold", lambda *args, **kw: (asked.append(args[1].name), stopping.set(), hold(*args, **kw))[2])
     cut = rp.prune_review_checkouts(root, set(), stop=stopping.is_set)
-    assert (cut["cursor"], cut["released"], cut.get("rested")) == (done.parent.name, 1, None) and cut["partial"]
-    stopping.clear()
-    monkeypatch.setattr(rp, "_retire_checkouts", lambda *_args: asked.append(2))
+    assert (cut["cursor"], cut["released"], cut.get("rested")) == (max(done, running).parent.name, 1, None) and cut["partial"]
+    assert asked == ["a-checkout"] and _held(cut) == ["owner_unknown", "run_open"]
     whole = rp.prune_review_checkouts(root, set(), after=cut["cursor"], lap=cut["lap"])
-    assert asked == [1, 2] and whole["cursor"] == "" and not whole.get("partial")
+    assert asked == ["a-checkout", "a-checkout", "b-checkout"] and whole["cursor"] == "" and not whole.get("partial")
+    assert [(hold["class"], hold["count"]) for hold in whole["holds"]] == [("owner_unknown", 2), ("run_open", 1)], "each once"
 
 
 @pytest.mark.parametrize("pointer", ["kept", "overwritten", "junction"])

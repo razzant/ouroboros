@@ -898,6 +898,7 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                 return {**report, "skipped": "stopped", "rested": not seen, "partial": True}
             if _copy_present(home):
                 visit(home)
+        report["lap"] = [dict(row) for row in holds.rows()]  # the copies' own: the checkouts are judged whole each time
         if checkouts and not unread and not busy and not unknown_source and not stopped():
             _retire_checkouts(data_root, checkouts, live, cutoff, sources, stopped, holds, report)
         elif checkouts:  # a seat could not be judged: the checkouts wait, and the row keeps their holds
