@@ -451,7 +451,7 @@ def pages_text(pages: Mapping[str, Any], *, rooms: int = 3) -> str:
 
 
 def addressed_text(steps: Mapping[str, Any]) -> str:
-    """``3 task fact lines, 2 owner rows``: what a view shows only by address, in its floor note's words."""
+    """``3 task fact lines, 2 owner rows``: the reduced forms a view holds, in its floor note's words."""
     return ", ".join(text.format(steps[step]) for step, text in _SHOWN if steps.get(step))
 
 

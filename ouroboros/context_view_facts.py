@@ -235,7 +235,7 @@ def memory_facts(plan, mode, messages=(), *, reference=None):
     shown = floor.addressed_text((receipt.get("floor") or {}).get("steps") or {})
     # Price the clean-start waiting vocabulary, not a census of the owner's open work.
     waiting = snapshot.waiting if reference is None else measure_waiting((), {}, drafts=())
-    line += (resident_fact(core, snapshot, receipt) + (f"; shown only by address: {shown}" if shown else "")
+    line += (resident_fact(core, snapshot, receipt) + (f"; reduced forms: {shown}" if shown else "")
              + held_heads_fact(core, receipt) + registry_fact(snapshot) + f"; marks in view {len(snapshot.marks)}"
              + waiting_text(waiting))
     return _unseen(line, messages)
