@@ -135,8 +135,8 @@ def get_tools() -> list[ToolEntry]:
             'activates a place or removes their words: on its sheet, in Main, or by their message or press that '
             'owner_words names. Propose it there. Only an owner-door turn '
             'confirms an owner account. Replace/remove superseded standing notes in the turn my human changes '
-            'them. Safety reads current notes for host-identified places per call; what they allow or limit there from '
-            'elsewhere, file whole with add_note and owner_words. Exact human words '
+            'them. Safety reads current notes for host-identified places per call; what they allow or limit there '
+            'elsewhere, file whole: add_note with owner_words. Exact human words '
             "written in an owner-door turn carry their authorship; my summary stays my own. A place inherits its circle's "
             'words beside its own notes. create_circle/edit_circle take name, text and model. delete_circle '
             'preserves connections and notes. set_circle assigns place_id to one circle_id (empty clears). '
