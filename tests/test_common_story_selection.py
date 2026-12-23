@@ -283,8 +283,9 @@ def test_an_account_keeps_the_verified_quotes_i_choose_and_a_false_one_writes_no
     assert f"quote (human, {owner['address']}): next please" in exact and f"quote (human, {there['address']}): alpha again" in exact
     entry = next(e for e in read_memory(tmp_path, "catalog", {"area": "story", "limit": 100})["entries"] if e["id"] == g)
     assert entry["quotes_count"] == 2 and entry["told_fixes_count"] == 0
-    # The account, its quotes included, stays whole under the physical floor: no rung addresses it.
-    assert g not in {ident for _step, ident, _whole, _short in mf.floor_elements(_snapshot(tmp_path))}
+    # Under the physical floor it goes to its first sentence and no lower, with both of those quotes, which no rung takes.
+    forms = {step: short for step, ident, _whole, short in mf.floor_elements(_snapshot(tmp_path)) if g in ident}
+    assert set(forms) == {"F5l"} and all(f"- quote (human, {q['address']}): {q['text']}" in forms["F5l"].split("\n") for q in (owner, there))
 
 
 # --- my changes of what an account tells ------------------------------------------------------------------
