@@ -182,16 +182,22 @@ def wait_for_promotion_admission(
         time.sleep(poll_sec)
 
 
-def start_refused(ctx: Any, task_id: str, routing_token: str) -> bool:
-    """Whether a queued start's own record already shows its refusal, by one read; a record not read refuses nothing."""
+def started_work(ctx: Any, handoff: Any) -> str:
+    """The separate work a turn's saved start names; ``""`` for none, and for a queued one whose own record already
+    shows its refusal, by one read (a record not read refuses nothing)."""
+    handoff = handoff if isinstance(handoff, dict) else {}
+    task_id, status = str(handoff.get("task_id") or ""), str(handoff.get("status") or "")
+    if status != "queued":
+        return task_id if status == "scheduled" else ""  # a turn saved before starts were answered at once
     from ouroboros.tool_access_paths import canonical_data_root
 
     try:
-        seen = wait_for_promotion_admission(canonical_data_root(ctx), task_id, routing_token, timeout_sec=0)
+        seen = wait_for_promotion_admission(canonical_data_root(ctx), task_id, str(handoff.get("routing_token") or ""),
+                                            timeout_sec=0)
     except Exception:
         log.debug("the queued start %s was not read", task_id, exc_info=True)
-        return False
-    return seen.get("status") in {"rejected", "needs_manual_target", "not_started"}
+        return task_id
+    return "" if seen.get("status") in {"rejected", "needs_manual_target", "not_started"} else task_id
 
 
 def relay_receipt_scope(event: Dict[str, Any]) -> dict:
