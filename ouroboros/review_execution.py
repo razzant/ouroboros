@@ -68,7 +68,7 @@ from ouroboros.review_session_custody import (
     retire_orphaned_review_registration as _retire_orphaned_review_registration,
 )
 from ouroboros.review_session_preparation import (
-    effective_route_carries_schema, first_start_slot, prepare_review_session_request, prepare_review_transfer,
+    effective_route_carries_schema, first_start_slot, outwait_peers, prepare_review_session_request, prepare_review_transfer,
     render_review_session_prompt, review_poll_window, review_rejoin_prompt, review_route_capabilities,
     require_review_start_current, sent_review_output_schema, staged_start_options,
 )
@@ -1384,7 +1384,8 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
             if not self._retry_state and not request.reconcile_only:
                 exc.delegated_start_unrequested = True
             raise
-        facts = run_delegated_review_session(prompt=prompt, root=root, custody_drive=drive, invocation=invocation)
+        with outwait_peers(self._retry_state):
+            facts = run_delegated_review_session(prompt=prompt, root=root, custody_drive=drive, invocation=invocation)
         self._run_id = facts["run_id"]
         conformance = facts["conformance"]
         self._sent_output_schema = facts.get("sent_output_schema")

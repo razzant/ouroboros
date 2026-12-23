@@ -731,6 +731,7 @@ def change_brief_words(layer: str, *, packet: bool = True, retrieving: bool = Tr
     from ouroboros.review import DIFF_PULSE_QUESTION
     from ouroboros.review_evidence import evidence_material
     from ouroboros.review_history_brief import history_material
+    from ouroboros.tools.plan_delivery import plan_of_work_material
     from ouroboros.tools.review_brief_coupling import retrieving_material
     from ouroboros.tools.review_change import wave_label_material
     from ouroboros.tools.review_file_pack import pack_exclusion_note, pack_omission_note
@@ -740,7 +741,7 @@ def change_brief_words(layer: str, *, packet: bool = True, retrieving: bool = Tr
     from ouroboros.tools.review_subject import managed_material
 
     every = [*intent_material(), *wave_label_material(), *round_material(), *history_material(), *words_material(),
-             *reviewer_words_material(), *execution_material(), *managed_material((True,)),
+             *reviewer_words_material(), *execution_material(), *managed_material((True,)), *plan_of_work_material(),
              *((DIFF_PULSE_QUESTION, BOOK_GROWTH_RULE, CHAPTER_BAND_RULE) if layer == "body" else ())]
     if not packet:
         return every, [], [*retrieving_material(layer), *evidence_material(("session", "native")),
@@ -981,7 +982,8 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     retrieving seat), ``user`` the one user turn every seat opens with, ``sha``
     = ``{"brief", "change_prompt_sha", "coupling_brief_sha"}``.
     ``preflight_execution`` is the frozen test execution exhibit a gate wave renders; the
-    pulse uses the wave's reader; live measurements are not bound to the subject. A retrieving seat's paged and
+    pulse uses the wave's reader; live measurements are not bound to the subject. The reviewing work's plan
+    (``plan_delivery.plan_of_work_section``) is not among its inputs. A retrieving seat's paged and
     history sources are stored under ``source_root``, by default the canonical ``drive_root`` the gate uses.
     """
     from ouroboros.review_ledger import seat_parts

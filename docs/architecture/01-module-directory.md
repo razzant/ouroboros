@@ -641,7 +641,7 @@ ouroboros/ — agent core and shared runtime (§6)
     plan_spec.py — `resolve_constitutional`, earlier-schema reads (no I/O)
     plan_evidence.py — evidence manifest
     plan_packet.py — delivery builder, `PLAN_REPLY_CONTRACT`
-    plan_delivery.py — repeat-participant cross-talk/retained texts
+    plan_delivery.py — repeat-participant cross-talk/retained texts; the work's plan for a change's critics
     plan_review_artifacts.py, plan_author_history.py — earlier-schema waves/author lineage
     review.py — multi-model review, pre-commit gate (§6 Review stack)
     review_response.py — review-row response envelopes

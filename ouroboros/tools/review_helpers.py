@@ -694,6 +694,14 @@ def review_subject_pulse(review_root: Any, layer: str, managed: Any = None, froz
     return pulse
 
 
+def subject_lines(ctx: Any, plan: str, pulse: str) -> str:
+    """The same lines about a change on every seat's brief: the plan of its work
+    (``plan_delivery.plan_of_work_section``), ``review_subject_pulse``, then the selected composition's attribution gap."""
+    from ouroboros.mutation_attribution import selection_disclosure
+
+    return "\n\n".join(line for line in (plan, pulse, selection_disclosure(getattr(ctx, "_commit_attribution", None))) if line)
+
+
 def intent_material() -> list:
     """Review-contract material (``commit_gate.commit_review_contract_fingerprint``): the intent and scope sections
     over fixed placeholders, once per source of the intent (goal with a narrative commit body, scope, commit
