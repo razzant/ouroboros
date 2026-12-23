@@ -13,8 +13,8 @@ MIND = "issuing the identical call in a later step"  # the mind's own exit, name
 GATE_HEAD = "These words to this destination were read DANGEROUS in this work:"  # answered for another call
 WORDS_WAIT = ("Changed words or another destination are read again; the same words there keep waiting, whatever the "
               "tool or request_id.")
-LATER = ("A verified owner message or card answer new to this check in this work (including a relayed quote, "
-         "not speech in a call) can earn one reread")
+LATER = ("A verified owner message or card answer new to this check in this work (including a relayed quote, or one said "
+         "elsewhere that call_tool's owner_evidence shows by its row address; not speech in a call) can earn one reread")
 
 
 @pytest.mark.parametrize("mode", ["advanced", "cyber_pro"])

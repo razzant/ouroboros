@@ -1327,12 +1327,14 @@ def _run_drive_custody_pass(stop_event: Any = None) -> None:
     layouts = (("headless", prune_headless_task_drives, HEADLESS_TASKS_DIR), ("direct", prune_task_drives, TASK_DRIVES_DIR))
     for key, prune, base in layouts:
         if stop():
-            return
+            break  # what a layout before it did is recorded all the same, and this one's rest stands as it was
         reports[key] = prune(root, live=task_settlement_liveness, guard=lambda: task_settlement_interlock(stop=stop),
                              stop=stop, budget=DRIVE_SETTLEMENTS_PER_PASS, after=cursors.get(key, ""), rested=rested,
                              rest=rests.setdefault(key, {}))
         cursors[key] = str(reports[key].get("cursor") or "")
         looked[base.name] = list(reports[key].get("arrivals") or ())
+    if not reports:
+        return
     moved_map = "map" in loaded and json.dumps(loaded["map"], sort_keys=True) != loaded["before"]
     moved_row = json.dumps([cursors, rests], sort_keys=True) != before or "retained" in row
     if moved_map or moved_row or any(looked.values()):
@@ -1362,8 +1364,7 @@ def _run_drive_custody_pass(stop_event: Any = None) -> None:
                 if skipped.get("reason") not in ("younger_than_retention", "custody_unchanged"):
                     holds.note(skipped.get("reason"), task_id)
         maintenance_jobs.record_pass(root, "drive_settlement", {**maintenance_jobs.pass_report(released, holds, errors),
-                                                                "headless": _young_counted(reports["headless"]),
-                                                                "direct": _young_counted(reports["direct"]),
+                                                                **{key: _young_counted(report) for key, report in reports.items()},
                                                                 "mailboxes": mailboxes}, event="headless_task_drive_prune")
 
 

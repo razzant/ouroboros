@@ -39,7 +39,7 @@ def _provision(target, snaps, data, snapshot_id="snap1", task_id="t1"):
 
 
 def _record_lock_path(path, data) -> pathlib.Path:
-    return wt._record_file(path, data).with_suffix(".lock")
+    return wt._records_dir(data) / "locks" / wt._record_file(path, data).with_suffix(".lock").name
 
 
 def _lock_held(path, data) -> bool:

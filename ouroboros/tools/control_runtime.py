@@ -14,7 +14,7 @@ from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, comple
 import inspect
 import logging
 
-from ouroboros.tools.control_events import _handed_to
+from ouroboros.tools.control_events import _emit_control_event, _handed_to
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.utils import run_cmd, utc_now_iso
 
@@ -1151,7 +1151,8 @@ def _consciousness_status_facts(ctx: ToolContext) -> str:
                                       "source": "owner settings, not the state file; max null: they gave no longest wait"}
     facts["notes"] = [
         "stored_next_wake_at is the last time the clock persisted and fires only while enabled; the running "
-        "clock keeps it no sooner than MIN after boot, and no event moves it; a changed daily limit retries "
+        "clock keeps it no sooner than MIN after boot; no event moves it, a sooner set_next_wakeup can shorten a sleep; "
+        "a changed daily limit retries "
         "an allowance_exhausted last_skip MIN after that skip and after boot instead of at its reset.",
         "last_skip is the newest skipped wake with the allowance window it met (null is unknown). Not in this "
         "read (held in the supervisor's memory): other wake outcomes and errors, failure backoff, the current "
@@ -1162,17 +1163,17 @@ def _consciousness_status_facts(ctx: ToolContext) -> str:
     return json.dumps(facts, ensure_ascii=False, indent=2)
 
 
-def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | None = None) -> str:
+def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | None = None, keep_awake: bool | None = None) -> str:
     """Set the consciousness clock's two facts: ``seconds``, the interval from a wake-up's end to the next (never below
     the owner's ``OUROBOROS_BG_WAKEUP_MIN`` nor above their ``MAX`` when they gave one, persisted as
     ``consciousness_next_interval_sec``), and
     ``at``, a named time (``consciousness_clock``): at least one, stored in one state write or not at all.
 
     Any turn may call it (a wake-up picks its own rhythm; a Main turn may adjust it); with consciousness off both are
-    stored, not refused. The alarm clock (``consciousness.py``) reads them when a wake-up ends, so a wake-up already
-    pending keeps its time: with consciousness on, a named time at or before it is refused. The receipt names only
-    what the write set, so a Main turn is not promised a wake it did not move (astra scope, round 7), and a backup
-    copy that failed beside a written primary, where the choice stands.
+    stored, not refused. The alarm clock (``consciousness.py``) reads them when a wake-up ends; a choice that comes
+    sooner than the sleep under way is handed to it at once, and it alone moves that one, nearer or not at all (owner
+    23 Dec). The receipt names what the write set and what it asks of the pending wake-up, and a backup copy that
+    failed beside a written primary, where the choice stands.
     """
     import time
 
@@ -1202,12 +1203,14 @@ def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | Non
     low, high = get_bg_wakeup_min_sec(), get_bg_wakeup_max_sec()
     interval = None if requested is None else max(low, requested if high is None else min(high, requested))
     try:
-        seen = consciousness_clock.store_choice(interval=interval, at=str(at or "").strip(), target=target, now=now)
-    except consciousness_clock.PendingWakeKeepsItsTime as held:
-        return refused(consciousness_clock.pending_refusal(str(at).strip(), held.appointment_at, held.next_attempt))
+        seen = consciousness_clock.store_choice(interval=interval, at=str(at or "").strip(), target=target, now=now,
+                                                keep_awake=keep_awake)
     except StateUnavailable as exc:
         return _publish_tool_result(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=(
             f"⚠️ CAPABILITY_UNAVAILABLE: nothing was stored: runtime state is unavailable ({exc.reason}).")))
+    if seen["sooner"]:
+        _emit_control_event(ctx, {"type": "consciousness_wake_sooner", "at": seen["sooner"], "after": seen["after"],
+                                  "ts": utc_now_iso()})
     clamp_note = ("" if interval == requested else f" (requested {requested} s; "
                   f"my human's {'shortest' if interval > requested else 'longest'} wait is {interval} s)")
     return consciousness_clock.choice_receipt(seen, interval=interval, clamp_note=clamp_note, at=str(at or "").strip(),
