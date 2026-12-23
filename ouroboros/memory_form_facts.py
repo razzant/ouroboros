@@ -462,7 +462,7 @@ def _count_forms(snapshot, level):
             add("retold" if entry.get("standing") or form == "lead" else "emergency", "room records", 1 if form == "address" else
                 _kept(snapshot, ("label lines", "F4", id(entry)), lambda: len(mv._page_label(entry).splitlines())), 1)
     for step, entries, aggregate_step, label in (
-            ("F5", [e for e in snapshot.story if not e.get("told_by")], "F5a", "story"),
+            ("F5", standing_story(snapshot)[-1], "F5a", "story"),
             ("F8", room.get("notes", ()), "F8a", "notes")):
         aggregated = [e for e in entries if e["id"] in gone.get(step, ())] if gone.get(aggregate_step) else []
         grouped_ids = {e["id"] for e in aggregated}
@@ -689,7 +689,7 @@ def _holding_room(snapshot, level):
 def _hold_story(snapshot, gone, hold, held, tokens_of):
     """Receipt groups omit their framing and round once per unit, independently of the story block's price."""
     prices = StoryPrices(snapshot, mv.json_chars)
-    pages = standing_story(snapshot)[-1]
+    pages = [e for e in standing_story(snapshot)[-1] if e["kind"] != "legacy"]
     addressed, leads, quotes = (gone.get(step, ()) for step in ("F5", "F5l", "F7"))
     aggregated = [e for e in pages if e["id"] in addressed] if gone.get("F5a") else []
     grouped = {e["id"] for e in aggregated}
