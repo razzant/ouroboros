@@ -20,6 +20,7 @@ const TABLE = [
     // A task cut off reads Stopped, calm, and stays a failure of the log; a person's Stop is none.
     ['cut-off task_done', { type: 'task_done', task_id: 't', status: 'failed', reason_code: 'tool_failure' }, 'cancelled', 'errors'],
     ['rejected task_done', { type: 'task_done', task_id: 't', status: 'completed', outcome_axes: { review: { status: 'fail' } } }, 'error', 'errors'],
+    ['delivered task_done whose files were lost', { type: 'task_done', task_id: 't', status: 'completed', artifact_status: 'failed' }, 'warn', 'errors'],
     ['task_done of a pressed Wrap up', { type: 'task_done', task_id: 't', status: 'failed', reason_code: 'owner_requested_finalization',
         outcome_axes: { execution: { status: 'failed' } }, cancel_origin: { source: 'http_graceful', stop_policy: 'finalize_then_cancel' } }, 'cancelled', 'tasks'],
     ['live tool failure', { type: 'tool_call_finished', tool: 'run_command', is_error: true }, 'error', 'errors'],
@@ -56,6 +57,16 @@ test('Logs category is derived from the typed failure of the same projection, ne
         assert.equal(categorizeLogEvent(evt, view), category, `${name}: category (with view)`);
         assert.equal(categorizeLogEvent(evt), category, `${name}: category (self-summarized)`);
     }
+});
+
+test('a failed task\'s row opens with its cause; a review beside it follows, and a clean ending gives none', () => {
+    const review_projection = { panels: [{ panel_id: 'p1', surface: 'commit_review', aggregate_signal: 'PASS', actors: [] }] };
+    const lines = (facts) => summarizeLogEvent({ type: 'task_done', task_id: 't', review_projection, ...facts }).body.split('\n');
+    const cut = lines({ status: 'failed', reason_code: 'provider_unavailable' });
+    assert.equal(cut[0], 'The task could not get a usable model answer, so it could not finish');
+    assert.match(cut[1], /^Review panel p1: commit_review/);
+    assert.equal(lines({ status: 'completed', artifact_status: 'failed' })[0], 'Some result files are missing or could not be preserved.');
+    assert.match(lines({ status: 'completed' })[0], /^Review panel p1/);
 });
 
 test('a replayed tools.jsonl row reads the same failure facts as the live frame', () => {

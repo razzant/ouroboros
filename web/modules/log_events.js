@@ -34,8 +34,8 @@ export { formatReviewProjection } from './review_presentation.js';
 // The Logs kinds and their filter labels. A kind is a filter, never a hue: only a failure has a chip (logs.js).
 export const LOG_CATEGORIES = { tools: 'Tools', llm: 'LLM', errors: 'Errors', tasks: 'Tasks', system: 'System', consciousness: 'Consciousness' };
 
-// A row failed by its typed phase, or by its own fact (`failed`): a task cut off reads Stopped, and it is a failure
-// still. The Errors filter and the row's chip follow this fact on live and replay rows, never the chip's colour.
+// A row failed by its typed phase, or by its own fact (`failed`): a task cut off reads Stopped, one whose files were lost
+// Done with warnings, and both are failures still. The Errors filter and the row's chip follow this fact on live and replay rows, never the chip's colour.
 const FAILED_LOG_PHASES = new Set(['error', 'timeout', 'lifecycle_error']);
 export const logRowFailed = view => view?.failed ?? FAILED_LOG_PHASES.has(String(view?.phase || ''));
 
@@ -929,7 +929,8 @@ export function summarizeLogEvent(evt) {
     }
 
     if (t === 'task_done') {
-        const terminal = taskDoneIsTerminal(evt), failed = taskFellShort(evt);
+        const terminal = taskDoneIsTerminal(evt), outcome = taskOutcome(evt);
+        const failed = FELL_SHORT.includes(outcome) || outcome === ARTIFACT_FAILURE_CAUSE;  // files lost beside a delivered answer too
         const presentation = taskPresentation(terminal || failed ? taskTerminalPhase(evt) : 'working', terminal && toldNobody(evt));
         const reasonCode = evt.reason_code ? String(evt.reason_code) : '';
         const artifactStatus = evt.artifact_bundle?.status || evt.artifact_status || '';
@@ -941,7 +942,7 @@ export function summarizeLogEvent(evt) {
         const money = formatLogMoney(ownValue);
         const ownCost = unavailable ? 'cost unavailable' : money && `${money}${evt.cost_final === false ? ' (pending)' : ''}`;
         return Object.assign(view(presentation.phase, presentation.headline, {
-            body: reviewDetails || (failed ? taskReasonDetail(evt) : ''),  // its cause tells a cut from a person's Stop
+            body: [failed && taskReasonDetail(evt), reviewDetails].filter(Boolean).join('\n'),  // its cause tells a cut from a person's Stop
             meta: [
                 ...taskOutcomeMeta(evt),
                 modelExecutionLabel(evt.model_execution),

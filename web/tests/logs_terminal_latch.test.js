@@ -185,7 +185,7 @@ test('a failed task_done settles the headline; a late tool frame stays a timelin
 });
 
 // Only a failure has the shared chip (Logs, owner 14.11): a settled task says its outcome in words, and only a failure (a
-// rejected result, a task cut off) takes the chip; a warning worth reading before it is its words, never a hue of its own.
+// rejected result, a task cut off, files lost) takes the chip; a warning worth reading before it is its words, never a hue of its own.
 test('a settled task says its outcome in words; only a failed one takes the failure chip', async (t) => {
     const logs = setup(t);
     await logs.settled;
@@ -197,7 +197,8 @@ test('a settled task says its outcome in words; only a failed one takes the fail
         [3, { status: 'completed', outcome_axes: { execution: { status: 'degraded' } } }, 'Done with warnings', ''],
         [4, { status: 'failed' }, 'The task was cut off before it could finish, and no cause was recorded.', 'Stopped'],  // the word once, by the chip
         [5, { status: 'completed', outcome_axes: { review: { status: 'fail' } } }, '', 'Failed'],
-        [6, { status: 'completed' }, 'Done', ''],
+        [6, { status: 'completed', artifact_status: 'failed' }, 'Some result files are missing or could not be preserved.', 'Done with warnings'],
+        [7, { status: 'completed' }, 'Done', ''],
     ]) {
         logs.push({ type: 'task_done', ...done, ts: `2026-10-15T00:00:0${second}+00:00` });
         assert.deepEqual([logs.headline(), logs.failure()], [words, failure], JSON.stringify(done));
