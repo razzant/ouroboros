@@ -1,4 +1,6 @@
-name: Linux AppImage native qualification (diagnostic)
+# Research branch only (#4752). It replaces the dispatchable native qualification there, so that the experiment can
+# be started by hand; this file must not be merged. It measures the released AppImage and builds nothing of ours.
+name: Linux AppImage against host libraries (temporary probe)
 on:
   workflow_dispatch:
     inputs:
@@ -11,17 +13,57 @@ permissions:
 concurrency:
   group: linux-native-${{ github.run_id }}-${{ github.run_attempt }}
   cancel-in-progress: false
+env:
+  APPIMAGE_URL: https://github.com/razzant/ouroboros/releases/download/v7.13.2/Ouroboros-7.13.2-linux-x86_64.AppImage
+  APPIMAGE_SHA256: ac30beeb62ee6a1659a28d6e3cfb871b7664fd886e09be51c4a7a36342a9b925
+  APPIMAGE_SIZE: '834779640'
 jobs:
-  native:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 120
+  probe:
+    # A green job means that every measurement was made, whatever it showed. Read the summary and the frames.
+    name: ${{ matrix.host }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: ubuntu-22.04
+            image: ubuntu:22.04@sha256:0a9887931b0e38af2e3487ed39e29436b0535c4f3f52e57745baaf79d1898956
+            sessions: x11
+          - host: ubuntu-24.04
+            image: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+            sessions: x11
+          # Weston installs the host's libwayland-server, which an ordinary X11 desktop may lack. With it in the image,
+          # X11 could paint even after the bundled copy is deleted, so Wayland has a row of its own. The X11 row is also
+          # the control for the row without GLES: those two hosts differ by libGLESv2 alone.
+          - host: ubuntu-26.04
+            image: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+            sessions: x11
+          - host: ubuntu-26.04-wayland
+            image: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+            sessions: wayland
+            packages: weston
+          - host: ubuntu-26.04-without-gles
+            image: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+            sessions: x11
+            without_gles: 'yes'
+            variants: control cxx-client
+          - host: archlinux
+            image: archlinux:base@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
+            sessions: x11
+    env:
+      ROW: ${{ matrix.host }}
+      IMAGE: ${{ matrix.image }}
+      SESSIONS: ${{ matrix.sessions }}
+      VARIANTS: ${{ matrix.variants }}
+      EXTRA_PACKAGES: ${{ matrix.packages }}
+      WITHOUT_GLES: ${{ matrix.without_gles }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.candidate_sha }}
-          fetch-depth: 0
           persist-credentials: false
-      - name: Bind source and prepare separate disposable containers
+      - name: Bind the source, fetch the released AppImage and build a clean host
         env:
           EXPECTED_SHA: ${{ inputs.candidate_sha }}
         run: |
@@ -29,67 +71,51 @@ jobs:
           [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           test "$GITHUB_SHA" = "$EXPECTED_SHA"
-          mkdir -p "$RUNNER_TEMP/ob688-evidence" "$RUNNER_TEMP/ob688-build"
-          git rev-parse HEAD HEAD^{tree} > "$RUNNER_TEMP/ob688-evidence/source.txt"
-          docker build --progress=plain --target builder -f packaging/appimage/native-qualification.Dockerfile \
-            -t ob688-builder . 2>&1 | tee "$RUNNER_TEMP/ob688-evidence/docker-build.log"
-          docker build --progress=plain --target desktop -f packaging/appimage/native-qualification.Dockerfile \
-            -t ob688-desktop . 2>&1 | tee "$RUNNER_TEMP/ob688-evidence/docker-desktop.log"
-          docker image inspect ob688-builder ob688-desktop > "$RUNNER_TEMP/ob688-evidence/images.json"
-      - name: Build diagnostic AppImage and run focused tests
-        timeout-minutes: 90
+          evidence="$RUNNER_TEMP/ob4752-evidence"
+          appimage="$RUNNER_TEMP/ob4752.AppImage"
+          mkdir "$evidence"
+          git rev-parse HEAD 'HEAD^{tree}' > "$evidence/source.txt"
+          curl --fail --location --proto '=https' --no-progress-meter --output "$appimage" "$APPIMAGE_URL"
+          test "$(stat -c %s "$appimage")" = "$APPIMAGE_SIZE"
+          echo "$APPIMAGE_SHA256  $appimage" | sha256sum --check | tee "$evidence/appimage.txt"
+          chmod 0755 "$appimage"
+          docker build --progress=plain --tag ob4752-host --build-arg BASE_IMAGE="$IMAGE" \
+            --build-arg EXTRA_PACKAGES="$EXTRA_PACKAGES" --build-arg WITHOUT_GLES="$WITHOUT_GLES" \
+            - < packaging/appimage/host-abi-probe.Dockerfile 2>&1 | tee "$evidence/docker-build.log"
+          docker image inspect ob4752-host > "$evidence/image.json"
+          chmod -R a+rwX "$evidence"
+      - name: Probe as an ordinary user without network
         run: |
           set -euo pipefail
-          docker run --name ob688-build --rm \
-            -v "$GITHUB_WORKSPACE:/input:ro" -v "$RUNNER_TEMP/ob688-build:/work" \
-            -v "$RUNNER_TEMP/ob688-evidence:/evidence" -w /work ob688-builder \
-            bash -c 'set -euo pipefail
-              cp -R /input/. /work/
-              chown -R 0:0 /work
-              mkdir -p /tmp/ob688-build
-              python3 -I -S scripts/safe_test.py --temp-parent /tmp/ob688-build \
-                --evidence-dir /evidence/build-safe-test --timeout 5200 -- \
-                bash scripts/build_linux_native_experiment.sh /evidence' \
-            2>&1 | tee "$RUNNER_TEMP/ob688-evidence/build.log"
-      - name: Exercise actual AppImage on clean Linux X11 without network
-        timeout-minutes: 18
-        run: |
-          set -euo pipefail
-          # The build container ran as root and wrote the AppImage and its
-          # evidence into this directory, so the runner user cannot chmod what
-          # it does not own. Hand ownership back before widening permissions
-          # for the unprivileged qualifier user in the desktop container.
-          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/ob688-evidence"
-          chmod -R a+rwX "$RUNNER_TEMP/ob688-evidence"
-          # No GTK from the builder, no display socket from the runner, no secrets,
-          # no network and no privilege flag. Unconfined seccomp only lets a bwrap
-          # attempt, if WebKit made one, be observed rather than refused by Docker.
-          docker run --name ob688-desktop-run --rm --network none --shm-size=1g \
-            --security-opt seccomp=unconfined \
-            -v "$GITHUB_WORKSPACE:/source:ro" -v "$RUNNER_TEMP/ob688-evidence:/evidence" \
-            -w /source ob688-desktop bash -c 'set -euo pipefail
-              mkdir -p /tmp/ob688-native
-              cp -R /source/. /tmp/ob688-source
-              cd /tmp/ob688-source
-              python3 -I -S scripts/safe_test.py --temp-parent /tmp/ob688-native \
-                --evidence-dir /evidence/native-safe-test --timeout 900 -- \
-                dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24" bash -c '\''
-                  openbox > /evidence/openbox.log 2>&1 &
-                  python3 -I -S scripts/qualify_linux_appimage.py /evidence/*.AppImage /evidence/native
-                '\''' 2>&1 | tee "$RUNNER_TEMP/ob688-evidence/native.log"
-      - name: Return container evidence to the runner
+          # No display, secret or library of the runner, no network, no privilege flag, Docker's own seccomp profile.
+          docker run --rm --network none --shm-size=1g --env ROW --env SESSIONS --env VARIANTS \
+            -v "$GITHUB_WORKSPACE:/source:ro" -v "$RUNNER_TEMP/ob4752.AppImage:/input/ouroboros.AppImage:ro" \
+            -v "$RUNNER_TEMP/ob4752-evidence:/evidence" ob4752-host bash -c 'set -euo pipefail
+              mkdir /tmp/ob4752
+              cp -R /source /tmp/ob4752-source
+              cd /tmp/ob4752-source
+              python3 -I -S scripts/safe_test.py --temp-parent /tmp/ob4752 \
+                --evidence-dir /evidence/safe-test --timeout 4200 -- \
+                dbus-run-session -- python3 -I -S scripts/probe_linux_host_abi.py \
+                /input/ouroboros.AppImage /evidence/probe --name "$ROW" \
+                --sessions $SESSIONS ${VARIANTS:+--variants $VARIANTS}' \
+            2>&1 | tee "$RUNNER_TEMP/ob4752-evidence/probe.log"
+      - name: Return the evidence to the runner and show its summary
         if: always()
         run: |
-          if test -d "$RUNNER_TEMP/ob688-evidence"; then
-            sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/ob688-evidence"
-            chmod -R u+rwX "$RUNNER_TEMP/ob688-evidence"
+          evidence="$RUNNER_TEMP/ob4752-evidence"
+          if test -d "$evidence"; then
+            sudo chown -R "$(id -u):$(id -g)" "$evidence"
+            chmod -R u+rwX "$evidence"
           fi
+          cat "$evidence/probe/summary.md" >> "$GITHUB_STEP_SUMMARY" || \
+            echo "No probe summary for $ROW: see the first failed step." >> "$GITHUB_STEP_SUMMARY"
       - name: Preserve every successful and failed attempt
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: issue688-native-${{ github.sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ob688-evidence
+          name: issue4752-${{ matrix.host }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ob4752-evidence
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
