@@ -113,26 +113,26 @@ def test_the_window_takes_my_humans_oldest_open_rows_without_a_measure_a_row(row
 
 
 @pytest.mark.parametrize("rows", [100, 1000])
-def test_rows_a_range_hides_are_not_given_back_one_by_one(rows):
-    """Once this room's range stands, whether a row of mine under it had come to its opening or to its address reads alike.
-    A start that then fits undid the address of each such row with a whole measure of its own, and no word came back. A row
-    that has only the address form still comes back whole for the room there is."""
-    long, brief = ([syn.spoken(i, "ouroboros", size) for i in range(*span)] for size, span in ((600, (0, rows)), (20, (rows, rows + 9))))
-    snapshot, calls = syn.snapshot(room_facts=syn.room(lane1=[*long, *brief, syn.spoken(rows + 9, "ouroboros", 600)])), []
+def test_rows_a_range_hides_come_back_whole_where_they_fit_and_cost_no_measure_each(rows):
+    """Under this room's standing range a reply of mine reads alike by its address and by its opening, and a start undid the
+    address of each such reply with a whole measure of its own. They are undone for one measure, never skipped: a reply left
+    at its address there would not come back whole, whatever room there is."""
+    lane = [syn.spoken(i, "ouroboros", 600) for i in range(rows)]
+    snapshot, calls = syn.snapshot(room_facts=syn.room(lane1=lane)), []
 
     def price(level):
         calls.append(level)
         return mf.tokens_of(mv.story_chars(snapshot, level)) + mf.tokens_of(mv.room_chars(snapshot, level))
 
-    least = mf.fit_memory_view(snapshot, {"margin": 0, "physical": 10**9}, measure=price)
-    held = set(dict(least.addressed)["F2"])
-    assert "F7a" in dict(least.steps) and {f"bare:{row['address']}" for row in (*long, *brief)} <= held
-    bound = price(least) + mf.view_tokens(brief[-1]["line"]) + 8  # room for the newest brief reply, not for one more
-    calls.clear()
-    level = mf.fit_memory_view(snapshot, {"margin": bound, "physical": 10**9}, measure=price)
-    assert held - set(dict(level.addressed)["F2"]) == {f"bare:{brief[-1]['address']}"} and price(level) <= bound
-    assert brief[-1]["line"] in mv.render_room(snapshot, level) and brief[-2]["line"] not in mv.render_room(snapshot, level)
-    assert len(calls) <= 24, f"{rows} hidden rows took {len(calls)} complete measurements"
+    least = price(mf.fit_memory_view(snapshot, {"margin": 0, "physical": 10**9}, measure=price))
+    for fitting in (0, 5):
+        calls.clear()
+        bound = least + fitting * mf.view_tokens(lane[-1]["line"]) + 40
+        level = mf.fit_memory_view(snapshot, {"margin": bound, "physical": 10**9}, measure=price)
+        taken, text = len(calls), mv.render_room(snapshot, level)
+        assert "F7a" in dict(level.steps) and price(level) <= bound
+        assert [row["line"] in text for row in lane] == [False] * (rows - fitting) + [True] * fitting  # the newest of them
+        assert taken <= 24, f"{rows} hidden rows, {fitting} of them back, took {taken} complete measurements"
 
 
 def test_a_row_an_import_kept_twice_is_one_choice_of_the_window():

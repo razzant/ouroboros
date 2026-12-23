@@ -303,8 +303,6 @@ def swallowed(snapshot, step, ident, selected):
     uppers = selected.lower.get((step, ident))
     if uppers and any(upper in selected for upper in uppers):
         return True
-    if step in ("F2", "F7p") and ident.startswith("bare:") and selected.by_step.get("F7a"):
-        return (step, ident[5:]) in selected  # under this room's range a row's opening and its address read alike
     if step not in ("F6w", "F6g"):
         return False
     if not (selected.by_step.get("F6g") or selected.by_step.get("F6a")):
@@ -394,6 +392,9 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
                 if swallowed(snapshot, *pair, taken):
                     pending.popleft()
                     continue
+                step, ident = pair
+                if step in ("F2", "F7p") and ident.startswith("bare:") and (step, ident[5:]) in taken and taken.by_step.get("F7a"):
+                    delta = 0  # under this room's range a row's address and its opening read alike
                 if current > target or current + cost + delta > target:  # a batch comes back only to a view that fits
                     break
                 pending.popleft()
