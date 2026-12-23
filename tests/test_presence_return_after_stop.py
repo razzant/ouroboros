@@ -35,18 +35,23 @@ def cut_turn(tmp_path, monkeypatch):
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(REPO),  # this process's own data root, as here
                "OUROBOROS_TASK_REVIEW_MODE": "off", "OUROBOROS_REVIEW_ENFORCEMENT": "advisory", "TOTAL_BUDGET": "10",
                "OUROBOROS_SAFETY_MODE": "off", "MCP_ENABLED": "false"}
-        child = subprocess.run([sys.executable, "-m", "tests.presence_cut_turn", str(root), str(repo), ending], cwd=REPO,
-                               env=env, text=True, capture_output=True, timeout=180)
-        assert child.returncode == 9, child.stdout[-2000:] + child.stderr[-4000:]
+        child = subprocess.Popen([sys.executable, "-m", "tests.presence_cut_turn", str(root), str(repo), ending], cwd=REPO,
+                                 env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            out, err = child.communicate(timeout=180)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            out, err = child.communicate()
+        assert child.returncode == 9, out[-2000:] + err[-4000:]
         for name in ("OUROBOROS_TASK_REVIEW_MODE", "OUROBOROS_REVIEW_ENFORCEMENT", "OUROBOROS_SAFETY_MODE", "MCP_ENABLED"):
             monkeypatch.setenv(name, env[name])
-        return _Turn(root, repo, monkeypatch)
+        return _Turn(root, repo, monkeypatch, child.pid)
 
     return cut
 
 
 class _Turn:
-    def __init__(self, root, repo, monkeypatch):
+    def __init__(self, root, repo, monkeypatch, pid):
         from ouroboros import presence_carrier
         from ouroboros.presence_runner import presence_event_identity
         from supervisor import worker_pool_lifecycle
@@ -62,8 +67,10 @@ class _Turn:
                 "conversation", "message", "text")})
         self.id, self.identity = seed["id"], presence_event_identity(admission.binding_id, self.event)
         slot = lane_row(self.workers, {**seed, "_execution_owner": {"kind": "presence"}}, wid=97)
+        for claim in (self.row.get("launch_handoffs") or {}).values():  # the exit door retires what this very process held
+            slot.process_birth = claim["local_owner"]["process_birth"]
         alive = [False]  # its process is the dead child
-        slot.proc = SimpleNamespace(pid=2147480097, exitcode=-9, is_alive=lambda: alive[0], join=lambda *_a, **_k: None,
+        slot.proc = SimpleNamespace(pid=pid, exitcode=-9, is_alive=lambda: alive[0], join=lambda *_a, **_k: None,
                                     terminate=lambda: None, kill=lambda: None)
         for module in (self.workers, worker_pool_lifecycle):
             monkeypatch.setattr(module, "kill_worker_tree", lambda _pid, **_k: None)  # no pid is ever signalled
@@ -95,6 +102,7 @@ class _Turn:
 
     def stop(self, *, captured=False):
         """The returning door: its list, then the worker stop that keeps what it named."""
+        from ouroboros import custody_owed
         from supervisor import restart_retention, worker_pool_lifecycle
 
         named = restart_retention.prepare_restart_returns(self.root, self.workers.RUNNING, self.workers.PENDING,
@@ -103,6 +111,7 @@ class _Turn:
             self.root, self.workers.RUNNING, self.workers.WORKERS, return_ids=named) if captured else None
         assert worker_pool_lifecycle.kill_workers_for_update(
             result_reason="Task interrupted by an owner-requested managed update.", terminal_status="interrupted") == []
+        custody_owed.drain()  # the server's driver writes what the exit door owes: this process's calls act no more
         return named, batch
 
     def boot(self, *, acknowledged=True):
@@ -167,6 +176,7 @@ class _Turn:
 _SEEN = {  # what the returned author is shown of its own cut attempt, beside the words that came since
     "reaction": "reacted", "half_the_work": "history: nothing earlier",
     "sent_letter": f'delivery delivered for this turn: "{fixture.SENT}"', "before_any_call": fixture.ASKED,
+    "ready_answer": "Completion held: context arrived after this answer was selected",
 }
 
 
@@ -205,6 +215,115 @@ def test_an_update_that_failed_after_its_stop_hands_the_turn_back_in_the_same_pr
     assert row["metadata"]["presence_request_waits"] is False and turn.poll() == (202, "pending", "queued")
     inputs, sends = turn.run()  # its admission is verified by the ordinary tick, never held for a Resume
     assert len(inputs) == 1 and sends == [] and turn.row["status"] == "completed"
+
+
+def test_a_returned_turn_that_still_waits_when_the_application_quits_ends_but_a_moved_one_never_goes_unread(cut_turn, monkeypatch):
+    """Quit names nothing, so its next boot keeps no correspondent's turn from the queue. A binding that does not answer
+    proves no such turn: the row may be my human's Project work under its Pause, which only their Resume may end."""
+    from ouroboros import presence_carrier
+    from ouroboros.store import StoreBusy
+
+    turn = cut_turn("half_the_work")
+    turn.stop()
+    assert turn.boot() and turn.queue.persist_queue_snapshot(reason="quit")
+    with monkeypatch.context() as gap:
+        gap.setattr(presence_carrier, "moved_text_turn_binding", lambda *_a: (_ for _ in ()).throw(StoreBusy("binding")))
+        assert turn.boot(acknowledged=False), "an unread binding dropped the row"
+    assert turn.boot(acknowledged=False) == [] and turn.poll()[:2] == (200, "failed")
+
+
+def test_the_owners_restart_lists_a_turn_that_started_while_it_asked_works_about_their_waits(tmp_path, monkeypatch):
+    """The Restart copied what runs, then read each work's wait, then closed the door: a message landing in between ran
+    outside the list and its answer was lost."""
+    from ouroboros import owner_wait, server_restart
+    from supervisor import queue as shared_queue
+    from tests.conversation_carrier_support import lane_row
+
+    root = tmp_path / "data"
+    root.mkdir()
+    _queue, workers = fixture.install(root, monkeypatch)
+    monkeypatch.setattr(server_restart, "DATA_DIR", root)
+    monkeypatch.setitem(server_restart._LAST_RETURN_TX, "id", "tx-owner")
+    late = {"id": "presence-late", "type": "presence", "source": "presence", "chat_id": -5, "_is_direct_chat": True,
+            "_presence_turn": True, "_execution_owner": {"kind": "presence"}, "metadata": {"presence": {"event": {}}}}
+
+    def asks_about_waits(*_a, **_k):
+        lane_row(workers, late, wid=98)
+        return set()
+
+    monkeypatch.setattr(owner_wait, "prepare_owner_wait_handoffs", asks_about_waits)
+    try:
+        returning, _waits = server_restart._prepare_owner_restart_returns(SimpleNamespace(RUNNING=workers.RUNNING))
+    finally:
+        shared_queue.reopen_queue_returns("owner_restart")
+    assert returning == {"presence-late"}
+
+
+def test_a_returned_turn_that_meets_a_spent_budget_ends_as_a_new_one_would(cut_turn, monkeypatch):
+    """Nobody in its place could press Resume: held for one, it would read "pending" there for good."""
+    from supervisor import state, worker_assignment
+
+    turn = cut_turn("half_the_work")
+    turn.stop()
+    [row] = turn.boot()
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
+    monkeypatch.setattr(worker_assignment, "_price_queue_at_limit", lambda *_a, **_k: True)
+    monkeypatch.setitem(worker_assignment._PAID_AT_LIMIT, row["id"], True)
+    monkeypatch.setattr(turn.workers, "reconstruct_task_cost", lambda *_a, **_k: {"cost_accounting_status": "available", "total_rounds": 2})
+    worker_assignment._assign_before_capacity()
+    assert turn.pending() == [] and (turn.row["status"], turn.row["reason_code"]) == ("failed", "budget_exhausted")
+
+
+def test_a_log_that_does_not_answer_leaves_a_gap_in_the_note_and_never_ends_the_turn(tmp_path, monkeypatch):
+    from ouroboros import dialogue_store, presence_carrier
+    from ouroboros.store import StoreBusy
+
+    monkeypatch.setattr(dialogue_store, "stream_end", lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy("dialogue")))
+    task = {"id": "t", "chat_id": -5, "_working_recovery": {"saved_at": "2026-12-22T10:00:00+00:00"}}
+    assert presence_carrier._saved_cursor(tmp_path, task, {}, None) == {}
+
+
+@pytest.mark.parametrize("action", ["finish", "stop"])
+def test_nothing_a_cut_turn_had_chosen_ends_it_before_it_reads_what_came_since(monkeypatch, action):
+    """The save falls between a batch and the loop reading the end that batch asked for, the author's own stop too."""
+    from ouroboros import loop_completion_schema as schema
+
+    held = []
+    monkeypatch.setattr(schema, "hold_selection_for_context", lambda *_a, **kwargs: held.append(kwargs["origin"]))
+    live = SimpleNamespace(_presence_returned=True, _completion_request={"action": action, "answer": "Partial."})
+    ctx = SimpleNamespace(messages=[], incoming_messages=None, drive_root=None, task_id="t", event_queue=None,
+                          owner_msg_seen=set())
+    for _round in range(2):
+        schema.drain_before_completion(SimpleNamespace(_ctx=live), ctx, pending_candidate=False, drain=lambda *_a, **_k: {})
+    assert held == ["selection"]  # once: the next round is the author's own
+
+
+@pytest.mark.parametrize("task, parked_by", [
+    ({"_working_recovery": {"cause": "restart"}, "budget_resumed_at": "2026-12-22T10:00:00+00:00"}, "restart"),
+    ({"_seed_return": {"from_attempt": 1}}, "restart"),
+    ({"_working_recovery": {"cause": "restart"}, "_budget_pause_resume": {"pause": {}}}, "pause"),
+    ({"budget_resumed_at": "2026-12-22T10:00:00+00:00"}, "pause")],
+    ids=["cut_after_an_earlier_resume", "cut_before_any_call", "resumed_from_its_pause", "a_start_the_owner_released"])
+def test_what_parked_a_turn_is_the_continuation_it_runs_on(task, parked_by):
+    """A ready answer of a turn an update cut is read against what came since, also when my human once resumed it."""
+    from ouroboros.presence_carrier import _SavedCarrier
+
+    assert _SavedCarrier({"id": "t", **task}, REPO, None, None, None, None).parked_by == parked_by
+
+
+def test_a_turn_cut_before_its_first_call_returns_with_its_files(tmp_path):
+    from ouroboros.presence_carrier import saved_turn_record
+
+    manifest = [{"ordinal": 0, "status": "staged", "root": "artifact_store", "relpath": "attachments/photo.jpg",
+                 "label": "photo.jpg", "mime": "image/jpeg", "is_image": True}]
+    metadata = {"presence_event_identity": "id", "presence": {"observed_text": "What is on it?"}}
+    seed = {"id": "t", "chat_id": -5, "text": "What is on it?", "metadata": metadata}
+    stored = {"task_id": "t", "metadata": metadata, "task_contract": {"attachment_manifest": manifest}}
+    record = saved_turn_record(seed, tmp_path, stored=stored)
+    assert record["attachment_manifest"] == manifest  # what ``context._build_attachment_image_blocks`` reads
+    assert record["text"].startswith("What is on it?\n\n[ATTACHMENTS]\n") and "photo.jpg" in record["text"]
+    del stored["task_contract"]["attachment_manifest"]
+    assert saved_turn_record(seed, tmp_path, stored=stored)["text"] == "What is on it?"
 
 
 def test_a_stop_that_returns_nothing_ends_the_turn_as_before(cut_turn):

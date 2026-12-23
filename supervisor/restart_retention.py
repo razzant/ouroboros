@@ -902,10 +902,9 @@ def held_ids(pending: Iterable[Any]) -> List[str]:
 
 def presence_turn(task: Any, root: Any = None) -> bool:
     """A correspondent's Presence turn no door named: its place's, never the owner's saved work to hold, fence or
-    stop. A returning door names every text turn (``prepare_restart_returns``) and boot continues it; without a
-    name (Quit, crash, Panic) nobody in its place could press Resume, so its place's recovery ends it.
-    A turn the owner moved to a Project as text (``presence_carrier.moved_text_turn``, its binding read
-    under ``root``) is that Project's work (#2566): held for its Resume like any."""
+    stop. A returning door names every text turn (``prepare_restart_returns``) and boot continues it; without a name
+    nobody in its place could press Resume (``restart_returns.ends_with_its_place``). One the owner moved to a Project
+    as text (``presence_carrier.moved_text_turn``, its binding read under ``root``) is that Project's work (#2566)."""
     from ouroboros.presence_carrier import moved_text_turn
     from ouroboros.task_carrier import execution_kind
 
@@ -985,11 +984,6 @@ def capture_update_returns(drive_root: Any, running: Dict[str, Any], workers: Di
                     "returning": task_id in returning}
                  for task_id, meta in running.items() if isinstance(meta, dict)}}
     return _update_returns
-
-
-def update_list_taken() -> bool:
-    """Under Q: this process took its update's list, and nothing handed the work back yet."""
-    return bool(_update_returns)
 
 
 def recover_aborted_update(drive_root: Any, running: Dict[str, Any], pending: List[Dict[str, Any]]) -> bool:

@@ -221,7 +221,7 @@ def dispatch_presence_turn(execution: PresenceTurnExecution, *, drive_root: Path
     )
     from supervisor.conversation_lane import request_replenish, spawn_refusal
     from supervisor.inline_carrier import InlineExecutorUnavailable
-    from supervisor.restart_retention import update_list_taken
+    from supervisor.restart_returns import update_list_taken
     from supervisor.worker_chat_lane import owner_conversation_gate_open
 
     if not gate_wait:
@@ -616,13 +616,14 @@ def call_turn(task: Mapping[str, Any]) -> bool:
     return execution_kind(task) == "presence" and not text_turn(task.get("metadata"))
 
 
-def moved_text_turn(drive_root: Any, task_id: str, metadata: Any = None) -> bool:
+def moved_text_turn(drive_root: Any, task_id: str, metadata: Any = None, *, unreadable: bool = False) -> bool:
     """A Presence turn the owner moved to a Project (a binding that is not ``origin_bound``) and carried as text:
-    the owner's Pause, Resume and allowance are that work's. An unreadable binding is not a move. Never raises."""
+    the owner's Pause, Resume and allowance are that work's. An unreadable binding is not a move, unless the caller
+    says what it should read as (``unreadable``: where a wrong "not moved" would drop saved work). Never raises."""
     try:
         return bool(moved_text_turn_binding(drive_root, task_id, metadata))
     except Exception:
-        return False
+        return unreadable
 
 
 def moved_text_turn_binding(drive_root: Any, task_id: str, metadata: Any = None) -> dict[str, Any]:
@@ -786,6 +787,11 @@ def saved_turn_record(task: Mapping[str, Any], drive_root: Any, *, carried: Any 
             base = {key: copy.deepcopy(stored[key]) for key in _STORED_FIELDS if stored.get(key) not in (None, "")}
             presence = (base.get("metadata") or {}).get("presence") or {}
             base["text"] = str(presence.get("observed_text") or task.get("text") or "")
+            contract = base["task_contract"]  # a turn cut before its first call has its files in no transcript yet
+            base.update({key: contract[key] for key in ("attachment_manifest", "attachment_manifest_ref") if contract.get(key)})
+            from ouroboros.artifacts import render_attachment_lines
+            if files := render_attachment_lines(contract):
+                base["text"] = f"{base['text']}\n\n[ATTACHMENTS]\n{files}\n[END_ATTACHMENTS]".strip()
     if base is None:
         return None
     for key in (PRESENCE_RUN_KEY, "_conversation_prepare", "_execution_owner", "execution_owner", "worker_id"):
@@ -824,11 +830,13 @@ def adopt_saved_records(rows: Any, drive_root: Any, *, read_for=None, on_gap=Non
     from ouroboros.task_results import load_task_result
 
     for task in rows or ():
-        if not (isinstance(task, dict) and task.get("_presence_turn")):
+        if not (isinstance(task, dict) and task.get("_presence_turn") and text_turn(task.get("metadata"))):
             continue
         task_id = str(task.get("id") or "")
         read = read_for(task_id) if read_for is not None else None
         try:
+            moved = (read(moved_text_turn_binding, drive_root, task_id, task["metadata"]) if read else
+                     moved_text_turn(drive_root, task_id, task["metadata"], unreadable=True))
             if _saved_record(task):
                 root = Path(task.get("budget_drive_root") or task.get("drive_root") or drive_root)
                 stored = (read(load_task_result, root, task_id, strict=True) if read else load_task_result(root, task_id)) or {}
@@ -836,7 +844,7 @@ def adopt_saved_records(rows: Any, drive_root: Any, *, read_for=None, on_gap=Non
                     lift_allowance(task, kept_allowance_lift(stored))
                     from ouroboros.owner_model import preserve_carrier
                     task.update(preserve_carrier(stored, task))
-            elif text_turn(task.get("metadata")):
+            else:
                 try:
                     stored = (read(load_task_result, Path(drive_root), task_id, strict=True) or {}) if read else None
                 except (ValueError, TypeError):  # Known malformed result: keep the seed under its existing typed hold.
@@ -845,9 +853,11 @@ def adopt_saved_records(rows: Any, drive_root: Any, *, read_for=None, on_gap=Non
                 # A typed hold can carry a copy of the seed. Neither it nor a saved turn is a fresh Host admission.
                 for key in (PRESENCE_RUN_KEY, "_conversation_prepare", "_execution_owner", "execution_owner", "worker_id"):
                     task.pop(key, None)
-                if not moved_text_turn(drive_root, task_id, task.get("metadata")):  # a moved one is its Project's work
-                    task["_execution_owner"] = {"kind": "presence", "lane": LANE_CONVERSATION, "executor": EXECUTOR_WORKER}
                 _record_return(drive_root, task)
+            if moved:  # its Project's work, in that room's slot and folder
+                task.pop("_execution_owner", None)
+            else:
+                task["_execution_owner"] = {"kind": "presence", "lane": LANE_CONVERSATION, "executor": EXECUTOR_WORKER}
         except Exception as exc:
             if read is not None and on_gap is not None:
                 on_gap(exc)
@@ -856,14 +866,19 @@ def adopt_saved_records(rows: Any, drive_root: Any, *, read_for=None, on_gap=Non
 
 def _record_return(root: Any, task: Mapping[str, Any]) -> None:
     """A stopped author yielded nothing: put it on its conversation's pointer, so a turn that runs before it sees what
-    this one already did here and that it is still responsible. One that had yielded stands there already."""
+    this one already did here and that it is still responsible. One that had yielded stands there already. A projection:
+    one that cannot be written holds back no return."""
     from ouroboros.presence_runner import _read_previous_turn, record_continuing_turn
     from ouroboros.utils import utc_now_iso
 
     key = str((task["metadata"]["presence"].get("event") or {}).get("conversation_key") or "")
-    if key and task["id"] not in ((_read_previous_turn(Path(root), key) or {}).get("open_turns") or ()):
-        record_continuing_turn(Path(root), key, str(task["id"]), outcome="deferred", message="", work_ref="", returned=True,
-                               lent_at=str((task.get("_working_recovery") or {}).get("saved_at") or utc_now_iso()))
+    try:
+        if key and task["id"] not in ((_read_previous_turn(Path(root), key) or {}).get("open_turns") or ()):
+            record_continuing_turn(
+                Path(root), key, str(task["id"]), outcome="deferred", message="", work_ref="", returned=True,
+                lent_at=str((task.get("_working_recovery") or {}).get("saved_at") or utc_now_iso()))
+    except Exception:
+        log.warning("Presence turn %s returns without its conversation's pointer", task.get("id"), exc_info=True)
 
 
 def park_record(task: Mapping[str, Any], drive_root: Any, carried: Any = None, *, stored: Any = None) -> dict[str, Any]:
@@ -1056,14 +1071,17 @@ def _saved_event(task: Mapping[str, Any], continuation_version: int) -> Presence
 
 
 class _SavedCarrier:
-    """One saved moved turn a pool worker continues: its gate lease, author binding and reentry facts."""
+    """One saved turn a worker continues: its gate lease, author binding and reentry facts."""
 
     def __init__(self, task: Mapping[str, Any], root: Path, lease: Any, binding: Any, agent: Any, event: Any) -> None:
+        from ouroboros.owner_wait import governing_continuation
+
         self.task_id, self.root, self.lease, self.binding, self.agent, self.event = (
             str(task["id"]), root, lease, binding, agent, event)
         # A restored question/review park reads its own facts at its reentry; an exact pause or saved work here.
         self.restored_wait = isinstance(task.get("_owner_wait_resume"), Mapping)
-        self.parked_by = "pause" if (task.get("_budget_pause_resume") or task.get("budget_resumed_at")) else "restart"
+        # The continuation this start runs on decides: an earlier Resume's clock stays on a turn a stop cut later.
+        self.parked_by = "restart" if governing_continuation(task) == "working" or "_seed_return" in task else "pause"
         self.entered = self.intake_open = False
         self.live_key: tuple | None = None
         self.own_start = 0
@@ -1122,8 +1140,30 @@ class _SavedCarrier:
                     _LIVE_PRESENCE_TASKS.discard(self.live_key)
 
 
+def _saved_cursor(root: Path, task: Mapping[str, Any], stored: Mapping[str, Any], yielded: Any) -> dict:
+    """Where a returned author's facts start: its recorded yield, or the later save a stop cut it at (it yielded
+    nothing then, and never saw what followed that save, its own letter's receipt included). ``{}`` when the log does
+    not answer: the note then names that gap, and the turn goes on."""
+    from ouroboros import dialogue_store as ds
+    from ouroboros.presence_continuation import _chat_cursor
+
+    cursor = dict(yielded) if isinstance(yielded, Mapping) else {}
+    at = str((task.get("_working_recovery") or {}).get("saved_at") or ("" if cursor else stored.get("started_at") or ""))
+    if at <= str(cursor.get("at") or ""):
+        return cursor
+    try:
+        end = _chat_cursor(root)  # read first: a message that lands during the search below is still after it
+        with ds.transaction(root, write=False) as conn:
+            seq = conn.execute("SELECT min(seq) FROM dialogue WHERE stream='chat' AND chat_id=? AND ts>=?",
+                               (task.get("chat_id"), at)).fetchone()[0]
+    except Exception:
+        log.warning("Presence %s: what came since its save cannot be placed in the log", task.get("id"), exc_info=True)
+        return {}
+    return {**end, **({"offset": seq} if seq is not None else {}), "at": at}
+
+
 def reenter(ctx: Any) -> _SavedCarrier | None:
-    """The loop's first step for a saved moved turn (``loop._resume_continuation``): before any restore, grant
+    """The loop's first step for a saved turn (``loop._resume_continuation``): before any restore, grant
     consumption or call, take the conversation and a Presence slot in admission order and wait out a process an
     earlier holder left; a Stop meanwhile holds nothing and ends on the zero-call rail. Then bind the author and
     open its intake. Any other task passes untouched."""
@@ -1155,7 +1195,7 @@ def carry_saved_turn(task: dict[str, Any], out_q: Any, repo_dir: Any, drive_root
     settlement frame after its hold. A record no owner act or restart authorized (a crash retry)
     is refused retained, building no agent, as its lost attempt always was: its ended terminal is published first
     (``_end_refused_attempt``) and its ``task_done`` ends the work like any task's."""
-    from ouroboros.presence_continuation import bind_review_wait, saved_cursor
+    from ouroboros.presence_continuation import bind_review_wait
     from ouroboros.presence_owner_contact import flush_owner_events
     from ouroboros.presence_runner import _configured_gate, _refused_turn, _stored_turn, finish_turn
 
@@ -1199,7 +1239,7 @@ def carry_saved_turn(task: dict[str, Any], out_q: Any, repo_dir: Any, drive_root
 
     agent = factory(repo_dir=str(repo_dir), drive_root=str(root), event_queue=out_q)
     binding = bind_review_wait(agent, lease=lease, event=event, task_id=turn_id, identity=identity, drive_root=root,
-                               cursor=saved_cursor(root, task, stored, record.get("cursor")))
+                               cursor=_saved_cursor(root, task, stored, record.get("cursor")))
     state = _SavedCarrier(task, root, lease, binding, agent, event)
     token = _CARRIER.set(state)
     try:

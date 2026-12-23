@@ -1837,10 +1837,10 @@ deduplicate by `output_ref`, never by text, since an identical correction is new
   - A turn answered within the request (`status: "completed"`) carries the same anchor.
 
 **Saved work of a turn.** An update or a Restart that cuts a text turn returns it: the server's queue keeps
-its work under the same task id and the next process continues it from its last saved step. When the owner has
-moved the turn to a Project, their Pause, spent money or any other technical stop saves it too, until they
-resume it. Once that custody is durable a request still waiting is released: 1 and 2 take the `continuing`
-envelope, or 503 `presence_turn_interrupted` when the stop came first; a request without
+its work under the same task id and the next process continues it from its last saved step. A request still
+waiting then answers 503 `presence_turn_interrupted` at every version. When the owner has moved the turn to a
+Project, their Pause, spent money or a technical stop saves it too, until they resume it, and once that custody
+is durable the request answers: 1 and 2 take the `continuing` envelope; a request without
 `continuation_version` answers HTTP 409 `{ok: false, code: "presence_turn_parked", disposition:
 "retained", custody: "queued", turn_ref}` instead of waiting. A resend of the same event gets the same
 answer, never a rerun. While the server's queue is unrestored or unreadable, a resend of a turn it

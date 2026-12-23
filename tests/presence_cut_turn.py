@@ -15,9 +15,10 @@ import queue as stdqueue
 import sys
 from types import SimpleNamespace
 
-ENDINGS = ("reaction", "half_the_work", "sent_letter", "before_any_call")
+ENDINGS = ("reaction", "half_the_work", "sent_letter", "ready_answer", "before_any_call")
 ASKED, AGAIN = "Could you look at the report?", "Any news?"
-SENT, FINAL = "Looking, back in a moment.", "The report is fine. Sorry for the pause: an update stopped me."
+SENT, READY = "Looking, back in a moment.", "The report is fine."
+FINAL = "The report is fine. Sorry for the pause: an update stopped me."
 
 
 def admission():
@@ -128,6 +129,9 @@ def cut(root, repo, ending):
 
     def room_send(task):
         def handler(_ctx, text=""):
+            from ouroboros.tool_custody import external_handoff
+
+            external_handoff("extension_process")  # as a connector's own process registers its call: no one confirms it now
             receipt(root, task["id"], "send:one", text=text)  # the letter left and the provider confirmed it
             die()
         return handler
@@ -146,6 +150,11 @@ def cut(root, repo, ending):
     second = {"content": None, "tool_calls": [call("room_send", "call-2", text=SENT) if ending == "sent_letter" else
                                               call("room_work", "call-2")]}
     script = [first, second]
+    if ending == "ready_answer":  # chosen, and cut before its terminal stood: nobody may send it unread
+        from ouroboros import agent_task_pipeline
+
+        script = [{"content": None, "tool_calls": [call("presence_finish", "call-1", outcome="message", message=READY)]}]
+        monkeypatch.setattr(agent_task_pipeline, "emit_task_results", lambda *_a, **_k: die())
     Author, scripted = author(root, repo, lambda _messages: script.pop(0), [], {
         "room_send": room_send, "room_react": room_react, "room_work": lambda _task: lambda _ctx, text="": die()},
         before_call=die if ending == "before_any_call" else None)

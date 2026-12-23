@@ -1158,13 +1158,15 @@ def _assign_before_capacity():
                     log.error("Budget pause blocked: task attempt history unavailable for %s", task_id)
                     return None
                 from supervisor.restart_retention import returned_before_body
+                from supervisor.restart_returns import its_places_alone
 
                 seed = bool((returned_before_body(task) or {}).get("seed_return"))  # D5: its given-back attempt never put
                 retry_lineage = bool(
                     int(task.get("_attempt") or 1) > 1 and not seed
                     or task.get("original_task_id") or task.get("timeout_retry_from")
                 )
-                replay_safe = (
+                ends = its_places_alone(task, _pool().DRIVE_ROOT)  # nobody could press Resume there: it ends, as at its start
+                replay_safe = not ends and (
                     (task.get("admitted_dispatch") == "none" or _unsent(task) is not None or seed)  # never put here
                     and int(cost_fields.get("total_rounds") or 0) == 0
                     and not bool(cost_fields.get("ledger_integrity_degraded"))
@@ -1173,7 +1175,7 @@ def _assign_before_capacity():
                 # Owner 4A: a row that already dispatched is HELD, nonterminal, when it carries saved work to
                 # continue (its Resume and launch revalidate that source). Holding grants no replay: a row with
                 # nothing saved keeps the honest terminal below.
-                held = not replay_safe and "_working_recovery" in task
+                held = not ends and not replay_safe and "_working_recovery" in task
                 pause = {
                     "status": "paused_before_dispatch" if replay_safe or held else "resource_limited",
                     "scope": "global",

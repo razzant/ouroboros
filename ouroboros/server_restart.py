@@ -417,8 +417,8 @@ def _prepare_owner_restart_returns(ctx: Any) -> tuple:
                 isinstance(meta, dict) and requires_quiz_reader(meta.get("task")))
         }, transaction_id, include_sleep=False,
             direct=[task for task in direct if quiz_reader is not False or not requires_quiz_reader(task)])
-        returning = prepare_restart_returns(DATA_DIR, running,
-                                            name_queue_returns(None, "owner_restart"),  # its own rows, under Q
+        queued = name_queue_returns(None, "owner_restart")  # its own rows, under Q; nothing starts from here on
+        returning = prepare_restart_returns(DATA_DIR, dict(ctx.RUNNING or {}), queued,  # what the waits' look let start too
                                             transaction_id=transaction_id, direct=direct, quiz_reader=quiz_reader,
                                             owner_wait_ids=owner_waits)
         _LAST_RETURN_TX["id"] = transaction_id

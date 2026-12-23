@@ -117,7 +117,8 @@ def _previous_turn_line(previous: Mapping[str, Any]) -> str:
             work = f" Work continues as task {ref} (status {status})."
     if previous.get("continuing") and previous.get("returned"):  # a restart cut it and brought it back
         return (f"Previous turn in this conversation (task {previous.get('task_id')}, stopped {finished}) was cut by the "
-                f"application's restart before its end; what it did here so far: {body}.{work} "
+                f"application's restart before its end; its confirmed acts here so far: {' / '.join(said) or 'none'} "
+                f"(a send no receipt confirmed may still have landed).{work} "
                 "It is back as the same turn, is still the responsible author and may reply; do not redo its work.")
     if previous.get("continuing"):
         return (f"Previous turn in this conversation (task {previous.get('task_id')}, yielded {finished}) left the "

@@ -61,6 +61,41 @@ def read_selected_return_result(read, root, task_id):
         return _retry_return_read(None, task_id, read, root, task_id, strict=True)
 
 
+def update_list_taken() -> bool:
+    """Under Q: this process took its update's list, and nothing handed the work back yet."""
+    from supervisor import restart_retention
+
+    return bool(restart_retention._update_returns)
+
+
+def its_places_alone(task: dict, root: Any) -> bool:
+    """A correspondent's queued turn, proved not moved to a Project: nobody in its place could press Resume. A binding
+    that cannot be read now proves nothing, for the caller ends what this says."""
+    from ouroboros.presence_carrier import moved_text_turn
+    from ouroboros.task_carrier import execution_kind
+
+    return execution_kind(task) == "presence" and not moved_text_turn(
+        root, str(task.get("id") or ""), task.get("metadata"), unreadable=True)
+
+
+def ends_with_its_place(task: dict, root: Any, named: set) -> bool:
+    """Whether boot leaves a queued correspondent's turn out of the queue: no returning door named it (Quit, a crash,
+    Panic). Its row says so here, since a hold may have written it ``scheduled``, which every reader takes for the
+    queue's custody; its place's recovery then ends it as an unnamed RUNNING one. A row that cannot be written stays."""
+    from ouroboros.task_results import STATUS_INTERRUPTED, write_task_result
+
+    task_id = str(task.get("id") or "")
+    if task_id in named or not its_places_alone(task, root):
+        return False
+    try:
+        write_task_result(pathlib.Path(root), task_id, STATUS_INTERRUPTED,
+                          result="The application stopped before this conversation's returned turn could continue.")
+    except Exception:
+        log.warning("Returned turn %s stays queued: its end could not be written", task_id, exc_info=True)
+        return False
+    return True
+
+
 def queued_stopped_seed(task: dict, meta: dict, seed: dict) -> dict:
     """D5 after confirmed slot death and a zero-call proof; older boot reads the pending attempt."""
     from ouroboros.model_wait import stamp_execution_handoff
