@@ -145,6 +145,8 @@ import {
     formatMsgTime,
     getOrCreateChatSessionId,
     isForegroundLiveCard,
+    noteObservedEnding,
+    observedCauseOf,
     isReplayEvidenceRow,
     isTerminalTaskPhase,
     bindLiveCardTimeline,
@@ -767,7 +769,8 @@ export function createChatInstance({
     // or its sole head (owner 01.11, A); a held cause stays.
     function syncCardHeadline(record) {
         const title = cardTitle(record);
-        const line = record.finished && !record.isSubagent && record.wakeSummary ? closingLine(record, title) : record.collapsedActivity;
+        const line = record.finished && !record.isSubagent && record.wakeSummary ? closingLine(record, title)
+            : observedCauseOf(record) || record.collapsedActivity;
         if (record.titleEl.textContent !== title) { record.titleEl.textContent = title; portals.relabel(record); }
         paintOrigin(record);  // the name may already say the place
         const failure = childFailureLine(record);
@@ -894,13 +897,14 @@ export function createChatInstance({
             const anchored = markReviewAnchor(record);
             if (record.cancelPendingPolicy) return anchored;
             const view = taskTerminalSummary({ ...fact, task_phase: 'finalizing' });
-            record.observedOutcome = portals.summary(record, fact, view).observedOutcome || record.observedOutcome;
+            noteObservedEnding(record, portals.summary(record, fact, view));
             record.finalizingHold = true;
             const desired = desiredLiveCardPhase(record);
             const phased = setLiveCardPhase(
                 record, desired.phase, desired.text, desired.className, desired.secondary,
             );
-            return Boolean(anchored || phased);
+            const said = syncCardHeadline(record);
+            return Boolean(anchored || phased || said);
         });
     }
 
@@ -1613,7 +1617,7 @@ export function createChatInstance({
         if (summary.continueRequester) record.continueRequester = summary.continueRequester;
 
         // Only task facts own the outcome chip under a hold; failed tools are diagnostics.
-        if (summary.observedOutcome && !record.finished) record.observedOutcome = summary.observedOutcome;
+        noteObservedEnding(record, summary);
         const desiredPhase = desiredLiveCardPhase(record, closedPhase || (record.finished ? summary.phase || 'done' : ''));
         setLiveCardPhase(record, desiredPhase.phase, desiredPhase.text, desiredPhase.className,
             desiredPhase.secondary);

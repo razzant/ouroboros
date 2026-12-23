@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
-import { clearStickyCardState } from '../modules/chat_activity.js';
+import { clearStickyCardState, noteObservedEnding, observedCauseOf } from '../modules/chat_activity.js';
 import { createChatInstance } from '../modules/chat.js';
 import { replayedTerminalRecords } from '../modules/settled_card.js';
 import { classifyLiveFrame } from '../modules/notifications.js';
@@ -33,6 +33,7 @@ import {
     taskActivityPresentation,
 } from '../modules/task_phase_chip.js';
 import { applyPayload, currentPayload, withPassiveLookups } from '../modules/i18n.js';
+import { TASK_CAUSE_PHRASES } from '../modules/task_reason_words.js';
 import { ElementStub, PREVIEW_SCOPE, TextStub, installDom, restoreDom, walkCard } from './chat_dom_fixture.js';
 
 // A chip as the page has it: the shared status mark first, its words one text node beside it.
@@ -352,7 +353,18 @@ test('#1110 an observed outcome owns the chip while Finalizing states itself bes
     assert.equal(recycled.observedOutcome, '');
     assert.equal(recycled.censusPhase, '');
     assert.equal(desiredLiveCardPhase(recycled).text, 'Working');
-    assert.match(chatSource, /record\.observedOutcome = summary\.observedOutcome;/);
+    assert.match(chatSource, /noteObservedEnding\(record, summary\);/);
+
+    // An ending that is no success brings its cause, said only beside that very outcome and only while the wrap-up runs.
+    const cut = { finalizingHold: true };
+    noteObservedEnding(cut, taskTerminalSummary({ status: 'failed', task_phase: 'finalizing', reason_code: 'provider_unavailable' }));
+    assert.deepEqual([cut.observedOutcome, observedCauseOf(cut)], ['cancelled', TASK_CAUSE_PHRASES.provider_unavailable]);
+    for (const change of [{ finished: true }, { finalizingHold: false }, { observedOutcome: 'done' }]) {
+        assert.equal(observedCauseOf({ ...cut, ...change }), '', JSON.stringify(change));
+    }
+    const warned = { status: 'completed', outcome_axes: { artifacts: { status: 'missing' } } };
+    assert.ok(taskTerminalSummary(warned).activityPreview, 'a closed warning states its cause');
+    assert.equal(taskTerminalSummary({ ...warned, task_phase: 'finalizing' }).observedCause, undefined, 'a delivered answer waits for its close');
 });
 
 test('#1110 the secondary chip is a separate element with its own accessible name', () => {

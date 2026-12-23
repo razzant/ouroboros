@@ -506,8 +506,7 @@ export function selectCardAttempt(record, attempt, order) {
         record.controlEpisode = {};  // invalidate open commands even before a new state body
         if (record.root?.dataset?.portal === '1') {
             record.portalOutcome = null;
-            record.observedOutcome = '';
-            record.finalizingHold = false;
+            Object.assign(record, { observedOutcome: '', observedCause: null, finalizingHold: false });
         }
     }
     if (record.causeHeld || ownsOutgoingLine(record)) record.collapsedActivity = '';
@@ -836,7 +835,7 @@ export function acceptLiveFrame(row, replayActive, getCard, noteWords) {
         if (row._is_direct_chat === true || row.direct_chat === true) noteCardLane(card, attempt);
         selectCardAttempt(card, attempt);
         if (card.finished) {
-            Object.assign(card, { finished: false, finalizingHold: false, observedOutcome: '', historicalTerminal: null });
+            Object.assign(card, { finished: false, finalizingHold: false, observedOutcome: '', observedCause: null, historicalTerminal: null });
             card.root.dataset.finished = '0';
         }
         return true;

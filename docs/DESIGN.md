@@ -3080,8 +3080,9 @@ worker slot until post-work settles; the answer arrives early. Ordinary native
 chat post-work holds no worker slot; its existing card keeps the same live
 post-task model-wait controls after ordinary dialogue admission closes. Both claims follow the host's live owner
 and post-task checkpoint, not the presence of answer text or a cost estimate.
-Failed or stopped main work keeps its word after history reload while post-work
-controls remain live; the unfinished checkpoint never erases the outcome.
+Failed or stopped main work keeps its word and says its cause, live and after
+history reload, while post-work controls remain live; the unfinished checkpoint
+never erases the outcome.
 
 ### Widgets board
 

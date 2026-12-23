@@ -1139,6 +1139,8 @@ export function taskTerminalSummary(evt = {}) {
     const body = tail ? terminalBody(tail, reason.detail) : '';
     const cause = terminal && reason ? reason.detail : '';
     const materialCause = terminal ? Boolean(taskReasonDetail(evt, [], { includeDetails: false })) : false;
+    // An ending known before its wrap-up closes says its cause at once, unless it is a success.
+    const observedCause = !terminal && ['error', 'cancelled'].includes(observedOutcome) ? reason.detail : '';
     return {
         ...chatView({
             phase: presentation.phase, headline: presentation.headline, body,
@@ -1153,6 +1155,7 @@ export function taskTerminalSummary(evt = {}) {
         } } : {}),
         ...(terminal ? { materialCause } : {}),
         ...(observedOutcome ? { observedOutcome } : {}),
+        ...(observedCause ? { observedCause } : {}),
         ...(cause && taskFellShort(evt) && record.completion_notice?.provider_incident ? { providerIncident: true } : {}),
         ...(terminal && evt.schedule_report_only === true && evt.task_id && { fullRef: String(evt.task_id), truncated: true, fullField: 'schedule_report' }),
         ...(typeof evt.quiet_effective === 'boolean' ? { quietEffective: evt.quiet_effective } : {}),
