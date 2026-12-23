@@ -202,7 +202,7 @@ def _stderr_diagnostic(stderr: Any, cfg: Any, limit: int) -> str:
         "utf-8", errors="replace")
 
 
-def _exception_text(exc: BaseException, cfg: Any = None) -> str:
+def _exception_text(exc: BaseException, cfg: Any = None, *, after_mcp_answer: bool = False) -> str:
     """``Type: message`` of a failure, each group member in brackets and the explicit cause or an
     unsuppressed context in parentheses, all described alike and masked as one text.
 
@@ -212,10 +212,25 @@ def _exception_text(exc: BaseException, cfg: Any = None) -> str:
     on it to keep the refused URL out. Nothing is capped or merged; a branch ends only at an exception
     already on its own path (a cycle).
     """
+    if after_mcp_answer:
+        from ouroboros.mcp_oauth import MCPAuthRequired, StaleRequest
+        from ouroboros.store import StoreBusy
+
+    def message(error: BaseException) -> str:
+        if after_mcp_answer:
+            # These host exceptions' usual words describe the later request, not the answered tool call.
+            if isinstance(error, MCPAuthRequired):
+                return f"a subsequent request needed sign-in ({error.reason})"
+            if isinstance(error, StaleRequest):
+                return "the MCP connection or sign-in changed"
+            if isinstance(error, StoreBusy):
+                return "the local store was busy"
+        return str(error)
+
     def described(error: BaseException, path: frozenset) -> str:
         path |= {id(error)}
         try:
-            text = f"{type(error).__name__}: {error}"
+            text = f"{type(error).__name__}: {message(error)}"
         except Exception:  # noqa: BLE001 - a broken __str__ must not replace the failure it reports
             text = f"{type(error).__name__}: <exception str() failed>"
         if isinstance(error, _ExceptionGroup):

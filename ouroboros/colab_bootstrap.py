@@ -20,7 +20,7 @@ from ouroboros.config import (
 from ouroboros.settings_defaults import GITHUB_LOCAL_REVISION
 from ouroboros.settings_scales import (
     EFFORT_FORMAT_KEY, LOCAL_FALLBACK_ONLY_KEY, LOCAL_GPU_FORMAT_KEY, MODEL_CAP_FORMAT_KEY, OWNER_CAP_FORMAT_KEY, OWNER_CAP_KEY,
-    SUBAGENT_CAP_FORMAT_KEY,
+    SUBAGENT_CAP_FORMAT_KEY, WAKE_MAX_FORMAT_KEY,
     document_optional_value, normalize_effort_document, optional_bound_value,
 )
 from ouroboros.update_channels import get_managed_update_fetch_timeout_sec, normalize_update_channel
@@ -199,7 +199,7 @@ def build_colab_settings(
     from ouroboros.settings_launch_inputs import has_role_map_layer, role_map_layer_key
 
     markers = {GITHUB_LOCAL_REVISION, EFFORT_FORMAT_KEY, OWNER_CAP_FORMAT_KEY, MODEL_CAP_FORMAT_KEY,
-               SUBAGENT_CAP_FORMAT_KEY, LOCAL_GPU_FORMAT_KEY, LOCAL_FALLBACK_ONLY_KEY, EXPLICIT_BLANKS_KEY,
+               SUBAGENT_CAP_FORMAT_KEY, WAKE_MAX_FORMAT_KEY, LOCAL_GPU_FORMAT_KEY, LOCAL_FALLBACK_ONLY_KEY, EXPLICIT_BLANKS_KEY,
                *(list_layer_key(key) for key in LAUNCH_LIST_KEYS), *(role_map_layer_key(key) for key in MODEL_ROLE_OPTION_KEYS)}
     loaded = {k: v for k, v in normalize_settings_raw(document).items()
               if not str(k).startswith("_") or k in markers} if document else {}

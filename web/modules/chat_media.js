@@ -17,6 +17,7 @@ import { artifactNameText } from './result_files.js';
 import { takeFileDrops } from './window_file_drop.js';
 import { authorOf, DEFAULT_AUTHOR } from './chat_reply_quote.js';
 import { writeLeadingText, writeTextInPlace } from './selection_lifecycle.js';
+import { mcpServerPath, mcpServerPlace } from './mcp_recovery.js';
 
 // Player controls draw the set's Regular action glyphs; each button's aria-label names its
 // current action and is rewritten with the icon whenever the state flips.
@@ -156,6 +157,8 @@ export function linksMessageHtml(msg) {
         const label = String(item?.label || '').trim().slice(0, 120);
         const place = signInPlace(item?.place);  // a place inside Ouroboros: the skill's sign-in, never an address
         if (label && !url && place) return `<a class="chat-link-button" href="#skills" data-sign-in-place="${escapeHtmlAttr(place.skill)}" data-sign-in-service="${escapeHtmlAttr(place.service)}">${escapeHtml(label)}</a>`;
+        const server = mcpServerPlace(item?.place);  // an MCP server's page: its state and its first step
+        if (label && !url && server) return `<a class="chat-link-button" href="#skills" data-mcp-server-place="${escapeHtmlAttr(server)}">${escapeHtml(label)}</a>`;
         return url && label
             ? `<a class="chat-link-button" href="${escapeHtmlAttr(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)}<span aria-hidden="true">${AWAY_ICON}</span></a>`
             : '';
@@ -974,11 +977,13 @@ export function createChatMedia({
         if (destroyed) return null;
         const body = linksMessageHtml(msg);
         const bubble = body ? bubbleFrame(msg, body) : null;
-        // A sign-in place opens that skill's sign-in in Extensions, where the owner chooses the account and signs in.
-        bubble?.querySelectorAll?.('[data-sign-in-place]').forEach((link) => link.addEventListener('click', (event) => {
+        // A place opens its page in Extensions: a skill's sign-in, where the owner chooses the account and signs in, or an
+        // MCP server's page, with Back to this room. The press itself sends and starts nothing.
+        bubble?.querySelectorAll?.('[data-sign-in-place], [data-mcp-server-place]').forEach((link) => link.addEventListener('click', (event) => {
             event.preventDefault();
-            globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:open-skills', {
-                detail: { skill: link.dataset.signInPlace, service: link.dataset.signInService } }));
+            const server = link.dataset.mcpServerPlace;
+            globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:open-skills', { detail: server ? { path: mcpServerPath(server), opener: link }
+                : { skill: link.dataset.signInPlace, service: link.dataset.signInService } }));
         }));
         return bubble;
     }

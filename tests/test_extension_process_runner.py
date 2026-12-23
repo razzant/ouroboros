@@ -571,6 +571,60 @@ def test_isolated_dependency_extension_dispatches_out_of_process_without_native_
     assert _payload(registry.execute(tool_name, {})).endswith("pure-isolated")
 
 
+@pytest.mark.parametrize("isolated", [False, True], ids=["in_process", "own_process"])
+def test_a_skills_data_answer_is_json_for_every_reader_and_its_refusal_reads_as_one(tmp_path, monkeypatch, isolated):
+    """A handler may answer with data. As Python's repr it was no JSON, so a returned ``{"ok": False}`` was recorded
+    as a clean call: a messenger skill's refusal to send stood in the log as a success (December 2026)."""
+    from ouroboros.tools.extension_dispatch import _dispatch_extension_tool_result
+    from ouroboros.tools.registry import ToolContext
+
+    plugin = (
+        "ANSWERS = {'refused': {'ok': False, 'error': 'chat_id is required'}, 'sent': {'ok': True, 'text': 'Привет'},\n"
+        "           'looped': {'ok': True}}\n"
+        "ANSWERS['looped']['self'] = ANSWERS['looped']\n"
+        "def _plain(ctx, which):\n"
+        "    return ANSWERS[which]\n"
+        "async def _later(ctx, which):\n"
+        "    return ANSWERS[which]\n"
+        "def register(api):\n"
+        "    schema = {'type': 'object', 'properties': {'which': {'type': 'string'}}}\n"
+        "    api.register_tool('plain', _plain, description='plain', schema=schema)\n"
+        "    api.register_tool('later', _later, description='later', schema=schema)\n"
+    )
+    loaded, _repo_root, drive_root = _prepare_extension(
+        tmp_path, "answers_data", plugin, permissions=["tool"],
+        extra_frontmatter="dependencies:\n  - dummy_pkg\n" if isolated else "",
+    )
+    if isolated:
+        _add_fake_native_dep(loaded)
+        _mark_isolated_deps_installed(drive_root, loaded)
+    err = extension_loader.load_extension(loaded, lambda: {}, drive_root=drive_root)
+    assert err is None, err
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_k: (True, ""))
+    ctx = ToolContext(repo_dir=pathlib.Path(__file__).resolve().parents[1], drive_root=drive_root)
+    for door in ("plain", "later"):
+        name = extension_loader.extension_surface_name("answers_data", door)
+        tool = extension_loader.get_tool(name)
+        assert bool(tool.get("out_of_process")) is isolated
+        refused = _dispatch_extension_tool_result(ctx, name, tool, {"which": "refused"})
+        assert (refused.status, refused.code) == ("error", "TOOL_REPORTED_FAILURE"), refused
+        assert json.loads(refused.text) == {"ok": False, "error": "chat_id is required"}
+        sent = _dispatch_extension_tool_result(ctx, name, tool, {"which": "sent"})
+        assert (sent.status, sent.code, sent.text) == ("ok", "OK", '{"ok": true, "text": "Привет"}')
+        # Data that contains itself is JSON to nobody, and the action already happened: shown, never an error.
+        looped = _dispatch_extension_tool_result(ctx, name, tool, {"which": "looped"})
+        assert (looped.status, looped.text) == ("ok", "{'ok': True, 'self': {...}}"), looped
+
+
+def test_an_answer_json_spells_differently_keeps_its_words():
+    from ouroboros.extension_process_runner import answer_text
+
+    assert answer_text({("a", 1): pathlib.PurePosixPath("/x")}) == json.dumps({"('a', 1)": "/x"})
+    half = answer_text({"text": "\ud83d"})
+    assert half.encode("utf-8") and json.loads(half) == {"text": "\ud83d"}, "half an emoji stays readable JSON"
+    assert [answer_text(value) for value in (None, {}, [], False, "{'ok': False}")] == ["", "{}", "[]", "false", "{'ok': False}"]
+
+
 def test_isolated_dependency_extension_stdout_does_not_break_child_protocol(tmp_path):
     import os
     import stat
@@ -774,8 +828,7 @@ def test_parallel_isolated_extension_children_do_not_sweep_each_other_import_tre
         time.sleep(0.1)
         second = pool.submit(registry.execute, tool_name, {"delay": 0.1})
 
-    assert _payload(first.result()).endswith("True")
-    assert _payload(second.result()).endswith("True")
+    assert _payload(first.result()) == _payload(second.result()) == "true"  # a handler's bare True, as JSON data
     imports = drive_root / "state" / "skills" / loaded.name / "__extension_imports"
     assert len(list(imports.glob("sha256-*/complete.json"))) == 1
 

@@ -1277,7 +1277,9 @@ def get_tools() -> List[ToolEntry]:
                     "Git writers only. copy (default) gives the run a private copy whose diff you apply or reject. "
                     "in_place lets it work right in your own write root when that is safe, for example while you edit "
                     "nothing there yourself: its edits land at once, nothing is captured for apply or reject, undo is "
-                    "through git, and two in-place writers in one folder mix their edits."},
+                    "through git, and two in-place writers in one folder mix their edits. The write root of a self_worktree "
+                    "child is already its own private copy: copy makes a second one, whose diff can be rejected as a "
+                    "whole."},
                 "directory_strategy": {"type": "string", "enum": ["direct", "copy"], "description":
                     "Folder writers: direct (default; scope optional) edits source without full rollback; copy needs nonempty scope_paths. "
                     "Investigations only copy. Omit geometry for read-only, Ask or Plan."},

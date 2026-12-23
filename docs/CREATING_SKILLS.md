@@ -376,6 +376,7 @@ capability a later version adds is absent from an older context, never a stub.
 | `providers.register(kind, impl)` | Registers the client provider this contribution declares (`provides` equal to `kind`, `runtime: client`) and returns its unregister. Any other kind throws. |
 | `notice(text)` | One line in the page, prefixed with the skill's name. |
 | `draft.insert(text)` | Puts words into the visible room's draft at the caret, never sends; answers false when there is no draft. |
+| `style(path)` | Puts a stylesheet of the skill's own `ui/` folder on the page until the module is disposed; `path` is relative to the module, as an import's. Resolves once it applies, rejects when it cannot load or the module is let go first, throws for a file outside the folder. |
 | `theme.dark`, `theme.reducedMotion` | The painted theme and the motion preference, read when asked. |
 | `origin.secure`, `origin.loopback` | The page is a secure context; it is served from this computer. |
 
@@ -394,7 +395,8 @@ owner chose that cannot run is reported with its reason; the host never picks
 another one in its place.
 
 There is no composer, feed or other page DOM in the context: placements are
-the way into those. A module that cannot be imported, throws or rejects in
+the way into those, and `style` the way to change how the page looks (the
+bundled `templates` skill has the recipe). A module that cannot be imported, throws or rejects in
 `mount`, does not start within the host's module bound
 (`WIDGET_REQUEST_TIMEOUT_MS`, `web/modules/widget_job.js`) or registers a
 provider it does not declare is off for that page: its providers are
@@ -2633,7 +2635,8 @@ newer image of it replaces older pixels in what is sent.
 
 ### Async tool handlers
 
-Tool handlers may be plain functions or `async def`. A coroutine runs on a helper thread's own loop or in the
+Tool handlers may be plain functions or `async def`. A handler answers with text, or with data the host writes as
+JSON: a returned `{"ok": False, …}` is the same failure as its JSON text. A coroutine runs on a helper thread's own loop or in the
 per-call child's loop. Returning or raising closes the handler's Stop reader before loop cleanup. Its report is
 distinct from runner shutdown. If a child exits or times out before handing over its result, neither its report nor its refusal is confirmed.
 Do not rely on loop-local state captured at registration. Supervised tasks and async event subscribers share
