@@ -273,11 +273,21 @@ def test_a_long_message_shut_from_its_middle_leaves_its_line_in_view(room_ui, wa
     _to(page, E)
     _line(page, E).click()
     _wheel(page, 900)
-    if way == "escape as the feed glides":
-        page.mouse.wheel(0, 60)
     assert _at(page, E).bounding_box()["y"] < 0
-    if way.startswith("escape"):
+    if way == "escape":
         page.keyboard.press("Escape")
+    elif way == "escape as the feed glides":
+        # The key goes down with the glide's last scroll: what is still to come of a glide would carry the line on.
+        page.evaluate("""() => {
+            const feed = document.querySelector('#chat-messages'), end = feed.scrollTop + 60;
+            feed.addEventListener('scroll', function last() {
+                if (feed.scrollTop < end - 1) return;
+                feed.removeEventListener('scroll', last);
+                window.__escaped = document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+            });
+        }""")
+        page.mouse.wheel(0, 60)
+        page.wait_for_function("() => window.__escaped === false")  # the feed took the key
     else:
         feed = page.locator(FEED).bounding_box()
         x, y = feed["x"] + 24, feed["y"] + feed["height"] / 2
