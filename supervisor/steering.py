@@ -134,11 +134,12 @@ def _refuse_steering_while_cancelling(
 
 
 def _refusal_row(ctx: Any, evt: Dict[str, Any], target: str, target_label: str, status: str, reason: str,
-                 **meta: Any) -> None:
+                 transport: Optional[Dict[str, Any]] = None) -> None:
     """Publish an owner act's host cause as the System row its receipt selected as the notice's
     carrier (``_notice_row_owed``): every client shows it, the phone included.
 
-    It replies to the act's own owner message, never to the target task's origin. ``meta``: the row's further facts.
+    It replies to the act's own owner message, never to the target task's origin. ``transport``: where it goes, for an
+    act that answers no such message (the send seam would lend it the target's address).
     """
     from supervisor.events_project_routing import _routing_notice_reply, routing_refusal_notice
     from supervisor.message_bus import notification_chat_route
@@ -155,10 +156,12 @@ def _refusal_row(ctx: Any, evt: Dict[str, Any], target: str, target_label: str, 
         else:
             reply = _routing_notice_reply(ctx, evt, chat)
         text, said = routing_refusal_notice("steer_task", status, reason, target_label or "Task")
+        progress_meta = {"routing_notice_carrier": "system", "reply_to": reply, "notice": said["notice"]}
+        if transport is not None:
+            progress_meta["transport"] = transport
         ctx.send_with_budget(
             chat, text,
-            role="system", system_type="steer_not_delivered", task_id=target,
-            progress_meta={"routing_notice_carrier": "system", "reply_to": reply, "notice": said["notice"], **meta},
+            role="system", system_type="steer_not_delivered", task_id=target, progress_meta=progress_meta,
         )
     except Exception:
         log.warning("steer refusal row failed for %s", target, exc_info=True)
