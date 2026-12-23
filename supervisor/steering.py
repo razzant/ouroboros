@@ -622,7 +622,6 @@ def _senders_room(root: Any, teller: str, logical: str) -> Optional[Dict[str, An
     is not settled. None when it was stopped or failed, was neither (``_my_humans``), or its room is closed, deleted or
     hidden."""
     from ouroboros.chat_references import reply_transport_from_metadata
-    from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
     from ouroboros.dialogue_provenance import presence_task_binding
     from ouroboros.dialogue_store import OWNER_ROOMS
     from ouroboros.extension_late_result import letter_source_state
@@ -638,7 +637,7 @@ def _senders_room(root: Any, teller: str, logical: str) -> Optional[Dict[str, An
         return {}
     metadata = head.get("metadata") or {}
     if not state and presence_task_binding(head) is not None:
-        return {"chat": WEB_UI_CHAT_ID, "project_id": "", "no_turn": True, "address": {}, "place": place_name(metadata)}
+        return {"chat": 1, "project_id": "", "no_turn": True, "address": {}, "place": place_name(metadata)}  # 1: Main
     if state or not (_my_humans(work) and _my_humans(head)):
         return None
     chat = RoomResolver(root, strict=True)(teller) or head.get("chat_id")
