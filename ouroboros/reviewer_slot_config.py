@@ -384,7 +384,9 @@ def compose_review_panel(reviewers: Sequence[str] = (), reason: str = "", *, sur
     ordered = (review_pool_slots(snapshot, default_effort=reviewer_effort)
                if reviewer_effort and pool is None else configured)
     by_id = {slot.slot_id: slot for slot in ordered}
-    own = {slot.slot_id: slot.effort for slot in configured}
+    # A caller's pool comes with the order already applied: each row's own level is read without it.
+    own = {slot.slot_id: slot.effort for slot in (
+        review_pool_slots(snapshot) if reviewer_effort and pool is not None else configured)}
 
     def resolve(name: str) -> Any:
         if name in by_id:
