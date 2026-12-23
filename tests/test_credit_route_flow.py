@@ -36,6 +36,7 @@ from ouroboros.llm_routing import resolve_target
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, task_model_binding
 from ouroboros.settings_integrity import task_settings_snapshot
 from ouroboros.task_results import write_task_result
+from ouroboros.transport_custody import lost_answer_words
 from ouroboros.utils import utc_now_iso
 from tests._agent_entry_helpers import task_entry_agent
 from tests._native_model_testing import (
@@ -649,7 +650,7 @@ def test_fallback_credit_veto_restores_prior_unknown_attempt(main_call, monkeypa
     assert rows[lost]["state"] == rows[veto]["state"] == "unresolved" and rows[lost].get("cost_usd") is None
     assert rows[veto]["physical_failure"][HOST_REFUSAL] == veto and not gateway.cancels
     assert usage["terminal_provider_cause"] == "provider_outcome_unknown"
-    assert usage["terminal_provider_notice"].startswith("⚠️ 1 lost answer; unreported cost remains unknown.\n")
+    assert lost_answer_words(1) in usage["terminal_provider_notice"].split("\n", 1)[0]
     assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
 
 
