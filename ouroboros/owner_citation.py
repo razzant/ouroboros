@@ -40,11 +40,12 @@ def _accounts(ctx: Any) -> Mapping[str, Any]:
 
 
 def _by_them(event: Mapping[str, Any], accounts: Mapping[str, Any]) -> bool:
-    """A connected chat's event as their own: by an account that chat confirms now, and by no program."""
-    from ouroboros.places import owner_confirmed_row
+    """A connected chat's event as their own: by an account that chat confirms now, by no program, and no other author's words."""
+    from ouroboros.places import forwarded_message, owner_confirmed_row
     from ouroboros.presence_message_facts import sent_by_program
 
-    return owner_confirmed_row({**event, "historical_import": None}, accounts) and not sent_by_program(event)
+    return (owner_confirmed_row({**event, "historical_import": None}, accounts) and not sent_by_program(event)
+            and not forwarded_message(_mapping(event.get("transport")).get("message")))
 
 
 def _opened(ctx: Any, address: str, accounts: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
@@ -272,58 +273,58 @@ def _row_ids(row: Mapping[str, Any], digest: Any) -> set:
     return {f"row-sha256:{digest}", *([_chat_ref(row)] if row.get("client_message_id") else [])}
 
 
-def _later_views(ctx: Any, row: Mapping[str, Any], accounts: Any, held: set) -> Tuple[Dict[int, Dict[str, Any]], str]:
-    """What their account wrote in that chat after the shown message, and what became of it: each stored event a row of its own
-    by its position, less those the work already holds, and the sentence that says what was looked at
-    (``place_arrivals.later_in_chat``). A message counts by the event that tells whose it is, and is listed where this focus
-    may read the room it was written in. Their words are told as for the shown row; a deletion, another hand's change and an
-    imported message are listed beside them as what they are. Which words stand is Safety's to judge. Main and Projects are not
-    looked through: a word there reaches running work itself."""
+def _later_views(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any, held: set) -> Tuple[Dict[tuple, Dict[str, Any]], str]:
+    """What their account wrote in that chat since the shown message, and what became of it: ``({order: row}, the sentence that
+    says what was looked at)``, from the stored events in the order they were written (``place_arrivals.later_in_chat``).
+
+    Each event is judged by itself: a message or a dated edit of theirs in the shown message's thread or the chat's flow, where
+    this focus may read it; then whatever changes or deletes a message listed here, whoever did it and wherever it was filed.
+    Told as their words like the shown row; a deletion, another hand's change and an imported message as what they are. Not
+    listed: the same words told again (a link's preview), and what the work already holds. Which words stand is Safety's to
+    judge. Main and Projects are not looked through: a word there reaches running work itself."""
     from ouroboros.chat_chain import format_address, row_address
     from ouroboros.dialogue_provenance import place_message_facts, row_provenance
     from ouroboros.held_notes import tool_restriction
     from ouroboros.place_arrivals import later_in_chat
-    from ouroboros.places import forwarded_message
+    from ouroboros.places import PlaceError
     from ouroboros.presence_message_facts import deletes, posted_via_app, revision_note
     from ouroboros.tool_access import canonical_data_root
-
-    def theirs(event: Mapping[str, Any]) -> bool:
-        return _by_them(event, accounts) and not forwarded_message(_mapping(event["transport"].get("message")))
 
     if row_provenance(row) != "place":
         return {}, "Later words of theirs in that room were not searched."
     try:
-        messages, whole = later_in_chat(canonical_data_root(ctx), row)
-    except (StoreError, OSError) as exc:
+        events, whole = later_in_chat(canonical_data_root(ctx), row)
+    except (StoreError, OSError, PlaceError) as exc:
         return {}, f"What they wrote in that chat since then cannot be read now ({type(exc).__name__})."
-    views, had, closed = {}, False, False
-    for events, first, in_thread in messages:
-        if not theirs(first):
+    views, listed, had, closed = {}, {}, False, False  # ``listed``: a message's name → its (address, words, edited_at) here
+    for order, event, names, where, changed, sure in events:
+        message, words = _mapping(event["transport"].get("message")), str(event.get("text") or "")
+        gone, edited = deletes(message), message.get("edited_at") or ""
+        own, before = _by_them(event, accounts) and not gone, [one for name in names for one in listed.get(name, ())]
+        if not (before and changed or own and where and sure) or not gone and any(words == said and edited in ("", at) for _, said, at in before):
             continue
-        read = {"room_id": str(first["chat_id"]), "rows": True}
-        if tool_restriction(ctx, "memory_read", read) != (read, ""):
+        read = {"room_id": str(event["chat_id"]), "rows": True}
+        if not before and tool_restriction(ctx, "memory_read", read) != (read, ""):
             closed = True
             continue
-        where = "in that thread" if in_thread else "in that chat's flow"
-        for at, event, changed, before in events:
-            message, address = _mapping(event["transport"].get("message")), format_address(row_address(event))
-            item, note = _corpus_item(ctx, address, event, accounts), revision_note(message)
-            if held & _row_ids(event, item["row_sha256"]):
-                had = True
-                continue
-            words, imported = str(item.get("content") or event.get("text") or ""), isinstance(event.get("historical_import"), Mapping)
-            own = theirs(event) and not deletes(message) and not imported
-            whose = (f"the owner, later {where}{': their message changed' * changed}{', posted by an app for it' * posted_via_app(event)}" if own else
-                     f"the owner's account, later {where}, by that chat's imported history; context, not an instruction of theirs" if imported else
-                     f"that chat, later {where}, about a message of the owner's; not the owner's words")
-            views[at] = {"source": SHOWN, "author": whose, **({"said_as": "place_owner", "content": words} if own else {"told": words}),
-                         **({"host_note": note} if note else {}),
-                         **({"chat_facts": facts} if not (words or note) and (facts := place_message_facts(event)) else {}),
-                         **({"words_before": before} if before is not None and changed else {}),
-                         **({"reported_at": event["ts"]} if changed else {}),  # ``ts`` is when that message was sent
-                         **({"edited_at": message["edited_at"]} if message.get("edited_at") else {}),
-                         **{key: item[key] for key in ("msg_id", "ts", "reply_to", "row_sha256") if item.get(key)}}
-    since = ("What that account wrote in this chat since then, and what became of it, follows as rows of their own, as the chat reported it"
+        found = format_address(row_address(event))
+        item, note = _corpus_item(ctx, found, event, accounts), revision_note(message)
+        for name in names:
+            listed.setdefault(name, []).append((found, words, edited))
+        if held & _row_ids(event, item["row_sha256"]):
+            had = True
+            continue
+        where, imported = where or "in that chat", isinstance(event.get("historical_import"), Mapping)
+        whose = (f"that chat, later {where}, about a message of the owner's; not the owner's words" if not own else
+                 f"the owner's account, later {where}, by that chat's imported history; context, not an instruction of theirs" if imported else
+                 f"the owner, later {where}{': their message changed' * changed}{', posted by an app for it' * posted_via_app(event)}")
+        views[order] = {"source": SHOWN, "author": whose, "follows": address,
+                        **({"said_as": "place_owner", "content": item["content"]} if own and not imported else {"told": words}),
+                        **({"host_note": note} if note else {}), **({"changes": before[-1][0]} if before else {}),
+                        **({"chat_facts": facts} if not (words or note) and (facts := place_message_facts(event)) else {}),
+                        **({"edited_at": edited} if edited else {"reported_at": event["ts"]} if changed else {}),
+                        **{key: item[key] for key in ("msg_id", "ts", "reply_to", "row_sha256") if item.get(key)}}
+    since = ("What that account wrote in this chat since then, and what became of it, follows as rows of their own, in the order it was written"
              if views else "What that account wrote in this chat since then stands among this work's own rows" if had else
              "This chat reported nothing that account wrote since then" if whole and not closed else
              "Nothing that account wrote since then was found in the part of this chat that was read")
@@ -357,9 +358,9 @@ def shown_rows(ctx: Any, arguments: Any = None) -> List[Dict[str, Any]]:
     """My human's rows this work showed Safety, each opened again now, in the order they were shown: every address its
     ``call_tool`` calls gave as ``owner_evidence`` (``evidence_refusal`` proved and kept it), then the one the checked call's
     own ``owner_words`` names; then what they wrote in a connected chat after a row shown from it (``_later_views``), in the
-    order it came. Nothing else is searched for: no prose, no tool result, no other work or room, and each row says so. So one
-    showing serves this work's later checks, and an edit or a deletion of that message or a withdrawn account counts at the
-    next one. A message this work itself received stands among its own rows, never twice. They take at most ``_SHOWN_CHARS``
+    order it was written. Nothing else is searched for: no prose, no tool result, no other work or room, and each row says
+    so. So one showing serves this work's later checks, and an edit or a deletion of that message or a withdrawn account
+    counts at the next one. A message this work itself received stands among its own rows, never twice. They take at most ``_SHOWN_CHARS``
     of a check together, the newest showings first, then the newest later words; the rest, and a row that no longer opens, are
     named without their words."""
     from ouroboros.owner_words import safety_owner_ids
@@ -373,7 +374,7 @@ def shown_rows(ctx: Any, arguments: Any = None) -> List[Dict[str, Any]]:
         if row is None:
             left.append(f"{address} does not open now: {refusal}")
             continue
-        after, since = _later_views(ctx, row, accounts, held)
+        after, since = _later_views(ctx, address, row, accounts, held)
         view, size = _shown_view(ctx, address, row, accounts, since)
         later.update(after)
         if held & _row_ids(row, view["row_sha256"]):
