@@ -396,7 +396,7 @@ def test_effects_at_the_reader_boundary_keep_running_actor_facts(clock, isolated
 
     initial = {"OPENROUTER_API_KEY": "fixture", "OUROBOROS_MODEL": "openai/old", "OUROBOROS_MODEL_SAFETY": "openai/checker",
                "OUROBOROS_CONSCIOUSNESS_DAILY_USD": 20, "OUROBOROS_CONSCIOUSNESS_AUTONOMY": "act",
-               "OUROBOROS_CONSCIOUSNESS_MAX_TASKS": 2, "OUROBOROS_BG_WAKEUP_MIN": 900, "OUROBOROS_BG_WAKEUP_MAX": 14400,
+               "OUROBOROS_CONSCIOUSNESS_MAX_TASKS": 2, "OUROBOROS_BG_WAKEUP_MIN": 900, "OUROBOROS_BG_WAKEUP_MAX": 10800,
                "LOCAL_MODEL_CONTEXT_LENGTH": 16384, "OUROBOROS_HOST_SERVICE_PORT": 8767}
     isolated_settings.write_text(json.dumps(initial), encoding="utf-8")
     for key in config.SETTINGS_DEFAULTS:
@@ -420,7 +420,7 @@ def test_effects_at_the_reader_boundary_keep_running_actor_facts(clock, isolated
         assert all(setting_effect(key) == "next_wake" for key in patch)
         with task_settings_scope(snapshot):
             assert all(runtime_setting(key) == snapshot.environ[key] for key in patch)
-        assert alarm.next_wake_at == due  # bounds never silently move an existing appointment
+        assert alarm.next_wake_at == due  # an appointment inside the new bounds stays where it was
         if case == "scheduled_wake":
             assert alarm.tick(now=due - 1) == "not_due"
             assert alarm.tick(now=due + 1) == "launched"
