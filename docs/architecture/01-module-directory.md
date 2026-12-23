@@ -71,6 +71,7 @@ supervisor/ — background thread inside server.py (§5)
   restart_retention.py, restart_returns.py — stop retention and queue return (§9)
   cognitive_operations.py — operation leases/wait marks (`wait_for_tasks` picks responsible parent); no durable ledger (§6)
   silence_attention.py — silence episodes and mail to source and one waiting ancestor (§5)
+  unfinished_work.py — when the computer is asked to stay awake (§5)
   task_model_wait.py — live model-wait projection with quota-clock reads (§6)
   task_admission.py — duplicate-ingress reservation fences before effects (§5)
   task_dispatch.py, workspace_preparation.py — admitted worker payload; off-loop workspace prep with durable phases (§5)
@@ -479,6 +480,7 @@ ouroboros/ — agent core and shared runtime (§6)
   desktop_media.py — GTK display probe, own-loopback audio grant (other shells keep native prompts; §8)
   desktop_notifications.py — native notifications with click tokens (DESIGN §9)
   desktop_autostart.py, windows_autostart.py — host sign-in adapters (Runtime topology)
+  stay_awake.py — the request not to fall asleep, power supply (Runtime topology)
   win_hosting.py, win_hosting_setup.py, win_hosting_script.py, win_hosting_copy.py, win_hosting_consent.py, win_hosting_keys.py, win_hosting_passkeys.py — Windows SSH hosting, Setup/Undo, Copy commands, the owner's approval of each change (desktop app or passkey), removing one added key (§12)
   claudexor_runtime.py, claudexor_runtime_retention.py, claudexor_node_seed.py — reviewed next-spawn `data/state/cx` pin (seed/fetch, verify/probe, atomic promote; no mutable current, §6); unpinned non-serving copy retirement (§5); Node generations apart from tree identity, `reviewed_node`/`planned_node` seeds (§6)
   claudexor_exit_facts.py — saved exits, live/capacity/route-health facts (no lifecycle policy) (§9)
@@ -639,7 +641,7 @@ ouroboros/ — agent core and shared runtime (§6)
     plan_spec.py — `resolve_constitutional`, earlier-schema reads (no I/O)
     plan_evidence.py — evidence manifest
     plan_packet.py — delivery builder, `PLAN_REPLY_CONTRACT`
-    plan_delivery.py — repeat-participant cross-talk/retained texts
+    plan_delivery.py — repeat-participant cross-talk/retained texts; the work's plan for a change's critics
     plan_review_artifacts.py, plan_author_history.py — earlier-schema waves/author lineage
     review.py — multi-model review, pre-commit gate (§6 Review stack)
     review_response.py — review-row response envelopes

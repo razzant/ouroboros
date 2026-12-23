@@ -38,6 +38,12 @@ CALLS_OFF = "Calls (beta) are off."
 SPENDING_LIMIT = "The shared spending limit has been reached."
 
 
+def calls_open() -> bool:
+    """Whether a live call is on in this process, whichever door opened it."""
+    with _active_hosts_lock:
+        return bool(_active_hosts)
+
+
 def end_feature_calls(feature_key, *, reason="calls_disabled", detail=None):
     """Stop this feature's live calls after a confirmed settings write, on every surface."""
     # Only the default host wording is a phrase. A caller's own detail is still literal.

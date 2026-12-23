@@ -969,6 +969,14 @@ def _rebind_runtime_roots_between_tests():
 
 
 @pytest.fixture(autouse=True)
+def _no_test_keeps_this_computer_awake(monkeypatch):
+    """A duty or a launcher loop driven for real asks nothing of the developer's computer, and leaves no timer behind."""
+    from ouroboros import stay_awake
+
+    monkeypatch.setattr(stay_awake, "supported", lambda: False)
+
+
+@pytest.fixture(autouse=True)
 def _launcher_no_real_network(request):
     from tests.launcher_network_guard import deny_real_network, launcher_unit_module
 
