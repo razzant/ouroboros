@@ -36,8 +36,8 @@ _TX = {
     "pre_update_branch": "ouroboros",
     "owner_chat_id": 1,
 }
-SAVED_NOTICE = ("Your message is saved. It starts by itself when the update ends or after a Restart; "
-                "if it still waits then, press Resume on it.")
+SAVED_NOTICE = ("Your message is saved. It starts by itself when the update ends or after a Restart. "
+                "If its card shows Resume, press it.")
 
 
 @pytest.fixture(autouse=True)
@@ -262,9 +262,10 @@ def test_words_written_after_the_updates_list_was_taken_return_with_it(tx_repo, 
 
 def test_words_saved_behind_the_door_a_refused_update_left_closed_start_after_a_restart(tx_repo, tmp_path, monkeypatch):
     """22 December (#5858): the update was over and its door stayed closed. Nothing in this server starts the saved words
-    and Resume is refused, so the notice names the Restart first; that Restart's own list has them."""
+    and their card shows no Resume, so the notice names the Restart; that Restart's own list has them."""
     from ouroboros import delegate_recovery
-    from supervisor import budget_resume, queue, restart_retention, worker_assignment
+    from ouroboros.work_stop import queue_control
+    from supervisor import queue, restart_retention, worker_assignment
 
     notices = []
     monkeypatch.setattr(workers, "send_with_budget", lambda _chat_id, text, **_k: notices.append(text))
@@ -274,7 +275,7 @@ def test_words_saved_behind_the_door_a_refused_update_left_closed_start_after_a_
     row = _saved_words("why did the update not work?")
     assert notices == [SAVED_NOTICE]
     assert worker_assignment._assign_returned_turns(queue, 10.0, set()) and dispatched_tasks(spare) == []
-    assert budget_resume._restart_or_update_refusal(queue, row)["action"] == "resume_after_restart"
+    assert queue_control(workers.DRIVE_ROOT, row, {})["phase"] == "queued"  # a card shows Resume only for a held work
     restart_retention.prepare_restart_returns(workers.DRIVE_ROOT, {}, workers.PENDING, transaction_id="tx-restart")
     assert row["id"] in delegate_recovery._read_restart_transaction(workers.DRIVE_ROOT, "tx-restart")["queue_ids"]
 
