@@ -301,8 +301,8 @@ def test_workload_that_reads_head_runs_again_after_commit(candidate, physical_pa
     kwargs["phase"] = "post_commit"
     error = pr.run_hermetic_pytest(repo, **kwargs)
     assert error and "test_committed_content" in error
-    # Fail-fast: the fresh default parallel pass fails before the serial pass.
-    assert len(physical_passes) == (2 if custom else 3)
+    # Both fresh passes, then the red once more alone; the commit before has no such module to ask.
+    assert len(physical_passes) == (2 if custom else 2 + 3)
     assert candidate._preflight_test_proof is None
 
 
@@ -500,7 +500,7 @@ def test_managed_head_sensitive_failure_rolls_back_and_preserves_commit(tmp_path
     error = git._managed_post_commit_tests_gate(ctx, "resolved candidate", 0, True, warning, tx)
     assert error and "rolled back" in error
     assert "test_committed_resolution" in warning[0]
-    assert len(physical_passes) == 3 and ctx._preflight_test_proof is None
+    assert len(physical_passes) == 2 + 3 and ctx._preflight_test_proof is None
     assert _git(repo, "rev-parse", "HEAD").stdout.strip() == tx["pre_update_sha"]
     assert (repo / "a.txt").read_text() == "base\n"
     assert not _git(repo, "status", "--porcelain").stdout.strip()
