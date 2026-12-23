@@ -1067,14 +1067,16 @@ def _fix_lines(entry: Mapping[str, Any]) -> List[str]:
 
 def _page_label(entry: Mapping[str, Any]) -> str:
     """The page's first sentence, without a length cut or an invented summary, its signed corrections beside it
-    (``_own_words``, ``_fix_lines``), and its reader."""
+    (``_own_words``, ``_fix_lines``), and its reader. What goes no lower (``tellings.keeps_lead``) keeps the helper who
+    drafted it and an ending of that work that is no plain success."""
     words, corrections = _own_words(entry)
     said = "\n\n".join(text for text in (first_sentence(words), corrections) if text)
-    attribution = (f" (draft by {entry.get('signer') or 'Light'}, not yet accepted)"
-                   if entry.get('status') == 'draft' else '')
+    signer, status = entry.get('signer') or 'Light', entry.get('status')
+    attribution = (f" (draft by {signer}, not yet accepted)" if status == 'draft' else f" (drafted by a helper ({signer}), accepted by me)"
+                   if status == 'accepted' and tellings.keeps_lead(entry) else '')
     missing = " (record opening, no lead)" if "lead_rule" not in entry else ""
     return "\n".join([_page_pointer(entry) + attribution + missing, _indented(said), *_fix_lines(entry),
-                      *change_lines(entry), *tellings.change_lines(entry)])
+                      *change_lines(entry, short=True), *tellings.ending_lines(entry)])
 
 
 def _page_short(entry, gone=(), *, lead=False):

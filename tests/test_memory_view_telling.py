@@ -489,6 +489,35 @@ def test_a_storyless_view_addresses_its_rooms_one_conversation_telling_and_keeps
     assert "Across two conversations." in short and "word 4" in short and WIDE_REST.strip() not in short
 
 
+def test_a_helpers_telling_i_accepted_keeps_its_drafter_and_a_bad_ending_beside_its_first_sentence(tmp_path):
+    """Whole, it says a helper drafted it and how that work ended. A first sentence that reads well must not stand
+    without them; an ending that is a plain success, and a telling I wrote, add nothing to theirs."""
+    from tests.test_chronicle_telling import CHILD
+    from tests.test_memory_reading_follows_delivery import _append, _finish
+
+    rooms, _rows = _install(tmp_path)
+    alpha, store, told = rooms["alpha"], ChronicleStore(tmp_path), {}
+    for n, status in enumerate(("failed", "completed")):
+        rows = [say(tmp_path, 30 + n, f"please verify {n}"), say(tmp_path, 40 + n, f"alpha {n}", room=alpha)]
+        kid = ctx_for(tmp_path, f"kid0000{n}", meta=CHILD)
+        read_rows(kid, 1, rows[0], rows[0])
+        read_rows(kid, alpha, rows[1], rows[1], "ra")
+        told[status] = tell(kid, text="The result looks sound. " + LEFT_OUT * 6, over=[span(rows[0], rows[0]), span(rows[1], rows[1], alpha)])["node_id"]
+        assert store.decide(told[status], True, shared.MIND, "it reads true").ok
+        _append(tmp_path, dict(_finish(50 + n, 1, f"kid0000{n}"), status=status))
+    snapshot, whole, _room = story_of(tmp_path)
+    for status, ident in told.items():
+        entry = entry_of(snapshot, ident)
+        ending = f"host summary ({status}"
+        assert ending in block(whole, ident) and f"(drafted by a helper ({entry['signer']}), accepted by me)" in block(whole, ident)
+        short = mv._page_short(entry, lead=True)
+        assert "The result looks sound." in short and LEFT_OUT.strip() not in short
+        assert short.split("\n")[0].count(f" (drafted by a helper ({entry['signer']}), accepted by me)") == 1
+        assert (ending in short) is (status == "failed") and short.count("Later terminal rows") == (status == "failed")
+    mine = dict(entry_of(snapshot, told["completed"]), status="final")
+    assert "drafted by" not in mv._page_short(mine, lead=True)
+
+
 def test_a_record_of_one_sentence_has_no_first_sentence_form_and_stays_read(tmp_path):
     """Its lead would print every word of mine and drop only the lines under them, so a view that shows all I wrote
     would say it is unread. An account and a telling across conversations then stand whole on every window; a telling
@@ -773,14 +802,17 @@ def test_a_record_changed_after_a_telling_froze_it_shows_beside_the_telling_and_
     assert f"- my later rejection of its source {drafts[0]} (not in this telling):\n  not what happened" in drawn
     assert f"- its source {drafts[1]}, a draft then, I have since accepted" in drawn
     assert block(text, still) == block(before, still)  # a telling nothing changed under is the same bytes
-    # As its lead it keeps them beside it; as an address it carries none, as a part's address carries none.
+    # As its lead it keeps what changed beside it, my acceptance as a count with its reader; an address carries none.
     lead = mv.render_story(snapshot, mv.FloorLevel((("F5l", (told,)),)))
-    assert "A correction I signed later." in lead and LEFT_OUT.strip() not in lead
+    assert "A correction I signed later." in lead and "  not what happened" in lead and LEFT_OUT.strip() not in lead
+    assert "I have since accepted" not in lead and drafts[1] not in lead
+    assert f"- 1 later acceptance of drafts under it, its text unchanged; memory_read(node_id='{told}') names each" in lead.split("\n")
     assert "A correction I signed later." not in mv.render_story(snapshot, mv.FloorLevel((("F5", (told,)),)))
     # The composition map names each printed change by its own reader, and none for the address.
     changes = _rendered_changes("story_record", "whole", entry)
     assert {"kind": "correction", "target": mine, "id": fix.record["id"]}.items() <= changes[0].items()
     assert [change["kind"] for change in changes] == ["correction", "rejection", "acceptance"]
+    assert _rendered_changes("story_record", "opening", entry) == changes[:2]  # the counted one is not printed
     assert _rendered_changes("story_record", "address", entry) == [] and _rendered_changes("story_record", "whole", entry_of(snapshot, still)) == []
 
 

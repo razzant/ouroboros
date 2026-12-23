@@ -7,6 +7,7 @@ forms to account for every escaped character, without keeping its words in the m
 from ouroboros import memory_view as mv, memory_view_conversations as conversations, memory_view_legacy as legacy
 from ouroboros.memory_view_work import (works, folded_work_rows, task_line, task_gist_line, task_gists_before_work_lines,
                                         snapshot_works, work_folds, work_line)
+from ouroboros.memory_view_account import without_acceptances
 from ouroboros.memory_view_conversation_forms import folds
 from ouroboros.memory_view_parts import StoryPrices, story_record_form, story_record_lines
 
@@ -198,6 +199,8 @@ def _rendered_changes(kind, form, source):
     ``_fix_lines`` runs, an account's ``told_fixes`` and its sources' later changes (``account_lines``).
     A nested change keeps both readers: the change's, and the frozen revision its citing edge names
     (``source_change_lines``); a directly cited draft's later acceptance names its decision where captured."""
+    if form in ("lead", "opening"):  # beside a first sentence my acceptances are one count, never printed each
+        source = without_acceptances(source)[0]
     if kind == "story_record" and form != "address" or kind == "room_record" and form == "whole" and "stamp" in source:
         changes = [_change(fix["kind"], fix.get("id"), fix["target"]) for fix in source.get("fixes") or ()]
         if source.get("kind") != "telling":  # a telling's held records stand beside it as an account's sources do
@@ -290,10 +293,12 @@ def memory_composition(snapshot, level):
                     if "gist_source" in drawn:
                         drawn["gist_alternative"] = {**drawn.pop("gist_source"), "basis":
                             "This span's line renders without the telling; it stands on the span that shows it."}
-            if form == "whole" and kind in ("story_record", "room_record"):
-                # A whole page prints its writer's captured terminal rows; the node reader re-resolves them live.
+            if form != "address" and kind in ("story_record", "room_record"):
+                # A whole page prints its writer's captured terminal rows (a first sentence, a bad ending); the node reader
+                # re-resolves them live.
                 for drawn, entry in zip(fragments[-1]["sources"], sources):
-                    if entry.get("terminal_links") and (kind == "story_record" or "stamp" in entry):
+                    links = entry.get("terminal_links") if form == "whole" else mv.tellings.ending_lines(entry)
+                    if links and (kind == "story_record" or "stamp" in entry):
                         drawn["terminal_links_gap"] = (
                             "Host-linked terminal rows were resolved against live history at capture and print with "
                             "their own captured row reader; the node reader re-resolves them at read time, so rows "

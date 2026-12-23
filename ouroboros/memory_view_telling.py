@@ -17,8 +17,8 @@ folded (``memory_inventory.legacy_units``), as a part's member does: it is no st
 progress counts it, and its room's line still names the telling (``sections_under``, ``folded_here``). A room whose rows a telling homed elsewhere
 took names that telling (``rooms_of``, ``sealed_line``), as it names a conversation page another room holds.
 
-What changes below a telling after it froze a record shows beside it, as beside an account (``change_lines``):
-whole and as its lead; an address carries no change, as a part's address carries none.
+What changes below a telling after it froze a record shows beside it, as beside an account (``change_lines``): whole,
+and beside its lead with my acceptances as one count; an address carries no change, as a part's address carries none.
 
 Where it stands is a fact its write recorded (``over.scope``, ``tools/chronicle_telling._scope``), read here and
 never guessed (``scope_of``): ``conversation`` when everything under it lies in one conversation, ``across``
@@ -27,16 +27,18 @@ On a window too tight for the whole view (``memory_forms.list_elements``) a tell
 the forms a page and a part take, by the same rungs and at the same stages: whole, then its lead, then its
 address, then the count. A telling across conversations that the mind wrote or accepted takes the first of those
 steps and no other, as a selected account does (``keeps_lead``): whole while it fits, then its first sentence with
-my human's quotes, its later changes and its address (owner, 22.12.2026). A helper's telling still in draft takes
-a page's every form whatever its scope. No rung, threshold or count is the telling's own.
+my human's quotes, its later changes and its address (owner, 22.12.2026), a helper that drafted it and a bad ending
+of that work named beside them (``ending_lines``). A helper's telling still in draft takes a page's every form
+whatever its scope. No rung, threshold or count is the telling's own.
 
 Only facts of the records. Nothing here reads a file, and nothing here imports ``memory_view``.
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set
 
-from ouroboros.memory_view_account import _source_lines, source_entries
+from ouroboros.memory_view_account import change_lines, source_entries
 from ouroboros.memory_view_parts import mapping
 
 # The story's line about tellings: it follows the story's opening lines from the first telling on, and a story
@@ -188,12 +190,12 @@ def _n(count: int, word: str) -> str:
     return f"{count} {word}{'' if count == 1 else 's'}"
 
 
-def change_lines(entry: Mapping[str, Any]) -> List[str]:
-    """What changed below a telling since it froze the records it holds, beside its words as beside an account's:
-    my later correction or rejection of one, a draft since accepted, changes inside what that record holds in
-    turn (``memory_view_account._source_lines``). The telling's own text is never rewritten. [] for any other entry
-    and for a telling nothing changed under."""
-    return _source_lines(entry, "telling") if entry.get("kind") == "telling" else []
+def ending_lines(entry: Mapping[str, Any]) -> List[str]:
+    """What stands beside the first sentence of a record that goes no lower (``keeps_lead``) of how its writer's work ended:
+    the linked terminal rows (``memory_sealing._terminal_line``: ``host summary (failed, final=true)``) that name anything
+    but a completed work. A sentence that reads well must not stand without them."""
+    return [line for line in entry.get("terminal_links") or () if keeps_lead(entry) and set(re.findall(
+        r"(?:host summary|task final report) \(([^,)]*)", line)) - {"completed", "status not recorded"}]
 
 
 def lines(entry: Mapping[str, Any]) -> List[str]:

@@ -23,7 +23,7 @@ Only facts of the records, never a reason to read them. Nothing here reads a fil
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros import memory_inventory
 from ouroboros.chronicle_store import ChronicleStore, draft_signer, source_time_span
@@ -166,10 +166,29 @@ def _told_fix_lines(entry: Mapping[str, Any]) -> List[str]:
     return lines
 
 
-def change_lines(entry: Mapping[str, Any]) -> List[str]:
-    """My changes of what an account tells and of its sources, beside its words whole and beside its first sentence
-    alike (a telling's: ``memory_view_telling.change_lines``). [] for any other entry."""
-    return [*_told_fix_lines(entry), *_source_lines(entry)] if entry.get("kind") == "account" else []
+def without_acceptances(entry: Mapping[str, Any]) -> Tuple[Dict[str, Any], int]:
+    """``(the entry without my later acceptances of drafts under it, how many those are)``."""
+    sources, accepted = [], set()
+    for src in entry.get("sources") or ():
+        nested, direct = src.get("nested_changes") or (), src.get("status") == "draft" and src.get("status_now") == "accepted"
+        accepted |= {change["event"]["id"] for change in nested if change["event"].get("accepted")}
+        accepted |= {src.get("acceptance_id") or src["id"]} if direct else set()
+        sources.append({**src, "nested_changes": [change for change in nested if not change["event"].get("accepted")],
+                        **({"status_now": "draft"} if direct else {})})
+    return {**entry, "sources": sources}, len(accepted)
+
+
+def change_lines(entry: Mapping[str, Any], *, short: bool = False) -> List[str]:
+    """What changed under an account or a telling since it froze the records it stands on, beside its words, which are
+    never rewritten: my changes of what an account tells, then of its sources (a telling's held records). ``short``,
+    beside its first sentence: an acceptance changes no word, so there all of them are one count with their reader. []
+    for any other entry and where nothing changed."""
+    if entry.get("kind") not in ("account", "telling"):
+        return []
+    entry, accepted = without_acceptances(entry) if short else (entry, 0)
+    return [*_told_fix_lines(entry), *_source_lines(entry, entry["kind"]), *([
+        f"- {accepted} later acceptance{'' if accepted == 1 else 's'} of drafts under it, its text unchanged; "
+        f"memory_read(node_id='{entry['id']}') names each"] if accepted else ())]
 
 
 def account_lines(entry: Mapping[str, Any]) -> List[str]:
