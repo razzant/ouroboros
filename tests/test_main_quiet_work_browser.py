@@ -195,6 +195,9 @@ def _page(first: int, count: int, works: dict[int, list[dict]] | None = None) ->
     return [row for minute in range(first, first + count) for row in [*_talk(minute), *(works or {}).get(minute, [])]]
 
 
+BROKE = {"quiet_effective": False, "wake_silent": False, "text": "Failed", "status": "failed", "outcome_phase": "error",
+         "reason_code": "provider_unavailable", "continued_by": {"state": "admitted", "successor_task_id": "next"},
+         "outcome_axes": {"lifecycle": {"status": "failed"}, "execution": {"status": "failed", "reason_code": "provider_unavailable"}}}
 NEWEST = _page(200, 12, {203: [*_work("wake", 203), *_helpers("wake", 203)], 209: _work("spoke", 209, ending={
     "quiet_effective": False, "wake_silent": False, "text": "Done"})})
 OLDER = _page(100, 6, {101: _work("early", 101)})
@@ -242,6 +245,19 @@ def test_a_quote_of_a_line_inside_a_silent_card_lands_on_that_line(room_ui):
     _shot(page, room_ui["engine"], "02-quoted-line")
     rows = _left_unseen(page, "wake", 1600)["rows"]
     assert rows[rows.index("row:chat:2035") + 1] == "row:chat:2040", rows
+
+
+def test_a_break_continued_stands_with_its_silent_outcome_where_it_broke(room_ui):
+    page, _ = _open(room_ui, [_page(200, 12, {202: _work("broke", 202, ending=BROKE), 204: [*_work("next", 204), *_work("lone", 204)]})])
+    for dy in (0, -6000, 6000):
+        _wheel(page, dy)
+        rows = page.evaluate(_SEEN)["rows"]
+        assert rows[rows.index("row:chat:2025") + 1:][:2] == ["next", "row:chat:2030"] and not {"broke", "lone"} & set(rows), rows
+    page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:open-task', { detail: { task_id: 'broke', chat_id: 1 } }))")
+    page.wait_for_function("() => document.activeElement?.dataset.taskId === 'next'")  # either attempt's door leads to the one card
+    lines = page.locator(f'{FEED} > .chat-live-card[data-task-id="next"] [data-live-episodes]').inner_text()
+    assert "Episode 1" in lines and "Failed" in lines and "Episode 2" in lines, lines
+    _shot(page, room_ui["engine"], "08-continued")
 
 
 def test_a_silent_wake_that_ends_on_the_screen_stays_until_it_is_out_of_sight_and_a_late_warning_brings_it_back(room_ui):

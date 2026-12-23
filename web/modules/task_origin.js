@@ -172,10 +172,12 @@ export function isCardConvertible(record, work = null) {
 const UNCLEAN_SELECTOR = '.model-fallback, .chat-live-card.subagent[data-finished="0"]';
 
 /** Whether Main keeps no card of this root work: no conversation started it, it told nobody anything and it ended clean.
- *  A pure reading of the record as it stands: a late warning, a hold or an open review makes it false again. */
+ *  A pure reading of the record as it stands: a late warning, a hold or an open review makes it false again. The card that
+ *  holds an earlier attempt (task_episodes.js) is kept: what broke stands with what came of it. */
 export function leavesMain(record) {
-    const root = record?.root;  // hidden: the shell of an attempt folded into its work's card (task_episodes.js)
-    if (!root || root.hidden || record.isSubagent || !startedAlone(record) || !endedSilent(record)) return false;
+    const root = record?.root;  // hidden: the shell of such an attempt
+    if (!root || root.hidden || record.episodeHistoryEl?.children.length || record.isSubagent
+        || !startedAlone(record) || !endedSilent(record)) return false;
     const phase = record.phaseEl?.classList;
     const remainderKey = `candidate-remainder|${record.groupId}`;
     const hasRemainder = Array.isArray(record.items) && record.items.some((item) => item?.dedupeKey === remainderKey);

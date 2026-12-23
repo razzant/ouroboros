@@ -2777,7 +2777,8 @@ Main keeps no card of work no conversation began (Ouroboros's own wake, a turn a
 called, a schedule's run) that told nobody anything and ended clean: history brings none.
 One its reader saw end, or came to by a door, a quote, a link, search or Back, stands at
 its place until none of it shows and the feed rests, and a return to Main shows none. A
-late warning, a hold or an open review brings it back by itself. Every other room keeps
+late warning, a hold or an open review brings it back by itself; a card that holds an
+earlier attempt always stands, what broke with what came of it. Every other room keeps
 its cards (`web/modules/task_origin.js`).
 
 Narration leads; routine execution evidence stays compact; exceptions keep their

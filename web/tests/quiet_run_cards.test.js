@@ -193,6 +193,9 @@ const run = (task_id, minute, facts = {}, ending = {}) => [
         text: 'Done · no message', status: 'completed', outcome_phase: 'done', outcome_final: true, ...facts, ...QUIET, ...ending })] : []),
 ];
 
+/** The live frame of a stored row: no history identity yet. */
+const live = ({ history_id: _id, history_position: _position, ...row }) => ({ ...row, content: row.text });
+
 /** One room over the page's socket, as app.js gives it. `pages` answers the older and the anchored reads by their cursor or
  *  address; a card is drawn in the middle of the feed, or above what it shows once `sight` says so of its task. */
 async function openRoom(t, rows, { chatId = 1, pages = {}, next = null, tasks = {} } = {}) {
@@ -228,6 +231,7 @@ async function openRoom(t, rows, { chatId = 1, pages = {}, next = null, tasks = 
     feed = globalThis.document.byId.get('chat-messages');
     feed.offsetHeight = 400;
     const settle = async () => { for (let n = 0; n < 6; n += 1) await new Promise(resolve => setImmediate(resolve)); };
+    const shown = () => feed.children.filter(node => !node.hidden);  // an earlier attempt's shell only keeps its place
     const press = async (type, event = {}) => { for (const run of feed.listeners.get(type) || []) run({ type, target: feed, ...event }); await settle(); };
     await instance.refreshHistory({ revision: 1 });
     await settle();
@@ -235,11 +239,20 @@ async function openRoom(t, rows, { chatId = 1, pages = {}, next = null, tasks = 
         instance, feed, calls, settle,
         emit: async (type, frame) => { handlers.get(type)({ chat_id: chatId, ...frame }); await settle(); },
         /** The feed's rows in their order: a work by its task, a message by its minute. */
-        rows: () => feed.children.map(node => (node.classList.contains('chat-live-card') ? node.dataset.taskId
+        rows: () => shown().map(node => (node.classList.contains('chat-live-card') ? node.dataset.taskId
             : node.dataset.historyId ? Number(node.dataset.historyId.split(':')[1]) / 10 : null)).filter(Boolean),
-        cards: () => feed.children.filter(node => node.classList.contains('chat-live-card')).map(node => node.dataset.taskId),
+        cards: () => shown().filter(node => node.classList.contains('chat-live-card')).map(node => node.dataset.taskId),
         /** The reader moved on: `task` lies above what the feed shows, with room above it to spare. */
         pass: async (task) => { sight.set(task, 'above'); Object.assign(feed, { scrollHeight: 4000, scrollTop: 2000 }); await press('scroll'); },
+        /** The reader leaves the room and comes back; `meanwhile` is what arrives while he is away. */
+        away: async (meanwhile = () => {}) => {
+            instance.leave();
+            instance.ws.pause(instance.keeps.admits, instance.keeps.receipt);
+            await meanwhile();
+            instance.stay();
+            instance.ws.resume();
+            instance.back();
+        },
         older: async () => { for (const run of feed.querySelector('.chat-load-older-btn').listeners.get('click')) await run({ target: feed }); await settle(); },
     };
 }
@@ -293,7 +306,6 @@ test('a door to a silent card stands it at its place, loaded or not, and it leav
 test('live in Main: a silent work ending on the screen stays there, leaves unseen, and a late warning brings it back', async (t) => {
     const room = await openRoom(t, [said(1)]);
     const [start, end] = run('wake', 2, { initiator: 'consciousness' });
-    const live = ({ history_id: _id, history_position: _position, ...row }) => ({ ...row, content: row.text });
     await room.emit('chat', live(start));
     assert.deepEqual(room.cards(), ['wake'], 'running, it shows as any work');
     await room.emit('chat', live(end));
@@ -355,19 +367,51 @@ test('an answer whose question stands right above it quotes nothing, whatever si
 
 test('back in Main: a silent work that ended meanwhile, or stood when the reader left, is not there', async (t) => {
     const room = await openRoom(t, [said(1)]);
-    const live = ({ history_id: _id, history_position: _position, ...row }) => ({ ...row, content: row.text });
     const [first, firstEnd] = run('stood', 2, { initiator: 'consciousness' }), [second, secondEnd] = run('meanwhile', 3, { schedule_name: 'Check' });
     await room.emit('chat', live(first));
     await room.emit('chat', live(second));
     await room.emit('chat', live(firstEnd));
     assert.deepEqual(room.cards(), ['stood', 'meanwhile']);
-    room.instance.leave();
-    room.instance.ws.pause(room.instance.keeps.admits, room.instance.keeps.receipt);
-    await room.emit('chat', live(secondEnd));
-    room.instance.stay();
-    room.instance.ws.resume();
-    room.instance.back();
+    await room.away(() => room.emit('chat', live(secondEnd)));
     assert.deepEqual(room.cards(), [], 'before a frame shows the room');
+});
+
+// A Continue is one card with the attempt it goes on from (task_episodes.js): what broke stands with what came of it.
+const PLACE = { place_origin: PLACE_ORIGIN };
+const broke = (facts) => run('broke', 2, PLACE, { wake_silent: false, quiet_effective: false, status: 'failed', text: 'Failed',
+    outcome_phase: 'error', reason_code: 'provider_unavailable', outcome_axes: { lifecycle: { status: 'failed' },
+        execution: { status: 'failed', reason_code: 'provider_unavailable' } }, ...facts });
+const CONTINUED = { continued_by: { state: 'admitted', successor_task_id: 'next' } };
+const next = (minute, requester = 'owner') => run('next', minute, { ...PLACE, continue_requester: requester });
+const attempts = (room) => walkCard(room.feed, 'next').querySelector('[data-live-episode-history]').children.map(node => node.dataset.episodeTask);
+
+test('a break he continued stays in Main with its silent outcome, at a rest and on his return; a lone silent work leaves', async (t) => {
+    const room = await openRoom(t, [said(1), ...broke()], { tasks: { '/api/tasks/broke': { task_id: 'broke', status: 'failed', ...CONTINUED } } });
+    assert.deepEqual(room.rows(), [1, 'broke']);
+    await room.emit('log', { data: { type: 'owner_continue_admitted', task_id: 'next', predecessor_task_id: 'broke', ts: at(3) } });
+    for (const row of [...next(3), ...run('lone', 4, PLACE)]) await room.emit('chat', live(row));
+    assert.deepEqual(room.cards(), ['next', 'lone']);
+    for (const id of ['next', 'lone']) await room.pass(id);
+    assert.deepEqual([room.rows(), attempts(room)], [[1, 'next'], ['broke']]);
+    await room.away();
+    assert.deepEqual([room.rows(), attempts(room)], [[1, 'next'], ['broke']]);
+});
+
+for (const requester of ['owner', 'ouroboros']) test(`a page of history: a break ${requester} continued stands with its silent outcome`, async (t) => {
+    const room = await openRoom(t, [said(1), ...broke(CONTINUED), ...next(3, requester), ...run('lone', 4, PLACE), said(5)]);
+    assert.deepEqual([room.rows(), attempts(room)], [[1, 'next', 5], ['broke']]);
+    await room.pass('next');
+    await room.instance.refreshHistory({ revision: 2 });
+    await room.settle();
+    assert.deepEqual([room.rows(), attempts(room)], [[1, 'next', 5], ['broke']]);
+});
+
+test('a break on an older page brings its silent outcome with it, at its own place', async (t) => {
+    const room = await openRoom(t, [...next(30), said(40)], { next: 'p1', pages: {
+        p1: { messages: [said(1), ...broke(CONTINUED), said(3)], page_cursor: 'p1', next_cursor: null } } });
+    assert.deepEqual(room.rows(), [40]);
+    await room.older();
+    assert.deepEqual([room.rows(), attempts(room)], [[1, 'next', 3, 40], ['broke']]);
 });
 
 const night = [31, 32, 33].map(minute => run(`w${minute}`, minute, { initiator: 'consciousness' }));

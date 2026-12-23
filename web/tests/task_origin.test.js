@@ -687,7 +687,9 @@ test('isCardConvertible fails closed; leavesMain names only work no conversation
         'the owner can resume it': { resumeRunBtn: {} },
         'the owner can close it': { closeRunBtn: {} },
         'the owner can turn it into a Project': { convertibleToProject: true },
+        'it holds an earlier attempt': { episodeHistoryEl: { children: [{}] } },
     })) assert.equal(leavesMain(makeRec({ ...silent, ...fact })), false, why);
+    assert.equal(leavesMain(makeRec({ ...silent, episodeHistoryEl: { children: [] } })), true, 'no earlier attempt');
 
     // A legacy sparse replay with only completion_notice.review_gate (no structured review_overrides) keeps the card too.
     const legacyOverride = makeRec({ initiator: 'consciousness', quietEffective: true });
@@ -771,6 +773,17 @@ test('a silent card nobody has seen never stands: a page of history, or a start 
     shown.rest();
     shown.cards.back();
     assert.equal(shown.stands(other), true, 'a Project or a place keeps every card');
+});
+
+test('a card that holds an earlier attempt waits for no rest: nothing takes it out and puts it back', (t) => {
+    const room = quietRoom(t), next = room.card({ episodeHistoryEl: { children: [{}] } });
+    room.place(next);
+    room.paint();
+    next.end();
+    next.root.inSight = false;
+    assert.equal(room.waits, 0);
+    room.cards.back();
+    assert.deepEqual([room.stands(next), room.kept], [true, []]);
 });
 
 test('a menu or a selection keeps a silent card; a focus left on it or in it goes to the feed', (t) => {
