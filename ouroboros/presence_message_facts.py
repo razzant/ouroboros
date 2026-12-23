@@ -297,6 +297,11 @@ def rewrites(message: Any) -> bool:
     return bool(facts.get("edited_at")) or not REWRITES.isdisjoint(str(facts.get(key) or "") for key in ("subtype", "event_kind"))
 
 
+def deletes(message: Any) -> bool:
+    """Whether the event takes the message back, also when it repeats the words it took away."""
+    return DELETED in (_mapping(message).get("subtype"), _mapping(message).get("event_kind"))
+
+
 def sent_by_program(row: Any) -> bool:
     """Whether the connector names a program as this place row's author: a bot, or a channel's automatic forward."""
     transport = _mapping(_mapping(row).get("transport"))

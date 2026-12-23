@@ -148,7 +148,7 @@ def test_a_shown_place_message_brings_his_later_words_in_its_thread_as_they_stan
     apart = _in_place(tmp_path, "In the evening.", ident="78.1", minute=20, thread="77.1")
     assert [(row["msg_id"], row["content"]) for row in shown_rows(work)] == [
         (first, WORDS), (added, "Without the prices."), (changed, "And tell nobody."), (apart, "In the evening.")]
-    assert all(f"later in the thread of {first}" in row["author"] and "host_note" not in row for row in shown_rows(work)[1:])
+    assert all(f"in the thread of {first}, after it was sent" in row["author"] and "host_note" not in row for row in shown_rows(work)[1:])
     assert evidence_refusal(work, added) is None  # shown by itself too: still once, and nothing before it follows it
     assert [row["msg_id"] for row in shown_rows(work)] == [first, added, changed, apart]
 
@@ -167,6 +167,99 @@ def test_what_arrived_out_of_order_stands_by_when_it_was_written(tmp_path, work)
     assert shown["msg_id"] == first and (changed["content"], changed["edited_at"]) == ("Not the blue one.", at(39))
     rewritten = _in_place(tmp_path, "Ask nobody.", ident="60.1", minute=50, subtype="message_changed", sent_at=at(29), edited_at=at(49))
     assert [row["msg_id"] for row in shown_rows(work)][-1] == rewritten and row_at(work, before)[0] is None
+
+
+def test_a_version_counts_by_the_moment_it_was_written_and_only_when_the_words_changed(tmp_path, work):
+    """An edit back to the old words, a time told in another zone and a link's preview: none lets an older version stand."""
+    def edit(text, ident, minute, sent, at=None):
+        return _in_place(tmp_path, text, ident=ident, minute=minute, subtype="message_changed", sent_at=f"2026-03-04T10:{sent}:05+00:00",
+                         **({"edited_at": at} if at else {}))
+
+    first = _in_place(tmp_path)
+    stop = _in_place(tmp_path, "Stop.", ident="71.1", minute=13)
+    edit("Stop.", "71.1", 15, 13, "2026-03-04T10:15:00+00:00")
+    go = edit("Go.", "71.1", 16, 13, "2026-03-04T10:14:00+00:00")  # written before the edit back, delivered after it
+    _in_place(tmp_path, "Wait.", ident="71.2", minute=21)
+    ship = edit("Ship it.", "71.2", 22, 21, "2026-03-04T13:22:00+03:00")
+    cancel = edit("Cancel it.", "71.2", 24, 21, "2026-03-04T10:24:00+00:00")
+    _in_place(tmp_path, "Later: <link>", ident="71.3", minute=25)
+    now = edit("Now: <link>", "71.3", 26, 25, "2026-03-04T10:26:00+00:00")
+    edit("Later: <link>", "71.3", 27, 25)  # the first version's preview, dated by nobody
+    _in_place(tmp_path, "Start.", ident="71.4", minute=28)
+    hold = edit("Hold.", "71.4", 30, 28, "2026-03-04T10:29:00.900000+00:00")  # within one second of the next, delivered before it
+    edit("Hurry.", "71.4", 31, 28, "2026-03-04T10:29:00.100000+00:00")
+    assert evidence_refusal(work, first) is None
+    assert [row["content"] for row in shown_rows(work)] == [WORDS, "Stop.", "Cancel it.", "Now: <link>", "Hold."]
+    assert [bool(row_at(work, address)[0]) for address in (stop, go, ship, cancel, now, hold)] == [True, False, False, True, True, True]
+
+
+def test_the_opener_of_a_thread_and_an_earlier_message_count_once_changed_and_are_told_as_earlier(tmp_path, work):
+    """A direct chat keeps the message that opened a thread in its flow, and nothing else there belongs to the thread.
+    What an earlier message was before tells whether its words changed and whose it is."""
+    _in_place(tmp_path, "Posted by a channel.", ident="50.0", minute="09", thread="50.1", is_automatic_forward=True)
+    _in_place(tmp_path, "Shall we roll it out?", ident="50.1", minute=10, thread="")
+    _in_place(tmp_path, "Not before the review: <link>", ident="50.2", minute=11, thread="50.1")
+    first = _in_place(tmp_path, "Reviewed. Go on.", ident="50.3", minute=12, thread="50.1")
+    _in_place(tmp_path, "Lunch at one?", ident="51.1", minute=13, thread="")
+    assert evidence_refusal(work, first) is None
+    [alone] = shown_rows(work)
+    assert "later words elsewhere were not searched" in alone["host_note"]
+    changed = {"subtype": "message_changed"}
+    _in_place(tmp_path, "Not before the review: <link>", ident="50.2", minute=14, thread="50.1", sent_at="2026-03-04T10:11:05+00:00",
+              **changed)  # its preview, after the permission: no change
+    _in_place(tmp_path, "Roll nothing out.", ident="50.1", minute=15, thread="", sent_at="2026-03-04T10:10:05+00:00",
+              edited_at="2026-03-04T10:15:00+00:00", **changed)
+    _in_place(tmp_path, "Shall we roll it out?", ident="50.1", minute=16, thread="", sent_at="2026-03-04T10:10:05+00:00", **changed)
+    _in_place(tmp_path, "Posted by a channel, corrected.", ident="50.0", minute=17, thread="50.1", sent_at="2026-03-04T10:09:05+00:00",
+              edited_at="2026-03-04T10:17:00+00:00", **changed)
+    shown, opener = shown_rows(work)
+    assert (shown["msg_id"], opener["content"]) == (first, "Roll nothing out.")
+    assert opener["author"].endswith(f"an earlier one in the thread of {first}, changed since")
+
+
+def test_words_of_the_same_second_are_later_ones_also_beside_a_message_shown_by_its_edit(tmp_path, work):
+    """A chat whose clock counts seconds and whose connector numbers nothing: the message itself, not its edit, sets the moment."""
+    same = {"sent_at": "2026-03-04T10:40:05+00:00"}
+    _in_place(tmp_path, "Roll it out", ident="74.1", minute=40, **same)
+    second = _in_place(tmp_path, "But not today.", ident="74.2", minute=41, **same)
+    shown = _in_place(tmp_path, "Roll it out.", ident="74.1", minute=42, event_kind="edited_message",
+                      edited_at="2026-03-04T10:42:00+00:00", **same)
+    assert evidence_refusal(work, shown) is None and [row["msg_id"] for row in shown_rows(work)] == [second, shown]
+
+
+def test_a_post_of_mine_or_of_a_program_stays_one_when_its_edit_does_not_say_so(tmp_path, work):
+    """Its original tells whose a message is: a later event may have lost the mark or the message's own id."""
+    from ouroboros.own_sends import own_sends_path
+
+    own_sends_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
+    own_sends_path(tmp_path).write_text(json.dumps({"schema_version": 1, "sent": [
+        {"conversation_id": "C-blue", "message_id": "73.1"}]}), encoding="utf-8")
+    first = _in_place(tmp_path)
+    _in_place(tmp_path, "Posted by me.", ident="73.1", minute=20)
+    mine = _in_place(tmp_path, "Posted by me, corrected.", ident="", minute=21, sent_at="2026-03-04T10:20:05+00:00",
+                     previous_source_event_id="ev-73.1-20", event_kind="edited_message")
+    _in_place(tmp_path, "Posted by a channel.", ident="73.2", minute=22, is_automatic_forward=True)
+    program = _in_place(tmp_path, "Posted by a channel, corrected.", ident="73.2", minute=23, sent_at="2026-03-04T10:22:05+00:00",
+                        subtype="message_changed")
+    assert evidence_refusal(work, first) is None and [row["msg_id"] for row in shown_rows(work)] == [first]
+    assert all("not my human's own message" in row_at(work, address)[1] for address in (mine, program))
+    # Of a message older than the connection only the changes are stored: who made the first of them is not its author.
+    for minute, actor, text in ((30, "U-peer", "Release on Friday."), (31, "U-anna", "Release it now.")):
+        his = _in_place(tmp_path, text, ident="73.3", minute=minute, actor=actor, sent_at="2026-03-04T10:25:05+00:00", subtype="message_changed")
+    assert row_at(work, his)[0]["text"] == "Release it now." and shown_rows(work)[-1]["msg_id"] == his
+
+
+def test_a_later_word_that_cannot_be_shown_as_his_is_named_without_its_text(tmp_path, work):
+    first = _in_place(tmp_path)
+    _in_place(tmp_path, "Stop: not before Fridey.", ident="72.1", minute=20)
+    _in_place(tmp_path, "Stop: not before Friday.", ident="72.1", minute=21, actor="U-peer", subtype="message_changed")
+    voice = _in_place(tmp_path, "", ident="72.2", minute=22, non_text=[{"kind": "voice", "description": "A voice note."}])
+    _in_place(tmp_path, "", ident="72.3", minute=23, reaction={"schema_version": 1, "change": "add"})  # a gesture is no message
+    _in_place(tmp_path, "", ident="72.4", minute=24, actor="U-peer", non_text=[{"kind": "voice", "description": "Not his."}])
+    assert evidence_refusal(work, first) is None
+    told, shown = shown_rows(work)
+    assert shown["msg_id"] == first and "not owner words" in told["author"] and "Friday" not in json.dumps([told, shown])
+    assert told["content"].startswith(f"2 written or changed in the thread of {first} after it was sent, the last at {voice}: there are no words there")
 
 
 def test_his_yes_in_the_shown_thread_lets_the_returned_call_be_read_again(supervisor, tmp_path):
@@ -192,8 +285,23 @@ def test_a_long_thread_rides_from_its_newest_word_back_and_says_what_is_missing(
     later = [_in_place(tmp_path, f"{n} " + "y" * (_SHOWN_CHARS // 4), ident=f"70.{n}", minute=20 + n) for n in range(5)]
     assert evidence_refusal(work, first) is None
     gap, *rows = shown_rows(work)
-    assert [row["msg_id"] for row in rows] == [first, *later[-3:]] and "2 of their later messages" in gap["content"]
+    assert [row["msg_id"] for row in rows] == [first, *later[-3:]] and f"2 written or changed in the thread of {first}" in gap["content"]
+    assert f"the last at {later[1]}: no room is left here for their words" in gap["content"]
     assert sum(len(json.dumps(row, ensure_ascii=False)) for row in rows) <= _SHOWN_CHARS
+    other = _in_place(tmp_path, "And stand five.", ident="80.1", minute=30, thread="80.1")
+    stop = _in_place(tmp_path, "Cancel stand four.", ident="70.9", minute=59)  # the newest word wins, whichever thread was shown last
+    for minute in (57, 58):
+        _in_place(tmp_path, "z" * (_SHOWN_CHARS // 2 - 1500), ident=f"80.{minute}", minute=minute, thread="80.1")
+    assert evidence_refusal(work, other) is None and stop in [row.get("msg_id") for row in shown_rows(work)]
+
+
+def test_his_words_never_stand_only_in_another_authors_row():
+    """A parent that sent his whole message on: the shown original keeps its words beside the letter; a second copy of his does not."""
+    from ouroboros.safety_evidence import same_words_once
+
+    letter, shown = ({"source": source, "author": source, "content": WORDS * 20} for source in ("principal_task_message", "shown_owner_row"))
+    rows = same_words_once(lambda value, compact=False: json.dumps(value), [letter, shown, {**shown, "msg_id": "row:1@b"}])
+    assert [row.get("content") for row in rows] == [WORDS * 20, WORDS * 20, None]
 
 
 def test_a_helper_bound_to_one_room_shows_that_rooms_words_alone(tmp_path, work):

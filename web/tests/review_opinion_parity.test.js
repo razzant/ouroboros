@@ -36,7 +36,9 @@ test('plan participant execution stays per-seat and objections remain in shared 
     const plan = reviewGroupsFromTaskDetail({ task_id: 'plan-owner', status: 'completed',
         plan_record: { revisions: [{ n: 1, goal: 'Review the chosen design' }], asks: [{ ask_id: 'ask', revision: 1,
             participants: [{ seat_id: 'critic', model: 'observed/model', owner_marked: true, status: 'answered', executions,
-                reply: { prose: 'The plan preserves the source.', objections: [{ id: 'one', text: 'Check replay.' }] } }] }] },
+                reply: { prose: 'The plan preserves the source.', objections: [{ id: 'one', text: 'Check replay.' }] } },
+            { seat_id: 'broken', model: 'observed/model', owner_marked: true, status: 'answered', executions,
+                reply: { prose: '{"prose": "a "b" c", "objections": [{"id" ...', objections: [], ignored: [{ key: 'objections', index: 'all' }] } }] }] },
         plan_objections: { open_objections: {} },
     });
     const html = renderReviewsSection(plan, { sectionExpanded: true, expandedGroups: new Set(['plan:plan-owner']) });
@@ -44,6 +46,9 @@ test('plan participant execution stays per-seat and objections remain in shared 
     assert.match(html, /<dt>Objection critic\/one<\/dt><dd>Check replay\.<\/dd>/);
     assert.match(html, /Nobody votes on a plan: an objection stands until the participant who raised it withdraws it\./);
     assert.match(html, /data-tone="ok">answered, no objection</);
+    // A broken reply's list is not "none": neither on its line nor in the record's facts.
+    assert.match(html, /data-tone="neutral">answered · objections not projected</);
+    assert.match(html, /<dd>answered — objections not projected: /);
     assert.equal((html.match(/data-review-facts=/g) || []).length, 1);
 });
 

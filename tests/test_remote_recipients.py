@@ -743,7 +743,7 @@ def test_a_choice_of_a_checker_names_the_words_from_elsewhere_and_refuses_an_ans
     status, view = ask(short)
     assert status == 409 and _disk() == before and view["fingerprint"] != short["fingerprint"]
     [send] = [send for found in view["recipients"] for send in found["sends"] if send["scope"] == scope]
-    for named in ("the messages that led to it", "from another conversation", "a private one included", "later messages in that thread"):
+    for named in ("the messages that led to it", "from another conversation", "a private one included", "wrote or changed there since"):
         assert named in send["carries"], named
     assert ask(view)[0] == 200
 

@@ -623,13 +623,14 @@ def same_words_once(render, sources: list, *, compact: bool = False) -> list:
     """The sources as the Supervisor reads them: a row whose ``content`` is byte for byte an earlier listed row's
     carries ``GIVEN_ONCE`` where ``content`` stood, naming the first row holding those words (``{"content":
     "occasion.sources[<k>].content"}``), wherever the row then renders shorter in this form; a short answer is simply
-    repeated. A row of my human's (a label ``owner_words.safety_owner_ids`` counts as theirs) names only the first row
-    of theirs holding the words, else keeps them: their words never stand only in a row not counted as theirs. Every
+    repeated. A row of my human's (a label ``owner_words.safety_owner_ids`` counts as theirs, or ``SHOWN``) names only the first
+    row of theirs holding the words, else keeps them: their words never stand only in a row not counted as theirs. Every
     row keeps its place and every other fact, a named row keeps its words, and a row never names a later one; whether
     two rows are one message stays ``owner_words.source_refs``'s to decide. Rows are copied only where they change."""
+    from ouroboros.owner_citation import SHOWN
     from ouroboros.owner_words import OWNER_SOURCES, PLACE_CONFIRMED
 
-    out, first, theirs, mine = list(sources), {}, {}, OWNER_SOURCES | {PLACE_CONFIRMED}
+    out, first, theirs, mine = list(sources), {}, {}, OWNER_SOURCES | {PLACE_CONFIRMED, SHOWN}
     for index, row in enumerate(sources):
         if not isinstance(row, Mapping) or row.get("content") is None:
             continue

@@ -531,7 +531,7 @@
     "id": "test_chat_history_replays_failed_task_summaries",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "else appendTaskSummaryToLiveCard(msg, { suppressDomInsert: true });"
+    "value": "else appendTaskSummaryToLiveCard(msg);"
   },
   {
     "id": "test_chat_history_replays_task_summaries_into_live_cards",

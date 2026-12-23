@@ -76,7 +76,7 @@ CHECKER_CHOICES = ("keep", "send")
 IDENTITY = ("engine", "ssh_host", "engine_home", "store", "principal", "source")
 #: What a work may point one check at (``owner_citation.shown_rows``).
 _SHOWN_WORDS = ("; a work can also show its checks a message or a card answer of yours from another conversation, a private "
-                "one included, with your later messages in that thread")
+                "one included, with what you wrote or changed there since (in its thread, or in the whole chat if it has none)")
 #: What each scope carries there, as the owner reads it before confirming.
 SCOPES: Dict[str, str] = {
     "main": "Main's conversations, work in Main on its own model, the rooms that follow Main (a room set to follow it "
