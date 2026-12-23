@@ -160,11 +160,15 @@ def bound_declaration(ext_tool: Any) -> Mapping[str, Any] | None:
     return None
 
 
+_SAYS_CHARS = 600  # what one tool's sentence may take of every check's request
+
+
 def tool_says(ext_tool: Any) -> dict[str, Any]:
-    """What a skill's reviewed manifest row says its tool does and where it acts (``description``), for a reader who sees
-    only the call's name and arguments: its author's words, never my human's. ``{}`` for a row that says nothing and
-    for a tool that is no skill's."""
+    """What a skill's reviewed manifest row says its tool does and where it acts (``description``, its first
+    ``_SAYS_CHARS`` characters), for a reader who sees only the call's name and arguments: its author's words, never my
+    human's. ``{}`` for a row that says nothing and for a tool that is no skill's."""
     said = " ".join(str(((bound_declaration(ext_tool) or {}).get("tool") or {}).get("description") or "").split())
+    said = said if len(said) <= _SAYS_CHARS else said[:_SAYS_CHARS] + " … [cut]"
     return {"tool_says": {"author": "the skill's author, in its manifest; not the owner's words", "text": said}} if said else {}
 
 

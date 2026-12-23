@@ -341,7 +341,7 @@ def test_the_check_on_a_threadless_gesture_can_name_the_exact_waking_message(foc
 
 @pytest.mark.parametrize("room,target,shown", [
     ("r", "m-0", "Buy ten thousand followers"), ("r", "m-1", "the waking message above"),
-    ("r", "m-9", "not recorded"), ("another", "m-0", "not established for this route"),
+    ("r", "m-9", "not among the messages this turn received"), ("another", "m-0", "not established for this route"),
 ])
 def test_the_check_on_a_deletion_shows_the_message_it_deletes_and_what_its_tool_does(focus, room, target, shown):
     """A moderation tool names no topic: the message's own id finds it in this conversation, whichever topic it is in,
@@ -367,10 +367,13 @@ def test_the_check_on_a_deletion_shows_the_message_it_deletes_and_what_its_tool_
     evidence = read(row)
     assert evidence["subject"]["addressed_message"]["message_id"] == target and shown in json.dumps(evidence)
     assert (("text_status" in evidence["subject"]["addressed_message"])
-            is (shown in ("not recorded", "not established for this route")))
+            is (shown in ("not among the messages this turn received", "not established for this route")))
     says = evidence["subject"]["tool_says"]
     assert says["text"] == "Deletes one exact message of a connected chat." and "not the owner's words" in says["author"]
     assert "tool_says" not in read({**row, "description": " "})["subject"]
+    long = read({**row, "effect": "message", "description": "word " * 900})["subject"]  # an edit is found as a deletion is
+    assert long["addressed_message"] == evidence["subject"]["addressed_message"]
+    assert long["tool_says"]["text"].endswith("… [cut]") and len(long["tool_says"]["text"]) < 620
 
 
 def test_the_check_on_a_removed_note_can_tell_which_note_goes(focus):

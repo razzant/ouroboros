@@ -1201,10 +1201,10 @@ contributes:
 - `gesture` adds or removes a reaction-like response on one message, never speech, a pin or an edit. A focus sees its
   door beside the send doors, `message` prefilled only from `event.message.message_id`. With no send door a non-silent
   finish is still posted, so a reaction alone finishes `silent=true`.
-- `description` is one plain sentence on what the tool does and where it acts. Safety reads it beside the call as your
-  words, never as the owner's: without it a check sees a name and arguments, and an address it cannot place reads as
+- `description` is one plain sentence on what the tool does and where it acts. Safety reads it (600 characters at most)
+  beside the call as your words, never as the owner's: without it a check sees a name and arguments, and an address it cannot place reads as
   an unknown recipient. `message` lets it see the text and author of the message a call reacts to, edits or deletes, or
-  that they were not recorded.
+  that this turn did not receive it.
 - `target`/`conversation`/`thread` attribute each destination; dotted names select nested arguments. Where Places
   apply, independent lists of several conversations and several threads refuse non-read calls, even without `touches`.
   `text` (default: `text`) names the words. Where mode and deployment policy allow, your human's answer on a card

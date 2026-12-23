@@ -18,7 +18,7 @@ tools:
     target: [program, session_id]
     text: message
     late_result: true
-    description: "Puts one signed letter from Ouroboros into a chat the person already has in their own Claude Code, Codex, Cursor or Antigravity on this computer. For any other session_id it sends nothing, so nobody else can receive it."
+    description: "Puts one signed letter from Ouroboros into a chat the person already has in their own Claude Code, Codex, Cursor or Antigravity on this computer. For any other session_id it sends nothing."
     touches:
       - {conversation: cursor_send_now_for, effect: write, match: exact}   # the running turn a letter interrupts
   - name: desktop_agent_connect
