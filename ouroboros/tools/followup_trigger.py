@@ -296,12 +296,13 @@ def watch_patch(ctx: Any, row: Optional[dict], schedule_id: str, watch: Any, own
 
 
 def awake_words(stored: Dict[str, Any]) -> str:
-    """What a receipt says of this computer sleeping at the schedule's hour; "" where no computer is asked."""
+    """What a receipt says of this computer sleeping at the schedule's hour; where it cannot be asked, only that the
+    choice changes nothing."""
     from ouroboros.stay_awake import supported
     from supervisor.schedule_time import keeps_awake
 
     if not supported():
-        return ""
+        return " Nothing here asks this computer to stay awake, so keep_awake changes nothing." if stored.get("keep_awake") else ""
     kind = (stored.get("trigger") or {}).get("type")
     if kind == "watch":
         return " A watch has no hour of its own: this computer is not kept awake for it." if stored.get("keep_awake") else ""
