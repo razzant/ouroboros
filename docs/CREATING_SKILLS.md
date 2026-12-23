@@ -246,9 +246,9 @@ manifest instead of only what was wrong.
 
 `contributes` is an optional list of up to 32 mappings on instruction or extension
 skills. Each needs a unique `id` matching `[a-z0-9_]{1,40}` and exactly one of
-`placement` or `provides`. Shape errors reject the manifest; semantic errors drop
-only that entry, with a repair warning in preflight and the contribution catalog.
-There is no additional PluginAPI registration call.
+`placement` or `provides`. Shape errors reject the manifest; semantic errors fail a new
+release's preflight, and drop only that entry from one already accepted, with the reason
+in the contribution catalog. There is no additional PluginAPI registration call.
 
 | Field | Contract |
 |---|---|
@@ -307,6 +307,42 @@ yourself. Return `{text}`, `{text:"", status:"no_speech"}` or
 512 KiB route cap. The recorder enforces the declared limits; do not require a
 multipart wrapper or a skill-specific host upload exception.
 
+A search service can be the Source of built-in `web_search`, one per extension. Declare it in a
+top-level `web_search_provider` block, never in `contributes`: a core before PluginAPI 2.9
+refuses in preflight a release whose `contributes` it cannot read, and keeps an unknown
+top-level key unused. The owner picks it in Settings › Models › Web search and confirms who
+receives the queries:
+
+```yaml
+plugin_api: "2.8"                   # below 2.9, so an older core still loads the release
+permissions: [net, tool, read_settings]
+env_from_settings: [FINDER_URL, FINDER_KEY]
+tools:
+  - {name: web_search_provider, effect: read}  # else each search also costs a Safety check
+web_search_provider:
+  title: Finder                     # ≤40 characters
+  version: 1
+  tool: web_search_provider
+  endpoint: {setting: FINDER_URL}   # or {url: "https://finder.example/v1/search"}
+  required_settings: [FINDER_KEY]   # optional
+```
+
+Register `web_search_provider(query)` with `register_tool` only when
+`get_runtime_info()["plugin_api_version"]` is 2.9 or later (compare major and minor as
+numbers): an older core would list it like any other tool. It answers built-in `web_search`
+alone and is in no tool list, so give your own search tool another name. While preflight
+reports the block, it stays an ordinary tool. On every call read the address and keys with
+`get_settings` and send only there, following no redirect; a read after those settings
+changed is refused. Calls may overlap. Return JSON `{status, results:
+[{title, url, snippet}], sources?: [{title, url}], summary?, error?, reason_code?}`, where
+`status` is `ok`, `empty`, `partial`, `unparsed` or `error`. The last two carry `error` and
+`reason_code`: `provider_outcome_unknown` when the request may have been accepted. The host
+counts rows without a web address and leaves them out, treats a crash or an unreadable answer
+as unknown, and never retries or asks another source.
+
+The confirmation holds for one release and one exact address: an update or a new address asks
+the owner again, a rotated key does not.
+
 A capsule-row chip reads a small status route and opens its Widgets tab:
 
 ```yaml
@@ -321,8 +357,7 @@ contributes:
 Host modules and their relative imports load from captured revision URLs such as
 `/api/extensions/<skill>/ui/<revision>/ui/name.js`; CSS, JSON and images under
 `ui/` are captured too. Editing disk files does not change a loaded generation;
-unload or a new revision makes its old URLs return 404. Export `mount(ctx)` and
-return `{dispose}`; release resources when disposed. These are trusted page
+unload or a new revision makes its old URLs return 404. These are trusted page
 modules, distinct from sandboxed widget modules or model-written mini-apps.
 Every skill gets `page_module` through the ordinary grant: the owner's, or the
 auto-grant setting once its release is accepted (a built-in's trusted source counts).
@@ -2178,9 +2213,10 @@ The frozen ABI is documented in
 This section shows the practical shape.
 
 Extensions declare the PluginAPI generation they bind against in the manifest
-(PluginAPI 2.8; a payload declaring any 2.x minimum negotiates the host's 2.8, methods included; a tool row
+(PluginAPI 2.9; a payload declaring any 2.x minimum negotiates the host's 2.9, methods included; a tool row
 with `touches` needs "2.5", a payload relying on `get_stop_state` "2.6", a connector that stops following work for
-finals "2.7" and a model router, `ask_model` or `read_source` "2.8", which an older host refuses before import):
+finals "2.7" and a model router, `ask_model` or `read_source` "2.8", which an older host refuses before import;
+2.9 adds only the `web_search_provider` block, which a payload detects at run time instead of declaring it):
 
 ```yaml
 plugin_api: "2.8"            # major strict; minor = required minimum
@@ -2372,7 +2408,7 @@ def register(api):
     # Read-only runtime info.
     info = api.get_runtime_info()
     # {runtime_mode, app_version, data_dir, server_port, skill_dir, state_dir,
-    #  execution_mode, capabilities}  # execution_mode/capabilities: negotiate OOP availability
+    #  execution_mode, capabilities, plugin_api_version}  # execution_mode/capabilities: negotiate OOP availability
 
     # Read settings keys allow-listed in env_from_settings.
     keys = api.get_settings(["OPENROUTER_API_KEY"])

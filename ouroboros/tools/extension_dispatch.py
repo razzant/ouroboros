@@ -572,10 +572,11 @@ def _dispatch_extension_tool_untagged(
     from ouroboros.extension_late_result import bind_call_ref
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.model_wait import ModelWaitInterrupted
-    from ouroboros.skill_token import check_watch_dispatch, in_watch_dispatch
+    from ouroboros.skill_token import check_pinned_call, check_watch_dispatch, in_watch_dispatch
     from ouroboros.usage_accounting import UsageAccountingError
     controls = (PhysicalDispatchInterrupted, OwnerPauseRefused, ModelWaitInterrupted, UsageAccountingError,
                 WatchDispatchRefused)
+    check_pinned_call(skill_name)  # Safety may have taken a while; neither branch has disclosed, admitted or started it
 
     if ext_tool.get("out_of_process"):
         try:

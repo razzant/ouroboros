@@ -257,7 +257,9 @@ def test_the_exemption_sets_are_exactly_the_declared_ones():
          "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING",
          "OUROBOROS_MAIN_CHAT_RULES", "OUROBOROS_MODEL_ROUTING",
          # Each trusted engine's silent period, bound to the subject trusted then: its own endpoint alone.
-         "OUROBOROS_ENGINE_SILENT_PERIODS"})
+         "OUROBOROS_ENGINE_SILENT_PERIODS",
+         # The skill searches the owner confirmed: a save records its confirmation, a posted value is ignored.
+         "OUROBOROS_WEBSEARCH_APPROVAL"})
     # One writer each, named in a generic save's `ignored_keys`. The language is an ordinary runtime setting
     # otherwise, exported to the environment like the rest; the silent periods stay disk-only (the set above).
     assert cfg.ENDPOINT_WRITTEN_SETTINGS == frozenset({"OUROBOROS_UI_LANGUAGE", "OUROBOROS_ENGINE_SILENT_PERIODS"})

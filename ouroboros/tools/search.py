@@ -22,21 +22,12 @@ from ouroboros.transport_custody import (_capture_on_chain, http_response_on_cha
                                          note_standard_retry_answer, release_pre_dispatch_attempt,
                                          standard_retry_sink, stream_incomplete_on_chain)
 from ouroboros.usage_accounting import (
-    AttemptRequest,
-    PhysicalAttemptCapture,
-    UsageAccountingError,
-    UsageScope,
-    capture_attempt_ids,
-    current_usage_scope,
-    execute_physical_attempt,
-    mark_dispatched,
-    mark_unresolved,
-    release_attempt,
-    reserve_attempt,
-    settle_attempt,
+    AttemptRequest, PhysicalAttemptCapture, UsageAccountingError, UsageScope, capture_attempt_ids, current_usage_scope,
+    execute_physical_attempt, mark_dispatched, mark_unresolved, release_attempt, reserve_attempt, settle_attempt,
 )
 from ouroboros.utils import sanitize_tool_result_for_log, utc_now_iso
 from ouroboros.config import runtime_setting
+from ouroboros import search_sources
 
 log = logging.getLogger(__name__)
 
@@ -194,6 +185,8 @@ def _available_web_search_backends() -> list[str]:
     """Backends a call could reach: the configured selection's eligible legs, else the Source's recommended
     ones (a call naming its own model meets them, so not under a Source that takes none), else a named
     connection's, which only a call naming it uses."""
+    if search_sources.is_skill_source(_web_search_backend_pin()):
+        return [search_sources.BACKEND]  # judged by the call, whose refusal names the owner's next step
     route = resolve_web_search_route()
     legs = (route["legs"] or ([] if route["source"] in MODELLESS_SOURCES else resolve_web_search_route(model="")["legs"])
             or [leg for named in named_connection_routes() for leg in named["legs"]])
@@ -882,13 +875,13 @@ def _web_search_openai(
 
 
 def _web_search(ctx: ToolContext, query: str, model: str = "", search_context_size: str = "",
-                reasoning_effort: str = "") -> str:
+                reasoning_effort: str = "", *, _execute_result: Any = None) -> Any:
     from ouroboros.model_slots import resolve_processing_preference
 
     # A model this call names is mandatory (per_call); an empty one is an ordinary omission.
     call_model = str(model or "").strip()
     route = resolve_web_search_route(model=call_model or None, per_call=bool(call_model))
-    tried = []
+    tried, ran = [], {}
     preference = resolve_processing_preference("websearch")
     unavailable = (f"web_search unavailable: no configured built-in route can send {call_model}, the model this call "
                    "named (route.unavailable says why); omit model to use the configured Source and Model."
@@ -919,12 +912,17 @@ def _web_search(ctx: ToolContext, query: str, model: str = "", search_context_si
                                                 **named)
                 elif leg["source"] == "deepseek":
                     raw = _web_search_deepseek(ctx, query, **named)
+                elif "extension_source" in route:
+                    raw, ran = search_sources.search(ctx, route, query, _execute_result)
+                    if raw is None:
+                        return ran  # its runner's own typed result: no adapter ran, or the owner's Stop met it there
+                    leg = (route["legs"] + route["unavailable"])[0]  # as judged for this call
                 else:
                     raw = _web_search_ddgs(query)
             result = json.loads(raw)
-        except UsageAccountingError:
-            raise
         except Exception as exc:
+            if isinstance(exc, UsageAccountingError) or "extension_source" in route:
+                raise  # a control of this call: a skill's runner has already typed every failure of its adapter
             result = (json.loads(_unknown_provider_outcome(leg["backend"])) if _provider_outcome_is_unknown(exc)
                       else {"error": sanitize_tool_result_for_log(str(exc))[:500]})
             capture = _capture_on_chain(exc)
@@ -939,7 +937,7 @@ def _web_search(ctx: ToolContext, query: str, model: str = "", search_context_si
                       **({"error": result["error"]} if "error" in result else {})})
         if "error" not in result or result.get("reason_code") in {"provider_outcome_unknown", "provider_response_failed", "deadline_exhausted"}:
             break
-    last = _SOURCE_LABELS.get(tried[-1]["source"], "") if tried else ""
+    last = (_SOURCE_LABELS.get(tried[-1]["source"]) or route["extension_source"]["title"]) if tried else ""
     if "error" not in result and len(tried) > 1:
         # A summary names who answered; it is no proof that a provider search ran or was billed.
         _search_progress(ctx, f"🔍 Answer from {last} after {len(tried) - 1} failed source{'s' if len(tried) > 2 else ''}")
@@ -949,6 +947,8 @@ def _web_search(ctx: ToolContext, query: str, model: str = "", search_context_si
         _search_progress(ctx, "⚠️ Web search stopped: the owner deadline leaves no dispatch window")
     elif result.get("reason_code") in {"query_limit", "argument_invalid"}:  # refused here; nothing was sent
         _search_progress(ctx, f"⚠️ Web search not sent: {last} does not accept this query as written")
+    elif result.get("reason_code") in search_sources.NOT_SENT:
+        _search_progress(ctx, f"⚠️ Web search not sent: {last} is not ready; see Settings › Models › Web search")
     elif "error" in result and tried:
         # The exception text stays in the result and Logs, never in the owner's row.
         _search_progress(ctx, f"⚠️ Web search failed ({last}); no source answered; details in Logs")
@@ -958,12 +958,13 @@ def _web_search(ctx: ToolContext, query: str, model: str = "", search_context_si
     text = json.dumps({**result, "route": route, "legs_tried": tried,
                        "backend_errors": [leg["error"] for leg in tried if "error" in leg],
                        **({"named_connections": named} if named else {})}, ensure_ascii=False, indent=2)
-    if "error" in result:
+    if "error" in result or ran:
         from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
 
         # The cascade owns this failure object. An unknown provider outcome
         # keeps its ledger/custody and never acquires a completion fact here.
-        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ERROR", text=text))
+        status, code = ("error", "TOOL_ERROR") if "error" in result else ("ok", "OK")
+        return _publish_tool_result(ctx, ToolResult(status=status, code=code, text=text, meta=ran))
     return text
 
 

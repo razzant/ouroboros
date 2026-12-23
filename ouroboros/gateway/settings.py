@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
+from ouroboros import search_sources
 from ouroboros.config import (
     DATA_DIR,
     SAVED_CHOICE_SETTINGS,
@@ -898,7 +899,7 @@ def _settings_get_response(request: Request) -> JSONResponse:
     settings, _, _ = apply_runtime_provider_defaults(settings)
     if request.query_params.get("websearch_preview") == "1":
         from ouroboros.search_routes import resolve_web_search_route
-        return JSONResponse(resolve_web_search_route(settings=settings,
+        return JSONResponse(resolve_web_search_route(settings=settings, preview=True,
             backend=request.query_params.get("backend"), model=request.query_params.get("model")))
     if request.query_params.get("response_limit_preview") == "1":
         from ouroboros.response_limits import response_limit_preview
@@ -917,7 +918,8 @@ def _settings_get_response(request: Request) -> JSONResponse:
                 window_from=request.query_params.get("window_from", ""), window_account=request.query_params.get("window_account", "")))
         except ValueError as exc:
             return json_error(str(exc), 400)
-    safe = {k: v for k, v in settings.items() if k != "OUROBOROS_MODEL_ROUTING"}  # private routing approval record
+    safe = {k: v for k, v in settings.items() if k not in ("OUROBOROS_MODEL_ROUTING", search_sources.APPROVAL_KEY)}  # private approvals
+    safe["websearch_sources"] = search_sources.catalogue(settings.get("OUROBOROS_WEBSEARCH_BACKEND"))
     for key in SECRET_SETTING_KEYS:
         if safe.get(key):
             safe[key] = mask_settings_secret(key, safe[key])
@@ -1318,6 +1320,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         unset = settings_unset_keys(body)
         body = dict(body)  # normalized in place below; the empty-pool confirmation is a request flag, never a setting
         allow_empty_pool = body.pop(ALLOW_EMPTY_REVIEW_POOL, None) is True
+        search_answer = body.pop("websearch_confirmation_token", None)  # the owner's yes to a skill Source's recipient
         undo = body.pop(UNDO_FIELD, None)
         if UNDO_FIELD in original_body and (undo_error := undo_shape_error(undo, body)):
             return unsaved_error(undo_error, 400)  # Undo's proof of the change it reverses (#5233), a request field
@@ -1331,9 +1334,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
 
             raw_channel = str(body.get(channel_key) or "").strip().lower()
             if raw_channel not in UPDATE_CHANNEL_BRANCHES:
-                return unsaved_error(
-                    f"{channel_key} must be one of: stable, qa, development.", 400
-                )
+                return unsaved_error(f"{channel_key} must be one of: stable, qa, development.", 400)
             body[channel_key] = raw_channel
         # Reject a malformed post-task evolution cadence at the API boundary: the
         # read-time getter only normalizes, and the Settings UI validates its own Save,
@@ -1353,9 +1354,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         if REVIEW_MAX_CYCLES_KEY in body:
             raw_cycles = str(body.get(REVIEW_MAX_CYCLES_KEY) or "").strip()
             if raw_cycles and not is_valid_review_max_cycles(raw_cycles):
-                return unsaved_error(
-                    f"{REVIEW_MAX_CYCLES_KEY} must be a positive integer or 'unlimited'.", 400
-                )
+                return unsaved_error(f"{REVIEW_MAX_CYCLES_KEY} must be a positive integer or 'unlimited'.", 400)
             if raw_cycles:
                 body[REVIEW_MAX_CYCLES_KEY] = normalize_review_max_cycles(raw_cycles)
         # Optional task bounds (round limit, absolute lifetime): the same vocabulary, but a
@@ -1380,9 +1379,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             from ouroboros.configured_subagents import normalize_configured_subagents
             carry_legacy_computers(body, old_settings, keep_clear=True)  # this save's strict read: a PR-era row's route.engine moves beside the roster
             try:
-                _subagents, canonical_subagents = normalize_configured_subagents(
-                    body.get(subagents_key)
-                )
+                _subagents, canonical_subagents = normalize_configured_subagents(body.get(subagents_key))
             except ValueError as exc:
                 return unsaved_error(str(exc), 400)
             body[subagents_key] = canonical_subagents
@@ -1485,6 +1482,8 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         landing = {key: value for key, value in without_unset({**document, **written}, unset).items() if key not in dropped}
         if (network_error := _network_settings_error(request, current, old_settings, document=document, proposed=landing)) is not None:
             return network_error
+        approved = search_sources.approval_for_save(old_settings, current, search_answer, lambda: settings_in_place_of(landing))
+        written.update(approved)
         if code_local:
             written.update(local_code_fields())
         receipt_choices = tuple(key for key in SUPERVISOR_AXES if key in body) if current_runtime_mode == "cyber_pro" else ()
@@ -1553,7 +1552,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             resp["ignored_keys"] = {k: _ENDPOINT_WRITERS.get(k, OWNER_SETTING_WRITERS.get(k, "its own endpoint")) for k in ignored}
         if agent_task_running:
             resp["agent_task_running"] = True
-        if not all_changed and not code_local and not (role_options and changes):
+        if not (all_changed or code_local or approved or (role_options and changes)):
             resp["no_changes"] = True
         restart_state = _build_restart_state({**current, mode_key: pending_runtime_mode})
         resp["restart_state"] = restart_state
@@ -1591,7 +1590,8 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         if type(e) is SettingsPreconditionFailed and retry:
             return _api_settings_post_locked(request, original_body, retry=False)
         from ouroboros.mcp_headers import MCPHeaderPlaceholderUnmatched
-        if isinstance(e, (MCPSecretIdentityAmbiguous, MCPHeaderPlaceholderUnmatched, ConnectionSecretIdentityAmbiguous)):
+        if isinstance(e, (MCPSecretIdentityAmbiguous, MCPHeaderPlaceholderUnmatched, ConnectionSecretIdentityAmbiguous,
+                          search_sources.SearchSourceRefused)):
             return unsaved_error(str(e), 409, code=e.code)
         if isinstance(e, InvalidSettingsList):
             return unsaved_error(str(e), 400, code=e.code)

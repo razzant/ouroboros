@@ -240,8 +240,9 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "OUROBOROS_WEBSEARCH_MODEL": "",
     # web_search backend pin: auto (default OpenAI-first cascade) | ddgs (pure
     # retrieval, no second LLM — for fixed-model runs) | openai | openrouter | anthropic
-    # | deepseek (DeepSeek's Search API; explicit only, never in auto).
+    # | deepseek (DeepSeek's Search API) | plugin:<skill> (search_sources); the last two explicit only, never in auto.
     "OUROBOROS_WEBSEARCH_BACKEND": "auto",
+    "OUROBOROS_WEBSEARCH_APPROVAL": None,
     # Main-loop OpenRouter server web-search tool. Off by default: provider-
     # specific capability, not a core provider-independence requirement.
     "OUROBOROS_MAIN_WEB_SEARCH": "off",
@@ -590,7 +591,8 @@ _DISK_AUTHORED_SETTINGS = ("OUROBOROS_CONTEXT_MODE", "OUROBOROS_CONTEXT_MODE_AUT
                           "OUROBOROS_DESKTOP_KEEP_RUNNING")
 
 # ENDPOINT-AUTHORED, DISK-ONLY: install-time facts POST /api/onboarding/complete alone writes, and the Main chat's own
-# model and tier (composer), plus the routing profile (model-routing). The ratchets above are
+# model and tier (composer), plus the routing profile (model-routing) and the skill search recipients the owner
+# confirmed as they saved the Source (search_sources). The ratchets above are
 # disk-authored yet DO project once the file carries them; these never leave disk in EITHER direction — an env timestamp alone closed the onboarding window on a fresh install, and an env marker was then persisted by a save.
 # Each trusted engine's silent period is one too: its own endpoint alone writes it (remote_session_policy).
 ENDPOINT_AUTHORED_SETTINGS = frozenset({"OUROBOROS_SUBSCRIPTION_PRESET_VERSION", "OUROBOROS_SUBAGENT_PRESET_RECEIPT",
@@ -598,7 +600,7 @@ ENDPOINT_AUTHORED_SETTINGS = frozenset({"OUROBOROS_SUBSCRIPTION_PRESET_VERSION",
                                         "OUROBOROS_ONBOARDING_CONSCIOUSNESS", "OUROBOROS_ONBOARDING_RESET_STARTERS",
                                         "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING",
                                         "OUROBOROS_MAIN_CHAT_RULES", "OUROBOROS_MODEL_ROUTING",
-                                        "OUROBOROS_ENGINE_SILENT_PERIODS"})
+                                        "OUROBOROS_WEBSEARCH_APPROVAL", "OUROBOROS_ENGINE_SILENT_PERIODS"})
 # ENDPOINT-WRITTEN, PROJECTED: one endpoint owns the write (the generic save skips the key and names the writer in
 # `ignored_keys`, so a language change always creates the memory header, fires the hooks and broadcasts), yet the value
 # projects to the environment like any setting: a restart, the worker and the Telegram bridge read it (the disk-only set above lost it).

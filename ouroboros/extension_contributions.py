@@ -10,7 +10,7 @@ import hashlib
 import logging
 from urllib.parse import quote
 
-from ouroboros.extension_ui_validation import validate_contributions
+from ouroboros.extension_ui_validation import SEARCH_ADAPTER, validate_contributions
 from ouroboros.icon_geometry import icon_spec, sanitize_svg, validate_icon
 from ouroboros.skill_identity import payload_bucket, release_declaration, release_digest_from_file_digests
 from ouroboros.skill_loader import _iter_payload_files
@@ -57,6 +57,10 @@ def capture_browser_sources(skill, revision: str, *, paths: set[str] | None = No
 def stage_contributions(api, skill, revision: str) -> None:
     """Stage before the loader's atomic publish; invalid entries never abort register()."""
     entries, problems = validate_contributions(skill.manifest, skill_dir=skill.skill_dir)
+    if not api._staged.search_adapters and any(entry.get("provides") == "web_search" for entry in entries):
+        entries = [entry for entry in entries if entry.get("provides") != "web_search"]
+        problems.append(f"{SEARCH_ADAPTER}: register(api) registers no {SEARCH_ADAPTER} tool; "
+                        "add it or remove this block")
     try:
         icon = validate_icon(skill.manifest.raw_extra.get("icon", ""))
     except ValueError as exc:
@@ -97,7 +101,9 @@ def project_contributions(skill: str, entries: list[dict], revision: str, label:
     rows = []
     for entry in entries:
         row = copy.deepcopy(entry)
-        row.update(key=f"{skill}:{entry['id']}", skill=skill, skill_label=label or skill, revision=revision)
+        # The search block's row has its own key space: a skill may also contribute an entry with id ``search``.
+        ident = f"web_search:{entry['id']}" if entry.get("provides") == "web_search" else entry["id"]
+        row.update(key=f"{skill}:{ident}", skill=skill, skill_label=label or skill, revision=revision)
         row["icon_spec"] = icon_spec(row.get("icon", ""), (sources or {}).get("ui/icon.svg"))
         if row.get("provides") == "place":
             from ouroboros.extension_surface_names import extension_surface_name

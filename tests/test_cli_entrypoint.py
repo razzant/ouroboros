@@ -55,6 +55,31 @@ def test_settings_context_mode_posts_owner_endpoint(monkeypatch):
     assert seen["request"] == ("POST", "/api/owner/context-mode", {"mode": "low"})
 
 
+@pytest.mark.parametrize("extra,source,code,posted", [
+    ([], {"status": "needs_confirmation", "recipient": "https://finder.example", "confirmation_token": "binding-1"}, 1, None),
+    (["--confirm", "binding-1"], None, 0, {"websearch_confirmation_token": "binding-1"}),
+    ([], {"status": "ready", "recipient": "https://finder.example"}, 0, {}),
+])
+def test_settings_set_shows_who_a_skill_search_sends_to_and_saves_it_only_with_that_confirmation(
+        monkeypatch, capsys, extra, source, code, posted):
+    from ouroboros import cli
+
+    calls = []
+
+    class FakeClient:
+        def request(self, method, path, body=None, **_kwargs):
+            calls.append((method, path, body))
+            return {"extension_source": source} if method == "GET" else {"status": "saved"}
+
+    monkeypatch.setattr(cli, "_client", lambda _args: FakeClient())
+    assert cli.main(["settings", "set", "OUROBOROS_WEBSEARCH_BACKEND", "plugin:finder", *extra]) == code
+    preview = [("GET", "/api/settings?websearch_preview=1&backend=plugin%3Afinder", None)] if source else []
+    save = [("POST", "/api/settings", {"OUROBOROS_WEBSEARCH_BACKEND": "plugin:finder", **posted})] if posted is not None else []
+    assert calls == preview + save
+    shown = capsys.readouterr()
+    assert ("--confirm binding-1" in shown.err and "https://finder.example" in shown.out) is (code == 1)
+
+
 @pytest.mark.parametrize("extra,answer,code", [
     ([], {"status": "preview", "repo": "example/code", "visibility": "private", "confirmation": "binding-1"}, 1),
     (["--confirm", "binding-1"], {"status": "saved", "repo": "example/code"}, 0),

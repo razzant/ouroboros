@@ -363,10 +363,11 @@ export function sameModelKey(key, left, right) {
 }
 
 const modelKeysCodec = {
-    body: (value, row) => Object.fromEntries(row.keys.map((key, i) => {
+    // `extra` is a request field that is no setting (a search source's confirmation token): it travels with the write.
+    body: (value, row) => ({ ...Object.fromEntries(row.keys.map((key, i) => {
         const decoded = JSON.parse(value[i]);
         return [key, row.roleOptions && MAP_KEYS.includes(key) ? { [row.roleOptions]: decoded[row.roleOptions] } : decoded];
-    })),
+    })), ...row.extra }),
 };
 
 export const modelSaveOutcome = (state, message = '') => ({ state, effect: 'now', withheld: '', message, code: '' });
@@ -392,8 +393,13 @@ function fallbackAfter(fresh, body) {
     return expected;
 }
 
-/** Compatibility of the whole submitted search selection, even when the built-in DeepSeek key is spelled as a blank. */
-export const searchSaveFits = (backend, model, keyChoice) => (!keyChoice || backend === 'deepseek') && searchChoiceFits(backend, model);
+/** A Web search Source an installed skill offers (`plugin:<slug>`). It takes no model. */
+export const isSkillSource = (source) => String(source || '').startsWith('plugin:');
+
+/** Compatibility of the whole submitted search selection, even when the built-in DeepSeek key is spelled as a blank. A
+ *  skill source leaves any saved model unapplied, so nothing there can clash with it. */
+export const searchSaveFits = (backend, model, keyChoice) => (!keyChoice || backend === 'deepseek')
+    && (isSkillSource(backend) || searchChoiceFits(backend, model));
 
 // A comparison, proving GET and display receipt use the same selection and its dependencies. Maps compare one role,
 // except a retained tier whose fill was explicitly saved; fallback arrays are inseparable from the whole order.
@@ -511,10 +517,11 @@ function projectModelWrite(view, changes, after, fresh, selection, wrote, guards
 const modelWriteGuards = (keys, unless) => [...new Set([...keys.filter(key => key !== LOCAL_FALLBACK_ONLY_KEY), ...unless,
     ...(keys.includes(LOCAL_FALLBACK_ONLY_KEY) ? [FALLBACKS_KEY] : [])])];
 
-/** Route and selected option entries travel in one write; unchanged sibling entries describe only the draft view. */
-export async function writeModelKeys(id, body, fresh, { ask, unless = [], held = {}, chooseTier = false, roleOptions = '', replyFirst = false, onObserved, observer } = {}) {
+/** Route and selected option entries travel in one write; unchanged sibling entries describe only the draft view.
+ *  `resend` names keys written although unchanged, and `extra` adds request fields that are no settings. */
+export async function writeModelKeys(id, body, fresh, { ask, unless = [], held = {}, chooseTier = false, roleOptions = '', replyFirst = false, onObserved, observer, resend = [], extra = null } = {}) {
     CODECS.modelKeys ??= modelKeysCodec;
-    const chosen = (key) => chooseTier && key === MODEL_PROCESSING_PREFERENCES_KEY;
+    const chosen = (key) => (chooseTier && key === MODEL_PROCESSING_PREFERENCES_KEY) || resend.includes(key);
     const keys = Object.keys(body), tokens = fresh._meta?.tokens || {};
     const changed = keys.filter((key) => chosen(key) || !sameModelKey(key, body[key], fresh[key]));
     const equal = Object.fromEntries(keys.filter(key => !changed.includes(key)).map(key => [key, tokens[key]]));
@@ -541,7 +548,7 @@ export async function writeModelKeys(id, body, fresh, { ask, unless = [], held =
         return { ...answer, wrote, settled: { ...body }, token: { ...equal, ...answer.token }, fallbackChoice };
     };
     const outcome = await commitSetting({ id, keys: changed, receiptKeys: guards, writer,
-        codec: 'modelKeys', control: { kind: 'custom' }, roleOptions: scoped, replyFirst, observer,
+        codec: 'modelKeys', control: { kind: 'custom' }, roleOptions: scoped, replyFirst, observer, extra,
         observedWrite: modelWriteProof(selection, wrote, equal, conditions, roleOptions, fresh),
         writeProjection: (view, changes, after) => projectModelWrite(view, changes, after, fresh, selection, wrote, guards, conditions, roleOptions),
         onObserved: onObserved && ((seen, read) => onObserved(settle(seen), read)) },

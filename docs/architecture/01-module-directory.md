@@ -596,7 +596,7 @@ ouroboros/ — agent core and shared runtime (§6)
     kept_staging.py — replaced index entries
     git_rollback.py — emits `rollback_request` (§2; §8)
     release_sync.py — `sync_release_metadata`, `VERSION_CARRIER_SPANS` SSOT (§10.2)
-    search.py — `web_search` (`search_routes.py`) (§6 Web access mechanisms)
+    search.py — `web_search` (`search_routes.py`, `search_sources.py`) (§6 Web access mechanisms)
     browser.py, browser_session.py, browser_download.py — Playwright; session loop, document facts and file handoff (§6 MCP)
     mcp_sign_in.py — MCP OAuth sign-in (§6 MCP)
     imagegen.py, video_tools.py — explicit routes, artifacts first, separate view/send (IMAGE_GENERATION.md, VIDEO_GENERATION.md)

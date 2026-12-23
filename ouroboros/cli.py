@@ -63,25 +63,14 @@ class OuroborosHTTPClient:
         self.base_url = (base_url or _default_base_url()).rstrip("/")
         self.timeout = timeout
 
-    def request(
-        self,
-        method: str,
-        path: str,
-        body: Optional[Dict[str, Any]] = None,
-        *,
-        timeout: Optional[float] = None,
-    ) -> Any:
+    def request(self, method: str, path: str, body: Optional[Dict[str, Any]] = None, *,
+                timeout: Optional[float] = None) -> Any:
         data = None
         headers = {"Accept": "application/json"}
         if body is not None:
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(
-            self.base_url + path,
-            data=data,
-            headers=headers,
-            method=method.upper(),
-        )
+        req = urllib.request.Request(self.base_url + path, data=data, headers=headers, method=method.upper())
         try:
             with urllib.request.urlopen(req, timeout=self.timeout if timeout is None else timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
@@ -732,8 +721,10 @@ def _settings_set_command(args: argparse.Namespace) -> int:
         value = json.loads(args.value)
     except Exception:
         pass
-    if args.confirm and args.key != "GITHUB_REPO":
-        raise CLIError("--confirm belongs to settings set GITHUB_REPO")
+    from ouroboros.search_sources import SOURCE_KEY, is_skill_source
+
+    if args.confirm and args.key not in ("GITHUB_REPO", SOURCE_KEY):
+        raise CLIError(f"--confirm belongs to settings set GITHUB_REPO or {SOURCE_KEY}")
     if args.key == "GITHUB_REPO":
         if value is None or isinstance(value, str) and not value.strip():
             _print_json(_client(args).request("POST", "/api/settings/github-origin", {"action": "local_only"}))
@@ -748,7 +739,16 @@ def _settings_set_command(args: argparse.Namespace) -> int:
         print("Not connected yet. Check the account, repository and visibility above, then repeat this command with "
               f"--confirm {answer.get('confirmation')}", file=sys.stderr)
         return 1
-    _print_json(_client(args).request("POST", "/api/settings", {args.key: value}))
+    body = {args.key: value, **({"websearch_confirmation_token": args.confirm} if args.confirm else {})}
+    if args.key == SOURCE_KEY and is_skill_source(value) and not args.confirm:
+        source = _client(args).request(
+            "GET", f"/api/settings?websearch_preview=1&backend={urllib.parse.quote(value)}").get("extension_source") or {}
+        if source.get("confirmation_token"):
+            _print_json(source)
+            print("Not saved yet. Web search queries would go to the recipient above; to confirm it, repeat this command "
+                  f"with --confirm {source['confirmation_token']}", file=sys.stderr)
+            return 1
+    _print_json(_client(args).request("POST", "/api/settings", body))
     return 0
 
 
@@ -1014,7 +1014,8 @@ def _add_settings_parser(subparsers: argparse._SubParsersAction) -> None:
     setp = sub.add_parser("set")
     setp.add_argument("key")
     setp.add_argument("value")
-    setp.add_argument("--confirm", default="", help="GITHUB_REPO only: the confirmation its preview returned")
+    setp.add_argument("--confirm", default="", help="for GITHUB_REPO or a skill as OUROBOROS_WEBSEARCH_BACKEND: the "
+                                                    "confirmation this command showed")
     setp.set_defaults(func=_settings_set_command)
     mode = sub.add_parser("runtime-mode")
     mode.add_argument("mode", choices=["light", "advanced", "pro", "cyber_pro"])

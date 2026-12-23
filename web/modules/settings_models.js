@@ -21,11 +21,12 @@ import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { engineConnectionRows, readRemoteEngines } from './settings_engine_connections.js';
 import { SHELL_ICONS } from './page_icons.js';
 import { MODEL_CONTEXT_KEY, FALLBACK_KEYS, fallbackBody, fallbackEntries, fallbackState, modelRoleMap, modelRoleRows, roleSaveBase,
-    roleSummaryWords, usesLocalSuffix, boundRoute, canon, prepareRoleSave, modelSaveFailure, modelSaveOutcome, searchSaveFits, writeModelKeys } from './model_role_values.js';
+    roleSummaryWords, usesLocalSuffix, boundRoute, canon, prepareRoleSave, modelSaveFailure, modelSaveOutcome, searchSaveFits, writeModelKeys, isSkillSource } from './model_role_values.js';
 import { createModelRolesEditor, modelRolesHost, MAIN_FOLLOW_NOTE } from './model_roles.js';
 import { patchMarkupRows, writeHtml, writeText } from './kept_rows.js';
 import { restoreFocusWithoutReveal, revealPastFade } from './scroll_fade.js';
 import { fmt, translateString } from './i18n.js';
+import { openConfirmDialog } from './confirm_dialog.js';
 import { showToast } from './toast.js';
 
 /* ---- Settings › Models (docs/DESIGN.md "Settings") ----------------------------------------------------------------
@@ -42,6 +43,11 @@ const wordsOf = (id) => HAND_WRITTEN.find((row) => row.id === id) || { id, keys:
 const CONTEXT_WORDS = { nano: 'Nano', low: 'Low', max: 'Max' };
 const SEARCH_SOURCES = [['auto', 'Auto'], ['openai', 'OpenAI'], ['openrouter', 'OpenRouter'], ['anthropic', 'Anthropic'],
     ['ddgs', 'DuckDuckGo'], ['deepseek', 'DeepSeek']];
+const BUILT_IN_OPTIONS = SEARCH_SOURCES.map(([value, label]) => `<option value="${value}">${label}</option>`).join('');
+// Web search sources installed skills offer (`plugin:<slug>`), listed by the settings read beside the built-in ones.
+const skillSources = (settings) => (Array.isArray(settings?.websearch_sources) ? settings.websearch_sources : [])
+    .filter((item) => isSkillSource(item?.id));
+const skillName = (id, item) => String(item?.title || String(id || '').slice('plugin:'.length));
 const MAIN_SCOPE = 'Main model is the default. A pick in the Main chat changes that chat’s choice. Consciousness keeps its own model if set.';
 
 const READ_STATE = `<div class="ui-action-row" data-models-reading hidden>
@@ -156,7 +162,7 @@ function mountModels(container, { path, ctx }) {
     let mainPainted = null;                // Main's route as last drawn: { value, account, local, note }
     let mainMetaShown = null;              // the meta line last given to the DOM (a late descriptor compares against it)
     // A row's value at its end, before its chevron: made once, then only its words change.
-    const say = (id, text, follows = false) => {
+    const say = (id, text, follows = false, authored = false) => {
         const node = container.querySelector(`[data-setting-row="${id}"]`);
         let span = node?.querySelector('[data-row-value]');
         if (node && !span) {
@@ -167,6 +173,7 @@ function mountModels(container, { path, ctx }) {
         }
         if (span && span.textContent !== text) span.textContent = text;
         if (span && follows) span.setAttribute('data-follows', ''); else span?.removeAttribute('data-follows');
+        span?.toggleAttribute('data-i18n-authored', authored);
     };
     // A role whose key cannot send says so in its line, in place of its description, until it can again: the door's
     // own words, so the row painter paints them; the tone is the line's mark.
@@ -324,7 +331,16 @@ function mountModels(container, { path, ctx }) {
             say(`models:${slot}`, words.name, words.follows);
             warn(`models:${slot}`, keyWords(settings[slots[slot]?.settingKey], local(slot)));
         }
-        say('models:websearch', Object.fromEntries(SEARCH_SOURCES)[settings.OUROBOROS_WEBSEARCH_BACKEND || 'auto'] || String(settings.OUROBOROS_WEBSEARCH_BACKEND));
+        const searchSource = settings.OUROBOROS_WEBSEARCH_BACKEND || 'auto';
+        const skillItem = skillSources(settings).find((item) => item.id === searchSource);
+        const gone = isSkillSource(searchSource) && (!skillItem || skillItem.status === 'unavailable');
+        if (!isSkillSource(searchSource)) say('models:websearch', Object.fromEntries(SEARCH_SOURCES)[searchSource] || String(searchSource));
+        else {
+            const name = skillName(searchSource, skillItem);
+            say('models:websearch', gone ? fmt('{name} (not available)', { name }) : name, false, true);
+        }
+        warn('models:websearch', gone ? 'This source is not available now. Open it to see why.'
+            : skillItem?.status === 'needs_confirmation' ? 'Needs your confirmation before it gets search queries.' : '');
         say('models:context', CONTEXT_WORDS[String(settings.OUROBOROS_CONTEXT_MODE || '').toLowerCase()] || String(settings.OUROBOROS_CONTEXT_MODE || ''));
         // The fold's rows are drawn once their values are read.
         if (!fold) {
@@ -646,22 +662,73 @@ function mountRole(container, { path, ctx }, slot, index) {
     } };
 }
 
+// The Source select's group for what installed skills offer. Their names are their authors', never translated.
+function skillOptions(listed) {
+    if (!listed.length) return '';
+    const option = (item) => {
+        const name = skillName(item.id, item);
+        const words = item.status === 'unavailable' ? fmt('{name} (not available)', { name }) : name;
+        return `<option value="${escapeHtml(item.id)}" data-i18n-authored>${escapeHtml(words)}</option>`;
+    };
+    return `<optgroup label="${escapeHtml(fmt('From skills'))}">${listed.map(option).join('')}</optgroup>`;
+}
+
+// A skill's source in the preview: whether it can be used, why not, and where each query would go. The composed
+// sentences carry its name and destination, so they are said here and the overlay leaves them as they are.
+function skillPreview(found) {
+    const said = (template, params) => `<span data-i18n-fmt="websearch">${escapeHtml(fmt(template, params))}</span>`;
+    const name = skillName(found.id, found), recipient = String(found.recipient || '');
+    const reason = escapeHtml(String(found.reason || ''));
+    const where = (template) => (recipient ? said(template, { recipient }) : '');
+    const lines = found.status === 'ready' ? [said('Uses {name}.', { name }), where('Web search queries go to {recipient}.')]
+        : found.status === 'needs_confirmation'
+            ? [said('Save asks you to confirm {name}.', { name }), reason, where('Web search queries would then go to {recipient}.')]
+            : [said('{name} is not available.', { name }), reason];
+    return lines.filter(Boolean).join(' ');
+}
+
+/* A skill's search source gets queries only after the owner confirms its destination. A saved approval still applies
+   when returning to that source with the same publication and address. `resend` writes an unchanged Source again. */
+async function approveSkillSource(backend, stored, ask, signal) {
+    if (!isSkillSource(backend)) return {};
+    let data = null;
+    try { data = await apiClient.webSearchPreview({ backend }); } catch { /* said below */ }
+    const found = data?.extension_source;
+    if (found?.id !== backend) return { refused: String(data?.error || 'The search source could not be checked. Try again.') };
+    const switching = backend !== stored, name = skillName(backend, found);
+    if (found.status === 'ready') return {};
+    if (found.status !== 'needs_confirmation') {
+        return switching ? { refused: String(found.reason || fmt('{name} is not available.', { name })) } : {};
+    }
+    if (!found.recipient || !found.confirmation_token) {
+        return { refused: String(found.reason || fmt('{name} cannot be confirmed now.', { name })) };
+    }
+    const confirmed = await ask({ title: 'Send web search queries to {name}?', titleParams: { name },
+        body: 'Each web search query goes to {recipient}.', bodyParams: { recipient: String(found.recipient) },
+        confirmLabel: 'Confirm and save', signal });
+    if (!confirmed) return { refused: 'Confirmation was cancelled.' };
+    return { token: String(found.confirmation_token), resend: !switching };
+}
+
 /** Web search's page: its source and model with their own Save, and the sources a search would try, in order. */
 function mountWebSearch(container, { path, ctx }) {
     const settingsKeys = ['OUROBOROS_WEBSEARCH_BACKEND', 'OUROBOROS_WEBSEARCH_MODEL'];
     const [sourceKey, modelKey] = settingsKeys;
     const id = 'models:websearch', observer = {};
+    const lifetime = new AbortController();  // ends an open destination question with the page
     const notice = bindSaveNotice(container, ctx, path, 'Web search');
     container.innerHTML = `<p class="settings-page-lead">${escapeHtml(wordsOf('models:websearch').meta)}</p>
         <section class="ui-card settings-card models-role">${READ_STATE}<div class="models-form">
-            <label class="ui-field"><span>Source</span><select id="s-websearch-source" class="ui-control">${SEARCH_SOURCES.map(([value, label]) => `<option value="${value}">${label}</option>`).join('')}</select></label>
+            <label class="ui-field"><span>Source</span><select id="s-websearch-source" class="ui-control">${BUILT_IN_OPTIONS}</select></label>
             <label class="ui-field"><span>Model</span><input id="s-websearch-model" class="ui-control" type="text" placeholder="Recommended for each source" autocomplete="off" spellcheck="false">
-                <span class="ui-field-help">Only the built-in web search uses it. Empty follows the model Ouroboros recommends for each source.</span></label>
+                <span class="ui-field-help" data-websearch-model-help>Only the built-in web search uses it. Empty follows the model Ouroboros recommends for each source.</span>
+                <span class="ui-field-help" data-websearch-model-unused hidden></span></label>
             <label class="ui-field" hidden><span>Key</span><select id="s-websearch-key" class="ui-control" hidden></select>
                 <span class="ui-field-help">DeepSeek search takes no model: choose the key it uses.</span></label></div>
             <div class="ui-field-help" data-websearch-preview role="status"></div>
             ${SAVE_ROW}</section>`;
     const [source, model, preview, save, discard] = ['#s-websearch-source', '#s-websearch-model', '[data-websearch-preview]', '[data-editor-save]', '[data-editor-discard]'].map((selector) => container.querySelector(selector));
+    const [modelHelp, modelUnused] = ['[data-websearch-model-help]', '[data-websearch-model-unused]'].map((selector) => container.querySelector(selector));
     // DeepSeek takes no model: under it the Key field, with its own help, stands in for Model (owner decision, 11 Nov 2026).
     const key = container.querySelector('#s-websearch-key');
     let searchKeys = {};  // the DeepSeek keys of Accounts the Key select offers
@@ -685,13 +752,34 @@ function mountWebSearch(container, { path, ctx }) {
         return { backend, model: explicit && backend === 'anthropic' && text && !text.includes('/') && !text.includes('::')
             ? `anthropic::${text}` : !modelEdit && text === base?.[modelKey] ? wire : text };
     };
+    // A skill's source takes no model: the Model field stands aside and its saved words stay for the built-in sources.
+    const syncFields = () => {
+        syncSearchKey(source, model, key, searchKeys);
+        const skill = isSkillSource(source.value);
+        if (skill) model.hidden = true;
+        modelHelp.hidden = skill;
+        modelUnused.hidden = !skill;
+        if (skill) writeText(modelUnused, savedModel ? 'This source takes no model. Your saved model is kept.' : 'This source takes no model.');
+    };
+    // Built-in sources first, then skills'. A drafted or saved skill source stays listed when its skill is gone, so a
+    // read never moves the search somewhere else.
+    const paintSources = (settings) => {
+        const chosen = source.value, listed = [...skillSources(settings)];
+        for (const each of [chosen, settings[sourceKey]]) {
+            if (isSkillSource(each) && !listed.some((item) => item.id === each)) listed.push({ id: each, status: 'unavailable' });
+        }
+        if (writeHtml(source, `${BUILT_IN_OPTIONS}${skillOptions(listed)}`)) source.value = chosen;
+    };
     const showPreview = async () => {
         const mine = ++previews;
         if (needsRead() && !dirty) { writeText(preview, ''); return; }
         try {
-            const choice = selection();
-            const data = await apiClient.webSearchPreview(dirty && (choice.backend !== asRead?.[sourceKey] || choice.model !== savedModel) ? choice : {});
+            const choice = selection(), skill = isSkillSource(choice.backend);
+            // A skill source takes no model, so under one only a drafted source asks about something not saved.
+            const drafted = dirty && (choice.backend !== asRead?.[sourceKey] || (!skill && choice.model !== savedModel));
+            const data = await apiClient.webSearchPreview(!drafted ? {} : skill ? { backend: choice.backend } : choice);
             if (mine !== previews) return;
+            if (data?.extension_source) { writeHtml(preview, skillPreview(data.extension_source)); return; }
             const open = preview.querySelector('details')?.open, { main, details } = webSearchPreviewWords(data, (id) => Object.fromEntries(SEARCH_SOURCES)[id] || id);
             if (writeHtml(preview, `${escapeHtml(main)}${details ? ` <details class="ui-disclosure"><summary>Details</summary>${escapeHtml(details)}</details>` : ''}`) && open) preview.querySelector('details')?.setAttribute('open', '');
         } catch { if (mine === previews) writeText(preview, 'Search routes could not be checked. Your choices are kept.'); }
@@ -701,6 +789,7 @@ function mountWebSearch(container, { path, ctx }) {
         // A typed choice stays, one begun while this read was pending too; the routes it would take and the keys of
         // Accounts (where the Key select's pointer leads) are read again for it. Only the first read fills the fields
         // under typing, so a Save never writes a Source the owner was not shown.
+        paintSources(settings);
         if (reset || !asRead || (!dirty && !needsRead())) {
             const backend = settings[sourceKey] || 'auto', text = String(settings[modelKey] || '');
             if (acknowledged && (acknowledged[0] !== backend || acknowledged[1] !== text)) { resultState = ''; acknowledged = null; say({}); notice(); }
@@ -711,7 +800,7 @@ function mountWebSearch(container, { path, ctx }) {
         const profiles = settings?._meta?.setup_contract?.providerProfiles || {};
         searchKeys = { connections: apiConnections(settings, profiles), providers: configuredApiProviders(settings, profiles),
             providerProfiles: profiles };
-        syncSearchKey(source, model, key, searchKeys);
+        syncFields();
         paintReadState(settings);
         if (refresh) void showPreview();
     };
@@ -719,7 +808,7 @@ function mountWebSearch(container, { path, ctx }) {
     let drawn;
     const follow = (settings) => { if (container.isConnected) { if (settings !== drawn && stale) say({}); adopt(drawn = settings); } };
     const say = (words) => { stale = words === STALE_DISCARD; setResult(container.querySelector('[data-editor-result]'), words); };
-    const edited = () => { dirty = true; edits += 1; syncSearchKey(source, model, key, searchKeys);
+    const edited = () => { dirty = true; edits += 1; syncFields();
         discard.hidden = false; paintReadState(drawn); if (!saving && resultState !== 'unknown') say(NOT_SAVED); draftChanged(); void showPreview(); };
     const write = async () => {
         const press = ++saves;
@@ -742,13 +831,23 @@ function mountWebSearch(container, { path, ctx }) {
                 [was, bound, priorModel] = [asRead, readTokens, savedModel];
             }
             const selected = { ...wanted, [modelKey]: selection(wanted, modelEdit, was, priorModel).model };
-            const changed = settingsKeys.filter(key => selected[key] !== (key === modelKey ? priorModel : was?.[key]));
+            // A skill's source takes no model: a Save under one leaves the saved model as it is.
+            const skill = isSkillSource(selected[sourceKey]);
+            const touched = settingsKeys.filter(key => !(skill && key === modelKey) && selected[key] !== (key === modelKey ? priorModel : was?.[key]));
+            const theirs = settingsKeys.some((key) => !touched.includes(key)
+                && canon(key, key === modelKey ? priorModel : was?.[key]) !== canon(key, fresh[key]));
+            const keyChoice = touched.includes(modelKey) && wanted[sourceKey] === 'deepseek';
+            const resulting = (key) => (touched.includes(key) ? selected[key] : fresh[key]);
+            // Merge before checking the pair (below); a pair that cannot stand together is not asked about.
+            const clash = Boolean(touched.length && theirs && !searchSaveFits(resulting(sourceKey), resulting(modelKey), keyChoice));
+            // A skill's source gets queries only once its destination is confirmed, when chosen or saved again.
+            const approval = !clash && (touched.includes(sourceKey) || selected[sourceKey] === fresh[sourceKey])
+                ? await approveSkillSource(selected[sourceKey], fresh[sourceKey], ctx.ask || openConfirmDialog, lifetime.signal) : {};
+            // A confirmed source that did not change is written again, alone, so the owner writer takes the confirmation.
+            const changed = approval.resend ? [sourceKey] : touched;
             const body = Object.fromEntries(changed.map(key => [key, selected[key]]));
             const sent = changed.filter(key => canon(key, body[key]) !== canon(key, fresh[key]));
-            const theirs = settingsKeys.some((key) => !(key in body)
-                && canon(key, key === modelKey ? priorModel : was?.[key]) !== canon(key, fresh[key]));
             const backend = body[sourceKey] ?? fresh[sourceKey];
-            const keyChoice = modelKey in body && wanted[sourceKey] === 'deepseek';
             // Rebase only the pressed fields, never a neighbour still shown as before, nor later typing.
             const applied = (answer, proof) => {
                 if (landed(answer)) acknowledged = [proof?.[sourceKey] ?? backend, proof?.[modelKey] ?? body[modelKey] ?? fresh[modelKey] ?? ''];
@@ -769,12 +868,17 @@ function mountWebSearch(container, { path, ctx }) {
                 draftChanged();
                 if (!saving) ctx.releaseAside?.(path);
             };
-            // Merge before checking the pair. Guard the unedited peer on this read, and edited fields on the original read.
-            // Passing both tokens to the existing locked writer closes the race between this read and Save.
-            outcome = changed.length && theirs && !searchSaveFits(backend, body[modelKey] ?? fresh[modelKey], keyChoice)
-                ? modelSaveOutcome('changed_elsewhere')
-                : await writeModelKeys(id, body, fresh, { ask: ctx.ask, unless: settingsKeys, roleOptions: 'websearch',
-                    held: Object.fromEntries(sent.map((key) => [key, bound[key]])), replyFirst: true, onObserved, observer });
+            // Guard the unedited peer on this read, and edited fields on the original read. Passing both tokens to the
+            // existing locked writer closes the race between this read and Save. A confirmation of an unchanged source
+            // is its own write: a lost reply to it cannot be proven from tokens that do not move.
+            outcome = approval.refused ? modelSaveOutcome('refused', approval.refused)
+                : clash ? modelSaveOutcome('changed_elsewhere')
+                : await writeModelKeys(approval.resend ? `${id}:confirm` : id, body, fresh, { ask: ctx.ask, unless: settingsKeys,
+                    roleOptions: 'websearch', held: Object.fromEntries(sent.map((key) => [key, bound[key]])), replyFirst: true,
+                    onObserved, observer, resend: approval.resend ? [sourceKey] : [],
+                    extra: approval.token ? { websearch_confirmation_token: approval.token } : null });
+            // The server taking a confirmation is this Save, though no setting changed.
+            if (approval.resend && outcome.state === 'unchanged') outcome = { ...outcome, state: 'saved' };
             if (landed(outcome) || outcome.state === 'unchanged') {
                 applied(outcome, outcome.observedRead || (outcome.newerChoice ? settingsSnapshot() : null));
             }
@@ -783,7 +887,8 @@ function mountWebSearch(container, { path, ctx }) {
                 if (!dirty && container.isConnected) adopt(fresh, true, false);
             }
         } catch (error) { outcome = modelSaveFailure(id, error); }
-        const words = outcome.state === 'changed_elsewhere' ? { text: 'Not saved. It changed on another device. Discard changes to see it.', tone: 'warn' }
+        const words = outcome.state === 'changed_elsewhere'
+            ? { text: dirty ? 'Not saved. It changed on another device. Discard changes to see it.' : 'Not saved. It changed on another device.', tone: 'warn' }
             : sinceWords(outcome, dirty && edits !== pressed);
         resultState = outcome.earlierUnknown ? 'unknown' : outcome.state;
         say(words); notice(words);
@@ -811,9 +916,10 @@ function mountWebSearch(container, { path, ctx }) {
         if (settingsSnapshot() !== drawn) follow(settingsSnapshot());
         void read();
     };
-    // Leaving DeepSeek drops only the key spelling written for it; the Key select spells the chosen one.
+    // Leaving DeepSeek drops only the key spelling written for it; the Key select spells the chosen one. A skill's
+    // source takes no model and leaves the field's words as they are.
     const editModel = (text) => { if (model.value !== text) { model.value = text; modelEdited = edits + 1; } edited(); };
-    const onSource = () => editModel(searchModelAfterSourceSwitch(source.value, model.value));
+    const onSource = () => editModel(isSkillSource(source.value) ? model.value : searchModelAfterSourceSwitch(source.value, model.value));
     const onKey = () => editModel(searchModelForKey(key.value, model.value));
     const onModel = () => { modelEdited = edits + 1; edited(); };
     source.addEventListener('change', onSource);
@@ -827,6 +933,7 @@ function mountWebSearch(container, { path, ctx }) {
     void read();
     return { unsaved: () => Boolean(saving) || dirty, saveStatus: () => editorStatus(resultState, dirty), unmount() {
         discarded += 1;
+        lifetime.abort();
         forgetModelObserver(id, observer);
         source.removeEventListener('change', onSource); key?.removeEventListener('change', onKey); model.removeEventListener('input', onModel);
         offRead(); offStatus(); offRetry(); ++previews; container.removeEventListener('click', onClick); globalThis.window?.removeEventListener('ouro:settings-page-shown', onShown);

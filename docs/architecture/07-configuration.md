@@ -141,7 +141,8 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_TOOL_TIMEOUT_SEC | 600 | Default tool timeout |
 | OUROBOROS_FINALIZATION_GRACE_SEC | 120 | Finalization grace |
 | OUROBOROS_WEBSEARCH_MODEL | "" | `web_search` Model (§6) |
-| OUROBOROS_WEBSEARCH_BACKEND | auto | `web_search` Source |
+| OUROBOROS_WEBSEARCH_BACKEND | auto | `web_search` Source, or a skill as `plugin:<skill>` |
+| OUROBOROS_WEBSEARCH_APPROVAL | None | Skill recipients of `web_search` the owner confirmed (`ENDPOINT_AUTHORED_SETTINGS`) |
 | OUROBOROS_MAIN_WEB_SEARCH | off | Inline web search (§6) |
 | OUROBOROS_MAIN_WEB_SEARCH_ENGINE | auto | Inline-search engine |
 | OUROBOROS_MAIN_WEB_SEARCH_MAX_TOTAL_RESULTS | 10 | Inline-search result cap |
