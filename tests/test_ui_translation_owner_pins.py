@@ -185,8 +185,8 @@ def test_an_english_label_takes_the_owners_words_and_gives_them_back(tmp_path, m
 
     drive, reg = _drive(tmp_path), _registry(tmp_path)
     monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", chosen)
-    text, said = host_notice.phrase("project_closed", "Ouroboros closed this project. {note}", step="reopen_project", note="Done.")
-    shown = host_notice.line_parts({"text": text, **said}, chosen, drive_root=drive)
+    line, said = host_notice.phrase("project_closed", "Ouroboros closed this project. {note}", step="reopen_project", note="Done.")
+    shown = host_notice.line_parts({"text": line, **said}, chosen, drive_root=drive)
     assert shown == ("Ouroboros closed this project. Done.", host_notice.STEPS["reopen_project"])
     assert memory_payload(drive, chosen)["entries"] == {} and not (drive / "state" / "i18n").exists()
     # No window reports an English label, so the search says how its key is spelled; the host's catalog is still searched.
@@ -205,7 +205,7 @@ def test_an_english_label_takes_the_owners_words_and_gives_them_back(tmp_path, m
                 {"key": "Ouroboros closed this project. {note}", "text": "This room is closed. {note}"}):
         assert _json(reg.execute_result("pin_ui_translation", {"action": "pin", **pin}))["changed"] is True
     assert [memory.fmt("{n} files", {"n": n}, chosen, drive_root=drive) for n in (1, 2, 21)] == ["1 paper", "2 papers", "21 papers"]
-    assert host_notice.line_parts({"text": text, **said}, chosen, drive_root=drive) == ("This room is closed. Done.", shown[1])
+    assert host_notice.line_parts({"text": line, **said}, chosen, drive_root=drive) == ("This room is closed. Done.", shown[1])
     for key in ("{n} files", "Ouroboros closed this project. {note}"):
         _json(reg.execute_result("pin_ui_translation", {"action": "unpin", "key": key}))
     assert memory.pending_count(drive, "en") == 0 and memory.list_languages(drive) == []

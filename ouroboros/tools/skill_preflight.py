@@ -775,12 +775,13 @@ def _handle_skill_preflight(
         for f in widget_findings
         if f.get("item") == "widget_entry_exists" and f.get("ok") and f.get("entry_type") != "module"
     }
-    esm_files = {(skill_dir / path).resolve() for f in widget_findings
-                 if f.get("item") == "widget_schema" and f.get("entry_type") == "module"
-                 for path in [f["entry"], *f["assets"]] if path.endswith((".js", ".mjs"))}
-    # A contributed page module is imported by the page: an older Node's plain --check refuses its `export`.
+    # A contributed page module is one too: the page imports it, and an older Node's plain --check refuses its `export`.
     renders = [item.get("render") for item in (manifest.contributes if manifest else [])]
-    esm_files |= {(skill_dir / str(r.get("entry"))).resolve() for r in renders if isinstance(r, dict) and r.get("kind") == "host"}
+    modules = [str(render.get("entry")) for render in renders if isinstance(render, dict) and render.get("kind") == "host"]
+    for f in widget_findings:
+        if f.get("item") == "widget_schema" and f.get("entry_type") == "module":
+            modules += [f["entry"], *f["assets"]]
+    esm_files = {(skill_dir / path).resolve() for path in modules if path.endswith((".js", ".mjs"))}
 
     # paths scopes recent edits; otherwise walk the reviewable payload surface.
     files_to_check: List[pathlib.Path] = []

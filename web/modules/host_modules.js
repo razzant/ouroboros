@@ -170,11 +170,11 @@ export function createHostModules({ store, draft = null, win = globalThis.window
                 const folder = module.match(/^.*?\/ui\/[^/]+\/ui\//)?.[0];  // this revision's own: …/<skill>/ui/<revision>/ui/
                 if (!folder || !href.startsWith(folder)) throw new Error(`${path} is not a file of this skill's ui folder`);
                 return new Promise((resolve, reject) => {
+                    const end = (why) => { link.remove(); reject(new Error(why)); };  // whatever ends it, no start waits for it
                     const link = Object.assign(doc.createElement('link'), { rel: 'stylesheet', href, onload: () => resolve(),
-                        onerror: () => reject(new Error(`${path} did not load`)) });
-                    const gone = () => { link.remove(); reject(new Error('the module was let go')); };  // its start still ends
-                    if (!live(rec)) { gone(); return; }
-                    controller.signal.addEventListener('abort', gone, { once: true });
+                        onerror: () => end(`${path} did not load`) });
+                    if (!live(rec)) { end('the module was let go'); return; }
+                    controller.signal.addEventListener('abort', () => end('the module was let go'), { once: true });
                     doc.head.append(link);
                 });
             },

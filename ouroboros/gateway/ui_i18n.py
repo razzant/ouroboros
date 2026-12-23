@@ -339,7 +339,7 @@ async def api_ui_i18n_export_get(request: Request) -> JSONResponse:
     requested = request.query_params.get("language")
     tag = normalize_language_tag(requested) if requested is not None else memory.current_language()
     if not tag or is_english(tag):
-        return json_error("no translation memory exists for English", 404, code="no_memory")
+        return json_error("English has no translation pack to export", 404, code="no_memory")
     try:
         doc = memory.load_memory(drive_root, tag)
     except memory.MemoryFormatError as exc:

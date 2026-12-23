@@ -114,8 +114,8 @@ Find the element's own rule in `web/style.css` or `web/ui.css` and change what i
 a token set on the element, as above, carries to every state and both themes. Touch only
 what was asked, and never hide or cover Panic, Stop, a question or a warning. Then the
 lifecycle above; once the skill is on (and has its `page_module` grant, where the owner
-gives grants themselves) every open window shows it within seconds. Look at the changed
-place in light and dark (`ui_look`). Should a look make the page unusable, turn the skill off in
+gives grants themselves) open windows show it within seconds. Look at the changed place in
+light and dark (`ui_look`, naming it in `places`: a skill is no change of `web/`). Should a look make the page unusable, turn the skill off in
 Extensions › Skills, with `ouroboros skills toggle my-look --no-enabled`, or open the page
 with `?hold=all`.
 
