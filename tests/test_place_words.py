@@ -64,18 +64,20 @@ def test_words_folded_out_of_view_come_again_whatever_the_transcripts_length(wor
     assert work.step(("message", "C1")) == f'[DESTINATION] Quiet: {NOTED}"Write briefly"'
 
 
-def test_what_was_told_survives_a_pause_so_words_taken_back_meanwhile_are_news(work):
+def test_what_was_told_survives_a_pause_so_words_taken_back_meanwhile_are_news(work, tmp_path, monkeypatch):
     """Anton withdraws a leave while the work is paused: the restored transcript still shows it as the latest word."""
     import json
-    from ouroboros import owner_wait
+    from ouroboros.owner_wait import continuation_state, restore_continuation_state
+    from tests.test_working_checkpoint import _registry
 
     work.notes("quiet", "Exceptions are fine for Nina")
     assert "Exceptions" in work.step(("read", "C1"))
-    assert '"_place_words_told"' in __import__("inspect").getsource(owner_wait)  # rides the saved step
-    restored = json.loads(json.dumps(work.ctx._place_words_told))
+    paused, resumed = (_registry(tmp_path, monkeypatch, "work", 1) for _ in range(2))
+    paused._ctx._place_words_told = work.ctx._place_words_told
+    state = json.loads(json.dumps(continuation_state(paused._ctx, [], {}, {}, 1, [], set())))
+    restore_continuation_state(resumed, state, [], {}, {}, set())
     work.notes("quiet")
-    del work.ctx._place_words_step
-    work.ctx._place_words_told = restored
+    work.ctx._place_words_told, work.ctx._place_words_step = resumed._ctx._place_words_told, None
     assert work.step(("read", "C1")) == f"[PLACE NOTES] Quiet: {NOTED}none"
 
 
