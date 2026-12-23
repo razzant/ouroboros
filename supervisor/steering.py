@@ -4,9 +4,9 @@ The public tell_task tool uses the retained steer_task event and receipt rail.
 The issuer remains capability provenance. The atomic relay entry carries exact
 owner quotes and the teller's own contextual note, independently of its lane.
 
-A note or a start was answered "queued", so its refusal comes back to whoever sent
-it: one letter, kept on a row of ``obligations.SENT_NOTES`` until somebody has it
-(``owe_start``, ``return_letters``). What landed wakes nobody.
+A note, a start or a skill's message was answered "queued", so its refusal comes back
+to whoever sent it: one letter, kept on a row of ``obligations.SENT_NOTES`` until
+somebody has it (``owe_start``, ``return_letters``). What landed wakes nobody.
 """
 
 from __future__ import annotations
@@ -684,11 +684,11 @@ def _live_turns(ctx: Any, room: Dict[str, Any]) -> list:
 def _refusal_line(ctx: Any, room: Dict[str, Any], token: str, debt: Dict[str, Any]) -> None:
     """The one System row of a refusal that opens no turn (``_senders_room``), by the writers of my human's own refused
     acts, so nobody waits for what did not start, and the next turn there reads it too. It goes where my human's turn
-    answered, never where the act's target was asked; a place's goes to Main and is of a start alone, which a person may
-    have been promised (my human's own private work, started there from their answer, is named alone). A start's receipt
-    has told their phone already, so the row says so and is no second notice there. A start is told from its own record
-    and a note from its owed row, past a restart too; a quote of my human's words has its own receipt under them, and gets
-    no row. A row left unwritten raises: the debt stays, and the next tick writes it."""
+    answered, never where the act's target was asked; a place's goes to Main and is of a start, which a person may have been
+    promised (my human's own private work, started there from their answer, is named alone), or of a skill's message, never
+    of a note. A start's receipt has told their phone already, so the row says so and is no second notice there. A start is
+    told from its own record, the rest from its owed row, past a restart too; a quote of my human's words has its own receipt
+    under them, and gets no row. A row left unwritten raises: the debt stays, and the next tick writes it."""
     from ouroboros.chat_references import TURN_ADDRESS
     from ouroboros.project_dialogue import chat_annotation_receipt, routing_target_label
     from ouroboros.task_results import load_task_result
