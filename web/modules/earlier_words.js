@@ -63,8 +63,9 @@ export function createEarlierWords({ feed, reading, kin = () => [], answering = 
         if (due.has(row)) reading().whenResting(leave);
     }
 
+    // Nobody holds what no frame has shown, and asking (the selection) would lay the page out for every row that lands.
     function tidy(may = () => true) {
-        const rows = [...due].filter((row) => !historyNodeIsHeld(row) && !answering(row) && may(row));
+        const rows = [...due].filter((row) => (unpainted.has(row) || !historyNodeIsHeld(row)) && !answering(row) && may(row));
         if (rows.length) reading().mutate(() => { for (const row of rows) { due.delete(row); shut(row); } return true; });
     }
 

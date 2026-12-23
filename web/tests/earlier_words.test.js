@@ -163,6 +163,14 @@ for (const [name, hold, free] of [
     assert.deepEqual(room.lines(), [1]);
 });
 
+test('a page nobody has seen is folded without asking the page what he holds; the message of his draft reply stays whole', (t) => {
+    const room = desk(t, { answering: (row) => row.dataset.rowAddress === 'row:3' });
+    let asked = 0;
+    room.doc.getSelection = () => { asked += 1; return null; };  // a browser lays the page out to answer
+    room.page(words('a', 1), words('a', 2), words('b', 3), words('b', 4), his(5));
+    assert.deepEqual([room.lines(), asked], [[1], 0]);
+});
+
 test('on his return to Main what waited is a line before he sees it', (t) => {
     const room = desk(t);
     room.page(words('a', 1), his(2));
