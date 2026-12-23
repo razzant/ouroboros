@@ -157,8 +157,10 @@ def _answered(decision_id, status, index, *, duplicate=False):
 
 
 def _unconfirmed(decision_id, reason="confirmation_timeout", *, steer):
+    """``state``: the card gives way to its receipt line. A steer's always does; a New task's once it is only queued
+    (the wait ended with nothing recorded): its receipt or its reopened card comes live, and another click adds nothing."""
     return 503, {"ok": False, "error": "dispatch_unconfirmed", "decision_id": decision_id, "reason": reason,
-                 **({"state": "unconfirmed"} if steer else {})}
+                 **({"state": "unconfirmed"} if steer or reason == "confirmation_timeout" else {})}
 
 
 def _rejected(decision_id, action, outcome):

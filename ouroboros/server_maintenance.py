@@ -48,6 +48,7 @@ _PAUSE_NOTICE_SWEEP_LOCK = threading.Lock()
 _USAGE_SWEEP_LOCK = threading.Lock()
 _SYNTHESIS_SWEEP_LOCK = threading.Lock()
 _WAL_CHECKPOINT_LOOK_LOCK = threading.Lock()  # the checkpoint lane's look (``store_checkpoint``)
+_STAY_AWAKE_LOCK = threading.Lock()
 _OWNER_PAUSE_SWEEP_LOCK = threading.Lock()
 _CONTINUATION_SWEEP_LOCK = threading.Lock()
 _ARCHIVE_RECOVERY_SWEEP_LOCK = threading.Lock()  # one pass across generations (``queue_snapshot.settle_archive_recovery``)
@@ -238,6 +239,9 @@ def _run_terminal_duty(drive_root: pathlib.Path, step: str, latch: Any,
         elif step == "wal_checkpoint_look":  # the lane's own look reads the WAL logs' backlog (store_checkpoint)
             from ouroboros.maintenance import child
             child.request(lane="checkpoint")
+        elif step == "stay_awake":
+            from supervisor import unfinished_work
+            unfinished_work.look(drive_root, lambda: _serving_generation(stop_event))
         elif step == "copy-retirement":  # in order; last, the engine's own pass as a row for the mind's fact
             for retire in (lambda: _prune_worktrees(stop_event), lambda: _prune_delegated_snapshots(stop_event),
                            _prune_engine_runtimes, lambda: _release_finished_scratch(stop_event), _record_engine_pass):
@@ -1231,6 +1235,7 @@ HOST_DUTIES: Tuple[HostDuty, ...] = (
     HostDuty("abandoned_usage_reconciliation", _USAGE_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("post_task_synthesis_recovery", _SYNTHESIS_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("wal_checkpoint_look", _WAL_CHECKPOINT_LOOK_LOCK, _run_terminal_duty),
+    HostDuty("stay_awake", _STAY_AWAKE_LOCK, _run_terminal_duty),
     HostDuty("held_continuation_recheck", _CONTINUATION_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("archive_recovery", _ARCHIVE_RECOVERY_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("owner_pause_settlement", _OWNER_PAUSE_SWEEP_LOCK, _run_terminal_duty),
@@ -1244,7 +1249,7 @@ HOST_DUTIES: Tuple[HostDuty, ...] = (
     HostDuty("schedule-watch", schedule_watch.LATCH, schedule_watch.run_duty),
     *(HostDuty(name, latch, _run_terminal_duty) for name, latch in _COPY_RETIREMENT_LOCKS.items()),
 )
-TWENTY_SECOND_DUTIES = HOST_DUTIES[:7]  # the one cadence stamped by _LAST_CANCEL_INTENT_SWEEP
+TWENTY_SECOND_DUTIES = HOST_DUTIES[:8]  # the one cadence stamped by _LAST_CANCEL_INTENT_SWEEP
 
 
 def host_duty(name: str) -> HostDuty:

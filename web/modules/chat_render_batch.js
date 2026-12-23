@@ -302,9 +302,16 @@ export function captureReplayPresentation(feed, records, reportActivity, inserti
         ...(reportActivity && { projection: captureLiveCardProjection(record), items: record.items.length, source: record.latestSourceTs }),
         ...(insertion && { head: head(record) }),
     } : null]));
+    const told = new Set();
+    const newHeading = (id, record) => { const words = head(record); return words !== null && words !== cards.get(id)?.head; };
     return {
         hasCard: id => cards.has(id),
-        newHeading(id, record) { const words = head(record); return words !== null && words !== cards.get(id)?.head; },
+        /** This page brought words of the card's own. */
+        told: record => told.add(record),
+        /** Whether the page shows them, or an older one a new heading over `content`. A card out of the feed shows neither,
+         *  so the walk to older messages goes on past it. */
+        landed: (id, record, content) => told.has(record) && (record.episodeDisclosure || record.root).isConnected
+            || Boolean(insertion && content) && newHeading(id, record),
         newActivity: quiet => reportActivity && ([...feed.children].some(node => node.classList.contains('chat-bubble') && !rows.has(node))
             || [...records].some(([id, record]) => {
                 const before = cards.get(id);
@@ -952,8 +959,8 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             }
             return true;
         };
-        const restoreFallback = () => {
-            if (exact || !Array.isArray(anchor.fallbacks)) return false;
+        const restoreFallback = (gone = false) => {
+            if (exact && !gone || !Array.isArray(anchor.fallbacks)) return false;
             for (const entry of anchor.fallbacks) {
                 let candidate = isRendered(entry.node) ? entry.node : null;
                 if (!candidate && entry.historyId) {
@@ -1012,6 +1019,8 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             return isRendered(shown) ? shown : null;
         };
         const ownerCard = resolveCard(cardChain[0]), owner = liveCardRecords.get(anchorTaskId(anchor));
+        // A card that left the feed while its record stays (task_origin.js) leaves its place to the rows that followed it.
+        if (liveCardRecords.get(cardChain.at(-1)?.taskId)?.root.isConnected === false && restoreFallback(true)) return true;
         const reviews = owner?.reviewsHostEl || ownerCard, timeline = owner?.timelineEl || ownerCard;
         if (reviews && anchor.reviewKey && !cardOnly) {
             const node = Array.from(reviews.querySelectorAll('[data-review-section], [data-review-group], [data-review-attempt], [data-review-attempt-detail]'))

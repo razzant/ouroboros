@@ -886,12 +886,13 @@ export function retireHistoryNodes(ids, { byId, due, held }, pending, seen, { re
     return released;
 }
 
-/** An exact node's gesture or portalled menu holds it. A room's range still holds its nodes while WebKit is inert. */
-export function historyNodeIsHeld(node, selection = node?.ownerDocument?.getSelection?.() ?? globalThis.getSelection?.(), retained) {
+/** An exact node's gesture or portalled menu holds it. A room's range still holds its nodes while WebKit is inert.
+ *  `focus` false asks about the rest: its caller hands the keyboard on itself. */
+export function historyNodeIsHeld(node, selection = node?.ownerDocument?.getSelection?.() ?? globalThis.getSelection?.(), retained, focus = true) {
     if (!node?.isConnected) return false;
     const { rowHeld, rowMenuOpen, rowPress, rowSwipe } = node.dataset || {};
     if (rowHeld === '1' || rowMenuOpen === '1' || rowPress === 'hold' || rowPress === 'lift' || rowSwipe === 'drag') return true;
-    const active = node.ownerDocument?.activeElement;
+    const active = focus && node.ownerDocument?.activeElement;
     if (active && node.contains(active)) return true;
     const live = selection?.isCollapsed ? null : selection;
     return Boolean((live?.rangeCount || retained?.length) && heldWithin(node, { selection: live }, retained));

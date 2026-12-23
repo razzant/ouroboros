@@ -23,7 +23,8 @@ class ScheduledTasksResponse(TypedDict):
     expires — ``delete_pending`` is also a boolean).
     ``retained`` marks history rather than a standing schedule; only
     ``restorable`` can come back. Row ``author`` (``own``, ``owner``, ``peer`` or ``unknown``)
-    is separate from its dispatch rule, ``requires_consciousness``. A watch adds
+    is separate from its dispatch rule, ``requires_consciousness``. ``keeps_awake`` stands only
+    where this computer stays awake for the row's hour on mains power. A watch adds
     ``watch_status``, never its read's arguments or values. An unreadable table
     is an error here, never an empty list — "no schedules" is a claim."""
 

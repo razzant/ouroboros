@@ -1050,8 +1050,8 @@ Nobody votes; the mind weighs every open objection and decides.
 Used by `review_change(subject="result")`: the mind asks for it, and under task review Required the host
 asks for it at a root delivery whose result carries produced work; task review Off refuses it. You review
 the RESULT of one task, not a code change. The host builds the subject, frozen at the call, in four parts:
-what was asked (the task, its owner's words and the claims it was held to, the latest accepted plan's
-`done_when` among them), the reply the task gives, what the task produced (files and effects, named by path,
+what was asked (the task, its owner's words and the claims it was held to: those set with the task, else
+the `done_when` of its plan's latest revision, objections open or not), the reply the task gives, what the task produced (files and effects, named by path,
 content hash and exact retained copy, with text excerpts inline) and the host-attested verification receipts.
 
 **One question: does this result do what was asked?**
@@ -1129,7 +1129,7 @@ aggregates `NOT_PERFORMED`, never PASS.
 
 | # | item | what to check | severity when FAIL |
 |---|------|---------------|--------------------|
-| 1 | intent_alignment | Does the staged change actually fulfill the intended transformation, not merely touch related files? | critical if the incompleteness is concrete and evidenced; otherwise advisory |
+| 1 | intent_alignment | Does the staged change actually fulfill the intended transformation, not merely touch related files? When the brief carries a plan that this change follows, compare the change with the plan's latest text: what it promised and is not here, and what is here that neither it, the owner nor an earlier finding asked for. The plan is the author's account, not law: the owner's words and the goal stand above it, one change may be a slice of it, another means or file list alone is no defect, and a text the council never answered about is a fact to weigh, not a fault. | critical if the incompleteness is concrete and evidenced; otherwise advisory |
 | 2 | forgotten_touchpoints | Are there specific coupled files, tests, prompts, docs, configs, or sibling paths that must also change? Name the exact file(s) or symbol(s). | critical if a required touchpoint is concretely omitted; otherwise advisory |
 | 3 | cross_surface_consistency | If behavior changed, do the surfaces that describe it still say what it does — prompts, docs, comments, tool descriptions, automation, user-visible workflow — and do they agree with each other? Severity follows the shared `Critical surface whitelist`: a whitelisted surface (release metadata, tool schema, module map, behavioural documentation of what a tool or command does at runtime, safety contracts) that is now false is critical; commentary, wording and style are advisory. | critical if a whitelisted surface is concretely false; otherwise advisory |
 | 4 | regression_surface | Does wider repository context show a concrete sibling path, migration edge, or parallel flow that remains broken or incomplete after this change? | critical if it leaves a concrete broken/incomplete path; otherwise advisory |

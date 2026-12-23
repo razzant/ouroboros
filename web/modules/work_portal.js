@@ -30,7 +30,7 @@ import { DURABLE_RECEIPTS, receiptNotice } from './project_handoff.js';
 import { nameProjectReference, projectReference } from './project_reference.js';
 import { PAGE_ICONS } from './page_icons.js';
 import { admittedSuccessor, durableStart, roomEpisodeAttempt, workerStart } from './task_episodes.js';
-import { isCardConvertible, noteOrigin, syncBackgroundFoldable } from './task_origin.js';
+import { isCardConvertible, noteOrigin } from './task_origin.js';
 import { continueControlSuccessor, READ_EPOCH } from './task_continue.js';
 import { acceptLiveFrame, attemptOf, closingLine, observePortalOutcome, readCardDetail } from './settled_card.js';
 import { deliveredAnswerCause, taskReasonPhrase } from './task_reason_words.js';
@@ -669,8 +669,6 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
                     changed = syncConvert(record, false) || changed;
                 } else if (!record.turnProjectBtn && work?.convertible_to_project === true && card.hasWork?.(record)) {
                     changed = syncConvert(record, true) || changed;
-                } else {
-                    changed = syncBackgroundFoldable(record, isMain) || changed;
                 }
             }
             for (const successorId of [...follows.keys()]) changed = adopt(successorId) || changed;
@@ -788,18 +786,17 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
         if (typeof projected?.convertible_to_project === 'boolean') {
             record.convertibleToProject = projected.convertible_to_project;
         }
-        const bgChanged = syncBackgroundFoldable(record, isMain);
         const bound = Boolean((globalThis.window?.__ouroTaskBindings || {})[record.groupId] || bindings[record.groupId]);
         const wanted = Boolean(isMain && hasWork && !record.isSubagent && !isPortal(record) && !bound
             && isCardConvertible(record, projected));
-        if (wanted === Boolean(record.turnProjectBtn)) return bgChanged;
+        if (wanted === Boolean(record.turnProjectBtn)) return false;
         if (!wanted) {
             record.turnProjectBtn.remove();
             record.turnProjectBtn = null;
             return true;
         }
         const actions = actionsOf(record);
-        if (!actions) return bgChanged;
+        if (!actions) return false;
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'btn btn-sm btn-default ui-hit-area';

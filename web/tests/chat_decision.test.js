@@ -1135,24 +1135,30 @@ test('a routing 409 that reopens the card names the host cause before the raw re
     } finally { fx.restore(); }
 });
 
-test('an unconfirmed steer shows the receipt, including after reload with only the pending claim', async () => {
-    for (const live of [false, true]) {
+test('a choice still in the queue says so, the same live and after a reload, and one that may have landed says that', async () => {
+    // 0 steers a running task, 1 starts a new one: until the supervisor answers, both are only queued, never a failure.
+    for (const [option, reason, live] of [[0, 'confirmation_timeout'], [1, 'confirmation_timeout'], [0, 'confirmation_timeout', true],
+        [0, 'mailbox_write_unconfirmed'], [0, undefined]]) {
         const bubble = routingBubble();
         const fx = fixture({ fetchImpl: async () => {
             if (live) fx.decision.renderRoutingDecision(bubble, { status: 'read', action: 'steer_task', target: 't1' });
-            return { ok: false, status: 503, json: async () => ({ error: 'dispatch_unconfirmed', state: 'unconfirmed' }) };
+            return { ok: false, status: 503, json: async () => ({ error: 'dispatch_unconfirmed', state: 'unconfirmed', reason }) };
         } });
+        const line = () => bubble.querySelector('.msg-routing-annotation').textContent;
         try {
             fx.decision.renderRoutingDecision(bubble, ROUTING_ANNOTATION);
-            bubble.querySelectorAll('.chat-quiz-option')[0].click();
+            bubble.querySelectorAll('.chat-quiz-option')[option].click();
             await turn();
             assert.equal(bubble.querySelector('.chat-routing-card'), null);
-            assert.equal(bubble.querySelector('.msg-routing-annotation').dataset.annotationStatus, live ? 'read' : 'unconfirmed');
             assert.deepEqual(fx.toasts, []);
+            assert.equal(line(), live ? 'Steered task · Task'
+                : reason === 'confirmation_timeout' ? 'Queued, not confirmed yet' : 'Delivery not confirmed');
             const reloaded = routingBubble();
             fx.decision.renderRoutingDecision(reloaded, { ...ROUTING_ANNOTATION, action: 'route_decision', status: 'dispatch_pending' });
-            assert.equal(reloaded.querySelector('.msg-routing-annotation').textContent, 'Delivery not confirmed');
+            assert.equal(reloaded.querySelector('.msg-routing-annotation').textContent, 'Queued, not confirmed yet');
             assert.equal(reloaded.querySelector('.chat-routing-card'), null);
+            fx.decision.renderRoutingDecision(bubble, { action: 'promote_chat_to_task', status: 'scheduled', target: 't2', target_label: 'Audit' });
+            assert.equal(line(), 'Started task · Audit', 'the receipt takes the line when it comes');
         } finally { fx.restore(); }
     }
 });

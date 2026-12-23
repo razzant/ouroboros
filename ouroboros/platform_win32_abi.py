@@ -1,8 +1,8 @@
 """Private Win32 ABI declarations for platform_layer's process, lock and file-ACL primitives.
 
 Signatures and ctypes layouts share one identity; operations remain in the public
-platform layer, which re-exports the one owner-only DACL call beside its declarations
-(``restrict_to_owner``), and in ``platform_tcp_owner`` (owner SID and DACL, kernel TCP table, a
+platform layer, which re-exports the calls that live beside their declarations here
+(``restrict_to_owner``; ``hold_idle_sleep`` and ``on_mains`` for ``stay_awake.py``), and in ``platform_tcp_owner`` (owner SID and DACL, kernel TCP table, a
 socket's base handle).
 No other module builds its own DLL handle: an undeclared call passes a 64-bit pointer
 as a C int. Importing this module on another platform loads no native DLL.
@@ -155,3 +155,62 @@ if sys.platform == "win32":
             ("PeakProcessMemoryUsed", ctypes.c_size_t),
             ("PeakJobMemoryUsed", ctypes.c_size_t),
         ]
+
+    class _DETAILED_REASON(ctypes.Structure):
+        _fields_ = [
+            ("LocalizedReasonModule", ctypes.wintypes.HMODULE),
+            ("LocalizedReasonId", ctypes.wintypes.ULONG),
+            ("ReasonStringCount", ctypes.wintypes.ULONG),
+            ("ReasonStrings", ctypes.c_void_p),
+        ]
+
+    class _REASON(ctypes.Union):
+        _fields_ = [("Detailed", _DETAILED_REASON), ("SimpleReasonString", ctypes.wintypes.LPWSTR)]
+
+    class _REASON_CONTEXT(ctypes.Structure):
+        _fields_ = [("Version", ctypes.wintypes.ULONG), ("Flags", ctypes.wintypes.DWORD), ("Reason", _REASON)]
+
+    class _SYSTEM_POWER_STATUS(ctypes.Structure):
+        _fields_ = [
+            ("ACLineStatus", ctypes.wintypes.BYTE),
+            ("BatteryFlag", ctypes.wintypes.BYTE),
+            ("BatteryLifePercent", ctypes.wintypes.BYTE),
+            ("SystemStatusFlag", ctypes.wintypes.BYTE),
+            ("BatteryLifeTime", ctypes.wintypes.DWORD),
+            ("BatteryFullLifeTime", ctypes.wintypes.DWORD),
+        ]
+
+    for _api_name, _result_type, _argument_types in (
+        ("PowerCreateRequest", ctypes.wintypes.HANDLE, (ctypes.POINTER(_REASON_CONTEXT),)),
+        ("PowerSetRequest", ctypes.wintypes.BOOL, (ctypes.wintypes.HANDLE, ctypes.c_int)),
+        ("PowerClearRequest", ctypes.wintypes.BOOL, (ctypes.wintypes.HANDLE, ctypes.c_int)),
+        ("GetSystemPowerStatus", ctypes.wintypes.BOOL, (ctypes.POINTER(_SYSTEM_POWER_STATUS),)),
+    ):
+        _api = getattr(_kernel32, _api_name)
+        _api.restype, _api.argtypes = _result_type, _argument_types
+    _POWER_REQUEST_CONTEXT_SIMPLE_STRING = 0x1
+    _POWER_REQUEST_SYSTEM_REQUIRED = 1  # the system stays up; the display may go dark
+
+    def hold_idle_sleep(name: str):
+        """Ask Windows not to put the system to sleep while idle; the call that withdraws it. The display may go dark."""
+        context = _REASON_CONTEXT(0, _POWER_REQUEST_CONTEXT_SIMPLE_STRING, _REASON(SimpleReasonString=name))
+        handle = _kernel32.PowerCreateRequest(ctypes.byref(context))
+        if handle in (None, _INVALID_HANDLE_VALUE):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not _kernel32.PowerSetRequest(handle, _POWER_REQUEST_SYSTEM_REQUIRED):
+            error = ctypes.WinError(ctypes.get_last_error())
+            _kernel32.CloseHandle(handle)
+            raise error
+
+        def release() -> None:
+            _kernel32.PowerClearRequest(handle, _POWER_REQUEST_SYSTEM_REQUIRED)
+            _kernel32.CloseHandle(handle)
+
+        return release
+
+    def on_mains() -> "bool | None":
+        """Whether Windows now runs from the power adapter (a desktop always does); None when it does not say."""
+        status = _SYSTEM_POWER_STATUS()
+        if not _kernel32.GetSystemPowerStatus(ctypes.byref(status)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return {0: False, 1: True}.get(status.ACLineStatus)

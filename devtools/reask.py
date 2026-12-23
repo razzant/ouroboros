@@ -350,7 +350,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--times and --up-to are more than zero")
     if args.save and args.save.exists():
         parser.error(f"{args.save} is there already; --save makes a new file")
-    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace", line_buffering=True)
+    for stream in (sys.stdout, sys.stderr):  # a pipe on Windows speaks the system's code page, not everyone's words
+        stream.reconfigure(encoding="utf-8", errors="backslashreplace", line_buffering=True)
     found = [Path(hit).resolve() for call in args.calls for hit in sorted(glob.glob(call)) or [call]]
     if missing := [str(path) for path in [*found, *(path for files in args.files for path in files)] if not path.exists()]:
         parser.error(f"not there: {', '.join(missing)}")

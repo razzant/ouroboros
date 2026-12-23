@@ -295,6 +295,25 @@ def watch_patch(ctx: Any, row: Optional[dict], schedule_id: str, watch: Any, own
     return {"trigger": wanted["trigger"], "watch": {"basis": edit_basis(row), "private": private}}, ""
 
 
+def awake_words(stored: Dict[str, Any]) -> str:
+    """What a receipt says of this computer sleeping at the schedule's hour; where it cannot be asked, only that the
+    choice changes nothing."""
+    from ouroboros.stay_awake import supported
+    from supervisor.schedule_time import keeps_awake
+
+    if not supported():
+        return " Nothing here asks this computer to stay awake, so keep_awake changes nothing." if stored.get("keep_awake") else ""
+    kind = (stored.get("trigger") or {}).get("type")
+    if kind == "watch":
+        return " A watch has no hour of its own: this computer is not kept awake for it." if stored.get("keep_awake") else ""
+    if keeps_awake(stored):  # a recurring hour is always ahead, so its human hears of it (owner, 23.12.2026)
+        return ((" On mains power this computer is asked not to fall asleep until then." if kind == "once" else
+                 " While it is on, this computer on mains power is asked never to fall asleep by itself: tell your human so.")
+                + " A closed lid still puts it to sleep; keep_awake=false lets it sleep.")
+    return (" If this computer has fallen asleep by then, the run starts when it wakes; keep_awake=true keeps it awake for "
+            "this hour on mains power.")
+
+
 def receipt_words(stored: Dict[str, Any], trigger: Dict[str, Any], timezone: str) -> Tuple[str, str, str]:
     """``(timing, next due, lifecycle)`` of a registered follow-up, for its receipt."""
     if trigger["type"] == "watch":
