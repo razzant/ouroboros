@@ -106,9 +106,9 @@ class _Read(NamedTuple):
     """What the scans keep of the files they read: what one file names, another may resolve."""
 
     constants: dict[str, str]
-    returned: list[tuple[str, ast.Dict]]  # a function and a dict literal it returns
+    returned: list[tuple[str, ast.Dict]]  # a function and a dict literal returned anywhere in it
     calls: list[tuple]  # whom the call hands its arguments, its file and line, those arguments
-    handlers: dict[pathlib.Path, set]  # every file read, with the keys of its EVENT_HANDLERS tables
+    handlers: dict[pathlib.Path, set]  # every file read, with the literal keys of its EVENT_HANDLERS tables
 
 
 def _handed_to(call):
@@ -190,7 +190,7 @@ def _emitted_types(trees=None, constants=None):
 
 
 def _registered_types(read):
-    """The keys of the four registries; one that the scan did not read is an error here, never an empty table."""
+    """The literal keys of the four registries; a file the scan did not read is an error here, never an empty table."""
     return frozenset().union(*(read.handlers[REPO / name] for name in (
         "supervisor/events.py",
         "supervisor/cognitive_operations.py",
