@@ -670,7 +670,7 @@ def _execute_single_tool(
         tool_ctx = getattr(tools, "_ctx", None)
         ran_with = dispatched_descriptor(tool_ctx, fn_name)
         tool_result = tool_result if host_refusal else with_destination_facts(
-            tool_ctx, fn_name, args, tool_result, ext_tool=ran_with)
+            tool_ctx, fn_name, args, tool_result, ext_tool=ran_with, shown=str(tc.get(OWNER_EVIDENCE) or ""))
         result = tool_result.text
     except (UsageAccountingError, ModelWaitInterrupted):
         raise

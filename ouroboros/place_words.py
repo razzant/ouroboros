@@ -27,11 +27,13 @@ LETTER, NOTES = "[DESTINATION]", "[PLACE NOTES]"
 STAND = "the words for this place stand above, unchanged"
 
 
-def with_destination_facts(ctx: Any, name: str, args: Mapping[str, Any], result: Any, *, ext_tool: Any = None) -> Any:
+def with_destination_facts(ctx: Any, name: str, args: Mapping[str, Any], result: Any, *, ext_tool: Any = None,
+                           shown: str = "") -> Any:
     """``result`` (a ``ToolResult``) with the words this call owes its author (the module's rule), the producer's text
     kept apart. A blocked refusal before dispatch names its own destination; a host-refused further step can finish a
     dispatched call, and its line describes the target, not whether an earlier part was delivered. ``ext_tool`` is the
-    descriptor the call was dispatched with, so a publication that replaced it meanwhile never redescribes the act."""
+    descriptor the call was dispatched with, so a publication that replaced it meanwhile never redescribes the act.
+    ``shown``: the address of my human's word this call showed its check (``_can_stay``)."""
     try:
         meta = getattr(result, "meta", None)
         started_refusal = (isinstance(meta, Mapping) and meta.get("refused_step") is True
@@ -40,7 +42,8 @@ def with_destination_facts(ctx: Any, name: str, args: Mapping[str, Any], result:
         if not isinstance(args, Mapping) or root is None or (
                 getattr(result, "status", "") == "blocked" and not started_refusal):
             return result
-        notes = tuple(filter(None, _opened(ctx, root) if name == "enable_tools" else _met(ctx, root, name, args, ext_tool)))
+        notes = tuple(filter(None, (*(_opened(ctx, root) if name == "enable_tools" else _met(ctx, root, name, args, ext_tool)),
+                                    _can_stay(ctx, root, shown) if getattr(result, "status", "") == "ok" else "")))
     except Exception:  # the call already ran: a missing note never turns its result into a failure
         import logging
         logging.getLogger(__name__).warning("destination facts for %s unavailable", name, exc_info=True)
@@ -109,6 +112,21 @@ def _told(ctx: Any, records: Any, place: Any, letter: bool = False) -> str:
     if own or not letter:
         return ""
     return line if line == guard.destination_line(label, [], LETTER) else f"{LETTER} {label}: {STAND}"
+
+
+def _can_stay(ctx: Any, root: Any, address: str) -> str:
+    """What a place's own turn hears once a word of my human's it showed has carried a call: it serves this work alone, and
+    where it would serve the next ones. "" elsewhere and once a note there holds that row. Whether the word covers more
+    than this call is the mind's to judge."""
+    if not address:
+        return ""
+    place = next(filter(lambda place: _own_place(ctx, place), places.place_records(root).places.values()), None)
+    if place is None or any(address in note.text for note in place.notes):
+        return ""
+    filing = json.dumps({"action": "add_note", "place_id": place.place_id, "owner_words": address}, ensure_ascii=False)
+    return ("[Host] Safety has that word of your human's for this work alone; the next work here will have to show it again. If it "
+            "also covers later requests in this place, file it in the place's notes, which every check here reads: "
+            f'call_tool(name="configure_presence", arguments={filing}).')
 
 
 def _human(entries: list[Mapping[str, Any]]) -> bool:

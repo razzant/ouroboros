@@ -418,7 +418,7 @@ def inventory_problem(selection, inventory, settled=None):
 
     collected = {node.split("::", 1)[0] for row in inventory.values() for node in row.get("expected", [])}
     collected.update(row["id"] for key in ("before", "flaky") for row in (settled or {}).get(key, ()))
-    missing = sorted(set(FLOOR_TESTS) - collected)
+    missing = sorted(set(FLOOR_TESTS) & set(selection.files) - collected)  # the selection owes the floor it named
     return "floor modules collected no tests: " + ", ".join(missing) if missing else ""
 
 
