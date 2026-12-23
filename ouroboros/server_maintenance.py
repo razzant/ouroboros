@@ -1326,7 +1326,7 @@ def _run_drive_custody_pass(stop_event: Any = None) -> None:
     reports, looked = {}, {}
     layouts = (("headless", prune_headless_task_drives, HEADLESS_TASKS_DIR), ("direct", prune_task_drives, TASK_DRIVES_DIR))
     for key, prune, base in layouts:
-        if stop():
+        if stop() and not reports:  # stopped later, the second layout yields at once and the first one's place is recorded
             return
         reports[key] = prune(root, live=task_settlement_liveness, guard=lambda: task_settlement_interlock(stop=stop),
                              stop=stop, budget=DRIVE_SETTLEMENTS_PER_PASS, after=cursors.get(key, ""), rested=rested,

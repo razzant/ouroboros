@@ -498,6 +498,7 @@ def test_launches_elsewhere_do_not_keep_a_finished_familys_drive(tmp_path, monke
     "own_ledger",  # only in the drive's own ledger: a carrier of the family, never an installation-wide one
     "exit_unconfirmed",  # a family launch whose process can be neither read nor proven gone
     "pid_reused",  # the pid of an ended family process, registered again with a new verified birth
+    "stop_owed",  # a stop marks the record of an ended family launch: what it still owes stands beside an unchanged id
     "damaged_pending",  # a pending copy that cannot be read and that no store attributes to any owner
     "unreadable_set",  # the ownership set itself cannot be read: it may name more launches
     "unreadable_ledger",  # the installation's ledger cannot be read
@@ -521,6 +522,8 @@ def test_a_family_fact_among_launches_elsewhere_keeps_the_drive_until_it_is_reso
     owned = owned_shutdown.owned_processes_path(data)
     if fact == "pid_reused":  # the family's earlier process on that pid ended: its row alone holds nothing
         assert append_jsonl(shared, {**row, "fingerprint": {"start_time": "earlier"}})
+    elif fact == "stop_owed":  # an ended launch whose record waits for the next sweep holds nothing either
+        assert owned_shutdown.record_ledgered_process(data, row)
 
     def arrive():
         if fact == "damaged_pending":
@@ -531,6 +534,8 @@ def test_a_family_fact_among_launches_elsewhere_keeps_the_drive_until_it_is_reso
         elif fact == "unreadable_ledger":
             with shared.open("ab") as ledger:
                 ledger.write(b"{\n")
+        elif fact == "stop_owed":
+            assert owned_shutdown._stamp(data, "unconfirmed_since", lambda entry: entry.get("owner_task") == "sibling")
         else:
             table[pid] = None if fact == "exit_unconfirmed" else "born"
             if fact == "own_ledger":
@@ -547,12 +552,14 @@ def test_a_family_fact_among_launches_elsewhere_keeps_the_drive_until_it_is_reso
             owned.unlink()
         elif fact == "unreadable_ledger":
             shared.write_bytes(b"".join(line for line in shared.read_bytes().splitlines(keepends=True) if line != b"{\n"))
+        elif fact == "stop_owed":
+            assert owned_shutdown.forget_ledgered_rows(data, [row])
         else:
             del table[pid]
 
     unreadable = fact in ("damaged_pending", "unreadable_set", "unreadable_ledger")
     later = (drive_use.PROCESS_UNKNOWN if unreadable else
-             drive_use.PROCESS_PENDING if fact == "exit_unconfirmed" else drive_use.PROCESS_LIVE)
+             drive_use.PROCESS_PENDING if fact in ("exit_unconfirmed", "stop_owed") else drive_use.PROCESS_LIVE)
     elsewhere = _Elsewhere(data, "ledger")
 
     def beside_a_launch_elsewhere(count):
@@ -568,8 +575,10 @@ def test_a_family_fact_among_launches_elsewhere_keeps_the_drive_until_it_is_reso
         first, taken = later, (2, [])
     else:
         reads, guard = _move_reads(monkeypatch), _queue_guard(beside_a_launch_elsewhere)
-        # The family's own ledger moving holds at once, with no read under or after the lock; the next look reads it.
-        first, taken = (drive_use.PROCESS_PENDING, (0, [1])) if fact == "own_ledger" else (later, (1, [1]))
+        # The family's own ledger moving, or a launch of the family that the carriers now name, holds at once: whether it
+        # still runs is the next look's to read. What they cannot say, or say of a known launch, is read again off the lock.
+        named = ("own_ledger", "shared_ledger", "ownership_set", "pending_copy", "exit_unconfirmed", "pid_reused")
+        first, taken = (drive_use.PROCESS_PENDING, (0, [1])) if fact in named else (later, (1, [1]))
 
     assert _through(door, data, kind, guard)[1] == {"task_id": TASK, "reason": first} and drive.is_dir()
     assert (len(reads), guard.entries) == taken
@@ -583,9 +592,9 @@ def test_a_family_fact_among_launches_elsewhere_keeps_the_drive_until_it_is_reso
 @pytest.mark.parametrize("kind", ["headless", "task_drives"])
 def test_carriers_that_never_answer_keep_the_drive_after_a_bound_and_say_so(tmp_path, monkeypatch, kind, door, overtaken):
     """Launches that overtake every read of the carriers a move takes, or carriers that at every last check cannot
-    say whose launch moved them (a copy torn just then), are not waited out: the drive stays after ``MOVE_PROOFS``
-    proofs of ``LAUNCH_READS`` reads at most, its row says that only installation-wide carriers moved, and the first
-    quiet look moves it."""
+    say whose launch moved them (a copy torn just then), are not waited out: the drive stays after ``LAUNCH_READS``
+    reads or ``MOVE_PROOFS`` proofs, its row says that only installation-wide carriers moved, and the first quiet
+    look moves it."""
     data, drive = _finished_family(tmp_path, kind)
     _process_table(monkeypatch)
     elsewhere = _Elsewhere(data, "ledger")
@@ -593,7 +602,7 @@ def test_carriers_that_never_answer_keep_the_drive_after_a_bound_and_say_so(tmp_
         real_probe = drive_use.DriveUse.for_move
         monkeypatch.setattr(drive_use.DriveUse, "for_move", lambda self: (elsewhere(), real_probe(self))[1])
         reads, guard = _move_reads(monkeypatch, elsewhere), _queue_guard()
-        bound = (drive_use.LAUNCH_READS * drive_use.MOVE_PROOFS, 0)  # the queue lock is not taken for a proof already overtaken
+        bound = (drive_use.LAUNCH_READS, 0)  # the queue lock is not taken for a proof already overtaken
     else:
         torn = owned_shutdown.installation_root(data) / "state" / owned_shutdown.PENDING_DIRNAME / f"launch-{'0' * 32}.torn.json"
         torn.parent.mkdir(parents=True, exist_ok=True)
@@ -612,6 +621,57 @@ def test_carriers_that_never_answer_keep_the_drive_after_a_bound_and_say_so(tmp_
     if overtaken == "every_last_check":
         torn.unlink()
     assert "path" in _through(door, data, kind)[1] and not drive.exists()
+
+
+@pytest.mark.parametrize(("fact", "takings"), [
+    ("another work's copy is torn", [1]),  # its launch stands in the set under that work's name: it says nothing of this one
+    ("a launch lands as the carriers are read", [1, 2]),  # that read could have missed one of the family: proven again
+])
+def test_what_the_last_check_finds_beside_a_launch_elsewhere(tmp_path, monkeypatch, fact, takings):
+    data, drive = _finished_family(tmp_path, "task_drives")
+    _process_table(monkeypatch)
+    elsewhere, real = _Elsewhere(data, "ownership_set"), launch_custody.read_custody
+    elsewhere()
+
+    def read(*args, **kwargs):
+        custody = real(*args, **kwargs)
+        if fact.startswith("a launch lands") and queue._queue_lock._is_owned() and len(elsewhere.pids) == 2:
+            elsewhere()
+        return custody
+
+    monkeypatch.setattr(launch_custody, "read_custody", read)
+
+    def beside(entry):
+        if entry == 1:
+            elsewhere()
+            if fact.startswith("another work's"):
+                torn = owned_shutdown.installation_root(data) / "state" / owned_shutdown.PENDING_DIRNAME / f"pid-{elsewhere.pids[0]}.torn.json"
+                torn.parent.mkdir(parents=True, exist_ok=True)
+                torn.write_text("{", encoding="utf-8")
+
+    guard = _queue_guard(beside)
+    assert _settle(data, drive, guard=guard)["status"] == "removed" and guard.entries == takings
+
+
+def test_a_late_write_in_the_drives_own_store_is_not_proven_away(tmp_path, monkeypatch):
+    """A move publishes what the drive's store said before its first proof. A copy recorded elsewhere costs a fresh
+    proof; a child row written meanwhile must not become that proof's own reading, or its words would go unsaved."""
+    data, drive = _finished_family(tmp_path, "task_drives")
+    write_task_result(drive, TASK, "completed", result="Early.")
+    write_task_result(data, TASK, "completed", result="Early.")
+    _process_table(monkeypatch)
+    _copy_recorded_elsewhere(data)
+    guard, real_probe, proofs = _queue_guard(lambda _entry: _copy_recorded_elsewhere(data)), drive_use.DriveUse.for_move, []
+
+    def for_move(self):
+        proofs.append(len(proofs) + 1)
+        if proofs == [1, 2]:
+            write_task_result(drive, TASK, "completed", result="Late.")
+        return real_probe(self)
+
+    monkeypatch.setattr(drive_use.DriveUse, "for_move", for_move)
+    assert _settle(data, drive, guard=guard)["reason"] == drive_use.PROCESS_PENDING and drive.is_dir()
+    assert guard.entries == [1] and load_task_result(drive, TASK)["result"] == "Late."
 
 
 @pytest.mark.parametrize("pauses", [True, False])
@@ -676,10 +736,10 @@ def test_a_moves_own_read_never_answers_for_the_next_drives_family(tmp_path, mon
     assert headless.prune_task_drives(data, retention_days=0, live=not_live)["pruned"][0]["task_id"] == "zeta"
 
 
-def test_two_works_in_one_drive_read_across_a_launch_elsewhere_are_proven_again_together(tmp_path, monkeypatch):
+def test_two_works_in_one_drive_read_across_a_launch_elsewhere_keep_it_and_say_so(tmp_path, monkeypatch):
     """A drive whose occupants belong to two unrelated works is proven work by work. A launch elsewhere between
-    their two reads of the carriers leaves no one read under the whole proof: both are proven again, and one more
-    such launch each time keeps the drive, told as a move that only installation-wide carriers overtook."""
+    their two reads of the carriers leaves no one read under the whole proof: the drive stays, told as a move that
+    only installation-wide carriers overtook, and the next quiet look moves it."""
     data, drive = _finished_family(tmp_path, "task_drives")
     write_task_result(data, "guest", "completed")
     artifacts.task_artifact_dir_path(drive, "guest").mkdir(parents=True)  # another work's task kept files here
@@ -691,7 +751,7 @@ def test_two_works_in_one_drive_read_across_a_launch_elsewhere_are_proven_again_
         use = real_family(self, logical)
         if self.moving:
             proven.append(logical)
-            if len(proven) % 2:
+            if len(proven) == 1:
                 elsewhere()
         return use
 
@@ -701,11 +761,9 @@ def test_two_works_in_one_drive_read_across_a_launch_elsewhere_are_proven_again_
     outcome = _settle(data, drive)
 
     assert (outcome["reason"], outcome["detail"]) == (drive_use.PROCESS_PENDING, drive_use.SHARED_MOVED) and drive.is_dir()
-    assert proven == ["guest", "lead"] * drive_use.MOVE_PROOFS
-    assert reads == [_FAMILY, *[["guest"], _FAMILY] * (drive_use.MOVE_PROOFS - 1)], "only the first work rested on the pass's read"
-    real_probe = drive_use.DriveUse.for_move
-    monkeypatch.setattr(drive_use.DriveUse, "for_move", lambda self: (setattr(elsewhere, "paused", len(proven) > 6), real_probe(self))[1])
-    assert _settle(data, drive)["status"] == "removed", "the second proof met no launch between its two reads"
+    assert (proven, reads) == (["guest", "lead"], [_FAMILY]), "the first work rested on the pass's read, the second read again"
+    elsewhere.paused = True
+    assert _settle(data, drive)["status"] == "removed"
 
 
 @pytest.mark.parametrize("event", [
@@ -850,7 +908,7 @@ def test_a_family_launch_the_pass_did_not_name_keeps_the_drive_until_its_files_a
 
     assert _through(door, data, kind, guard)[1] == {"task_id": TASK, "reason": drive_use.PROCESS_PENDING}
     assert drive.is_dir() and notes.read_text(encoding="utf-8") == "after"
-    assert (reads, guard.entries) == ([_FAMILY], [1]), "the family's own read names the launch: no second barrier"
+    assert (reads, guard.entries) == ([], [1]), "the last check itself names the launch: no second proof, which it may be gone by"
     assert "path" in _through(door, data, kind)[1] and not drive.exists()
     saved = {path.read_text(encoding="utf-8") for path in _canonical(data, "notes.txt").parent.glob("notes*")}
     assert saved == {"before", "after"}, "the last bytes are in canonical custody, not only in the trash"

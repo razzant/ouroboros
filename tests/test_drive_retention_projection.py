@@ -272,6 +272,26 @@ def test_a_lap_goes_family_by_family_resumes_inside_one_and_wraps(tmp_path, monk
     assert turn("lead/e") == ("g", "lead/g"), "one attempt at least, or a slow selection would never let it move on"
 
 
+def test_a_pass_stopped_in_its_first_layout_records_the_place_it_reached(tmp_path, monkeypatch):
+    """A Restart stops the pass between two drives. The layout it was at has moved drives and its cursor; losing both
+    because the other layout was not begun sent the next process back to the start of a long family."""
+    from ouroboros import maintenance_jobs, server_maintenance
+
+    root, stopping = tmp_path / "data", []
+    _families(root, {"lead": ["a", "c"]})
+    real = headless.prune_task_drives
+    monkeypatch.setattr(server_maintenance, "DATA_DIR", root)
+    monkeypatch.setattr(server_maintenance, "_stop_requested", lambda _event: bool(stopping))
+    monkeypatch.setattr(headless, "prune_headless_task_drives", lambda *_a, **_k: (stopping.append(True), {
+        "cursor": "lead/helper", "pruned": [{"task_id": "helper"}], "skipped": [], "errors": [], "arrivals": []})[1])
+    monkeypatch.setattr(headless, "prune_task_drives", lambda *args, **kwargs: real(*args, **kwargs))
+
+    server_maintenance._run_drive_custody_pass()
+
+    assert maintenance_jobs.job(root, "drive_settlement")["cursor"]["headless"] == "lead/helper"
+    assert (root / "task_drives" / "a").is_dir(), "the layout it had not begun is left as it was"
+
+
 def test_a_pass_reads_a_family_once_for_all_its_drives(tmp_path, monkeypatch):
     """In name order a pass of three interleaved drives read both trees, and with hundreds of works nearly every drive
     cost a tree of its own. A move still proves its family itself."""

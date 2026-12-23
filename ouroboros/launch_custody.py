@@ -45,18 +45,13 @@ def read_custody(drive_root: Any, *, strict: bool = True, every_drive: bool = Fa
     the copy names beside it comes with it (``process_custody._launch_target``). Rows are as stored, so a sweep's
     survivors still match its ledger. Without ``every_drive`` a launch of another drive stays out: a sweep compacts
     only this drive's ledger. What cannot be read makes its launch ``unknown``; what no row can attribute (a damaged
-    copy of a launch nothing else names, an unreadable set) makes the selection ``blind`` for every owner.
-    ``watch`` sees the exact carriers before each read (shared or a launch's own ledger). ``owners`` leaves another
-    work's launch at what its ownership copy says, its own drive unread, unless a damaged copy needs every row to be
-    told whose it is."""
-    from ouroboros.owned_shutdown import (
-        PENDING_DIRNAME, _ledgered_launch, installation_root, owned_processes_path, owned_records,
-    )
+    copy of a launch nothing else names, an unreadable set) makes the selection ``blind`` for every owner. ``watch`` sees
+    each carrier (shared, or a launch's own ledger) before its read; ``owners`` takes other works' launches as their copies say."""
+    from ouroboros.owned_shutdown import PENDING_DIRNAME, _ledgered_launch, installation_root, owned_processes_path, owned_records
 
     here = pathlib.Path(drive_root).resolve(strict=False)
     if watch is not None:
-        install = installation_root(here)
-        owner_set = owned_processes_path(install)
+        owner_set = owned_processes_path(installation_root(here))
         watch(pc.ledger_path(here), owner_set, owner_set.with_name(PENDING_DIRNAME), shared=True)
     readable, stored, previous = pc._read_ledger_records(pathlib.Path(drive_root), strict=strict)
     rows = list(stored)
@@ -81,11 +76,8 @@ def read_custody(drive_root: Any, *, strict: bool = True, every_drive: bool = Fa
         key = pc.custody_key(copy)
         local = key in ledgers[here][1]
         owner = str(copy.get("owner_task") or record.get("owner_task") or record.get("task_id") or "")
-        if owners is not None and not (local or damaged) and owner and owner not in owners:
-            rows.append(copy)
-            copies[id(copy)] = pc._copy_names(copy)
-            continue
-        home = here if local else pathlib.Path(record.get("drive_root") or here).resolve(strict=False)
+        others = every_drive and owners is not None and owner and owner not in owners  # its copy tells whose a damaged one is
+        home = here if local or others else pathlib.Path(record.get("drive_root") or here).resolve(strict=False)
         if home != here and not every_drive:
             continue
         if home not in ledgers:

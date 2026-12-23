@@ -256,8 +256,8 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
     """The prune both layouts share: cheap per-name facts select possible work;
     fresh strict canonical status/date and existing checks still decide eligibility.
     Settlement through ``task_custody.settle_child_drive`` runs family by family (``_walk_place``) after ``after``
-    (wrapping), at most ``budget`` attempts or ``DRIVE_PASS_SEC`` per call; ``cursor`` is the place of the last drive that walk attempted and
-    never moves back;
+    (wrapping), at most ``budget`` attempts and ``DRIVE_PASS_SEC`` per call; ``cursor`` is the place of the last drive
+    that walk attempted and never moves back;
     ``deferred`` the unreached rest (no verdict is read and no row decoded for it). A pass's adoption allowance
     (``_ADOPT_PER_PASS_LIMIT`` adoptions, none later than the gate's clock allows after the first one begun:
     ``workspace_residual.try_adopt_unadopted_drive``) can be spent before a drive's turn. A drive retained with
