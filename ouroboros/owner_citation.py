@@ -8,9 +8,7 @@ it, where and when; what it covers is the judgment of the citing mind and of Saf
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import json
-from operator import itemgetter
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.store import StoreError
@@ -18,8 +16,6 @@ from ouroboros.store import StoreError
 OWNER_EVIDENCE = "owner_evidence"  # ``call_tool``'s own key, beside the target's arguments
 SHOWN = "shown_owner_row"  # a source of Safety's bundle outside ``owner_words.OWNER_SOURCES``: it answers no card
 _SHOWN_CHARS = 64 * 1024  # what the shown rows may take of one check's request
-_UNWORDED = ("there are no words there, or the connector does not give them to this person alone (a file or a voice note, a "
-             "forward, a change by another account or one it could not attribute, imported history)")
 
 
 def _mapping(value: Any) -> Mapping[str, Any]:
@@ -43,56 +39,46 @@ def _accounts(ctx: Any) -> Mapping[str, Any]:
     return owner_place_accounts(canonical_data_root(ctx))
 
 
-def _opened(ctx: Any, address: str, accounts: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]], str, List[Tuple[Any, bool, bool]]]:
-    """``(row, "", later)`` for the words my human wrote or pressed at ``address``, as they stand; else ``(None, why, [])``.
-    Read now, every time: this focus's own right to that exact ``memory_read``, the row, whose it is
-    (``quotable_owner_row``: a place row by the account its place confirms now, never a program's, a forward or a secret's
-    outcome) and what the chat stored of its message since (``thread_since``). Speech heard in a call is a recognition, not
-    their written word. ``later``: their messages written or changed in that thread after this one was sent, oldest first,
-    each as ``(Told, whether it was sent before, whether the words standing there are recorded as theirs)``."""
+def _opened(ctx: Any, address: str, accounts: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
+    """``(row, "")`` for the words my human wrote or pressed at ``address``, as they stand; else ``(None, why)``. Read now,
+    every time: this focus's own right to that exact ``memory_read``, the row, whose it is (``quotable_owner_row``: a place
+    row by the account its place confirms now, never a program's, a forward or a secret's outcome) and what the chat stored
+    of that message since (``message_now``). Speech heard in a call is a recognition, not their written word."""
     from ouroboros.chat_chain import format_address, parse_address, resolve_row, row_address
     from ouroboros.held_notes import tool_restriction
     from ouroboros.owner_relay import owner_text, quotable_owner_row
-    from ouroboros.place_arrivals import thread_since
-    from ouroboros.places import owner_confirmed_row, row_place_id
+    from ouroboros.place_arrivals import message_now
+    from ouroboros.places import owner_confirmed_row
     from ouroboros.presence_message_facts import sent_by_program
     from ouroboros.tool_access import canonical_data_root
-
-    def theirs(row: Mapping[str, Any]) -> bool:
-        return (row.get("source") != "live_call" and not sent_by_program(row)
-                and quotable_owner_row(row, root, accounts=accounts))
-
-    def from_them(row: Mapping[str, Any]) -> bool:  # with words of theirs or without
-        return owner_confirmed_row(row, accounts) and not sent_by_program(row)
-
-    def by_them(said: Any) -> bool:  # the original tells whose a message is, also when a later edit forgets to say so
-        return from_them({**(said.original or said.now), "historical_import": None})
 
     address, root = str(address or "").strip(), canonical_data_root(ctx)
     try:
         room = str(parse_address(address)["chat_id"])
     except ValueError as exc:
-        return None, f"{exc}, as memory_read shows it", []
+        return None, f"{exc}, as memory_read shows it"
     read = {"room_id": room, "rows": True, "from": address, "to": address}
     if tool_restriction(ctx, "memory_read", read) != (read, ""):
-        return None, "this work may not read that row with memory_read", []
+        return None, "this work may not read that row with memory_read"
     try:
         row, found = resolve_row(root, address)
-        mine, others = thread_since(root, row, found["seq"], [
-            account.platform_actor_id for account in accounts.get(row_place_id(row), ())]) if row else (None, [])
+        told = message_now(root, row, found["seq"]) if row else None
     except (StoreError, OSError) as exc:
-        return None, f"that room's history cannot be read now ({type(exc).__name__}); try again", []
+        return None, f"that room's history cannot be read now ({type(exc).__name__}); try again"
     if row is None:
-        return None, f"no stored row has that address ({found['status']})", []
-    if not theirs(row) or mine and not by_them(mine):
+        return None, f"no stored row has that address ({found['status']})"
+    now, words, original = told or (row, str(row.get("text") or "").strip(), None)
+    # The original tells whose a message is, also when a later edit forgets to say so.
+    author = {**(original or now), "historical_import": None}
+    if (row.get("source") == "live_call" or not quotable_owner_row(row, root, accounts=accounts) or sent_by_program(row)
+            or told and (sent_by_program(author) or not owner_confirmed_row(author, accounts))):
         return None, ("that row is not my human's own message or answer (another author's, a program's, a forward, "
-                      "speech heard in a call, or an account its place does not confirm as theirs)"), []
-    if mine and mine.words != str(row.get("text") or "").strip():
-        return None, f"that message was changed or deleted later, by {format_address(row_address(mine.now))}", []
+                      "speech heard in a call, or an account its place does not confirm as theirs)")
+    if words != str(row.get("text") or "").strip():
+        return None, f"that message was changed or deleted later, by {format_address(row_address(now))}"
     if not owner_text(row).strip():
-        return None, "that message holds no words of theirs, only a file", []
-    return row, "", [(said, said.sent < mine.sent, by_them(said) and theirs(said.now) and bool(owner_text(said.now).strip()))
-                     for said in others if by_them(said) or from_them(said.now)]
+        return None, "that message holds no words of theirs, only a file"
+    return row, ""
 
 
 def row_at(ctx: Any, address: str) -> Tuple[Optional[Dict[str, Any]], str]:
@@ -100,7 +86,7 @@ def row_at(ctx: Any, address: str) -> Tuple[Optional[Dict[str, Any]], str]:
     their account is none: Safety may be shown it and told so, an order has nobody to weigh that."""
     from ouroboros.presence_message_facts import posted_via_app
 
-    row, refusal, _later = _opened(ctx, address, _accounts(ctx))
+    row, refusal = _opened(ctx, address, _accounts(ctx))
     if row is not None and posted_via_app(row):
         return None, ("an app posted that message for their account, and nothing stored proves that they wrote it; "
                       "call_tool's owner_evidence can still show it to Safety")
@@ -116,7 +102,7 @@ def evidence_refusal(ctx: Any, address: Any) -> Any:
     if address in (None, ""):
         return None
     named, accounts = str(address).strip(), _accounts(ctx)
-    row, refusal, _later = _opened(ctx, named, accounts)
+    row, refusal = _opened(ctx, named, accounts)
     if row and _shown_view(ctx, named, row, accounts)[1] > _SHOWN_CHARS:
         row, refusal = None, "that message is too long for a check to read beside the call; point at a shorter one"
     if row is None:
@@ -273,9 +259,8 @@ def note_text(ctx: Any, basis: Mapping[str, Any]) -> str:
     return f"[Said in {where or 'a message that reached this work'}; filed here by Ouroboros]\n{said}{about}"
 
 
-def _shown_view(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any, beside: str = "") -> Tuple[Dict[str, Any], int]:
-    """One shown row as Safety reads it, and what it takes of the request. ``beside``: for what they wrote after a shown
-    message, where and when that was."""
+def _shown_view(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any) -> Tuple[Dict[str, Any], int]:
+    """One shown row as Safety reads it, and what it takes of the request."""
     from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, OWNER_PRESS
     from ouroboros.presence_message_facts import posted_via_app
 
@@ -283,66 +268,44 @@ def _shown_view(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any, b
     said = {OWNER_PRESS: "their press of an offered option on the card in reply_to, with no words of their own (the label "
                          "belongs to the card)", "owner_quiz_answer": "their answer to the card in reply_to; the card is not "
                          "their wording", "place_owner": "a message from their confirmed account"}.get(item["source"], "their message")
-    around = ("Their account sent it; no stored fact proves that they typed it, and not a program or someone else on that "
-              "account. What they wrote or changed in that thread after it was sent is included, as last recorded here; later "
-              "words elsewhere were not searched."
-              if item["source"] == "place_owner" else "Later words of theirs in that room were not searched.")
+    unproven = ("Their account sent it; no stored fact proves that they typed it, and not a program or someone else on that "
+                "account. " if item["source"] == "place_owner" else "")
     view = {"source": SHOWN, "said_as": item["source"],
             "author": f"the owner, shown by this work: {said}{', posted by an app for it' * posted_via_app(row)}, "
-                      + (beside or f"said in {_said_in(ctx, address)}"),
-            **({} if beside else {"host_note": "Not addressed to this work or call: judge from the words, their time and room "
-                                               f"whether they cover this act. {around}"}),
+                      f"said in {_said_in(ctx, address)}",
+            "host_note": "Not addressed to this work or call: judge from the words, their time and room whether they cover "
+                         f"this act. {unproven}Later words of theirs in that room were not searched.",
             **({"edited_at": message["edited_at"]} if message.get("edited_at") else {}),
             **{key: item[key] for key in ("content", "msg_id", "ts", ANSWER_ACCEPTED_AT, "reply_to", "row_sha256") if item.get(key)}}
     return view, len(json.dumps(view, ensure_ascii=False, default=str))
 
 
 def shown_rows(ctx: Any, arguments: Any = None) -> List[Dict[str, Any]]:
-    """My human's rows this work showed Safety, each opened again now, in the order they were said: every address its
-    ``call_tool`` calls gave as ``owner_evidence`` (``evidence_refusal`` proved and kept it), the one the checked call's own
-    ``owner_words`` names, and beside a place message what they wrote or changed in its thread after it was sent. Nothing
-    else is searched for: no prose, no tool result, no other work. So one showing serves this work's later checks, and an
-    edit, a deletion, a clarification or a withdrawn account counts at the next one. A message this work itself received
-    stands among its own rows, never twice. They take at most ``_SHOWN_CHARS`` of a check together: the newest showings
-    first, then their newest later words, whichever thread; the rest, a row that no longer opens and a later message whose
-    words are not theirs to show are named without words."""
-    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT
-    from ouroboros.chat_chain import format_address, row_address
+    """My human's rows this work showed Safety, each opened again now, in the order they were shown: every address its
+    ``call_tool`` calls gave as ``owner_evidence`` (``evidence_refusal`` proved and kept it), then the one the checked call's
+    own ``owner_words`` names. Nothing is searched for: no prose, no tool result, no other work, no later message of theirs,
+    and each row says so. So one showing serves this work's later checks, and an edit or a deletion of that message or a
+    withdrawn account counts at the next one. A message this work itself received stands among its own rows, never twice.
+    They take at most ``_SHOWN_CHARS`` of a check together, the newest showings first; the rest, and a row that no longer
+    opens, are named without their words."""
     from ouroboros.owner_words import _chat_ref, safety_owner_ids
-    from ouroboros.presence_history import instant
 
     named = [*(getattr(ctx, "_owner_evidence", None) or ()), _mapping(arguments).get("owner_words")]
     if not (named := list(dict.fromkeys(value.strip() for value in reversed(named) if is_address(value)))):
         return []
-    accounts, rows, left, unread = _accounts(ctx), [], [], {}
+    accounts, shown, left, room, held = _accounts(ctx), [], [], _SHOWN_CHARS, set().union(*safety_owner_ids(ctx))
     for address in named:  # the newest showing first
-        row, refusal, later = _opened(ctx, address, accounts)
+        row, refusal = _opened(ctx, address, accounts)
         if row is None:
             left.append(f"{address} does not open now: {refusal}")
             continue
-        rows.append(((1,), address, row, "", address))
-        for said, before, worded in later:
-            at = format_address(row_address(said.now))
-            if worded:
-                rows.append(((0, said.written), at, said.now, f"an earlier one in the thread of {address}, changed since" if before
-                             else f"in the thread of {address}, after it was sent", address))
-            else:
-                unread.setdefault((address, _UNWORDED), []).append(at)
-    shown, room, held = [], _SHOWN_CHARS, set().union(*safety_owner_ids(ctx))
-    for _, address, row, beside, showing in sorted(rows, key=itemgetter(0), reverse=True):
-        view, size = _shown_view(ctx, address, row, accounts, beside)
-        names = {f"row-sha256:{view['row_sha256']}", *([_chat_ref(row)] if row.get("client_message_id") else [])}
-        if names & held:
+        view, size = _shown_view(ctx, address, row, accounts)
+        if held & {f"row-sha256:{view['row_sha256']}", *([_chat_ref(row)] if row.get("client_message_id") else [])}:
             continue
-        if size > room and beside:
-            unread.setdefault((showing, "no room is left here for their words"), []).insert(0, address)
-        elif size > room:
+        if size > room:
             left.append(f"{address} is not repeated: newer showings take the room for it")
-        else:
-            held, room = held | names, room - size
-            said = next(filter(None, (instant(view.get(key)) for key in ("edited_at", "ts", ANSWER_ACCEPTED_AT))), None)
-            shown.append((said or datetime.min.replace(tzinfo=timezone.utc), bool(beside), -len(shown), view))
-    left += [f"{len(rows)} written or changed in the thread of {address} after it was sent, the last at {rows[-1]}: {why}"
-             for (address, why), rows in unread.items()]
+            continue
+        room -= size
+        shown.insert(0, view)
     return [*([{"source": SHOWN, "author": "host observation about rows this work showed; not owner words",
-                "content": "; ".join(left)}] if left else []), *(view for *_, view in sorted(shown, key=lambda item: item[:3]))]
+                "content": "; ".join(reversed(left))}] if left else []), *shown]
