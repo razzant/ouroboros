@@ -489,6 +489,41 @@ def test_a_storyless_view_addresses_its_rooms_one_conversation_telling_and_keeps
     assert "Across two conversations." in short and "word 4" in short and WIDE_REST.strip() not in short
 
 
+def test_a_record_of_one_sentence_has_no_first_sentence_form_and_stays_read(tmp_path):
+    """Its lead would print every word of mine and drop only the lines under them, so a view that shows all I wrote
+    would say it is unread. An account and a telling across conversations then stand whole on every window; a telling
+    within one conversation goes straight to its address."""
+    import dataclasses
+
+    from ouroboros import memory_floor as mf, memory_forms, memory_reading as reading
+    from tests.test_memory_reading_follows_delivery import _ctx
+    from tests.test_memory_view_day0 import _role
+
+    rooms, _rows = _install(tmp_path)
+    alpha, store = rooms["alpha"], ChronicleStore(tmp_path)
+    m, a = [say(tmp_path, 30 + n, f"word {n}") for n in range(2)], say(tmp_path, 40, "alpha word", room=alpha)
+    ctx = ctx_for(tmp_path, "one00001")
+    read_rows(ctx, 1, m[0], m[1])
+    read_rows(ctx, alpha, a, a, "ra")
+    inside = tell(ctx, text="One conversation, in one sentence.", over=[span(m[0], m[0])])["node_id"]
+    wide = tell(ctx, text="Two conversations, in one sentence.", over=[span(m[1], m[1]), span(a, a, alpha)])["node_id"]
+    account = store.publish_account(room_id="1", text="An account, in one sentence.", sources=[inside], author=shared.MIND).record["id"]
+    assert store.select_account(account, replaces=[], reason="told", author=shared.MIND).ok
+    snapshot, whole, _room = story_of(tmp_path)
+    table = mf._elements(snapshot)
+    assert {(step, ident) for step, ident in table.listed if ident in (inside, wide, account)} == {("F5", inside)}
+    level = table.level(memory_forms.normalized(set(table.listed)))
+    text, shown = mv.render_story(snapshot, level), _ctx(snapshot, level.addressed)
+    assert block(text, wide) == block(whole, wide) and "An account, in one sentence." in text and "One conversation," not in text
+    reading.note_view(shown)
+    assert {wide, account} <= set(reading.record_of(shown)["nodes"]) and inside not in reading.record_of(shown)["nodes"]
+    longer = dict(entry_of(snapshot, account), text="An account, in one sentence. And one more.")  # the other direction
+    assert ("F5l", account) in mf._elements(dataclasses.replace(snapshot, story=(longer,))).listed
+    # A storyless room page drops nothing of the telling that is whole in one sentence either.
+    nanny, _story, _page = story_of(tmp_path, {"id": "nan9", "type": "task", "chat_id": 1}, **_role("nanny"))
+    assert {ident for step, ident in mf._elements(nanny).listed if step == "F4"} & {inside, wide} == {inside}
+
+
 def test_a_helpers_undecided_telling_across_conversations_steps_down_as_a_page_until_i_accept_it(tmp_path):
     """"Never below its first sentence" is the mind's own choice, as a selected account is: a telling still a
     helper's draft, whatever its scope, takes a page's forms at a page's stages, its human quotes with it, in my
