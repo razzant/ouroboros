@@ -497,5 +497,8 @@ def test_a_finger_on_a_line_replies_and_opens_the_rows_menu(chromium_ui):
         page.locator('.chat-row-menu [data-row-action="select-text"]').tap()
         _settled(page)
         assert _lines(page) == [A, B, *LINES[3:]] and page.evaluate("() => String(getSelection())"), "words are selected where they show"
+        page.set_viewport_size({"width": 1024, "height": 768})  # a wide touch screen: one row, still a finger's target
+        _rest(page)
+        assert _line(page, A).bounding_box()["height"] >= 44
     finally:
         finger.close()
