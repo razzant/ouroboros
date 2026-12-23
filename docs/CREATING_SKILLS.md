@@ -2635,7 +2635,8 @@ newer image of it replaces older pixels in what is sent.
 
 ### Async tool handlers
 
-Tool handlers may be plain functions or `async def`. A coroutine runs on a helper thread's own loop or in the
+Tool handlers may be plain functions or `async def`. A handler answers with text, or with data the host writes as
+JSON: a returned `{"ok": False, …}` is the same failure as its JSON text. A coroutine runs on a helper thread's own loop or in the
 per-call child's loop. Returning or raising closes the handler's Stop reader before loop cleanup. Its report is
 distinct from runner shutdown. If a child exits or times out before handing over its result, neither its report nor its refusal is confirmed.
 Do not rely on loop-local state captured at registration. Supervised tasks and async event subscribers share
