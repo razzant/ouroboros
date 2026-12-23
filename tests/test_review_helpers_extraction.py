@@ -32,10 +32,7 @@ REPO = pathlib.Path(__file__).parents[1]
 _LEAVES = (review_prompt_text, review_file_pack, review_checklist)
 
 _MOVED_OWNERS = {
-    "CRITICAL_FINDING_CALIBRATION": review_prompt_text,
     "REVIEW_PREAMBLE": review_prompt_text,
-    "REVIEW_THOROUGHNESS_BLOCK": review_prompt_text,
-    "REVIEW_SEVERITY_THRESHOLDS": review_prompt_text,
     "REPO_ANTI_PATTERN_LOCK_GUARD": review_prompt_text,
     "REPO_ANTI_PATTERN_LOCK_GUARD_CORE": review_prompt_text,
     "anti_pattern_lock_guard": review_prompt_text,
