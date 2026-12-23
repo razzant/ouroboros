@@ -1347,8 +1347,9 @@ export function createChatDecision({
             checking.delete(card);
             const status = res ? res.status : 0;
             if (status === 503 && body?.error === 'dispatch_unconfirmed' && body.state === 'unconfirmed') {
-                // The saved steer may already have reached its reader. A live receipt can beat this response.
-                if (current()) renderRoutingDecision(bubble, { status: 'unconfirmed', action: 'steer_task' });
+                // The saved choice is queued, or may already have reached its reader. A live receipt can beat this response.
+                if (current()) renderRoutingDecision(bubble, { action: 'route_decision',
+                    status: body.reason === 'confirmation_timeout' ? 'dispatch_pending' : 'unconfirmed' });
                 return;
             }
             if (status === 409 && body && body.state) {
