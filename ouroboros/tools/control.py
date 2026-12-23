@@ -601,18 +601,17 @@ def get_tools() -> List[ToolEntry]:
             "name": "set_next_wakeup", "description": (
                 "Choose the next consciousness wake-up, minutes or weeks away: seconds from a wake-up's end "
                 "and/or at, a named time; the earlier wins, within the owner's OUROBOROS_BG_WAKEUP_MIN "
-                "and, if set, MAX. A wake-up calling this sets its own next; one already pending keeps its time; with "
-                "consciousness off it is stored. A failed wake-up doubles the interval (up to 4 h), a skipped one retries "
-                "after MIN (an exhausted allowance waits for its reset or a changed daily limit), and none starts "
-                "sooner than MIN after the last wake-up, boot or skip. Events never bring a wake-up forward."),
+                "and, if set, MAX. A wake-up calling this sets its own next; a pending one comes nearer (seconds from now), never "
+                "later; with consciousness off it is stored. A failed wake-up doubles the interval (up to 4 h), a skipped one "
+                "retries after MIN (a spent allowance waits for its reset or a changed daily limit), and none starts "
+                "sooner than MIN after the last wake-up, boot or skip. Events move none."),
             "parameters": {"type": "object", "properties": {
                 "seconds": {"type": "integer", "description": "Seconds from the end of a wake-up to the next one (the interval)"},
                 "at": {"type": "string", "description": (
                     "A named time: ISO 8601 with an explicit UTC offset or Z, e.g. 2026-11-21T09:00:00+03:00; a time "
-                    "without an offset, or not in the future, is refused, and so is one at or before a wake-up already "
-                    "appointed (that one keeps its time). It stands until a wake-up appointed after it was stored ends "
-                    "at or after it, so a time beyond MAX is reached through intermediate wake-ups and one a wake-up "
-                    "outlives adds none; seconds leaves it standing, a later at replaces it.")},
+                    "without an offset, or not in the future, is refused. It stands until a wake-up appointed after it was "
+                    "stored ends at or after it, so a time beyond MAX is reached through intermediate wake-ups and one a "
+                    "wake-up outlives adds none; seconds leaves it standing, a later at replaces it.")},
             }, "required": []},
         }, _set_next_wakeup),
         _switch_model_entry(),

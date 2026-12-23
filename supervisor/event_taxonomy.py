@@ -223,6 +223,8 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
         "supervisor.task_model_wait", "ouroboros/model_wait.py", idle_input=True),
     "task_metrics": _handled(
         "supervisor.events_worker_reports", "ouroboros/agent_task_pipeline.py"),
+    "consciousness_wake_sooner": _handled(
+        "supervisor.events_runtime_controls", "ouroboros/tools/control_runtime.py"),
     "toggle_consciousness": _handled(
         "supervisor.events_runtime_controls", "ouroboros/tools/control_runtime.py"),
     "toggle_evolution": _handled(
