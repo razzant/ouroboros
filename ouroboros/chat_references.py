@@ -557,7 +557,7 @@ def _outgoing_reply_work(root, row: dict) -> str | None:
     kind = row.get("type") or row.get("system_type") or ""
     task_id = str(row.get("task_id") or "")
     if (private_main_row(row) or row_provenance(row) == "place"
-            or kind in ORIGIN_ADDRESSED_NOTICE_TYPES - {"relay_reply"}):
+            or kind in (ORIGIN_ADDRESSED_NOTICE_TYPES | {"model_capability_notice"}) - {"relay_reply"}):  # its work is where a page draws it
         return None
     if linked := row.get("about_work_task_id"):
         return linked

@@ -590,7 +590,7 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
     call's place facts come from the descriptor being dispatched (``ext_tool``), never a later publication."""
     from ouroboros.place_guard import place_evidence, safety_place_facts
     from ouroboros.consciousness_observation_views import mask_wake_opening_questions
-    from ouroboros.tool_effects import mcp_sends_as
+    from ouroboros.tool_effects import mcp_sends_as, tool_says
     from ouroboros import presence_message_facts, safety_evidence
 
     owners = OwnerView(ctx, arguments) if ctx is not None else None  # my human's rows as this bundle reads them, one snapshot
@@ -644,7 +644,7 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
         "occasion": {"cause": occasion, "consciousness_cause": metadata.get("consciousness_cause"),
                      "origin_wake_task_id": metadata.get("origin_wake_task_id"), "focus": focus,
                      "sources": sources, "retained_host_sources": bool(owners and rows) or isinstance(getattr(owners, "_owner_directives", None), list), **link},
-        "subject": {"tool": tool_name, "physical_target": target, "place": place, **sends_as, **addressed,
+        "subject": {"tool": tool_name, **tool_says(ext_tool), "physical_target": target, "place": place, **sends_as, **addressed,
                     **({"browser_page": browser_page} if browser_page else {}),
                     **({"host_session_facts": host_session} if host_session else {}),
                     **({"returned_and_pending": {"note": _PENDING_NOTE, "status": pending}} if pending else {})},

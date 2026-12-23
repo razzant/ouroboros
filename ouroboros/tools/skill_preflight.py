@@ -603,6 +603,10 @@ def _widget_schema_findings(skill_dir: pathlib.Path, manifest: Optional[SkillMan
     return findings
 
 
+_SILENT_TOOLS = ("ok; the manifest has no tools: list, so these tools read as writes: the Safety Supervisor checks their "
+                 "calls and the Advises level refuses them. Give effect: read to each tool that changes no data.")
+
+
 def _plugin_permission_findings(skill_dir: pathlib.Path, manifest: Optional[SkillManifest]) -> List[Dict[str, Any]]:
     """Statically catch common PluginAPI calls whose manifest permission is missing."""
     if manifest is None or not manifest.is_extension():
@@ -660,7 +664,7 @@ def _plugin_permission_findings(skill_dir: pathlib.Path, manifest: Optional[Skil
     findings: List[Dict[str, Any]] = []
     for perm, (line, proven) in sorted(seen.items()):
         if perm in declared:
-            detail = "ok"
+            detail = "ok" if perm != "tool" or "tools" in manifest.raw_extra else _SILENT_TOOLS
         elif proven:
             detail = f"plugin calls PluginAPI surface requiring permission {perm!r}"
         else:

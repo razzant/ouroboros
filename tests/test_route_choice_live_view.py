@@ -20,6 +20,7 @@ import os
 import pytest
 
 from ouroboros import config, subagent_runtime
+from ouroboros.provider_models import PROVIDER_KINDS
 from tests.test_task_settings_snapshot import isolated_runtime, save_owner  # noqa: F401 -- the shared isolated, sealed root
 
 
@@ -548,6 +549,50 @@ def _live_openai_round(monkeypatch, before, failure=None, *, memory=None):
         owner.context_fit_plan, owner.active_context_mode = old, old.initial_mode
         live.messages = old.messages_for(old.initial_mode)
         yield live
+
+
+@pytest.mark.parametrize("kind", [*PROVIDER_KINDS, "openai@work", "openai-compatible@work", "claudexor", "local"])
+def test_a_plan_of_the_same_model_stays_current_on_every_provider(kind):
+    """The fit and the dispatch name one provider for a model id, so an unchanged route never refits each round."""
+    from types import SimpleNamespace
+
+    from ouroboros.context_fit import _context_route
+    from ouroboros.loop_routes import request_fit_current
+    from ouroboros.response_limits import dispatch_target
+
+    named = [{"kind": name, "name": "work", "api_key": "k", "base_url": "https://work.invalid/v1"}
+             for name in ("openai", "openai-compatible")]
+    save_owner(_document("old", OUROBOROS_CONNECTIONS=named))
+    local = kind == "local"
+    model = "vendor/m" if kind in ("openrouter", "local") else f"{kind}::{'codex=m' if kind == 'claudexor' else 'm'}"
+    route, _settings = _context_route({"model": model, "use_local_model": local})
+    assert local or dispatch_target(model)["provider"] == route["provider"] == kind.partition("@")[0]
+    plan = SimpleNamespace(model=route["model"], provider=route["provider"], start_reasoning_effort="high",
+                           route_api_surface=(route["_resolved_target"] or {}).get("api_surface", ""))
+    assert request_fit_current(plan, model, local, "high")
+    assert not request_fit_current(plan, model, not local, "high")
+    assert not request_fit_current(plan, "vendor/other", local, "high")
+
+
+def test_a_model_saved_between_the_prompt_and_the_first_round_refits_before_the_send(monkeypatch):
+    """The prompt was fitted for one Main; my human saved another before the loop read its route. The route the loop
+    holds never moves, so only the plan's own model tells that its view belongs to another window."""
+    from ouroboros.loop_model_call import _RoundModelCallContext, _call_round_model
+    from ouroboros.loop_routes import bind_round_route
+
+    with _live_openai_round(monkeypatch, "responses") as live:
+        saved = "openai@work::gpt-other"
+        live.owner.active_model = saved
+        model, local, effort, plan, mode = bind_round_route(live.registry, live.messages, (saved, False, live.effort),
+            live.old, live.old.initial_mode, "max", live.schemas, llm=live.client)
+        assert (model, local, effort) == (saved, False, live.effort) and plan.model == saved
+        result, _, _ = _call_round_model(_RoundModelCallContext(messages=live.messages, context_fit_plan=plan,
+            active_context_mode=mode, **{**live.common, "active_model": saved}))
+        assert result["content"] == "Done." and len(live.sent) == 1
+        assert live.sent[0][3]  # measured on its own route: an unmeasured one goes out as a helper's, with no reply reserve
+        again = bind_round_route(live.registry, live.messages, (saved, False, live.effort), plan, mode, "max",
+                                 live.schemas, llm=live.client)
+        assert again[3] is plan  # the refitted plan is current from now on
 
 
 @pytest.mark.parametrize("rail", ["ordinary", "forced"])

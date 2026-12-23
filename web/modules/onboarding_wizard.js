@@ -1,6 +1,7 @@
 // The served wizard shares the SPA's escaping, request, login and status owners.
 import { fetchJson } from './api_client.js';
 import { fmt, tx } from './i18n.js';
+import { startSurface } from './client_surface.js';
 import { localModelDiagnostic, localModelStatusWords } from './local_model_status.js';
 import {
     accessRowState, agentsStepHtml, mainSourceReason,
@@ -1499,7 +1500,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const attempt = completionAttemptId();
         const sent = completionPayload();
         const draft = JSON.stringify(sent);
-        const payload = { ...sent, ...agentsStep?.assignmentGuard, attempt_id: attempt };  // not in `sent`: a re-read is no owner edit
+        const payload = { ...sent, ...agentsStep?.assignmentGuard, attempt_id: attempt, client_surface: startSurface(state.languageChoice) };  // not in `sent`: a re-read is no owner edit
         try {
             await saveWizardPayload(payload);
             starterSkills.destroy();
