@@ -318,6 +318,7 @@ def test_mcp_listing_evidence_matches_published_contracts(client, monkeypatch, t
 
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     value = {"MCP_ENABLED": True, "MCP_SERVERS": [{"id": "demo", "enabled": True, "url": "https://example.test/mcp"}]}
+    config.SETTINGS_PATH.write_text(json.dumps(value), encoding="utf-8")
     monkeypatch.setattr(api, "load_settings", lambda: value)
     manager = mcp_client.MCPManager()
     monkeypatch.setattr(mcp_client, "_manager", manager)
@@ -347,6 +348,31 @@ def test_mcp_listing_evidence_matches_published_contracts(client, monkeypatch, t
         assert attempt["ok"] is (outcome != "failed")
         invalid = {**row, "latest_attempt": {**attempt, "partial": "not a boolean"}}
         assert validate_ingress(invalid, contract_typed_dict("McpServerStatus"))
+
+
+def test_mcp_status_token_matches_the_editor_with_one_saved_read(client, monkeypatch, tmp_path):
+    from ouroboros import config, mcp_client
+    from ouroboros.gateway import owner_settings
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(mcp_client, "_manager", mcp_client.MCPManager())
+    saved = {"MCP_ENABLED": True, "MCP_SERVERS": [{"id": "notes", "enabled": True, "url": "https://notes.example.test/mcp"}]}
+    config.SETTINGS_PATH.write_text(json.dumps(saved), encoding="utf-8")
+    editor = client.get("/api/settings").json()
+    original = owner_settings.settings_read_view
+    reads = []
+
+    def read(**options):
+        reads.append(options)
+        return original(**options)
+
+    monkeypatch.setattr(owner_settings, "settings_read_view", read)
+    response = client.get("/api/mcp/status")
+    assert assert_bound("GET /api/mcp/status", response) == "McpStatusResponse"
+    body = response.json()
+    assert reads == [{"strict": True}]
+    assert body["server_list_token"] == editor["_meta"]["tokens"]["MCP_SERVERS"]
+    assert [row["id"] for row in body["servers"]] == ["notes"]
 
 
 def test_the_remote_engine_routes_answer_their_published_shapes(client, host, monkeypatch):

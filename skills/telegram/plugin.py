@@ -1325,19 +1325,17 @@ def _make_links(api):
             if not chat_id:
                 return
             client = _telegram_client(api, event, chat_id)
-            title = str(event.get("title") or "").strip() or "Links"
-            # An address is a button; a place inside Ouroboros (a skill's sign-in) is a line saying where to finish it.
-            actions, places = telegram_places.link_rows(event.get("actions"))
-            if places:
+            head, actions, title, formatting = telegram_places.render_links(
+                event, _LOCALIZED_TEXTS[telegram_i18n.language()], getattr(client, "text_limit", 4096))
+            if head or actions:
                 _clear_silent_msg(api, chat_id)
-                await client.send_message(chat_id, telegram_places.finish_lines(
-                    places, _LOCALIZED_TEXTS[telegram_i18n.language()]), parse_mode="")  # a label is literal text
+            for part in head:
+                await client.send_message(chat_id, part, parse_mode="")  # a label is literal text
             if not actions:
                 return
-            _clear_silent_msg(api, chat_id)
             keyboard = [[{"text": label, "url": url}] for label, url in actions]
             try:
-                await client.send_message_with_inline_keyboard(chat_id, title, keyboard)
+                await client.send_message_with_inline_keyboard(chat_id, title, keyboard, **formatting)
             except TelegramRequestRejected as exc:
                 if not exc.plain_retry_safe:
                     raise

@@ -1285,6 +1285,7 @@ _MENU_TEXTS_EN = {
     "panic_unconfirmed": "Panic was not confirmed and will not be retried. Check Ouroboros on the host computer.",
     "finish_on_computer": "{label}: finish this on the computer running Ouroboros (Extensions › Skills › {skill}). "
                           "The sign-in returns to that computer, so a phone that cannot reach it cannot finish it.",
+    "open_mcp_server": "{label}: on the computer running Ouroboros, open Extensions › MCP servers › {server}.",
     "connected": "✅ Connected. What you write here goes to Ouroboros; /panic stops it completely.",
     "pairing_waits": "This bot waits for its owner's link from Ouroboros setup. Open that link (scan its QR code) "
                      "and press Start. Without the link, the owner can enter this chat's ID, {chat_id}, in Ouroboros: "

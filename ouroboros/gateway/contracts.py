@@ -402,8 +402,8 @@ class DocumentOutbound(_MediaOutbound):
 
 
 class LinkAction(TypedDict):
-    """One validated action in a structured links frame: an HTTP(S) ``url``, or a ``place`` inside Ouroboros
-    (``skill-sign-in/<skill>/<service>``: that skill's card, where the owner signs in; ``ouroboros/link_actions.py``)."""
+    """One validated action in a structured links frame (``link_actions``): an HTTP(S) ``url``, or a ``place`` inside
+    Ouroboros: ``skill-sign-in/<skill>/<service>`` or ``mcp-server/<id>``, a skill's sign-in or a server's card."""
 
     label: str
     url: NotRequired[str]
