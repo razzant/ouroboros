@@ -458,8 +458,8 @@ def cited_door(tmp_path, monkeypatch, request):
     source = PLACE_CONFIRMED if request.param == "confirmed_owner_place" else request.param
     ctx._owner_directives = [{"source": source, "content": LONG, "msg_id": "cited-item"}]
     events = []
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
-                        lambda _ctx, event: (events.append(event) or "live", {"status": "scheduled"}))
+    monkeypatch.setattr(control_routing, "send_act",
+                        lambda _ctx, event, **_kw: events.append(event) or {"status": "queued"})
     monkeypatch.setattr(control_routing, "_promotion_pool_disabled_from_snapshot", lambda ctx: "")
     monkeypatch.setattr(control_models, "known_models", lambda: [{"model": "vendor/example", "use_local": False}])
     token = _install_tool_result_sidecar(ctx, object())
@@ -515,7 +515,7 @@ def test_a_model_start_carries_spoken_words_only_on_the_lead_and_keeps_typed_own
 
     ctx, events, spoken = cited_door
     text = _start_task(ctx, "Prepare the work", title="Report", model="vendor/example", owner_words="Do NOT ship on Friday.")
-    assert text.startswith("OK: task")
+    assert text.startswith("Queued to start: separate task")
     event = events[-1]
     assert event["metadata"]["lead"]["cited"] == "Do NOT ship on Friday."
     assert event["objective_author"]["kind"] == "task"

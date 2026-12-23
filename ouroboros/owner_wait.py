@@ -268,13 +268,9 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
         "open_relays": dict(getattr(ctx, "_open_relays", None) or {}),
         # An unreadable record leaves an unsettled seed (``owner_held_state``).
         "held_state_seed": None if (seed := getattr(ctx, "_held_state_seed", None)) is None else sorted(seed),
-        # Own routing acts still unconfirmed: a resumed turn reports their outcomes too.
+        # Own queued acts: a resumed turn tells what became of each once too, and may still reply about the works they
+        # name (finish_task / send_user_message about_work); restore guards the task identity for that.
         "unconfirmed_routing_acts": list(getattr(ctx, "unconfirmed_routing_acts", None) or []),
-        # Confirmed handoffs this owner turn may reply about (finish_task / send_user_message
-        # about_work). A start/tell confirmed at call time never enters unconfirmed_routing_acts,
-        # so the exact set rides the same-task continuation itself; restore guards the task identity
-        # and nothing is guessed from a fresher id.
-        "confirmed_reply_works": sorted(getattr(ctx, "_confirmed_reply_works", ()) or ()),
         "restart": {
             "request": dict(getattr(ctx, "pending_restart_request", None) or {}),
             "reason": getattr(ctx, "pending_restart_reason", None),
@@ -1278,13 +1274,15 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     ctx._owner_directives = state["owner_directives"]
     ctx._open_relays = dict(state.get("open_relays") or {})
     restore_held_rows(ctx, state)
-    ctx.unconfirmed_routing_acts = [dict(act) for act in state.get("unconfirmed_routing_acts") or [] if isinstance(act, dict)]
-    # The confirmed reply set survives only this same task's continuation: a successor (a different
-    # task id, e.g. working_checkpoint's idle retry) borrows no reply authority. An empty or legacy
-    # state leaves the attribute absent, exactly as a fresh turn that confirmed nothing.
-    if str(state.get("task_id") or "") == str(ctx.task_id):
-        if confirmed := {w for w in state.get("confirmed_reply_works") or () if isinstance(w, str) and w}:
-            ctx._confirmed_reply_works = confirmed
+    # The works a reply may name survive only this same task's continuation: a successor (a different task id, e.g.
+    # working_checkpoint's idle retry) borrows no reply authority. ``confirmed_reply_works``: a wait saved before the
+    # acts themselves carried it.
+    same = str(state.get("task_id") or "") == str(ctx.task_id)
+    ctx.unconfirmed_routing_acts = [{key: value for key, value in act.items() if same or key != "about_work"}
+                                    for act in state.get("unconfirmed_routing_acts") or [] if isinstance(act, dict)]
+    if same:
+        ctx.unconfirmed_routing_acts += [{"about_work": work, "told": True} for work in state.get("confirmed_reply_works") or ()
+                                         if isinstance(work, str) and work]
     restart = state.get("restart") or {}
     request = restart.get("request") or {}
     # Cold Pause/Resume keeps the requester's obligation without sending again.

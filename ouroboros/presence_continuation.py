@@ -343,9 +343,9 @@ def _custody_blockers(root: Path, task_id: str, *, scope: bool = False, found: d
 
 
 def _handoff_ref(ctx: Any) -> str:
-    handoff = getattr(ctx, "_swarm_handoff_attempt", None)
-    handoff = handoff if isinstance(handoff, dict) else {}
-    return str(handoff.get("task_id") or "") if str(handoff.get("status") or "") == "scheduled" else ""
+    from ouroboros.routing_wait import started_work
+
+    return started_work(ctx, getattr(ctx, "_swarm_handoff_attempt", None))
 
 
 def _yield_conversation(binding: ReviewWaitBinding, ctx: Any, checkpoint: dict) -> bool:

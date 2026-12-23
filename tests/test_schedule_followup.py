@@ -1870,11 +1870,11 @@ def test_schedules_door_edit_keeps_a_host_place_followups_carrier_through_storag
                 assert not promoted or retry == promoted
                 promoted.update(retry)
             assert promoted["metadata"].get(CARRIED_PLACE_CAPTURE_SHA) == saved["metadata"].get(CARRIED_PLACE_CAPTURE_SHA)
-            return "test rebind", {"status": "scheduled", "task_id": promoted["id"]}
+            return {"status": "queued"}
 
-        monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing", rebind)
+        monkeypatch.setattr(control_routing, "send_act", rebind)
         out = control_routing._start_task(turn, "Follow up", title="Follow up", destination="place", mine=mine)
-        assert out.startswith("OK: task"), out
+        assert out.startswith("Queued to start: separate task"), out
         assert not {"schedule_id", "schedule_occurrence"} & promoted["metadata"].keys()
         assert presence_metadata_binding(promoted["metadata"]) == carrier["binding_id"]
         return promoted

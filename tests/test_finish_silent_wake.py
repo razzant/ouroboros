@@ -1335,7 +1335,7 @@ def _hidden_relay(wake, monkeypatch, human_room):
         emitted.append(event)
         _handle_steer_task(event, sup)
     teller.event_queue = SimpleNamespace(put_nowait=dispatch)
-    assert "Message written" in _tell_task(teller, TASK_ID, "Please confirm the handoff to me.")
+    assert "Queued for" in _tell_task(teller, TASK_ID, "Please confirm the handoff to me.")
     wake.ctx.current_chat_id, wake.ctx.is_direct_chat = human_room, False
     return emitted[0]["relay_id"], metadata, task
 

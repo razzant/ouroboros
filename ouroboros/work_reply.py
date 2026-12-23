@@ -218,6 +218,48 @@ def _state(ctx, tid, logical, task, drive, carrier, running, *, observer=False, 
     return _reading(task, ctx.DRIVE_ROOT)
 
 
+def letter_readers(ctx, tid: str) -> list:
+    """``(attempt, logical root)`` of each work a host letter to TID may reach, in order: itself, then whoever a Reply to
+    its card would (a helper's root, an ended attempt's retry). A lineage that cannot be read now raises; one that
+    proves nobody names only TID."""
+    from ouroboros.cancel_intents import CancelIntentLineageIndeterminate, _validated_single_cancel_target
+
+    logical, start = _recipient_lineage(ctx, tid)
+    try:
+        heir = _validated_single_cancel_target(ctx.DRIVE_ROOT, start) if start else ""
+    except CancelIntentLineageIndeterminate as exc:
+        if isinstance(exc.__cause__, StoreError):
+            raise exc.__cause__
+        heir = ""
+    return [(tid, logical or tid), *([(heir, logical)] if heir and heir != tid else [])]
+
+
+def mail_letter(ctx, tid: str, logical: str, letter: str, *, states=("reading", "paused"), **facts) -> str:
+    """Write one host LETTER into TID's mailbox while TID is in one of STATES, by the rule a Reply is admitted by, asked
+    under that mail lock (never the queue lock): ``taken``; ``not_reading`` when it has no live row or is in another
+    state, and nothing is written into the drive of an ended work; ``later`` when neither is proved now (a busy lock)."""
+    from ouroboros.owner_mailbox import write_task_message
+    from supervisor.queue_timeouts import _task_drive_for_task
+
+    def home(task):
+        return _task_drive_for_task(task, tid, canonical=ctx.DRIVE_ROOT)
+
+    task, carrier, _running = _live_task(ctx, tid)
+    if carrier is None:
+        return "not_reading"
+    drive, seen = home(task), []
+
+    def admit() -> bool:
+        task, carrier, running = _live_task(ctx, tid)
+        seen.append(_state(ctx, tid, logical, task, drive, carrier, running)
+                    if carrier is not None and home(task) == drive else "not_reading")
+        return seen[0] in states
+
+    if write_task_message(drive, letter, tid, admit=admit, **facts):
+        return "taken"
+    return "not_reading" if seen and seen[0] not in states else "later"
+
+
 # States whose work keeps the words as context while the source room answers.
 _CONTEXT_STATES = ("paused", "cannot_answer")
 
