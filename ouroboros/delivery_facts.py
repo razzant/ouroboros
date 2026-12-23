@@ -253,6 +253,12 @@ def silence_facts(row: Dict[str, Any]) -> Dict[str, bool]:
             **({"spoke_elsewhere": True} if row.get("spoke_elsewhere") is True else {})}
 
 
+def told_nobody(row: Dict[str, Any]) -> bool:
+    """Whether a settled row's label may say that no one was told (``silence_facts``); page twin: ``toldNobody``."""
+    facts = silence_facts(row)
+    return facts["quiet_effective"] and "spoke_elsewhere" not in facts
+
+
 def own_summary(staged_by: Any, prior: Dict[str, Any]) -> Dict[str, Any]:
     """A terminal's proof that its accepted gist's sentence was staged by the attempt it ends: ``True`` beside the
     run's own host-stamped owner (``prior``, its RUNNING row). A sentence carried from another attempt, or one

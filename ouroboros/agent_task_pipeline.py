@@ -60,8 +60,7 @@ from ouroboros.outcome_receipt_store import task_verification_receipts
 from ouroboros.contracts.task_contract import build_task_contract
 from ouroboros.subagents import effort_result_fields, envelope_from_task, substrate_result_fields
 from ouroboros.subagent_messages import initiator_meta, subagent_message_meta
-from ouroboros.utils import utc_now_iso, append_jsonl, truncate_review_artifact as _truncate_with_notice
-from ouroboros.utils import in_worker_process
+from ouroboros.utils import append_jsonl, in_worker_process, truncate_review_artifact as _truncate_with_notice, utc_now_iso
 from ouroboros.post_task_checkpoint import (
     POST_TASK_SYNTHESIS_INFLIGHT as _POST_TASK_SYNTHESIS_INFLIGHT,
     POST_TASK_SYNTHESIS_LOCK as _POST_TASK_SYNTHESIS_LOCK,
@@ -924,7 +923,8 @@ def emit_task_results(
     if notice:
         set_terminal_host_notice(usage, str(usage.get("terminal_host_notice") or ""), notice)
     quiet, published = legacy_schedule or (usage.get("wake_silent") is True and not notice), notice or text
-    usage.update({"spoke_elsewhere": True} if quiet and not usage.get("owner_message_sent") and spoke_elsewhere(custody_root, task.get("id")) else {})
+    if quiet and not usage.get("owner_message_sent") and spoke_elsewhere(custody_root, task.get("id")):
+        usage["spoke_elsewhere"] = True
     receipt_root = pathlib.Path(str(getattr(env, "drive_root", None) or "."))
     verification_receipts = task_verification_receipts(ctx, receipt_root, task)
     # Apply FR3 once so events and the durable result share the same flagged outcome.

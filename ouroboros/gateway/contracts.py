@@ -35,7 +35,7 @@ from ouroboros.gateway.work_contracts import (  # noqa: F401 -- public re-export
     WorkStateFields, ModelRoutingResult, ModelRoutingResultFields,
 )
 from ouroboros.gateway.project_folder_contracts import FsDirsEntry, FsDirsResponse  # noqa: F401 -- public re-exports
-from ouroboros.gateway.history_contracts import ActivityRunTitle, AgentNoteFields, CallEngineField, ChatHistoryResponse, CompletionLineFields, PeerLetterCardFact, PresenceContact, RequestedExecutorRoute, WorkTitleField  # noqa: F401 -- public re-exports
+from ouroboros.gateway.history_contracts import ActivityRunTitle, AgentNoteFields, CallEngineField, ChatHistoryResponse, CompletionLineFields, PeerLetterCardFact, PresenceContact, ProjectEndingFields, RequestedExecutorRoute, WorkTitleField  # noqa: F401 -- public re-exports
 from ouroboros.gateway.health_contracts import BootDocument, BootJob, BootStep, HealthResponse  # noqa: F401 -- public re-exports
 from ouroboros.gateway.attachment_contracts import (  # noqa: F401 -- public re-exports
     AttachmentManifestEntry, ChatAttachmentInbound, ChatAttachmentView, QuizAnswerFile,
@@ -128,7 +128,7 @@ class TransportMetadata(TypedDict, total=False):
     sender_label: str
 
 
-class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNoteFields, CompletionLineFields, CallEngineField):
+class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNoteFields, CompletionLineFields, ProjectEndingFields, CallEngineField):
     """Outbound WS chat frame."""
 
     presence_contact: NotRequired[PresenceContact]
@@ -325,7 +325,8 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     client_message_id: NotRequired[str]
     subagents_mode: NotRequired[Literal["swarm"]]  # Accepted owner message, never a client claim.
     transport: NotRequired[TransportMetadata]
-    system_type: NotRequired[str]  # Typed message kind; role alone selects authorship (DESIGN: Chat authorship and System rows).
+    # Typed message kind; role alone selects authorship (DESIGN: Chat authorship and System rows).
+    system_type: NotRequired[str]
     # Live frame only: a routing refusal's System row names the carrier its receipt selected (routing_ack = the ACK).
     routing_notice_carrier: NotRequired[Literal["routing_ack", "system"]]
     # Host placement of a task's System row: timeline or Reviews; absent = ordinary. card_row_id is stable.
@@ -341,11 +342,6 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     task_name: NotRequired[str]  # structured work title on Project creation/transfer entries.
     handoff_id: NotRequired[str]  # immutable origin/destination receipt identity
     terminal_time: NotRequired[Dict[str, Any]]  # host-owned occurrence, separate from publication ts
-    completion_answer: NotRequired[str]  # a Project root's model-authored final answer, mirrored into Main (DESIGN)
-    project_row_address: NotRequired[str]  # that mirror's answer row in its Project, by delivery identity (DESIGN)
-    completion_reason: NotRequired[str]  # one recorded nonclean-outcome fact beside the answer
-    completion_notice: NotRequired[Dict[str, Any]]  # terminal view incl. typed provider_incident; Main adds cause and undescribed codes
-    continuation_offer: NotRequired[Dict[str, Any]]  # ContinuationOffer of that ending when it was sent; a history read restates it
     delivery_id: NotRequired[str]  # stable logical publication identity across transport retries
     set_at: NotRequired[str]  # a `reminder` row's provenance, live frame only (its text carries the signature): when written
     scheduled_for: NotRequired[str]  # a `reminder` row: the due point it was written for

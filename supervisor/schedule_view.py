@@ -213,7 +213,8 @@ def needs_outcome_scan(row: dict[str, Any]) -> bool:
 
 def project_last_outcome(row, result):
     """Project a settled run's readable outcome, preserving already recorded words."""
-    from ouroboros.task_finalization import quiet_finish, schedule_report_run, terminal_host_notice_text
+    from ouroboros.delivery_facts import told_nobody
+    from ouroboros.task_finalization import schedule_report_run, terminal_host_notice_text
     from ouroboros.terminal_time import terminal_time_fact
 
     task_id = str(row["last_task_id"])
@@ -225,8 +226,7 @@ def project_last_outcome(row, result):
                           or report_only else result.get("result")) or "").strip()
     outcome = previous if previous.get("task_id") == task_id and not report_only else {
         "task_id": task_id, "state": result["status"],
-        "quiet": not (result.get("owner_message_sent") or notice) if report_only
-        else quiet_finish(result) and result.get("spoke_elsewhere") is not True,  # the row's words alone read it
+        "quiet": not (result.get("owner_message_sent") or notice) if report_only else told_nobody(result),
         "notice": bool(notice), "ended_at": terminal_time_fact(result)["occurred_at"],
         "line": text.splitlines()[0 if notice else -1][:160] if text else words,
     }

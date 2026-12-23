@@ -760,13 +760,14 @@ def completion_event_view(root: Any, event: dict, record: dict, *, receipts=None
 def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dict | None = None,
                  sent_to: dict | None = None) -> dict:
     from ouroboros import project_dialogue as dialogue
-    from ouroboros.delivery_facts import silence_facts
-    from ouroboros.project_completion_facts import ANSWER_DELIVERY_UNCONFIRMED, ANSWER_SENT
+    from ouroboros.delivery_facts import silence_facts, told_nobody
+    from ouroboros.project_completion_facts import ANSWER_DELIVERY_UNCONFIRMED, ANSWER_SENT, completed_tool_metrics, recorded_task_name
     from ouroboros.project_facts import resolve_project_id
     from ouroboros.project_naming import summary_name_word
     from ouroboros.task_finalization import schedule_report_fields, work_label
 
-    report, quiet = schedule_report_fields(row), (silence := silence_facts(row))["quiet_effective"]
+    report = schedule_report_fields(row)
+    silence = silence_facts(row)
     lineage = _lineage(tid, row)
     is_root = lineage["is_root_task"]
     role = str(row.get("role") or ("root" if is_root else "child"))
@@ -812,11 +813,9 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
         dialogue._completion_verdict(row, event),
         dialogue.terminal_delivery_clause(delivery),
     ])
-    from ouroboros.project_completion_facts import completed_tool_metrics, recorded_task_name
-
     notice = completion_notice({**event, **row, "terminal_delivery": delivery})
-    excerpt = "" if quiet else dialogue._completion_excerpt(row, chat_id=chat_id, salvage_only=True)
-    text = dialogue.QUIET_RUN_HEADLINE if quiet and phase == "done" and not row.get("spoke_elsewhere") else " ".join(filter(None, (text, verdict, excerpt)))
+    excerpt = "" if silence["quiet_effective"] else dialogue._completion_excerpt(row, chat_id=chat_id, salvage_only=True)
+    text = dialogue.QUIET_RUN_HEADLINE if phase == "done" and told_nobody(row) else " ".join(filter(None, (text, verdict, excerpt)))
     from ouroboros.dialogue_provenance import presence_provenance_fields
     from ouroboros.project_placement import had_main_delivery
     from ouroboros.subagent_messages import initiator_meta
