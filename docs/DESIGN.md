@@ -977,7 +977,8 @@ fallback text all say the one sentence from the shared table
 a refused addressing act carries the host-composed `cause` sentence
 (`project_dialogue.routing_refusal_cause`, one host table for the receipt line,
 the System row and the picker toast), a landed act carries none, and an unknown
-reason stays raw. A provider failure quotes only the provider's own sentence (a
+reason stays raw. A picked choice the queue still holds reads `Queued, not confirmed
+yet`, live and after a reload, never as a failure. A provider failure quotes only the provider's own sentence (a
 long one, or one its producer already cut, shortened in words beside the Logs
 pointer); a fallback notice names the failure class first (owner decision 25.10).
 A terminal row without one names the host's classification (beside an
