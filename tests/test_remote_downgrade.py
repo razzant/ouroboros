@@ -115,7 +115,7 @@ def test_the_report_names_only_the_bindings_in_use_that_the_next_body_does_not_r
     assert f"follow Main's model ({REMOTE})" in text
     assert "Settings: vps" in text and "agents: builder" in text and "Main chat" not in text and "rooms:" not in text
     # The finish time asked is the owner's choice, not an end: counted, and only the engines' promised end is a time.
-    assert re.search(r"stop them by \d{2}:\d{2} \(UTC[+-]\d{2}:\d{2}\) at the latest; 1 of them were allowed to finish "
+    assert re.search(r"stop them by \w{3} \d{1,2} \d{2}:\d{2} \(UTC[+-]\d{2}:\d{2}\) at the latest; 1 of them were allowed to finish "
                      r"on their own\.", text) and remote_engines._clock(2_000_000_100.0) not in text
     assert report["guaranteed"] is False and "or still runs on vps if that version reads such a route" in text
     partial = remote_engines.downgrade_report(frozenset(remote_engines.BINDING_KINDS) - {"placement_agent"})
@@ -257,7 +257,7 @@ def test_the_stop_is_bounded_and_an_unanswered_one_names_its_deadline(world, mon
     report = remote_engines.before_next_generation("x", None)
     assert time.monotonic() - started < remote_engines.STOP_BUDGET_SEC + 3
     assert {item["stop"] for item in report["stops"] if item["run_id"] != "run-3"} == {"unconfirmed"}
-    assert re.search(r"stop not confirmed, its deadline stops it by \d{2}:\d{2} \(UTC[+-]\d{2}:\d{2}\)", world["events"][-1][1])
+    assert re.search(r"stop not confirmed, its deadline stops it by \w{3} \d{1,2} \d{2}:\d{2} \(UTC[+-]\d{2}:\d{2}\)", world["events"][-1][1])
     assert remote_deadline.read("inv-live")["owed_stop"] is True
     release.set()
     for thread in [t for t in threading.enumerate() if t.name == "remote-stop-next-gen"]:
