@@ -10,8 +10,9 @@ comes first: one room's oldest run of unfolded pages, whoever wrote them, folded
    later one when an older one is unreadable to the helper or already refused).
 2. Else the view showed old narrative only by pointer (``narrative``): adjacent unfolded
    runs of one kind of one room among those pointers, oldest first, folded into a part.
-2b. Else the view folded the words or the line of a room of my other conversations where my human or
-   I spoke (``other_room``): the oldest such room's oldest open segment.
+2b. Else, also where all those pointers are tellings or accounts, the mind's to fold: the view folded the words or
+   the line of a room of my other conversations where my human or I spoke (``other_room``): the oldest such room's
+   oldest open segment.
 3. Else, only after a root that was not a direct turn (the late phase of a direct turn
    blocks the owner's next message), the oldest unfolded period of the old memory,
    blocks 1-22 (block 0 is already a retelling of two months the mind folds itself):
