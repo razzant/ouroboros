@@ -841,11 +841,11 @@ def task_requires_workspace_capture(task: Dict[str, Any]) -> bool:
     """Capture applicability shared by completion, preparation and status readers.
 
     The actual execution owner wins over historical direct/Presence origin.
-    Source verification, cancellation and split-result adoption precede this test.
+    Source verification, cancellation and split-result adoption precede this test. Never admitted: nothing to capture.
     """
     from ouroboros.task_carrier import conversation_origin
 
-    return (_workspace_root_from_task(task) is not None
+    return (task.get("admission_outcome") != "never_admitted" and _workspace_root_from_task(task) is not None
             and not task_is_readonly_subagent(task) and not conversation_origin(task))
 
 
