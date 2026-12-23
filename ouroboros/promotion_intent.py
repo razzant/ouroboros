@@ -175,6 +175,7 @@ def reconcile_promotion_intents(root: Any, *, protected: set[str], debt: str = "
         token, intent = admission.get("routing_token"), row.get("promotion_intent") or {}
         letters = {"not_started": start_letter(root, intent, *cause),
                    "unconfirmed": start_letter(root, intent, unknown="it stopped in the middle of admitting it"),
+                   "emitted": start_letter(root, intent, *cause, unknown="its admission could not be confirmed"),  # ``given_up``
                    } if start_sender(intent) else {}
 
         def reconcile(current, _incoming):
