@@ -12,8 +12,8 @@ settlement of a wake appointed after it was stored consumes it once that wake en
 failure (``consumed_by``), decided inside the settlement's own state write on the record it holds, so a newer ``at``
 written meanwhile stays and sets the next wake. The wake that stood appointed when it was stored, pending or running,
 never consumes it: each named time is consumed by one wake that started with it stored, and a passed one never adds
-a wake. With consciousness on, a time at or before the pending appointment is refused: that wake keeps its time
-(owner 12.10, #1603), and ``schedule_followup(run_at=…)`` serves work at that moment. Turning consciousness on
+a wake. With consciousness on and no wake running, a choice that comes sooner than the pending appointment brings that
+one nearer (owner 23.12; ``BackgroundConsciousness.bring_nearer``), and none moves it later. Turning consciousness on
 (``consciousness.start``) appoints the earlier of the next attempt Off left (its appointment, or the retry a skip or
 refused admission moved it to) and a named time still ahead, no sooner than MIN after the last wake, boot or skip.
 
@@ -88,20 +88,12 @@ def consumed_by(record: Any, *, appointment_at: float, now: float) -> bool:
     return not standing or standing != _seconds(appointment_at)
 
 
-class PendingWakeKeepsItsTime(Exception):
-    """Raised inside the state write for a named time at or before the pending appointment: nothing is written.
-    ``next_attempt``: the attempt the clock last stored (a skip or refused admission may have moved it later)."""
-
-    def __init__(self, appointment_at: float, next_attempt: float = 0.0) -> None:
-        super().__init__(appointment_at)
-        self.appointment_at, self.next_attempt = appointment_at, next_attempt
-
-
 def store_choice(*, interval: Optional[int], at: str, target: Optional[_dt.datetime], now: float) -> Dict[str, Any]:
     """Store the rhythm and/or the named time in one state write and return what the receipt names: whether
-    consciousness is known on, a running wake, the pending appointment and the next attempt the clock last stored.
-    Raises ``PendingWakeKeepsItsTime`` or ``StateUnavailable`` when the choice was not written; when only the backup
-    copy of this write's own save failed (``primary_written``) it stands, and ``unsaved`` is the receipt's note."""
+    consciousness is known on, a running wake, the pending appointment, the next attempt the clock last stored and
+    ``sooner``, the time this choice asks of a sleep under way when that lies further ahead (its clock decides).
+    Raises ``StateUnavailable`` when the choice was not written; when only the backup copy of this write's own save
+    failed (``primary_written``) it stands, and ``unsaved`` is the receipt's note."""
     from ouroboros.consciousness import APPOINTMENT_STATE_KEY, INTERVAL_STATE_KEY, NEXT_WAKE_STATE_KEY, OWN_WAKE_STATE_KEY
     from supervisor.state import StateUnavailable, control_value, update_state
 
@@ -110,16 +102,16 @@ def store_choice(*, interval: Optional[int], at: str, target: Optional[_dt.datet
     def write(st: Dict[str, Any]) -> None:
         known, enabled = control_value(st, "bg_consciousness_enabled")
         on = known and enabled is True
-        appointment = _seconds(st.get(APPOINTMENT_STATE_KEY)) if on else 0.0
-        if target is not None and appointment and target.timestamp() <= appointment:
-            raise PendingWakeKeepsItsTime(appointment, _seconds(st.get(NEXT_WAKE_STATE_KEY)))
+        appointment, attempt = (_seconds(st.get(key)) if on else 0.0 for key in (APPOINTMENT_STATE_KEY, NEXT_WAKE_STATE_KEY))
         if interval is not None:
             st[INTERVAL_STATE_KEY] = interval
         if target is not None:
             st[WAKE_TARGET_STATE_KEY] = {"at": at, "stored_at": utc_text(now), "standing_appointment": appointment or None}
         own = st.get(OWN_WAKE_STATE_KEY) if isinstance(st.get(OWN_WAKE_STATE_KEY), dict) else {}
-        seen.update(known=known, on=on, running=on and bool(own.get("task_id")) and not own.get("finished"),
-                    appointment=appointment, next_attempt=_seconds(st.get(NEXT_WAKE_STATE_KEY)) if on else 0.0,
+        running = on and bool(own.get("task_id")) and not own.get("finished")
+        asked = min(math.inf if interval is None else now + interval, math.inf if target is None else target.timestamp())
+        seen.update(known=known, on=on, running=running, appointment=appointment, next_attempt=attempt,
+                    sooner=asked if not running and asked < appointment == attempt else 0.0,
                     record=st.get(WAKE_TARGET_STATE_KEY))
 
     try:
@@ -135,29 +127,32 @@ def store_choice(*, interval: Optional[int], at: str, target: Optional[_dt.datet
     return seen
 
 
-def _moved(appointment: float, attempt: Any) -> str:
-    """The clause naming a next attempt a skip or refused admission moved away from the appointment, else ""."""
-    return (f" (a skip or refused admission moved its next attempt to {utc_text(attempt)})"
-            if attempt and attempt != appointment else "")
-
-
-def pending_refusal(at: str, appointment_at: float, next_attempt: float = 0.0) -> str:
-    return (f"⚠️ TOOL_ARG_ERROR (set_next_wakeup): at={at!r} is at or before the wake-up already appointed for "
-            f"{utc_text(appointment_at)}, which keeps its time{_moved(appointment_at, next_attempt)}; nothing was stored. "
-            "To have work done at that moment, use schedule_followup(run_at=…); a later at applies once that wake-up "
-            "ends.")
+def _pending(seen: Dict[str, Any], low: int) -> str:
+    """What the choice does to the wake-up already appointed: it comes sooner, or it keeps its time."""
+    appointment, attempt = seen.get("appointment"), seen.get("next_attempt")
+    if seen.get("running"):
+        return " A wake-up is running: this applies from its end."
+    if not appointment:
+        return ""
+    if seen.get("sooner"):
+        return (f" The wake-up appointed for {utc_text(appointment)} is asked to come at {utc_text(seen['sooner'])} instead: no "
+                f"sooner than MIN ({low} s) after the last wake-up, boot or skip; a wait for the spent allowance keeps its time.")
+    if attempt and attempt != appointment:
+        return (f" The wake-up appointed for {utc_text(appointment)} is tried again at {utc_text(attempt)}: a skip or refused "
+                "admission set that time, and a choice does not move it.")
+    return f" The wake-up appointed for {utc_text(appointment)} keeps its time: a choice only brings one nearer."
 
 
 def choice_receipt(seen: Dict[str, Any], *, interval: Optional[int], clamp_note: str, at: str,
                    target: Optional[_dt.datetime], low: int, high: Optional[int], now: float) -> str:
     """What the write set, and nothing the alarm will not do: the stored time, MIN and MAX, the pending appointment
-    and, when a skip or refusal moved it, the next attempt. A named time sets a wake only while it is still ahead at
-    a wake's end (``consciousness._next_delay``), so a time a wake-up outlives is said to add none."""
+    with what this choice asks of it (``_pending``). A named time sets a wake only while it is still ahead at a wake's
+    end (``consciousness._next_delay``), so a time a wake-up outlives is said to add none."""
     known, on, record = seen.get("known"), seen.get("on"), seen.get("record")
     state = "off" if known else "unknown (runtime state is recovering)"
     if target is None:  # the rhythm alone: today's receipt, and the named time it leaves standing
-        text = (f"OK: the wake-up interval is now {interval_text(interval)}{clamp_note}; it applies from the end of the next "
-                "wake-up (a wake-up already pending keeps its time; a wake-up calling this sets its own next one)." if on else
+        text = (f"OK: the wake-up interval is now {interval_text(interval)}{clamp_note}, from each wake-up's end to the next."
+                f"{_pending(seen, low)}" if on else
                 f"OK: consciousness is {state}; the next wake-up interval of {interval_text(interval)}{clamp_note} is stored "
                 "for when it is enabled.")
         stored = target_ts(record)
@@ -168,13 +163,7 @@ def choice_receipt(seen: Dict[str, Any], *, interval: Optional[int], clamp_note:
                        f" The named time {record['at']} has passed and adds no wake-up; a wake-up appointed after it "
                        "was stored removes it when it ends.")
     text = f"OK: the named next wake-up time is now {at} ({target.strftime('%Y-%m-%dT%H:%M:%SZ')})."
-    if not on:
-        text += f" Consciousness is {state}: it is stored for when it is enabled."
-    elif seen.get("running"):
-        text += " A wake-up is running; what follows applies from its end."
-    elif seen.get("appointment"):
-        text += (f" The wake-up appointed for {utc_text(seen['appointment'])} keeps its time and does not consume it"
-                 f"{_moved(seen['appointment'], seen.get('next_attempt'))}.")
+    text += _pending(seen, low) if on else f" Consciousness is {state}: it is stored for when it is enabled."
     text += (f" From a wake-up's end the next one is appointed at the earlier of the interval and this time while it "
              f"is still ahead, no sooner than MIN ({low} s)"
              + (" after that end: one a wake-up outlives adds none." if high is None else
