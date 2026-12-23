@@ -13,7 +13,7 @@ import threading
 import pytest
 
 from ouroboros import delegate_collection as body, delegate_custody as c, delegate_custody_current as current
-from ouroboros.gateways import claudexor as cx
+from ouroboros.gateways import claudexor as cx, claudexor_metadata
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from tests._delegated_transport_shared import (  # noqa: F401  (autouse fixture applies on import)
     StoreEngine as Engine,
@@ -159,6 +159,50 @@ def test_an_unanswered_read_keeps_the_client_other_runs_are_read_on(tmp_path, mo
         with pytest.raises(ClaudexorUnavailable):
             observer._observe(slow)
         assert len(made) == 2 and made[0]._client.is_closed and not made[1]._client.is_closed
+    finally:
+        observer._drop_observer_gateway()
+
+
+def test_a_lost_ssh_session_costs_a_remote_client_though_its_descriptor_stays(tmp_path, monkeypatch):
+    """A remote engine's descriptor is this computer's own copy: it still names a session that is gone, so only a new
+    attach reaches the engine again."""
+    from ouroboros import remote_engines
+
+    descriptor = tmp_path / "engine.json"
+    descriptor.write_text("{}", encoding="utf-8")
+    ref = {"kind": "remote", "connection": "synthetic", "ssh_host": "synthetic-host", "engine_home": "/engine",
+           "principal": "synthetic-principal", "store": "store-a"}
+    attached, closed, bounds = [], [], []
+
+    class Remote:
+        engine_ref, store_identity = ref, "store-a"
+        _endpoint = SimpleNamespace(descriptor_path=str(descriptor), token="synthetic",
+                                    descriptor_identity=claudexor_metadata.descriptor_stamp(str(descriptor)))
+
+        def get_run(self, rid, *, timeout_sec=None):
+            bounds.append(timeout_sec)
+            if len(attached) == 1:
+                raise ClaudexorUnavailable("daemon_unreachable", "failed after 0.0s: ConnectError")
+            return terminal(rid)
+
+        def close(self):
+            closed.append(self)
+
+    def attach(*_args, **_kwargs):
+        attached.append(Remote())
+        return attached[-1]
+
+    monkeypatch.setattr(remote_engines, "engine_connection", lambda *_a, **_kw: ref)
+    monkeypatch.setattr(remote_engines, "gateway", attach)
+    entry = started(tmp_path, daemon_store_id="store-a", engine_ref=ref, window_started_at="")
+    observer = runtime(tmp_path, lambda: pytest.fail("a bound run cannot fall back to the owned engine"))
+    try:
+        with pytest.raises(ClaudexorUnavailable):
+            observer._observe(entry)
+        assert claudexor_metadata.endpoint_generation(attached[0]._endpoint) is not None and closed == attached
+        observer._observe(entry)
+        assert len(attached) == 2 and current.run(tmp_path, entry.run_id).terminal_state == "succeeded"
+        assert bounds == [60.0] * 2, "a remote read without a bound brings every file of an ended run first"
     finally:
         observer._drop_observer_gateway()
 

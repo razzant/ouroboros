@@ -322,7 +322,7 @@ def test_a_slow_detail_holds_no_other_run_and_still_arrives(tmp_path, runtime, m
         release.set()
     reads["run-b"].result(timeout=30)
     assert current.run(tmp_path, "run-b").terminal_source and instance.seen["run-b"] == TOKEN_B
-    assert bounds == [None] * 3, "the client's own bound: a short one never gets a long detail"
+    assert bounds == [60.0] * 3, "an ordinary read's bound, always named: without one a remote engine brings its files first"
 
 
 @pytest.mark.parametrize("ended", [True, False])
@@ -338,7 +338,7 @@ def test_a_detail_the_busy_store_refused_stays_owed(tmp_path, runtime, monkeypat
     with monkeypatch.context() as busy:
         busy.setattr(body.c, "emit", lambda *_args, **_kwargs: False)
         step()
-    assert entry.run_id not in instance.seen
+    assert entry.run_id not in instance.seen and instance.observation(entry.run_id)["answered"]
     step()
     row = current.run(tmp_path, entry.run_id)
     assert row.terminal_state == "succeeded" if ended else row.pending_interaction_ids == ["int-1"]
