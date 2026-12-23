@@ -52,7 +52,6 @@ from ouroboros.extension_child_catalog import (
 from ouroboros.extension_import_staging import (
     _module_key,
     _plugin_entry_path,
-    _purge_extension_bytecode,  # noqa: F401
     _stage_extension_import_tree,
     extension_import_identity,
 )

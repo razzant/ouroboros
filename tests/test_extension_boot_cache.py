@@ -245,6 +245,9 @@ def test_a_start_sets_every_copy_it_did_not_load_aside_and_keeps_its_own(tmp_pat
     assert remove_custody_trash(drive) == {"removed": len(older) + 1, "stuck": {}, "holds": []}
     staging.retire_extension_import_trees(drive)  # the next start finds nothing to do
     assert not list((drive / "state" / "custody_trash").iterdir()) and current.is_dir()
+    respelled = copies.parent.rename(copies.parent.with_name("KEPT"))  # as a Mac keeps a folder's first spelling
+    staging.retire_extension_import_trees(drive)
+    assert (respelled / "__extension_imports" / current.name / "skill").is_dir()
 
 
 def test_a_copy_that_cannot_move_waits_for_the_next_start_and_holds_no_other(tmp_path, monkeypatch):

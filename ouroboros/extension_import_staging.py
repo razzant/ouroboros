@@ -25,7 +25,7 @@ from contextlib import contextmanager
 from typing import Optional
 
 from ouroboros.extension_isolated_deps import is_skill_cache_path
-from ouroboros.extension_registry_state import _extensions, _lifecycle_lock_for
+from ouroboros.extension_registry_state import _extensions, _lifecycle_lock_for, _lock
 from ouroboros.skill_loader import _SKILL_DIR_CACHE_NAMES, LoadedSkill
 from ouroboros.utils import atomic_write_json
 
@@ -48,13 +48,6 @@ def _plugin_entry_path(skill: LoadedSkill) -> Optional[pathlib.Path]:
 def _module_key(skill_name: str) -> str:
     digest = hashlib.sha1(str(skill_name or "").encode("utf-8", errors="replace")).hexdigest()[:16]
     return f"ouroboros._extensions.m_{digest}"
-
-
-def _purge_extension_bytecode(skill_dir: pathlib.Path) -> None:
-    """Drop bytecode so rapid edits reload fresh source."""
-    for pycache in skill_dir.rglob("__pycache__"):
-        if pycache.is_dir():
-            shutil.rmtree(pycache, ignore_errors=True)
 
 
 def _stage_extension_import_tree(
@@ -213,8 +206,9 @@ def retire_extension_import_trees(drive_root: pathlib.Path) -> None:
         name = tree.parent.parent.name
         try:
             with _lifecycle_lock_for(name):  # a load under way publishes its copy first
-                bundle = _extensions.get(name)
-                old = tree / "owners" if bundle is not None and bundle.runtime_identity == tree.name else tree
+                with _lock:  # by the copy's own name: a folder can keep another spelling of the skill's
+                    loaded = {bundle.runtime_identity for bundle in _extensions.values()}
+                old = tree / "owners" if tree.name in loaded else tree
                 if old.exists():
                     trash = root / "state" / "custody_trash" / f"skill-copy-{uuid.uuid4().hex[:12]}"
                     trash.parent.mkdir(parents=True, exist_ok=True)

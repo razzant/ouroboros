@@ -75,7 +75,6 @@ _MOVED_OWNERS = {
     "_validate_child_ws_descriptor": extension_child_catalog,
     "_module_key": extension_import_staging,
     "_plugin_entry_path": extension_import_staging,
-    "_purge_extension_bytecode": extension_import_staging,
     "_stage_extension_import_tree": extension_import_staging,
     "_apply_deps_block": extension_liveness,
     "_apply_durable_extension_health": extension_liveness,
