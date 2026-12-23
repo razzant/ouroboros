@@ -42,13 +42,13 @@ Context PR checks: `python scripts/context_gate.py`, `python scripts/nano_refere
 
 ### Checking a change before its merge
 
-`.github/workflows/change-check.yml` runs a pushed branch's tests in the cloud: those its change affects (or the modules named) on Linux and Windows and, when it touches the interface, its screens in Chromium and WebKit. Start it when the change is worth it, as a rule beside the first review; the merge does not wait. Never add a workflow file for one change.
+`.github/workflows/change-check.yml` runs a pushed branch's tests in the cloud: those its change affects (or the tests named) on Linux and Windows and, when it touches the interface, its screens in Chromium and WebKit. Start it when the change is worth it, as a rule beside the first review; the merge does not wait. Never add a workflow file for one change.
 
 - Start: `github_write(method="api", route="repos/{owner}/{repo}/actions/workflows/change-check.yml/dispatches", input={"ref": BRANCH, "inputs": {"base": SHA, "tests": "tests/test_a.py tests/test_b.py", "systems": "linux"}})`; every input is optional (`base`: where the branch left `ouroboros`). The branch must hold the file.
 - Read: `github_read(method="get", kind="run", target=RUN, include=["log"])` (one job: `job_id`). Each job ends its log and summary with two lists, `BROKEN BY THIS CHANGE` and `RED WITHOUT THIS CHANGE TOO`; it is red only for the first, for a red whose origin was not established and for a run that did not finish.
-- A new request for the same branch replaces the running one; one full run takes about four machine-hours, so name the tests when a few answer the question.
+- A new request for the same branch replaces the running one, so name the tests when a few answer the question. Of a change to a file that escalates to the whole suite it runs the tests that import that file, and says that the suite is left to the check after the merge. A change of `uv.lock` leaves the start unasked: one set of packages is installed.
 
-The same answer locally: `python scripts/run_tests.py --whose --base REF [MODULES]` (`--screens` for browser tests); the base gets a worktree of its own beside the checkout. It is the commit gate's comparison ("Whose a red test is" below).
+The same answer locally, uncommitted work included: `python scripts/run_tests.py --whose --base REF [TESTS]` (`--screens` for browser tests); the base gets a worktree of its own beside the checkout. It is the commit gate's comparison ("Whose a red test is" below).
 
 ### Safe local verification and dirty browser candidates
 

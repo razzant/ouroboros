@@ -17,11 +17,11 @@ on:
   workflow_dispatch:
     inputs:
       base:
-        description: The commit the change starts from (default - where this branch left ouroboros)
+        description: The commit or branch the change starts from (default - where this branch left ouroboros)
         required: false
         type: string
       tests:
-        description: Test modules to run instead of the affected ones, space-separated
+        description: Test modules or tests to run instead of the affected ones, space-separated
         required: false
         type: string
       systems:
@@ -44,7 +44,7 @@ permissions:
 # A newer request for a branch replaces the one before it.
 concurrency:
   group: change-check-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
 jobs:
   plan:
@@ -67,13 +67,14 @@ jobs:
           SYSTEMS: ${{ inputs.systems }}
         run: |
           set -euo pipefail
-          base="$(git rev-parse --verify "${BASE:-$(git merge-base origin/ouroboros HEAD)}^{commit}")"
+          BASE="${BASE:-$(git merge-base origin/ouroboros HEAD)}"
+          base="$(git rev-parse --verify --quiet "$BASE^{commit}" || git rev-parse --verify "origin/$BASE^{commit}")"
           if [[ "$base" == "$GITHUB_SHA" ]]; then
             echo "::error::$base is the tip of $GITHUB_REF_NAME: there is no change to check; name its base"
             exit 1
           fi
           echo "base=$base" | tee -a "$GITHUB_OUTPUT"
-          python3 -I -S scripts/browser_select.py legs --base "$base" --head "$GITHUB_SHA" --systems "$SYSTEMS" --tests "$TESTS" \
+          python3 -I -S scripts/browser_select.py legs --base "$base" --systems "$SYSTEMS" --tests="$TESTS" \
             | tee -a "$GITHUB_OUTPUT"
 
   check:
@@ -148,15 +149,21 @@ jobs:
           fi
       - name: Run the change's tests; what is red runs again, then on the starting commit
         if: ${{ matrix.leg != 'screens' }}
-        run: python scripts/run_tests.py --whose --defer-full --base "$BASE" --evidence-dir "$RUNNER_TEMP/change-check" $TESTS
+        timeout-minutes: 300  # inside the job's, so that the evidence of a run cut here is still kept
+        run: |
+          set -f  # a name with a bracket or a star is a name
+          python scripts/run_tests.py --whose --defer-full --base "$BASE" --evidence-dir "$RUNNER_TEMP/change-check" $TESTS
       - name: Run the change's screens; what is red runs again, then on the starting commit
         if: ${{ matrix.leg == 'screens' }}
+        timeout-minutes: 300
         env:
           OUROBOROS_RUN_UI_SMOKE: "1"
           OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
           PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
-        run: xvfb-run -a python scripts/run_tests.py --whose --screens --base "$BASE" --evidence-dir "$RUNNER_TEMP/change-check" $TESTS
+        run: |
+          set -f
+          xvfb-run -a python scripts/run_tests.py --whose --screens --base "$BASE" --evidence-dir "$RUNNER_TEMP/change-check" $TESTS
       - name: Upload the evidence
         if: ${{ !cancelled() }}
         continue-on-error: true
