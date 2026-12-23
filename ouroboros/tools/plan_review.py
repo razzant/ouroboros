@@ -578,8 +578,7 @@ def render_record(record: Mapping[str, Any], decision: Mapping[str, Any], legacy
     for ask, stored in zip(view["asks"], record.get("asks") or []):
         parts = []
         for p in ask["participants"]:
-            tag = p["status"] + (f" ({p['ignored_items']} malformed item{'' if p['ignored_items'] == 1 else 's'} ignored)"
-                                 if p.get("ignored_items") else "")
+            tag = p["status"] + (f" (not taken — {'; '.join(p['ignored_items'])})" if p.get("ignored_items") else "")
             if p["status"] == "not_dispatched":
                 tag = f"not sent — {p.get('not_dispatched_reason') or 'not sendable'}"
             elif p["status"] == "failed":

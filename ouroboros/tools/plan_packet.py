@@ -48,7 +48,9 @@ An objection is yours alone: it stands until YOU list it under "withdrawn"; an o
 yours that you do not mention stays open and is flagged to the author as not adjudicated. Restate
 one you keep (same id, the residual in "text"). Suggestions, questions and preferences are prose and
 never hold anything. You cannot withdraw another participant's objection — agree or disagree with it
-in prose. A reply the host cannot read as this object changes nothing and is reported as unreadable.
+in prose. If this object breaks (one unescaped quote in the prose does it), your text is passed on as written:
+its objections stand when their list still reads, and nothing in it withdraws one. An answer without the
+object changes nothing and is reported as unreadable.
 Only replies to a stored plan revision update standing objections. A reading before any plan neither
 raises nor withdraws them: put that reading in the JSON object's prose field and leave objections and
 withdrawn empty; its reply remains visible as advice.
