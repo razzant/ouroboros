@@ -289,17 +289,44 @@ DELETED = "message_deleted"
 REWRITES = frozenset({DELETED, "message_changed", "edited_message", "edited_channel_post"})
 
 
-def rewrites(message: Any) -> bool:
+def rewrites(message: Any, *, dated: bool = True) -> bool:
     """Whether an event without words still says that a message's own words changed or are gone, by the connector's typed
     facts: Slack's ``subtype``, the ``event_kind`` of Telegram and of any connector that reports deletions, an
-    ``edited_at``. Every other event without words (assigned, closed, reacted to) leaves them."""
+    ``edited_at`` (``dated``: alone, it is also a message first heard after its edit). Every other event without words
+    (assigned, closed, reacted to) leaves them."""
     facts = _mapping(message)
-    return bool(facts.get("edited_at")) or not REWRITES.isdisjoint(str(facts.get(key) or "") for key in ("subtype", "event_kind"))
+    return dated and bool(facts.get("edited_at")) or not REWRITES.isdisjoint(str(facts.get(key) or "") for key in ("subtype", "event_kind"))
 
 
 def deletes(message: Any) -> bool:
     """Whether the event takes the message back, also when it repeats the words it took away."""
     return DELETED in (_mapping(message).get("subtype"), _mapping(message).get("event_kind"))
+
+
+def revision_note(message: Any) -> str:
+    """One sentence for an event that changes or deletes a message sent before, else "". A provider sends either as an event of
+    its own, and its words alone read as said again, or as nothing said. Where the connector describes the change itself (a
+    ``state_change``), its own facts say it."""
+    message = _mapping(message)
+    if any(kind == STATE_CHANGE for kind, _description in non_text_items(message)):
+        return ""
+    of = f"the message sent {_token(message['sent_at'])}" if message.get("sent_at") else "an earlier message"
+    if deletes(message):
+        return f"The chat reports {of} deleted; who deleted it is not told."
+    if not (message.get("previous_source_event_id") or rewrites(message, dated=False)):
+        return ""
+    return f"A later version of {of}, " + (f"edited {_token(message['edited_at'])}." if message.get("edited_at") else
+                                            "changed at a time not given; a link's preview counts as a change too.")
+
+
+def place_revision_note(row: Mapping[str, Any]) -> str:
+    """``revision_note`` of an inbound place row as memory prints it, else "". Beside the words and not among the row's facts:
+    a repeat of the same words stays one (``memory_inventory``)."""
+    from ouroboros.dialogue_provenance import row_provenance
+
+    note = (revision_note(_mapping(row.get("transport")).get("message"))
+            if row.get("direction") == "in" and row_provenance(row) == "place" else "")
+    return note and f"[{note}]"
 
 
 def sent_by_program(row: Any) -> bool:

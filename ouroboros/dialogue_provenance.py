@@ -779,6 +779,7 @@ def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False, reacti
         return _host_facts_text(entry)
     from ouroboros.answer_facts import card_answer_row  # D15->D09 is lazy-only
     from ouroboros.chat_uploads import attachment_ref_delivery_block
+    from ouroboros.presence_message_facts import place_revision_note
 
     entry = card_answer_row(entry, root=root)
     delivery = attachment_ref_delivery_block(entry.get("attachments")) if entry.get("source") == "skill:telegram" else ""
@@ -795,7 +796,7 @@ def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False, reacti
     message = _mapping(transport.get("message"))
     if entry.get("type") == "presence_delivery" and message:
         text += "\n[Delivery details: " + json.dumps(dict(message), ensure_ascii=False, sort_keys=True) + "]"
-    elif facts := place_message_facts(entry, parent_reader=parent_reader):
+    elif facts := "\n\n".join(filter(None, (place_revision_note(entry), place_message_facts(entry, parent_reader=parent_reader)))):
         text += ("\n\n" if text else "") + facts
     evidence = entry.get("late_evidence")  # an old task-acceptance late-settlement row; nothing writes one now
     if entry.get("type") == "acceptance_late_settlement" and isinstance(evidence, Mapping):
