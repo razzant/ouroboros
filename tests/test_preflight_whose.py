@@ -112,11 +112,10 @@ def test_a_copy_laid_out_once_per_run():  # as tests/_worlds.py lays one
     shared = pathlib.Path(os.environ["OUROBOROS_TEST_TEMP_ROOT"], "worlds")
     if not shared.is_dir():
         shared.mkdir()
-        (shared / "OUROBOROS_TEST_SCRATCH.txt").write_text("process-temp\\nSHARED_BY_THE_RUNworlds of this run\\n")
+        (shared / "OUROBOROS_TEST_SCRATCH.txt").write_text("process-temp\\n''' + SHARED_BY_THE_RUN + '''worlds of this run\\n")
         (shared / "copy").write_text(pathlib.Path(__file__).parents[1].joinpath("product.py").read_text())
     assert "def answer():\\n    return 42" in (shared / "copy").read_text()
 '''
-SOUND = SOUND.replace("SHARED_BY_THE_RUN", SHARED_BY_THE_RUN)
 PRODUCT = """import os
 
 
@@ -144,8 +143,13 @@ def start(port="port"):
 """
 WEB = '''const test = require('node:test');
 const assert = require('node:assert');
+const saves = true, speaks = false;
 test('this computer lacks a font', () => assert.strictEqual('Arial', 'Inter'));
-test('sound', () => assert.ok(true));
+test('saves, then speaks', () => {
+  assert.equal(saves, true);
+  assert.equal(speaks, true);
+});
+for (const _size of [1, 2]) test('one title of a table', () => assert.ok(true));
 '''
 UNLOADABLE = "require('../the_module_this_computer_lacks.js');\n"
 # A check of the whole session, as the project's own on files its tests left in the repository.
@@ -205,7 +209,7 @@ def test_a_sound_change_on_a_red_computer_is_accepted_and_every_red_is_named(rep
     assert verdict is None, verdict
     record = _whose(ctx)
     assert record["broken"] == record["unsettled"] == []
-    assert _ids(record["before"]) == HERE | ({"this computer lacks a font", UNLOADED} if _usable_node() else set())
+    assert _ids(record["before"]) == HERE | ({"this computer lacks a font", "saves, then speaks", UNLOADED} if _usable_node() else set())
     assert len(record["before"]) == len(_ids(record["before"]))  # both passes met the module that does not import
     assert _ids(record["flaky"]) == {"test_red_once"}
     assert record["starts"] == [_git(repo, "rev-parse", "HEAD")]
@@ -246,7 +250,8 @@ def test_what_the_change_broke_stops_it_beside_the_reds_that_were_there(repo, ga
                 '="port"', '="prt"').replace('step == "first"', "step is None"),
             "tests/test_new.py": "def test_new():\n    assert not 'red from birth'\n",
             "tests/test_unimportable.py": "import the_module_this_change_forgot\n" + UNIMPORTABLE,
-            **({UNLOADED: "throw new RangeError('this change');\n" + UNLOADABLE} if _usable_node() else {})}.items():
+            **({UNLOADED: "throw new RangeError('this change');\n" + UNLOADABLE,
+                "web/tests/host.test.js": WEB.replace("saves = true", "saves = false")} if _usable_node() else {})}.items():
         (repo / name).write_text(text, encoding="utf-8")
     verdict, ctx = gate()
     record = _whose(ctx)
@@ -259,7 +264,8 @@ def test_what_the_change_broke_stops_it_beside_the_reds_that_were_there(repo, ga
         "test_the_service_starts": ["fails another way"],  # the same words over another first error
         "test_waits_twice_through_one_helper": ["fails another way"],  # the same words of its other step
         "test_a_copy_laid_out_once_per_run": ["passes"],  # the copy the changed code laid out answers for no commit before it
-        "tests/test_unimportable.py": ["fails another way"], **({UNLOADED: ["fails another way"]} if _usable_node() else {})}
+        "tests/test_unimportable.py": ["fails another way"],
+        **({UNLOADED: ["fails another way"], "saves, then speaks": ["fails another way"]} if _usable_node() else {})}
     assert _ids(record["before"]) == HERE - set(without) | ({"this computer lacks a font"} if _usable_node() else set())
     assert record["unsettled"] == []
     broken, _heading, rest = verdict.partition("RED WITHOUT THIS CHANGE TOO")
@@ -376,6 +382,9 @@ OTHER_PLACE = _raised(("product.py::begin", "return device(number)"), DEVICE)
 SECOND = _raised(("t.py::test", "wait(second)", "wait(first)"), ("help.py::wait", "raise OSError(WHY)"))
 FIRST = _raised(("t.py::test", "wait(first)", "wait(second)"), ("help.py::wait", "raise OSError(WHY)"))
 KEY, NEW_KEY = _raised(("product.py::card", "host = device['id']")), _raised(("product.py::card", "user = profile['id']", "host = device['id']"))
+LONGER = _raised(("product.py::card", "host = device['id'].strip()"))
+# Web tests record no functions beside their steps, so there two statements are two failures whatever they say.
+WEB_SPEAKS, WEB_SAVES = ([*_raised(("web/a.test.js::", at))[:3], []] for at in ("assert.ok(speaks)", "assert.ok(saves)"))
 
 
 def _judge(seen, *starts, unanswered=()):
@@ -394,7 +403,8 @@ def test_a_refusal_shows_the_case_that_broke_not_the_one_that_was_red_already():
     device, picture = (["call of kind=" + kind, BUG[1], f"assert None == '{kind}'"] for kind in ("device", "picture"))
     record = whose.judge({"t": [("red", [device, picture])] * 2}, [], [("start", {"t": ("red", [device])})])
     text = whose.render({**record, "starts": ["start"]}, 2000)
-    assert "call of kind=picture" in text and "assert None == 'picture'" in text and "device" not in text
+    assert "call of kind=picture" in text and "assert None == 'picture' [tests/t.py::test: assert found == []]" in text
+    assert "device" not in text
 
 
 @pytest.mark.parametrize("seen,starts,answer", [
@@ -422,6 +432,9 @@ def test_a_refusal_shows_the_case_that_broke_not_the_one_that_was_red_already():
     ([("red", FIRST), ("red", FIRST)], [("red", SECOND)], "broken"),
     ([("red", NEW_KEY), ("red", NEW_KEY)], [("red", KEY)], "broken"),  # a new step before the one that was red
     ([("red", KEY), ("red", KEY)], [("red", NEW_KEY)], "broken"),  # and a step that passed before, once that one is gone
+    ([("red", LONGER), ("red", LONGER)], [("red", KEY)], "before"),  # the same step, rewritten around its old words
+    ([("red", WEB_SAVES), ("red", WEB_SAVES)], [("red", WEB_SPEAKS)], "broken"),
+    ([("red", WEB_SPEAKS), ("red", WEB_SPEAKS)], [("red", WEB_SPEAKS)], "before"),
     ([("red", DIED), ("passed", None)], [], "unsettled"),  # another test may have killed it (CHECKLISTS, Pre-Commit 18)
     ([("red", DIED), ("red", BUG)], [("red", BUG)], "unsettled"),
     ([("red", DIED), ("red", DIED)], [("red", DIED)], "before"),
@@ -470,9 +483,26 @@ def test_an_interpreter_kept_inside_the_checkout_is_no_part_of_a_failure(tmp_pat
     class Group(Exception):
         exceptions = (OSError("left open"), KeyError("name"))
     monkeypatch.setenv("OUROBOROS_TEST_TEMP_ROOT", str(tmp_path / "run"))
-    cause, within, words = plugin["_cause"](Group(f"<f at 0x7f1a> of {root / 'tests/test_a.py'} in {tmp_path / 'run/w/gw3/out.txt'}"))
+    cause, within, words = plugin["_cause"](Group(
+        f"\x1b[91m<f at 0x7f1a>\x1b[39;49;00m of {root / 'tests/test_a.py'} in {tmp_path / 'run/w/gw3/out.txt'}"))
     assert words.endswith("Group: <f at 0x> of tests/test_a.py in out.txt; over OSError: left open; over KeyError: 'name'")
     assert cause[2:] == ["OSError", "OSError: left open", "KeyError", "KeyError: 'name'"] and len(within) == len(cause)
+    # An error under another one, which no statement of the tree led to, is its type: a library's words name a port.
+    outer = ValueError("the service did not answer")
+    outer.__cause__ = OSError("port=56392")
+    assert plugin["_cause"](outer)[0] == ["ValueError", "ValueError: the service did not answer", "OSError"]
+    # Two methods of one name are told apart by their classes, and a test by each of the names it may be asked by.
+    source = root / "product.py"
+    source.write_text("class Backup:\n    def name(self): raise KeyError('name')\nclass Folder(Backup): pass\n", encoding="utf-8")
+    classes: dict = {}
+    exec(compile(source.read_text(encoding="utf-8"), str(source), "exec"), classes)
+    steps = []
+    for owner in ("Backup", "Folder"):
+        with pytest.raises(KeyError) as raised:
+            classes[owner]().name()
+        steps.append(plugin["_cause"](raised.value)[0][-1])
+    assert steps == [f"product.py::{owner}.name: def name(self): raise KeyError('name')" for owner in ("Backup", "Folder")]
+    assert plugin["_names"]("t.py::TestK::test_x[a::b]") == {"t.py", "t.py::TestK", "t.py::TestK::test_x", "t.py::TestK::test_x[a::b]"}
 
 
 ROWS = [{"event": "collection", "ids": ["t.py::red", "t.py::green"]},

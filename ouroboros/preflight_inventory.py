@@ -76,13 +76,16 @@ def pytest_configure(config):
                        if prefix.startswith(_root + os.sep))
     _emit("start")
 
+def _names(nodeid):
+    # What may be asked of a test: itself, without its parameters, its class or its module.
+    steps = nodeid.split("[", 1)[0].split("::")
+    return {nodeid, *("::".join(steps[:n]) for n in range(1, len(steps) + 1))}
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
     # The modules of a repeat are collected whole and only what it owes is kept: a test this tree lacks stops no other.
     if _only is not None:
-        names = {item: _plain(item.nodeid) for item in items}  # a name owes its test, its class, its module or one parameter
-        items[:] = [item for item in items if any(names[item] == name or names[item].startswith((name + "::", name + "["))
-                                                  for name in _only)]
+        items[:] = [item for item in items if not _only.isdisjoint(_names(_plain(item.nodeid)))]
 
 def _source_of(path):
     # A frame of no file (`<frozen importlib._bootstrap>`, in every failed import; `<string>`) has no source to name.
@@ -91,26 +94,33 @@ def _source_of(path):
     return os.path.relpath(path, _root).replace(os.sep, "/") if own else ""
 
 def _words(text):
-    """``text`` without what differs between two runs of one tree: addresses, this checkout's folder, temporary ones."""
+    """``text`` without what differs between two runs of one tree: colours, addresses, this checkout's folder and
+    temporary ones."""
     temporary = [place for place in (os.environ.get("OUROBOROS_TEST_TEMP_ROOT"), tempfile.gettempdir()) if place]
-    folders = [re.escape(place + os.sep) for place in _roots] + [
+    folders = [re.escape(place) + r"(?:[/\\\\]|(?![\\w.-]))" for place in _roots] + [
         re.escape(place) + r"""[^\\s'"]*[/\\\\]""" for place in (*temporary, *map(os.path.realpath, temporary))]
-    return re.sub("0x[0-9a-fA-F]+", "0x", re.sub("|".join(folders), "", str(text)))
+    return re.sub("0x[0-9a-fA-F]+", "0x", re.sub("|".join(folders), "", re.sub("\\x1b\\\\[[0-9;]*m", "", str(text))))
 
-def _function(entry):
+def _step(source, entry):
+    """``(statement under its function's name, the whole function)``. A method is named with its class, which tells two of
+    one name apart; a module or a lambda gives no function."""
+    held = entry.frame.f_locals.get("self", entry.frame.f_locals.get("cls"))
+    owner = "" if held is None else (held if isinstance(held, type) else type(held)).__name__ + "."
     try:
-        return "" if entry.name == "<module>" else " ".join(str(entry.frame.code.source()).split())
+        function = "" if entry.name.startswith("<") else " ".join(str(entry.frame.code.source()).split())
     except Exception:
-        return ""
+        function = ""
+    return f"{source}::{owner}{entry.name}: " + " ".join(str(entry.statement).split()), function
 
-def _cause(error):
+def _cause(error, own=True):
     """``(cause, within, words)``: the exception's type and the statements of this tree that led to it, then the same of
     each error of a group and of the one it was raised over; beside each statement, the function it stands in.
 
     No line number (an edit above moves it) and no value (it varies): preflight_whose.py compares these. A module
     that does not import is the exception behind pytest's CollectError; a syntax error is also its own line, and an
-    error no statement of the tree led to is told by its words. A test pytest-timeout ended was interrupted wherever it
-    happened to wait, so its place says nothing.
+    error no statement of the tree led to is told by its words, unless it only lies under another one (not ``own``: a
+    library's says a port). A test pytest-timeout ended was interrupted wherever it happened to wait, so its place says
+    nothing.
     """
     if type(error).__name__ == "CollectError" and error.__cause__ is not None:
         error = error.__cause__
@@ -119,16 +129,15 @@ def _cause(error):
     entries = info.traceback if error.__traceback__ else ()  # a member of a group may never have been raised
     if any(Path(str(entry.path)).name == "pytest_timeout.py" for entry in entries):
         return ["Timeout"], [""], words
-    steps = [(f"{source}::{entry.name}: " + " ".join(str(entry.statement).split()), _function(entry))
-             for entry in entries if (source := _source_of(entry.path))]
+    steps = [_step(source, entry) for entry in entries if (source := _source_of(entry.path))]
     if isinstance(error, SyntaxError):
         steps.append((f"{_source_of(error.filename) or error.filename}: {(error.text or '').strip()}", ""))
-    cause, within = map(list, zip((type(error).__name__, ""), *(steps or [(words, "")])))
+    cause, within = map(list, zip((type(error).__name__, ""), *(steps or [(words, "")] * own)))
     members = getattr(error, "exceptions", ())
-    for inner in (*(members if isinstance(members, (tuple, list)) else ()),
-                  error.__cause__ or (None if error.__suppress_context__ else error.__context__)):
+    under = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+    for inner in (*(members if isinstance(members, (tuple, list)) else ()), under):
         if isinstance(inner, BaseException):
-            more = _cause(inner)
+            more = _cause(inner, own=inner is not under)
             cause, within, words = cause + more[0], within + more[1], f"{words}; over {more[2]}"
     return cause, within, words
 

@@ -90,7 +90,7 @@ class Lanes:
         left = self.left()
         if not ids or left is not None and left <= 0:
             return whose.Session(collected=not ids, missing=missing, whole=not ids)
-        self.asked += 1
+        self.asked, said = self.asked + 1, ""
         if web:
             result = self.web(whose.web_files(ids), alone=True) or {}
             code, leaked, journal = result.get("returncode"), result.get("reap_error"), result.get("journal")

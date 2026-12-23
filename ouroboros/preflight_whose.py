@@ -23,6 +23,7 @@ verdicts; this module compares what their sessions recorded and runs nothing.
 """
 from __future__ import annotations
 
+from itertools import zip_longest
 import json
 from pathlib import Path, PureWindowsPath
 import re
@@ -151,18 +152,18 @@ def _readable(failures: list) -> bool:
 
 
 def _edited(step: str, step0: str, body: str, body0: str) -> bool:
-    """Whether the change rewrote a statement: neither version stands in the other's function. One that still does is
-    another step of it."""
+    """Whether the change rewrote a statement: neither version stands elsewhere in the other's function. One that still
+    does is another step of it. Without the functions (web tests) nothing is told to be rewritten."""
     (place, _, now), (place0, _, was) = step.partition(": "), step0.partition(": ")
-    return bool(body and body0) and place == place0 and was not in body and now not in body0
+    return bool(body and body0) and place == place0 and was not in body.replace(now, "") and now not in body0.replace(was, "")
 
 
 def _alike(here, there) -> bool:
     (phase, cause, text, *within), (phase0, cause0, text0, *within0) = here, there
     if not cause or (phase, cause) == (phase0, cause0):
         return bool(cause)
-    return bool(within and within0) and (phase, len(cause), text) == (phase0, len(cause0), text0) and all(
-        step == step0 or _edited(step, step0, body, body0) for step, step0, body, body0 in zip(cause, cause0, within[0], within0[0]))
+    steps = zip_longest(cause, cause0, *(within or [[]]), *(within0 or [[]]), fillvalue="")
+    return (phase, text) == (phase0, text0) and all(step == step0 or _edited(step, step0, *bodies) for step, step0, *bodies in steps)
 
 
 def same_failure(here: list, there: list) -> bool:
@@ -293,6 +294,12 @@ def _failed(row: dict) -> str:
     return f"({phase}, {label(', '.join(cause[:2]) if phase == LOST else cause[0]) if cause else 'cause unread'})"
 
 
+def _at(failure: list) -> str:
+    """The step a failure stood at: two of them can say the same words."""
+    step = next((step for step in reversed(failure[1]) if "::" in step), "")
+    return f" [{_said([step])}]" if step else ""
+
+
 def _said(texts: list) -> str:
     text = label(texts[0]) if texts else ""
     return text if len(text) <= SHOWN_TEXT else text[:SHOWN_TEXT] + "…"
@@ -304,8 +311,9 @@ def _entries(record: dict) -> list:
     if rows := record["broken"]:
         found.append((f"BROKEN BY THIS CHANGE ({len(rows)})", [
             f"{label(row['id'])} {_failed(row)}; without the change: {', '.join(dict.fromkeys(row['without'].values()))}\n    "
-            + _said(_texts(row["failures"]))
-            + (f"\n    without the change it says: {_said(_texts(row['failures_without']))}" if row.get("failures_without") else "")
+            + _said(_texts(row["failures"])) + _at(row["failures"][0])
+            + (f"\n    without the change: {_said(_texts(row['failures_without']))}{_at(row['failures_without'][0])}"
+               if row.get("failures_without") else "")
             for row in rows]))
     if rows := record["unsettled"]:
         why = "; ".join(f"{commit[:12]} could not be asked ({_said([problem])})" for commit, problem in record.get("unasked", {}).items())
@@ -351,6 +359,7 @@ def summary(kept: Optional[dict]) -> str:
 # of this tree in its stack; a parent that only counts failed subtests is no failure of its own; a file that ended
 # before its tests could is one item named by the file, with what it printed as its text.
 NODE_REPORTER = r"""import { readFileSync, realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -371,14 +380,19 @@ function statement(place, line, name) {  // `place`: a path or a file URL, as No
 }
 
 const FRAME = /^\s*at (?:(.*?) \()?((?:file:\/\/|\/|[A-Za-z]:\\).*?):(\d+):\d+\)?$/;
-const clean = (text) => String(text ?? '').replaceAll(root + sep, '');
+// What differs between two runs of one tree: this checkout's folder and temporary ones.
+const literal = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const FOLDERS = new RegExp([literal(root + sep), ...[tmpdir(), real(tmpdir())].map((place) => `${literal(place)}[^\\s'"]*[/\\\\]`)].join('|'), 'g');
+const clean = (text) => String(text ?? '').replace(FOLDERS, '');
 const chain = (stack) => String(stack ?? '').split('\n').map((line) => line.match(FRAME)).filter(Boolean)
   .flatMap(([, name, place, line]) => statement(place, line, name)).reverse();  // what raised it last, as Python has it
 
-// An error whose stack holds no line of the tree (a module that is not there, a syntax error) is told by its words.
-const told = (error) => {
-  const frames = chain(error?.stack);
-  return [error?.name ?? typeof error, ...(frames.length ? frames : [clean(error?.message ?? error)]), ...(error?.cause ? told(error.cause) : [])];
+// An error whose stack holds no line of the tree (a module that is not there, a syntax error) is told by its words, unless
+// it only lies under another one; a group is told by each of its errors.
+const told = (error, own = true) => {
+  const frames = chain(error?.stack), members = Array.isArray(error?.errors) ? error.errors : [];
+  return [error?.name ?? typeof error, ...(frames.length || !own ? frames : [clean(error?.message ?? error)]),
+    ...members.flatMap((member) => told(member)), ...(error?.cause ? told(error.cause, false) : [])];
 };
 
 // What ended a file: Node names the place, quotes its line, then prints the error and its stack.
@@ -392,28 +406,35 @@ function uncaught(printed) {
 }
 
 export default async function* gate(source) {
-  const ids = [], said = new Map(), noted = new Map(), open = new Map();
+  const ids = [], said = new Map(), noted = new Map(), open = new Map(), titles = new Map();
   for await (const { type, data } of source) {
     const place = real(data?.file ?? '');  // relative to web/ where a file's output is reported, absolute elsewhere
     if (type === 'test:stderr') { said.set(place, (said.get(place) ?? '') + data.message); continue; }
-    if (type === 'test:diagnostic') { noted.set(place, data.message); continue; }  // a promise nobody took is told here
+    if (type === 'test:diagnostic') {  // a promise nobody took is told here, with the line it was made at
+      noted.set(place, [...(noted.get(place) ?? []), clean(data.message).replace(/:\d+:\d+/g, '')]);
+      continue;
+    }
     if (type === 'test:start') { open.set(place, [...(open.get(place) ?? []).slice(0, data.nesting), data.name]); continue; }
     if (type !== 'test:pass' && type !== 'test:fail') continue;
-    const file = inTree(place), whole = data.nesting === 0 && inTree(real(data.name)) === file && file;
-    const id = whole ? file : `${file}::${[...(open.get(place) ?? []).slice(0, data.nesting), data.name].join(' > ')}`;
     if (data.details?.type === 'suite' && type === 'test:pass') continue;
     const error = data.details?.error, cause = error?.cause ?? error;
     if (type === 'test:fail' && error?.failureType === 'subtestsFailed') continue;
-    if (!whole) ids.push(id);
+    const file = inTree(place), whole = data.nesting === 0 && inTree(real(data.name)) === file && file;
+    let id = whole ? file : `${file}::${[...(open.get(place) ?? []).slice(0, data.nesting), data.name].join(' > ')}`;
+    if (!whole) {  // a file may hold two tests of one title (a loop over a table): the second is `title (2)`
+      titles.set(id, (titles.get(id) ?? 0) + 1);
+      if (titles.get(id) > 1) id += ` (${titles.get(id)})`;
+      ids.push(id);
+    }
     const excused = data.skip !== undefined || data.todo !== undefined;  // a failing todo does not fail the run
     if (type === 'test:pass' || excused) {
       yield row('report', { nodeid: id, when: 'teardown', outcome: excused ? 'skipped' : 'passed' });
       continue;
     }
     const printed = said.get(place) ?? '', thrown = uncaught(printed);
-    const text = clean(whole ? printed.trim() || noted.get(place) : cause?.message ?? cause);
+    const text = clean(whole ? printed.trim() || noted.get(place)?.join('\n') : cause?.message ?? cause);
     const why = error?.failureType === 'testTimeoutFailure' ? ['Timeout'] : !whole ? told(cause) : thrown.length ? thrown
-      : noted.has(place) ? ['noticed', clean(noted.get(place))] : text ? [] : [`ended with ${error?.signal ?? error?.exitCode} and said nothing`];
+      : noted.has(place) ? ['noticed', ...noted.get(place)] : text ? [] : [`ended with ${error?.signal ?? error?.exitCode} and said nothing`];
     yield row(whole ? 'collector' : 'report', { nodeid: id, when: 'call', outcome: 'failed', cause: why, text });
   }
   yield row('collection', { ids });
