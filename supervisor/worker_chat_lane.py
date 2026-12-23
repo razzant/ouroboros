@@ -499,6 +499,8 @@ def admit_owner_turn(
                 except (StoreBusy, StoreMigrating) as exc:
                     raise LateResultWaiting("source admission proof is temporarily unavailable") from exc
                 deferred = False
+            elif (task_metadata or {}).get("act_refused") and wake_gate_refusal():
+                return None  # the program's own turn (``promotion_intent.ACT_REFUSED``): no notice about words nobody sent
             else:
                 gate = None
                 closed_quiz_intake = bool(quiz and queue.RETURNS_NAMED)

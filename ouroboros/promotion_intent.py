@@ -159,12 +159,12 @@ def reconcile_promotion_intents(root: Any, *, protected: set[str], debt: str = "
     """At boot with prior workers proved gone: settle only proven unadmitted intent. ``debt``: an obligation set that
     gets, in the same transaction, a row for each ``not_started`` picker intent (its claim id, empty if prepared before).
     A start another work sent owes that work a letter, written with the verdict as well (``obligations.SENT_NOTES``).
-    ``given_up``: the id, token, reason and detail of the one start the running supervisor's handler has left; only a
-    record that still proves its admission never began settles it, with that cause."""
+    ``given_up``: the id, token, outcome, reason and detail of the one start the running supervisor's handler has left:
+    settled with that cause when it was refused, or its record still proves that its admission never began."""
     from ouroboros.task_results import list_task_results
 
     report = {"not_started": [], "held": []}
-    only, its_token, *cause = given_up or ("", "", "the program restarted before it was admitted")
+    only, its_token, outcome, *cause = given_up or ("", "", "", "the program restarted before it was admitted")
     for row in ([load_task_result(root, only, strict=True) or {}] if only else
                 list_task_results(root, statuses=["requested"], strict=True)):
         tid = str(row.get("task_id") or row.get("id") or "")
@@ -182,7 +182,7 @@ def reconcile_promotion_intents(root: Any, *, protected: set[str], debt: str = "
             if (current.get("status") != "requested" or actual.get("status") != "emitted"
                     or actual.get("routing_token") != token):
                 return None
-            unadmitted = (actual.get("phase") == "prepared" and bool(current.get("promotion_intent"))
+            unadmitted = ((actual.get("phase") == "prepared" or outcome == "refused") and bool(current.get("promotion_intent"))
                           and not any(current.get(key) for key in (
                               "admitted_dispatch", "admitted_dispatch_mark", "execution_owner", "started_at")))
             if only and not unadmitted:  # it may still land: only a boot, with every worker gone, may hold it

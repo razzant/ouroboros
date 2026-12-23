@@ -936,7 +936,7 @@ def test_an_inherited_opening_is_named_with_the_way_to_choose_another(tmp_path, 
     _queue, _workers, turn, (a, b, _c), events, _sup = _owner_turn(tmp_path, monkeypatch, "words_and_file")
     start = lambda title, **chosen: _start_task(turn, "Check the seed table totals", title=title, workspace="none", **chosen)
     inherited = start("Inherited")
-    assert inherited.startswith("OK: task") and events[-1]["client_message_id"] == "owner-a"
+    assert inherited.startswith("Queued to start: separate task") and events[-1]["client_message_id"] == "owner-a"
     assert f"It answers the owner message {owner_row_address(a)} (inherited): «{A_WORDS[:20]}" in inherited, inherited
     assert "You hold 2 other message(s) of theirs" in inherited and "owner_source" in inherited
     assert "You hold" not in start("Chosen", owner_source=owner_row_address(b))
