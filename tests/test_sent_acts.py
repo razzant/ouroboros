@@ -26,7 +26,7 @@ from ouroboros.utils import utc_now_iso
 from supervisor import queue, steering, workers
 from supervisor.events import EVENT_HANDLERS
 from tests._shared import write_queue_document
-from tests.test_swarm_host_admission import host  # noqa: F401 -- the real queue, pool and admission of one supervisor
+from tests._swarm_host import host  # noqa: F401 -- the real queue, pool and admission of one supervisor
 
 TARGET, TELLER = "example-target", "example-teller"
 
@@ -91,7 +91,8 @@ def test_a_note_is_answered_at_once_and_told_once_when_the_late_lane_delivers_it
     desk.work(TARGET, title="Catalogue the moths")
     desk.work(TELLER)
     ctx = desk.teller()
-    reads = []
+    reads, saved = [], []
+    ctx.event_queue.put_nowait = lambda event: saved.append(desk.owed()) or desk.lane.append(event)
     monkeypatch.setattr(routing_wait, "recorded_act_receipt",
                         lambda *a, _read=routing_wait.recorded_act_receipt: reads.append(a) or _read(*a))
 
@@ -102,7 +103,7 @@ def test_a_note_is_answered_at_once_and_told_once_when_the_late_lane_delivers_it
                       "If it is refused, that comes back here while this work runs, later to its room or its result. "
                       "Nothing to check or send again.")
     assert reads == [] and ctx._active_builtin_tool_result is None, "no look at the lane, and no error"
-    assert desk.owed() == {event["relay_id"]: {"event": event}}, "saved whole before it was sent"
+    assert saved == [{event["relay_id"]: {"event": event}}] == [desk.owed()], "its row was whole when it went on the bus"
     assert boundary(desk, ctx) == (False, []), "still queued: nothing to tell yet"
 
     desk.catch_up()
@@ -510,6 +511,8 @@ def test_a_note_that_landed_before_the_restart_is_never_told_as_refused(desk, mo
         if proof == "mailbox":
             crash.setattr(steering, "_steer_receipt", lambda *a, **k: {})
         desk.catch_up()
+    if proof == "receipt":  # each proof stands without the other
+        monkeypatch.setattr(steering, "_held_relay", lambda *a: {})
     assert len(desk.owed()) == 1
     desk.end(TARGET)
     restarted(desk)
@@ -897,10 +900,11 @@ def test_a_connector_waits_for_a_start_only_while_somebody_prepares_it(desk, hel
 def test_a_returned_call_holds_nothing_for_an_act_that_is_only_queued(desk):
     from ouroboros.tool_custody import claim_still_owns_effect
 
-    receipts = [{"type": "steer_task", "routing_token": "note", "client_message_id": "agent-steer:note", "task_id": ""},
-                {"type": "promote_chat_to_task", "routing_token": "start", "task_id": "started", "client_message_id": ""}]
+    receipts = [{"type": "promote_chat_to_task", "routing_token": "start", "task_id": "started", "client_message_id": ""},
+                {"type": "steer_task", "routing_token": "note", "client_message_id": "agent-steer:note", "task_id": ""}]
     move = {"type": "ensure_project_scope", "routing_token": "move", "client_message_id": "agent-steer:move", "task_id": TELLER}
     assert claim_still_owns_effect(desk.root, {"state": "returned", "control_receipts": receipts}) is False
-    assert claim_still_owns_effect(desk.root, {"state": "owner_dead", "control_receipts": receipts}) is True
+    for one in receipts:  # a call whose owner died never answered: each act it may have sent is still looked up
+        assert claim_still_owns_effect(desk.root, {"state": "owner_dead", "control_receipts": [one]}) is True
     assert claim_still_owns_effect(desk.root, {"state": "returned", "control_receipts": [move]}) is True
     assert claim_still_owns_effect(desk.root, {"state": "returned", "host_unconfirmed": "x", "control_receipts": []}) is True

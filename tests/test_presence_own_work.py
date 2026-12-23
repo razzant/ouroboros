@@ -14,6 +14,7 @@ import pytest
 
 from ouroboros.presence_authority import PresenceAuthorityError, presence_ceiling_from_payload, presence_ceiling_payload
 from tests._presence_authority_fixtures import _ceiling
+from tests._sent_acts import returned
 from tests.frozen_presence_capabilities import PresenceToolTarget
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.tools.registry import ToolContext, ToolRegistry
@@ -296,14 +297,6 @@ def _steering_turn(root, supervisor_ctx, emitted):
     )
 
 
-def _returned(root, sender):
-    """The letters a refused note brought back to its sender's mailbox, in order."""
-    from ouroboros.owner_mailbox import drain_owner_entries
-
-    return [row["text"] for row in drain_owner_entries(root, sender)
-            if (row.get("work_attention") or {}).get("kind") == "act_refused"]
-
-
 def test_presence_steer_reaches_pending_and_running_own_work_as_task_authored_text(tmp_path, monkeypatch):
     import supervisor.queue as queue
     from ouroboros.owner_mailbox import drain_owner_entries
@@ -344,7 +337,7 @@ def test_presence_steer_reaches_pending_and_running_own_work_as_task_authored_te
 
     for target in ("foreign-work", "owner-work"):
         refused = _tell_task(turn, target, "stop")
-        assert "Queued for" in refused and "presence_work_not_related" in _returned(tmp_path, turn.task_id)[-1]
+        assert "Queued for" in refused and "presence_work_not_related" in returned(tmp_path, turn.task_id)[-1]
         assert drain_owner_entries(tmp_path, target) == []
     assert "Queued for" in _tell_task(turn, "thread-leader", exact)  # owner 06.11, 4=A: a note to the thread's work
     assert [entry["text"] for entry in drain_owner_entries(tmp_path, "thread-leader")] == [exact]
@@ -828,7 +821,7 @@ def test_a_presence_child_steers_only_its_bindings_work_through_the_supervisor(t
     for target in ("foreign-work", "owner-work"):
         refused = _tell_task(turn, target, "stop")
         assert "Queued for" in refused
-        assert "presence_work_not_related" in _returned(child.get("child_drive_root") or tmp_path, child["id"])[-1]
+        assert "presence_work_not_related" in returned(child.get("child_drive_root") or tmp_path, child["id"])[-1]
         assert drain_owner_entries(tmp_path, target) == []
     assert all(evt["presence_binding_id"] == BINDING and evt["issuer"]["kind"] == "task" for evt in emitted)
 
@@ -948,7 +941,7 @@ def test_a_cyber_acting_presence_child_steers_and_answers_its_parent_through_the
 
     results = {row["tool_call_id"]: row["content"] for row in calls[-1] if row.get("role") == "tool"}
     assert "Queued for" in results["steer-foreign-work"]
-    assert "presence_work_not_related" in _returned(child.get("child_drive_root") or tmp_path, child["id"])[-1]
+    assert "presence_work_not_related" in returned(child.get("child_drive_root") or tmp_path, child["id"])[-1]
     assert "Queued for" in results["steer-running-work"]
     assert drain_owner_entries(tmp_path, "foreign-work") == []
     assert [entry["source_task_id"] for entry in drain_owner_entries(tmp_path, "running-work")] == [child["id"]]

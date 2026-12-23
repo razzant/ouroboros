@@ -14,6 +14,8 @@ import types
 
 import pytest
 
+from tests._sent_acts import told
+
 TS = "2026-11-20T10:00:00+00:00"
 FIELDS = ("chat_id", "client_message_id", "ts", "text_sha256")
 
@@ -356,15 +358,6 @@ def _uploads(tmp_path):
                                         {"path": str(notes), "label": "report staged at start.txt"}]}
 
 
-def _told(tmp_path, ctx):
-    from ouroboros.routing_wait import append_routing_receipts
-
-    messages = []
-    append_routing_receipts(types.SimpleNamespace(tools=types.SimpleNamespace(_ctx=ctx), messages=messages,
-                                                  drive_root=tmp_path))
-    return [line for message in messages for line in message["content"].splitlines() if line.startswith("- ")]
-
-
 @pytest.mark.parametrize("declared", [2, 5, 0], ids=["all-listed", "more-declared", "no-outcome-recorded"])
 def test_a_start_answers_with_pending_files_and_its_landing_names_each_one_left_out(tmp_path, declared):
     from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
@@ -375,18 +368,18 @@ def test_a_start_answers_with_pending_files_and_its_landing_names_each_one_left_
             "report staged at start.txt (pending with its admission).") in out, out
     [event] = ctx.pending_events
     assert [spec["label"] for spec in event["attachment_uploads"]] == ["table.csv", "report staged at start.txt"]
-    assert _told(tmp_path, ctx) == []
+    assert told(tmp_path, ctx) == []
     write_task_result(tmp_path, event["task_id"], STATUS_SCHEDULED, attachment_manifest=[
         {"ordinal": 0, "status": "rejected", "reason": "copy_failed", "label": "table.csv"},
         {"ordinal": 1, "status": "staged", "reason": "", "label": "report staged at start.txt"}] if declared else [],
         **({"task_contract": {"attachment_manifest_ref": {"count": declared}}} if declared > 2 else {}),
         promotion_admission={"status": "scheduled", "routing_token": event["routing_token"]})
-    [line] = _told(tmp_path, ctx)
+    [line] = told(tmp_path, ctx)
     unread = {2: 0, 5: 3, 0: 2}[declared]  # an outcome nobody read is never called a refusal
     said = (", files not staged: table.csv (copy_failed)" if declared else "") + (
         f", no outcome read for {unread} file(s): see the new work's own input manifest" if unread else "")
     assert f": scheduled{said}, recorded" in line, line
-    assert "report staged at start.txt" not in line and _told(tmp_path, ctx) == []
+    assert "report staged at start.txt" not in line and told(tmp_path, ctx) == []
 
 
 # --- fresh and historical files at admission -------------------------------------------------------------------------

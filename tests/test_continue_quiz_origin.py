@@ -1436,7 +1436,7 @@ def test_a_source_file_that_cannot_be_staged_is_named_and_never_refuses_the_star
     from ouroboros.chat_uploads import uploads_dir
     from ouroboros.owner_relay import owner_row_address
     from ouroboros.tools.control import _start_task
-    from tests.test_start_task_source_files import _told
+    from tests._sent_acts import told
 
     _queue, workers, turn, (_a, b, _c), _events, _sup = _owner_turn(tmp_path, monkeypatch, "words_and_file")
     starter, choice, known = turn, {"owner_source": owner_row_address(b)}, set()
@@ -1450,7 +1450,7 @@ def test_a_source_file_that_cannot_be_staged_is_named_and_never_refuses_the_star
     starter.unconfirmed_routing_acts = []
     out = _start_task(starter, "Draw a chart of the totals", title="Chart", workspace="none", **choice)
     assert out.startswith("Queued to start: separate task") and "seed-counts.csv (pending with its admission)" in out, out
-    assert "files not staged: seed-counts.csv (source_missing)" in _told(tmp_path, starter)[0], "named with its landing"
+    assert "files not staged: seed-counts.csv (source_missing)" in told(tmp_path, starter)[0], "named with its landing"
     [new] = [task for task in workers.PENDING if task["id"] not in known]
     assert [(row["label"], row["status"], row["reason"]) for row in new["attachments"]] == [
         ("seed-counts.csv", "rejected", "source_missing")]

@@ -428,7 +428,7 @@ def test_a_declared_stamp_carries_no_owner_schedules_writer_kind():
 def test_a_declared_start_names_its_level_and_a_cap_refusal_says_what_to_do(promote_root, monkeypatch, level):
     """Through the real promote path: the answer names the level the declared root runs at; the letter of a cap refusal
     names the way forward once, in one sentence."""
-    from tests.test_presence_own_work import _returned
+    from tests._sent_acts import returned
     from ouroboros import consciousness_authority
     from ouroboros.tools.control_routing import MINE_WAY_FORWARD
 
@@ -439,5 +439,5 @@ def test_a_declared_start_names_its_level_and_a_cap_refusal_says_what_to_do(prom
     assert root["metadata"]["consciousness_autonomy"] == level
     refused, _event, enqueued, _ = _owner_start(promote_root, monkeypatch, blocked="consciousness_task_limit", mine=True)
     assert refused.startswith("Queued to start: separate task") and enqueued == [], refused
-    [letter] = _returned(promote_root, "turn-1")
+    [letter] = returned(promote_root, "turn-1")
     assert letter.count(MINE_WAY_FORWARD.rstrip(".")) == 1 and ".." not in letter, letter

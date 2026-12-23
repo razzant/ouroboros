@@ -17,7 +17,8 @@ import pytest
 
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.tools.registry import ToolContext
-from tests.test_presence_own_work import BINDING, OTHER, _presence, _registry, _returned, _supervisor
+from tests._sent_acts import returned
+from tests.test_presence_own_work import BINDING, OTHER, _presence, _registry, _supervisor
 from tests.test_presence_owner_contact import _pooled_metadata as _pooled  # what a (re)admitted worker hands its tools
 from tests.test_schedule_occurrence import q as _q
 from tests._cases import case_folders
@@ -204,7 +205,7 @@ def test_an_old_late_answer_root_resumes_as_the_owners_work_and_its_place_still_
     assert acting_sent == []
     acting_ctx.event_queue = types.SimpleNamespace(put_nowait=lambda event: _handle_steer_task(event, pool))
     assert "Queued for" in _tell_task(acting_ctx, peer["id"], "Stop")  # no published queue here: the supervisor judges it
-    assert "presence_work_not_related" in _returned(tmp_path, acting_ctx.task_id)[-1]
+    assert "presence_work_not_related" in returned(tmp_path, acting_ctx.task_id)[-1]
     assert presence_binding_authority_metadata(acting_ctx.task_metadata) == AUTHORITY
     assert _scheduled_tasks_digest(env, acting)["standing"] == []
     assert asks_for_a_secret(acting_ctx) == "a Presence conversation does not ask the owner for secrets"

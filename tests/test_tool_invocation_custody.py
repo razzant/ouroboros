@@ -184,6 +184,20 @@ def test_control_event_receipt_survives_unwind_and_reconciles_exact_identity(tmp
     _assert_consumers(tmp_path, registry, queue, workers, receipt_token != 'exact-token')
 
 
+@pytest.mark.parametrize('token, status, settled', [
+    ('exact-token', 'scheduled', True), ('exact-token', 'not_started', True), ('exact-token', 'rejected', True),
+    ('other-token', 'scheduled', False), ('exact-token', 'emitted', False)])
+def test_a_dead_calls_start_is_settled_only_by_its_own_admission(tmp_path, token, status, settled):
+    """Its owner died before the call returned, so nothing else says whether the start it may have sent took effect."""
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tool_custody import claim_still_owns_effect
+
+    write_task_result(tmp_path, 'promoted', {'scheduled': 'scheduled', 'emitted': 'requested'}.get(status, 'failed'),
+                      promotion_admission={'status': status, 'routing_token': token})
+    receipt = {'type': 'promote_chat_to_task', 'task_id': 'promoted', 'routing_token': 'exact-token', 'client_message_id': ''}
+    assert claim_still_owns_effect(tmp_path, {'state': 'owner_dead', 'control_receipts': [receipt]}) is not settled
+
+
 def test_a_returned_call_whose_start_is_only_queued_holds_no_consumer(tmp_path, monkeypatch):
     """The start answers for itself from its saved intent: the call that sent it blocks neither a sleep, a Pause nor a
     Continue while the supervisor has not reached it."""

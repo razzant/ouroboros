@@ -215,7 +215,7 @@ def test_supervisor_steering_follows_the_canonical_binding_over_a_stale_queue_ro
     from ouroboros.project_dialogue import AGENT_RECEIPT_ID_PREFIX
     from ouroboros.tools.control import _tell_task
     from supervisor.events import _handle_steer_task
-    from tests.test_presence_own_work import _returned
+    from tests._sent_acts import returned
 
     monkeypatch.setattr(queue, "DRIVE_ROOT", str(tmp_path))
     names = ("theirs-pending", "theirs-running", "mine-pending", "legacy-pending", "torn-carrier")
@@ -237,7 +237,7 @@ def test_supervisor_steering_follows_the_canonical_binding_over_a_stale_queue_ro
         assert len(drain_owner_entries(tmp_path, target)) == 1
     for target in ("theirs-pending", "theirs-running", "torn-carrier"):
         assert "Queued for" in _tell_task(turn, target, "stop"), target
-        assert "presence_work_not_related" in _returned(tmp_path, turn.task_id)[-1], target
+        assert "presence_work_not_related" in returned(tmp_path, turn.task_id)[-1], target
         assert drain_owner_entries(tmp_path, target) == []
 
     def stamped(stamp, token):  # the entries this one event adds
