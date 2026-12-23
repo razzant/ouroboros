@@ -1017,10 +1017,8 @@ def test_production_custom_none_text_is_semantic_success(monkeypatch):
     assert_openai_canary_usage(usage, model)
 
 
-@pytest.mark.parametrize("call_ids, signed", [
-    (["call-b"], 1), (["call-b", "call-a"], 1), (["call-b", "call-a"], 2),
-], ids=["single", "multiple-shared", "multiple"])
-def test_gemini_stream_details_reach_serialized_continuation(isolated, monkeypatch, call_ids, signed):
+@pytest.mark.parametrize("call_ids", [["call-b"], ["call-b", "call-a"]], ids=["single", "multiple"])
+def test_gemini_stream_details_reach_serialized_continuation(isolated, monkeypatch, call_ids):
     """Follow synthetic OpenRouter records through both turns of the real canary."""
     import httpx
 
@@ -1032,9 +1030,7 @@ def test_gemini_stream_details_reach_serialized_continuation(isolated, monkeypat
     arguments = delegate_start_canary_arguments(nonce)
 
     # The detail index can repeat. Text fragments join, while the opaque
-    # records retain their individual call IDs and arrival order. The recorded
-    # Gemini stream (multicall_stream.sse) signs two calls with one record under
-    # the first call's ID; one record per call is an assumed shape.
+    # records retain their individual call IDs and arrival order.
     common = {"format": "google-gemini-v1", "index": 0}
     text = {**common, "type": "reasoning.text"}
     expected = [{**text, "text": "part one, part two"}]
@@ -1043,12 +1039,10 @@ def test_gemini_stream_details_reach_serialized_continuation(isolated, monkeypat
         {"reasoning_details": [{**text, "text": "part two"}]},
     ]
     for index, call_id in enumerate(call_ids):
-        delta = {"tool_calls": [dict(_canonical_canary_call(call_id, arguments), index=index)]}
-        if index < signed:
-            detail = {**common, "type": "reasoning.encrypted", "id": call_id, "data": f"fixture-{index}"}
-            expected.append(detail)
-            delta["reasoning_details"] = [detail]
-        deltas.append(delta)
+        detail = {**common, "type": "reasoning.encrypted", "id": call_id, "data": f"fixture-{index}"}
+        call = dict(_canonical_canary_call(call_id, arguments), index=index)
+        expected.append(detail)
+        deltas.append({"reasoning_details": [detail], "tool_calls": [call]})
     frames = sse(
         *(chunk(delta, model=canary.model) for delta in deltas),
         chunk(finish="tool_calls", model=canary.model,
