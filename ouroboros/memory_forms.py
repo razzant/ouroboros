@@ -303,6 +303,8 @@ def swallowed(snapshot, step, ident, selected):
     uppers = selected.lower.get((step, ident))
     if uppers and any(upper in selected for upper in uppers):
         return True
+    if step in ("F2", "F7p") and ident.startswith("bare:") and selected.by_step.get("F7a"):
+        return (step, ident[5:]) in selected  # under this room's range a row's opening and its address read alike
     if step not in ("F6w", "F6g"):
         return False
     if not (selected.by_step.get("F6g") or selected.by_step.get("F6a")):
