@@ -474,6 +474,21 @@ def test_a_restart_does_not_begin_the_lap_again(tmp_path, monkeypatch):
     assert row["cursor"] == "" and row["lap"] == [] and [(hold["class"], hold["count"]) for hold in row["holds"]] == [("run_open", 1)]
 
 
+def test_a_stop_among_the_checkouts_leaves_the_laps_end_to_the_next_pass(tmp_path, monkeypatch):
+    root, source = _frozen(tmp_path)
+    done = _seat(root, source, "op-done")
+    _custody(monkeypatch, settled=[done])
+    (root / "state" / "review_checkouts" / "a-checkout").mkdir()
+    stopping, asked = threading.Event(), []
+    monkeypatch.setattr(rp, "_retire_checkouts", lambda *_args: asked.append(1) or stopping.set())
+    cut = rp.prune_review_checkouts(root, set(), stop=stopping.is_set)
+    assert (cut["cursor"], cut["released"], cut.get("rested")) == (done.parent.name, 1, None) and cut["partial"]
+    stopping.clear()
+    monkeypatch.setattr(rp, "_retire_checkouts", lambda *_args: asked.append(2))
+    whole = rp.prune_review_checkouts(root, set(), after=cut["cursor"], lap=cut["lap"])
+    assert asked == [1, 2] and whole["cursor"] == "" and not whole.get("partial")
+
+
 @pytest.mark.parametrize("pointer", ["kept", "overwritten", "junction"])
 def test_git_takes_a_linked_copy_whole_in_its_own_process(tmp_path, monkeypatch, pointer):
     """The server's threads share one interpreter: unlinked there, a copy of thousands of files took minutes."""

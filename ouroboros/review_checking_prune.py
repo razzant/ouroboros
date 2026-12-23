@@ -902,6 +902,8 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
             _retire_checkouts(data_root, checkouts, live, cutoff, sources, stopped, holds, report)
         elif checkouts:  # a seat could not be judged: the checkouts wait, and the row keeps their holds
             report["partial"] = True
+        if stopped():  # the lap's end, and the checkouts it had not judged, is the next pass's
+            return {**report, "skipped": "stopped", "partial": True}
         report.update(cursor="", lap=[])  # before the homes that hold no copy: a busy installation has thousands
         if views:  # existing once-per-process recovery pass; no periodic historical scan
             from ouroboros.workspace_preflight import restore_seat_scratch_notes
@@ -935,6 +937,6 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
             report["views_done"] = True
         return report
     except Exception as exc:  # housekeeping never breaks startup or maintenance
-        return {**report, "errors": [*report["errors"], f"{type(exc).__name__}: {exc}"]}
+        return {**report, "partial": True, "errors": [*report["errors"], f"{type(exc).__name__}: {exc}"]}
     finally:
         _PASS_LOCK.release()
