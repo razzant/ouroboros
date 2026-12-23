@@ -304,7 +304,9 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
         // so nothing opens, hydrates or is picked on a map before the reveal itself lands. A task's card as exact() picks
         // it, else its drawn row; by the rule every landing here keeps (`elsewhere`), and none kept hidden.
         draws(address) {
-            const lands = (node) => node && !elsewhere(node) && !node.closest?.('[hidden]');
+            // A card out of the feed stands again only if it still has work to show (`replyable`, chat_reply.js syncCard).
+            const lands = (node) => (node?.isConnected || records.get(node?.dataset.taskId)?.replyable)
+                && !elsewhere(node) && !node.closest?.('[hidden]');
             return Boolean(address.startsWith('task:') ? lands(cardOf(address))
                 : [...feed.querySelectorAll('[data-row-address]')].some((node) => node.dataset.rowAddress === address && lands(node)));
         },

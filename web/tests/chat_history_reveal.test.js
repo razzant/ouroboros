@@ -606,7 +606,7 @@ test('a card out of the feed stands again for every landing in it, asked of the 
         const before = env.el('div', { className: 'chat-live-card', dataset: { taskId: 'e', rowAddress: 'task:e', episodeOf: 'w' } });
         before.hidden = true;
         const records = new Map([[wake, ''], [helper, 'w'], [before, '']].map(([root, parentGroupId]) => [root.dataset.taskId,
-            { groupId: root.dataset.taskId, root, parentGroupId, isSubagent: root === helper, items: [] }]));
+            { groupId: root.dataset.taskId, root, parentGroupId, isSubagent: root === helper, items: [], replyable: true }]));
         records.get('h').items = [{ replyAddress: line }];
         const asked = [];
         const reveal = createHistoryReveal({ feed, records, present: () => true, reading: { claim: () => () => true },
@@ -619,8 +619,12 @@ test('a card out of the feed stands again for every landing in it, asked of the 
             assert.deepEqual(asked.splice(0).filter((id) => id !== 'w'), [], 'the outermost card alone');
             assert.equal(wake.isConnected, true);
         };
-        assert.equal(reveal.draws('task:w'), true, 'its landing needs no read');
+        assert.deepEqual(['task:w', 'task:h', 'task:e'].map((address) => reveal.draws(address)), [true, true, true], 'its landings need no read');
         assert.deepEqual([asked, wake.isConnected], [[], false]);
+        // One that left because nothing of its work is left to show keeps its address, and no landing finds it.
+        records.get('w').replyable = false;
+        assert.equal(reveal.draws('task:w'), false);
+        records.get('w').replyable = true;
         await lands(() => reveal.exact('task:w'), wake);
         await lands(() => reveal.exact('task:h'), helper);
         await lands(() => reveal.exact('task:e'), wake);
