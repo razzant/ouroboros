@@ -15,8 +15,8 @@ One intention, one record, three kinds of fact the mind writes through ``plan_ta
 
 Everything else is derived here and never stored: the open objections (a fold over
 EACH SEAT'S OWN replies to stored revisions — an objection stands until the same seat
-lists it under ``withdrawn``; omission keeps it and flags ``not_adjudicated``; an
-unparseable reply changes nothing; a reading's reply is advice and moves no objection),
+lists it under ``withdrawn``; omission keeps it and flags ``not_adjudicated``; a reply
+whose object is broken withdraws nothing; a reading's reply is advice and moves no objection),
 who last saw which revision, the gate projection
 (``gate_projection``), the claims view (``acceptance_view``) and the review
 history the context views read (``record_history``). There is no cycle counter, no
@@ -196,22 +196,26 @@ def validate_record(value: Any) -> Dict[str, Any]:
 
 _REPLY_KEYS = ("prose", "objections", "withdrawn")
 _LONE_SURROGATE = re.compile(r"[\ud800-\udfff]")
+_REPLY_START = re.compile(r'\{\s*"(?:prose|objections|withdrawn)"\s*:')
+_OBJECTIONS = re.compile(r'"objections"\s*:')
+_FENCE_AND_BLANKS = "` \r\n\t"  # what may follow the reply object
 
 
 def _reply_object(text: str) -> Optional[Dict[str, Any]]:
     """The reply object in a participant's text: scanning every ``{``, the first JSON object
     that carries at least one of ``prose`` / ``objections`` / ``withdrawn``. A quoted
     ``done_when`` row, a fenced example or any other object in a preamble is not a reply;
-    nesting deeper than the decoder can follow is no object either, never a crash."""
-    raw = str(text or "")
-    decoder = json.JSONDecoder()
-    start = raw.find("{")
+    nesting deeper than the decoder can follow is no object either, never a crash. Once a reply
+    object has broken, only one that ends the text is the reply: any other may be a quote inside it."""
+    raw, decoder = str(text or ""), json.JSONDecoder()
+    start, broken = raw.find("{"), False
     while start >= 0:
         try:
-            value, _end = decoder.raw_decode(raw, start)
+            value, end = decoder.raw_decode(raw, start)
         except (ValueError, RecursionError):
-            value = None
-        if isinstance(value, dict) and any(key in value for key in _REPLY_KEYS):
+            value, end, broken = None, start, broken or bool(_REPLY_START.match(raw, start))
+        if (isinstance(value, dict) and any(key in value for key in _REPLY_KEYS)
+                and not (broken and raw[end:].strip(_FENCE_AND_BLANKS))):
             return value
         start = raw.find("{", start + 1)
     return None
@@ -226,14 +230,47 @@ def _normalized_id(value: Any) -> str:
 
 def parse_reply(text: str) -> tuple[Optional[Dict[str, Any]], str]:
     """A participant's reply → ``({prose, objections[{id,text}], withdrawn[{id,why}]}, "")``
-    or ``(None, error)``. A missing list is an empty list (an omitted ``withdrawn`` keeps
+    or ``(None, error)``: no reply object at all. One it began and broke is still read (``_damaged_reply``)."""
+    payload = _reply_object(text)
+    reply, error = _read_reply(payload) if payload is not None else (
+        None, "no reply object found (no JSON object carrying prose, objections or withdrawn)")
+    return (reply, "") if reply is not None else _damaged_reply(str(text or ""), error)
+
+
+def _damaged_reply(text: str, error: str) -> tuple[Optional[Dict[str, Any]], str]:
+    """One bare quote in a long prose breaks the object around it. Everybody still reads the text, whole and as
+    written. Its objections stand when the text from their key to its end still reads as the rest of the object, so
+    a list the prose quotes raises nothing. Nothing in it withdraws an objection. ``ignored`` names what was not taken."""
+    raw = text.encode("utf-8", "replace").decode("utf-8")
+    if not (start := _REPLY_START.search(raw)):
+        return None, error
+    listed, lost = None, ["objections", "withdrawn"]
+    for key in _OBJECTIONS.finditer(raw, start.start()):
+        rest = "{" + raw[key.start():]
+        try:
+            value, end = json.JSONDecoder(strict=False).raw_decode(rest)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(value["objections"], (list, type(None))) and not rest[end:].strip(_FENCE_AND_BLANKS):
+            listed, lost = value["objections"], ["withdrawn"]
+            break
+    reply, _ = _read_reply({"prose": raw, "objections": listed})
+    reply["ignored"] = [*reply.get("ignored", []), *(
+        {"key": key, "index": "all", "id": "", "reason": "the reply object is broken; read its text"} for key in lost)]
+    return reply, ""
+
+
+def not_taken(reply: Any) -> List[str]:
+    """What a reply said and the record did not take, each with its reason."""
+    return [f"{i.get('key')}[{i.get('index')}]: {i.get('reason')}" for i in (reply or {}).get("ignored") or []]
+
+
+def _read_reply(payload: Mapping[str, Any]) -> tuple[Optional[Dict[str, Any]], str]:
+    """The reply object by its contract. A missing list is an empty list (an omitted ``withdrawn`` keeps
     every objection). A malformed ITEM — not an object, no usable id, a body that is not
     text — is skipped and NAMED under ``ignored`` while the valid items act: one bad id never
     voids the withdrawal beside it. A list that is not a list, or prose that is not text, is
-    still an error for the whole reply. Ids are normalized (``_normalized_id``)."""
-    payload = _reply_object(text)
-    if payload is None:
-        return None, "no reply object found (no JSON object carrying prose, objections or withdrawn)"
+    an error for the whole object. Ids are normalized (``_normalized_id``)."""
     prose = payload.get("prose", "")
     if prose is not None and not isinstance(prose, str):
         return None, "prose must be text"
@@ -625,7 +662,7 @@ def read_view(record: Mapping[str, Any], legacy: Optional[Mapping[str, Any]] = N
                                        if recorded_send_hold(p) else {}),
                                     **({"settlement_deferred": True} if p.get("settlement_deferred") else {}),
                                     **({"earlier_report_hint": hint} if (hint := earlier_report_hint(p)) else {}),
-                                    "ignored_items": len((p.get("reply") or {}).get("ignored") or []) if isinstance(p.get("reply"), dict) else 0}
+                                    "ignored_items": not_taken(p.get("reply"))}
                                    for p in a.get("participants") or []],
                   "record_id": a.get("record_id")} for a in record.get("asks") or []],
         "participants": views,

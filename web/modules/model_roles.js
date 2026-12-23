@@ -56,6 +56,8 @@ export function modelRolesHost(id) {
 
 /** Settings shows this under Main, before Save: what a new Main does to work already running (owner, 2026-11-03),
  *  in one sentence (owner 04.11, 1A: work with its own model is the work's own fact). */
+// ouroboros/context_budget.py MAIN_WINDOW_STARTS and MAIN_WINDOW_PROMISED (tests/test_model_window_words.py holds them equal).
+const MAIN_WINDOW = { starts: 45000, works: 80000 };
 export const MAIN_FOLLOW_NOTE = 'Running work that follows Main switches at its next call.';
 
 /** In-memory form controller; refreshes have no settings or login side effects. `mainNote`: Settings' Main note.
@@ -562,9 +564,19 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const previewAccount = row.windowPreview?.window_route?.options?.account_fingerprint;
             const catalogWindow = accountRead === undefined || (previewAccount && previewAccount === listed?.account_fingerprint)
                 ? listed?.max_context_window || listed?.context_window : 0;
-            const size = !hold && (local || (routed && !(subscription && unlisted))) ? windowWords(row.windowPreview?.window?.tokens
+            const sizable = local || (routed && !(subscription && unlisted));
+            const size = !hold && sizable ? windowWords(row.windowPreview?.window?.tokens
                 || catalogWindow) : '';
-            const sized = size && fmt('{window} window', { window: size });
+            // Before Start, not after: a window stated for Main under what it needs. An unsaved server or file holds the
+            // host's own reading; what its list or its Context Length says of this very model still stands.
+            // An accepted size (`accepted`) proves the listing too low and names no limit: nothing to warn of.
+            const measured = hold ? null : row.windowPreview?.window, known = Number(measured?.tokens || catalogWindow) || 0;
+            const short = (row.slot.role || row.slot.slot) === 'main' && sizable && measured?.source !== 'accepted' && known > 0 && known < MAIN_WINDOW.works;
+            const sizes = { window: windowWords(known), starts: windowWords(MAIN_WINDOW.starts), works: windowWords(MAIN_WINDOW.works) };
+            const small = !short ? '' : known < MAIN_WINDOW.starts
+                ? fmt('Too small for Ouroboros: its context window is {window}, it needs about {starts} to start and {works} to work.', sizes)
+                : fmt('Its context window is {window}. Ouroboros works best from about {works}.', sizes);
+            const sized = size && !small && fmt('{window} window', { window: size });
             const sameLaneInherit = !row.model && row.source === 'inherit' && !roleBreaksFollow(row, mainRow(), localSlot);
             const inheritedSize = windowWords(row.windowPreview?.window?.tokens ?? (!hasAccount(row) && context.window));
             const inheritFacts = sameLaneInherit && (local || (!accessNote && !note))
@@ -582,9 +594,10 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             // unknown window is omitted. Where it comes from stays in the fold below.
             const modelFacts = !sized ? plain : routed && !subscription ? `${price || translateString(PRICE_UNKNOWN)} · ${sized}`
                 : `${translateString(plain)}${local && inheritFacts.length ? ' · ' : ' '}${sized}.`;
-            status.textContent = (translateString(sourceIssue.trim()) + ' ' + modelFacts).trim();
+            if (small) Object.assign(status.dataset, { tone: 'warn' }), status.classList.add('ui-status');
+            status.textContent = [translateString(sourceIssue.trim()), small, small ? translateString(modelFacts).replace(/[.]?$/, '.') : modelFacts].filter(Boolean).join(' ').trim();
             // A price or a window is composed through the translation seam: the overlay leaves such a line alone.
-            if (price || sized || inheritFacts.length) status.dataset.i18nFmt = 'model price'; else delete status.dataset.i18nFmt;
+            if (price || sized || small || inheritFacts.length) status.dataset.i18nFmt = 'model price'; else delete status.dataset.i18nFmt;
             const errors = validationAttempted ? rowErrors(row) : [];
             const message = node.querySelector('[data-model-role-error]');
             Object.assign(message, { textContent: errors.map((error) => error.message).join(' '), hidden: !errors.length });

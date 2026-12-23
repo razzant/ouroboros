@@ -6,7 +6,7 @@ round-level wait episode (free redials, recovery, deterministic no-resend
 terminal, the interactive turns' idle-timeout bound, the one configured-route
 walk tried BEFORE the wait opens and never inside it),
 the owner-signal-interruptible sleep, and durable ``network_wait`` evidence.
-Interactive-episode contracts continue in ``test_loop_transport_wait_interactive.py``.
+Whatever opened the work, it waits alike: ``test_transport_wait_origin.py``.
 """
 
 from __future__ import annotations
@@ -174,15 +174,15 @@ def _loop_kwargs(tmp_path, registry, notes, llm=None):
 
 
 class _FakeClock:
-    """loop_transport-local monotonic clock that only faked sleeps advance, so
-    a bound measured from episode entry is exercised deterministically; the
-    wall clock (owner deadlines) stays real."""
+    """loop_transport-local clocks that only faked sleeps advance: an outage of hours and an
+    owner deadline's window are both walked deterministically, however slow the machine."""
 
     def __init__(self, monkeypatch, start: float = 1000.0):
         self.now = start
         self.sleeps: list = []
+        wall = time.time() - start
         monkeypatch.setattr(
-            loop_transport, "time", SimpleNamespace(monotonic=lambda: self.now, time=time.time),
+            loop_transport, "time", SimpleNamespace(monotonic=lambda: self.now, time=lambda: wall + self.now),
         )
         monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", self.sleep)
 
@@ -259,40 +259,6 @@ def test_transport_outage_waits_redials_free_rounds_and_recovers(tmp_path, monke
     assert any("restored" in note for note in notes)  # mandatory recovery note
 
 
-@pytest.mark.parametrize("flag", ["is_direct_chat"])
-def test_interactive_turns_wait_redial_free_and_terminalize_at_the_idle_bound(tmp_path, monkeypatch, flag):
-    """Direct-chat turns are wait-eligible: they redial
-    for free until the RAW configured task idle timeout — their only rail, as
-    they carry no deadline and no queue rails — is spent, then take the
-    deterministic no-resend terminal whose detail names that bound and whose
-    wording calls it "this turn", never a task."""
-    fake_call, calls = _transport_failing_call(fail_times=99)
-    clock = _FakeClock(monkeypatch)
-    monkeypatch.setattr(loop_transport, "get_task_idle_timeout_sec", lambda: 120)
-    monkeypatch.setattr(loop_mod, "call_llm_with_retry", fake_call)
-    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
-    monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
-    registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
-    setattr(registry._ctx, flag, True)
-    notes = []
-    result, usage, trace = run_llm_loop(**_loop_kwargs(tmp_path, registry, notes))
-
-    assert calls["n"] >= 3  # free redials, not one honest attempt
-    assert calls["n"] == len(clock.sleeps) + 1  # every dispatch after the first followed a wait
-    assert 0.0 < sum(clock.sleeps) <= 120.0  # the raw idle bound, not the queue's effective rail
-    assert usage.get("execution_status") == "infra_failed"
-    assert usage.get("reason_code") == "provider_unavailable"
-    assert trace.get("forced_finalization", {}).get("source") == "transport_unavailable_no_resend"
-    assert "this turn waited and redialed for" in result
-    assert "the task" not in result
-    assert "fails fast" not in result
-    events = _read_network_wait_events(tmp_path)
-    assert events[0]["phase"] == "entered"
-    assert events[-1]["phase"] == "ended"
-    assert events[-1]["detail"] == "interactive_wait_window_exhausted"
-    assert notes and all("Stop cancels" not in note for note in notes)
-
-
 def test_deadline_bounds_wait_with_one_last_free_redial_then_no_resend(tmp_path, monkeypatch):
     """One provider's outage proves no dead egress: the configured routes are tried
     once BEFORE the wait (remote included), never again inside it."""
@@ -361,8 +327,9 @@ def test_presence_handoff_retains_work_ref_when_transport_terminal_fails(tmp_pat
     from ouroboros import agent_task_pipeline as pipeline
     from ouroboros.task_results import load_task_result
 
+    from ouroboros.config import get_finalization_grace_sec
+
     _FakeClock(monkeypatch)
-    monkeypatch.setattr(loop_transport, "get_task_idle_timeout_sec", lambda: 60)
     fake_call, calls = _transport_failing_call(fail_times=99)
     monkeypatch.setattr(loop_mod, "call_llm_with_retry", fake_call)
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
@@ -371,7 +338,8 @@ def test_presence_handoff_retains_work_ref_when_transport_terminal_fails(tmp_pat
                         lambda *_a, **_k: pytest.fail("Presence fixture must not buy post-task work"))
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
     registry._ctx.is_direct_chat = True
-    registry._ctx.task_metadata = {"presence": {"binding_id": "presence-binding"}}
+    deadline = datetime.now(timezone.utc) + timedelta(seconds=get_finalization_grace_sec() + 60)
+    registry._ctx.task_metadata = {"presence": {"binding_id": "presence-binding"}, "deadline_at": deadline.isoformat()}
     registry._ctx._swarm_handoff_attempt = {"status": "scheduled", "task_id": "presence-work"}
     registry._ctx._presence_completion = {"outcome": "deferred", "message": "Work is continuing."}
     result, usage, trace = run_llm_loop(**_loop_kwargs(tmp_path, registry, []))
@@ -448,9 +416,9 @@ def test_outage_first_observed_mid_chain_latches_episode_and_recovers(tmp_path, 
 @pytest.mark.parametrize("turn_flag", [None, "is_direct_chat"])
 def test_mid_chain_latch_that_never_recovers_takes_the_no_resend_terminal(tmp_path, monkeypatch, turn_flag):
     """The mid-chain latch drives the same terminal as a primary-first outage:
-    free redials until the binding window (a managed task's deadline, an
-    interactive turn's idle bound) closes, then the deterministic no-resend
-    terminal — never a forced-final provider call over the dead egress."""
+    free redials until the owner deadline's window closes, whatever opened the
+    work, then the deterministic no-resend terminal — never a forced-final
+    provider call over the dead egress."""
     calls = {"n": 0}
 
     def fake_call(_llm, _messages, _model, _tools, _effort, _max_retries, _drive_logs,
@@ -472,7 +440,6 @@ def test_mid_chain_latch_that_never_recovers_takes_the_no_resend_terminal(tmp_pa
         )
 
     clock = _FakeClock(monkeypatch)
-    monkeypatch.setattr(loop_transport, "get_task_idle_timeout_sec", lambda: 60)
     monkeypatch.setattr(loop_mod, "call_llm_with_retry", fake_call)
     monkeypatch.setattr(loop_mod, "_run_cross_model_fallback_chain", chain_breaks_on_transport)
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
@@ -481,11 +448,10 @@ def test_mid_chain_latch_that_never_recovers_takes_the_no_resend_terminal(tmp_pa
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
     if turn_flag:
         setattr(registry._ctx, turn_flag, True)
-    else:
-        from ouroboros.config import get_finalization_grace_sec
+    from ouroboros.config import get_finalization_grace_sec
 
-        deadline = datetime.now(timezone.utc) + timedelta(seconds=get_finalization_grace_sec() + 8)
-        registry._ctx.task_metadata = {"deadline_at": deadline.isoformat()}
+    deadline = datetime.now(timezone.utc) + timedelta(seconds=get_finalization_grace_sec() + 60)
+    registry._ctx.task_metadata = {"deadline_at": deadline.isoformat()}  # a person's deadline binds every origin
     notes = []
     _result, usage, trace = run_llm_loop(**_loop_kwargs(tmp_path, registry, notes))
 
@@ -498,8 +464,7 @@ def test_mid_chain_latch_that_never_recovers_takes_the_no_resend_terminal(tmp_pa
     events = _read_network_wait_events(tmp_path)
     assert events[0]["phase"] == "entered"
     assert events[-1]["phase"] == "ended"
-    expected = "interactive_wait_window_exhausted" if turn_flag else "deadline_after_final_redial"
-    assert events[-1]["detail"] == expected
+    assert events[-1]["detail"] == "deadline_after_final_redial"
 
 
 def test_exact_model_route_waits_and_redials_its_own_pin(tmp_path, monkeypatch):
@@ -667,29 +632,6 @@ def test_interruptible_sleep_completes_quiet_short_sleep():
     assert loop_transport.interruptible_wait_sleep(0.05, lambda: False) is False
 
 
-def test_wait_step_caps_sleep_at_note_interval_for_low_idle_timeouts(tmp_path, monkeypatch):
-    """Owner-lowered idle timeouts shrink the sleep so waiting notes keep the
-    idle rail alive (effective interval = min(constant, idle/2))."""
-    sleeps = []
-    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep",
-                        lambda sec, _wake: (sleeps.append(sec), False)[1])
-    monkeypatch.setattr(loop_transport, "get_task_idle_timeout_sec", lambda: 60)
-    episode = loop_transport.TransportWaitEpisode(
-        started_monotonic=time.monotonic(), wait_iterations=10,
-    )
-    tools = SimpleNamespace(_ctx=SimpleNamespace(task_metadata={}, task_attempt=None))
-    notes = []
-    redial = loop_transport.transport_wait_step(
-        episode, tools=tools, error_kind="transport_unavailable",
-        drive_root=None, drive_logs=tmp_path, task_id="t-idle", model="m",
-        emit_progress=lambda text, *, incident=None: notes.append(text),
-        incoming_messages=None, owner_msg_seen=set(),
-    )
-    assert redial is True
-    assert sleeps == [30.0]  # min(60s backoff cap, 60/2 note interval)
-    assert len(notes) == 1  # the periodic note fired for the lowered interval
-
-
 # ------------------------------------------------- route locality (A9, loopback)
 
 def test_released_loopback_route_failure_stays_generic():
@@ -778,7 +720,7 @@ def test_finalize_now_during_episode_takes_no_resend_terminal_via_mailbox(tmp_pa
 
     # Patch this transport's clock namespace, leaving unrelated store/fixture waits alone.
     monkeypatch.setattr(loop_transport, "time", SimpleNamespace(
-        monotonic=time.monotonic, sleep=forbidden_sleep))
+        monotonic=time.monotonic, time=time.time, sleep=forbidden_sleep))
     result, usage, trace = run_llm_loop(**_loop_kwargs(tmp_path, registry, notes))
 
     assert calls["n"] == 1  # the woken redial exited at the round top: zero further dials
@@ -932,31 +874,17 @@ def test_review_actor_physical_send_rail_stays_bounded_at_two():
 
 # ------------------------------------------------ terminal wordings + Q14 margin
 
-def test_terminal_wordings_cover_four_wait_outcomes():
-    """Four honest terminal texts keyed on the two typed facts: a managed task
-    that waited says outage without the supervisor's lifecycle term
-    INTERRUPTED; a managed zero-wait task names the spent window; an
-    interactive turn is "this turn" (never "the task") that either names how
-    long it waited or says no window was left; no wording claims a fast fail."""
+def test_terminal_wordings_cover_both_wait_outcomes():
+    """Two honest terminal texts: a work that waited says outage without the supervisor's lifecycle term
+    INTERRUPTED, a zero wait names the spent window; neither claims a fast fail or names an origin."""
     kwargs = dict(is_context_overflow=False, is_transport_wait=True, is_deadline_exhausted=False)
     waited = loop_transport.provider_terminal_fallback_text({}, waited_sec=610.0, **kwargs)
-    assert "the task waited and redialed" in waited
-    assert "ended as an outage, not completed" in waited
-    assert "INTERRUPTED" not in waited
+    assert "the work waited and redialed for 10.2 min until its own limits ran out" in waited
     zero_wait = loop_transport.provider_terminal_fallback_text({}, waited_sec=0.0, **kwargs)
     assert "left no time to wait" in zero_wait
-    chat_waited = loop_transport.provider_terminal_fallback_text(
-        {}, waited_sec=610.0, interactive=True, **kwargs)
-    assert "this turn waited and redialed for 10.2 min" in chat_waited
-    assert "ended as an outage, not completed" in chat_waited
-    chat_zero = loop_transport.provider_terminal_fallback_text(
-        {}, waited_sec=0.0, interactive=True, **kwargs)
-    assert "no wait window was left" in chat_zero
-    assert "this turn ended as an outage" in chat_zero
-    for text in (chat_waited, chat_zero):
-        assert "task" not in text.lower()
-        assert "INTERRUPTED" not in text
-    assert all("fails fast" not in text for text in (waited, zero_wait, chat_waited, chat_zero))
+    for text in (waited, zero_wait):
+        assert "ended as an outage, not completed. Any files written so far are preserved." in text
+        assert not any(word in text for word in ("INTERRUPTED", "fails fast", "this turn", "the task"))
 
 
 def test_final_redial_reserves_named_margin_before_admission_close(tmp_path, monkeypatch):

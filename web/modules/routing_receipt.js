@@ -52,8 +52,10 @@ export function routingAnnotationText(annotation, chatId = 0) {
         return targetLabel ? `${notRouted} · ${targetLabel}` : notRouted;
     }
     if (status === 'project_unavailable') return tr('routing.project_unavailable', 'Project is unavailable');
+    // A claimed choice waits in the queue for its receipt: the last proven fact, neither landed nor lost.
+    if (status === 'dispatch_pending') return tr('routing.queued', 'Queued, not confirmed yet');
     // An unverifiable write is neither saved nor refused: say so, never claim it landed (owner: hide no real uncertainty).
-    if (status === 'unconfirmed' || status === 'dispatch_pending') return tr('routing.unconfirmed', 'Delivery not confirmed');
+    if (status === 'unconfirmed') return tr('routing.unconfirmed', 'Delivery not confirmed');
     const labels = {
         mailbox_delivery: 'Message saved for task',  // a recorded mailbox write, never a read receipt
         steer_task: 'Steered task',

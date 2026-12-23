@@ -12,8 +12,8 @@
   "version": "1.0.0"
  },
  "desktop_agents": {
-  "content_hash": "e1b571d638480f38c0cc1e56388eb8b8e0ce908e04411b18add66f3446d57550",
-  "version": "1.1.2"
+  "content_hash": "82a60efb47ece21bbf35636c8b11b99175184b80b3884c2ae8dac055d47d5e0b",
+  "version": "1.1.3"
  },
  "device_voice": {
   "content_hash": "23820cbd92b42f0e1b8f67d5a3f645c140b9f0e19ab58447b5037363618b788c",
@@ -36,16 +36,16 @@
   "version": "0.1.21"
  },
  "telegram": {
-  "content_hash": "c7714eefbb00b18042a79f1bc6619c5ef3931326aac74d6ccac05d3da666b50f",
-  "version": "1.6.13"
+  "content_hash": "e791bc00ddb5b5d878f0af92a5b14a9392d8c4896fc07c25b1ac4c6167cdd5cd",
+  "version": "1.6.14"
  },
  "templates": {
-  "content_hash": "618fdf09134e2700d1a7fd2aefe51dde4d23e0c1ec30db7824852bbcb2016f62",
-  "version": "1.0.0"
+  "content_hash": "b5504b55b528b85dce8fccb8b3c7a5f77d94cea21f36c05cb842422fea0d8d4a",
+  "version": "1.1.0"
  },
  "ui_design": {
-  "content_hash": "8bcbf875f5037812354bf0358fdb96b12e830f0557814a579164e95c6345939e",
-  "version": "2.0.12"
+  "content_hash": "95917dce44b37cd2b0f3675a10507ef364b7f70714794b6676239446f5696a61",
+  "version": "2.0.13"
  },
  "ui_look": {
   "content_hash": "fa2e02b0eb083ac67222f606c43bf85293aa164525fd7e5f4b3e6ee6f7b5ed52",

@@ -5,6 +5,7 @@ import {
     WS, decide, decideServedPage, pageOwnedByCore, RECOVERY_HEALTHY_PROBE_LIMIT, SERVER_ANSWERS_EVENT,
     WATCHDOG_CLOSE_CODE, watchdogCloseReason,
 } from '../modules/ws.js';
+import { roomSocket } from '../modules/room_retire.js';
 
 // Behavior coverage for the served-SHA reconciliation contract (netres Lane B):
 // one SSOT decision drives both the post-open refresh and the socket-down
@@ -319,6 +320,70 @@ test('previouslyConnected() is false until a socket opened, then holds through a
         await teardown(ws);
     }
 });
+
+const openSocket = (socket) => { socket.readyState = FakeSocket.OPEN; socket.onopen(); };
+const dropSocket = (socket) => { socket.readyState = FakeSocket.CLOSED; socket.onclose(); };
+
+// `failedSetup` rides only the page's first open after an attempt that never opened (#5848). Every other open keeps
+// its shape: no such key, not even a false one.
+test('a slow first handshake and the reconnects after it open without failedSetup', async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const ws = new WS('ws://unused');
+    const opens = [];
+    ws.on('open', (event) => opens.push(event));
+    try {
+        ws.connect();
+        ws.send({ type: 'chat', content: 'typed while connecting' });  // asks to connect again: no second attempt
+        assert.equal(FakeSocket.instances.length, 1);
+        openSocket(FakeSocket.instances[0]);
+        await settle();  // the post-open read remembers the SHA
+        dropSocket(FakeSocket.instances[0]);
+        ws.connect();
+        dropSocket(FakeSocket.instances[1]);  // a failed reconnect is no failed setup
+        ws.connect();
+        openSocket(FakeSocket.instances[2]);
+        assert.deepStrictEqual(opens, [{ previouslyConnected: false }, { previouslyConnected: true }]);
+    } finally {
+        await teardown(ws);
+    }
+});
+
+for (const [how, fail] of [
+    ['closed before opening', (ws, socket) => { dropSocket(socket); ws.connect(); }],
+    ['errored before opening', (ws, socket) => { socket.readyState = FakeSocket.CLOSED; socket.onerror(); ws.connect(); }],
+    ['replaced while still closing', (ws, socket) => { socket.readyState = FakeSocket.CLOSING; ws.connect(); }],
+]) {
+    test(`an attempt ${how} puts failedSetup on the first open, for a room mounted or hidden meanwhile too`, async () => {
+        installEnv([{ body: { sha: 'abc' } }]);
+        const ws = new WS('ws://unused');
+        const late = [];
+        const hidden = [];
+        try {
+            ws.connect();
+            fail(ws, FakeSocket.instances[0]);
+            const [ended, next] = FakeSocket.instances;
+            // Both rooms subscribe through their own socket view after the failure: neither heard its `close`.
+            roomSocket(ws).on('open', (event) => late.push(event));
+            const away = roomSocket(ws);
+            away.on('open', (event) => hidden.push(event));
+            away.hold();  // a hidden window keeps the open and replays it on show
+            ended.onopen();  // the ended attempt's late open says nothing
+            assert.deepStrictEqual(late, []);
+            openSocket(next);
+            assert.deepStrictEqual(hidden, []);
+            away.release();
+            const afterFailure = { previouslyConnected: false, failedSetup: true };
+            assert.deepStrictEqual([late, hidden], [[afterFailure], [afterFailure]]);
+            await settle();
+            dropSocket(next);
+            ws.connect();
+            openSocket(FakeSocket.instances[2]);
+            assert.deepStrictEqual(late, [afterFailure, { previouslyConnected: true }]);
+        } finally {
+            await teardown(ws);
+        }
+    });
+}
 
 // ---------------------------------------------------------------------------
 // _scheduleUiRecovery: probe decisions, fuse, race bail, queue survival.

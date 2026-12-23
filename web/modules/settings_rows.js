@@ -232,7 +232,8 @@ export const ROWS = [
         name: 'Wakes every', meta: '', more: '',
         // Read and typed in minutes while both bounds are whole minutes, else in seconds as stored (owner 27.11.2026); a
         // minute may have decimals, so every second stays reachable. The value, its write, receipt and Undo are seconds.
-        control: { kind: 'pair', min: 60, units: [
+        // An empty longest wait is the shipped default: how long to sleep is its own choice (owner 22.12.2026).
+        control: { kind: 'pair', min: 60, empty: ['', 'no limit'], units: [
             { unit: 'min', factor: 60, labels: ['Shortest wait, in minutes', 'Longest wait, in minutes'] },
             { unit: 's', factor: 1, labels: ['Shortest wait, in seconds', 'Longest wait, in seconds'] }] },
         aliases: ['Shortest wake interval (s)', 'Longest wake interval (s)', 'wake interval', 'minutes'],

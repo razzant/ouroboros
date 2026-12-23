@@ -33,6 +33,15 @@ test('schedule headings prefer the projected name and retain legacy fallbacks', 
     }
 });
 
+test('a schedule that keeps the computer awake says so in its details, only while it can run', () => {
+    const awake = /Keeps this computer from falling asleep on mains power/;
+    const row = { ...standing, status: 'active', keeps_awake: true };
+    assert.match(scheduleRowHtml(row, true, 'UTC'), awake);
+    for (const other of [{ status: 'waiting' }, { status: 'disabled' }, { keeps_awake: undefined }]) {
+        assert.doesNotMatch(scheduleRowHtml({ ...row, ...other }, true, 'UTC'), awake);
+    }
+});
+
 test('task and note text is readable with a native disclosure for the complete instruction', () => {
     const text = 'Check <results>\nKeep the second line & its exact words.';
     for (const fields of [{ kind: 'task', task: { text } }, { kind: 'note', notification: { text } }]) {

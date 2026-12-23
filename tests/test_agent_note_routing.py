@@ -249,6 +249,35 @@ def test_a_project_closed_before_a_turns_first_step_takes_my_humans_turn_and_not
     assert _project_of(host, task) == "harbor" and not _is_closed(host)
 
 
+@pytest.mark.parametrize("closed", [False, True], ids=["open", "closed-meanwhile"])
+def test_a_refused_acts_turn_binds_its_open_project_and_says_nothing_in_a_closed_one(host, monkeypatch, closed):
+    """The program opened it (``steering.return_letters``) and nobody waits for it: a Project closed before its first
+    step stays closed, and no row speaks of a note or a failure there."""
+    import queue
+
+    from ouroboros import agent_task_pipeline
+    from ouroboros.task_results import load_task_result
+    from supervisor import worker_chat_lane
+
+    monkeypatch.setattr(agent_task_pipeline, "_run_post_task_processing_async", lambda *_a, **_k: None)
+    letter = "[From the program that runs me, not from my human]\nNote to example-work was not delivered."
+    metadata = {"project_id": "harbor", "work_kind": "owner", "act_refused": "example-token"}
+    if not closed:
+        assert _project_of(host, _first_step(host, (host.room, letter, {"task_metadata": metadata}))) == "harbor"
+        return
+    _close(host)
+    task = worker_chat_lane._seed_task(host.room, letter, None, None, metadata)
+    with pytest.raises(worker_chat_lane.ConversationRefusal) as refused:
+        worker_chat_lane.prepare_conversation_task(SimpleNamespace(), task, host.root)
+    assert refused.value.code == "act_refused_room_closed" and _is_closed(host)
+    actor = SimpleNamespace(env=SimpleNamespace(drive_root=host.root, repo_dir=host.root, drive_path=lambda p: host.root / p),
+                            memory=None, llm=None, tools=SimpleNamespace(_ctx=None))
+    frames = queue.Queue()
+    worker_chat_lane.refusal_terminal(actor, task, refused.value, frames)
+    assert not [row for row in frames.queue if row.get("type") == "send_message" and str(row.get("text") or "").strip()]
+    assert load_task_result(host.root, task["id"])["status"] == "completed"
+
+
 def _say_everything(host, tid):
     """Each kind of row a turn can show, its own stored card included; returns the types of the frames the app drew."""
     from ouroboros.card_store import write_card
@@ -633,16 +662,18 @@ def test_main_routing_knows_whether_a_connector_sent_the_words(host, monkeypatch
     assert seen == [source != "web"] and len(host.opened) == 1  # no reader took them: their own turn
 
 
-def test_an_update_turns_a_note_away_in_the_app_alone(monkeypatch):
-    from supervisor import worker_chat_lane, workers
+def test_an_update_saves_a_notes_turn_like_my_humans_words_and_says_so_in_the_app_alone(monkeypatch, tmp_path):
+    from supervisor import queue, worker_chat_lane, workers
 
-    told = []
-    monkeypatch.setattr(workers, "repo_writer_admission_closed", lambda: "update")
-    monkeypatch.setattr(worker_chat_lane, "conversation_admitted_during_update", lambda _reason: False)
+    told, saved = [], []
+    monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(workers, "send_with_budget", lambda *_, **sent: told.append(sent.get("local_only", False)))
-    for note in (False, True):
-        assert worker_chat_lane.owner_conversation_admitted(7, "m-1", note) is False
-    assert told == [False, True]
+    monkeypatch.setattr(queue, "enqueue_with_admission_receipt", lambda task, **_k: saved.append(task) or task)
+    for number, author in enumerate((None, AUTHOR)):
+        task = {"id": f"turn-{number}", "chat_id": 7, "text": "x", "_is_direct_chat": True,
+                **({"admission_author": author} if author else {})}
+        worker_chat_lane._defer_chat_for_restart(task, 7, {"client_message_id": f"m-{number}"}, "")
+    assert told == [False, True] and [task["_execution_owner"]["lane"] for task in saved] == ["conversation"] * 2
 
 
 def _shown_after_a_reload(host, chat):

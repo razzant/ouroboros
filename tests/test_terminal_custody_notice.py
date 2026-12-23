@@ -60,7 +60,8 @@ def test_cleanup_receipt_is_carried_before_final_delivery_without_rewriting_answ
     # Every reader sees only the categories holding something (#1403).
     custody_text = ("Confirmed delegated terminal receipts: run-one: cancelled on fixture-model.\n"
                     "Pending patch decisions: run-one.")
-    assert event["terminal_custody_notice"] == custody_text
+    # The card's row says what is still owed; the run that ended and is accounted for stays with every other reader.
+    assert event["terminal_custody_notice"] == "Pending patch decisions: run-one."
     joined = public_task_result({**stored, **usage})["terminal_host_notice"]
     assert joined == "Budget stop retained.\n\n" + custody_text
     assert load_task_result(tmp_path, "root") == before
@@ -204,7 +205,10 @@ def test_empty_categories_leave_every_notice_and_the_child_hash_keeps_its_bytes(
     from ouroboros.task_finalization import terminal_custody_notice_text, terminal_notice_text
 
     failed = _audit(terminal_runs=[_FAILED_RUN])
-    assert terminal_custody_notice_text(failed) == terminal_host_notice_text(failed) == _FAILED_NOTICE
+    assert terminal_custody_notice_text(failed) == "" and terminal_host_notice_text(failed) == _FAILED_NOTICE
+    unpaid = _audit(terminal_runs=[_FAILED_RUN, {"run_id": "run-9", "state": "cancelled"}], open_run_ids=["run-9"])
+    assert terminal_custody_notice_text(unpaid) == (
+        "Confirmed delegated terminal receipts: run-9: cancelled (accounting not settled).")
     assert terminal_notice_text(failed) == public_task_result(failed)["terminal_host_notice"] == _FAILED_NOTICE
     assert terminal_host_notice_text(failed, include_empty=True) == _FAILED_FULL
     assert terminal_notice_text(failed, include_empty=True) == _FAILED_FULL
@@ -343,7 +347,7 @@ def test_wrap_up_receipt_stays_for_every_reader_but_its_own_row():
     assert terminal_host_notice_text(row) == _FAILED_NOTICE + "\n\n" + receipt
     assert public_task_result(row)["terminal_host_notice"] == _FAILED_NOTICE + "\n\n" + receipt
     assert terminal_host_notice_text(row, include_empty=True) == _FAILED_FULL + "\n\n" + receipt
-    assert terminal_custody_notice_text(row) == _FAILED_NOTICE
+    assert terminal_custody_notice_text(row) == ""
     only_receipt = _audit(**{FIELD: {"task_id": "root", "gap": "fixture gap"}})
     assert terminal_host_notice_text(only_receipt) == terminal_host_notice_text(only_receipt, include_empty=True) == receipt
     assert terminal_custody_notice_text(only_receipt) == ""

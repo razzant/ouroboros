@@ -322,6 +322,26 @@ def test_room_mail_brings_what_the_held_notes_owe_ahead_of_its_words_for_its_one
     assert after["estimated_input_tokens"] > before["estimated_input_tokens"]
 
 
+def test_what_a_calls_own_act_became_rides_ahead_of_mail_and_never_asks_for_speech_alone(host_world, monkeypatch):
+    from ouroboros import routing_wait
+
+    host, box = host_world.host, []
+    _relay(monkeypatch, host, []), _receivers(host_world, monkeypatch)
+    _mail(monkeypatch, host, box)
+    host.ctx.unconfirmed_routing_acts = [{"action": "promote_chat_to_task", "target": "east-case", "routing_token": "start",
+                                          "client_message_id": "", "letter": True}]
+    monkeypatch.setattr(routing_wait, "_settled_act", lambda *_a: {"status": "scheduled", "confirmed_at": "2031-05-04T10:00:00Z"})
+
+    async def consume(session):
+        assert await host.mailbox() == [] and host.take_mail_answer() is False, "a landing alone is no request"
+        box.extend([[dict(MAIL)], [dict(MAIL)]])
+        landed, words = (row["content"] for row in await host.mailbox())
+        assert landed.startswith(routing_wait.SENT_ACTS_HEADER) and "→ east-case: scheduled" in landed
+        assert words == MAIL["content"] and [row["content"] for row in await host.mailbox()] == [words], "told once"
+
+    asyncio.run(host.session(consume, LiveOptions()))
+
+
 def test_words_drained_around_a_cancelled_worker_keep_the_rows_stated_with_them(monkeypatch, tmp_path):
     from ouroboros.live_conversation import ConversationHost
     from tests.test_live_host_joined import mailbox_host

@@ -35,12 +35,11 @@ def fallback_candidates(tool_ctx: Any, active_model: str, active_use_local: bool
                       waiter: Any) -> List[Tuple[str, str, bool, bool]]:
     """Configured routes other than the acting binding: ``(model, role, use_local, is_primary)``.
 
-    The task's primary binding comes first whenever another route is acting (a failing
-    adopted fallback may return to it; the owner never duplicates Main in the chain), then
-    the ordered chain. Identity is the complete binding (``model_slots.route_binding``), so
-    a chain entry with Main's model on another account is a real alternative.
+    An adopted fallback may return to the primary before the ordered chain. Group aliases by
+    the full binding: the same model on another account is still an alternative.
     """
     from ouroboros.config import fallback_candidate_targets, runtime_setting
+    from ouroboros.failure_classification import retry_key
     from ouroboros.model_slots import route_binding
     from ouroboros.route_rules import keeps_local
 
@@ -52,9 +51,9 @@ def fallback_candidates(tool_ctx: Any, active_model: str, active_use_local: bool
     rows += [(target.model_id, f"fallback:{index}", chain_local, False)
              for index, target in enumerate(fallback_candidate_targets(preserve_slots=True))]
     role = acting_role or (primary["role"] if rows and rows[0][3] and rows[0][0] == active_model else "main")
-    seen, candidates = {route_binding(active_model, active_use_local, role, overrides=overrides)}, []
+    seen, candidates = {retry_key(route_binding(active_model, active_use_local, role, overrides=overrides))}, []
     for model, row_role, use_local, is_primary in rows:
-        binding = route_binding(model, use_local, row_role, overrides=overrides)
+        binding = retry_key(route_binding(model, use_local, row_role, overrides=overrides))
         if binding not in seen:
             seen.add(binding)
             candidates.append((model, row_role, use_local, is_primary))
@@ -74,6 +73,7 @@ def route_identity(model: str, use_local: bool = False) -> tuple | None:
 
 
 OWNER_CHOICES_KEY = "_owner_model_choices"  # {route: the latest time the owner chose that model}
+FOLLOWED_MOVES_KEY = "_followed_model_moves"  # the same dates of a followed Settings route's moves: no denial is overruled by one
 UNSENT_DECLINE_KEY = "_unsent_decline"  # the send a route's own earlier denial kept from leaving: no physical fact
 
 
@@ -81,23 +81,31 @@ def _choice_key(chosen) -> str:
     return "|".join(chosen) if isinstance(chosen, tuple) else str(chosen)
 
 
-def note_owner_choice(usage: dict, model: str, use_local: bool, *, ts=None) -> None:
+def note_owner_choice(usage: dict, model: str, use_local: bool, *, ts=None, kept: str = OWNER_CHOICES_KEY) -> None:
     """The owner chose ``model`` (a wait card's Switch, a pick on the work's Model sheet). Its denials recorded before
     that choice no longer hold its sends back; one recorded after it does. ``ts`` is the choice's own durable record
     (the Model sheet's decision), else the moment of the choice; plain values, so a park or Pause writes them."""
     from ouroboros.utils import utc_now_iso
 
     ts = ts or utc_now_iso()
-    choices = usage.setdefault(OWNER_CHOICES_KEY, {})
+    choices = usage.setdefault(kept, {})
     key = _choice_key(model_identity(model, use_local))
     if str(choices.get(key) or "") < ts:
         choices[key] = ts
 
 
+def chosen_since(usage: dict, row: dict) -> bool:
+    """A later choice on a card, the work sheet or followed Settings lifts a refusal once, never Retry-After."""
+    key = _choice_key(model_identity(row.get("model"), bool(row.get("use_local"))))
+    return any(str((usage.get(kept) or {}).get(key) or "") > str(row.get("ts") or "")
+               for kept in (OWNER_CHOICES_KEY, FOLLOWED_MOVES_KEY))
+
+
 def model_identity(model: str, use_local: bool = False):
-    """``(source, model)`` of a subscription route; a local lane or a direct API copy is its own model string, its
-    connection included."""
-    return route_identity(model, use_local) or str(model)
+    """Subscription route without its account, or the local/API destination including its connection."""
+    from ouroboros.failure_classification import retry_route
+
+    return route_identity(model, use_local) or retry_route(model, use_local)
 
 
 def round_scan(usage: dict, round_idx) -> tuple:
@@ -122,7 +130,9 @@ def round_scan(usage: dict, round_idx) -> tuple:
 def round_unknown_attempt(usage: dict, round_idx) -> dict:
     """The latest attempt of ``round_idx`` whose outcome stays unknown (dispatched, no reply), else ``{}``: outstanding evidence
     of a round that will not recover it. Read from the round's own rows, never the pending custody record, and the read ends at
-    the round's earlier rows. A row is settled when its attempt end is known or its binding answered later (a refusal is no answer)."""
+    the round's earlier rows. A later answer on the binding clears the loss; a refusal or a bill for a broken stream does not."""
+    from ouroboros.transport_custody import lost_answer_id
+
     round_id, execution = f"{usage.get('execution_id')}:round:{round_idx}", usage.get("execution_id")
     answered = set()
     for row in reversed(usage.get("llm_call_refs") or ()):
@@ -134,11 +144,12 @@ def round_unknown_attempt(usage: dict, round_idx) -> dict:
         if not isinstance(row, dict) or row.get("round_id") != round_id:
             continue
         asked = (model_identity(str(row.get("model") or "")), str(row.get("requested_profile") or ""))
-        if row.get("failure_code"):
-            if row.get("failure_code") == "provider_outcome_unknown" and asked not in answered and row.get("attempt_end_known") is not True:
-                return row
-        else:
+        if not row.get("failure_code"):
             answered.add(asked)
+        elif asked not in answered and (lost_answer_id(row) or (
+                not row.get("physical_attempt_id") and row.get("failure_code") == "provider_outcome_unknown"
+                and row.get("attempt_end_known") is not True and row.get("attempt_custody_state") != "released")):
+            return row  # legacy rows without a physical ID keep their unresolved outcome
     return {}
 
 
@@ -191,14 +202,6 @@ def _declined(usage: dict, model: str, use_local: bool, role: str, waiter: Any, 
     return live_declines(usage, round_idx).get(_binding(model, use_local, role, waiter), {})
 
 
-def send_hold(usage: dict, model: str, use_local: bool = False, role: str = "", waiter: Any = None, *,
-              round_idx=None) -> str:
-    """Why a send prepared for ``model`` may not go this round, ``''`` when it may: that model declined this round's
-    request (``route_declined``)."""
-    return ("that model declined this request under the Codex content policy"
-            if route_declined(usage, model, use_local, role, waiter, round_idx=round_idx) else "")
-
-
 def denial_terminal(tool_ctx: Any) -> bool:
     """A typed Codex denial ends the work of a place (``presence_caller_binding``, its helpers included) then and
     there; the owner's own work walks on to the configured routes."""
@@ -245,13 +248,31 @@ def owner_switch(ctx: Any, usage: dict, role: str, waiter: Any, held: Any) -> No
     apply_wait_card_switch(ctx, role, waiter, held)
 
 
-def sendable_routes(usage: dict, rows: Any, waiter: Any, round_idx) -> list:
-    """The configured routes ``(model, role, use_local, is_primary)`` whose send may still go this round: not a model that
-    declined this round's request."""
-    if not round_scan(usage, round_idx)[0]:
-        return list(rows)
-    declined = live_declines(usage, round_idx)
-    return [row for row in rows if _binding(row[0], row[2], row[1], waiter) not in declined]
+def walk_route_hold(binding: tuple, recovery: Any) -> tuple[str, str] | None:
+    """One gate for trying and counting a configured alternative; only dispatch publishes a skip."""
+    from ouroboros.failure_classification import format_wait_duration
+
+    left, refused = recovery.holds(binding)
+    identity = model_identity(*binding[:2])
+    if (denial := recovery.denials.get(identity)) and not _overruled(recovery.usage, identity, denial):
+        return "policy", "that model declined this request under the Codex content policy"
+    if left:
+        return "retry_after", f"the provider asked to wait another {format_wait_duration(left)}"
+    if refused:
+        return "refused", "it already rejected a request after this lost answer"
+    return None
+
+
+def sendable_routes(usage: dict, rows: Any, waiter: Any, round_idx, recovery: Any = None) -> list:
+    """Configured alternatives that could still be sent now, after denial, refusal and Retry-After holds."""
+    from ouroboros.failure_classification import RecoveryRoutes
+    from ouroboros.model_slots import route_binding
+
+    if not rows:
+        return []
+    recovery = recovery or RecoveryRoutes(usage, round_idx)
+    overrides = waiter.overrides if waiter else None
+    return [row for row in rows if not walk_route_hold(route_binding(row[0], row[2], row[1], overrides=overrides), recovery)]
 
 
 def _route_follows(candidates: List[Tuple[str, str, bool, bool]], tried: Any = (), declined_in: Any = None) -> bool:
@@ -263,7 +284,7 @@ def _route_follows(candidates: List[Tuple[str, str, bool, bool]], tried: Any = (
     waiter = current_model_wait()
     if declined_in is not None:
         candidates = sendable_routes(getattr(declined_in, "accumulated_usage", None) or {}, candidates, waiter,
-                                       getattr(declined_in, "round_idx", None))
+                                      getattr(declined_in, "round_idx", None), getattr(declined_in, "walk_recovery", None))
     bindings = [list(route_binding(model, use_local, role, overrides=waiter.overrides if waiter else None))
                 for model, role, use_local, _primary in candidates]
     return any(binding not in tried for binding in bindings)
@@ -467,11 +488,14 @@ def after_mail(limit: Any, plan: Any, mode: str, preferred: str, controls: dict)
 
 def request_fit_current(plan: Any, model: str, use_local: bool, effort: Optional[str] = None, *,
                         previous_effort: str = "") -> bool:
-    """Can a prepared fit still price the next send's API and effort?"""
+    """Can a prepared fit still price the next send's model, lane, API and effort?"""
     from ouroboros.context_fit import effort_lengthens_request
 
     provider = str(getattr(plan, "provider", "") or "")
     surface = getattr(plan, "route_api_surface", "")
+    # A model and its lane name one provider for fit and dispatch alike (``provider_models.parse_model_route``).
+    if (getattr(plan, "model", "") or model) != model or provider and (provider == "local") != bool(use_local):
+        return False
     if provider == "openai" and not use_local:
         from ouroboros.llm_attempt import ConnectionUnavailable
         from ouroboros.provider_models import OPENAI_API_SURFACES
@@ -504,6 +528,7 @@ def _apply_round_route_overrides(ctx: Any, tools: ToolRegistry, messages: List[D
     Returns ``(model, use_local, effort, plan, mode)``.
     """
     from ouroboros import route_choice
+    from ouroboros.model_wait import current_model_wait
 
     selected = getattr(tools._ctx, "_authored_memory_plan", None)
     if selected is not None and selected.core_sha256 == getattr(context_fit_plan, "core_sha256", None):
@@ -511,15 +536,18 @@ def _apply_round_route_overrides(ctx: Any, tools: ToolRegistry, messages: List[D
     previous = route[:2]
     current = route_choice.round_route(ctx, llm, previous)  # a Settings change reaches a following route here
     if current is not None:
-        ctx.active_model_override, ctx.active_use_local_override = current
+        note_owner_choice(getattr(tools._ctx, "_accumulated_usage", None) or {}, *current, kept=FOLLOWED_MOVES_KEY)
+        (ctx.active_model_override, ctx.active_use_local_override), ctx._switch_role = current, None
         if not getattr(ctx, "active_role_override", None):  # the mind's own return says why; this is the host's
             route_choice.note_settings_change(ctx, previous[0], current[0], route_choice.follows(ctx.route_choice))
             ctx._pending_handover_reason = "settings_change"
     model, use_local, effort = _loop()._apply_runtime_overrides(ctx, *route)
     role, ctx.active_role_override = getattr(ctx, "active_role_override", None), None
     # An ordinary switch to a server engine sends in the role it was judged in (``control_runtime``), never a held
-    # fallback's; unlike a return it records no request and keeps the route's own account.
+    # fallback's, a route handed over by a call (``unheld_account``) on its card's account too; neither requests a return.
     switched, ctx._switch_role = (None if role else getattr(ctx, "_switch_role", None)), None
+    card = (getattr(current_model_wait(), "overrides", None) or {}).get(switched) or {}
+    pin = card.get("model_account_override") if card.get("model") == model else None
     if role and getattr(ctx, "primary_route", None) and not getattr(ctx, "_owner_model_primary_changed", False):
         from ouroboros.primary_route_observation import record_primary_return_request
         record_primary_return_request(ctx, model, use_local, role)
@@ -532,7 +560,7 @@ def _apply_round_route_overrides(ctx: Any, tools: ToolRegistry, messages: List[D
         context_fit_plan, active_context_mode = _loop()._rebind_context_fit_plan(
             context_fit_plan, tools, messages, model=model, use_local=use_local, preferred_mode=preferred_mode,
             start_mode=active_context_mode, tool_schemas=tool_schemas, reasoning_effort=effort,
-            **({"model_role": role, "model_route": {}} if role else {"model_role": switched} if switched else {}))
+            **({"model_role": role, "model_route": {}} if role else {"model_role": switched, "credential_profile_id": pin} if switched else {}))
     if request_id := getattr(ctx, "_owner_model_request_id", None):
         note_owner_choice(getattr(tools._ctx, "_accumulated_usage", None) or {}, model, use_local,
                           ts=getattr(ctx, "_owner_model_decided_at", None))
@@ -617,7 +645,7 @@ class _FirstContactHint:
     def __init__(self, ctx: Any) -> None:
         # API mismatch has priority over view refusal: after a reprice the same view may be admissible.
         self.ctx, self.rebound, self.sent, self.spent, self.left = ctx, False, set(), None, False
-        self.refused, self.position = False, 0  # the last check's verdict; the refused attempt's place in its call
+        self.refused, self.position, self.unobserved = False, 0, None  # the last check's two refusals; a refused attempt's place in its call
         self.api_moved: tuple[str, str] | None = None  # priced API, then the API authorized by the sender
         self.measured_send_started = False
         self.max_wishes_sent: dict[str, object] = {}  # a reprepare replaces the trial, not this call's prior sends
@@ -632,13 +660,15 @@ class _FirstContactHint:
     def __call__(self, admit: Any, *, start_hint: bool = True) -> Any:
         def guarded(request: Any) -> Any:
             from ouroboros.context_window import first_contact_rebound
+            from ouroboros.failure_classification import unobserved_connection
 
+            self.unobserved = None if self.went else unobserved_connection(self.ctx, request)  # the first that goes
             # The sender has already resolved and authorized this direct OpenAI target. Its private receipt
             # binding names the actual API; we need neither its key nor another Settings read to compare it.
             priced = getattr(request.physical_context, "planned_api_surface", "")
             actual = (getattr(request, "provider_receipt_binding", None) or {}).get("api_surface") if priced else None
             self.api_moved = (priced, actual) if actual and actual != priced and request.provider == "openai" else None
-            self.refused = not self.api_moved and (
+            self.refused = not (self.unobserved or self.api_moved) and (
                 (start_hint and not self.sent and first_contact_rebound(request.physical_context))
                 or max_unfit(self.ctx, request))
             self.replacement_max = None
@@ -652,7 +682,7 @@ class _FirstContactHint:
                     self.replacement_max = last  # the refused candidate still named the recipient of the Max that went
                 if bound and self.prior_max is not None and bound != self.prior_max.sent:
                     self.prior_max = None  # a known different binding keeps its own preparation even if unsent
-            accepted = False if self.api_moved or self.refused else admit(request)
+            accepted = False if self.unobserved or self.api_moved or self.refused else admit(request)
             if accepted is not False and (sha := getattr(request, "candidate_raw_sha256", None)):
                 self.admitted[sha] = None
             return accepted
@@ -792,6 +822,8 @@ def first_contact_guard(ctx: Any, *, replacing: Optional[Tuple[_FirstContactHint
         try:
             yield hint
         except PhysicalAttemptPreconditionFailed as exc:
+            if hint.unobserved:
+                raise hint.unobserved from exc
             if not (hint.api_moved or hint.refused) or (hint.api_moved and hint.measured_send_started):
                 raise
             hint.rebound = not hint.api_moved  # a stale shape is not a refusal of the Max or start-hint view itself
@@ -1545,7 +1577,7 @@ def catalogue_optional(ctx: Any, role: Optional[str] = None) -> bool:
     rest = getattr(ctx, "walk_rest", None)  # a walk's candidate: the walk's rows after it, tried bindings no route
     tried = (ctx.accumulated_usage.get(output_recovery.KEY) or {}).get("tried", ()) if rest and getattr(
         ctx, "output_recovery_fallback", False) else ()
-    return not (_fallback_route_follows(ctx, refused=True, role=role) if rest is None else _route_follows(rest, tried))
+    return not (_fallback_route_follows(ctx, refused=True, role=role) if rest is None else _route_follows(rest, tried, declined_in=ctx))
 
 
 def priced_schemas(ctx: Any, role: Optional[str] = None) -> Any:

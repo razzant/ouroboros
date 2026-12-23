@@ -28,7 +28,7 @@ def _owner_mail(tmp_path, task_id="pred-1"):
     write_owner_message(tmp_path, "peer says hi", task_id, msg_id="peer-1", kind=KIND_TASK_MESSAGE)
 
 
-# ``accounting_wait_expired``: a running direct turn whose accounting wait outlived its idle window.
+# ``accounting_wait_expired``: an earlier version's direct turn whose accounting wait outlived its idle window.
 @pytest.mark.parametrize("reason_code", ["", "accounting_wait_expired"], ids=["restart", "accounting_expiry"])
 def test_continue_admits_a_new_root_with_exact_owner_sources_and_replays_it_forever(tmp_path, monkeypatch, reason_code):
     from ouroboros.task_results import load_task_result, write_task_result
@@ -2018,8 +2018,8 @@ def test_cold_opening_keeps_its_identity_through_a_routed_start(tmp_path, monkey
     ctx.current_chat_id, ctx.task_id = 7, successor["id"]
     _initialize_owner_directives(ctx, [{"role": "user", "content": successor["text"]}])
     events = []
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
-                        lambda _ctx, event: (events.append(event) or "live", {"status": "scheduled"}))
+    monkeypatch.setattr(control_routing, "send_act",
+                        lambda _ctx, event, **_kw: events.append(event) or {"status": "queued"})
     monkeypatch.setattr(control_routing, "_promotion_pool_disabled_from_snapshot", lambda _ctx: "")
     control_routing._start_task(ctx, "Read the building notes", title="Read notes")
     [event] = events

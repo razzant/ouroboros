@@ -8,7 +8,7 @@ import json
 
 import pytest
 
-from ouroboros import config, kimi_code, kimi_payg, llm_attempt
+from ouroboros import config, kimi_code, kimi_payg, llm_attempt, reasoning_artifacts
 from ouroboros.gateway import models as provider_api
 from ouroboros.settings_scales import EFFORT_SCALE, choose_effort
 from tests._kimi_code_fixtures import BODY, NAME, ROUTE, ROW, TOOLS, chat, save_document, settings, stub as stub_fixture
@@ -232,7 +232,7 @@ def test_reasoning_outlives_an_unrelated_save_not_a_moved_key_model_or_profile(k
     save()
     server.exchange = True
     first, _ = send(server, route, tools=TOOLS, bypass_response_cache=True)
-    assert first[kimi_code.ECHO_OWNER_KEY][3].startswith("api:") is (keys == "writer")
+    assert first[reasoning_artifacts.ECHO_OWNER_KEY][3].startswith("api:") is (keys == "writer")
     history = json.loads(json.dumps([{"role": "user", "content": "Read file."}, first,
                                      {"role": "tool", "content": "four", "tool_call_id": "call_fixture"}]))
     save(TOTAL_BUDGET=50.0)
@@ -288,13 +288,13 @@ def test_reasoning_survives_the_first_owner_save_but_does_not_cross_saved_revisi
     assert replaced["api_key"] == recorded["api_key"] and replaced["dispatch_account"] != revision
     send(server, route, messages=history(bound), tools=TOOLS, bypass_response_cache=True)
 
-    assert bound[kimi_code.ECHO_OWNER_KEY][3] == revision and original[1] == first
+    assert bound[reasoning_artifacts.ECHO_OWNER_KEY][3] == revision and original[1] == first
     _, after_save, _, after_rotation = posts(server)
     continued, rotated = (next(m for m in body["messages"] if m["role"] == "assistant")
                           for body in (after_save, after_rotation))
     assert continued["reasoning_content"] == "Read it first."
     assert ("reasoning_content" in rotated, rotated.get("reasoning_content")) == (missing_echo is not None, missing_echo)
-    assert all(kimi_code.ECHO_OWNER_KEY not in message for body in posts(server) for message in body["messages"])
+    assert all(reasoning_artifacts.ECHO_OWNER_KEY not in message for body in posts(server) for message in body["messages"])
 
 
 @pytest.mark.parametrize("route,required", [(ROUTE, True), ("openai-compatible@metered::kimi-k2.6", False)])
@@ -307,14 +307,14 @@ def test_old_unrecorded_and_unproven_kimi_stamps_never_echo(kimi, monkeypatch, t
     reply = {"role": "assistant", "content": "Reply.", "reasoning_content": "Private notes."}
     stripped = {"role": "assistant", "content": "Reply."}
     missing = {**stripped, **({"reasoning_content": ""} if required else {})}
-    mark = kimi_code.ECHO_OWNER_KEY
-    valid = kimi_code.stamp_reasoning_echo(dict(reply), target)
+    mark = reasoning_artifacts.ECHO_OWNER_KEY
+    valid = reasoning_artifacts.stamp_reasoning_echo(dict(reply), target)
     unproven = {**target, "connection_document": "unproven:fixture"}
-    uncertain = kimi_code.stamp_reasoning_echo(dict(reply), unproven)
-    assert kimi_code.project_reasoning_echo([valid], target) == [reply]
-    assert uncertain[mark] == [] and kimi_code.project_reasoning_echo([uncertain], {}) == [stripped]
-    assert kimi_code.project_reasoning_echo([valid], unproven) == [missing]
-    assert kimi_code.project_reasoning_echo([valid], {**target, "resolved_model": route + "-other"}) == [missing]
+    uncertain = reasoning_artifacts.stamp_reasoning_echo(dict(reply), unproven)
+    assert reasoning_artifacts.project_reasoning_echo([valid], target) == [reply]
+    assert uncertain[mark] == [] and reasoning_artifacts.project_reasoning_echo([uncertain], {}) == [stripped]
+    assert reasoning_artifacts.project_reasoning_echo([valid], unproven) == [missing]
+    assert reasoning_artifacts.project_reasoning_echo([valid], {**target, "resolved_model": route + "-other"}) == [missing]
     for old in ("", "document:fixture", "unproven:fixture"):
         deprecated = {**reply, mark: [*valid[mark][:3], old, *valid[mark][4:]]}
-        assert kimi_code.project_reasoning_echo([deprecated, uncertain], target) == [missing, missing]
+        assert reasoning_artifacts.project_reasoning_echo([deprecated, uncertain], target) == [missing, missing]

@@ -148,8 +148,12 @@ def test_git_catalog_schema_bytes_and_handler_owners_are_stable():
     # start or the first Light reading may cost.
     # #5098 changes only the vcs_restore description and the help for confirm and paths.
     # Both aliases describe per-call tests and the paths of overridden index entries when paths are omitted.
+    # A run may be accepted with red tests that are none of the change's (owner, 2026-12-22): skip_tests in both aliases
+    # says reviewers are told an earlier run's result, not PASSED. That sentence is the only change from 6cb2ada7….
+    # An official update's resolution no longer needs the full suite (owner, 2026-12-23): full_tests in both aliases says
+    # what it tests instead. That description is the only change from 010e62d5….
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "6cb2ada75e158fd3d55db5a8b1b716c654fcc927794473f2ab4d8983031470ce"
+        "b43f96b9260306d6c07cac593eed25c8e7a3d3280d5884e7c47c8cfc7087fb54"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

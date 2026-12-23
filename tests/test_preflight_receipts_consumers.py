@@ -46,6 +46,9 @@ staged_body = _staged_body
 
 @pytest.fixture
 def physical_passes(monkeypatch):
+    from ouroboros import test_selection
+
+    monkeypatch.setattr(test_selection, "FLOOR_TESTS", {"tests/test_candidate.py": "the candidate's own suite"})
     execute, calls = pr._execute_pytest_pass, []
 
     def counted(*args):
@@ -92,18 +95,25 @@ def test_a_managed_receipt_serves_a_fresh_resolver_ctx_but_a_red_new_head_still_
     assert not git._managed_candidate_needs_proof(restarted)
     # The transaction's tests_evidence stays a forensic copy written from the proof.
     assert update_merge.read_update_tx()["tests_evidence"]["tree"] == restarted._preflight_test_proof.tree
-    # The reviewers' exhibit names the full staged tree S the suite ran on (the panel's
+    # The reviewers' exhibit names the full staged tree S the tests ran on (the panel's
     # diff is M0->S, the tests are not), reused from the receipt, with its origin.
     exhibit = receipts.execution_exhibit(restarted)
+    assert (exhibit["tier"], exhibit["base"]) == ("selected", tx["target_sha"])
+    assert "what this installation has apart from the official version" in receipts.execution_section(exhibit)
     assert exhibit["tested"]["index_tree"] == tx_git(repo, "write-tree").stdout.strip()
     assert (exhibit["evidence"], exhibit["receipt_origin"]["task_id"]) == ("receipt", "resolver")
 
     tx_git(repo, "commit", "-qm", "resolved candidate").check_returncode()
     committed = tx_git(repo, "rev-parse", "HEAD").stdout.strip()
     warning = [""]
+    with monkeypatch.context() as cyber:  # Cyber Pro's author decides: the merge stays, with the warning
+        cyber.setattr(git, "cyber_review_authority", lambda: True)
+        assert git._managed_post_commit_tests_gate(restarted, "resolved candidate", 0, True, warning, tx) is None
+    assert "test_committed_resolution" in warning[0] and tx_git(repo, "rev-parse", "HEAD").stdout.strip() == committed
+    # The new HEAD is a new subject: both passes, and its red once more; neither parent has that module to ask.
+    assert len(physical_passes) == 2 + 3
     error = git._managed_post_commit_tests_gate(restarted, "resolved candidate", 0, True, warning, tx)
     assert error and "rolled back" in error and "test_committed_resolution" in warning[0]
-    assert len(physical_passes) == 3  # the new HEAD is a new subject; its red parallel pass failed fast
     assert len(_receipt_files(canonical)) == 1  # a red run mints nothing and deletes nothing
     assert tx_git(repo, "rev-parse", "HEAD").stdout.strip() == tx["pre_update_sha"]
     assert tx_git(repo, "rev-parse", "failed-update-" + tx["target_sha"][:12]).stdout.strip() == committed
@@ -131,6 +141,9 @@ def test_a_stable_managed_postcommit_run_serves_a_fresh_ctx(tmp_path, monkeypatc
                                 drive_root=ctx.drive_root, emit_progress_fn=ctx.emit_progress_fn)
     assert git._managed_post_commit_tests_gate(restarted, "managed candidate", 0, True, [""], tx) is None
     assert len(physical_passes) == 2 and restarted._preflight_test_disclosure["receipt"]["status"] == "reused"
+    # Its author hears how little of the suite that was, and that this small tree has no test that starts a server.
+    said = receipts.reds_note(restarted, managed_git(repo, "rev-parse", "HEAD").stdout.strip())
+    assert "1 of 1 test modules were chosen by what this installation has apart" in said and "NO proof that its server starts" in said
 
 
 # One process life of the authorized resolver: a fresh interpreter starts as a pool worker
@@ -158,6 +171,8 @@ from ouroboros import preflight_runner as pr
 from ouroboros.tools import git
 from ouroboros.tools.registry import ToolContext
 from supervisor import update_merge
+from ouroboros import test_selection
+test_selection.FLOOR_TESTS = {"tests/test_candidate.py": "the candidate's own suite"}
 lanes = []
 execute = pr._execute_pytest_pass
 
@@ -255,7 +270,7 @@ def test_a_red_new_head_in_a_fresh_resolver_process_still_runs_and_rolls_back(tm
     tx_git(repo, "commit", "-qm", "resolved candidate").check_returncode()
     committed = tx_git(repo, "rev-parse", "HEAD").stdout.strip()
     post = _resolver_life(tmp_path, "postcommit-a", step="postcommit", **life)
-    assert post["lanes"] == 1 and "rolled back" in post["result"]["failure"], post  # red parallel lane, fail fast
+    assert post["lanes"] == 3 and "rolled back" in post["result"]["failure"], post  # both passes, the red once more
     assert "test_committed_resolution" in post["result"]["warning"]
     assert len(_receipt_files(tmp_path / "canonical")) == 1  # a red run mints nothing and deletes nothing
     assert tx_git(repo, "rev-parse", "HEAD").stdout.strip() == tx["pre_update_sha"]
@@ -274,7 +289,7 @@ def _recording(inner, evidence: list):
     return run_review_request
 
 
-def test_a_managed_wave_shows_every_seat_the_full_tested_tree_while_it_reviews_the_m0_delta(tmp_path, monkeypatch):
+def test_a_managed_wave_shows_every_seat_the_full_tested_tree_while_it_reviews_the_m0_delta(tmp_path, monkeypatch, physical_passes):
     """The gate's own review-only cycle over an authorized managed resolution, with only the
     paid seam replaced: the seats review the M0->S resolution delta, and every one of them is
     shown the execution of the FULL staged tree S that the hermetic suite ran on."""
@@ -452,8 +467,8 @@ def test_a_standalone_review_is_unobserved_a_foreign_fact_is_not_run_and_the_too
 # --------------------------------------------------------------- observed, never proof
 
 
-# The decisive failure is reported after another failure's long captured output, so
-# only the whole runner diagnosis names it; a preview-sized prefix would not.
+# The decisive failure is printed after another failure's long captured output, so
+# only the whole runner diagnosis carries it; a preview-sized prefix would not.
 _NOISY_RED_SUITE = ("def test_a_noisy_failure():\n"
                     "    print('progress of an unrelated failure\\n' * 90)\n"
                     "    assert False\n\n\n"
@@ -463,9 +478,9 @@ _NOISY_RED_SUITE = ("def test_a_noisy_failure():\n"
 
 def _recorded(run: dict) -> dict:
     """The runner's own record of ``run`` (its result.json, the author's), whose diagnosis
-    names the decisive failure only past a preview-sized prefix."""
+    carries what pytest printed of the decisive failure past a preview-sized prefix."""
     record = json.loads((pathlib.Path(run["evidence"]) / "result.json").read_text(encoding="utf-8"))
-    assert record["verdict"].index("test_z_decisive_failure") > 2000, record["verdict"]
+    assert record["verdict"].rindex("test_z_decisive_failure") > 2000, record["verdict"]
     return record
 
 
@@ -493,16 +508,18 @@ def _public_diagnosis(run: dict) -> tuple:
 
 
 def _red_body(tmp_path):
-    """The installed body with a red suite (``_NOISY_RED_SUITE``), its proposal staged."""
+    """The installed body with a proposal staged that brings a red suite (``_NOISY_RED_SUITE``)."""
     fixture = shared.init_installed_body(tmp_path)
     repo = pathlib.Path(fixture["repo"])
     (repo / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
     (repo / "pytest.ini").write_text("[pytest]\nmarkers =\n    serial: serial lane\n", encoding="utf-8")
     (repo / "tests").mkdir()
-    (repo / "tests" / "test_body.py").write_text(_NOISY_RED_SUITE, encoding="utf-8")
+    (repo / "tests" / "test_sound.py").write_text("def test_sound():\n    assert True\n", encoding="utf-8")
     shared.git(repo, "add", "-A")
     shared.git(repo, "commit", "-q", "-m", "suite")
     shared.git(repo, "cherry-pick", "--no-commit", fixture["head_sha"])
+    (repo / "tests" / "test_body.py").write_text(_NOISY_RED_SUITE, encoding="utf-8")
+    shared.git(repo, "add", "tests/test_body.py")
     return repo
 
 
@@ -513,14 +530,12 @@ def test_a_red_suite_reaches_every_gate_seat_as_an_observation_and_the_tests_fac
     test past a preview-sized prefix) reaches every seat of the wave, packet, native and
     session alike, inside the frozen exhibit; the proof status stays NOT_RUN and the record's
     tests fact says what this call's gate observed, a failed run (#5180), never a pass. The gate's scratch root its pytest printed reads ``<test scratch>``.
-    The body's own suite exports no pass-owned pytest evidence, so the seats read the
-    reading's gap beside the gate's cause, its counts unknown and no list of failed tests."""
+    The diagnosis says whose each red is, so the exhibit lists no failed tests of its own beside it."""
     import ouroboros.review_substrate as substrate
     from ouroboros.tools.git_review_cycle import _run_non_committing_review_cycle
     from ouroboros.tools.registry import ToolContext
     from tests.review_pool_rosters import set_review_pool
 
-    receipts.capture_executing_source_baseline()  # as a worker does at boot: its generation's reader is bound
     repo = _red_body(tmp_path)
     head = shared.git(repo, "rev-parse", "HEAD")
     set_review_pool(monkeypatch, shared.golden_pool())
@@ -544,15 +559,12 @@ def test_a_red_suite_reaches_every_gate_seat_as_an_observation_and_the_tests_fac
     public, printed, terminal = _public_diagnosis(run)
     assert run["terminal"] == "read" and run["diagnosis"] == public and run["masked_locations"] == ["<test scratch>"]
     assert "FAILED tests/test_body.py::test_z_decisive_failure" in run["diagnosis"]
-    gap = terminal["reading"]["gap"]
-    assert gap and run["pass_reading"] == {"pass": "parallel", "cause": "pytest_exit", "coverage": "unavailable",
-                                           "gap": gap, "counts": terminal["reading"]["counts"]}
+    assert terminal["block_cause"] == "red_tests" and "BROKEN BY THIS CHANGE (2)" in run["diagnosis"]
     assert not any(key in run for key in ("failed_tests", "worker_lost_tests", "unclassified_failed"))
     assert any(lane.get("returncode") not in (0, None) for lane in run["lanes"])
     section = receipts.execution_section(exhibit)
     assert "FAILED: a lane exited red; recorded Git inputs match the live checkout" in section
-    assert 'cause "pytest_exit"; structured reading UNAVAILABLE' in section and "failed unknown" in section
-    assert gap in section and "<test scratch>" in section and "Failed tests (" not in section
+    assert "<test scratch>" in section and "Failed tests (" not in section
     assert "running" not in json.dumps(exhibit)
     assert sorted(brief["slot_id"] for brief in briefs) == ["s1", "t1", "t2"]
     assert all(_brief_text(brief).count(section) == 1 for brief in briefs)
@@ -598,13 +610,10 @@ def test_a_selected_red_run_of_earlier_bytes_reaches_a_public_review_as_their_hi
     [run] = exhibit["observed"]
     assert (run["outcome"], run["tier"], run["relation"], run["differs"]) == ("failed", "selected", "other_bytes", ["tree"])
     assert run["tested"]["tree"] == tested_a != record["subject"]["tree_sha"]
-    # No pass reading names cases here (the project exports no pytest evidence): the selection
-    # inventory does, each report with its phase, so an assertion failure reads as a failed test.
-    assert (run["failures_from"], run["failed_tests"], run["failed_listed"]) == (
-        "inventory", ["tests/test_lib.py::test_lib"], 1) and run["selected_modules"] == 2
+    assert "BROKEN BY THIS CHANGE (1)" in run["diagnosis"] and "tests/test_lib.py::test_lib" in run["diagnosis"]
+    assert "failed_tests" not in run and run["selected_modules"] == 2  # listed once, with whose it is
     assert record["tests"]["policy"] == "NOT_RUN"
     section = receipts.execution_section(exhibit)
-    assert "Failed tests (1 of 1 the selection inventory listed)" in section
     assert "FAILED: a lane exited red; recorded Git inputs differ from the review subject" in section
     assert "differs from the review checkout's starting HEAD or Git tree" in section and "PASS" not in section
     assert sorted(brief["slot_id"] for brief in briefs) == ["s1", "t1", "t2"]
@@ -616,15 +625,13 @@ def test_a_selected_red_run_of_earlier_bytes_reaches_a_public_review_as_their_hi
 _WINDOWS_SCRATCH = r"C:\Users\builder\AppData\Local\Temp\gate-7f3a"
 
 
-def _attempt(tmp_path, *, scratch=None, verdict=None, reading=None, inventory=None,
-             phase=pr.PRE_COMMIT_PHASE, lanes=()):
+def _attempt(tmp_path, *, scratch=None, verdict=None, inventory=None, phase=pr.PRE_COMMIT_PHASE, lanes=()):
     evidence, repo = tmp_path / "gate evidence" / "run-1", tmp_path / "author checkout"
     evidence.mkdir(parents=True)
     repo.mkdir()
     if verdict is not None:
         (evidence / "result.json").write_text(json.dumps({
             "verdict": verdict(evidence, repo), "phase": phase, "execution": "executed", "scratch": scratch,
-            **({"reading": reading} if reading is not None else {}),
         }), encoding="utf-8")
     row = {"type": "preflight_test_attempt", "evidence": str(evidence), "outcome": "failed", "tier": "selected",
            "lanes": list(lanes), "inventory": inventory}
@@ -635,12 +642,8 @@ def _attempt(tmp_path, *, scratch=None, verdict=None, reading=None, inventory=No
     return run, receipts.execution_section(exhibit)
 
 
-def test_partial_pre_commit_reading_keeps_cause_and_masks_only_the_runs_known_roots(tmp_path):
-    scratch = _WINDOWS_SCRATCH
-    failed, lost = "tests/test_math.py::test_sum", "tests/test_math.py::test_product"
-    counts = {"leak": 0, "worker_lost": 2, "collection_error": None, "failed": 1, "in_flight": None, "not_run": None}
-    reading = {"cause": "pytest_exit", "pass": "parallel", "coverage": "partial", "gap": "some reports lack identity",
-               "counts": counts, "failed": [{"nodeid": failed}], "worker_lost": [{"nodeid": lost}, {"nodeid": None}]}
+def test_a_pre_commit_run_masks_only_its_known_roots(tmp_path):
+    scratch, failed = _WINDOWS_SCRATCH, "tests/test_math.py::test_sum"
 
     def diagnoses(root, evidence, repo):
         git, quoted = root.replace("\\", "/"), root.replace("\\", "\\\\")
@@ -652,15 +655,10 @@ def test_partial_pre_commit_reading_keeps_cause_and_masks_only_the_runs_known_ro
                 f"FAILED {failed} - assert (3 + 4) == 8")
 
     lanes = [{"lane": "pytest", "pass": "parallel", "returncode": 1, "containment_error": f"retained {scratch}\\repo"}]
-    run, section = _attempt(tmp_path, scratch=scratch, reading=reading, lanes=lanes,
+    run, section = _attempt(tmp_path, scratch=scratch, lanes=lanes,
                             verdict=lambda evidence, repo: diagnoses(scratch, evidence, repo))
     expected = diagnoses("<test scratch>", "<test evidence>", "<repository>")
-    assert run["diagnosis"] == expected
-    assert run["pass_reading"] == {key: reading[key] for key in ("pass", "cause", "coverage", "gap", "counts")}
-    assert (run["failed_tests"], run["worker_lost_tests"], run["worker_lost_listed"]) == ([failed], [lost], 2)
-    for takeaway in ('cause "pytest_exit"', "PARTIAL", reading["gap"], "worker lost at least 2", "not run unknown",
-                     "Tests a worker was running when it died", "retained <test scratch>"):
-        assert takeaway in section
+    assert run["diagnosis"] == expected and "retained <test scratch>" in section
     assert section.count("<test scratch>") >= 4 and "<test evidence>" in section and "<repository>" in section
     assert not any(run[key] in section for key in ("evidence", "repository"))
 
@@ -671,44 +669,43 @@ def test_older_pre_commit_is_masked_and_failures_of_unrecorded_phase_are_not_tes
     run, section = _attempt(tmp_path, scratch=str(scratch), inventory={"parallel": {"failed": [node]}},
                             verdict=lambda _e, _r: f"{scratch / 'repo'}: original pytest explanation")
     assert run["diagnosis"] == f"<test scratch>{os.sep}repo: original pytest explanation"
-    assert run["pass_reading"] == {"coverage": "not_recorded"}
     assert run["unclassified_failed"] == [node] and "failed_tests" not in run
-    assert "No structured reading" in section and "Failed reports of unknown phase" in section and node in section
+    assert "Failed reports of unknown phase" in section and node in section
     assert "Failed tests (" not in section and str(scratch) not in section
 
 
-def test_inventory_phases_distinguish_failures_from_worker_loss_without_a_structured_reading(tmp_path):
+def test_inventory_phases_distinguish_failures_from_worker_loss_of_a_run_that_did_not_finish(tmp_path):
     from ouroboros.preflight_inventory import compact_inventory, read_inventory
-    from ouroboros.preflight_reading import block
 
     failed, lost, unknown = (f"tests/test_a.py::test_{kind}" for kind in ("sum", "product", "other"))
-    rows = [{"event": "collection", "ids": [failed, lost, unknown]},
+    hung = "tests/test_a.py::test_hung"
+    rows = [{"event": "collection", "ids": [failed, lost, unknown, hung]},
+            *({"event": "running", "nodeid": node} for node in (failed, lost, unknown, hung)),
             *({"event": "report", "nodeid": node, "outcome": "failed", "when": phase}
               for node, phase in zip((failed, lost, unknown), ("call", "???", "unknown-phase"))),
             {"event": "finish", "exitcode": 1}]
     (tmp_path / "inventory-parallel.jsonl").write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
-    row, error = read_inventory(tmp_path, "parallel", diagnostics=True)
-    assert error and row["failed"] == [failed, lost, unknown]
-    reading = block("timeout", label="parallel", gap="no pass-owned pytest evidence")
-    run, section = _attempt(tmp_path, inventory=compact_inventory({"parallel": row}), reading=reading,
+    row, error = read_inventory(tmp_path, "parallel")
+    assert error and row["failed"] == [failed, lost, unknown] and row["in_flight"] == [hung]
+    assert compact_inventory({"parallel": row})["parallel"]["in_flight"] == [hung]
+    run, section = _attempt(tmp_path, inventory=compact_inventory({"parallel": row}),
                             verdict=lambda _e, _r: "⚠️ PRE_PUSH_TEST_ERROR: pytest timed out")
     assert run["failures_from"] == "inventory"
     assert (run["failed_tests"], run["worker_lost_tests"], run["unclassified_failed"]) == ([failed], [lost], [unknown])
-    assert 'cause "timeout"; structured reading UNAVAILABLE' in section
-    assert "failed unknown" in section and "worker lost unknown" in section
-    assert "pytest timed out" in section
+    assert "Failed tests (1 of 1 the selection inventory listed)" in section
+    assert "Tests a worker was running when it died" in section and "pytest timed out" in section
 
 
-def test_absent_terminal_and_post_commit_do_not_claim_a_pre_commit_reading(tmp_path):
+def test_an_absent_terminal_claims_nothing_and_a_post_commit_run_is_not_masked(tmp_path):
     missing, section = _attempt(tmp_path / "missing")
-    assert not {"pass_reading", "diagnosis", "failed_tests"} & missing.keys()
+    assert not {"diagnosis", "failed_tests"} & missing.keys()
     assert "result.json is unavailable" in section and missing["evidence"] not in section
 
     scratch = tmp_path / "gate scratch"
     post, section = _attempt(tmp_path / "post", scratch=str(scratch), phase="post_commit",
                              verdict=lambda _e, _r: f"⚠️ red under {scratch}")
     assert post["diagnosis"] == f"⚠️ red under {scratch}"
-    assert not {"masked_locations", "pass_reading"} & post.keys()
+    assert "masked_locations" not in post
     assert post["diagnosis"] in section and "credentials redacted" in section and "locations" not in section
 
     frozen = {"source": "hermetic_tests", "outcome": "failed", "relation": "same_bytes",

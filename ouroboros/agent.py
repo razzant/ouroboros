@@ -1028,7 +1028,7 @@ class OuroborosAgent:
         """The task's room and billing binding: its unsent preparation, inside its own wait owner.
 
         Positive storage contention keeps the unstarted input waiting visibly under its controls and
-        clocks, with no direct-turn idle window (owner 2026-10-21, A); only these reads repeat and the
+        clocks (owner 2026-10-21, A); only these reads repeat and the
         body runs once afterwards. The direct lane's money gate shares this owner and the payer root below; it
         judges a fresh input only, since a continuation's loop or reservation parks it with its saved work. None:
         the spent budget refuses this input before anything else is prepared; ``handle_task`` concludes it."""

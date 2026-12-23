@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.config import get_context_mode
 from ouroboros.desktop_autostart import runtime_facts as desktop_runtime_facts
+from ouroboros.stay_awake import unattended_fact
 from ouroboros.context_budget import (
     LARGE_CONTEXT_SECTION_CHARS,
     SCRATCHPAD_SECTION_BUDGET_CHARS,
@@ -482,20 +483,13 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         "task": {
             "id": task.get("id"),
             "type": task.get("type"),
-            "parent_task_id": task.get("parent_task_id"),
             "root_task_id": task.get("root_task_id"),
-            "session_id": task.get("session_id"),
-            "actor_id": task.get("actor_id"),
-            "delegation_role": task.get("delegation_role"),
-            "memory_mode": task.get("memory_mode"),
-            "drive_root": task.get("drive_root"),
-            "child_drive_root": task.get("child_drive_root"),
-            "budget_drive_root": task.get("budget_drive_root"),
             "deadline_at": task.get("deadline_at"),
+            **{key: task[key] for key in (  # what a task has not (a root's parent, a child's drive) is not named
+                "parent_task_id", "session_id", "actor_id", "delegation_role", "memory_mode", "drive_root", "child_drive_root",
+                "budget_drive_root", "allowed_resources", "context") if task.get(key) is not None},
             **task_execution_clock_fact(task, ctx),
             **task_schedule_fact(task),
-            "allowed_resources": task.get("allowed_resources"),
-            "context": task.get("context"),
         },
         # Host shell/lifecycle, not the sender's per-message `owner_client`.
         # Launcher-exported presentation is absent on web/headless processes.
@@ -503,6 +497,7 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
             "presentation": os.environ.get("OUROBOROS_PRESENTATION", "").strip() or "web",
             "platform": sys.platform,
             **desktop_runtime_facts(),
+            "unattended": unattended_fact(),
         },
         # The interface language my human chose for this install (OUROBOROS_UI_LANGUAGE):
         # the chrome, the task rows and Telegram render in it; "chosen": false means the

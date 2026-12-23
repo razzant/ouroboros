@@ -143,6 +143,9 @@ def test_manifest_declares_the_four_tools_and_its_permissions():
     manifest = parse_skill_manifest_text(text)
     assert manifest.name == "desktop_agents" and manifest.type == "extension"
     assert {"notify_owner", "project_notice"} <= set(manifest.permissions)
+    # Safety reads each effectful tool's sentence beside its call (``tool_effects.tool_says``): whom it reaches, and where.
+    says = {row["name"]: row.get("description", "") for row in manifest.raw_extra["tools"] if row["effect"] != "read"}
+    assert set(says) == {"desktop_agent_send", "desktop_agent_connect"} and all("on this computer" in said for said in says.values())
     for tool in ("desktop_agents_list", "desktop_agent_read", "desktop_agent_send", "desktop_agent_connect"):
         assert tool in text
     assert "--as-user" in text and "screen control" in text and "Windows" in text

@@ -437,16 +437,16 @@ export function taskReasonCodes(evt) {
     return codes;
 }
 
-export function taskReasonDetail(evt, codes = [], { includeDetails = true } = {}) {
-    return taskReasonView(evt, codes, { includeDetails }).detail;
+export function taskReasonDetail(evt, codes = [], options = {}) {
+    return taskReasonView(evt, codes, options).detail;
 }
 
 const ARTIFACT_FAILURE_CAUSE = 'artifacts_unavailable';
 const severityOf = outcome => outcome === ARTIFACT_FAILURE_CAUSE ? 'error' : outcome;
 
-// includeDetails=false keeps the detail-only warnings and an accepted earlier revision out of the line; ``primary``
-// (the failure this attempt names) is the same either way.
-function taskReasonView(evt, codes, { includeDetails = true } = {}) {
+// includeDetails=false keeps the detail-only warnings and an accepted earlier revision out of the line,
+// leftoverFiles=false the known count of files a work left; ``primary`` (the failure this attempt names) is the same either way.
+function taskReasonView(evt, codes, { includeDetails = true, leftoverFiles = true } = {}) {
     const phrase = (code) => describedCause(code, codes);
     const record = normalizeTaskTerminalRecord(evt);
     const canonicalReview = record.outcome_axes?.review, decision = canonicalReview != null
@@ -537,7 +537,7 @@ function taskReasonView(evt, codes, { includeDetails = true } = {}) {
     const remainder = record.outcome_axes?.execution?.mutation_attribution?.uncommitted_remainder;
     const count = remainder?.count;
     const remainderSlot = remainder?.state === 'unknown' ? { remainderCount: null }
-        : remainder?.state === 'known' && Number.isInteger(count) && count > 0 ? { remainderCount: count } : '';
+        : leftoverFiles && remainder?.state === 'known' && Number.isInteger(count) && count > 0 ? { remainderCount: count } : '';
     const cleanupClause = String(record.outcome_axes?.execution?.evolution_cleanup?.line || '');  // the host's stored words
     const context = typeof earlier === 'string' && earlier
         ? [fmt('Earlier recorded stop: {cause}', { cause: phrase(earlier) })] : [];

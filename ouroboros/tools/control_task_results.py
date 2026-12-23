@@ -355,7 +355,7 @@ def _get_task_result(
     from ouroboros.promotion_intent import promotion_intent_notice
 
     notice = promotion_intent_notice(task_id, data)
-    if notice:
+    if notice and authority_fields is None:  # exact fields asked for by name are read as they stand (a letter names them)
         return _publish_tool_result(ctx, ToolResult(status="unavailable", code="LEGACY_UNAVAILABLE", text=notice))
     selection = None
     if authority_fields is not None or source_only and include_authority and not other_source:

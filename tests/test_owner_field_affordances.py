@@ -65,7 +65,7 @@ def _no_effects(monkeypatch):
 
     monkeypatch.setattr(control_routing, "uuid", SimpleNamespace(uuid4=reached))
     monkeypatch.setattr(control_routing, "_promotion_pool_disabled_from_snapshot", reached)
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing", reached)
+    monkeypatch.setattr(control_routing, "send_act", reached)
 
 
 UNNAMED = [{}, {"title": ""}, {"title": "   \n\t"}, {"title": "**"}, {"title": '""'}]
@@ -118,11 +118,9 @@ def test_a_named_promote_is_admitted_under_its_name_and_a_queued_untitled_event_
     import supervisor.workers as workers
     from ouroboros.tools.control import _start_task
 
-    monkeypatch.setattr("ouroboros.tools.control_events._wait_for_promotion_admission",
-                        lambda *_a, **_k: {"status": "scheduled", "effective_project_id": ""})
     ctx = SimpleNamespace(pending_events=[], event_queue=None, current_chat_id=1, drive_root=tmp_path)
     objective = "Work order: audit chat rows.\nRead every producer first."
-    assert _start_task(ctx, objective, title="Chat row audit", workspace="none").startswith("OK: task")
+    assert _start_task(ctx, objective, title="Chat row audit", workspace="none").startswith("Queued to start: separate task")
     [event] = ctx.pending_events
     assert event["title"] == "Chat row audit" and event["objective"] == objective
 
