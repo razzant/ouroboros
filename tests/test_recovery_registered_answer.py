@@ -466,8 +466,8 @@ def test_an_adopted_answer_reads_by_its_delivery_on_every_surface_of_its_row(qen
     adopted = adopt_registered_answer(qenv.drive, task, tid, attempt=attempt, cause="app_stop")
     snapshot = "delivered" if send_when == "before_adoption" else "owed"
     if send_when != "before_adoption":
-        assert completion_status_label(adopted, {}) == "Failed" and not adopted["finalization_recovery"]["delivery_bound"]
-        assert outcome_phase(_task_activity_facts(qenv.drive, tid)["display"], {}) == "error"
+        assert completion_status_label(adopted, {}) == "Stopped" and not adopted["finalization_recovery"]["delivery_bound"]
+        assert outcome_phase(_task_activity_facts(qenv.drive, tid)["display"], {}) == "cancelled"
     if send_when == "after_adoption":
         settle_terminal_projection(qenv.drive, tid, task=task, event_queue=queue)  # delivery owns the re-entry
         sender._handle_send_message(event, host)
@@ -480,7 +480,7 @@ def test_an_adopted_answer_reads_by_its_delivery_on_every_surface_of_its_row(qen
             sender._handle_send_message(queue.get_nowait(), host)
     answer_frames = [frame for frame in sent if frame.get("type") == "chat" and frame.get("content") == event["text"]]
     assert len(answer_frames) == int(delivered)
-    word = "Done" if delivered else "Failed"
+    word = "Done" if delivered else "Stopped"
     stored = load_task_result(qenv.drive, tid)
     recovery = stored["finalization_recovery"]
     assert (stored["status"], stored["reason_code"], stored["terminal_origin"], stored["result"]) == (
@@ -513,7 +513,7 @@ def test_an_adopted_answer_reads_by_its_delivery_on_every_surface_of_its_row(qen
     # summary does not generally copy the latter to the top level, unlike Project's open summary.
     phase = (shown.get("current_outcome", {}).get("outcome_phase") or
              shown.get("historical_terminal", {}).get("phase") or shown.get("outcome_phase"))
-    assert phase == ("done" if delivered else "error")
+    assert phase == ("done" if delivered else "cancelled")
     if delivered and room == "project":
         portal = next(item for item in history(1) if item.get("system_type") == "project_completion_summary")
         assert portal["completion_notice"]["phase"] == "done" and "The answer was delivered." in portal["text"]
@@ -718,7 +718,7 @@ def test_a_stored_adoption_is_never_replaced_by_the_timeout_report_when_its_bind
 def test_one_outbox_read_decides_both_the_binding_and_the_published_ending(tmp_path, monkeypatch):
     """The sender's acknowledgement lands right after a settlement read the outbox (Astra R2). That settlement
     decides from its one read (the answer is still owed: no card); the next publishes Done with the bound answer,
-    never Failed beside a receipt that only a second read saw."""
+    never Stopped beside a receipt that only a second read saw."""
     from ouroboros import terminal_projection as projection
     from ouroboros.working_checkpoint import adopt_registered_answer
     from tests import _dialogue as dialogue_test

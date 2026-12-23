@@ -338,6 +338,7 @@ def capture_receipt(root: Any, task_id: str, descendants: Mapping[str, str], *, 
         record_terminal_reconciliation,
         terminal_custody_disclosure,
     )
+    from ouroboros.project_dialogue import outcome_phase
     from ouroboros.task_results import load_task_result
 
     physical_id, predecessors, root_attempts = resolve_receipt_target(root, task_id, stop)
@@ -383,6 +384,8 @@ def capture_receipt(root: Any, task_id: str, descendants: Mapping[str, str], *, 
         try:
             stored = load_task_result(root, tid) or {}
             child["status"] = str(stored.get("status") or status or "unknown")
+            if stored and (ended := outcome_phase({**stored, "root_phase_checkpoint": {}}, {})) != "working":
+                child["outcome"] = ended  # the word its own card says
             text = str(stored.get("result") or "")
             # Authorship is the recorded terminal origin, never inferred: a stopped task's
             # result is often host text that may quote its last unreviewed message.
@@ -847,6 +850,7 @@ def _owner_rows(receipt: Mapping[str, Any], *, flat: bool = False) -> list:
     """Every (indent, clauses) row of the owner's list: the card row shows flat bullets, the file nested. Only closed
     words are templates and terms; an id, an amount, a path or a host note stays its clause's literal value."""
     from ouroboros.host_notice import clause
+    from ouroboros.project_dialogue import OUTCOME_PHASE_HEADLINE
 
     rows: list[tuple[str, list]] = []
     if receipt.get("gap"):
@@ -857,14 +861,14 @@ def _owner_rows(receipt: Mapping[str, Any], *, flat: bool = False) -> list:
                     "Which subtasks belonged to this work could not be read; this list may be incomplete."))]))
     rows.extend(("", _owner_run(run, "This task's run", details=not flat)) for run in _rows(receipt.get("runs")))
     for child in _rows(receipt.get("children")):
-        tid, status = child.get("task_id"), child.get("status")
+        tid, status, ended = child.get("task_id"), child.get("status"), child.get("outcome")  # absent in an older receipt
         custody = _custody(child)
-        state = _TASK_WORDS.get(status, "status unknown")
+        state = OUTCOME_PHASE_HEADLINE.get(ended) or _TASK_WORDS.get(status, "status unknown")
         saved = [(_CHILD_WORDS.get(child.get("result_state"), "its result is unknown"), {})]
         if child.get("gap"):
             saved.append(("its saved facts could not all be read", {}))
         rows.append(("", [clause("Subtask {task} ({state}):", task=tid, state=state, terms={
-            "state": {"text": state, "code": _TASK_CODES.get(status, "")}}), *_facts(saved)]))
+            "state": {"text": state, "code": f"task.headline.{ended}" if ended else _TASK_CODES.get(status, "")}}), *_facts(saved)]))
         indent, lead = ("", [clause("Subtask {task}:", task=tid)]) if flat else ("  ", [])
         for field in ("terminal_host_notice", "terminal_provider_notice"):
             if child.get(field):

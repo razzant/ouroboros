@@ -124,9 +124,9 @@ def test_stored_wake_and_history_share_phase_and_quiet_facts(tmp_path, silent, n
     assert wake["note"] == document["result"]
 
 
-def test_a_quiet_run_that_failed_keeps_failed_and_its_cause_in_its_room_history(tmp_path):
-    """Only a clean quiet finish reads "Done · no message": a quiet run that failed stays quiet (no notification, no
-    Main mirror) while its room's history row says Failed with its cause, and quotes nothing it retained (here the
+def test_a_quiet_run_that_was_cut_off_keeps_stopped_and_its_cause_in_its_room_history(tmp_path):
+    """Only a clean quiet finish reads "Done · no message": a quiet run that was cut off stays quiet (no notification, no
+    Main mirror) while its room's history row says Stopped with its cause, and quotes nothing it retained (here the
     salvage a loud ending would label)."""
     project = create_project(tmp_path, "checks", name="Scheduled checks")
     task_id = "scheduled-check"
@@ -141,8 +141,8 @@ def test_a_quiet_run_that_failed_keeps_failed_and_its_cause_in_its_room_history(
     response = json.loads(_assemble_history_response(tmp_path, project["chat_id"], 50, 200))
     summary = next(row for row in response["messages"] if row.get("task_id") == task_id
                    and row.get("system_type") == "task_summary" and "wake_silent" in row)
-    assert summary["quiet_effective"] is True and terminal["outcome_phase"] == "error"
-    assert summary["text"] == f"Failed. Root task {task_id}. {terminal['reason_detail']}"
+    assert summary["quiet_effective"] is True and terminal["outcome_phase"] == "cancelled"
+    assert summary["text"] == f"Stopped. Root task {task_id}. {terminal['reason_detail']}"
     assert "Private retained words" not in json.dumps(response)
 
 

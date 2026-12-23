@@ -418,7 +418,7 @@ def test_mixed_api_failure_and_session_material_keep_both_host_receipts(tmp_path
     assert event["text"] == "Root model bytes"
     assert usage["terminal_host_notice"] == "Existing parent host notice."
     owner = event[EVENT_FIELD]["text"]
-    assert "Subtask api-child (Failed): a saved text with no recorded author\n- Subtask api-child: Host note: " + api_notice in owner
+    assert "Subtask api-child (Stopped): a saved text with no recorded author\n- Subtask api-child: Host note: " + api_notice in owner
     assert "Run run-one stopped: full output saved; cost unknown; accounting not settled" in owner
     joined = terminal_host_notice_text(usage)
     assert joined.startswith("Existing parent host notice.") and joined.count(api_notice) == 1
@@ -589,7 +589,7 @@ LISTED = {
              "disposed_by": "task-9", "has_unapplied_file_outputs": True,
              "manifest_read": {"path": "/synthetic/run-2.json"}}}}],
     "children": [
-        {"task_id": "kid-1", "status": "failed", "result_state": "answer", "gap": "child_receipt_unavailable",
+        {"task_id": "kid-1", "status": "failed", "outcome": "error", "result_state": "answer", "gap": "child_receipt_unavailable",
          "terminal_host_notice": NOTE, "terminal_provider_notice": "n" * 250,
          "custody": {"audit_status": "ok", "open_run_ids": ["run-3"], "pending_invocation_ids": ["start-4"],
                      "terminal_runs": [{"run_id": "run-5", "state": "succeeded", "output_state": "none_reported",
