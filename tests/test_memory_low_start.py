@@ -6,6 +6,9 @@ The start's own Max room decides (``memory_floor.lowered_cause``: memory, what t
 the line, without numbers, goes through the terminal outbox under one id per task attempt when its cause has no open
 period; a start of the opener's kind (its room and work room) that holds Max closes its periods silently; a delegated
 child or nanny, the owner's Low or Nano and an unknown window neither send nor touch the periods.
+
+A window's Nano has its own line (owner, 23.12.2026: nobody who chose Max or Low sits in it unseen), at a start and mid-run
+alike, after the first answer in it: ``window_learning.note_nano``.
 """
 import json
 from types import SimpleNamespace
@@ -48,10 +51,6 @@ def test_a_start_memory_lowered_to_low_says_so_without_numbers_or_advice():
                     "room even in its shortest tellings. Your setting stays Max.")
     assert not any(char.isdigit() for char in line) and len(line.splitlines()) == 1  # numbers stay in the task's facts
     assert not any(word in line for word in ("may bring", "should", "must", "fold", "episode", "again"))
-    # A start that protected words took past the Low frame to Nano is named Nano, never Max (``context_fit``)
-    assert low_start_line(_plan(_room()), "nano", "rootA") == (
-        "Task rootA runs in Nano for now, not in your Max: my memory did not fit the window beside the work's room even "
-        "in its shortest tellings; Low did not fit either. Your setting stays Max.")
 
 
 def test_what_the_request_carries_and_the_route_send_their_own_lines():
@@ -212,3 +211,68 @@ def test_a_failing_outbox_never_fails_the_start_and_keeps_the_episode_closed(tmp
     loop._note_low_start(ctx, _plan(_room()), "low", "u", None)
     loop._note_low_start(ctx, _plan(_room()), "low", "v", None)
     assert [event["delivery_id"] for _root, event in sent] == ["low_start:t:1", "low_start:u:1"]
+
+
+# --- a window's Nano ----------------------------------------------------------------------------------------------
+
+def _answered(root, mode="nano", *, preferred="max", model="opus", room="1", task="rootA", role="integrator", long=False,
+              slot=None, core=True, at=1):
+    """One answered request of a work on ``model``, as the round hands it over."""
+    from ouroboros.window_learning import note_nano
+
+    plan = SimpleNamespace(core=object() if core else None, preferred_mode=preferred, model=model, low_start=long,
+                           window_record=None, window_tokens=300_000,
+                           projection=lambda _mode: SimpleNamespace(memory_facts={"role": role, "room_id": room}))
+    slot = slot or SimpleNamespace(task_metadata={"budget_drive_root": str(root)}, drive_root=root / "drive", task_attempt=None)
+    note_nano(SimpleNamespace(context_fit_plan=plan, tools=SimpleNamespace(_ctx=slot), active_context_mode=mode, task_id=task,
+                              round_idx=at, event_queue=None))
+    return slot
+
+
+@pytest.mark.parametrize("preferred", ["max", "low"])
+@pytest.mark.parametrize("long,why", [
+    (False, "the window of opus (300,000 tokens) cannot hold its memory and tools in Low beside room for the work."),
+    (True, "the work itself has grown longer than the window of opus (300,000 tokens) holds in Low.")])
+def test_a_work_a_window_keeps_in_nano_says_why_and_what_ends_it(tmp_path, sent, preferred, long, why):
+    """In the work's own chat, for a chosen Max and a chosen Low, with the model and its window named; the notice carries
+    the same line as one translatable template with its closed mode names."""
+    from ouroboros.host_notice import context_mode_term
+
+    chosen = preferred.capitalize()
+    _answered(tmp_path, preferred=preferred, long=long)
+    [(root, event)] = sent
+    assert event["text"] == (f"Task rootA runs in Nano for now, the reduced form, not in your {chosen}: {why} Your setting stays "
+                             f"{chosen}; it returns to Low by itself when that fits or a wider model answers.")
+    notice = event["progress_meta"]["notice"]
+    assert notice["template"].format_map(notice["values"]) == event["text"] and notice["code"] == "window_nano"
+    assert notice["terms"] == {"nano": context_mode_term("nano"), "low": context_mode_term("low"), "chosen": context_mode_term(preferred)}
+    assert root == tmp_path.resolve() and (event["chat_id"], event["role"], event["system_type"]) == (7, "system", "low_start_notice")
+
+
+def test_the_nano_line_goes_once_a_period_beside_an_open_low_period(tmp_path, sent):
+    """The second work and the second request of a period add nothing; an open Low period silences neither line. An answer
+    above Nano on the same model closes the period without a word, so a later Nano speaks again; another model has its own.
+    A delegated focus, a Nano my human chose and a plan without a captured core send nothing and close nothing."""
+    from ouroboros.contracts.chat_id_policy import PROJECT_CHAT_ID_MIN
+
+    ctx = SimpleNamespace(task_metadata={"budget_drive_root": str(tmp_path)}, drive_root=tmp_path / "drive", task_attempt=None)
+    bit = tmp_path.resolve() / "state" / "low_start_episode.json"
+    periods = lambda: set(json.loads(bit.read_text(encoding="utf-8"))) if bit.exists() else None
+    loop._note_low_start(ctx, _plan(_room()), "low", "rootL", None)
+    slot = _answered(tmp_path)
+    assert periods() == {"memory", "nano:opus:7"} and len(sent) == 2
+    _answered(tmp_path, slot=slot), _answered(tmp_path, task="rootB")
+    for silent in ({"role": "child"}, {"role": "nanny"}, {"preferred": "nano"}, {"core": False}):
+        _answered(tmp_path, model="other", task="quiet", **silent), _answered(tmp_path, mode="low", **silent)
+    assert periods() == {"memory", "nano:opus:7"} and len(sent) == 2
+    _answered(tmp_path, mode="low", model="wide")
+    loop._note_low_start(ctx, _plan(_room("held", room_id="1"), model="wide"), "max", "wake", None)
+    assert "nano:opus:7" in periods()  # another model proves nothing of this window, nor does a start that holds Max on it
+    _answered(tmp_path, mode="low", slot=slot)
+    assert periods() == {"memory"} and len(sent) == 2
+    _answered(tmp_path, slot=slot, at=9)  # a later period of the same work: another id, which the outbox does not take for a replay
+    _answered(tmp_path, model="small"), _answered(tmp_path, room=str(PROJECT_CHAT_ID_MIN + 5), task="rootP")
+    assert [event["delivery_id"] for _root, event in sent] == [
+        "low_start:rootL:1", "nano:opus:rootA:1:1", "nano:opus:rootA:1:9", "nano:small:rootA:1:1", "nano:opus:rootP:1:1"]
+    assert [event["chat_id"] for _root, event in sent[1:]] == [7, 7, 7, PROJECT_CHAT_ID_MIN + 5]  # a Project's own room
+    assert all(event["task_id"] == "" for _root, event in sent)

@@ -405,9 +405,8 @@ def _low_start_notice(receipt, mode, task_id, model):
         values = {"model": model} if model and "{model}" in why else {}
         book = floor.REQUIRED_BOOK_WHOLE if room.get("book_required") else ""
         template = ("Task {task_id} runs in {ran} for now" + book + ", not in your {wanted}: "
-                    + (why if values else why.replace("{model}", "this route"))
-                    + ("; {low} did not fit either" if mode == "nano" else "") + ". Your setting stays {wanted}.")
-    modes = {"ran": mode if mode == "nano" else "low", "wanted": "max", **({"low": "low"} if mode == "nano" else {})}
+                    + (why if values else why.replace("{model}", "this route")) + ". Your setting stays {wanted}.")
+    modes = {"ran": "low", "wanted": "max"}
     terms = {slot: context_mode_term(value) for slot, value in modes.items()}
     return phrase(code, template, terms=terms, task_id=task_id, **{slot: term["text"] for slot, term in terms.items()}, **values)
 

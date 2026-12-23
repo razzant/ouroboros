@@ -128,7 +128,7 @@ def _low(plan, mode, task):
 
 def test_the_low_start_line_and_notice_agree_for_every_cause():
     cases = [
-        (_plan(_room()), "low"), (_plan(_room()), "nano"), (_plan(_room("route"), model="opus"), "low"),
+        (_plan(_room()), "low"), (_plan(_room("route"), model="opus"), "low"),
         (_plan(_room("route")), "low"), (_plan(_room(zero_need=1_150_000), model="opa"), "low"),
         (_plan({"cause": "crowded", "window": 1_000_000, "book_required": True, "room_id": "1",
                 "floor_need": 830_000, "zero_need": 900_000}), "low"),
@@ -139,28 +139,27 @@ def test_the_low_start_line_and_notice_agree_for_every_cause():
         notice = meta["notice"]
         assert notice["template"].format_map(notice["values"]) == line
         assert notice["code"] == "low_start"
-        labels = {"ran": mode.title(), "wanted": "Max", **({"low": "Low"} if mode == "nano" else {})}
+        labels = {"ran": "Low", "wanted": "Max"}
         assert notice["terms"] == {slot: {"text": label, "scope": ".chat-context-strip"} for slot, label in labels.items()}
         assert set(notice["values"]) <= {"task_id", "model", *labels}
 
 
 def test_a_low_start_translates_cause_and_book_words_with_literal_route(monkeypatch, tmp_path):
     room = _room("route") | {"book_required": True}
-    text, meta = _low(_plan(room, model="原形 {route}"), "nano", "id071")
+    text, meta = _low(_plan(room, model="原形 {route}"), "low", "id071")
     template = ("Task {task_id} runs in {ran} for now (this task's directly required handbook stays whole), "
                 "not in your {wanted}: on {model} the window cannot hold my core, the body map and the rest of this "
-                "start beside the work's room even with no memory; folding my memory cannot change that; "
-                "{low} did not fit either. Your setting stays {wanted}.")
+                "start beside the work's room even with no memory; folding my memory cannot change that. "
+                "Your setting stays {wanted}.")
     assert meta["notice"]["template"] == template
-    assert text == template.format(task_id="id071", model="原形 {route}", ran="Nano", wanted="Max", low="Low")
+    assert text == template.format(task_id="id071", model="原形 {route}", ran="Low", wanted="Max")
     suffix = i18n_memory.SCOPE_SEPARATOR
-    _memory(monkeypatch, {template: "{task_id}: на {model} временно {ran}. {low} не подошёл. Настройка {wanted}.",
-                          "Nano": "Другое имя", "Max": "Чужое имя", "Low": "Не тот режим",
-                          "Nano" + suffix + '.chat-context-strip': "Нано",
+    _memory(monkeypatch, {template: "{task_id}: на {model} временно {ran}. Настройка {wanted}.",
+                          "Max": "Чужое имя", "Low": "Не тот режим",
                           "Max" + suffix + '[data-mode="max"]': "Полный",
                           "Low" + suffix + '[data-mode="low"]': "Сжатый"})
     assert host_notice.notice_line({"role": "system", "text": text, **meta}, "ru", drive_root=tmp_path) == (
-        "id071: на 原形 {route} временно Нано. Сжатый не подошёл. Настройка Полный.")
+        "id071: на 原形 {route} временно Сжатый. Настройка Полный.")
 
 
 def test_a_refused_first_send_and_a_start_that_owes_no_line(monkeypatch, tmp_path):

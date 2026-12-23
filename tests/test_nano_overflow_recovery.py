@@ -364,12 +364,15 @@ def long_work(work, monkeypatch):
     mode its start chose or in ``mode``, as a work restored in it; ``readings(n)`` are ``n`` turns that each read one more
     file, a range each (a read I chose) unless ``chosen=False``; ``live(turn, *replies)`` runs the loop on a provider that
     answers with ``replies`` in order, asking ``turn(size, kwargs)`` first about every request: it may refuse one, which
-    spends no reply. The work has lived when every reply was given."""
+    spends no reply. The work has lived when every reply was given. ``lines`` are the host's lines to my human."""
     from ouroboros import config, context, context_fit
     from ouroboros.context_measurement import estimate_context_prompt_tokens
+    from supervisor import terminal_delivery
 
     monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "40")
-    routed = context._context_fit_route
+    routed, work.lines = context._context_fit_route, []
+    monkeypatch.setattr(terminal_delivery, "enqueue_terminal_delivery_outcome",
+                        lambda _root, event, event_queue=None: work.lines.append(event["text"]) or "queued")
 
     def begin(window, preferred="max", fallbacks=(), words=0, provider="openrouter", mode=None):
         monkeypatch.setenv("OUROBOROS_CONTEXT_MODE", preferred)
@@ -424,11 +427,11 @@ def _too_long():
 @pytest.mark.parametrize("preferred", ["max", "low"])
 def test_a_work_found_in_nano_is_in_low_at_its_very_next_request_and_can_ask_for_max_there(long_work, preferred):
     """A work an earlier body left in Nano on a wide window, as an update finds it: nobody has asked yet whether this route
-    holds a Low start of it, so the first request does, and goes out in Low. From a Low the window took of my human's Max,
-    I can ask for that Max again, and get it where it holds."""
+    holds a Low start of it, so the first request does, and goes out in Low. My human reads no line, for it stands in
+    Nano no more. From a Low the window took of their Max, I can ask for that Max again, and get it where it holds."""
     work = long_work.begin(1_000_000, preferred=preferred, mode="nano")
     sent = work.live(lambda *_a: None, loop_world._view("ask", view_address=[loop_world.MAX_RETURN]), loop_world.DONE)
-    assert [row.mode for row in sent] == ["low", "max" if preferred == "max" else "low"]
+    assert [row.mode for row in sent] == ["low", "max" if preferred == "max" else "low"] and work.lines == []
     assert "this task runs in Nano" not in json.dumps(sent[0].rows)
     if preferred == "low":
         assert "my human's mode is Low" in loop_world._result(sent[1].rows, "ask")
@@ -453,7 +456,7 @@ def test_a_long_work_lives_past_the_wall_of_its_window_in_low(long_work, reads, 
 
     work = long_work.begin(300_000)
     sent = work.live(turn, *work.readings(count, chosen=reads == "chosen"), loop_world.DONE)
-    assert "nano" not in {row.mode for row in sent}
+    assert "nano" not in {row.mode for row in sent} and work.lines == []
     if reads == "unasked":
         assert past == [] and work.refused and len(whole[-1]) < count
     elif provider == "answers":
@@ -489,7 +492,7 @@ def test_each_trial_of_a_walk_makes_its_own_room_on_its_own_copy(long_work, monk
     assert whole["primary"] == list(range(count)) and 0 < len(whole["small"]) < count
     assert whole[second] == (whole["small"] if second == "narrow" else whole["primary"])
     assert (sent[-1].model, sent[-1].mode) == (second, "low" if second == "narrow" else "max")
-    assert "nano" not in {row.mode for row in sent} | {refused.rendered_mode for refused in work.refused}
+    assert "nano" not in {row.mode for row in sent} | {refused.rendered_mode for refused in work.refused} and work.lines == []
 
 
 def test_a_trial_makes_room_although_the_model_it_leaves_spent_the_passes_of_the_round(long_work, monkeypatch):
@@ -514,7 +517,7 @@ def test_a_trial_makes_room_although_the_model_it_leaves_spent_the_passes_of_the
 
     sent = work.live(turn, *work.readings(count, chosen=False), loop_world.DONE)
     assert (sent[-1].model, sent[-1].mode) == ("small", "low") and 0 < len(whole["small"]) < len(whole["primary"]) < count
-    assert "nano" not in {row.mode for row in sent} | {refused.rendered_mode for refused in work.refused}
+    assert "nano" not in {row.mode for row in sent} | {refused.rendered_mode for refused in work.refused} and work.lines == []
 
 
 @pytest.mark.parametrize("wider", [False, True], ids=["the-only-fallback", "a-wider-one-behind-it"])
@@ -522,7 +525,8 @@ def test_no_work_ends_because_its_fallback_is_too_small_for_it_in_low(long_work,
     """The primary fails with no Retry-After on a work whose 200,000 tokens of my human's words nothing may take away. Its
     fallback of 300,000 tokens holds a Low start of this work, not this length: it is passed over while a wider one stands
     behind it, which takes the work as it is. Where it is the only one it is asked last of all in Nano: the work is
-    answered there in the same round, goes on there without trying Low every round, and it neither ends nor waits."""
+    answered there in the same round, goes on there without trying Low every round, my human reads one line about it, and
+    it neither ends nor waits."""
     unsent = []
     work = long_work.begin(1_000_000, fallbacks=("small", "other") if wider else ("small",), words=160_000)
 
@@ -537,6 +541,9 @@ def test_no_work_ends_because_its_fallback_is_too_small_for_it_in_low(long_work,
     sent = work.live(turn, *look, loop_world.DONE)
     after = [(row.model, row.mode) for row in sent if row.model != "primary"]
     assert after == [("other", "max") if wider else ("small", "nano")] * 3
+    assert [line.partition(" (")[0] for line in work.lines] == ([] if wider else [
+        f"Task {loop_world.TASK} runs in Nano for now, the reduced form, not in your Max: the work itself has grown longer than the "
+        "window of small"])
     assert unsent[0] == [] and set(unsent[-3]) == {"low"} and unsent[-3:] == [unsent[-1]] * 3  # Low was tried in that walk alone
 
 
@@ -561,13 +568,14 @@ def test_a_route_that_said_no_is_asked_again_once_its_answers_prove_the_text_lig
     look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(3)]
     sent = work.live(turn, *look, loop_world.DONE)
     assert [(row.model, row.mode) for row in sent if row.model != "primary"] == [("small", "nano"), ("small", "low"), ("small", "low")]
+    assert len(work.lines) == 1 and "the window of small (145,000 tokens) cannot hold its memory and tools in Low" in work.lines[0]
 
 
 def test_no_work_ends_at_its_own_wall_where_nothing_can_yield_nor_renew(long_work):
     """My human sends 230,000 tokens into a running work on a primary of 300,000, no other model configured: too long for Low
     beside the reply, not for Nano. No pass takes my human's words, a renewal never moves the newest of them and there is no
     chosen read to ask about, so the round would end the work. Its length takes it to Nano there instead, in that very
-    round, their message whole in it; the next request stays in it, asked about Low no more."""
+    round, their message whole in it, with the line; the next request stays in it, asked about Low no more."""
     work = long_work.begin(300_000)
 
     def turn(size, _kwargs):
@@ -579,6 +587,7 @@ def test_no_work_ends_at_its_own_wall_where_nothing_can_yield_nor_renew(long_wor
     look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(2)]
     sent = work.live(turn, *look, loop_world.DONE)
     assert [row.mode for row in sent] == ["max", "nano", "nano"] and "word " * 184_000 in sent[1].text
+    assert len(work.lines) == 1 and "the work itself has grown longer than the window of primary" in work.lines[0]
     assert set(refused.rendered_mode for refused in work.refused) == {"max", "low"}
 
 
@@ -618,7 +627,7 @@ def test_a_server_that_may_cut_in_silence_is_not_asked_and_its_work_is_back_in_l
     work = long_work.begin(300_000, provider="openai-compatible")
     sent = work.live(lambda size, _kwargs: sizes.append(size), *work.readings(4), loop_world._fold(), loop_world.DONE)
     assert [row.mode for row in sent] == ["max", "max", "max", "low", "nano", "low"]
-    assert max(sizes) < 300_000 - 8_192 and loop_world.NOTE in sent[-1].text
+    assert max(sizes) < 300_000 - 8_192 and loop_world.NOTE in sent[-1].text and len(work.lines) == 1
 
 
 @pytest.mark.parametrize("during", ["return", "renewal"])

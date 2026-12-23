@@ -49,7 +49,7 @@ from ouroboros.transcript_prefix import (count_processed_send, forget_attempt_pr
                                          rewrite_view, with_attempt_prefix)
 from ouroboros.usage_accounting import PhysicalAttemptContext, PhysicalAttemptPreconditionFailed, invalidate_task_cache_splits
 from ouroboros.window_learning import (ASKED, emit_physical_mode as _emit_physical_mode, fit_route_tool_ceiling as _fit_route_tool_ceiling,
-                                       holds_low_start, in_nano, leave_nano, only_long, past_estimate, route_schema_trials)
+                                       holds_low_start, in_nano, leave_nano, note_nano, only_long, past_estimate, route_schema_trials)
 
 
 log = logging.getLogger("ouroboros.loop")
@@ -969,6 +969,7 @@ def _dispatch_round_model(
     from ouroboros.primary_route_observation import own_call_record, record_round_route_result
     call = own_call_record(ctx.accumulated_usage, True, previous_call, None) if result[0] is not None else {}
     if result[0] is not None:
+        note_nano(ctx)
         author = call.get("model") or ctx.active_model
         observe_authoring_response(ctx.tools._ctx, author)
         ctx.tools._ctx._completion_observation["model"] = author
