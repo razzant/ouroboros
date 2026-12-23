@@ -25,8 +25,9 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
-from ouroboros import memory_inventory
+from ouroboros import chat_chain, memory_inventory
 from ouroboros.chronicle_store import ChronicleStore, draft_signer, source_time_span
+from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.memory_view_legacy import indented
 
 
@@ -138,17 +139,30 @@ def page_quote_lines(entry, gone=(), *, short=False):
     return [quote_line(quote) for _, quote in page_quotes(entry, gone, short=short)]
 
 
+def said_at(quote):
+    """When the row a quote names was said, by the time its address carries: UTC where that names no offset, as every
+    period reads it, and "" where it cannot be read."""
+    try:
+        moment = parse_deadline_ts(chat_chain._normalized(quote.get("address"))["ts"])
+    except ValueError:
+        moment = None
+    return moment.isoformat() if moment else ""
+
+
 def story_quote_rows(snapshot):
-    """Already-carried human words, individually addressable on the owner's stage of the floor."""
+    """Already-carried human words, individually addressable on the owner's stage of the floor, each at its own ``place``:
+    when its row was said (``said_at``, unknown first), its record's sequence, its index there; never the age of the record
+    that carries it. A rule that must outlast has its own places (a mark, a selected account, a telling across
+    conversations), and only the row's own time guarantees that his later word never goes before his earlier one."""
     if "_story_quotes" not in snapshot.__dict__:
         from ouroboros.memory_view_telling import keeps_lead  # that module reads this one's source lines
 
-        story = sorted(snapshot.story, key=lambda r: tuple(r.get("floor_order", (0, 0))))
-        snapshot.__dict__["_story_quotes"] = {
-            f"quote:{entry['id']}:{n}": {**q, "line": quote_line(q), "carried": True}
-            for entry in story if entry.get("kind") != "legacy" and not keeps_lead(entry)
-            and not entry.get("told_by")  # an account's quotes, and those of my telling across conversations, stay
-            for n, q in enumerate(entry.get("quotes") or ()) if q.get("speaker") == "human"}
+        rows = {f"quote:{entry['id']}:{n}": {**q, "line": quote_line(q), "carried": True,
+                                             "place": [said_at(q), entry.get("floor_order", (0, 0))[1], n]}
+                for entry in snapshot.story if entry.get("kind") != "legacy" and not keeps_lead(entry)
+                and not entry.get("told_by")  # an account's quotes, and those of my telling across conversations, stay
+                for n, q in enumerate(entry.get("quotes") or ()) if q.get("speaker") == "human"}
+        snapshot.__dict__["_story_quotes"] = dict(sorted(rows.items(), key=lambda item: item[1]["place"]))
     return snapshot.__dict__["_story_quotes"]
 
 

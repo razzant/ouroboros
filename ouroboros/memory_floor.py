@@ -750,22 +750,19 @@ PLACED_STEPS = ("F5l", "F5", "F7")  # found again by their records' places; a re
 PARENT_LEVEL = "the level my parent sent my story at"  # what a child's floor note names for those forms
 
 
-def _story_places(snapshot: mv.MemoryViewSnapshot) -> Dict[Tuple[str, str], List[int]]:
+def _story_places(snapshot: mv.MemoryViewSnapshot) -> Dict[Tuple[str, str], List[Any]]:
     """Each story form's place in its step's order (``memory_forms.list_elements``), from what its record keeps in every
-    capture of the same chronicle: its stage, its ``floor_order`` (its newest row, then sequence) and, for a
-    carried human quote (F7), its index on the page. A form whose record keeps no order has no place."""
+    capture of the same chronicle: its stage, then its ``floor_order`` (its newest row, then sequence) or, for a carried
+    human quote (F7), its own ``place`` (``story_quote_rows``). A form whose record keeps no order has no place."""
     table = _elements(snapshot)
     previous, places = snapshot.__dict__.get("_story_places", (None, None))
     if previous is not table:
         orders = {str(entry["id"]): entry["floor_order"] for entry in snapshot.story
                   if isinstance(entry.get("floor_order"), list)}
-        places = {}
-        for step in PLACED_STEPS:
-            for ident in table.ids.get(step, ()):
-                record, _sep, index = ident.removeprefix("quote:").rpartition(":") if step == "F7" else (ident, "", "")
-                if (step != "F7" or ident.startswith("quote:")) and record in orders:
-                    places[step, ident] = [STAGES.index(table.stages[step, ident]), *orders[record],
-                                           *([int(index)] if step == "F7" else [])]
+        orders |= {ident: row["place"] for ident, row in mv.story_quote_rows(snapshot).items()
+                   if ident.removeprefix("quote:").rpartition(":")[0] in orders}
+        places = {(step, ident): [STAGES.index(table.stages[step, ident]), *orders[ident]]
+                  for step in PLACED_STEPS for ident in table.ids.get(step, ()) if ident in orders}
         object.__setattr__(snapshot, "_story_places", (table, places))
     return places
 
@@ -788,7 +785,7 @@ def story_floor_of(plan: Any, mode: Optional[str]) -> Dict[str, Any]:
         chosen.setdefault(step, set()).update(ids)
     floor: Dict[str, Any] = {"F3": sorted(chosen.get("F3", ()))}
     for step in PLACED_STEPS:
-        runs: List[List[List[int]]] = []
+        runs: List[List[List[Any]]] = []
         last = None  # the position of the run's last form in this step's order; a run never spans two stages
         for n, ident in enumerate(table.ids.get(step, ())):
             if ident in chosen.get(step, ()) and (step, ident) in places:
