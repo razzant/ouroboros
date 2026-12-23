@@ -347,9 +347,7 @@ def rollback_through_door(target: str, *, door: str, request_restart: Callable[[
                          "reason": "ignored_files_at_risk", "outcome": "not_applied"}
         with local_git_objects():
             legacy_reader = git_capture(["git", "cat-file", "-e", f"{target_sha.strip()}:ouroboros/delegate_restart_records.py"])[0] != 0
-        blockers = _quiesce_repo_writers("manual_rollback")
-        if blockers:
-            fence = _fence_failure(blockers)
+        if (fence := _refused_stop("manual_rollback")) is not None:
             return fence.status_code, json.loads(fence.body)
         handoff = HistoryHandoff()
         try:
@@ -741,6 +739,7 @@ def _stop_repo_writers(reason: str) -> list[str]:
     )
     if survivors:
         return survivors
+    update_returns["quiesced"] = True  # every author ended: its saved work may go back, whatever service does not end
     try:
         from ouroboros.tools.services import kill_all_services
 
@@ -763,18 +762,36 @@ def _stop_repo_writers(reason: str) -> list[str]:
     except Exception as exc:
         custody_blockers = [f"custody_ledger:{type(exc).__name__}: {exc}"]
     blockers = [f"service:{label}" for label in failed] + custody_blockers
-    update_returns["quiesced"] = not blockers
     if not blockers and restart_transaction_id:  # a helper started after the returns were named (#3192);
         returns.name_late_returns(DRIVE_ROOT, restart_transaction_id)  # a stop that did not quiesce adds no names
     return blockers
 
 
+def _refused_stop(reason: str) -> JSONResponse | None:
+    """Stop the writers for one door (Update, Replace, Restore, ``vcs_rollback``): ``None``, or its refusal with the
+    work already given back. A service that did not end forbids the change of files, not the tasks, so the return asks
+    only that every worker of THIS attempt's pool ended. A survivor, an unsaved queue, a failed capture, an earlier
+    attempt's batch and the empty pool an earlier refused stop left prove no such thing: the gate stays closed."""
+    from supervisor import restart_retention as returns
+    from supervisor.workers import repo_writer_gate_held
+
+    earlier, held = returns._update_returns, repo_writer_gate_held()
+    blockers = _quiesce_repo_writers(reason)
+    if not blockers:
+        return None
+    log.warning("The repository writers did not all stop (%s): %s", reason, "; ".join(blockers))
+    batch = returns._update_returns
+    ended = not held and batch is not earlier and batch["quiesced"]
+    update_progress.refuse("update_writer_fence_blocked", blockers)  # the returned work may read it at once
+    return _fence_failure(blockers, returned=_respawn_workers_after_failed_update() if ended else None)
+
+
 def _fence_failure(blockers: list[str], stash_note: str = "", *, returned: bool | None = None) -> JSONResponse:
     """What the refused stop left behind, said from facts only and for every door (Restore answers through it too).
     Restart is required while this server's writer gate is closed (work is held, by this attempt or by an earlier
-    refused stop) and when the one path that returns work after a teardown (RETURNED) left no pool to take it. An
-    open gate with no teardown means this attempt stopped nothing. A stash note speaks for the local files itself,
-    so no sentence beside one calls the repository unchanged."""
+    refused stop) and when the return of work after a teardown (RETURNED) left no pool to take it. An open gate
+    with no teardown means this attempt stopped nothing. A stash note speaks for the local files itself, so no
+    sentence beside one calls the repository unchanged."""
     from supervisor.workers import repo_writer_gate_held
 
     held = repo_writer_gate_held()
@@ -793,8 +810,9 @@ def _fence_failure(blockers: list[str], stash_note: str = "", *, returned: bool 
             "stays paused until you resume it, and a review that is already running can still block the request."
         )
     elif returned:
-        error = (f"Nothing was applied.{files} The request released its hold on work, and the tasks it saved for "
-                 "return are back in the queue.")
+        error = (f"Nothing was applied.{files} Work goes on: saved tasks are back in the queue or wait for Resume. A "
+                 "task with nothing saved may have been interrupted, and services that were stopped stay stopped. The blockers "
+                 "name what may still be running.")
     else:
         error = ("Nothing was applied: background maintenance or a handoff had not settled. This attempt stopped "
                  f"no work.{files} Try again later.")
@@ -1288,9 +1306,8 @@ def _apply_smart_update_fenced(
 
             return JSONResponse({"error": assisted_dispatch_refusal()}, status_code=409)  # refused before any stop
         update_progress.begin(base_sha=expected_base_sha, target_sha=expected_target_sha)
-        blockers = _quiesce_repo_writers("smart")
-        if blockers:
-            return _fence_failure(blockers)
+        if (fence := _refused_stop("smart")) is not None:
+            return fence
         from ouroboros.gateway.history_reader import reader
         from supervisor.git_ops import BRANCH_DEV, DRIVE_ROOT
 
@@ -1413,9 +1430,8 @@ def _apply_replace_recovery_fenced(
         if at_risk := ignored_transition_refusal(expected_target_sha):
             return json_error(at_risk, 409, reason=_IGNORED_UPDATE_RISK, outcome="not_applied")
         update_progress.begin(base_sha=expected_base_sha, target_sha=expected_target_sha)
-        blockers = _quiesce_repo_writers("replace_recovery")
-        if blockers:
-            return _fence_failure(blockers)
+        if (fence := _refused_stop("replace_recovery")) is not None:
+            return fence
         update_progress.advance("preparing")
         plan2 = plan_managed_update_merge(fetch=False, build=False)
         if invalid := _update_plan_refusal(plan2, expected_base_sha, expected_target_sha, previous=plan, replace=True):

@@ -602,11 +602,11 @@ def end_owned_processes(targets: Iterable[Mapping[str, Any]], *, spared: Optiona
               for key, (pid, reach) in blind.items()}
     if not prepared:
         return judged
-    lock_wait = custody_lock_budget()
     outcome = end_scope(**terms, grace_sec=TASK_END_GRACE_SEC if graceful else 0.0, term_first=graceful,
                         rescans=2 if graceful else 1, hold_descended=spared is None,
                         census_timeout=None if graceful else _grace_share(),
-                        before_signal=_write_ahead(prepared, spared is None, lock_wait))
+                        before_signal=_write_ahead(prepared, spared is None, custody_lock_budget()))
+    lock_wait = custody_lock_budget()  # settling waits for itself: a slow table read has spent the wait above
     origins, every = outcome.get("origins") or {}, [item["key"] for item in prepared]
     leaders = _unmeasured_leaders(prepared, spared)
 
@@ -920,10 +920,9 @@ def end_held_processes(held: Iterable[Mapping[str, Any]], *, others: Iterable[Ma
         if facts["exit_confirmed"] and outcome.get("row"):
             # Beside a record step of the same launch, each retires the row it left: whichever publishes last, it goes.
             from ouroboros.owned_shutdown import forget_ledgered_rows
-            from ouroboros.process_custody import _lock_wait
 
             with contextlib.suppress(Exception):  # a record left behind only costs the next stop a look
-                forget_ledgered_rows(item["drive_root"], [outcome["row"]], timeout_sec=_lock_wait())
+                forget_ledgered_rows(item["drive_root"], [outcome["row"]], timeout_sec=lock_wait())
     for item in held:  # a confirmed leader is a corpse to reap; any other is polled, never waited for
         with contextlib.suppress(Exception):
             item["proc"].wait(timeout=5) if answers[item["key"]]["facts"]["exit_confirmed"] else item["proc"].poll()

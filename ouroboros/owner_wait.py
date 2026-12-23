@@ -1537,9 +1537,9 @@ def resume_native_loop(tools: Any, state: dict, messages: list, trace: dict,
     ctx.owner_wait_resume = None
     plan, mode = rebind_restored_route(tools, state, messages)
     messages.append({"role": "user", "content": (
-        "[SYSTEM NOTICE]\nThis task continued from its saved owner wait after a planned restart. "
+        "[SYSTEM NOTICE]\nThis task continued from its saved owner wait in a new process. "
         "Prior tool results remain recorded; do not repeat completed effects. "
-        "The restart ended the previous browser process and task-local services; "
+        "The previous browser process and task-local services ended or are out of reach; "
         "their recorded results remain evidence, not proof they are still running.")})
     left = getattr(ctx, "_left_review_wait", None)
     if isinstance(left, dict) and left.get("done") and not left.get("noticed") and left.get("notice"):

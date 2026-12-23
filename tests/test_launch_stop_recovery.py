@@ -369,7 +369,7 @@ def test_a_child_drive_stop_spares_the_installation_daemon_and_holds_it_while_it
         if consumer == "quiesce":
             ok, blockers = quiesce_custodied_services(drive)
             confirmed = (ok, blockers) == (True, [])
-            assert confirmed or blockers == [f"custody_service:{leader.pid}"]
+            assert confirmed or blockers == [f"custody_service:{leader.pid} (service:svc): spared_roots_unknown"], blockers
         elif consumer == "reaper":
             reap_orphaned_processes(drive, running_task_ids=set())
             confirmed = '"service:svc"' not in ledger_path(drive).read_text(encoding="utf-8")
