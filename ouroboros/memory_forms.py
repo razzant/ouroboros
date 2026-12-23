@@ -331,9 +331,10 @@ def _unread_return_prices(snapshot, price):
 def _return_counted_prefix(batch, taken, current, target, failed, level, measure):
     """Locate the fitting nearest prefix after a failed batch, without replaying every one of its forms.
 
-    The full batch has already failed. The measured costs of both ends place one
-    probe and halves the next, so forms of like size take a few and no mix takes more than two per half. Every
-    accepted view is measured, and the immediately older prefix is known not to fit.
+    The full batch has already failed; the view with none of it back fits. The measured
+    costs of both ends place every other probe and the one between halves what is left: forms of like size take a few
+    measures, no mix more than two a halving. Every accepted view is measured, and the immediately older prefix is
+    known not to fit.
     """
     low, high, shown, halve = 0, len(batch), 0, False
     def move(count):
@@ -391,7 +392,7 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
                 if swallowed(snapshot, *pair, taken):
                     pending.popleft()
                     continue
-                if current + cost + delta > target:
+                if current > target or current + cost + delta > target:  # a batch comes back only to a view that fits
                     break
                 pending.popleft()
                 taken.discard(pair)
