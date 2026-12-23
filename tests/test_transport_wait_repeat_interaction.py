@@ -8,7 +8,10 @@ retired Presence-specific repeat policy.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -65,22 +68,36 @@ def no_sleep(monkeypatch):
     return sleeps
 
 
-@pytest.mark.parametrize("deaths", [1, 2])
+@pytest.mark.parametrize(("attempt_ids", "sleeps"), [
+    pytest.param(("pa-1",), [4.0], id="one-loss"),
+    pytest.param(("pa-1", "pa-2"), [4.0, 8.0], id="two-distinct-losses"),
+    pytest.param(("pa-1", "pa-1"), [4.0, 8.0], id="same-loss-observed-twice"),
+])
 def test_presence_unknown_uses_paced_recovery_without_paid_repeat_counter(
-    tmp_path, monkeypatch, no_sleep, deaths,
+    tmp_path, monkeypatch, no_sleep, attempt_ids, sleeps,
 ):
-    """Raw HTTP losses use the same paced continuation as ordinary turns."""
+    """The episode backoff advances even when the same physical loss is observed twice."""
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL_FALLBACKS="")  # a saved blank: no chain
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
     monkeypatch.setattr(loop_transport, "upstream_transport_reachable",
                         lambda *_a, **_kw: {"kind": "upstream_http", "status_code": 200})
     clock = _FakeClock(monkeypatch)
-    llm = _ScriptedLLM(*([_death] * deaths))
-    result, usage, _trace = run_llm_loop(**_presence_turn(_loop_kwargs(tmp_path, llm, [])))
-    assert result == "done" and llm.calls == deaths + 1
-    assert no_sleep == [] and len(clock.sleeps) == deaths
-    assert clock.sleeps == [4.0, 8.0][:deaths]
+
+    def loss(attempt_id):
+        error = _death()
+        error.physical_attempt_capture = replace(error.physical_attempt_capture, attempt_id=attempt_id)
+        return error
+
+    llm = _ScriptedLLM(*(partial(loss, attempt_id) for attempt_id in attempt_ids))
+    notes = []
+    result, usage, _trace = run_llm_loop(**_presence_turn(_loop_kwargs(tmp_path, llm, notes)))
+    assert result == "done" and llm.calls == len(attempt_ids) + 1
+    assert no_sleep == [] and clock.sleeps == sleeps
+    assert [row["physical_attempt_id"] for row in _events(tmp_path, "llm_api_error")] == list(attempt_ids)
+    counts = re.findall(r"\b(\d+) lost answers?\b", "\n".join(notes))
+    assert set(counts) == {str(i) for i in range(1, len(set(attempt_ids)) + 1)}
+    assert counts[-1] == str(len(set(attempt_ids)))
     assert RESTORED_UNKNOWN_ROUND_KEY not in usage
     assert usage["transport_recovery"]["old_outcome"] == "unknown"
     events = _events(tmp_path, "network_wait")

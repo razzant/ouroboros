@@ -309,6 +309,18 @@ def passive_mail(entry: dict) -> bool:
     return isinstance(carried, dict) and bool(passive_facts(carried))
 
 
+def asks_this_work(entry: dict) -> bool:
+    """My human's own ask of this very work (words, an answer, a press, a direct Reply, a model choice) or its parent's
+    letter. A Pause, a Wrap up, a hurry, a closure, a tier act, a peer or service note and a passive copy are none."""
+    if passive_mail(entry):
+        return False
+    kind = entry.get("kind") or KIND_OWNER_TEXT
+    if kind == KIND_TASK_MESSAGE:
+        return str(entry.get("provenance") or "ancestor_task") not in CONTEXT_ONLY_TASK_PROVENANCES
+    return (entry.get("work_reply") is True or kind in {KIND_OWNER_TEXT, KIND_QUIZ_ANSWER, KIND_CARD_INPUT}
+            or kind == KIND_OWNER_MODEL and not tier_only(entry))
+
+
 def member_carriage(fact: dict) -> Optional[tuple]:
     """How a row its holder keeps under carriage ``fact`` reaches the holder's tree: ``(went_to, passive fact)``, or
     None when it stays with the holder. A ``PROJECT_REPLY_CONTEXT`` copy reaches the observer's tree as ordinary room
@@ -1179,6 +1191,7 @@ def drain_owner_entries(
     lookup after transcript delivery; it writes no acknowledgement or mailbox row.
     ``_read_status`` distinguishes complete history, a framed read sufficient for model controls,
     and a successful scan (even with a torn tail) for memoizing this exact projection.
+    ``read_failed`` marks an aborted scan, not a completed scan that skipped malformed rows.
 
     A selective reader claims only its own kinds. The ordinary conversation
     drain excludes model-wait controls, whose consumer is the still-live call.
@@ -1187,6 +1200,7 @@ def drain_owner_entries(
     """
     def read_status(complete, *, framed_read=False, scanned=False):
         if _read_status is not None:
+            _read_status.pop("read_failed", None)
             _read_status["complete"] = complete
             if kinds is not None:
                 _read_status.update(framed_read=framed_read, scanned=scanned)
@@ -1311,6 +1325,8 @@ def drain_owner_entries(
         read_status(complete, framed_read=framed_read, scanned=scanned)
         return entries
     except Exception:
+        if _read_status is not None:
+            _read_status["read_failed"] = True
         log.debug("Failed to read mailbox for task %s", task_id, exc_info=True)
         return []
 
@@ -1319,11 +1335,19 @@ class OwnerMailboxPeek:
     """One wait's proven-empty mailbox snapshot; never delivery or ACK authority.
 
     ``waking_only`` (an ordinary wait's peek) does not count a ``False`` place arrival
-    (``place_arrival_wake``): it stays unread for the next drain. No peek counts a ``tier_only`` act."""
+    (``place_arrival_wake``): it stays unread for the next drain. No peek counts a ``tier_only`` act.
+    ``once`` (a wait that drains at each wake and sleeps on) answers one unread state once: a row that
+    drain leaves unread cannot spin it. An aborted drain can rearm a reported wake."""
 
-    def __init__(self, *, waking_only: bool = False) -> None:
+    def __init__(self, *, waking_only: bool = False, once: bool = False) -> None:
         self._empty_key: Any = None
-        self._waking_only = waking_only
+        self._told_key: Any = None
+        self._waking_only, self._once = waking_only, once
+
+    def rearm_after_failed_drain(self) -> bool:
+        """Forget one reported wake and say whether it warrants re-entering delivery."""
+        told, self._told_key = self._told_key, None
+        return told is not None
 
     @staticmethod
     def _fingerprint(root: pathlib.Path, task_id: str, attempt: Any, seen: set) -> tuple:
@@ -1341,7 +1365,7 @@ class OwnerMailboxPeek:
             before = self._fingerprint(root, task_id, attempt, seen)
         except OSError:
             before = None
-        if before is not None and before == self._empty_key:
+        if before is not None and before in (self._empty_key, self._told_key):
             return False
         self._empty_key = None
         status: Dict[str, bool] = {}
@@ -1355,6 +1379,7 @@ class OwnerMailboxPeek:
                     self._empty_key = before
             except OSError:
                 pass  # uncertainty never becomes a remembered empty mailbox
+        self._told_key = before if entries and self._once else None
         return bool(entries)
 
 

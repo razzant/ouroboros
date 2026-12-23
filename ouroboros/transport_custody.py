@@ -389,6 +389,18 @@ def attempt_end_known(capture: Any, error: BaseException | None) -> bool:
     return capture.state == "settled" or (type(status) is int and status >= 400)
 
 
+def lost_answer_on_chain(error: BaseException) -> bool:
+    """A sent attempt with a cut stream or no known reply. A price alone cannot close a cut stream.
+
+    Callers handle typed provider errors first: a numeric error frame can also mark a stream incomplete.
+    """
+    capture = _capture_on_chain(error)
+    return (getattr(capture, "state", None) in {"dispatched", "settled", "unresolved"}
+            and not stream_rejected_on_chain(error) and outcome_unknown_on_chain(error)
+            and (stream_incomplete_on_chain(error)
+                 or not (attempt_end_known(capture, error) or http_response_on_chain(error))))
+
+
 _REFUSAL_STREAM_BINDING_CONFLICTS = ("generation_conflict", "generation_binding_error")
 
 
@@ -493,6 +505,109 @@ def round_provider_outcome_unknown(usage: Mapping[str, Any]) -> bool:
     """Read the round's terminal evidence, not eligibility for recovery."""
     return (legacy_transport_round(usage) is not None or bool(usage.get("_pending_transport_outcome"))
             or usage.get("_last_llm_error_kind") == "provider_outcome_unknown")
+
+
+def round_call_tail(usage: Mapping[str, Any], round_idx: int | None):
+    """Newest first, never reading the outcomes of earlier rounds or executions."""
+    if round_idx is not None and (execution := usage.get("execution_id")):
+        round_id = f"{execution}:round:{round_idx}"
+        for row in reversed(usage.get("llm_call_refs") or ()):
+            if row.get("round_id") != round_id:
+                break
+            yield row
+
+
+def last_call_id(usage: Mapping[str, Any], round_idx: int | None) -> str:
+    """The round's latest recorded call, whatever its end: a lap set after it is spent by the next one."""
+    return str(next(round_call_tail(usage, round_idx), {}).get("llm_call_id") or "")
+
+
+def lost_answer_id(row: Mapping[str, Any]) -> str:
+    """An incomplete answer can have a settled price; a released call cannot lose an answer."""
+    if (row.get("failure_code") == "provider_outcome_unknown" and row.get("attempt_custody_state") != "released"
+            and (row.get("attempt_end_known") is not True or row.get("stream_incomplete") is True)):
+        return row.get("physical_attempt_id") or ""
+    return ""
+
+
+def round_lost_answers(usage: Mapping[str, Any], round_idx: int | None, *, answered: bool = False) -> dict:
+    """This round's unique, physically sent losses; a usable reply closes their retry scope."""
+    lost = {}
+    for row in round_call_tail(usage, round_idx):
+        if row.get("usable_reply"):
+            if not answered:
+                break
+            answered = False  # allow the very reply whose recovery is being reported
+        if attempt := lost_answer_id(row):
+            lost.setdefault(attempt, row)
+    return lost
+
+
+def restore_round_loss(usage: dict, round_idx: int | None, *, own_end: bool = False) -> int:
+    """Count the round's losses and restore the newest one's outstanding custody at a no-answer terminal.
+
+    ``own_end``: the round ends on its latest failure, not on a wait, a control or a host veto. A refusal received
+    after the newest loss then keeps its own cause (its key, price or quota notice) beside the count."""
+    lost = round_lost_answers(usage, round_idx)
+    if lost and not usage.get("_pending_transport_outcome"):
+        attempt, row = next(iter(lost.items()))
+        latest = next((call for call in round_call_tail(usage, round_idx) if call.get("resource_refusal")
+                       or call.get("failure_code") and not _unsent_call(call)), row)
+        if own_end and latest is not row and (latest.get("resource_refusal") or received_terminal_failure(latest)):
+            return len(lost)
+        previous = (usage.get("transport_recovery") or {}).get("previous_attempt") or {}
+        keys = ("round_id", "physical_attempt_id", "attempt_custody_state", "attempt_end_known", "operation_id",
+                "model", "model_role", "use_local", "requested_profile", "connection_revision", "request_ref")
+        usage["_pending_transport_outcome"] = {
+            **{k: row[k] for k in keys if k in row}, "route": row.get("observed_route") or {}, "outcome": "unknown",
+            **(previous if previous.get("physical_attempt_id") == attempt else {})}
+    return len(lost)
+
+
+def lost_answer_words(count: int) -> str:
+    return f"{count} lost {'answer' if count == 1 else 'answers'}; unreported cost remains unknown."
+
+
+def restored_loss_words(usage: dict, round_idx: int | None) -> str:
+    """The line a Stop or a deadline adds to its own ending for this round's lost answers, their custody restored."""
+    lost = restore_round_loss(usage, round_idx)
+    return "\n" + lost_answer_words(lost) if lost else ""
+
+
+def ended_provider_failure(failure: dict) -> bool:
+    """Terminal wire evidence is independent of the attempt's accounting state; a received 408/504 is such an end,
+    a local timeout is not."""
+    state = failure.get("attempt_custody_state")
+    return (state in {"settled", "unresolved", "dispatched"}
+            and failure.get("attempt_end_known", state == "settled") is True and not failure.get("explicit_timeout"))
+
+
+def received_terminal_failure(failure: dict) -> bool:
+    """The wire gave a cause, even if its timeout frame does not prove the request ended."""
+    return ended_provider_failure(failure) or failure.get("reported_stream_timeout") is True
+
+
+def restorable_provider_failure(failure: dict) -> bool:
+    """The existing recovery rail restores raised refusals; returned bodies add diagnosis, not recovery rights."""
+    return not failure.get("reply_returned") and ended_provider_failure(failure)
+
+
+def _unsent_call(row):
+    """The call's final physical send never left; an earlier wire variant of it may have (``mixed_call``)."""
+    return (row.get("attempt_custody_state") == "released" or row.get("size_refused_before_dispatch")
+            or row.get("provider_not_dispatched"))
+
+
+def mixed_call(row) -> bool:
+    """An unsent end over a sent earlier variant of the same call: neither "$0" nor "was not sent" is true of it."""
+    return bool(row.get("recovery_call_has_unreleased_attempt") and _unsent_call(row))
+
+
+def sent_in_round(usage: Mapping[str, Any], round_idx: int | None) -> bool:
+    """Whether some request of this round provably left, on any route; a row without custody proves nothing."""
+    return any(row.get("recovery_call_has_unreleased_attempt")
+               or row.get("attempt_custody_state") in {"dispatched", "settled", "unresolved"}
+               for row in round_call_tail(usage, round_idx))
 
 
 def restore_transport_round(usage: dict) -> None:

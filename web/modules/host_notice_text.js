@@ -69,7 +69,7 @@ export const HOST_NOTICE_PREFIXES = new Map(Object.entries({
     // Progress rows: a task card's timeline line (`log_events.summarizeChatLiveEvent`).
     task_scheduled: ['🗓️ Scheduled subagent ', '🗓️ Scheduled task '],
     skill_review: ['✅ Skill review round ', '⚠️ Skill review round ', '❌ Skill review round ', '⏳ Skill review round '],
-    host_progress: ['🌐 Connection restored ', '🌐 The new attempt could not reach the provider ',
+    host_progress: ['🌐 The new attempt could not reach the provider ',
         '🌐 Provider connection ', '🌐 The primary provider temporarily refused ', '🌐 This request is waiting in the model queue ',
         '🌐 The model queue could not start ',
         '🌐 The local Claudexor engine ', '🌐 The request did not reach the provider ', '🌐 Primary provider answered after ',
@@ -108,7 +108,7 @@ export const RETIRED_HOST_NOTICE_PREFIXES = new Map(Object.entries({
     task_started: ['🧬 Evolution task ', '🔎 Review task '],
     evolution_notice: ['🛑 Cancelled evolution task(s): ', '🧬⚠️ Evolution paused: ', '💸 Evolution stopped: ',
         '🧬 Evolution paused: '],
-    host_progress: ['🌐 Could not establish a provider connection ', '📐 Plan review:', '📐 Plan review so far:',
+    host_progress: ['🌐 Connection restored ', '🌐 Could not establish a provider connection ', '📐 Plan review:', '📐 Plan review so far:',
         '🌐 The local Claudexor engine answered again after ', '🌐 No local model slot was free', '🌐 No local model slot is free'],
 }));
 
