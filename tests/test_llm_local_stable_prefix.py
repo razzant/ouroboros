@@ -239,7 +239,8 @@ def test_nano_on_an_80k_window_keeps_messages_0_through_a_book_map_step(tmp_path
 
 
 def test_cloud_routes_send_the_bytes_they_sent_before_the_head_declaration(tmp_path, monkeypatch, subtests):
-    """The only canonical change is the changing block's ``STABLE_HEAD_KEY``; no cloud payload may depend on it,
+    """The only canonical change is the changing block's ``STABLE_HEAD_KEY``; no cloud payload may depend on it but
+    Gemini's on OpenRouter, which keeps the head in its closed system text (``tests/test_gemini_closed_prefix.py``),
     and a compatible connection to a public host is not a local server."""
     from ouroboros.llm_claudexor import _request
 
@@ -249,7 +250,7 @@ def test_cloud_routes_send_the_bytes_they_sent_before_the_head_declaration(tmp_p
     plain[0]["content"][-1].pop(STABLE_HEAD_KEY)
     routes = [("openai/gpt-6-sol", {"OPENROUTER_API_KEY": "unused"}),
               ("anthropic/claude-opus-5", {"OPENROUTER_API_KEY": "unused"}),
-              ("google/gemini-3.8-flash", {"OPENROUTER_API_KEY": "unused"}),
+              ("x-ai/grok-4.7", {"OPENROUTER_API_KEY": "unused"}),
               ("openai::gpt-6-sol", {"OPENAI_API_KEY": "unused"}),
               ("anthropic::claude-opus-5", {"ANTHROPIC_API_KEY": "unused"}),
               ("deepseek::deepseek-v4", {"DEEPSEEK_API_KEY": "unused"}),
