@@ -608,10 +608,10 @@ def _place_name(metadata: Dict[str, Any]) -> str:
 
 def _senders_room(root: Any, teller: str, logical: str) -> Optional[Dict[str, Any]]:
     """Where an ended work of my human's is answered now: its room (chat, project) and, when its root's turn answered a
-    Telegram chat, that address without its anchor; ``again``: a letter opened that turn, so its own refusal opens no
-    further one. A place's turn is answered in Main, by its ``place``'s name and never by a turn. ``{}`` while its end or
-    a hold over it is not settled. None when it was stopped or failed, was neither (``_my_humans``), or its room is
-    closed, deleted or hidden."""
+    Telegram chat, that address without its anchor. ``no_turn``: none opens there, since a letter had opened that work
+    too, or since it was a place's, which Main hears of under its ``place``'s name. ``{}`` while its end or a hold over it
+    is not settled. None when it was stopped or failed, was neither (``_my_humans``), or its room is closed, deleted or
+    hidden."""
     from ouroboros.chat_references import reply_transport_from_metadata
     from ouroboros.dialogue_provenance import presence_task_binding
     from ouroboros.dialogue_store import OWNER_ROOMS
@@ -629,7 +629,7 @@ def _senders_room(root: Any, teller: str, logical: str) -> Optional[Dict[str, An
         return {}
     metadata = head.get("metadata") or {}
     if not state and presence_task_binding(head) is not None and not (is_live_call(work) or is_live_call(head)):
-        return {"chat": 1, "project_id": "", "again": True, "address": {}, "place": _place_name(metadata)}  # 1: Main
+        return {"chat": 1, "project_id": "", "no_turn": True, "address": {}, "place": _place_name(metadata)}  # 1: Main
     if state or not (_my_humans(work) and _my_humans(head)):
         return None
     chat = RoomResolver(root, strict=True)(teller) or head.get("chat_id")
@@ -637,7 +637,7 @@ def _senders_room(root: Any, teller: str, logical: str) -> Optional[Dict[str, An
     if (type(chat) is not int or not OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1]
             or project and (project.get("lifecycle") != PROJECT_ACTIVE or "closed" in project)):
         return None
-    return {"chat": chat, "project_id": str(project.get("id") or ""), "again": bool(metadata.get(ACT_REFUSED)),
+    return {"chat": chat, "project_id": str(project.get("id") or ""), "no_turn": bool(metadata.get(ACT_REFUSED)),
             "address": reply_transport_from_metadata(root, metadata, anchor=False)}
 
 
@@ -720,11 +720,11 @@ def _hand_over(ctx: Any, token: str, debt: Dict[str, Any]) -> bool:
         for tid in _live_turns(ctx, room) if room and not room.get("place") else ():
             if (heard := mail_letter(ctx, tid, tid, letter, states=("reading",), **facts)) != "not_reading":
                 return heard == "taken"
-        if (room is None or room["again"]) and not write_task_message(root, letter, teller, **facts):
+        if (room is None or room["no_turn"]) and not write_task_message(root, letter, teller, **facts):
             return False
     if room is None:
         return True
-    if room["again"]:
+    if room["no_turn"]:
         _refusal_line(ctx, room, token, debt)
         return True
     if wake_gate_refusal():
