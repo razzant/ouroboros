@@ -1995,7 +1995,7 @@ test('Activity shows a row\'s own known outcome first and its unfinished finaliz
     // A child never borrows its root's result, even while that root's census row is Stopped.
     assert.equal(chip(rowOf(mount, 'child-1')), null);
     assert.match(rowOf(mount, 'child-1').textContent, /Child of the failed root[\s\S]*Working/);
-    assert.doesNotMatch(rowOf(mount, 'child-1').textContent, /Failed/);
+    assert.doesNotMatch(rowOf(mount, 'child-1').textContent, /Stopped/);
     // Census-only rows: a known answer with late work, a late Pause beside its Done, a plain turn.
     assert.deepEqual(chip(rowOf(mount, 'answered-direct')).text + '|' + chip(rowOf(mount, 'answered-direct')).secondary,
         'Done|Finalizing…');
