@@ -113,10 +113,12 @@ class _CallReach:
     touched: dict = field(default_factory=dict)  # TouchAddress -> the place_id it reached
     siblings: list = field(default_factory=list)
     attributable: bool = True
+    addressed: bool = True  # each place the call's own effect reached names its conversation
     problem: str = ""
 
     def reach(self, place: Any, effect: str, via: str, account: str, routes: list) -> None:
         found = self.reaches.setdefault((place.place_id, account), _Reach(place, account))
+        self.addressed = self.addressed and bool(routes or effect != self.effect.effect)
         found.effects.add(effect)
         found.via.add(via)
         found.routes.extend(route for route in routes if route not in found.routes)
@@ -366,7 +368,7 @@ def _author_refusal(ctx: Any, name: str, args: Mapping[str, Any], call: _CallRea
                         "This call sent nothing. You cannot send here until that turn releases the conversation. "
                         "Then reread it and, if a reply is still needed, write it for the latest messages.")
             keys.append(key)
-    if not call.attributable or not all(reach.keys for reach in call.reaches.values()):
+    if not (call.attributable and call.addressed):
         with suppress(AttributeError):  # a context that takes no attributes keeps no record
             ctx._message_address_unknown = True  # some of these words leave for a conversation the call does not name
     _note_response_call(ctx, name, args, keys, call.effect)

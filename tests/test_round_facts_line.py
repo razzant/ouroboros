@@ -471,8 +471,9 @@ def test_words_that_left_for_an_unnamed_conversation_are_remembered_even_beside_
         assert place_guard._author_refusal(ctx, "post", {}, call) == ""
         return getattr(ctx, "_message_address_unknown", False)
 
-    named = (joe, [("slack", "T1", "C2", "")])
+    named, copied = (joe, [("slack", "T1", "C2", "")]), (account, [("slack", "T1", "C3", "")])
     assert not sent(named) and sent(named, (account, [])) and sent((account, [])) and sent(attributable=False)
+    assert sent((account, []), copied)  # one place covers both: the copy's address is not the letter's
 
 
 @pytest.mark.parametrize("sent_at", [None, "yesterday", _iso(T + 3600)], ids=["no_send_time", "unreadable", "after_its_receipt"])
