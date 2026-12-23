@@ -418,6 +418,46 @@ def test_past_a_restart_a_start_is_told_from_its_own_record_and_a_note_from_its_
     assert desk.turns == [] and desk.owed() == {} and len(letters(desk.mail(TELLER))) == 1
 
 
+@pytest.mark.parametrize("end, words, line", [
+    ("refused", "did not start: the working folder can't be used", "Not started: the working folder can't be used"),
+    ("unknown", "The program cannot tell whether task", "Not confirmed: the source hand-off could not be published")])
+@pytest.mark.parametrize("sender", ["my_humans", "a_places"])
+def test_a_stop_right_after_a_start_was_refused_loses_no_letter(desk, monkeypatch, sender, end, words, line):
+    """The letter lies in the store from the moment the refusal does; the next process tells it, once."""
+    from supervisor import worker_promotion
+    from supervisor.events_project_routing import _persist_promote_rejection
+
+    events = published(desk, monkeypatch)
+    if sender == "a_places":
+        ctx, _place = a_places_turn(desk)
+    else:
+        desk.work(TELLER, metadata={"work_kind": "owner"})
+        ctx = desk.teller(work_kind="owner")
+    _start_task(ctx, "Write the report.", title="Weekly report", **({"destination": "place"} if sender == "a_places" else {}))
+    desk.end(TELLER)
+    if end == "unknown":
+        event = desk.lane.pop()
+        _persist_promote_rejection(desk.ctx, event, {
+            "status": "unconfirmed", "reason": "source_continuation_publish_failed", "detail": "gone",
+            "task_id": event["task_id"]}, status="unconfirmed")
+    else:
+        with monkeypatch.context() as ends:
+            ends.setattr(worker_promotion, "_promote_duplicate_reason", lambda *a, **k: "workspace_unusable")
+            ends.setattr(steering, "owe_start", lambda *a, **k: None)  # nobody is left to be told
+            desk.catch_up()
+    events.clear()
+    restarted(desk)
+    desk.tick()
+    desk.tick()
+    rows = [event["text"] for event in events if event.get("role") == "system"]
+    if sender == "a_places":
+        assert rows == [f"Slack · Example person: Weekly report · {line}"] and desk.turns == []
+        assert words in letters(desk.mail(TELLER))[0]["text"]
+    else:
+        assert rows == [] and len(desk.turns) == 1 and words in desk.turns[0][1]
+    assert desk.owed() == {}
+
+
 @pytest.mark.parametrize("act, asked", [("note", "the_sender"), ("start", "the_sender"), ("note", "the_target")])
 def test_the_rooms_row_goes_where_the_ended_turn_answered(desk, monkeypatch, act, asked):
     """A Telegram chat that asked that turn reads the row too, for its helper's act as for its own, without the anchor of
