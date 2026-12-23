@@ -88,16 +88,21 @@ it, so that they always know where the work stands." became "Tell the owner what
 use it. The rest goes into the task's notes."
 
 ```text
-In a line each:
+=== llm_7c1d_request.json, in a line each
    then: write_note + send_message
    same words: write_note + send_message + next_box | write_note + send_message + next_box | next_box + write_note
    new words: write_note + next_box | write_note + next_box | write_note
 ```
 
-Every answer stands whole above that, and `--save FILE` keeps them. What a difference means is for whoever asked: there is
-no case list, score, threshold or schedule, and no change owes a run. It serves the other way round too. A paragraph whose
-removal changes no answer on the moments it was written for may be doing nothing, unless something else in the request
-says the same, as an installation's own memory often does.
+Every answer stands whole above that. What a difference means is for whoever asked: there is no case list, score,
+threshold or schedule, and no change owes a run. It serves the other way round too. A paragraph whose removal changes no
+answer on the moments it was written for may be doing nothing, unless something else in the request says the same, as an
+installation's own memory often does.
+
+**Many calls.** `--save FILE` keeps each answer as it comes, and the same command again asks only what the file does not
+hold: after a stop, after a failure, or with a larger `--times`. Changed words are another question and are asked anew.
+`--at-once 8` asks eight calls at a time. The answers to one call still follow each other, because each repeat is read from
+the provider's cache.
 
 **What can differ.** Exact words; a prompt file or a tool module as it stands in your checkout (`--with prompts/SYSTEM.md`,
 `--with ouroboros/tools/control.py`); or anything else, such as another order, through a Python file:
@@ -110,7 +115,8 @@ def edit(request):
 ```
 
 It can import the checkout's own code, so that what is asked is what the change will send. Read the difference the plan
-prints: a call from last week may hold an older prompt, and a whole file then brings other people's changes along.
+prints, whole for the first of many calls: a call from last week may hold an older prompt, and a whole file then brings
+other people's changes along.
 
 **Where to run it.** From a source checkout that no installation runs from: importing a serving one can finish its pending
 body switch. Ouroboros starts the script of its private copy from a folder outside that copy (a command inside gets neither
@@ -122,13 +128,18 @@ settings and Costs stay as they are: the run keeps its own ledger, prints what i
 or a subscription account. `--up-to` has to cover every answer before the first is asked, each at the provider's public price
 as if nothing were cached and it were as long as the recorded one. A repeat costs about a tenth where the provider caches the
 request; of a Safety check on Claude only the instruction is cached. A subscription, or a route without a known price, is
-bounded only by the number of answers.
+bounded only by the number of answers. Each answer's cost stands beside it, and a stopped run says what it has spent.
 
-**What it cannot do.** It asks only the provider, connection, address and pinned account the call went to. The address is in
-the installation's usage ledger; where that has none, the plan says so beside today's. One answer is not what happens ten steps later, and
-other facts in the request need the request built anew (issue #3160). An agent session, a reviewer that worked with tools and
-a call with an attached original are not covered. Secrets are masks in a record, and no version carries Claude's thoughts from
-earlier turns, which hold only after the exact words they followed: so the recorded words can already be answered differently.
+**Where the words go.** Only to the provider, connection, address and pinned account the call went to. The address is in the
+installation's usage ledger; where that has none, the plan says so beside today's. When that route is too slow or down,
+`--through MODEL` names another route of the same model, such as `openai/gpt-x` for a call that `claudexor::codex=gpt-x`
+answered. The recorded words, private ones too, then go to a provider that may not have had them: the plan names it before
+anything is sent, and each kept answer names the route it came by.
+
+**What it cannot do.** One answer is not what happens ten steps later, and other facts in the request need the request built
+anew (issue #3160). An agent session, a reviewer that worked with tools and a call with an attached original are not
+covered. Secrets are masks in a record, and no version carries Claude's thoughts from earlier turns, which hold only after
+the exact words they followed: so the recorded words can already be answered differently.
 
 ## Recorded token usage by activity
 
