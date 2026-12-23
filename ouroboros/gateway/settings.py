@@ -1058,7 +1058,7 @@ def _apply_settings_save_side_effects(
     try:
         from ouroboros.mcp_client import MCPManager, configuration_changed
         if MCPManager._fingerprint(current) != MCPManager._fingerprint(old_effective_settings):
-            configuration_changed(current, reason="settings")
+            configuration_changed(reason="settings")
     except Exception as exc:
         log.warning("MCP reconfigure after settings change failed", exc_info=True)
         side_effect_warnings.append(

@@ -8,17 +8,22 @@ needed, and the full server lifespan is deliberately not started.
 from __future__ import annotations
 
 import json
+import queue
 import shutil
 import subprocess
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import Any, Dict
 from unittest.mock import Mock, patch
+from urllib.parse import urlencode
 
+import httpx
 import pytest
 from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
-from ouroboros import mcp_client
+from ouroboros import mcp_catalog, mcp_client, mcp_oauth, oauth_engine
 from tests.test_settings_secret_mask import settings_client  # noqa: F401
 
 
@@ -137,31 +142,26 @@ def _stop(patches):
 
 
 def test_status_endpoint_returns_redacted_payload(tmp_path, monkeypatch):
+    from ouroboros import config
+
     fake = _FakeTransport([
         {"name": "ping", "description": "Ping", "input_schema": {"type": "object", "properties": {}}},
     ])
     _wire_singleton(fake)
-    mcp_client.reconfigure_from_settings({
+    settings = {
         "MCP_ENABLED": True,
         "MCP_TOOL_TIMEOUT_SEC": 30,
         "MCP_SERVERS": [_good_server()],
-    })
+    }
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(settings), encoding="utf-8")
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    mcp_client.reconfigure_from_settings(settings)
     mcp_client.get_manager().refresh_server("demo")
 
     client, patches = _make_client(tmp_path, monkeypatch)
     try:
-        # Patch load_settings used by mcp_api._ensure_configured to avoid
-        # touching the real on-disk settings.json (and accidentally
-        # clobbering the fake transport's wiring).
-        with patch("ouroboros.gateway.mcp.load_settings", return_value={
-            "MCP_ENABLED": True,
-            "MCP_TOOL_TIMEOUT_SEC": 30,
-            "MCP_SERVERS": [_good_server()],
-        }):
-            # Re-wire the fake transport AFTER the load_settings patch so
-            # ``_ensure_configured`` keeps the manager state consistent.
-            _wire_singleton(fake)
-            resp = client.get("/api/mcp/status")
+        resp = client.get("/api/mcp/status")
         assert resp.status_code == 200
         data = resp.json()
         assert data["enabled"] is True
@@ -664,3 +664,640 @@ def test_settings_get_masks_mcp_auth_token(tmp_path, monkeypatch):
 def _private_mcp_catalog_root(tmp_path, monkeypatch):
     from ouroboros import config
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+
+
+@pytest.fixture
+def recovery_mcp(tmp_path, monkeypatch):
+    """Real HTTP routes and manager, with synthetic OAuth and tool exchanges only."""
+    from ouroboros import config
+    from ouroboros.gateway import mcp as mcp_api
+
+    settings = {"MCP_ENABLED": True, "MCP_SERVERS": [
+        _good_server(id="notes", auth_token=""), _good_server(id="keyed_api"),
+        {"id": "local_files", "enabled": True, "transport": "stdio", "command": "fictional"},
+    ]}
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    config.SETTINGS_PATH.write_text(json.dumps(settings), encoding="utf-8")
+    monkeypatch.setattr(config, "load_settings", lambda **_options: settings)
+    monkeypatch.setattr(mcp_api, "load_settings", lambda: settings)
+    manager = mcp_client.get_manager()
+    manager.reconfigure(settings)
+    exchange = Mock()
+
+    async def complete(grant, returned):
+        exchange(grant.path.stem, returned)
+        nonce = f"synthetic-consent-{exchange.call_count}"
+        doc = {"consent_nonce": nonce, "client": {"client_id": "mock-client"},
+               "tokens": {"access_token": f"mock-bearer-{exchange.call_count}", "scope": "list"}}
+        assert oauth_engine.save(grant, doc)
+        return doc
+
+    monkeypatch.setattr(oauth_engine, "complete", complete)
+    with TestClient(Starlette(routes=mcp_api.mcp_routes())) as client:
+        yield SimpleNamespace(client=client, manager=manager, settings=settings, exchange=exchange)
+
+
+def _provider_fields():
+    return {"state": oauth_engine.state("mcp", "notes", "mock-nonce"), "code": "one-time-test-code"}
+
+
+def _pasted_address():
+    return "https://callback.example.test/return?" + urlencode(_provider_fields())
+
+
+@pytest.fixture
+def saved_recovery_mcp(recovery_mcp, monkeypatch):
+    from ouroboros import config
+    from ouroboros.gateway import mcp as mcp_api
+
+    path = config.SETTINGS_PATH
+    path.write_text(json.dumps(recovery_mcp.settings), encoding="utf-8")
+
+    def read(*, strict=False):
+        return config.load_settings_lock_held(_settings_lock_held=False, strict=strict)
+
+    monkeypatch.setattr(config, "load_settings", read)
+    monkeypatch.setattr(mcp_api, "load_settings", lambda: read(strict=True))
+    return recovery_mcp, path
+
+
+@pytest.mark.parametrize("action", ["begin", "complete", "sign_out", "refresh", "test"])
+def test_saved_card_actions_compare_the_settings_list_token_before_resolving_target(saved_recovery_mcp, monkeypatch, action):
+    from ouroboros.gateway.owner_settings import setting_tokens, settings_read_view
+    from tests._client_contract import assert_bound
+
+    recovery, path = saved_recovery_mcp
+    transport = _FakeTransport([])
+    _wire_singleton(transport)
+    seen = []
+
+    async def step(cfg, **_options):
+        seen.append(cfg.url)
+        return {"server": cfg.id}
+
+    monkeypatch.setattr(mcp_oauth, "begin", step)
+    monkeypatch.setattr(mcp_oauth, "sign_out", step)
+
+    def condition():
+        effective, document = settings_read_view(strict=True)
+        return setting_tokens(document, ("MCP_SERVERS",), effective=effective)
+
+    body = {"server_id": "notes", "if_unchanged": condition()}
+    if action in ("begin", "complete", "sign_out"):
+        route = "/api/mcp/sign-in"
+        body["action"] = action
+        if action == "complete":
+            body["returned_url"] = _pasted_address()
+    else:
+        route = f"/api/mcp/{action}"
+    old = recovery.manager.server_config("notes").url
+    new = "https://second.example.test/mcp"
+    recovery.settings["MCP_SERVERS"][0]["url"] = new
+    path.write_text(json.dumps(recovery.settings), encoding="utf-8")
+    refusal = recovery.client.post(route, json=body)
+    assert refusal.status_code == 409 and refusal.json()["ok"] is False
+    assert assert_bound(f"POST {route}", refusal) == {
+        "/api/mcp/sign-in": "McpSignInResponse", "/api/mcp/refresh": "McpRefreshResponse", "/api/mcp/test": "McpTestResponse",
+    }[route]
+    assert refusal.json()["code"] == "MCP_SETTINGS_CHANGED" and refusal.json()["error"]
+    assert seen == transport.list_calls == [] and recovery.exchange.call_count == 0
+    assert recovery.manager.server_config("notes").url == old  # the stale action did not even adopt a new target
+
+    response = recovery.client.post(route, json={**body, "if_unchanged": condition()})
+    assert response.status_code == 200 and response.json()["ok"] is True
+    if action in ("complete", "refresh", "test"):
+        assert [call[1] for call in transport.list_calls] == [new]
+        assert recovery.exchange.call_count == int(action == "complete")
+    else:
+        assert seen == [new]
+
+
+@pytest.mark.parametrize("case", ["saved", "selected_form", "unselected_form", "changed_row", "ambiguous",
+                                  "pruned_then_replaced", "new_consent", "step_up", "success"])
+def test_saved_card_test_records_a_first_challenge_without_replacing_a_current_grant(
+    saved_recovery_mcp, monkeypatch, case,
+):
+    recovery, path = saved_recovery_mcp
+    client, manager = recovery.client, recovery.manager
+    original = manager.server_config("notes")
+    grant = mcp_oauth._path(original.id)
+    mcp_oauth._save(original, {"tokens": {"access_token": "synthetic-old-consent"}})
+    before = grant.read_bytes()
+    current = {**recovery.settings["MCP_SERVERS"][0], "url": "https://replacement.example.test/mcp"}
+
+    def save_rows(*rows):
+        path.write_text(json.dumps({**recovery.settings, "MCP_SERVERS": list(rows)}), encoding="utf-8")
+
+    save_rows(current)  # the replacement is saved; the earlier address's grant survived deferred prune
+    check = Mock(wraps=mcp_oauth._saved_sign_in_address)
+    monkeypatch.setattr(mcp_oauth, "_saved_sign_in_address", check)
+    sent, newer_grant = [], []
+
+    @asynccontextmanager
+    async def session(cfg):
+        async def answer(request):
+            sent.append((str(request.url), request.headers.get("Authorization")))
+            if case == "changed_row":  # same address but no longer the row Test captured
+                save_rows({**current, "name": "Changed while connecting"})
+            elif case == "ambiguous":
+                save_rows(current, {**current, "url": original.url})
+            elif case == "pruned_then_replaced":
+                save_rows({**current, "url": "https://newest.example.test/mcp"})
+                grant.unlink()  # configuration pruning completed before the old Test heard the challenge
+            elif case == "new_consent":
+                grant.unlink()  # a completed sign-in for the replacement followed the Test's send
+                async with mcp_oauth._locked(cfg):
+                    mcp_oauth._save(cfg, {"tokens": {"access_token": "synthetic-new-consent"}})
+                newer_grant.append(grant.read_bytes())
+            if case == "success":
+                return httpx.Response(200)
+            if case == "step_up":
+                return httpx.Response(403, headers={"WWW-Authenticate": 'Bearer error="insufficient_scope", scope="list"'})
+            return httpx.Response(401, headers={"WWW-Authenticate": "Bearer"})
+
+        async with httpx.AsyncClient(auth=mcp_oauth.StoredBearer(cfg), transport=httpx.MockTransport(answer)) as http:
+            async def initialize():
+                (await http.get(cfg.url)).raise_for_status()
+                return SimpleNamespace(instructions="")
+
+            async def list_tools():
+                return SimpleNamespace(tools=[SimpleNamespace(name="discovered")])
+
+            yield SimpleNamespace(initialize=initialize, list_tools=list_tools)
+
+    monkeypatch.setattr(mcp_client, "_session", session)
+    manager._async_list_tools = lambda cfg, timeout: mcp_client._list_tools_async(cfg, timeout_sec=timeout)
+    status = client.get("/api/mcp/status").json()
+    body = {"server_id": original.id, "if_unchanged": {"MCP_SERVERS": status["server_list_token"]}}
+    if case == "selected_form":
+        body["server"] = current  # even identical submitted values are a form, not proof of a selected saved Test
+    elif case == "unselected_form":
+        body = {"server": current}
+    response = client.post("/api/mcp/test", json=body)
+    assert response.status_code == 200 and sent == [(current["url"], None)]
+    result = response.json()
+    assert not mcp_catalog.catalog_path(original.id).exists()  # Test never publishes a tool catalog
+    if case == "saved":
+        assert not result["ok"] and "MCP_AUTH_REQUIRED" in result["error"]
+        filed = json.loads(grant.read_bytes())
+        assert filed["url"] == current["url"] and "tokens" not in filed
+        row = next(row for row in client.get("/api/mcp/status").json()["servers"] if row["id"] == original.id)
+        assert row["sign_in"]["state"] == "sign_in_required" and row["sign_in"]["reason"] == "not_signed_in"
+        check.assert_called_once()
+    elif case in ("changed_row", "ambiguous", "pruned_then_replaced"):
+        assert not result["ok"] and result["code"] == "MCP_REFRESH_STALE"
+        if case == "pruned_then_replaced":
+            assert not grant.exists()
+        else:
+            assert grant.read_bytes() == before
+        check.assert_called_once()
+    elif case == "new_consent":
+        assert not result["ok"] and result["code"] == "MCP_REFRESH_STALE"
+        assert newer_grant == [grant.read_bytes()] != [before]
+        check.assert_not_called()
+    else:
+        if case == "success":
+            assert result["ok"] and result["tool_count"] == 1
+        else:
+            assert not result["ok"] and "MCP_AUTH_REQUIRED" in result["error"]
+        assert grant.read_bytes() == before
+        check.assert_not_called()
+
+
+def test_unreadable_settings_keep_status_and_post_sign_in_listing_unconfirmed(saved_recovery_mcp, monkeypatch):
+    from tests._client_contract import assert_bound
+
+    recovery, path = saved_recovery_mcp
+    client, manager = recovery.client, recovery.manager
+    transport = _FakeTransport([{"name": "last_good", "input_schema": {}}])
+    _wire_singleton(transport)
+    before = client.post("/api/mcp/refresh", json={"server_id": "notes"}).json()
+    catalog = mcp_catalog.catalog_path("notes").read_bytes()
+    clean = path.read_bytes()
+    path.write_text("{", encoding="utf-8")
+    status = client.get("/api/mcp/status")
+    assert status.status_code == 503 and assert_bound("GET /api/mcp/status", status) == "ErrorResponse"
+    assert "server_list_token" not in status.json()
+    for action, extra in (("test", {}), ("refresh", {}), ("sign-in", {"action": "begin"})):
+        route = f"/api/mcp/{action}"
+        refused = client.post(route, json={"server_id": "notes", **extra})
+        assert refused.status_code == 503 and assert_bound(f"POST {route}", refused) == "ErrorResponse"
+    assert manager.server_config("notes") is not None
+    path.write_bytes(clean)
+
+    finish = oauth_engine.complete
+
+    async def complete(grant, returned):
+        doc = await finish(grant, returned)
+        path.write_text("{", encoding="utf-8")
+        return doc
+
+    monkeypatch.setattr(oauth_engine, "complete", complete)
+    receipt = client.post("/api/mcp/sign-in", json={"action": "complete", **_provider_fields()}).json()
+    assert receipt["ok"] is True and receipt["listing"]["code"] == "MCP_REFRESH_ERROR"
+    assert receipt["listing"]["published"] is False and "tool_count" not in receipt["listing"]
+    assert len(transport.list_calls) == 1 and recovery.exchange.call_count == 1
+    assert mcp_catalog.catalog_path("notes").read_bytes() == catalog
+    row = next(row for row in manager.status_payload()["servers"] if row["id"] == "notes")
+    assert row["listed_at"] == before["listed_at"] and row["tool_count"] == 1
+
+
+@pytest.mark.parametrize("change", ["address", "pending", "sign_out", "late_refusal"])
+def test_old_listing_refusal_cannot_mark_a_replacement(saved_recovery_mcp, change):
+    recovery_mcp, path = saved_recovery_mcp
+    client, manager = recovery_mcp.client, recovery_mcp.manager
+    _wire_singleton(_FakeTransport([{"name": "previous", "input_schema": {}}]))
+    assert client.post("/api/mcp/refresh", json={"server_id": "notes"}).json()["published"]
+    catalog = mcp_catalog.catalog_path("notes").read_bytes()
+    grant_path = mcp_oauth._path("notes")
+    kept = []
+
+    async def list_tools(cfg, _timeout):
+        async def answer(_request):
+            if change in ("address", "late_refusal"):
+                recovery_mcp.settings["MCP_SERVERS"][0]["url"] = "https://replacement.example.test/mcp"
+                path.write_text(json.dumps(recovery_mcp.settings), encoding="utf-8")
+                manager.reconfigure(recovery_mcp.settings)
+                current = manager.server_config("notes")
+            else:
+                current = cfg
+            if change == "sign_out":
+                await mcp_oauth.sign_out(current)
+            else:
+                async with mcp_oauth._locked(current):
+                    mcp_oauth._save(current, {"pending": {"nonce": "synthetic-next-sign-in"}})
+            kept.append(grant_path.read_bytes())
+            if change == "late_refusal":  # the transport already classified its answer before publication checked the config
+                raise mcp_oauth.MCPAuthRequired(cfg.id, "token_rejected")
+            return httpx.Response(401, headers={"WWW-Authenticate": "Bearer"})
+
+        async with httpx.AsyncClient(auth=mcp_oauth.StoredBearer(cfg), transport=httpx.MockTransport(answer)) as http:
+            (await http.get(cfg.url)).raise_for_status()
+        pytest.fail("the refused listing obtained tools")
+
+    manager._async_list_tools = list_tools
+    result = client.post("/api/mcp/refresh", json={"server_id": "notes"}).json()
+    assert result["code"] == "MCP_REFRESH_STALE" and not result["published"]
+    assert not {"tool_count", "reason", "signed_in"} & result.keys()
+    assert kept == [grant_path.read_bytes()] and mcp_catalog.catalog_path("notes").read_bytes() == catalog
+
+
+def test_completed_sign_in_keeps_a_late_tool_refusal_out_of_status(recovery_mcp):
+    manager = recovery_mcp.manager
+    _wire_singleton(_FakeTransport([{"name": "previous", "input_schema": {}}]))
+    assert manager.refresh_server("notes")["published"]
+
+    async def refused(cfg, *_args):
+        async with mcp_oauth._locked(cfg):
+            exc = mcp_oauth.MCPAuthRequired(cfg.id, "token_rejected")
+            exc.observed_consent = mcp_oauth.listing_snapshot(cfg)
+            mcp_oauth._save(cfg, {"consent_nonce": "synthetic-new-consent", "tokens": {"access_token": "synthetic"}})
+        raise exc
+
+    manager._async_call_tool = refused
+    result = manager._call_tool_result("mcp_notes__previous", {})
+    assert result.code == "MCP_UNAVAILABLE" and "sign_in_reason" not in result.meta
+    assert "sign-in changed" in result.text and result.meta["mcp_call_not_sent"]
+    assert mcp_catalog.latest_call(manager.server_config("notes")) is None
+
+
+@pytest.mark.parametrize("pasted", [False, True])
+def test_sign_in_complete_checks_expected_server_before_exchange(recovery_mcp, pasted):
+    returned = {"returned_url": _pasted_address()} if pasted else _provider_fields()
+    wrong = recovery_mcp.client.post("/api/mcp/sign-in", json={
+        "action": "complete", "server_id": "keyed_api", **returned,
+    })
+    assert wrong.status_code == 400 and "not a sign-in return" in wrong.json()["error"]
+    recovery_mcp.exchange.assert_not_called()
+
+    body = {"action": "complete", **returned}
+    if pasted:
+        body["server_id"] = "Notes"  # same canonical id; automatic return has no separate id
+    good = recovery_mcp.client.post("/api/mcp/sign-in", json=body)
+    assert good.status_code == 200 and good.json()["ok"] is True and good.json()["server"] == "notes"
+    recovery_mcp.exchange.assert_called_once()
+
+
+@pytest.mark.parametrize("outcome", ["empty", "partial", "transport", "first_failure", "pause", "publication", "exception"])
+def test_sign_in_receipt_reports_catalog_independently_of_the_exchange(recovery_mcp, monkeypatch, outcome):
+    from ouroboros.gateway.schema import contract_typed_dict, validate_ingress
+    from ouroboros.owner_pause import OwnerPauseRefused
+
+    manager, client = recovery_mcp.manager, recovery_mcp.client
+    _wire_singleton(_FakeTransport([{"name": "previous", "input_schema": {}}, {"name": "other", "input_schema": {}}]))
+    before = {} if outcome == "first_failure" else client.post("/api/mcp/refresh", json={"server_id": "notes"}).json()
+
+    async def list_tools(cfg, timeout):
+        assert recovery_mcp.exchange.call_count == 1  # listing ran after the sign-in exchange
+        if outcome in ("transport", "first_failure"):
+            raise TimeoutError("tool list timeout")
+        if outcome == "pause":
+            raise OwnerPauseRefused("owner_pause")
+        return {"empty": [], "publication": [{"name": "new", "input_schema": {}}], "partial": [
+            {"name": "new", "input_schema": {}}, {"_pagination_truncated": True},
+        ]}[outcome]
+
+    manager._async_list_tools = list_tools
+    if outcome == "publication":
+        monkeypatch.setattr(mcp_catalog, "publish", Mock(side_effect=OSError("test disk full")))
+    if outcome == "exception":
+        monkeypatch.setattr(manager, "refresh_server", Mock(side_effect=RuntimeError("private test diagnostic")))
+
+    response = client.post("/api/mcp/sign-in", json={"action": "complete", **_provider_fields()})
+    body = response.json()
+    listing = body["listing"]
+    assert response.status_code == 200 and body["ok"] is True and body["scope"] == "list"
+    assert not validate_ingress(body, contract_typed_dict("McpSignInResponse"))
+    assert "private test diagnostic" not in response.text and "expected_identity" not in response.text
+    recovery_mcp.exchange.assert_called_once()
+    assert listing["complete"] is (outcome in ("empty", "publication"))
+    assert listing["partial"] is (outcome == "partial")
+    assert listing["ok"] is (outcome in ("empty", "partial", "publication"))
+    assert listing["published"] is (outcome not in ("pause", "publication", "exception"))
+    assert listing["retained_previous"] is (outcome in ("partial", "transport"))
+    if outcome in ("empty", "publication"):
+        assert listing["tool_count"] == (0 if outcome == "empty" else 1) and listing["listed_at"]
+    elif outcome in ("partial", "transport"):
+        assert listing["tool_count"] == before["tool_count"] == 2 and listing["listed_at"] == before["listed_at"]
+    else:
+        assert "tool_count" not in listing and "listed_at" not in listing
+    if outcome == "pause":
+        assert listing["not_started"] is True
+    if outcome == "exception":
+        assert listing["code"] == "MCP_REFRESH_ERROR" and "not_started" not in listing
+    if outcome == "publication":
+        assert "test disk full" in listing["publication_error"]
+
+
+def test_sign_in_listing_excludes_a_replacement_and_keeps_the_exchange(recovery_mcp, monkeypatch):
+    manager = recovery_mcp.manager
+    replacement = "https://replacement.example.test/mcp"
+    transport = _FakeTransport([])
+    _wire_singleton(transport)
+    finish = mcp_oauth.complete
+
+    async def complete(cfg, **returned):
+        result = await finish(cfg, **returned)
+        recovery_mcp.settings["MCP_SERVERS"][0]["url"] = replacement
+        manager.reconfigure(recovery_mcp.settings)
+        return result
+
+    monkeypatch.setattr(mcp_oauth, "complete", complete)
+    body = recovery_mcp.client.post("/api/mcp/sign-in", json={"action": "complete", **_provider_fields()}).json()
+    assert body["ok"] is True and body["listing"]["code"] == "MCP_REFRESH_STALE"
+    assert body["listing"]["not_started"] is True and "tool_count" not in body["listing"]
+    assert not transport.list_calls
+
+
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_sign_in_listing_uses_the_filed_consent_not_a_later_read(recovery_mcp, monkeypatch, withdrawn):
+    manager, client = recovery_mcp.manager, recovery_mcp.client
+    cfg = manager.server_config("notes")
+    transport = _FakeTransport([])
+    _wire_singleton(transport)
+    finish = oauth_engine.complete
+
+    async def complete(grant, returned):
+        filed = await finish(grant, returned)
+        if withdrawn:
+            await mcp_oauth.sign_out(cfg)
+        else:
+            assert oauth_engine.save(grant, {**filed, "consent_nonce": "replacement-consent"})
+        return filed
+
+    monkeypatch.setattr(oauth_engine, "complete", complete)
+    response = client.post("/api/mcp/sign-in", json={"action": "complete", **_provider_fields()})
+    body = response.json()
+    listing = body["listing"]
+    assert body["ok"] and listing["code"] == "MCP_REFRESH_STALE" and listing["not_started"]
+    assert not listing["published"] and "tool_count" not in listing and not transport.list_calls
+    assert mcp_catalog.identity(cfg) not in response.text and "expected_consent" not in response.text
+    assert (mcp_oauth.listing_consent(cfg) or "replacement-consent") not in response.text
+
+
+@pytest.mark.parametrize("change", ["replace", "out", "late_replace", "rotate", "refused", "scope"])
+def test_sign_in_listing_checks_consent_between_pages_and_at_publication(recovery_mcp, monkeypatch, change):
+    client, manager = recovery_mcp.client, recovery_mcp.manager
+    requests = []
+    if change in ("refused", "scope"):
+        _wire_singleton(_FakeTransport([{"name": "previous", "input_schema": {}}]))
+        previous = manager.refresh_server("notes")
+
+    @asynccontextmanager
+    async def session(cfg):
+        def answer(request):
+            requests.append(request.headers.get("Authorization"))
+            if len(requests) == 2 and change == "refused":
+                return httpx.Response(401, headers={"WWW-Authenticate": 'Bearer error="invalid_token"'})
+            if len(requests) == 2 and change == "scope":
+                return httpx.Response(403, headers={"WWW-Authenticate": 'Bearer error="insufficient_scope", scope="more"'})
+            return httpx.Response(200)
+
+        async with httpx.AsyncClient(auth=mcp_oauth.StoredBearer(cfg), transport=httpx.MockTransport(answer)) as http:
+            async def initialize():
+                return SimpleNamespace(instructions="")
+
+            async def list_tools(cursor=None):
+                (await http.get(cfg.url)).raise_for_status()
+                doc = mcp_oauth._load(cfg)
+                if cursor is None:
+                    if change == "out":
+                        await mcp_oauth.sign_out(cfg)
+                    elif change == "replace":
+                        mcp_oauth._save(cfg, {**doc, "consent_nonce": "replacement-consent"})
+                    elif change == "rotate":
+                        doc["tokens"].update(expires_at=0, refresh_token="mock-refresh")
+                        mcp_oauth._save(cfg, doc)
+                elif change == "late_replace":
+                    mcp_oauth._save(cfg, {**doc, "consent_nonce": "replacement-consent"})
+                return SimpleNamespace(tools=[SimpleNamespace(name=cursor or "first")],
+                                       nextCursor=None if cursor else "second")
+
+            yield SimpleNamespace(initialize=initialize, list_tools=list_tools)
+
+    async def refresh(doc, **kwargs):
+        assert change == "rotate" and doc["tokens"]["refresh_token"] == "mock-refresh"
+        return httpx.Response(200, request=httpx.Request("POST", "https://issuer.example.test/token"),
+                              json={"access_token": "mock-bearer-rotated", "token_type": "Bearer"}), 1.0
+
+    monkeypatch.setattr(mcp_client, "_session", session)
+    monkeypatch.setattr(oauth_engine, "refresh_request", refresh)
+    manager._async_list_tools = lambda cfg, timeout: mcp_client._list_tools_async(cfg, timeout_sec=timeout)
+    receipt = client.post("/api/mcp/sign-in", json={"action": "complete", **_provider_fields()}).json()
+    outcome = receipt["listing"]
+    assert receipt["ok"] and not outcome["not_started"]
+    assert requests[0] == "Bearer mock-bearer-1"
+    if change == "rotate":
+        assert outcome["ok"] and outcome["published"] and outcome["complete"] and outcome["tool_count"] == 2
+        assert requests[1:] == ["Bearer mock-bearer-rotated"]
+        assert set(row["raw_name"] for row in manager.list_tools_for_registry()) == {"first", "second"}
+    elif change in ("refused", "scope"):
+        assert not outcome["ok"] and outcome["published"] and outcome["code"] == "MCP_AUTH_REQUIRED"
+        assert outcome["retained_previous"] and outcome["listed_at"] == previous["listed_at"]
+        assert outcome["tool_count"] == previous["tool_count"] == 1
+        assert outcome["reason"] == ("token_rejected" if change == "refused" else "insufficient_scope")
+        assert outcome.get("signed_in", False) is (change == "scope")
+        row = next(row for row in manager.status_payload()["servers"] if row["id"] == "notes")
+        assert row["latest_attempt"]["ok"] is False and row["listed_at"] == previous["listed_at"]
+        assert [tool["name"] for tool in row["tools"]] == ["previous"]
+        assert bool(mcp_oauth.listing_consent(manager.server_config("notes"))) is (change == "scope")
+        assert len(requests) == 2
+    else:
+        assert not outcome["ok"] and not outcome["published"] and outcome["code"] == "MCP_REFRESH_STALE"
+        assert "tool_count" not in outcome and not mcp_catalog.catalog_path("notes").exists()
+        assert len(requests) == (1 if change in ("replace", "out") else 2)
+
+
+def test_sign_in_receipt_uses_its_own_listing_even_after_another_refresh(recovery_mcp, monkeypatch):
+    manager = recovery_mcp.manager
+    original = manager.refresh_server
+    transport = _FakeTransport([])
+    _wire_singleton(transport)
+
+    def refresh_then_replace(server_id, **kwargs):
+        listed = original(server_id, **kwargs)
+        transport.response = [{"name": "later", "input_schema": {}}]
+        assert original(server_id)["tool_count"] == 1
+        return listed
+
+    monkeypatch.setattr(manager, "refresh_server", refresh_then_replace)
+    body = recovery_mcp.client.post("/api/mcp/sign-in", json={"action": "complete", **_provider_fields()}).json()
+    assert body["ok"] is True and body["listing"]["published"] is True and body["listing"]["tool_count"] == 0
+
+
+def test_mcp_status_exposes_only_the_recovery_fact_of_a_transport_call(recovery_mcp):
+    from ouroboros.tools.tool_result import ToolResult
+    from ouroboros.gateway.schema import contract_typed_dict, validate_ingress
+
+    manager, client = recovery_mcp.manager, recovery_mcp.client
+    _wire_singleton(_FakeTransport([{"name": "note", "input_schema": {}}]))
+    refreshed = client.post("/api/mcp/refresh", json={"server_id": "notes"}).json()
+    assert refreshed["complete"] and refreshed["published"] and refreshed["tool_count"] == 1
+    assert not validate_ingress(refreshed, contract_typed_dict("McpRefreshResponse"))
+
+    async def unanswered(*args):
+        raise TimeoutError("hidden call diagnostic")
+
+    manager._async_call_tool = unanswered
+    assert manager._call_tool_result("mcp_notes__note", {}).code == "MCP_TIMEOUT"
+    failed = client.get("/api/mcp/status").json()
+    rows = {row["id"]: row for row in failed["servers"]}
+    assert rows["notes"]["sign_in_supported"] is True
+    assert rows["keyed_api"]["sign_in_supported"] is False and rows["local_files"]["sign_in_supported"] is False
+    assert not validate_ingress(failed, contract_typed_dict("McpStatusResponse"))
+    call = rows["notes"]["latest_call"]
+    assert call == {"ok": False, "code": "MCP_TIMEOUT", "at": call["at"], "since": call["at"]} and call["at"]
+    assert manager.server_records()["facts"]["notes"]["latest_call"] == {**call, "method": "note"}
+    assert "hidden call diagnostic" not in json.dumps(failed)
+
+    async def answered_with_error(*args):
+        return ToolResult(status="error", code="MCP_ERROR", text="private application message", meta={"mcp_is_error": True})
+
+    manager._async_call_tool = answered_with_error
+    assert manager._call_tool_result("mcp_notes__note", {}).status == "error"
+    status = client.get("/api/mcp/status").json()
+    call = next(row["latest_call"] for row in status["servers"] if row["id"] == "notes")
+    assert call == {"ok": True, "code": "", "at": call["at"]}
+    assert "private application message" not in json.dumps(status)
+
+
+def test_mcp_status_does_not_advertise_sign_in_without_the_sdk(recovery_mcp, monkeypatch):
+    monkeypatch.setattr(mcp_client, "_MCP_SDK_AVAILABLE", False)
+    status = recovery_mcp.client.get("/api/mcp/status").json()
+    assert not status["sdk_available"] and status["servers"]
+    assert all(row["sign_in_supported"] is False for row in status["servers"])
+
+
+def test_worker_sign_in_queues_only_a_listing_on_its_own_identity(recovery_mcp, monkeypatch):
+    from ouroboros.tools.mcp_sign_in import _mcp_sign_in
+    from supervisor import events_worker_reports
+
+    manager = recovery_mcp.manager
+    transport = _FakeTransport([])
+    _wire_singleton(transport)
+    launches = []
+
+    class ImmediateThread:
+        def __init__(self, *, target, **kwargs):
+            launches.append(target)
+            self.target = target
+
+        def start(self):
+            self.target()
+
+    monkeypatch.setattr(events_worker_reports, "threading", SimpleNamespace(Thread=ImmediateThread))
+    events = queue.Queue()
+    ctx = SimpleNamespace(event_queue=events)
+    receipt = _mcp_sign_in(ctx, action="complete", returned_url=_pasted_address())
+    handed = events.get_nowait()
+    cfg = manager.server_config("notes")
+    old_identity, old_consent = mcp_catalog.identity(cfg), mcp_oauth.listing_consent(cfg)
+    assert handed == {"type": "mcp_signed_in", "server_id": "notes", "expected_identity": old_identity,
+                      "expected_consent": old_consent}
+    assert json.loads(receipt)["catalog_refresh"] == "queued_for_host"
+    assert old_identity not in receipt and old_consent not in receipt
+
+    events_worker_reports._handle_mcp_signed_in({key: value for key, value in handed.items()
+                                                 if key != "expected_consent"}, None)
+    assert not launches and not transport.list_calls
+    _mcp_sign_in(ctx, action="complete", returned_url=_pasted_address())
+    next_handoff = events.get_nowait()
+    assert next_handoff["expected_identity"] == old_identity and next_handoff["expected_consent"] != old_consent
+    events_worker_reports._handle_mcp_signed_in(handed, None)
+    assert len(launches) == 1 and not transport.list_calls
+
+    replacement = "https://replacement.example.test/mcp"
+    recovery_mcp.settings["MCP_SERVERS"][0]["url"] = replacement
+    events_worker_reports._handle_mcp_signed_in(next_handoff, None)
+    assert len(launches) == 2 and manager.server_config("notes").url == replacement and not transport.list_calls
+
+    # The synthetic exchange skips begin. Reconcile the old grant as Save does before signing in at a new address.
+    mcp_oauth.prune([manager.server_config("notes")])
+    _mcp_sign_in(ctx, action="complete", returned_url=_pasted_address())
+    events_worker_reports._handle_mcp_signed_in(events.get_nowait(), None)
+    assert len(transport.list_calls) == 1 and transport.list_calls[0][:2] == ("notes", replacement)
+
+
+@pytest.mark.parametrize("disabled", ["client", "server"])
+def test_disabled_listing_does_not_block_explicit_sign_in_or_sign_out(saved_recovery_mcp, monkeypatch, disabled):
+    recovery, path = saved_recovery_mcp
+    client = recovery.client
+    transport = _FakeTransport([])
+    _wire_singleton(transport)
+    if disabled == "client":
+        recovery.settings["MCP_ENABLED"] = False
+    else:
+        recovery.settings["MCP_SERVERS"][0]["enabled"] = False
+    path.write_text(json.dumps(recovery.settings), encoding="utf-8")
+    started = Mock()
+
+    async def begin(cfg, **_options):
+        started(cfg.id)
+        return {"server": cfg.id, "url": "https://provider.example.test/authorize"}
+
+    monkeypatch.setattr(mcp_oauth, "begin", begin)
+    selection = {"server_id": "notes"}
+    outcome = client.post("/api/mcp/refresh", json=selection).json()
+    assert (outcome["ok"], outcome["code"], outcome["not_started"]) == (False, "MCP_DISABLED", True)
+    assert client.post("/api/mcp/sign-in", json={**selection, "action": "begin"}).json()["ok"] is True
+    started.assert_called_once_with("notes")
+    done = client.post("/api/mcp/sign-in", json={**selection, "action": "complete", **_provider_fields()}).json()
+    assert done["ok"] is True and done["listing"]["code"] == "MCP_DISABLED" and done["listing"]["not_started"] is True
+    assert client.post("/api/mcp/sign-in", json={**selection, "action": "sign_out"}).json()["ok"] is True
+    assert not transport.list_calls
+
+
+def test_worker_stale_sign_in_does_not_claim_it_never_ran(recovery_mcp, monkeypatch):
+    from ouroboros.tools.mcp_sign_in import _mcp_sign_in
+    from ouroboros.tools.tool_result import _published_tool_result
+
+    async def stale(_cfg, **_options):
+        raise mcp_oauth.StaleRequest()
+
+    monkeypatch.setattr(mcp_oauth, "begin", stale)
+    ctx = SimpleNamespace(_active_builtin_tool_result=None)
+    text = _mcp_sign_in(ctx, action="begin", server="notes")
+    result = _published_tool_result(ctx, None)
+    assert result.text == text and result.code == "MCP_UNAVAILABLE"
+    assert result.meta["operation_outcome"] == "unknown" and "sign_in_reason" not in result.meta
+    assert "Check its current state" in text and "Nothing ran" not in text

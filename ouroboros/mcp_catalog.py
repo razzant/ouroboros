@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ouroboros import config
-from ouroboros.mcp_schema import redact_metadata, wrap_schema_text
+from ouroboros.mcp_schema import _redact_error_text, redact_metadata, wrap_schema_text
 from ouroboros.tool_policy import miss_label
 from ouroboros.tools.tool_result import ToolResult
 from ouroboros.utils import atomic_write_json, json_snapshot, read_json_dict
@@ -107,6 +107,39 @@ def attempt_envelope(cfg: Any, previous: dict | None, *, at: str, error: str = "
     return envelope
 
 
+def refresh_unavailable(error: str, *, code: str = "", not_started: bool | None = None,
+                        complete: bool = False, partial: bool = False) -> dict:
+    """No catalog from this attempt can be projected; omit any count or listing date."""
+    return {"ok": False, "complete": complete, "partial": partial, "retained_previous": False,
+            "published": False, "publication_error": "", "error": error,
+            **({"not_started": not_started} if not_started is not None else {}), **({"code": code} if code else {})}
+
+
+def refresh_result(runtime: Any, *, retained_previous: bool, complete: bool, auth: Any = None,
+                   signed_in: bool = False) -> dict:
+    """One completed refresh handoff, projected before releasing its listing lock.
+
+    ``latest_attempt`` belongs to this operation; the adopted tools and date can
+    be those of an older listing. Publication includes the failed-attempt mark,
+    so publication alone cannot prove that fresh tools were listed.
+    """
+    cfg, envelope = runtime.config, runtime.catalog
+    attempt = envelope["latest_attempt"]
+    known = ({"listed_at": runtime.last_refreshed, "tool_count": len(runtime.tools)}
+             if runtime.last_refreshed else {})
+    refusal: dict[str, Any] = {"code": auth.code, "reason": auth.reason} if auth is not None else {}
+    if auth is not None and auth.reason == "insufficient_scope" and signed_in:
+        refusal["signed_in"] = True
+    return {"server_id": cfg.id, "ok": attempt["ok"], "error": attempt["error"],
+            "complete": complete, "partial": attempt["partial"], "retained_previous": retained_previous,
+            "not_started": False, "published": not bool(runtime.publication_error),
+            "publication_error": runtime.publication_error, **refusal, **known,
+            "configuration_warnings": list(cfg.configuration_warnings),
+            "tool_name_collisions": list(runtime.tool_name_collisions),
+            "tools": [{"name": tool.raw_name, "prefixed_name": tool.prefixed_name,
+                       "description": tool.description} for tool in runtime.tools]}
+
+
 def call_changed(current: Any, *, ok: bool, code: str = "") -> bool:
     """Whether a call outcome changes ``latest_call`` (its answer state, or the kind of a failure)."""
     current = current if isinstance(current, dict) else {}
@@ -134,6 +167,59 @@ def latest_call(cfg: Any) -> dict | None:
     if isinstance(data, dict) and data.get("server_id") == cfg.id and data.get("identity") == identity(cfg):
         return data["latest_call"] if isinstance(data.get("latest_call"), dict) else None
     return None
+
+
+def recovery_facts(runtime: Any, *, sdk_available: bool, internal: bool = False) -> dict:
+    """One passive observation; only the internal notice includes the call's tool name."""
+    from ouroboros.mcp_oauth import applies
+
+    cfg = runtime.config
+    out = {"sign_in_supported": sdk_available and applies(cfg), "publication_error": runtime.publication_error}
+    if mark := latest_call(cfg):
+        fields = ("ok", "code", "at", "since", "method") if internal else ("ok", "code", "at", "since")
+        out["latest_call"] = {key: mark[key] for key in fields if key in mark}
+    return out
+
+
+def status_row(runtime: Any, *, sdk_available: bool) -> dict:
+    """An adopted server's Settings row, independent of any one refresh response."""
+    from ouroboros.mcp_oauth import status
+
+    cfg, envelope = runtime.config, runtime.catalog or {}
+    return {
+        "id": cfg.id,
+        "name": cfg.name,
+        "enabled": cfg.enabled,
+        "transport": cfg.transport,
+        "url": _redact_error_text(cfg.url, cfg),
+        "auth_header": cfg.auth_header,
+        "auth_configured": cfg.has_auth(),
+        "header_names": list(cfg.headers),
+        "allowed_tools": list(cfg.allowed_tools),
+        "cwd": cfg.cwd,
+        "env_from_settings": dict(cfg.env_from_settings),
+        "schemas_at_start": cfg.schemas_at_start,
+        "task_session": cfg.task_session,
+        "browser_policy": cfg.browser_policy,
+        "skill": cfg.skill, "skill_error": cfg.skill_error,
+        "instructions": _redact_error_text(envelope.get("instructions", ""), cfg),
+        "configuration_warnings": list(cfg.configuration_warnings),
+        "tool_count": len(runtime.tools),
+        "tools": [
+            {"name": tool.raw_name, "prefixed_name": tool.prefixed_name,
+             "description": _redact_error_text(tool.description, cfg),
+             **({"metadata": tool.metadata} if tool.metadata else {})} for tool in runtime.tools
+        ],
+        "tool_name_collisions": [dict(item) for item in runtime.tool_name_collisions],
+        "last_error": runtime.last_error,
+        "last_refreshed": runtime.last_refreshed,
+        "last_attempted": runtime.last_attempted,
+        "listed_at": runtime.last_refreshed or None,
+        "latest_attempt": envelope.get("latest_attempt"),
+        "complete": bool(envelope.get("complete")),
+        **recovery_facts(runtime, sdk_available=sdk_available),
+        **({"sign_in": sign_in} if (sign_in := status(cfg)) else {}),
+    }
 
 
 def note_call(cfg: Any, *, ok: bool, code: str = "", method: str = "") -> None:
@@ -327,6 +413,11 @@ def _leaves(exc: BaseException) -> list:
     return found
 
 
+def call_answered(exc: BaseException) -> bool:
+    """Only the observed tools/call reply counts, including when the SDK wraps the failure."""
+    return any(getattr(error, "mcp_server_answered", False) is True for error in _leaves(exc))
+
+
 def failure_mark(exc: BaseException) -> tuple[bool, str] | None:
     """What a failed call says of its server: ``(True, "")`` when its answer arrived first (``mcp_server_answered``:
     the caller still gets the error), None for a local refusal (pause, store, model wait, accounting, a task
@@ -342,9 +433,9 @@ def failure_mark(exc: BaseException) -> tuple[bool, str] | None:
     from ouroboros.store import StoreError
     from ouroboros.usage_accounting import UsageAccountingError
 
-    leaves = _leaves(exc)
-    if any(getattr(error, "mcp_server_answered", False) for error in leaves):
+    if call_answered(exc):
         return True, ""
+    leaves = _leaves(exc)
     local = (PhysicalDispatchInterrupted, TaskSessionUnavailable, ModelWaitInterrupted, OwnerPauseRefused, StoreError,
              UsageAccountingError)
     if any(isinstance(error, local) or not isinstance(error, Exception) for error in leaves):

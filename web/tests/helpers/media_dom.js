@@ -82,8 +82,10 @@ export class NodeStub {
     }
     remove() { this.parentNode?.removeChild(this); }
     contains(node) { return node === this || this.children.some((child) => child.contains(node)); }
-    matches(selector) { return selector.split(',').some((part) => part.trim().startsWith('.')
-        && this.classList.contains(part.trim().slice(1))); }
+    closest(selector) {
+        for (let node = this; node; node = node.parentNode) if (node.matches(selector)) return node;
+        return null;
+    }
     before(node) {
         if (!this.parentNode) return;
         const index = this.parentNode.children.indexOf(this);
@@ -116,19 +118,22 @@ export class NodeStub {
     querySelector(selector) {
         return this.querySelectorAll(selector)[0] || null;
     }
-    querySelectorAll(selector) {
-        const matches = (node) => {
-            if (selector.startsWith('.')) return node.classList.contains(selector.slice(1));
-            const data = selector.match(/^\[data-([a-z0-9-]+)(?:="([^"]*)")?\]$/i);
+    matches(selector) {
+        return selector.split(',').some((selectorPart) => {
+            const part = selectorPart.trim();
+            if (part.startsWith('.')) return this.classList.contains(part.slice(1));
+            const data = part.match(/^\[data-([a-z0-9-]+)(?:="([^"]*)")?\]$/i);
             if (data) {
                 const key = data[1].replace(/-([a-z])/g, (_all, char) => char.toUpperCase());
-                return Object.hasOwn(node.dataset, key) && (data[2] === undefined || node.dataset[key] === data[2]);
+                return Object.hasOwn(this.dataset, key) && (data[2] === undefined || this.dataset[key] === data[2]);
             }
-            return node.tagName === selector.toUpperCase();
-        };
+            return this.tagName === part.toUpperCase();
+        });
+    }
+    querySelectorAll(selector) {
         const found = [];
         const visit = (node) => node.children.forEach((child) => {
-            if (matches(child)) found.push(child);
+            if (child.matches(selector)) found.push(child);
             visit(child);
         });
         visit(this);
