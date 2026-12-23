@@ -1250,6 +1250,7 @@ def _finalize_cancel_intent_on_miss(
     "no salvageable output" notice: that attempt is finalized from the answer.
     """
     from ouroboros.cancel_intents import SCOPE_CASCADE, SETTLED_NOT_FOUND
+    from supervisor.queue_publication import saved_queue_blocks_absence
     from supervisor.queue_transitions import settled_status_of, single_stop_miss_queue_blocked
     from supervisor.task_lifecycle import (
         SETTLED_ALREADY,
@@ -1285,6 +1286,9 @@ def _finalize_cancel_intent_on_miss(
             return CANCEL_NOT_FOUND if cascade or settled else CANCEL_FAILED
         kept = (q.RUNNING.get(task_id) or {}).get("retained_for_boot")  # its author is dead, and the next start returns it
         if live_presence_row(existing) and not kept:
+            if saved_queue_blocks_absence():  # this start still owes its restore: a turn that comes back may stand there
+                _release_intent_claim(q, task_id, error="queue custody unresolved after Stop miss", intent=intent)
+                return CANCEL_FAILED
             # A live Presence turn runs on its own thread outside every supervisor
             # map: nothing here can capture it, and a cancelled write would only
             # strand a turn that keeps spending. The row stays its runner's and

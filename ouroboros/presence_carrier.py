@@ -589,9 +589,11 @@ _TERMINAL = frozenset({"completed", "failed", "cancelled"})
 # A park's hold reads the author's process scope (``tool_custody.task_scope_blockers``). Once a second: one identity
 # read of the members it knows, the whole-table census (on macOS one ``ps -E`` of every process) only once they ended.
 _HOLD_POLL_SEC = 1.0
-# A call that is over, with an outside effect nobody can confirm any more: its worker is dead, or it returned without
-# an answer. The first holds nothing (``_custody_blockers``), and at a returned author's reentry neither does.
-_CALL_OVER = frozenset({"owner_ended_effect_unknown", "returned_effect_unconfirmed"})
+# A call that is over, with an outside effect nobody here can confirm any more: its worker is dead, it returned without
+# an answer, or its merge request stands unanswered on GitHub. The first holds nothing (``_custody_blockers``), and at a
+# returned author's reentry none does: each stays recorded, and what it forbids (a second merge) stays forbidden.
+_CALL_OVER = frozenset({"owner_ended_effect_unknown", "returned_effect_unconfirmed",
+                        "merge_effect_unknown", "merge_unsettled", "merge_queued", "merge_answered"})
 _RUNS_RECHECK_SEC = 5.0
 # Queue facts a saved record keeps from the row it replaces: the attempt, the park/grant/recovery locators.
 _QUEUE_FACTS = ("_attempt", "_budget_pause", "_budget_pause_resume", "_working_recovery", "_owner_wait_resume",
@@ -1185,11 +1187,13 @@ def reenter(ctx: Any) -> _SavedCarrier | None:
     if not state.lease.reacquire(stop):
         ctx._presence_conversation_lost = stop.reason or "cancelled"
         return state
-    try:  # its own dead worker's calls, before the look: no wait then depends on the startup sweep
-        repair_ended_local_custody(state.root, [state.task_id], root_task_id=state.task_id)
-    except Exception:
-        log.warning("Presence %s: its dead worker's calls stay held for the startup sweep", state.task_id, exc_info=True)
-    while _custody_blockers(state.root, state.task_id, scope=True, over=_CALL_OVER) and not stop():
+    while True:
+        try:  # its own dead worker's calls, before each look: no wait then depends on the startup sweep
+            repair_ended_local_custody(state.root, [state.task_id], root_task_id=state.task_id)
+        except Exception:
+            log.warning("Presence %s: its dead worker's calls could not be settled yet", state.task_id, exc_info=True)
+        if not _custody_blockers(state.root, state.task_id, scope=True, over=_CALL_OVER) or stop():
+            break
         time.sleep(_HOLD_POLL_SEC)
     if stop.reason:
         ctx._presence_conversation_lost = stop.reason

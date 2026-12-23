@@ -289,6 +289,22 @@ def test_my_humans_stop_ends_a_turn_the_update_keeps_for_the_next_start(cut_turn
     assert turn.boot() == [] and turn.row["status"] == "cancelled" and turn.poll()[:2] == (200, "cancelled")
 
 
+def test_a_stop_pressed_before_the_next_start_restored_its_queue_is_not_forgotten(cut_turn, monkeypatch):
+    from ouroboros.cancel_intents import active_intent, request_cancel
+    from supervisor import queue_publication
+    from supervisor.task_lifecycle import cancel_task_custody
+
+    turn = cut_turn("half_the_work")
+    turn.stop()
+    turn.workers.RUNNING.clear()  # the next process serves already, and its restore is still owed
+    turn.workers.WORKERS.clear()
+    request_cancel(turn.root, turn.id, source="cli", requested_by="owner")
+    with monkeypatch.context() as owed:
+        owed.setattr(queue_publication, "saved_queue_blocks_absence", lambda: True)
+        cancel_task_custody(turn.id)
+    assert active_intent(turn.root, turn.id, strict=True) and turn.boot() == []
+
+
 def test_a_returned_turn_that_meets_a_spent_budget_ends_as_a_new_one_would(cut_turn, monkeypatch):
     """Nobody in its place could press Resume: held for one, it would read "pending" there for good."""
     from supervisor import state, worker_assignment
@@ -311,10 +327,11 @@ def test_a_call_that_is_over_holds_no_returned_turn_and_one_that_may_still_act_d
     from ouroboros.presence_carrier import _CALL_OVER
     from ouroboros.presence_continuation import _custody_blockers
 
-    reasons = ["owner_ended_effect_unknown", "returned_effect_unconfirmed", "local_completion_unknown", "local_call_live"]
+    reasons = ["owner_ended_effect_unknown", "returned_effect_unconfirmed", "merge_effect_unknown", "local_completion_unknown",
+               "local_call_live"]
     monkeypatch.setattr(tool_custody, "retained_tool_custody", lambda *_a, **_k: [{"reason": reason} for reason in reasons])
     held = lambda **over: [row["reason"] for row in _custody_blockers(tmp_path, "t", scope=True, **over)]  # noqa: E731
-    assert held(over=_CALL_OVER) == reasons[2:] and held() == reasons[1:]
+    assert held(over=_CALL_OVER) == reasons[3:] and held() == reasons[1:]
 
 
 def test_a_log_that_does_not_answer_leaves_a_gap_in_the_note_and_never_ends_the_turn(tmp_path, monkeypatch):
