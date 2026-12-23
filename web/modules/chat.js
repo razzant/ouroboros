@@ -2410,6 +2410,7 @@ export function createChatInstance({
                 || historyPager.read({ whole, ...RECEIPT, ...why, current, decision: 'latest_unknown' });
             if (fresh && isMain) catchUp.noteUnread(pending);
             await pending;
+            if (catchUp.owed && reading.arriving !== null) await catchUp.settled(current);
             return coverageCurrent();
         },
         isVisible: canRefreshRoom, isShown: () => canRefreshRoom() && !archive?.active,

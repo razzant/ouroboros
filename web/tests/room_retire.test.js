@@ -253,14 +253,12 @@ test('after a failed first connection only calls still waiting for proof ask for
         'running at the gap, answered since');
     assert.deepEqual(await asked(e => { e.draw('root', { stamp: {} }).finished = true; lists(e); }, running(2)), [], 'a page brought its ended card');
     // The same can happen before the open: with no socket the next census only replaces that work's row, or ends it. What an
-    // earlier one showed running still counts at an open that names the failure. Late work alone or a healthy open does not.
+    // earlier one showed running still counts at an open that names the failure. Its answer listed since, late work alone
+    // and a healthy open run through Main (chat_reconnect_history.test.js, "Main without focus: work listed …").
     const runs = { phase: 'working', tool_calls: 2 }, answered = { phase: 'finalizing', tool_calls: 2, late_work: { title: 'Answered' } };
     const before = (...rows) => ({ setup: e => rows.forEach(row => lists(e, row)) });
-    assert.deepEqual(await asked(() => {}, before(runs, answered)), once, 'running before the open, answered by it');
     assert.deepEqual(await asked(() => {}, before(runs, null)), once, 'running before the open, gone by it');
-    assert.deepEqual(await asked(() => {}, before(answered, answered)), [], 'late work alone before the open');
     assert.deepEqual(await asked(() => {}, before({ phase: 'queued', tool_calls: 0 }, null)), [], 'work that had not begun');
-    assert.deepEqual(await asked(() => {}, { ...before(runs, answered), failed: false }), [], 'a healthy first open');
     assert.deepEqual(await asked(e => { e.draw('root', { stamp: {} }).finished = true; }, before(runs, answered)), [],
         'a page brought the ended card of work seen before the open');
     // A card that had ended before the gap is not marked by it, but a wait its ending counts as an error may have settled.
@@ -341,6 +339,32 @@ test('after a failed first connection only calls still waiting for proof ask for
     lost.room.open({ previouslyConnected: true }, false);
     await lost.painted();
     assert.deepEqual(lost.reads, [[true, 'reconnect', 'Updating…']]);
+});
+
+// A page asked for after the gap that leaves rows out marks the card it drew without a journal by its own order, not the
+// gap's. That minimum takes the gap's one read only for work a census has listed as running, and until its journal is read.
+test('a cut page\'s own minimum asks for the gap\'s read only for work a census listed as running', () => {
+    const runs = { phase: 'working', tool_calls: 2 }, late = { ...runs, phase: 'finalizing', late_work: { title: 'Answered' } };
+    const claims = (row, { journal = false, after = () => {} } = {}) => {
+        const cards = new Map(), active = new Map(), card = { groupId: 'job', root: { dataset: {} } };
+        const gaps = roomToolGaps({ replayingGap: false, previouslyConnected: () => true }, cards, noteCardGap, write => write(),
+            owesToolProof, () => active);
+        gaps.open(true, () => {});
+        cards.set('job', card);
+        gaps.created(card, undefined, Infinity);
+        gaps.covered({ readOrder: Infinity, window: { truncated_by: ['progress_projection_failed'] } },
+            journal ? [{ task_id: 'job', tool_evidence: { coverage: {} } }] : [], false);
+        if (row) active.set('job', row);
+        gaps.listed();
+        after(card);
+        return [gaps.claim(), gaps.claim()];
+    };
+    assert.deepEqual(claims(runs), [true, false], 'listed as running: one read, once');
+    assert.deepEqual(claims(runs, { after: card => { card.finished = true; } }), [true, false], 'an ending since is no proof');
+    assert.deepEqual(claims(), [false, false], 'the page alone');
+    assert.deepEqual(claims(late), [false, false], 'late work alone');
+    assert.deepEqual(claims(runs, { journal: true }), [false, false], 'a page that brought its journal');
+    assert.deepEqual(claims(runs, { after: card => { card.root.dataset.portal = '1'; } }), [false, false], 'a portal says its census\'s count');
 });
 
 test('a room merely suspended (Main behind another place, a hidden window) keeps its reader and its playback', () => {

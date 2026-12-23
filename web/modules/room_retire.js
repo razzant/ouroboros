@@ -250,20 +250,24 @@ const UNSEEN_WORK_MAX = 200;
  * running before can still be there, among its own transcript rows. `read` comes from an open that sends no covering
  * read of its own (createRoomHistoryReturn). It asks for the episode's one quiet read, again for each later card or
  * census with something to prove, until `claim` takes it. `ran` keeps the id of all such work until then: with no socket
- * to say so, the next census can drop its row or list only late work, and a card drawn for it answers for itself. A
- * census before the page's first open is kept as well, for the one that names a failed setup; any other lets it go. */
+ * to say so, the next census can drop its row or list only late work, and a card drawn for it answers for itself unless
+ * its page was cut and left it a minimum (`waits`). A census before the page's first open is kept as well, for the one
+ * that names a failed setup; any other lets it go. */
 export function roomToolGaps(ws, cards, note, write, owes, active) {
     const ran = new Set();
     let order, proof = null;
     const drop = () => { proof = null; ran.clear(); };
+    // Listed work waits while it has no card here, or one whose count is still a minimum: a cut page asked for after the
+    // gap draws that card without its journal and marks it by its own order (`covered`), which is not this gap's.
+    const waits = (id) => { const card = cards.get(id); return !card || owes(card, card.toolsGap); };
     const look = () => {
         for (const [id, work] of active()) {
             if (ran.size > UNSEEN_WORK_MAX) break;
-            if (!cards.has(id) && !work.late_work
+            if (waits(id) && !work.late_work
                 && (work.tool_calls > 0 || ['working', 'budget_pausing'].includes(work.phase))) ran.add(id);
         }
     };
-    const unseen = () => ran.size > UNSEEN_WORK_MAX || [...ran].some(id => !cards.has(id));
+    const unseen = () => ran.size > UNSEEN_WORK_MAX || [...ran].some(waits);
     const owing = () => Boolean(proof) && ([...cards.values()].some(card => owes(card, order)) || unseen());
     const mark = (read = null) => {
         order = nextRevisionOrder();
@@ -275,10 +279,11 @@ export function roomToolGaps(ws, cards, note, write, owes, active) {
         });
     };
     return { mark, recovering: () => Boolean(order), owing,
-        // Taken as the read is sent, not when another is asked for: a ↓ the reader dropped proved nothing.
-        claim() {
+        // Taken as the read is sent, not when another is asked for: a ↓ the reader dropped proved nothing. An opening read
+        // sent after the gap (`sent`) spends it even with nothing to prove yet, as a cold room's first read does.
+        claim(sent = false) {
             const due = owing();
-            if (due) drop();
+            if (due || sent) drop();
             return due;
         },
         // An open that reads for itself (no `read`) takes the place of an attempt not yet spent, and one that missed
@@ -299,7 +304,7 @@ export function roomToolGaps(ws, cards, note, write, owes, active) {
         // The admitted newest page (`newest`) closes this delivery episode for future cards, not their journal proofs; no
         // other page does. One that left rows out closes nothing, and a card any page drew without its task's journal
         // (`rows`) counts a minimum until a later read or its end proves more. That debt is the card's own, not this
-        // episode's: it asks for no read.
+        // episode's: by itself it asks for no read, only once a census has listed its work as running (`waits`).
         covered(data, rows = [], newest = true) {
             if (!degradedWindow(data)) {
                 if (newest && data.readOrder > order) { order = undefined; drop(); }
@@ -432,6 +437,8 @@ export function createCatchUp(changed, bound = 300, pending = null, owner = null
             if (!degraded) confirmSends(data, rows);
             return !cut && !(degraded && after !== null);
         },
+        // An unread opening lands once, on what its receipt can vouch for: when its read ends with a recovery still out,
+        // it waits here for that recovery to end, answered or not (chat.js `readReceipt`). Other receipts do not wait.
         settled,
         owe,  // require newer bytes without treating a not-yet-started recovery as an attempt
         track,  // a quiet return or initial opening shares its read without creating a gap
@@ -488,6 +495,14 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, tool
     // A newest page already on its way may bring the proof first.
     const prove = (wanted) => toolGaps.owing() && Promise.resolve(inFlight() || whenIdle())
         .then(() => wanted() && claim() && check('reconnect', wanted));
+    // An opening read that failed before the open is asked again at it, after the gap: that is the episode's quiet read,
+    // owed like one, and its failure waits for Retry too. Compared around this one call, so a ↓ sent and dropped meanwhile
+    // is never taken for it.
+    const hydrate = () => {
+        const asked = catchUp.newestRequest, read = profile.awaitInitialHydration();
+        if (catchUp.newestRequest > asked && toolGaps.claim(true)) catchUp.owe(asked, true);
+        return read;
+    };
     // One look for a batch of cards or census rows, once the read under way ends and cards have their roles (portals too).
     let looking = false;
     const cover = async () => {
@@ -526,7 +541,7 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, tool
             const flight = start(wanted => {
                 if (deferredOpen === flight) deferredOpen = null;
                 // The proof belongs to this flight: a jump waiting for the opening waits for it too.
-                if (!recover) return profile.waitForHydrationWindow().then(() => wanted() && profile.awaitInitialHydration())
+                if (!recover) return profile.waitForHydrationWindow().then(() => wanted() && hydrate())
                     .then(() => prove(wanted));
                 if (reason === 'resume' && catchUp.newestAfter(before)) return inFlight() || whenIdle();
                 return check(reason, wanted);

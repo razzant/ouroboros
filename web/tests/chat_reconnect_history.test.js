@@ -3344,6 +3344,40 @@ for (const answer of ['failed', 'degraded']) test(`a ${answer} covering read aft
     assert.notEqual(label(), 'Retry loading latest messages');
 });
 
+// The opening read can fail over HTTP before the open too. The open asks it again, after the gap: that is the one read owed
+// to work a census listed as running. Failed once more, it waits for Retry, and what is heard since stays a minimum.
+for (const listed of ['before the open', 'once it was asked again']) test(`an opening read that failed before and at the first open waits for Retry (work listed ${listed})`, async t => {
+    const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true });
+    r.failNextHistory();
+    await until(() => r.reads.length === 1);
+    r.disconnect();
+    await quiet();
+    assert.equal(r.instance.hasPaintedHistory(), false);
+    const census = censusOf(r), job = { activity_id: 'job', tool_calls: 2 };
+    if (listed === 'before the open') census(job);
+    r.rows.push(evidenceRow(3, { task: 'job', prefix: 'j' }));
+    const again = r.hold('newest'); t.after(again);
+    r.failNextHistory();
+    r.firstConnect();
+    await until(() => r.reads.length === 2);
+    census(job);
+    again();
+    await quiet();
+    const asked = [['newest', 'open'], ['newest', 'open']];
+    assert.deepEqual(askedFor(r), asked);
+    const latest = r.instance.page.querySelector('.chat-scroll-bottom-btn');
+    assert.equal(latest.getAttribute('aria-label'), 'Retry loading latest messages');
+    taskLog(r, 'tool_call_started', 'job', 5, 'j3');
+    bothSay(r, /≥1 tool call\b/, 'job');
+    await quiet();
+    assert.deepEqual(askedFor(r), asked);
+    latest.click();
+    await until(() => r.reads.length === 3);
+    await quiet();
+    bothSay(r, /(?<!≥)3 tool calls\b/, 'job');
+    assert.notEqual(latest.getAttribute('aria-label'), 'Retry loading latest messages');
+});
+
 test('Main left during the covering read of a failed first handshake asks again on its return, still as a recovery', async t => {
     const r = makeReconnectRoom(t, { chatId: 1, firstOpen: true, timelineText: true, initialRows: [evidenceRow(2, { chat_id: 1 })] });
     await until(() => r.instance.hasPaintedHistory());
@@ -3670,6 +3704,47 @@ for (const from of ['older', 'around']) for (const cut of [true, false]) test(`a
     await until(() => r.reads.length > asked.length);
     await quiet();
     bothSay(r, /(?<!≥)2 tool calls\b/, 'next');
+    assert.deepEqual(askedFor(r), [...asked, ['newest', 'reconnect']]);
+});
+
+// A census can name that work as running before such a page is drawn, or after it. The page's own later minimum does not
+// settle the gap's read then: the card still waits for its journal, and the one covering read goes out.
+for (const from of ['older', 'around']) for (const listed of ['before', 'after']) test(`after a failed first handshake running work listed ${listed} a cut ${from} page draws its card gets the one covering read`, async t => {
+    const narration = { role: 'assistant', chat_id: 2, task_id: 'job', is_progress: true, narration: true,
+        text: 'Working on it', content: 'Working on it', ts: ts(2), history_id: 'progress:2',
+        history_position: { source: 'progress', offset: 2 } };
+    const limits = { complete: false, truncated_by: ['page', 'chat_projection_failed', 'progress_projection_failed'] };
+    let place, arounds = 0;
+    const placed = new Promise(resolve => { place = resolve; });
+    const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true, hasMore: true, initialRows: [{ role: 'assistant', chat_id: 2,
+        text: 'Later', content: 'Later', ts: ts(4), history_id: 'chat:4', history_position: { source: 'chat', offset: 4 } }],
+        around: () => { arounds += 1; return placed.then(() => ({ ok: true, status: 200, json: async () => ({ profile_scope: PREVIEW_SCOPE,
+            messages: [narration], progress: [], has_more: false, page_cursor: 'around:1', next_cursor: null, after_cursor: null,
+            window: limits, coverage: null, anchor: { state: 'found', history_id: narration.history_id } }) })); } });
+    await until(() => r.instance.hasPaintedHistory());
+    r.disconnect();
+    r.firstConnect();
+    await quiet();
+    r.rows.unshift(narration);
+    r.setWindow(limits);
+    const older = r.hold('older'); t.after(older);
+    if (from === 'older') r.messages.querySelector('.chat-load-older').querySelector('.chat-load-older-btn').click();
+    else void r.instance.revealSource('task:job');
+    await until(() => arounds + r.reads.length === 2);
+    r.setWindow(null);
+    r.rows.push(evidenceRow(6, { task: 'job', prefix: 'j' }));
+    const asked = [['newest', 'open'], ...(from === 'older' ? [['older', 'navigate']] : [])];
+    const census = () => censusOf(r)({ activity_id: 'job', tool_calls: 2 });
+    const land = async () => { older(); place(); await until(() => walkCard(r.messages, 'job')); };
+    if (listed === 'before') census(); else await land();
+    await quiet();
+    assert.deepEqual(askedFor(r), asked, listed === 'before' ? 'the page on its way goes first' : 'the cut page alone asks for nothing');
+    if (listed === 'before') await land(); else census();
+    await until(() => r.reads.length > asked.length);
+    await quiet();
+    bothSay(r, /(?<!≥)2 tool calls\b/, 'job');
+    census();
+    await quiet();
     assert.deepEqual(askedFor(r), [...asked, ['newest', 'reconnect']]);
 });
 
