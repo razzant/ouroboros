@@ -158,6 +158,19 @@ def _lines(page) -> list[str]:
     return [address for address, row in page.evaluate(_WORDS).items() if row["line"]]
 
 
+def _paper(page, address: str) -> str:
+    """The colour a shared page of this message is written on, as an engine reads it."""
+    return page.evaluate("""async (address) => {
+        const { answerPage } = await import('/static/modules/message_share_file.js');
+        const { html } = answerPage(document.querySelector(`#chat-messages > [data-row-address="${address}"] > .message`));
+        const probe = document.body.appendChild(document.createElement('i'));
+        probe.style.color = html.match(/--share-paper:\s*([^;}]+)/)[1];
+        const { color } = getComputedStyle(probe);
+        probe.remove();
+        return color;
+    }""", address)
+
+
 def _outside(page, address: str) -> None:
     """A plain press on the words of another message, in sight; the row pressed holds its place."""
     box = _at(page, address).locator(":scope > .message").bounding_box()
@@ -194,11 +207,13 @@ def test_what_a_work_said_before_is_a_line_and_opens_where_it_stands(room_ui, si
         assert first["height"] == 30 and first["name"]["left"] == second["name"]["left"] and first["text"]["left"] == second["text"]["left"], seen
     else:
         assert first["button"]["height"] >= 44 and first["text"]["top"] >= first["name"]["bottom"] - 1, "the words take a row of their own"
+    paper = _paper(page, A)
     _line(page, A).click()
     _settled(page)
     now = page.evaluate(_WORDS)
     _shot(page, room_ui["engine"], f"{size}-{theme}-2-open")
     assert now[A]["words"] and now[A]["expanded"] == "true" and now[A]["paper"] != "rgba(0, 0, 0, 0)", now[A]
+    assert paper == _paper(page, A) == now[A]["paper"], "a page shared from its line's menu wears the message's colour"
     assert abs(now[A]["top"] - first["top"]) <= 1, "it opens where its line stood"
     assert [address for address in LINES if now[address]["line"]] == LINES[1:]
     assert _at(page, A).locator(".chat-message-reply").is_visible() and _at(page, A).locator(".chat-live-project-name").is_visible()
@@ -252,13 +267,22 @@ def test_a_message_read_where_it_opened_is_read_in_its_project_too(room_ui):
     assert read.value.post_data_json["shared_read"] == [A]
 
 
-def test_a_long_message_shut_from_its_middle_leaves_its_line_in_view(room_ui):
+@pytest.mark.parametrize("way", ["escape", "escape as the feed glides", "a press on the empty feed"])
+def test_a_long_message_shut_from_its_middle_leaves_its_line_in_view(room_ui, way):
     page, _ = _open(room_ui, [NEWEST], viewport=DESK)
     _to(page, E)
     _line(page, E).click()
     _wheel(page, 900)
+    if way == "escape as the feed glides":
+        page.mouse.wheel(0, 60)
     assert _at(page, E).bounding_box()["y"] < 0
-    page.keyboard.press("Escape")
+    if way.startswith("escape"):
+        page.keyboard.press("Escape")
+    else:
+        feed = page.locator(FEED).bounding_box()
+        x, y = feed["x"] + 24, feed["y"] + feed["height"] / 2
+        assert page.evaluate("([x, y]) => document.elementFromPoint(x, y)?.id", [x, y]) == "chat-messages"
+        page.mouse.click(x, y)
     _settled(page)
     line, bar = _line(page, E).bounding_box(), page.locator("#page-chat .chat-page-header").bounding_box()
     assert _lines(page) == LINES and 0 <= line["y"] - (bar["y"] + bar["height"]) <= 40, (line, bar)
