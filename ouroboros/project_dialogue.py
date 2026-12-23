@@ -1200,14 +1200,14 @@ def _code_text(value: Any) -> str:
 
 
 def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, include_review_details: bool = True,
-                        undescribed: Optional[List[str]] = None) -> str:
+                        leftover_files: bool = True, undescribed: Optional[List[str]] = None) -> str:
     """Every simultaneous cause this record holds, as ONE terminated host clause.
 
-    Functional causes precede independent review caveats; neither replaces the other.
-    The compact phone view leaves pure provenance in details, never rewriting axes.
-    Unknown review obligations remain visible. ``undescribed`` is a details-bearing
-    surface's list (``_cause_phrase``); authored prose is never touched. Python twin
-    of ``taskReasonDetail`` and ``taskReasonCodes``.
+    Functional causes precede independent review caveats; neither replaces the other. A line read away from the
+    work's card leaves pure provenance and a known count of ``leftover_files`` to that card, never rewriting axes.
+    Unknown review obligations remain visible. ``undescribed`` is a details-bearing surface's list
+    (``_cause_phrase``); authored prose is never touched. Python twin of ``taskReasonDetail`` and
+    ``taskReasonCodes``.
     """
     from ouroboros.outcomes import (
         ACCEPTANCE_ACCEPTED, ACCEPTANCE_BYPASS_REASON_BY_RAIL, REASON_FINAL_MESSAGE, REASON_OWNER_REQUESTED_FINALIZATION, DETAIL_ONLY_WARNINGS,
@@ -1330,7 +1330,7 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
     count = remainder.get("count")
     remainder_clause = ("Uncommitted files in the saved candidate could not be checked" if remainder.get("state") == "unknown"
                         else f"{count} uncommitted file{'s' if count != 1 else ''} remain{'s' if count == 1 else ''} in the saved candidate"
-                        if remainder.get("state") == "known" and type(count) is int and count > 0 else "")
+                        if leftover_files and remainder.get("state") == "known" and type(count) is int and count > 0 else "")
     line = _join_cause_clauses([clause, first_attempt, *context, *warning_clauses,
                                 _cause_phrase(finish_cause(review_cause, review.get("author_finish_over")), undescribed),
                                 *(TASK_CAUSE_PHRASES[code] for code in FINISH_DELIVERY if code in warnings),
@@ -1503,10 +1503,10 @@ def project_completion_delivery_outcome(
         delivery = current_answer_delivery(drive_root, {**result, "task_id": tid}, source_delivery, receipts=receipts)
         clause = terminal_delivery_clause(delivery)
         source_clause = f"Source Project: {clause}" if clause else ""
-        verdict = _join_cause_clauses([_completion_verdict(result, task_done_event), source_clause])
-        # Web details retain undescribed codes; canonical text and Telegram retain the full verdict.
-        undescribed: List[str] = []
-        cause = _join_cause_clauses([_completion_verdict(result, task_done_event, undescribed=undescribed), source_clause])
+        said = lambda **view: _join_cause_clauses([_completion_verdict(result, task_done_event, **view), source_clause])
+        # Canonical text keeps the full verdict; a person's line leaves what asks nothing of them to the work's card.
+        undescribed, person = [], {"include_review_details": False, "leftover_files": False}
+        verdict, shown, cause = said(), said(**person), said(**person, undescribed=undescribed)  # details keep the codes
         detail = " ".join(part for part in (verdict, excerpt) if part)
         from ouroboros.terminal_time import terminal_time_fact
         from ouroboros.project_completion_facts import completion_facts
@@ -1525,8 +1525,8 @@ def project_completion_delivery_outcome(
                 "terminal_time": terminal_time_fact(result),
                 "completion_notice": {**completion_notice({**task_done_event, **result, "terminal_delivery": delivery}),
                                       "salvage": excerpt, "cause": cause, "undescribed": undescribed},
-                **({"completion_reason": verdict or OUTCOME_PHASE_HEADLINE[outcome_phase(result, task_done_event)]}
-                   if verdict or outcome_phase(result, task_done_event) != "done" else {}),
+                **({"completion_reason": shown or OUTCOME_PHASE_HEADLINE[outcome_phase(result, task_done_event)]}
+                   if shown or outcome_phase(result, task_done_event) != "done" else {}),
                 **mirrored_answer(result, outcome_phase(result, task_done_event)),
             },
         }

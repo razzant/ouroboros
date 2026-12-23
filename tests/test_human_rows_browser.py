@@ -146,7 +146,7 @@ def test_reworded_host_rows_live_and_after_reload(engine_ui, tmp_path, monkeypat
 
     # 1. Delegated custody: the owner's card row lists only what holds something. The delivery reads the task's
     # current custody (the pipeline's disclosure, handed over as custody_audit), not a stored copy.
-    custody = {"audit_status": "ok", "open_run_ids": [], "pending_invocation_ids": [],
+    custody = {"audit_status": "ok", "open_run_ids": ["run-7c1"], "pending_invocation_ids": [],
                "undisposed_patch_run_ids": [], "terminal_runs": [
                    {"run_id": "run-7c1", "state": "failed", "model": "leaf-model"}]}
     write_task_result(tmp_path, "t-custody", "completed", chat_id=1, result="Report done.",
@@ -189,7 +189,7 @@ def test_reworded_host_rows_live_and_after_reload(engine_ui, tmp_path, monkeypat
     sent = _push(mounted, frames)
 
     texts = {
-        "custody": "Confirmed delegated terminal receipts: run-7c1: failed on leaf-model.",
+        "custody": "Confirmed delegated terminal receipts: run-7c1: failed on leaf-model (accounting not settled).",
         "cancel": "Task t-cancel was stopped.",
         "restore": "Task t-restore was stopped. The server stopped while this task was still running.",
         "helper": "Task kid12345 not scheduled: worker pool unavailable.",

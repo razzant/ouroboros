@@ -1458,6 +1458,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 # Places, tool effects and the conversation lease (presence vision, 21.10).
 "ouroboros/conversation_lease.py" = "D20"
 "ouroboros/place_guard.py" = "D13"
+"ouroboros/place_words.py" = "D13"  # when my human's words for a place reach the author of a letter there
 "ouroboros/places.py" = "D20"
 "ouroboros/peer_letters.py" = "D20"
 "ouroboros/peer_link_store.py" = "D20"
