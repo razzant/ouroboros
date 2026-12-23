@@ -45,7 +45,8 @@ def _run_root() -> pathlib.Path:
 
 def run_folder(name: str) -> pathlib.Path:
     """``name`` directly beneath the run's root, one folder for all its processes, declared for its release."""
-    from ouroboros.test_environment import SHARED_BY_THE_RUN, declare_scratch
+    from ouroboros.preflight_lanes import SHARED_BY_THE_RUN
+    from ouroboros.test_environment import declare_scratch
 
     folder = _run_root() / name
     folder.mkdir(exist_ok=True)

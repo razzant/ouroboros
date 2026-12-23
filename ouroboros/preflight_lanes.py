@@ -14,6 +14,9 @@ from ouroboros import preflight_whose as whose
 from ouroboros.preflight_diagnosis import _containment_failed, _diagnosis
 
 
+SHARED_BY_THE_RUN = "shared test "  # opens the owner's line of what one session leaves for the next (tests/_worlds.py)
+
+
 def record_lane(evidence, lane, result, **facts) -> None:
     """One lane's observed exit/containment and its separate diagnostic errors."""
     evidence.setdefault("lanes", []).append({"lane": lane, **facts})
@@ -137,7 +140,7 @@ class Lanes:
     def _forget_built(self) -> str:
         """Remove what this run's sessions built for each other (``tests/_worlds.py``: copies of the source, installed
         bodies): laid out by the changed code, it would answer for a starting commit."""
-        from ouroboros.test_environment import SCRATCH_MARKER, SHARED_BY_THE_RUN, retention_markers
+        from ouroboros.test_environment import SCRATCH_MARKER, retention_markers
         from ouroboros.test_evidence import remove_scratch_tree
 
         try:

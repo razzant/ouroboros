@@ -11,7 +11,7 @@ import pathlib
 import pytest
 
 from ouroboros import body_candidate, preflight_receipts as receipts, preflight_runner as pr, preflight_whose as whose
-from ouroboros.test_environment import SHARED_BY_THE_RUN
+from ouroboros.preflight_lanes import SHARED_BY_THE_RUN
 from tests._preflight_gate import (  # noqa: F401 -- the gate's shared fixtures
     _ctx, _git, _receipt_files, _tiny_repo, _usable_node, gate_env, receipt_python,
 )

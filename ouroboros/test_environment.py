@@ -390,7 +390,6 @@ def without_launch_descriptors(env: dict) -> dict[str, str]:
 # retention is in place, so a surviving process never loses the directory it writes into.
 RETENTION_MARKER = "OUROBOROS_RETAINED.txt"
 SCRATCH_MARKER = "OUROBOROS_TEST_SCRATCH.txt"
-SHARED_BY_THE_RUN = "shared test "  # opens the owner's line of what one session leaves for the next (tests/_worlds.py)
 # Logical ownership is outside the workspace handed to a session or a top-level gate.
 SCRATCH_CONTAINER_MARKER = ".ouroboros-scratch"
 PREFLIGHT_OWNER_MARKER = ".ouroboros-preflight-owner.json"
