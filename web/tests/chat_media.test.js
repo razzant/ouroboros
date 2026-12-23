@@ -42,6 +42,34 @@ test('a sign-in place is a button to the skill in Extensions, never an address',
     }
 });
 
+test('an MCP server place is a button to that server\'s page in Extensions; its press posts nothing', async () => {
+    const fx = fixture({ formatMsgTime: () => ({ short: '15:18', full: '19 Oct 2026, 15:18' }) });
+    const [opened, fetched, priorFetch] = [[], [], globalThis.fetch];
+    globalThis.fetch = async (...args) => { fetched.push(args); throw new Error('no network here'); };
+    globalThis.window.dispatchEvent = (event) => { opened.push([event.type, event.detail]); return true; };
+    try {
+        const msg = { type: 'links', role: 'assistant', title: 'Notes stopped answering', actions: [
+            { label: 'Open the Notes server', place: 'mcp-server/notes' },
+            { label: 'Too long', place: `mcp-server/${'a'.repeat(25)}` },
+            { label: 'Upper case', place: 'mcp-server/Notes' },
+            { label: 'Nested', place: 'mcp-server/notes/extra' },
+        ] };
+        assert.match(linksMessageHtml(msg), /<a class="chat-link-button" href="#skills" data-mcp-server-place="notes">Open the Notes server<\/a>/);
+        assert.doesNotMatch(linksMessageHtml(msg), /Too long|Upper case|Nested/, 'only a canonical server ID of at most 24 characters');
+        const bubble = fx.controller.buildLinksMessage(msg);
+        const link = bubble.querySelector('[data-mcp-server-place]');
+        let prevented = false;
+        for (const listener of link.listeners.get('click')) await listener({ currentTarget: link, preventDefault: () => { prevented = true; } });
+        assert.equal(prevented, true, 'the address #skills is not followed');
+        assert.deepEqual(opened, [['ouro:open-skills', { path: 'tools/notes', opener: link }]], 'the server\'s page, with Back to the press');
+        assert.deepEqual(fetched, [], 'opening the page starts no sign-in and sends nothing');
+    } finally {
+        globalThis.fetch = priorFetch;
+        fx.controller.destroy();
+        fx.restore?.();
+    }
+});
+
 test('a framed question joins its Project to the voice and ends on its time alone', () => {
     const fx = fixture({ formatMsgTime: () => ({ short: '15:18', full: '19 Oct 2026, 15:18' }) });
     try {

@@ -538,7 +538,7 @@ def parse_servers(
             if errors is not None:
                 source = entry if isinstance(entry, dict) else {}
                 errors.append({"id": raw_server_id(source),
-                               "enabled": source.get("enabled", False), "tool_count": 0,
+                               "enabled": setting_flag(source.get("enabled")), "tool_count": 0,
                                "last_error": "; ".join(entry_errors), "code": "MCP_CONFIG_ERROR"})
             continue
         out.append(cfg)
@@ -547,7 +547,7 @@ def parse_servers(
                    f"{server_id!r}; none of them is used until their ids are made distinct.")
         log.warning("Invalid MCP server config: %s", message)
         if errors is not None:
-            errors.append({"id": server_id, "enabled": any(e.get("enabled", False) for e in entries),
+            errors.append({"id": server_id, "enabled": any(setting_flag(e.get("enabled")) for e in entries),
                            "configured_count": len(entries), "tool_count": 0, "last_error": message, "code": "MCP_ID_AMBIGUOUS"})
     return out
 
@@ -961,6 +961,7 @@ class MCPManager:
         self._configuration_errors: List[Dict[str, Any]] = []
         self._configured = False
         self._settings_fingerprint = ""
+        self._configuration_revision = 0
         self._settings_mtime_ns: Optional[int] = None
         self.discovery = Discovery(self)
         self._listing_locks: dict[str, threading.Lock] = {}
@@ -1003,6 +1004,7 @@ class MCPManager:
                 return False
             self._configured = True
             self._settings_fingerprint = fingerprint
+            self._configuration_revision += 1
             self._settings_mtime_ns = settings_mtime_ns
             self._enabled = bool(settings.get("MCP_ENABLED"))
             try:
@@ -1133,10 +1135,11 @@ class MCPManager:
                     and not rt.catalog["latest_attempt"].get("partial") and not rt.config.skill_error]
 
     def server_records(self) -> Dict[str, Any]:
-        """Whether MCP is on, every configured server's ``(config, adopted envelope)`` and the Settings rows that do
-        not parse (their typed ``code`` and words), for readers of their dated records."""
+        """The internal (config, envelope) pairs, notice facts by id, and invalid settings rows."""
         with self._lock:
             return {"enabled": self._enabled, "servers": [(rt.config, rt.catalog) for rt in self._servers.values()],
+                    "facts": {key: mcp_catalog.recovery_facts(rt, sdk_available=_MCP_SDK_AVAILABLE, internal=True)
+                              for key, rt in self._servers.items()},
                     "invalid": [dict(item) for item in self._configuration_errors]}
 
     def server_facts(self) -> Dict[str, Dict[str, Any]]:
@@ -1205,101 +1208,88 @@ class MCPManager:
     def status_payload(self) -> Dict[str, Any]:
         """Return a redacted status snapshot for ``/api/mcp/status``."""
         with self._lock:
-            servers: List[Dict[str, Any]] = [dict(item) for item in self._configuration_errors]
-            for runtime in self._servers.values():
-                cfg = runtime.config
-                servers.append(
-                    {
-                        "id": cfg.id,
-                        "name": cfg.name,
-                        "enabled": cfg.enabled,
-                        "transport": cfg.transport,
-                        "url": _redact_error_text(cfg.url, cfg),
-                        "auth_header": cfg.auth_header,
-                        "auth_configured": cfg.has_auth(),
-                        "header_names": list(cfg.headers),
-                        "allowed_tools": list(cfg.allowed_tools),
-                        "cwd": cfg.cwd,
-                        "env_from_settings": dict(cfg.env_from_settings),
-                        "schemas_at_start": cfg.schemas_at_start,
-                        "task_session": cfg.task_session,
-                        "browser_policy": cfg.browser_policy,
-                        "skill": cfg.skill, "skill_error": cfg.skill_error,
-                        "instructions": _redact_error_text((runtime.catalog or {}).get("instructions", ""), cfg),
-                        "configuration_warnings": list(cfg.configuration_warnings),
-                        "tool_count": len(runtime.tools),
-                        "tools": [
-                            {
-                                "name": tool.raw_name,
-                                "prefixed_name": tool.prefixed_name,
-                                "description": _redact_error_text(tool.description, cfg),
-                                **({"metadata": tool.metadata} if tool.metadata else {}),
-                            }
-                            for tool in runtime.tools
-                        ],
-                        "tool_name_collisions": [
-                            dict(item) for item in runtime.tool_name_collisions
-                        ],
-                        "last_error": runtime.last_error,
-                        "last_refreshed": runtime.last_refreshed,
-                        "last_attempted": runtime.last_attempted,
-                        "listed_at": runtime.last_refreshed or None,
-                        "latest_attempt": (runtime.catalog or {}).get("latest_attempt"),
-                        "complete": bool(runtime.catalog and runtime.catalog["complete"]),
-                        "publication_error": runtime.publication_error,
-                        **({"sign_in": sign_in} if (sign_in := mcp_oauth.status(cfg)) else {}),
-                    }
-                )
             return {
                 "enabled": self._enabled,
                 "sdk_available": _MCP_SDK_AVAILABLE,
                 "sdk_error": _MCP_SDK_IMPORT_ERROR or "",
                 "tool_timeout_sec": self._tool_timeout_sec,
-                "servers": servers,
+                "servers": [*({**item, "sign_in_supported": False} for item in self._configuration_errors),
+                            *(mcp_catalog.status_row(rt, sdk_available=_MCP_SDK_AVAILABLE) for rt in self._servers.values())],
             }
 
-    def refresh_server(self, server_id: str) -> Dict[str, Any]:
-        """Server-owned listing; serialize per id without a lock over network I/O."""
+    def refresh_server(self, server_id: str, *, expected_identity: str | None = None,
+                       expected_consent: str | None = None) -> Dict[str, Any]:
+        """Serialize one listing. Post-sign-in work carries its saved config and consent, both private."""
+        self.rebind(server_id=server_id)
         with self._lock:
+            cfg = self.server_config(server_id)
+            expected = (mcp_catalog.identity(cfg) if cfg else "") if expected_identity is None else expected_identity
             serial = self._listing_locks.setdefault(server_id, threading.Lock())
         with serial:
-            return self._refresh_server(server_id)
+            if cfg and cfg.skill:  # a grant/payload can be withdrawn while the listing lock is held elsewhere
+                self.rebind(server_id=server_id)
+            return self._refresh_server(server_id, expected, expected_consent)
 
-    def _refresh_server(self, server_id: str) -> Dict[str, Any]:
-        self.rebind(server_id=server_id)  # a skill-bound server lists only its current, ready payload
+    def _refresh_server(self, server_id: str, expected_identity: str, expected_consent: str | None) -> Dict[str, Any]:
+        unavailable = mcp_catalog.refresh_unavailable
+        stale = f"stale MCP refresh discarded for server {server_id!r}"
+        if expected_consent is not None:
+            self.discovery.adopt_saved(confirm=True)
         with self._lock:
-            if not self._enabled:
-                return {"ok": False, "error": "MCP client is disabled."}
             runtime = self._servers.get(server_id)
+            if expected_identity != (mcp_catalog.identity(runtime.config) if runtime else ""):
+                return unavailable(stale, code="MCP_REFRESH_STALE", not_started=True)
+            if not self._enabled:
+                return unavailable("MCP client is disabled.", code="MCP_DISABLED", not_started=True)
             if runtime is None:
                 for error in self._configuration_errors:
                     if error["id"] == server_id:
-                        return {"ok": False, "code": error["code"], "error": error["last_error"]}
-                return {"ok": False, "error": f"unknown server id: {server_id!r}"}
+                        return unavailable(error["last_error"], code=error["code"], not_started=True)
+                return unavailable(f"unknown server id: {server_id!r}", not_started=True)
             cfg, timeout = runtime.config, self._tool_timeout_sec
             if not cfg.enabled:
-                return {"ok": False, "error": f"MCP server {server_id!r} is disabled."}
+                return unavailable(f"MCP server {server_id!r} is disabled.", code="MCP_DISABLED", not_started=True)
             if cfg.skill_error:
-                return {"ok": False, "not_started": True, "code": "MCP_SKILL_UNAVAILABLE", "error": cfg.skill_error}
+                return unavailable(cfg.skill_error, code="MCP_SKILL_UNAVAILABLE", not_started=True)
+            consent = mcp_oauth.listing_snapshot(cfg)
+            if expected_consent is not None and (consent is None or consent[0] != expected_consent or consent[1]):
+                return unavailable(stale, code="MCP_REFRESH_STALE", not_started=True)
         from ouroboros.owner_pause import OwnerPauseRefused
 
-        items, complete, error, instructions, code = None, False, "", "", ""
+        items, complete, error, instructions, auth = None, False, "", "", None
         schema_omissions = []
         try:
-            raw = _run_async(lambda: self._async_list_tools(cfg, timeout), join_timeout=timeout + 3)
+            with mcp_oauth.listing_scope(cfg, consent):
+                raw = _run_async(lambda: self._async_list_tools(cfg, timeout), join_timeout=timeout + 3)
             raw, instructions = mcp_catalog.split_instructions(raw)
             raw, schema_omissions = filter_schema_literals(raw, lambda text: _redact_error_text(text, cfg))
             items, complete = mcp_catalog.sanitize_items(raw, lambda text: _redact_error_text(text, cfg))
         except OwnerPauseRefused as exc:
-            return {"ok": False, "not_started": True, "error": f"MCP listing NOT STARTED: {exc}"}
+            return unavailable(f"MCP listing NOT STARTED: {exc}", not_started=True)
+        except mcp_oauth.StaleRequest:
+            return unavailable(stale, code="MCP_REFRESH_STALE", not_started=False)
         except BaseException as exc:  # noqa: BLE001 - retain last-known tools on every failure
             error = _exception_text(exc, cfg)
-            code = exc.code if isinstance(exc, mcp_oauth.MCPAuthRequired) else ""
+            if isinstance(exc, mcp_oauth.MCPAuthRequired):
+                auth = exc
         at = datetime.now(timezone.utc).isoformat()
-        with self._lock:
+        if expected_consent is not None:
+            self.discovery.adopt_saved(confirm=True)
+        with mcp_oauth.consent_publication(cfg, consent) as locked, self._lock:
             target = self._servers.get(server_id)
-            if target is not runtime or mcp_catalog.identity(target.config) != mcp_catalog.identity(cfg):
-                return {"ok": False, "published": False, "error": f"stale MCP refresh discarded for server {server_id!r}"}
+            # A refusal can itself drop the token. Its observation under the grant lock, not its code,
+            # permits this attempt to be recorded under the resulting unsigned state.
+            observed = auth.observed_consent if auth is not None and auth.observed_consent is not None else consent
+            if (target is not runtime or mcp_catalog.identity(target.config) != expected_identity
+                    or (locked and mcp_oauth.listing_snapshot(cfg) != observed)):
+                return unavailable(stale, code="MCP_REFRESH_STALE", not_started=False, complete=complete,
+                                   partial=items is not None and not complete)
+            if not locked:
+                return unavailable("MCP catalog publication is unconfirmed while sign-in is busy.",
+                                   code="MCP_REFRESH_ERROR", not_started=False,
+                                   complete=complete, partial=items is not None and not complete)
+            previous = target.catalog or {}
+            retained = bool(previous.get("listed_at") and (items is None or (previous["complete"] and not complete)))
             envelope = mcp_catalog.attempt_envelope(cfg, target.catalog, at=at, error=error, items=items, complete=complete,
                                                    schema_omissions=schema_omissions,
                                                    instructions=_redact_error_text(instructions, cfg))
@@ -1307,21 +1297,16 @@ class MCPManager:
             try:
                 mcp_catalog.publish(cfg, envelope)
                 loaded = self._catalog_reader.load(cfg)
-                if loaded is None:
-                    raise OSError("published catalog could not be loaded")
+                if loaded != envelope:
+                    raise OSError("published catalog did not match this attempt")
                 envelope = loaded
                 target.publication_error = ""
             except Exception as exc:
                 target.publication_error = _exception_text(exc, cfg)
                 log.warning("MCP catalog publication failed for %s: %s", cfg.id, target.publication_error)
             self._adopt_catalog(target, envelope)
-            return {"ok": items is not None, "published": not bool(target.publication_error),
-                    "error": error, "publication_error": target.publication_error, **({"code": code} if code else {}),
-                    "server_id": cfg.id, "tool_count": len(target.tools),
-                    "configuration_warnings": list(cfg.configuration_warnings),
-                    "tool_name_collisions": list(target.tool_name_collisions),
-                    "tools": [{"name": tool.raw_name, "prefixed_name": tool.prefixed_name,
-                               "description": tool.description} for tool in target.tools]}
+            return mcp_catalog.refresh_result(target, retained_previous=retained, complete=complete,
+                                              auth=auth, signed_in=bool(observed and observed[0]))
 
     def server_config(self, server_id: str) -> Optional[MCPServerConfig]:
         with self._lock:
@@ -1340,8 +1325,9 @@ class MCPManager:
         """Schedule a listing on this manager's single background owner."""
         self.discovery.refresh(reason)
 
-    def test_server(self, raw_config: Dict[str, Any], *, settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Probe a candidate config without persisting it."""
+    def test_server(self, raw_config: Dict[str, Any], *, settings: Optional[Dict[str, Any]] = None,
+                    saved: bool = False) -> Dict[str, Any]:
+        """Probe without saving settings or publishing a catalog; ``saved`` selects the stored row, never a form."""
         errors: List[str] = []
         cfg = normalize_server_config(raw_config, settings=settings, errors=errors)
         if cfg is None:
@@ -1352,8 +1338,10 @@ class MCPManager:
             return {"ok": False, "code": "MCP_SKILL_UNAVAILABLE", "error": cfg.skill_error}
         timeout = self._tool_timeout_sec
         try:
-            with mcp_oauth.drafting():  # the draft never replaces a saved server's sign-in
+            with mcp_oauth.testing(saved=saved):
                 tools_raw = _run_async(lambda: self._async_list_tools(cfg, timeout), join_timeout=timeout + 3)
+        except mcp_oauth.StaleRequest as exc:
+            return {"ok": False, "code": exc.code, "error": str(exc)}
         except BaseException as exc:  # noqa: BLE001
             return {"ok": False, "error": _exception_text(exc, cfg)}
         tools_raw, instructions = mcp_catalog.split_instructions(tools_raw)
@@ -1446,10 +1434,11 @@ class MCPManager:
         from ouroboros.tool_custody import external_handoff
         confirmed = external_handoff("mcp_transport")
 
-        def unsent(exc: Any) -> bool:  # no call, with either no transport entry or joined cleanup
+        def unsent(exc: Any) -> bool:  # no transport entry or joined cleanup; an answer disqualifies either
             active = _TOOL_OPERATION.get()
-            return getattr(exc, "mcp_unsent_joined", False) is True or bool(
+            return (getattr(exc, "mcp_unsent_joined", False) is True or bool(
                 isinstance(exc, OwnerPauseRefused) and active and active[2].get("not_started") is True)
+            ) and not mcp_catalog.call_answered(exc)
 
         def exited(value: Any, error: Optional[BaseException]) -> None:
             # This invocation's local call is over, whatever its outcome. Only a final response
@@ -1470,33 +1459,55 @@ class MCPManager:
                                     join_timeout=timeout + 3, exited=exited)
             if not isinstance(result, ToolResult):
                 raise TypeError("MCP transport returned a non-ToolResult outcome")
-        # Two classes before Python 3.11. A runner the join outlived keeps its own outcome.
-        except (asyncio.TimeoutError, TimeoutError) as exc:
-            # A task session can prove no send before it can prove transport exit. An answer
-            # contradicts either no-send fact; do not certify zero effect in either case.
-            answered = getattr(exc, "mcp_server_answered", False) is True
-            closing = getattr(exc, "mcp_unsent_closing", False) is True and not answered
-            not_sent = unsent(exc) and not closing and not answered
-            text = (
-                f"⚠️ MCP_TOOL_TIMEOUT: server {cfg.id!r} did not respond in {timeout}s. "
-                + ("The tool call was not submitted; its session and transport have closed."
-                   if not_sent else "The tool call was not submitted; its session is closing and its server's "
-                   "exit is not confirmed yet." if closing
-                   else "The remote outcome is unknown: side effects may already have happened, "
-                   "and remote cancellation is not confirmed. Use the server-specific status/read "
-                   "tool, if available, to reconcile the operation before retrying.")
-            ) + server_stderr_note(exc)
-            mcp_catalog.note_failed_call(cfg, exc, method=tool.raw_name)  # no answer, sent or not
-            return ToolResult(status="timeout", code="MCP_TIMEOUT", text=text,
-                              meta={"mcp_call_not_sent": not_sent or closing,
-                                    "operation_outcome": "completed_no_effect" if not_sent else "unknown"})
-        except mcp_oauth.MCPAuthRequired as exc:  # the server ran nothing: no grant, refused refresh or token
-            mcp_catalog.note_failed_call(cfg, exc, method=tool.raw_name)
-            return ToolResult(status="unavailable", code="MCP_AUTH_REQUIRED", text=f"⚠️ {exc}",
-                              meta={"dynamic_provider": True, "mcp_call_not_sent": True, "sign_in_reason": exc.reason})
         except BaseException as exc:  # noqa: BLE001 - any failure is reported
             if isinstance(exc, PhysicalDispatchInterrupted):
                 raise  # caller control is not a provider error; exited() already settled proven no-send custody
+            timed_out = isinstance(exc, (asyncio.TimeoutError, TimeoutError))  # distinct before Python 3.11
+            if mcp_catalog.call_answered(exc):
+                mcp_catalog.note_call(cfg, ok=True, method=tool.raw_name)
+                marker = "MCP_TOOL_TIMEOUT" if timed_out else "MCP_TOOL_ERROR"
+                detail = _model_facing_result(cfg, tool.raw_name, f"⚠️ {marker}: " + _exception_text(exc, cfg, after_mcp_answer=True))
+                note = ("The MCP server answered the tool call, but the client could not finish handling its response. "
+                        f"Reconcile the original operation before repeating it. Settings: send_links place mcp-server/{cfg.id}.")
+                return ToolResult(status="timeout" if timed_out else "error", code="MCP_TIMEOUT" if timed_out else "MCP_ERROR",
+                                  text=f"{detail}\n\n{note}", producer_text=detail, host_annotations=(note,),
+                                  meta={"dynamic_provider": True, "mcp_server_answered": True,
+                                        "mcp_call_not_sent": False, "operation_outcome": "unknown"})
+            if timed_out:
+                # A task session can prove no send before it can prove transport exit.
+                closing = getattr(exc, "mcp_unsent_closing", False) is True
+                not_sent = unsent(exc) and not closing
+                text = (
+                    f"⚠️ MCP_TOOL_TIMEOUT: server {cfg.id!r} did not respond in {timeout}s. "
+                    + ("The tool call was not submitted; its session and transport have closed."
+                       if not_sent else "The tool call was not submitted; its session is closing and its server's "
+                       "exit is not confirmed yet." if closing
+                       else "The remote outcome is unknown: side effects may already have happened, "
+                       "and remote cancellation is not confirmed. Use the server-specific status/read "
+                       "tool, if available, to reconcile the operation before retrying.")
+                ) + server_stderr_note(exc)
+                mcp_catalog.note_failed_call(cfg, exc, method=tool.raw_name)
+                return ToolResult(status="timeout", code="MCP_TIMEOUT", text=text,
+                                  meta={"mcp_call_not_sent": not_sent or closing,
+                                        "operation_outcome": "completed_no_effect" if not_sent else "unknown"})
+            if isinstance(exc, mcp_oauth.MCPAuthRequired):  # no tools/call reply; the sign-in challenge ran nothing there
+                observed = exc.observed_consent
+                meta = {"dynamic_provider": True, "mcp_call_not_sent": True}
+                with mcp_oauth.consent_publication(cfg, observed) as locked, self._lock:
+                    current = self.server_config(cfg.id)
+                    if (current is None or mcp_catalog.identity(current) != mcp_catalog.identity(cfg)
+                            or (locked and observed is not None and mcp_oauth.listing_snapshot(cfg) != observed)):
+                        return ToolResult(status="unavailable", code="MCP_UNAVAILABLE",
+                                          text=str(mcp_oauth.StaleRequest()), meta=meta)
+                    if not locked:
+                        return ToolResult(status="unavailable", code="MCP_UNAVAILABLE",
+                                          text="The current MCP sign-in could not be confirmed.", meta=meta)
+                    mcp_catalog.note_failed_call(cfg, exc, method=tool.raw_name)
+                return ToolResult(status="unavailable", code="MCP_AUTH_REQUIRED", text=f"⚠️ {exc}",
+                                  meta={**meta, "sign_in_reason": exc.reason})
+            if isinstance(exc, mcp_oauth.StaleRequest):
+                return ToolResult(status="unavailable", code="MCP_UNAVAILABLE", text=str(exc),
+                                  meta={"dynamic_provider": True, "mcp_call_not_sent": unsent(exc)})
             not_sent = unsent(exc)
             if not_sent and isinstance(exc, (OwnerPauseRefused, StoreError)):
                 from ouroboros.tools.tool_result import launch_refusal_result
@@ -1562,24 +1573,14 @@ def reconfigure_from_settings(settings: Dict[str, Any]) -> None:
 
 def ensure_configured_from_settings(*, event_queue: Any = None) -> None:
     """Adopt catalogs on reads; server settings-mtime changes also run configuration_changed."""
-    from ouroboros.config import SETTINGS_PATH, load_settings
-
     manager = get_manager()
     manager.rebind(event_queue=event_queue)
-    try:
-        mtime_ns = SETTINGS_PATH.stat().st_mtime_ns
-    except OSError:
-        mtime_ns = None
-    if not manager.is_configured() or manager.settings_mtime_ns() != mtime_ns or mtime_ns is None:
-        settings = load_settings()
-        manager.reconfigure(settings, settings_mtime_ns=mtime_ns)
-        if manager.is_lister and manager._listing_fingerprint != manager._settings_fingerprint:
-            manager.configuration_changed(settings, reason="settings-file")
+    manager.discovery.adopt_saved(discover="settings-file")
 
 
-def configuration_changed(settings: dict, *, reason: str = "settings") -> None:
+def configuration_changed(*, reason: str = "settings") -> None:
     """Called only by server-owned boot and Settings-save handlers."""
-    get_manager().configuration_changed(settings, reason=reason)
+    get_manager().discovery.adopt_saved(configuration_event=reason)
 
 
 def refresh_all_background(*, reason: str = "settings") -> None:

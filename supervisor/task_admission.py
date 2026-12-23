@@ -1326,7 +1326,7 @@ def enqueue_subagent_with_scheduled_result(
     without a put is recoverable (``workspace_preparation._never_put``).
     ``durable_child_count`` reads the parent's direct-child count on the lane
     (contention propagates to the gate); ``recheck_child_admission(count)``
-    compares it with memory under Q. Admission steps are FIFO on one lane, so no
+    compares it with memory under Q. Admission steps run one at a time, so no
     sibling's receipt lands between that read and this append. A refusal after
     the receipt settles it typed through the same never-admitted owner (the
     caller's rejection). An uncertain receipt is inspected by re-reading under

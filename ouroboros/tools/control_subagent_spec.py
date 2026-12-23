@@ -115,7 +115,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
                     'subagents. input_sources=declared is independent.'
                 )),
         },
-        "workspace_root": {"type": "string", "description": "Parent-readable existing start folder (default parent's), including Git subdirectories for native readers. self_worktree copies a Git worktree root. external_workspace accepts either root or both equal. For genesis, omit workspace_root. No access grant."},
+        "workspace_root": {"type": "string", "description": "Parent-readable existing start folder (default parent's), including Git subdirectories for native readers. self_worktree copies a Git worktree root. external_workspace accepts either root or both equal. No access grant."},
         "write_surface": {
             "type": "string",
             # No empty-string member: Google Gemini's function-calling validator
@@ -131,11 +131,11 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "write_root": {"type": "string", "description": "external_workspace project directory, with or without Git; never runtime data, including installed skills. Omit for a new cooperative shared Git tree. Ignored for self_worktree (source: workspace_root), read_only and genesis (own empty root)."},
         "directory_strategy": {
             "type": "string", "enum": ["direct", "copy"],
-            "description": "Acting Agent sessions on ordinary folders: direct (default) edits the source; copy stages scope_paths and returns changes for apply. Omit both for read-only, Ask or Plan (direct without scope equals omission). Native/API children use shared files.",
+            "description": "Acting Agent sessions on ordinary folders: direct (default) edits the source; copy stages scope_paths and returns changes for apply. Omit both for read-only, Ask or Plan (direct without scope equals omission).",
         },
         "workspace": {
             "type": "string", "enum": ["copy", "in_place"],
-            "description": "Acting Agent sessions on Git: copy (default) returns a private diff; in_place writes in the child's own root with no capture. Undo through Git; writers can mix edits. Omit for Ask or Plan.",
+            "description": "Acting Agent sessions on Git: copy (default) returns a private diff, rejectable as a whole; in_place writes in the child's own root (under self_worktree already its private copy) with no capture. Undo through Git; writers can mix edits. Omit for Ask or Plan.",
         },
         "scope_paths": {
             "type": "array", "items": {"type": "string"},
