@@ -201,7 +201,7 @@ def _rendered_changes(kind, form, source):
     (``source_change_lines``); a directly cited draft's later acceptance names its decision where captured."""
     if form in ("lead", "opening"):  # beside a first sentence my acceptances are one count, never printed each
         source = without_acceptances(source)[0]
-    if kind == "story_record" and form != "address" or kind == "room_record" and form == "whole" and "stamp" in source:
+    if form != "address" and (kind == "story_record" or kind == "room_record" and "stamp" in source):
         changes = [_change(fix["kind"], fix.get("id"), fix["target"]) for fix in source.get("fixes") or ()]
         if source.get("kind") != "telling":  # a telling's held records stand beside it as an account's sources do
             return changes
@@ -458,7 +458,9 @@ def _count_forms(snapshot, level):
             add("emergency", "sealed owner addresses", 1, 1)
     for entry in [*room.get("legacy", ()), *room.get("under_parts", ())]:
         if entry["id"] in gone.get("F4", ()):
-            add("retold" if entry.get("standing") else "emergency", "room records", 1, 1)
+            form = mv.room_record_form(entry, gone["F4"])
+            add("retold" if entry.get("standing") or form == "lead" else "emergency", "room records", 1 if form == "address" else
+                _kept(snapshot, ("label lines", "F4", id(entry)), lambda: len(mv._page_label(entry).splitlines())), 1)
     for step, entries, aggregate_step, label in (
             ("F5", [e for e in snapshot.story if not e.get("told_by")], "F5a", "story"),
             ("F8", room.get("notes", ()), "F8a", "notes")):

@@ -1119,6 +1119,12 @@ def _retold(item: Mapping[str, Any], short: bool = False) -> str:
     return "\n".join([f"{head}\n{_indented(item['text'])}", *(_page_lines(item)[3:] if "stamp" in item else ())])
 
 
+def room_record_form(item: Mapping[str, Any], retold: Any) -> str:
+    """The form a record of this room's page takes under F4 (``retold``), as ``_retold`` draws it."""
+    return ("address" if item.get("standing") else
+            story_record_form(item, () if tellings.keeps_lead(item) else retold, retold))
+
+
 def _repeat_tag(item: Mapping[str, Any]) -> str:
     n = int(item.get("occurrences") or 1)
     if n <= 1:
@@ -1401,8 +1407,8 @@ def _room_runs(room: Mapping[str, Any], gone: Mapping[str, Any], put: Callable[.
         put(("under",), lambda: ["", "### Pages under my parts" if all(i["part"] for i in room["under_parts"])
                                  else "### Pages of this room"])
         for n, item in enumerate(room["under_parts"]):
-            short = item["id"] in retold or item.get("standing", False)
-            put(("under", n, short), lambda: [_retold(item, short)], "room_record", [item], "address" if short else "whole")
+            form = room_record_form(item, retold)
+            put(("under", n, form), lambda: [_retold(item, form != "whole")], "room_record", [item], form)
     if room.get("told"):
         put(("told",), lambda: ["", tellings.told_heading(room["told"])])
         for n, item in enumerate(room["told"]):

@@ -39,7 +39,8 @@ def _catalogue(snapshot):
     kinds = {ident: kind for data in conversations.source_index(snapshot).values() for ident, kind in data["kinds"].items()}
     return dict(room=room, words=words, own=own, tasks=tasks, records=records, progress=progress,
                 finals=finals, parents=parents, kinds=kinds, answered=answered,
-                standing={r["id"] for r in room.get("under_parts", ()) if r.get("standing")})
+                standing={r["id"] for r in room.get("under_parts", ()) if r.get("standing")
+                          or mv.tellings.keeps_lead(r) and "lead_rule" in r})
 
 
 def stage_of(snapshot, step, ident):

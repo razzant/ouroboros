@@ -489,6 +489,42 @@ def test_a_storyless_view_addresses_its_rooms_one_conversation_telling_and_keeps
     assert "Across two conversations." in short and "word 4" in short and WIDE_REST.strip() not in short
 
 
+def test_a_storyless_room_page_says_of_a_first_sentence_what_it_says_of_one_in_my_story(tmp_path):
+    """Under pressure a nanny's room page keeps the first sentence of the room's telling across conversations with what
+    changed under it: the map of what is printed, the count of reduced forms and its stage name that form, never an
+    address of one line without its changes."""
+    import dataclasses
+
+    from ouroboros import memory_floor as mf, memory_form_facts as facts
+    from tests.test_memory_reading_follows_delivery import read
+    from tests.test_memory_view_day0 import _role
+
+    page, inside, wide = two_scopes(tmp_path)
+    store, ctx = ChronicleStore(tmp_path), ctx_for(tmp_path, "over0001")
+    for n, ident in enumerate((page, wide)):
+        read(ctx, call_id=f"n{n}", node_id=ident)
+    outer = tell(ctx, text="All of it settled. " + WIDE_REST * 6, over=[wide, page])["node_id"]
+    fix = store.correct(page, "That was wrong.", shared.MIND)
+    assert fix.ok
+    snapshot, _story, _room = story_of(tmp_path, {"id": "nan9", "type": "task", "chat_id": 1}, **_role("nanny"))
+    marked = dataclasses.replace(snapshot, room={**snapshot.room, "under_parts": [
+        {**item, "lead_rule": 1} if item["id"] == outer else item for item in snapshot.room["under_parts"]]})
+    for view, form, kind, stage in ((snapshot, "opening", "emergency", "room_emergency"), (marked, "lead", "retold", "story_ordinary")):
+        table = mf._elements(view)
+        level = table.level({("F4", outer)})
+        assert table.stages["F4", outer] == stage and "  That was wrong." in mv.render_room(view, level)
+        drawn, = [part for part in facts.memory_composition(view, level)["blocks"]["room"]["parts"]
+                  if part["kind"] == "room_record" and part["sources"][0]["id"] == outer]
+        assert drawn["form"] == form and [change["id"] for change in drawn["changes"]] == [fix.record["id"]]
+        entry = next(item for item in view.room["under_parts"] if item["id"] == outer)
+        assert facts.form_counts(view, level)[kind] == {"room records": {"lines": len(mv._page_label(entry).split("\n")), "sources": 1}}
+    level = mf._elements(snapshot).level({("F4", inside)})  # the other direction: a page's address stays one line without them
+    drawn, = [part for part in facts.memory_composition(snapshot, level)["blocks"]["room"]["parts"]
+              if part["kind"] == "room_record" and part["sources"][0]["id"] == inside]
+    assert drawn["form"] == "address" and "changes" not in drawn
+    assert facts.form_counts(snapshot, level)["emergency"] == {"room records": {"lines": 1, "sources": 1}}
+
+
 def test_a_helpers_telling_i_accepted_keeps_its_drafter_and_a_bad_ending_beside_its_first_sentence(tmp_path):
     """Whole, it says a helper drafted it and how that work ended. A first sentence that reads well must not stand
     without them; an ending that is a plain success, and a telling I wrote, add nothing to theirs."""
