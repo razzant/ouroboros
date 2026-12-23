@@ -110,15 +110,15 @@ GIST_RULE = (
 # the parent for the whole requested window on ids that exist nowhere.
 
 
-# A cite: my human's exact words, copied from a message of theirs that reached this run. The host verifies only
-# provenance (their confirmed account, not forwarded, the bytes inside that message); whether the words ask for
-# this work is the citing mind's reading, shown on the card. Cited work is my human's (their allowance, not stopped
-# by the consciousness switch); uncited work from a wake is my own.
+# A cite: my human's exact words, the label they pressed, or the address of any message or press of theirs. The host
+# verifies only provenance (``owner_citation``); whether it asks for this work is the citing mind's reading, shown on
+# the card. Cited work is my human's (their allowance, not stopped by the consciousness switch); uncited work from a
+# wake is my own.
 _OWNER_WORDS_PARAM = (
-    "Optional. Copy your human's words verbatim from one message that reached this run, or the complete label they "
-    "pressed without adding words. The host verifies the words or press and records which one you cited. A place "
-    "message must come directly from their confirmed account. A verified choice starts their work. A missing cite "
-    "leaves work from a place turn or wake your own. In Main the work is already your human's.")
+    "Optional: your human's order for this work. Their words verbatim from one message that reached this run, the complete "
+    "label they pressed, or the row address of either, from any room. The host verifies they are theirs (in a place: a "
+    "confirmed account). A verified order starts their work; a mere permission goes in call_tool's owner_evidence. "
+    "Uncited, a place turn's or a wake's work is your own; in Main it is your human's.")
 _START_TASK_DESCRIPTION = (
     (
         'Start separate independent work with its own task id, card, short title and objective. This '
@@ -371,14 +371,14 @@ def _switch_model_entry() -> ToolEntry:
     return ToolEntry("switch_model", {
         "name": "switch_model",
         "description": (
-            "Switch model or effort next round. No args lists models. After host fallback, "
-            "primary='return'|'wait' returns to this turn's primary route. "
-            "Models beyond Main/Light need cited human words or pressed choice (owner_words, scope)."
+            "Switch model or effort next round. No args lists models. "
+            "Models beyond Main/Light need your human's word (owner_words, scope) or, in Cyber Pro, primary='set': "
+            "this work's own by your decision, named on its card."
         ),
         "parameters": {"type": "object", "properties": {
             "model": {"type": "string", "description": "Exact model route. Cited work/Main choices need it; cited room/new accepts '' or 'main' to follow Main. Uncited empty work switch keeps acting route."},
-            "model_as_typed": {"type": "boolean", "default": False, "description": "With owner_words, use exact typed id despite catalog suggestions; stays unverified and grants no extra model authority."},
-            "owner_words": {"type": "string", "description": "Human's verbatim words or complete pressed label; host verifies the cited source."},
+            "model_as_typed": {"type": "boolean", "default": False, "description": "Use the exact typed id despite catalog suggestions; stays unverified and grants no model authority."},
+            "owner_words": {"type": "string", "description": "Human's verbatim words, complete pressed label or the row address of either; host verifies."},
             "scope": {"type": "string", "enum": ["work", "room", "new", "main"], "default": "work",
                       "description": "With owner_words: work sets this work's primary; room saves its room's model; new saves new Main/room default; main changes Main role. Without a cite, work keeps Main/Light switching; in Cyber Pro use the settings writer for your own room/Main changes."},
             "project_id": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}],
@@ -387,12 +387,12 @@ def _switch_model_entry() -> ToolEntry:
                             "description": "Batch scope room filter (with project_id='*' or list): match concrete pinned model or route/connection prefix (openrouter@name, claudexor::codex, local); Main-following rooms stay untouched."},
             "effort": {"type": "string", "enum": list(EFFORT_SCALE),
                        "description": "Next-round effort inside human's range. Main keeps its level outside Cyber Pro (delegate deeper thinking via schedule_subagent(effort=…)); child/evolution/wake moves in range; pinned/model-named focus keeps its level. Empty keeps current."},
-            "primary": {"type": "string", "enum": ["return", "wait"],
+            "primary": {"type": "string", "enum": ["return", "wait", "set"],
                         "description": (
-                            "Return to this turn's primary route (model, role, account policy; Auto stays Auto; owner wait choice); "
-                            "effort stays; omit to keep current. 'return': retry configured routes if primary refuses. "
-                            "'wait': wait where allowed instead of paid fallbacks (after content-filter stop, ends interrupted, without them). "
-                            "Next real send tests it; no timer/probe. Not with model."
+                            "After host fallback, 'return'|'wait': back to this turn's primary route (model, role, account policy, "
+                            "owner wait choice); effort stays; no model. If it refuses, 'return' retries configured routes, 'wait' waits "
+                            "where allowed instead of paid fallbacks (after content-filter stop, ends interrupted). Next real send tests it. "
+                            "'set' with model, Cyber Pro: lasting, never over your human's own choice."
                         )},
             "route_options": {"type": "object", "description": "OpenRouter routing object (only/ignore/order/sort/quantizations/max_price/preferred_*/allow_fallbacks/zdr/data_collection); {} clears caller's layer. Inspect via inspect_route."},
             "route_scope": {"type": "string", "enum": ["work", "standing"], "default": "work",

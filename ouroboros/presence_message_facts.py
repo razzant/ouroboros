@@ -285,6 +285,36 @@ def staged_attachment_facts(authority: Mapping[str, Any]) -> dict[str, Any]:
     return {"items": rows} if rows else {}
 
 
+DELETED = "message_deleted"
+REWRITES = frozenset({DELETED, "message_changed", "edited_message", "edited_channel_post"})
+
+
+def rewrites(message: Any) -> bool:
+    """Whether an event without words still says that a message's own words changed or are gone, by the connector's typed
+    facts: Slack's ``subtype``, the ``event_kind`` of Telegram and of any connector that reports deletions, an
+    ``edited_at``. Every other event without words (assigned, closed, reacted to) leaves them."""
+    facts = _mapping(message)
+    return bool(facts.get("edited_at")) or not REWRITES.isdisjoint(str(facts.get(key) or "") for key in ("subtype", "event_kind"))
+
+
+def deletes(message: Any) -> bool:
+    """Whether the event takes the message back, also when it repeats the words it took away."""
+    return DELETED in (_mapping(message).get("subtype"), _mapping(message).get("event_kind"))
+
+
+def sent_by_program(row: Any) -> bool:
+    """Whether the connector names a program as this place row's author: a bot, or a channel's automatic forward."""
+    transport = _mapping(_mapping(row).get("transport"))
+    return bool(_mapping(transport.get("message")).get("is_automatic_forward") or _mapping(transport.get("actor")).get("is_bot"))
+
+
+def posted_via_app(row: Any) -> bool:
+    """Whether an app posted this place row's message for its account. That names the client, never who wrote it: a person
+    may have written through it, or a program did. A turn still hears such a post as its account's words (CREATING_SKILLS)."""
+    message = _mapping(_mapping(_mapping(row).get("transport")).get("message"))
+    return bool(_mapping(message.get("provider_facts")).get("posted_via_app"))
+
+
 def _message_facts(message: Mapping[str, Any]) -> dict[str, Any]:
     """The same one-message projection for the waking event and a selected captured message."""
     facts = {key: message[key] for key in ("message_id", "sent_at", "sent_at_epoch", "event_type", "event_kind", "revision",
