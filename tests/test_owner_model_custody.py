@@ -1404,7 +1404,7 @@ def test_in_cyber_pro_a_running_work_takes_a_model_of_my_own_choice_and_its_card
     assert "only Cyber Pro allows it" in _switch_model(ctx, B, primary="set")
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
     assert "Unknown model" in _switch_model(ctx, "vendor/unlisted-model")
-    for wrong in ({"primary": "set"}, {"primary": "return", "model": B}):
+    for wrong in ({"primary": "set"}, {"primary": "set", "model": "  "}, {"primary": "return", "model": B}):
         assert "'set' with one" in _switch_model(ctx, **wrong)
     assert "omit owner_words" in _switch_model(ctx, B, primary="set", owner_words="Use it.")  # a cite and a choice of mine never mix
     assert load_task_result(host[0], "work")["metadata"]["lead"] == {"source": "main"}  # nothing refused has moved it
@@ -1417,6 +1417,9 @@ def test_in_cyber_pro_a_running_work_takes_a_model_of_my_own_choice_and_its_card
     shown = lead_fact.lead_fact(ctx)
     assert (shown["basis"], shown["own"]) == ("mind", True) and "primary" not in shown
     assert lead_fact.chooser_words("mind", ctx.task_metadata["lead"]) == "chosen by me in Cyber Pro"
+    assert lead_fact._lead_primary_role(shown) == "lead" and not lead_fact._lead_primary_role({**shown, "own": False})
+    recents = host[0] / "state/ui_preferences.json"  # their picker lists their own choices alone
+    assert not recents.exists() or B not in recents.read_text(encoding="utf-8")
     _tools, resumed = turn(host, monkeypatch)
     restore_current(resumed)
     assert resumed.primary_route["model"] == B and lead_fact.primary_basis(resumed) == "mind"
@@ -1435,6 +1438,26 @@ def test_my_own_choice_never_replaces_the_model_my_human_chose_for_this_work(hos
     ctx.task_metadata["lead"] = {"source": "main"}  # their choice landed while this call was on its way
     assert '"error": "owner_choice_binds"' in _switch_model(ctx, B, primary="set")
     assert load_task_result(host[0], "work")["metadata"]["lead"] == held
+
+
+@pytest.mark.parametrize("theirs", ["follow", "wait card"])
+def test_their_follow_of_main_and_their_pick_on_the_wait_card_hold_my_own_choice_too(host, monkeypatch, theirs):
+    """Neither names its chooser on the lead: a Follow leaves the lead that inheritance leaves, a pick stands beside it."""
+    from ouroboros.tools.control_runtime import _switch_model
+
+    running(host, metadata={"lead": {"source": "room", "model": C, "use_local": False}})
+    _tools, ctx = turn(host, monkeypatch, {"lead": {"source": "room", "model": C, "use_local": False}})
+    _supervised(host, ctx)
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    if theirs == "follow":
+        assert act(host, "follow").status_code == 200
+        assert '"error": "owner_choice_binds"' in _switch_model(ctx, B, primary="set")
+        assert load_task_result(host[0], "work")["metadata"]["lead"] == {"source": "main"}
+        return
+    ctx.model_wait_context = SimpleNamespace(overrides={ctx.primary_route["role"]: {"model": A, "use_local": False}})
+    assert "model choice for this work binds" in _switch_model(ctx, B, primary="set")
+    ctx.model_wait_context.overrides.clear()
+    assert '"ok": true' in _switch_model(ctx, B, primary="set")  # a room's model alone never holds a work it opened
 
 
 def test_the_supervisor_judges_cyber_pro_again_and_local_only_rules_outlive_my_choice(host, monkeypatch):
@@ -1461,3 +1484,10 @@ def test_the_supervisor_judges_cyber_pro_again_and_local_only_rules_outlive_my_c
     stored = load_task_result(host[0], "work")
     assert stored["metadata"]["lead"] == {"source": "mind", "model": B, "use_local": True}
     assert stored[LOCAL_KEY] is True and stored["metadata"][INTENT_KEY]["local_only"] is True
+    write_task_result(host[0], "work", "running", metadata=copy.deepcopy(rules), **{LOCAL_KEY: True})  # a worker's older copy
+    stored = load_task_result(host[0], "work")
+    assert stored["metadata"]["lead"]["source"] == "mind" and stored[LOCAL_KEY] is True
+    assert stored["metadata"][INTENT_KEY]["local_only"] is True
+    ctx.task_metadata.pop(INTENT_KEY)  # a carrier that lost the rules: the document still holds them
+    assert '"error": "routing_rules_keep_local"' in _switch_model(ctx, C, primary="set")
+    assert load_task_result(host[0], "work")["metadata"]["lead"]["model"] == B

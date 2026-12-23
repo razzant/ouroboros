@@ -30,8 +30,10 @@ _PROCESSING_METADATA_KEYS = (route_choice.PROCESSING_KEY,)
 
 
 def primary_choice_id(control: Mapping) -> str:
-    """Address the primary's explicit choice receipt, which Return/Wait leave intact."""
+    """Address the primary's explicit choice receipt, which Return/Wait leave intact; my own choice (``own``) is none."""
     action = control.get("action")
+    if control.get("own") is True:
+        return ""
     if action in _PRIMARY_CHOICES:
         request_id = control.get("request_id")
     elif action in ("return", "wait"):
@@ -194,7 +196,7 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
     Receipts live with the task. Even an older request repeated after a newer
     decision returns its original answer without rewriting either carrier.
     """
-    mine = source == "mind"  # my own choice in Cyber Pro (``control_models.own_work_model``): it answers for nobody's words
+    mine = source == "mind"  # my own choice in Cyber Pro (``switch_model(primary="set")``): it answers for nobody's words
     if source not in route_choice.WORK_CHOICES and not mine:
         raise ValueError("A work model act requires an owner source or my own choice")
     from ouroboros.lead_fact import project_lead
@@ -221,8 +223,8 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
             from ouroboros import remote_recipients as recipients
             raw_lead = (row.get("metadata") or {}).get("lead")
             carrier = route_choice.lead_snapshot(raw_lead)
-            if mine and (carrier or {}).get("source") in route_choice.WORK_CHOICES:
-                raise ModelActRefused("owner_choice_binds")  # their choice landed first: only their words change it
+            if mine and (refusal := _own_act_refusal(row, carrier, body)):
+                raise ModelActRefused(refusal)
             category = str(row.get("usage_category") or (row.get("metadata") or {}).get("usage_category") or "")
             kept = False  # set or keep: the start stamp names the very recipient the new lead reaches
             if action == "wait":
@@ -279,7 +281,7 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
             prior_choice = "" if action in _PRIMARY_CHOICES else primary_choice_id(control)
             if action in _PRIMARY_CHOICES:
                 metadata.pop(APPROVAL_KEY, None)
-                if not mine:  # my own choice lifts nothing of their rules: local-only still holds this work here
+                if not mine:  # my own choice lifts nothing of their rules
                     owner_chose(metadata)
                     row = {key: value for key, value in row.items() if key != LOCAL_KEY}
             projected = project_lead(fact, {"metadata": metadata, "owner_model": {"request_id": request_id, "action": action}}, queued=not running)
@@ -289,7 +291,8 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
                        "decided_at": utc_now_iso(),  # the decision's own time: a later handover is dated by it
                        "lead": projected}
             return {**row, "metadata": metadata, "owner_model": {
-                "request_id": request_id, "action": action, "recent_recorded": action not in {"set", "keep"},
+                "request_id": request_id, "action": action, **({"own": True} if mine else {}),
+                "recent_recorded": mine or action not in {"set", "keep"},  # their picker lists their choices alone
                 **({"primary_request_id": prior_choice} if prior_choice else {}),
                 "receipts": {**receipts, request_id: receipt}}}
 
@@ -322,6 +325,23 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
     if q.persist_queue_snapshot(reason="owner_model") is False:
         raise ModelActRefused("model_queue_publish_failed", 503)
     return result, current, duplicate
+
+
+def _own_act_refusal(row: Mapping, carrier: Any, body: Mapping) -> str:
+    """Why the model I set myself may not land on this document as it stands now, "" when it may: the work's access has
+    left Cyber Pro since the call, my human's own choice for this work landed first (a model, a press, an explicit
+    Follow), or its rules keep it on this computer."""
+    from types import SimpleNamespace
+
+    from ouroboros.route_rules import keeps_local, owner_act
+    from ouroboros.tools.control_models import cyber_pro
+
+    work = SimpleNamespace(task_metadata=row.get("metadata") or {})
+    if not cyber_pro(work):
+        return "own_model_choice_needs_cyber_pro"
+    if (carrier or {}).get("source") in route_choice.WORK_CHOICES or owner_act(row):
+        return "owner_choice_binds"
+    return "routing_rules_keep_local" if keeps_local(work, body["model"], bool(body.get("use_local")), row=row) else ""
 
 
 def request(task_id: str, body: Mapping, *, source: str = "owner") -> dict:
@@ -485,8 +505,8 @@ def apply_current(ctx: Any) -> bool:
     ctx.task_metadata.pop(APPROVAL_KEY, None)
     if carrier and carrier["source"] == SOURCE and APPROVAL_KEY in row_meta:
         ctx.task_metadata[APPROVAL_KEY] = row_meta[APPROVAL_KEY]
-    mine = bool(carrier) and carrier["source"] == "mind"
-    if primary_choice_id(control) and not mine:
+    mine = control.get("own") is True
+    if primary_choice_id(control):
         owner_chose(ctx.task_metadata)  # Return/Wait still keep the owner's preceding choice over the rules
     if "started_recipient" in row_meta:
         ctx.task_metadata["started_recipient"] = copy.deepcopy(row_meta["started_recipient"])
@@ -529,7 +549,7 @@ def apply_current(ctx: Any) -> bool:
     told = getattr(ctx, "_owner_processing_notice", "") or ""
     pending = getattr(ctx, "_route_facts_pending", "") or ""
     tier_said = tier_words or (told if told and told in pending else "")  # a tier act told in an earlier drain
-    who = "I" if mine and action == "set" else "My human"
+    who = "I" if mine else "My human"
     ctx._route_facts_pending = " ".join(filter(None, [
         f"[ROUTE FACTS] {who} {words}: {local_lane_label(model, local)}.", tier_said]))
     return True

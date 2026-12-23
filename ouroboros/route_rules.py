@@ -273,11 +273,11 @@ def here_only(ctx: Any) -> bool:
     return not (lead and lead["source"] in _OWNER_ACTS)
 
 
-def keeps_local(ctx: Any, model: str, use_local: bool) -> bool:
+def keeps_local(ctx: Any, model: str, use_local: bool, *, row: Optional[Mapping] = None) -> bool:
     """Whether this work's rules keep a route off it: rules whose every option runs on this computer never let the
     work reach the cloud on its own (a configured fallback, the mind's own switch, Main moving after the choice), until
-    my human changes its model."""
-    if not here_only(ctx):
+    my human changes its model. ``row``: its document, whose own fact stands where a carrier lost it."""
+    if not (here_only(ctx) or (row or {}).get(LOCAL_KEY) is True):
         return False
     try:
         from ouroboros.provider_models import provider_for_model
@@ -562,11 +562,11 @@ def _lead(row: Optional[Mapping]) -> Optional[dict]:
 
 def owner_act(row: Optional[Mapping]) -> bool:
     """My human chose this work's model (``owner_model``: the act's receipt is durable on the document, and its lead
-    is theirs: their own model, one their cited words chose, or an explicit Follow of Main). Return and wait happen
-    only on running work, and work runs without a routing record only on their act."""
+    is theirs: their own model, one their cited words chose, or an explicit Follow of Main; never my own choice,
+    ``own``). Return and wait happen only on running work, and work runs without a routing record only on their act."""
     act = (row or {}).get("owner_model")
     request_id = act.get("request_id") if isinstance(act, Mapping) else None
-    if not isinstance(request_id, str) or request_id not in (act.get("receipts") or {}):
+    if not isinstance(request_id, str) or request_id not in (act.get("receipts") or {}) or act.get("own") is True:
         return False
     lead = _lead(row)
     if lead and lead["source"] in _OWNER_ACTS:

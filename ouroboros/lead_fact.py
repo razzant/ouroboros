@@ -253,7 +253,7 @@ def project_lead(fact: Any = None, task: Mapping | None = None, *, queued: bool 
         # retry it: an active override is not in this projection, so don't assert that account policy.
         if action in {"set", "keep", "follow"} and carrier:
             pending_basis = carrier["source"]
-            acting_on_lead = (basis in route_choice.LEAD_SOURCES and basis != "mind"
+            acting_on_lead = (basis in route_choice.LEAD_SOURCES and (basis != "mind" or result.get("own") is True)
                               and result.get("cause") != "wait_card")
             binding_changed = basis != "main" if pending_basis == "main" else not acting_on_lead
         moved = binding_changed or (model, local) != (result["model"], result["use_local"])
@@ -336,7 +336,7 @@ def _lead_primary_role(lead: Mapping | None, task: Mapping | None = None) -> str
     basis = str(primary.get("basis") or "").strip().lower()
     if basis in MODEL_ROLE_SETTINGS and basis != "fallback":
         return basis
-    if basis in route_choice.LEAD_SOURCES and basis != "mind":
+    if basis in route_choice.LEAD_SOURCES and (basis != "mind" or primary.get("own") is True):
         # A wait-card Switch to the same route emits basis="owner" without an explicit work-owned lead;
         # keep the task's actual binding role unless an explicit non-Main lead carrier exists.
         if basis == "owner" and isinstance(task, Mapping) and not route_choice.task_lead(task.get("metadata")):

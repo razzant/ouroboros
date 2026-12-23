@@ -174,7 +174,9 @@ def own_choice_refusal(ctx) -> str:
         return ("primary='set' is my own choice of this work's model, and only Cyber Pro allows it. Here cite your human's "
                 "words, press or its row address in owner_words, or pass an available model without primary.")
     lead = lead_snapshot((getattr(ctx, "task_metadata", None) or {}).get("lead")) or {}
-    return BINDING_REFUSAL.format(where="this work") if lead.get("source") in WORK_CHOICES else ""
+    picked = getattr(getattr(ctx, "model_wait_context", None), "overrides", None) or {}  # their pick on this work's wait card
+    theirs = lead.get("source") in WORK_CHOICES or (getattr(ctx, "primary_route", None) or {}).get("role") in picked
+    return BINDING_REFUSAL.format(where="this work") if theirs else ""  # an explicit Follow is on the document: ``owner_model``
 
 
 def _new_room_choice(ctx, choice: dict, scope: str, cited: bool) -> tuple[dict, str]:

@@ -284,6 +284,12 @@ test('the popover quotes authored words intact, reuses Show all, and labels a pu
 
     c.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'owner_words', { cited: { ...cited, clipped: false } }) }) });
     assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Left gpt-6-astra · you asked for it');
+    // Its own choice for the work stays named as its own while a fallback answers; an inherited primary needs no name.
+    c.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'mind', { own: true }) }) });
+    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Left gpt-6-astra · Ouroboros chose it in Cyber Pro');
+    c.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'room') }) });
+    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Left gpt-6-astra');
+    c.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'owner_words', { cited: { ...cited, clipped: false } }) }) });
     assert.equal(c.popup().querySelector('.card-model-cited').textContent, cited.text);
     assert.equal(c.popup().querySelector('.card-model-cited-note'), null, 'a whole published span has no excerpt label');
     assert.equal(c.acts().length, 3);

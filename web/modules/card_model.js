@@ -382,8 +382,9 @@ function nextChoice({ lead, said, main }) {
     const pending = normalizeRoute(lead.pending);
     const basis = pending ? lead.pending.basis : said.basis;
     const follows = basis === 'main';
+    const own = pending ? basis === 'mind' : lead.own === true;  // a passing switch is never pending on the record
     return { route: pending || (follows && main) || said.said?.route || null, follows, pending,
-        explicit: EXPLICIT_LEADS.has(basis) && Boolean(pending || lead.cause !== 'wait_card') };
+        explicit: (own || EXPLICIT_LEADS.has(basis)) && Boolean(pending || lead.cause !== 'wait_card') };
 }
 
 function cardLeadView(record, lead, view, index) {
@@ -698,7 +699,8 @@ export function openCardModel(record) {
                     : said.name, said.cause].filter(Boolean).join(' · ')
             : [tr('model.popover.title', 'Model for this work'), said.said ? (said.why || basisWords(said.basis)) : said.name,
                 said.pending].filter(Boolean).join(' · ');
-        if (said.cited && said.primary) heading += ` · ${basisWords(now.lead.primary.basis)}`;
+        const leftOwn = said.primary && now.lead.primary.own === true;
+        if (leftOwn || (said.cited && said.primary)) heading += ` · ${basisWords(leftOwn ? 'own' : now.lead.primary.basis)}`;
         const nextHead = JSON.stringify([heading, said.cited]);
         if (nextHead !== headKey) {
             headKey = nextHead;

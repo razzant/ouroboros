@@ -1252,7 +1252,7 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
         return refuse(ctx, "primary acts on this work; omit owner_words, scope and project_id.")
     ro_kw = dict(route_options=route_options, route_scope=route_scope, route=route, why=why)
     requested_primary = str(primary or "").strip().lower()
-    own = requested_primary == "set" and bool(model)  # this work's primary by my own decision
+    own = requested_primary == "set" and bool(str(model or "").strip())  # this work's primary by my own decision
     if owner_words or scope != "work" or own:
         return run_cited_switch_with_route_options(ctx, cited_switch=own_switch_outcome if own else cited_switch_outcome, refuse=refuse, model=model, owner_words=owner_words, scope=scope, project_id=project_id, effort=requested_effort, model_as_typed=model_as_typed, ro_kw=ro_kw, match_model=match_model)
     route_rec = getattr(ctx, "primary_route", None)
