@@ -194,8 +194,9 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
     Receipts live with the task. Even an older request repeated after a newer
     decision returns its original answer without rewriting either carrier.
     """
-    if source != "owner" and source not in route_choice.CITED_LEAD_SOURCES:
-        raise ValueError("A work model act requires an owner source")
+    mine = source == "mind"  # my own choice in Cyber Pro (``control_models.own_work_model``): it answers for nobody's words
+    if source not in route_choice.WORK_CHOICES and not mine:
+        raise ValueError("A work model act requires an owner source or my own choice")
     from ouroboros.lead_fact import project_lead
     from ouroboros.route_rules import APPROVAL_KEY, INTENT_KEY, LOCAL_KEY, owner_chose
     from ouroboros.task_store import patch_document
@@ -220,6 +221,8 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
             from ouroboros import remote_recipients as recipients
             raw_lead = (row.get("metadata") or {}).get("lead")
             carrier = route_choice.lead_snapshot(raw_lead)
+            if mine and (carrier or {}).get("source") in route_choice.WORK_CHOICES:
+                raise ModelActRefused("owner_choice_binds")  # their choice landed first: only their words change it
             category = str(row.get("usage_category") or (row.get("metadata") or {}).get("usage_category") or "")
             kept = False  # set or keep: the start stamp names the very recipient the new lead reaches
             if action == "wait":
@@ -251,9 +254,10 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
                         raise ModelActRefused("model_action_state")
                 chosen = body if action == "set" else fact
                 carrier = {"source": source, "model": chosen["model"], "use_local": chosen.get("use_local", False)}
-                cited = source in route_choice.CITED_LEAD_SOURCES
-                if cited:
+                worded = source in route_choice.CITED_LEAD_SOURCES
+                if worded:
                     carrier["cited"] = body["cited"]
+                cited = worded or mine  # neither words nor a decision of mine confirm a recipient
                 if not cited and isinstance(body.get("recipient"), dict):
                     verified = recipients.verify_work_recipient(body["recipient"], carrier["model"], use_local=carrier["use_local"])
                     if verified is None:
@@ -274,9 +278,10 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
                 metadata.pop(recipients.STARTED_KEY, None)
             prior_choice = "" if action in _PRIMARY_CHOICES else primary_choice_id(control)
             if action in _PRIMARY_CHOICES:
-                owner_chose(metadata)
                 metadata.pop(APPROVAL_KEY, None)
-                row = {key: value for key, value in row.items() if key != LOCAL_KEY}
+                if not mine:  # my own choice lifts nothing of their rules: local-only still holds this work here
+                    owner_chose(metadata)
+                    row = {key: value for key, value in row.items() if key != LOCAL_KEY}
             projected = project_lead(fact, {"metadata": metadata, "owner_model": {"request_id": request_id, "action": action}}, queued=not running)
             if not projected:
                 projected = project_lead(task={"metadata": metadata}, queued=True)
@@ -480,7 +485,8 @@ def apply_current(ctx: Any) -> bool:
     ctx.task_metadata.pop(APPROVAL_KEY, None)
     if carrier and carrier["source"] == SOURCE and APPROVAL_KEY in row_meta:
         ctx.task_metadata[APPROVAL_KEY] = row_meta[APPROVAL_KEY]
-    if primary_choice_id(control):
+    mine = bool(carrier) and carrier["source"] == "mind"
+    if primary_choice_id(control) and not mine:
         owner_chose(ctx.task_metadata)  # Return/Wait still keep the owner's preceding choice over the rules
     if "started_recipient" in row_meta:
         ctx.task_metadata["started_recipient"] = copy.deepcopy(row_meta["started_recipient"])
@@ -512,9 +518,9 @@ def apply_current(ctx: Any) -> bool:
     else:
         primary_action(ctx, action)
     if ctx.active_model_override != getattr(ctx, "active_model", None):
-        # The same durable writer serves the card and the mind's work switch with a stamped cite.
-        cited_switch = action == "set" and carrier and carrier["source"] in route_choice.CITED_LEAD_SOURCES
-        ctx._pending_handover_reason = "mind_switch" if cited_switch else "owner_model"
+        # The same durable writer serves the card and the mind's work switch, with a stamped cite or its own.
+        by_tool = action == "set" and carrier and carrier["source"] in ("mind", *route_choice.CITED_LEAD_SOURCES)
+        ctx._pending_handover_reason = "mind_switch" if by_tool else "owner_model"
     ctx._owner_model_primary_changed = changed_primary
     ctx._owner_model_decided_at = (control.get("receipts") or {}).get(request_id, {}).get("decided_at")
     ctx._owner_model_request_id = request_id
@@ -523,8 +529,9 @@ def apply_current(ctx: Any) -> bool:
     told = getattr(ctx, "_owner_processing_notice", "") or ""
     pending = getattr(ctx, "_route_facts_pending", "") or ""
     tier_said = tier_words or (told if told and told in pending else "")  # a tier act told in an earlier drain
+    who = "I" if mine and action == "set" else "My human"
     ctx._route_facts_pending = " ".join(filter(None, [
-        f"[ROUTE FACTS] My human {words}: {local_lane_label(model, local)}.", tier_said]))
+        f"[ROUTE FACTS] {who} {words}: {local_lane_label(model, local)}.", tier_said]))
     return True
 
 

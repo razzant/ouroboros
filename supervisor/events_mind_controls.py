@@ -22,10 +22,12 @@ def _apply(evt: dict) -> dict:
 
         if actor != task_id:
             return {"ok": False, "error": "model_actor_mismatch"}
+        source = evt.get("cited_source") if evt.get("cited_source") in ("owner_press", "mind") else "owner_words"
+        if source == "mind" and not _cyber_pro(task_id):
+            return {"ok": False, "error": "own_model_choice_needs_cyber_pro"}
         try:
             return request(task_id, {"request_id": nonce, "action": "set", "model": evt["model"],
-                                     "use_local": bool(evt.get("use_local")), "cited": evt["cited"]},
-                           source="owner_press" if evt.get("cited_source") == "owner_press" else "owner_words")
+                                     "use_local": bool(evt.get("use_local")), "cited": evt["cited"]}, source=source)
         except ModelActRefused as exc:
             return {"ok": False, "error": exc.code}
     reason = str(evt.get("reason") or "")
@@ -55,6 +57,18 @@ def _apply(evt: dict) -> dict:
         if action == "continue_task":
             return admit_continuation(task_id, action_nonce=nonce)
     return {"ok": False, "error": "unknown_mind_control"}
+
+
+def _cyber_pro(task_id: str) -> bool:
+    """The work's access as it is when my own model choice lands: the owner may have narrowed it since the call."""
+    from types import SimpleNamespace
+
+    from ouroboros.task_results import load_task_result
+    from ouroboros.tools.control_models import cyber_pro
+    from supervisor import queue as q
+
+    stored = load_task_result(q.DRIVE_ROOT, task_id) or {}
+    return cyber_pro(SimpleNamespace(task_metadata=stored.get("metadata") or {}))
 
 
 def _sender_stopped(actor: str) -> dict | None:

@@ -74,7 +74,8 @@ from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETT
 
 #: Why an acting route is the task's own: the record names the chooser, never a model string.
 CITED_LEAD_SOURCES = ("owner_words", "owner_press")
-OWNER_LEAD_SOURCES = ("room", "owner", *CITED_LEAD_SOURCES)
+WORK_CHOICES = ("owner", *CITED_LEAD_SOURCES)  # my human chose the model of this very work
+OWNER_LEAD_SOURCES = ("room", *WORK_CHOICES)
 LEAD_SOURCES = (*OWNER_LEAD_SOURCES, "mind", "place", "circle", "rules")  # rules: ``route_rules``
 ROUTE_SOURCES = ("task_argument", "configured_row", "switch_model", "wait_card", "fallback", "presence", *LEAD_SOURCES)
 LEAD_KEY = "lead"  # host-minted primary, including a recorded follow

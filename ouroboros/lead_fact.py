@@ -27,9 +27,10 @@ def cited_fields(carrier: Any) -> dict:
 
 
 def copied_fields(carrier: Any) -> dict:
-    """The model a room started with, which its owner did not choose there: said on the fact as on its carrier."""
-    return {"copied": True} if (isinstance(carrier, Mapping) and carrier.get("source") == "room"
-                                and carrier.get("copied") is True) else {}
+    """What a primary's source alone does not say, on the fact as on its carrier: a room's model its owner did not choose
+    there (``copied``), or the primary I chose myself in Cyber Pro (``own``), which my passing switch is not."""
+    source = carrier.get("source") if isinstance(carrier, Mapping) else None
+    return {"own": True} if source == "mind" else {"copied": True} if source == "room" and carrier.get("copied") is True else {}
 
 
 def primary_basis(ctx: Any) -> str:
@@ -94,7 +95,7 @@ def lead_fact(ctx: Any, *, model: str | None = None, use_local: bool | None = No
         fact["primary"] = {"model": home[0], "use_local": home[1], "basis": basis}
     if basis in route_choice.CITED_LEAD_SOURCES and (departed or fact["basis"] == basis):
         (fact["primary"] if departed else fact).update(cited_fields((getattr(ctx, "task_metadata", None) or {}).get("lead")))
-    if basis == "room" and (departed or fact["basis"] == basis):
+    if basis in ("room", "mind") and (departed or fact["basis"] == basis):
         (fact["primary"] if departed else fact).update(copied_fields((getattr(ctx, "task_metadata", None) or {}).get("lead")))
     if source in {"fallback", "switch_model", "wait_card"} and departed:
         identity = [model, local, fact["basis"], role, list(acting)]
@@ -390,7 +391,7 @@ def lead_processing_fields(fact: Any = None, task: Mapping | None = None, *, que
 def chooser_words(basis: str, carrier: Any = None) -> str:
     words = {"room": "set by my human for this chat", "owner": "set by my human for this work",
             "owner_press": "selected by my human's press", "owner_words": "set by my human's words", "place": "set for this place",
-            "circle": "inherited from this circle", "mind": "chosen by me", "rules": "chosen by my human's routing rules",
+            "circle": "inherited from this circle", "mind": "chosen by me in Cyber Pro" if copied_fields(carrier) else "chosen by me", "rules": "chosen by my human's routing rules",
             "fallback": "fallback from Settings"}.get(basis, "")
     if basis == "room" and copied_fields(carrier):
         words = "the initial model of this room; my human did not choose it here"

@@ -63,7 +63,7 @@ REVISION_KEY = "routing_revision"  # ctx.task_metadata: the confirmed revision `
 APPROVAL_KEY = "routing_approval"  # metadata beside the ruled lead: the approval its sends stand on (``lead_send``)
 STATUSES = ("selected", "default", "unavailable")
 DECISION_DEADLINE_SEC = 300.0
-_OWNER_ACTS = ("owner", *route_choice.CITED_LEAD_SOURCES)
+_OWNER_ACTS = route_choice.WORK_CHOICES
 _WORDS = {
     "abstained": "The router chose no option, so the default option runs.",
     "paid_default": "The router chose no option; the total budget is spent, and the default option's model would be "
