@@ -68,6 +68,16 @@ def update_list_taken() -> bool:
     return bool(restart_retention._update_returns)
 
 
+def note_update_carrier(meta: dict, proc: Any) -> None:
+    """Under Q: a turn that still awaited its carrier when this update took its list runs in this process: an update
+    that fails hands the turn back only once that process is proved dead."""
+    from supervisor import restart_retention
+
+    for captured in (restart_retention._update_returns.get("rows") or {}).values():
+        if captured["meta"] is meta and captured["proc"] is None:
+            captured["proc"] = proc
+
+
 def its_places_alone(task: dict, root: Any) -> bool:
     """A correspondent's turn, proved not moved to a Project: nobody in its place could press Resume. A binding that
     cannot be read now proves nothing, for the caller ends or keeps nothing of what this says."""

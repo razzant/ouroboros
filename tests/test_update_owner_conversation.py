@@ -199,13 +199,14 @@ def test_the_next_words_join_the_ones_the_closed_door_saved(tx_repo, tmp_path, m
     """"Do it on Monday", "no, on Tuesday": two authors would act on them side by side once the door opens. As beside a
     turn that awaits its carrier, one turn reads both; words sent as new work still start their own."""
     from ouroboros import owner_mailbox, server_owner_routing
+    from ouroboros.conversation_lease import follow_loop_admission
     from ouroboros.server_routing_context import addressable_roots
-    from supervisor import queue
+    from supervisor import queue, worker_assignment
     from tests.test_new_work_choice import ASSIGNED
 
     _write_tx("materializing_assisted")
     _wire_gate(monkeypatch, "managed_update_tx:materializing_assisted", [])
-    _lane_carrier(monkeypatch, tmp_path)
+    spare = _lane_carrier(monkeypatch, tmp_path)
     origin = {"origin_message_ref": {"chat_id": 1, "client_message_id": "first"}}
     lane.handle_chat_direct(1, "Do it on Monday", task_metadata=origin)
     row = _saved_words("Do it on Monday")
@@ -223,8 +224,18 @@ def test_the_next_words_join_the_ones_the_closed_door_saved(tx_repo, tmp_path, m
     assert [entry["text"] for entry in owner_mailbox.drain_owner_entries(workers.DRIVE_ROOT, row["id"], set())] == ["No, on Tuesday"]
     assert [task["id"] for task in workers.PENDING] == [row["id"]]
     chosen = addressable_roots(ctx)
+    waiting = list(workers.PENDING)
     workers.PENDING.clear()  # my human stops it while the next message is on its way: the words start a turn of their own
     assert server_owner_routing._route_main_followup(ctx, 1, "Are you there?", "fourth", task_metadata={}, roots=chosen) == ""
+    workers.PENDING.extend(waiting)  # or it starts meanwhile and has read its last words, its answer not stored yet
+    monkeypatch.setattr(workers, "repo_writer_admission_closed", lambda: "")
+    assert worker_assignment._assign_returned_turns(queue, 10.0, set())
+    [started] = dispatched_tasks(spare)
+    assert started["id"] == row["id"] and lane.open_owner_intake(started, workers.DRIVE_ROOT)
+    follow_loop_admission(SimpleNamespace(drive_root=workers.DRIVE_ROOT, task_id=row["id"], task_attempt=1,
+                                          task_metadata=started["metadata"]), False)  # its final drain
+    assert server_owner_routing._route_main_followup(ctx, 1, "Still there?", "fifth", task_metadata={}, roots=chosen) == ""
+    assert [entry["text"] for entry in owner_mailbox.drain_owner_entries(workers.DRIVE_ROOT, row["id"], set())] == ["No, on Tuesday"]
 
 
 def test_words_written_after_the_updates_list_was_taken_return_with_it(tx_repo, tmp_path, monkeypatch):
