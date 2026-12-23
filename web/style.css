@@ -2737,19 +2737,19 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 }
 
 /* A work's earlier message in Main (earlier_words.js; DESIGN "One message in two rooms"): one calm line on the room's
-   paper where the message stood, its name column even from line to line; lines that follow one another stand close. Open,
-   it is the message as it always stood, and the line's button is its caret in the corner. A press or a swipe of the row
-   (below) still draws over the line's own box. */
+   paper where the message stood, its name column even from line to line. Each line gives half the feed's gap on either
+   side, so lines that follow one another stand close: a rule that read a row's neighbour (`+`) would restyle the feed
+   with every row that lands. Open, it is the message as it always stood, and the line's button is its caret in the
+   corner. A press or a swipe of the row (below) still draws over the line's own box. */
 .chat-bubble.assistant:where(.chat-earlier.is-folded) {
     width: 100%;
-    margin-block: calc(-1 * var(--space-1));
+    margin-block: calc(var(--chat-feed-gap) / -2);
     padding: 0;
     border: 0;
     border-radius: var(--radius-inner);
     background: none;
     box-shadow: none;
 }
-.chat-earlier.is-folded + .chat-bubble.assistant:where(.chat-earlier.is-folded) { margin-top: calc(var(--space-1) - var(--chat-feed-gap)); }
 .chat-earlier.is-folded > :not(.chat-earlier-line) { display: none; }
 .chat-earlier-line {
     border: 0;
