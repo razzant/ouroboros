@@ -44,6 +44,9 @@ _PEOPLE_FIELDS = ("json_extract(body,'$.sender_session_id') AS actor, json_extra
                   "json_extract(body,'$.transport.actor.origin') AS origin, "
                   "json_extract(body,'$.historical_import.authorship') AS authorship")
 _CANDIDATES = f"SELECT {_PEOPLE_FIELDS} {_RECENT} LIMIT 50"
+_CHAT_SINCE = (f"SELECT stream,seq,length,body FROM dialogue INDEXED BY dialogue_place_recent WHERE {_ARRIVAL} AND {_PLACE}=? "
+               "AND ts>=? ORDER BY ts DESC LIMIT ?")
+CHAT_ROW_CAP = 2000  # the newest arrivals of one place a check reads (about 50 ms); a busier stretch says so
 
 
 def _place_rooms(conn, place_id):
@@ -146,6 +149,49 @@ def _inbound_since(root, rooms, since):
             yield record['seq'], dialogue_store.decode(dialogue_store.body_text(record))
 
 
+def _told(event):
+    """``(conversation, message, the names that tie the event to its message)``; no conversation for a row of no place."""
+    from ouroboros.presence_message_facts import exact_route
+
+    sent = event.get('transport') if row_provenance(event) == 'place' and isinstance(event.get('transport'), dict) else {}
+    *here, _thread = exact_route(sent) or ('',)
+    message = sent.get('message') or {}
+    ident, revised = (str(message.get(key) or '').strip() for key in ('message_id', 'previous_source_event_id'))
+    return here, message, {name for name in (ident and (ident,), str(event.get('client_message_id') or ''), revised) if name}
+
+
+def _about(events, here, names, mine=frozenset()):
+    """The coordinates among ``{coordinate: (event, conversation, message, names)}`` of the message ``names`` name, and every
+    name its events use for it: each may teach another."""
+    mine = set(mine)
+    while more := {at for at, (_, there, _, tied) in events.items() if at not in mine and there == here and names & tied}:
+        mine, names = mine | more, names.union(*(events[at][3] for at in more))
+    return mine, names
+
+
+def _moment(text):
+    from ouroboros.presence_history import instant
+
+    return instant(text) or datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _version(event, at, message):
+    """``(deleted, changed, when it was written, coordinate, words, whether that change is told for sure)``; None for an event
+    that writes no words: a gesture, a change of state."""
+    from ouroboros.place_intake import observed_change
+    from ouroboros.presence_history import instant
+    from ouroboros.presence_message_facts import deletes, rewrites
+
+    words, edited = str(event.get('text') or '').strip(), instant(message.get('edited_at'))
+    if not (words or rewrites(message)) and (observed_change(message) or reaction_fact(message)):
+        return None
+    gone, sure = deletes(message), bool(edited or message.get('previous_source_event_id'))
+    changed, sent = sure or rewrites(message), _moment(reading_key(event, at)[0])
+    # A change is never older than its message, whatever its clock says.
+    when = max(edited or _moment(dialogue_store.facts(event)['ts']), sent) if changed else sent
+    return gone, changed, when, at, words, sure or gone or not changed
+
+
 def message_now(root, row, seq):
     """What its chat stored of this place row's message since it was sent: ``(now, words, original)``. ``now``: the event
     that wrote the words standing now (a copy of them after it did not); ``words``: those words, None once deleted;
@@ -158,22 +204,8 @@ def message_now(root, row, seq):
     names the event it revises (a link's preview). An event that lost its thread is looked for in the chat's flow and under
     the message's own id."""
     from ouroboros.held_note_sources import room_of
-    from ouroboros.place_intake import observed_change
-    from ouroboros.presence_history import instant
-    from ouroboros.presence_message_facts import deletes, exact_route, rewrites
 
-    def told(event):
-        """``(conversation, message, the names that tie the event to its message)``; no conversation for a row of no place."""
-        sent = event.get('transport') if row_provenance(event) == 'place' and isinstance(event.get('transport'), dict) else {}
-        *here, _thread = exact_route(sent) or ('',)
-        message = sent.get('message') or {}
-        ident, revised = (str(message.get(key) or '').strip() for key in ('message_id', 'previous_source_event_id'))
-        return here, message, {name for name in (ident and (ident,), str(event.get('client_message_id') or ''), revised) if name}
-
-    def moment(text):
-        return instant(text) or datetime.min.replace(tzinfo=timezone.utc)
-
-    here, message, names = told(row)
+    here, message, names = _told(row)
     if not here:
         return None
     since = min(reading_key(row, seq)[0], dialogue_store.facts(row)['ts'])
@@ -181,21 +213,10 @@ def message_now(root, row, seq):
     # An event may teach another id of the message, and under each id is a room where its events can be filed.
     while rooms := {int(row['chat_id']), *(room_of({**row['transport'], 'thread_id': name[0]}) for name in {('',), *names}
                                            if isinstance(name, tuple))} - read:
-        events, read = {at: (event, *told(event)) for at, event in _inbound_since(root, rooms, since)} | events, read | rooms
-        while more := {at for at, (_, there, _, tied) in events.items() if at not in mine and there == here and names & tied}:
-            mine, names = mine | more, names.union(*(events[at][3] for at in more))
+        events, read = {at: (event, *_told(event)) for at, event in _inbound_since(root, rooms, since)} | events, read | rooms
+        mine, names = _about(events, here, names, mine)
 
-    versions = []  # (deleted, changed, when it was written, coordinate, words, whether that change is told for sure)
-    for at in mine:
-        event, _, message, _ = events[at]
-        words, edited = str(event.get('text') or '').strip(), instant(message.get('edited_at'))
-        if not (words or rewrites(message)) and (observed_change(message) or reaction_fact(message)):
-            continue
-        gone, sure = deletes(message), bool(edited or message.get('previous_source_event_id'))
-        changed, sent = sure or rewrites(message), moment(reading_key(event, at)[0])
-        # A change is never older than its message, whatever its clock says.
-        when = max(edited or moment(dialogue_store.facts(event)['ts']), sent) if changed else sent
-        versions.append((gone, changed, when, at, words, sure or gone or not changed))
+    versions = [version for at in mine if (version := _version(events[at][0], at, events[at][2]))]
     said = {words for *_, words, sure in versions if sure}
     versions = sorted(version for version in versions if version[5] or version[4] not in said)
     if not versions:
@@ -203,6 +224,40 @@ def message_now(root, row, seq):
     *_, standing = (list(run) for _, run in groupby(versions, lambda version: (version[0], version[4])))
     gone, _changed, _when, at, words, _sure = standing[0]
     return events[at][0], None if gone else words, next((events[at][0] for _, changed, _, at, *_ in versions if not changed), None)
+
+
+def later_in_chat(root, row):
+    """What this place row's chat stored that was written after its message, in the order it came: ``(events, whole)``, ``whole``
+    False where a chat busier than ``CHAT_ROW_CAP`` left its oldest unread. Each is ``(coordinate, event, names, changed,
+    before)``: the row, the names that tie it to its message, whether it changes or deletes that message, and the words the
+    message had in the event stored last before it (None: none was read). Which words stand is the reader's to judge.
+
+    The chat is the message's own thread, the one opened under it and the chat's flow; a connector may give each post of a
+    flow a thread of its own, named by that post. Other threads are other talks. Left out: the message's own events
+    (``message_now``) and what writes no words."""
+    from ouroboros.places import row_place_id
+
+    here, message, names = _told(row)
+    if not here or not _dialogue_indexes(root):
+        return [], True
+    sent, since = _moment(reading_key(row, 0)[0]), min(reading_key(row, 0)[0], dialogue_store.facts(row)['ts'])
+    with dialogue_store.transaction(root, write=False) as conn:
+        stored = [(record['seq'], dialogue_store.decode(dialogue_store.body_text(record)))
+                  for record in conn.execute(_CHAT_SINCE, (row_place_id(row), since, CHAT_ROW_CAP + 1))]
+    events = {at: (event, *_told(event)) for at, event in sorted(stored[:CHAT_ROW_CAP])}
+    own, _ = _about(events, here, names)
+    near = {'', str(row['transport'].get('thread_id') or ''), str(message.get('message_id') or '')}
+    later, words_before = [], {}
+    for at, (event, there, message, tied) in events.items():
+        if at in own or there != here or not (version := _version(event, at, message)):
+            continue
+        gone, changed, when, _, words, _ = version
+        changed = changed or gone
+        thread, before = str(event['transport'].get('thread_id') or ''), next((words_before[name] for name in tied if name in words_before), None)
+        words_before.update(dict.fromkeys(tied, words))
+        if when >= sent and (thread in near or thread == str(message.get('message_id') or '')):
+            later.append((at, event, tied, changed, before))
+    return later, len(stored) <= CHAT_ROW_CAP
 
 
 def heard_attention(root, seqs):

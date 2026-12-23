@@ -302,6 +302,22 @@ def deletes(message: Any) -> bool:
     return DELETED in (_mapping(message).get("subtype"), _mapping(message).get("event_kind"))
 
 
+def revision_note(message: Any) -> str:
+    """One sentence for an event that changes or deletes a message sent before, else "". A provider sends either as an event of
+    its own, and its words alone read as said again, or as nothing said. Where the connector describes the change itself (a
+    ``state_change``), its own facts say it."""
+    message = _mapping(message)
+    if any(kind == STATE_CHANGE for kind, _description in non_text_items(message)):
+        return ""
+    of = f"the message sent {_token(message['sent_at'])}" if message.get("sent_at") else "an earlier message"
+    if deletes(message):
+        return f"The chat reports {of} deleted; who deleted it is not told."
+    if not (message.get("previous_source_event_id") or rewrites({**message, "edited_at": None})):
+        return ""
+    return f"A later version of {of}, " + (f"edited {_token(message['edited_at'])}." if message.get("edited_at") else
+                                            "changed at a time not given; a link's preview counts as a change too.")
+
+
 def sent_by_program(row: Any) -> bool:
     """Whether the connector names a program as this place row's author: a bot, or a channel's automatic forward."""
     transport = _mapping(_mapping(row).get("transport"))

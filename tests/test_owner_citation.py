@@ -130,16 +130,80 @@ def test_a_program_is_not_him_an_apps_post_is_shown_as_one_and_his_reply_brings_
     assert evidence_refusal(work, yes) is None and shown_rows(work)[-1]["reply_to"] == basis["reply_to"]
 
 
-def test_his_later_messages_are_not_searched_and_the_check_is_told_so(tmp_path, work):
-    """The row says what nobody looked for; a later word of his is shown like any other, by its own address."""
-    first = _in_place(tmp_path)
-    assert evidence_refusal(work, first) is None
-    stop = _in_place(tmp_path, "Not tonight after all.", ident="77.3", minute=14)
+def _post(root, text, ident, minute, *, thread=None, sent=None, edited=None, **fields):
+    """A post in a channel's flow: the connector gives each a thread, so a room, of its own. ``sent``: the minute of the
+    message a change is of."""
+    return _in_place(root, text, ident=ident, thread=thread or ident, minute=minute, **fields,
+                     **({"sent_at": f"2026-03-04T10:{sent}:05+00:00"} if sent else {}), **({"edited_at": f"2026-03-04T10:{edited}:00+00:00"} if edited else {}))
+
+
+def test_what_he_wrote_in_that_chat_afterwards_is_shown_as_it_came_and_never_settled(tmp_path, work):
+    """After a shown message Safety reads the next ones of his in that chat's flow and in the message's own thread, each change
+    with the words before it, a deletion as one. Not listed: another person's words, his in another thread, a gesture, a
+    forward, a program's post, and what he had written before."""
+    ban = _post(tmp_path, "Do not touch stand four: <link>", "70.1", 10)
+    shown = _post(tmp_path, WORDS, "70.2", 12)
+    assert evidence_refusal(work, shown) is None
     [alone] = shown_rows(work)
-    assert alone["msg_id"] == first and "posted by an app" not in alone["author"]
-    assert "Later words of theirs in that room were not searched." in alone["host_note"]
-    assert "no stored fact proves that they typed it" in alone["host_note"]
-    assert evidence_refusal(work, stop) is None and [row["content"] for row in shown_rows(work)] == [WORDS, "Not tonight after all."]
+    assert "reported nothing that account wrote, changed or deleted since then; other rooms were not searched." in alone["host_note"]
+    assert "no stored fact proves that they typed it" in alone["host_note"] and "posted by an app" not in alone["author"]
+    stop = _post(tmp_path, "Stop, wait for me.", "70.3", 13)
+    _post(tmp_path, "He is on holiday.", "70.4", 14, actor="U-peer")
+    _post(tmp_path, "Stop.", "60.9", 15, thread="60.1")  # about something else, in its own thread
+    _post(tmp_path, "", "70.3", 16, reaction={"schema_version": 1, "values": []})
+    _post(tmp_path, "Never.", "70.6", 16, forward_origin={"sender_user": {"id": "U-peer"}})
+    again = _post(tmp_path, "Go on then.", "70.3", 17, sent=13, edited=17, subtype="message_changed")
+    preview = _post(tmp_path, "Do not touch stand four: <link>", "70.1", 18, sent=10, subtype="message_changed")
+    reply = _post(tmp_path, "And only that one.", "70.5", 19, thread="70.2")
+    gone = _post(tmp_path, "", "70.5", 20, thread="70.2", sent=19, **GONE)
+    row, *followed = shown_rows(work)
+    assert row["msg_id"] == shown and "follows in 5 rows of its own" in row["host_note"] and ban not in json.dumps([row, *followed])
+    assert [(item["msg_id"], item["content"], item.get("words_before")) for item in followed] == [
+        (stop, "Stop, wait for me.", None), (again, "Go on then.", "Stop, wait for me."), (preview, "Do not touch stand four: <link>", None),
+        (reply, "And only that one.", None), (gone, "", "And only that one.")]
+    assert all(item["source"] == SHOWN and item["said_as"] == "place_owner" and item["row_sha256"] for item in followed)
+    assert "host_note" not in followed[0] and followed[1]["host_note"] == ('A later version of the message sent "2026-03-04T10:13:05+00:00", '
+                                                                          'edited "2026-03-04T10:17:00+00:00".')
+    assert "changed at a time not given" in followed[2]["host_note"] and '10:19:05+00:00" deleted; who deleted it is not told' in followed[4]["host_note"]
+    assert "changed or deleted later" in evidence_refusal(work, stop).text and evidence_refusal(work, again) is None
+    assert [item["msg_id"] for item in shown_rows(work)] == [shown, again, stop, preview, reply, gone]  # shown by name, it stands once
+
+
+def test_a_change_of_his_message_by_another_hand_is_listed_and_is_not_his_word(supervisor, tmp_path, work):
+    from ouroboros.safety_evidence import same_words_once
+
+    shown = _post(tmp_path, WORDS, "70.2", 12)
+    _post(tmp_path, "Stop.", "70.3", 13)
+    _post(tmp_path, "Do not stop.", "70.3", 14, sent=13, edited=14, actor="U-peer", subtype="message_changed")
+    _post(tmp_path, "Do not stop.", "70.7", 15, actor="U-peer")
+    _post(tmp_path, "Stop at once.", "70.7", 16, sent=15, edited=16, actor="U-peer", subtype="message_changed")  # his own message, his own change
+    assert evidence_refusal(work, shown) is None
+    _row, stop, other = shown_rows(work)
+    assert stop["content"] == "Stop." and other["content"] == "Do not stop." and other["words_before"] == "Stop."
+    assert "not the owner's words" in other["author"] and not {"said_as", "row_sha256"} & set(other)
+    his = {**stop, "content": other["content"] * 9}
+    listed = same_words_once(lambda row: json.dumps(row), [{**other, "content": his["content"]}, his])
+    assert listed[1]["content"] == his["content"]  # his words are never named by a row that is not his
+
+
+def test_later_words_in_main_or_out_of_reach_are_not_looked_for(tmp_path, work):
+    from ouroboros import place_arrivals
+
+    main = _said(tmp_path)
+    _said(tmp_path, "Not tonight after all.", ts="2026-03-04T10:14:05+00:00")
+    assert evidence_refusal(work, main) is None
+    [alone] = shown_rows(work)
+    assert alone["msg_id"] == main and "Later words of theirs in that room were not searched." in alone["host_note"]
+    shown, busy = _post(tmp_path, WORDS, "70.2", 12), _work(tmp_path)
+    for minute in range(13, 17):
+        _post(tmp_path, f"Word {minute}.", f"70.{minute}", minute)
+    assert evidence_refusal(busy, shown) is None and len(shown_rows(busy)) == 5
+    place_arrivals.CHAT_ROW_CAP, cap = 2, place_arrivals.CHAT_ROW_CAP
+    try:
+        row, *followed = shown_rows(busy)
+    finally:
+        place_arrivals.CHAT_ROW_CAP = cap
+    assert [item["content"] for item in followed] == ["Word 15.", "Word 16."] and "(its newest 2 messages were read)" in row["host_note"]
 
 
 def test_a_version_counts_by_the_moment_it_was_written_and_only_when_the_words_changed(tmp_path, work):
@@ -368,6 +432,11 @@ def test_the_newest_showings_ride_within_one_bound_and_the_rest_are_named(tmp_pa
     gap, *rows = shown_rows(work)
     assert [row["msg_id"] for row in rows] == [long[3], long[0]] and all(address in gap["content"] for address in long[1:3])
     assert "too long" in evidence_refusal(work, _said(tmp_path, "y" * _SHOWN_CHARS, client_message_id="huge")).text
+    after, place = _work(tmp_path), _post(tmp_path, WORDS, "70.2", 12)
+    later = [_post(tmp_path, f"{n} " + "w" * (_SHOWN_CHARS // 3), f"71.{n}", 13 + n) for n in range(4)]
+    assert evidence_refusal(after, place) is None
+    gap, *rows = shown_rows(after)  # what followed takes the room the shown rows leave, the newest first
+    assert [row["msg_id"] for row in rows] == [place, *later[2:]] and f"2 of what followed is not repeated, for want of room: from {later[0]} to {later[1]}" in gap["content"]
     for spare in range(300, 1300, 100):  # a message is refused, or shown whole: never accepted and then left out
         edge, alone = _said(tmp_path, "z" * (_SHOWN_CHARS - spare), client_message_id=f"edge-{spare}"), _work(tmp_path)
         assert (evidence_refusal(alone, edge) is None) is ([row.get("msg_id") for row in shown_rows(alone)] == [edge]), spare
