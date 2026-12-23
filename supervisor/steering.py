@@ -610,30 +610,31 @@ def _letter(ctx: Any, debt: Dict[str, Any]) -> str:
     """What the act's sender reads, in the words of the one cause table (a start's: ``promotion_intent.start_letter``)."""
     from ouroboros.owner_relay import quote_receipt_address
     from ouroboros.project_dialogue import ROUTING_REFUSAL_CAUSES
-    from ouroboros.projects_registry import task_presentation_name
-    from ouroboros.promotion_intent import start_letter
+    from ouroboros.promotion_intent import named_work, sender_name, start_letter
     from ouroboros.task_results import load_task_result
 
-    evt, target, reason, unknown = debt["event"], debt["target"], debt["reason"], debt["outcome"] == "unknown"
+    root, evt, target, reason = ctx.DRIVE_ROOT, debt["event"], debt["target"], debt["reason"]
+    unknown, place = debt["outcome"] == "unknown", "presence_binding_id" in evt
     if debt["start"]:
-        return start_letter(evt, reason, debt["detail"], unknown=unknown)
-    record = load_task_result(ctx.DRIVE_ROOT, target) or {}
-    title = task_presentation_name(record, fallback="")
-    work = f'"{title}" ({target})' if title else target
-    if unknown:
-        return (f"The program cannot tell whether the note to {work}, sent {_sent_at(evt)} UTC, arrived: its mailbox write "
-                "could not be verified. Read that work before repeating it.")
-    cause = ROUTING_REFUSAL_CAUSES.get(reason, reason)
-    if reason == "target_unknown" and record.get("status") == "requested":  # it never ran, so "no longer" would be untrue
-        cause = "its start is not confirmed yet"
-    elif reason == "target_unknown" and (record.get("promotion_admission") or {}).get("status") in {"rejected", "not_started"}:
-        cause = "that task did not start"
+        return start_letter(root, evt, reason, debt["detail"], unknown="its admission could not be confirmed" if unknown else "")
+    record = load_task_result(root, target) or {}
+    about = (f"from {sender_name(root, debt['teller'])} to {named_work(target, {} if place else record)}, "
+             f"sent {_sent_at(evt)} UTC,")
     quoted = [address for quote in evt.get("quotes") or []
               if (address := quote_receipt_address(quote.get("source") or {}, quote.get("owner_row") or {}))]
-    return (f"Note to {work}, sent {_sent_at(evt)} UTC, was not delivered: {cause}."
-            + (f' It said: "{evt["message"]}"' if str(evt.get("message") or "").strip() else "")
-            + (f" It quoted my human: {', '.join(quoted)}." if quoted else "")
-            + (f" get_task_result({target!r}) shows what became of it." if record else ""))
+    said = ((f' It said: "{evt["message"]}"' if str(evt.get("message") or "").strip() else "")
+            + (f" It quoted my human: {', '.join(quoted)}." if quoted else ""))
+    if unknown:
+        return (f"The program cannot tell whether the note {about} arrived: its mailbox write could not be verified. "
+                f"Read that work before repeating it.{said}")
+    cause = ROUTING_REFUSAL_CAUSES.get(reason, reason)
+    if reason == "target_unknown":  # the table's "no longer running" is untrue of a work that never ran
+        admission = (record.get("promotion_admission") or {}).get("status")
+        cause = ("no work with this id is recorded" if not record else
+                 "its start is not confirmed yet" if record.get("status") == "requested" else
+                 "that task did not start" if admission in {"rejected", "not_started"} else cause)
+    return (f"Note {about} was not delivered: {cause}.{said}"
+            + (f" get_task_result({target!r}) shows what became of it." if record and not place else ""))
 
 
 def _my_humans(work: Dict[str, Any]) -> bool:

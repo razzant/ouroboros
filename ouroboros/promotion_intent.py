@@ -53,14 +53,33 @@ def refusal_words(reason: Any, detail: Any = "", *, mine: bool = False) -> str:
     return said + (f". {MINE_WAY_FORWARD.rstrip('.')}" if mine and reason.startswith("consciousness_") else "")
 
 
-def start_letter(intent: dict, reason: Any = "", detail: Any = "", *, unknown: bool = False) -> str:
-    """What the sender of a start hears when it did not land, or when nobody can tell (``unknown``)."""
+def named_work(tid: str, record: Any) -> str:
+    """A work as an answer or a letter names it: its title and id, or the id alone where no title is known or may be told
+    (an empty ``record``: a place learns no more of a work than the id it named)."""
+    from ouroboros.projects_registry import task_presentation_name
+
+    title = task_presentation_name(record, fallback="")
+    return f'"{title}" ({tid})' if title else tid
+
+
+def sender_name(root: Any, tid: str) -> str:
+    """The work that sent an act, as the letter about it names it: whoever reads it may be its root or its room. A
+    place's by its id."""
+    from ouroboros.dialogue_provenance import presence_task_binding
+
+    record = load_task_result(root, tid) or {}
+    return named_work(tid, {} if presence_task_binding(record) is not None else record)
+
+
+def start_letter(root: Any, intent: dict, reason: Any = "", detail: Any = "", *, unknown: str = "") -> str:
+    """What the sender of a start hears when it did not land, or when nobody can tell (``unknown``: how that came)."""
     tid, title = str(intent.get("task_id") or ""), str(intent.get("title") or "")
-    named = f'{tid} "{title}"' if title else tid
+    named = (f'{tid} "{title}"' if title else tid) + f", sent by {sender_name(root, start_sender(intent))},"
+    words = refusal_words(reason, detail, mine=intent.get("own_declared") is True)
     if unknown:
-        return (f"The program cannot tell whether task {named} started: it stopped in the middle of admitting it. "
+        return (f"The program cannot tell whether task {named} started: {unknown}{words}. "
                 f"get_task_result({tid!r}) shows what is recorded.")
-    return (f"Task {named} did not start{refusal_words(reason, detail, mine=intent.get('own_declared') is True)}. "
+    return (f"Task {named} did not start{words}. "
             f"Its whole assignment is kept: get_task_result({tid!r}, authority_fields=['promotion_intent']).")
 
 
@@ -140,8 +159,9 @@ def reconcile_promotion_intents(root: Any, *, protected: set[str], debt: str = "
         if not tid or tid in protected or admission.get("status") != "emitted":
             continue
         token, intent = admission.get("routing_token"), row.get("promotion_intent") or {}
-        letters = {status: start_letter(intent, "the program restarted before it was admitted", unknown=status != "not_started")
-                   for status in ("not_started", "unconfirmed")} if start_sender(intent) else {}
+        letters = {"not_started": start_letter(root, intent, "the program restarted before it was admitted"),
+                   "unconfirmed": start_letter(root, intent, unknown="it stopped in the middle of admitting it"),
+                   } if start_sender(intent) else {}
 
         def reconcile(current, _incoming):
             actual = current.get("promotion_admission") or {}

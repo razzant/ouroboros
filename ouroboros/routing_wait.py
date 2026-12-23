@@ -382,7 +382,7 @@ def append_sent_acts(root: Path, messages: list, sent: list[dict]) -> bool:
             settled = _settled_act(root, message, row)
             if not settled.get("status") or settled.get("reason") == "confirmation_timeout":
                 continue  # nothing recorded yet: it is still queued
-            act = routing_act_fields(row, settled)
+            act = {**routing_act_fields(row, settled), **({"target_label": ""} if ref.get("by_id") else {})}
             queued = settled.get("queue_snapshot_persisted") is True  # admitted, whatever its receipt line did
             if act["status"] == "scheduled" or queued:
                 act.update(_landed_start_facts(root, act["target"], settled), status="scheduled")

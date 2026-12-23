@@ -97,7 +97,7 @@ def test_a_note_is_answered_at_once_and_told_once_when_the_late_lane_delivers_it
     answer = _tell_task(ctx, TARGET, "The east case is ready.")
 
     [event] = desk.lane
-    assert answer == (f'Queued for "Catalogue the moths" ({TARGET}), not delivered yet; relay_id={event["relay_id"]}. '
+    assert answer == (f'Queued for delivery to "Catalogue the moths" ({TARGET}); relay_id={event["relay_id"]}. '
                       "If it is refused, that comes back here while this work runs, later to its room or its result. "
                       "Nothing to check or send again.")
     assert reads == [] and ctx._active_builtin_tool_result is None, "no look at the lane, and no error"
@@ -178,7 +178,7 @@ def test_a_note_refused_while_its_sender_works_comes_back_as_one_system_letter(d
 
     [letter] = letters(desk.mail(TELLER))
     assert letter["provenance"] == "system" and letter["source_task_id"] == TARGET
-    assert letter["text"].startswith(f'Note to "Catalogue the moths" ({TARGET}), sent ')
+    assert letter["text"].startswith(f'Note from {TELLER} to "Catalogue the moths" ({TARGET}), sent ')
     assert "UTC, was not delivered: that task is no longer running." in letter["text"]
     assert letter["text"].endswith(
         f'It said: "The east case is ready." get_task_result({TARGET!r}) shows what became of it.')
@@ -191,7 +191,7 @@ def test_a_note_refused_while_its_sender_works_comes_back_as_one_system_letter(d
     messages = []
     controls = _drain_incoming_messages(messages, stdqueue.Queue(), desk.root, TELLER, None, set(), owner_ctx=ctx)
     assert controls["agent_note"] is True, "a final answer waits one round for it"
-    assert messages[0]["content"].startswith("[System task message]\nNote to ")
+    assert messages[0]["content"].startswith("[System task message]\nNote from ")
 
 
 def test_a_sleep_on_that_very_work_ends_with_the_refusal(desk, monkeypatch):
@@ -230,7 +230,7 @@ def test_a_finished_works_refusal_opens_exactly_one_turn_in_its_own_room(desk, m
     desk.end(TELLER)
     desk.catch_up()
     assert desk.turns == [], "its own last words may still be on their way"
-    assert list(desk.owed().values())[0]["letter"].startswith("Note to "), "meanwhile the letter is kept, not the event"
+    assert list(desk.owed().values())[0]["letter"].startswith("Note from "), "meanwhile the letter is kept, not the event"
 
     past.clear()
     desk.tick()
@@ -239,7 +239,7 @@ def test_a_finished_works_refusal_opens_exactly_one_turn_in_its_own_room(desk, m
     token = metadata.pop("act_refused")
     assert where == chat and metadata == {"work_kind": "owner", **({"project_id": "moth-hall"} if project else {})}
     heading, letter = text.split("\n", 1)
-    assert heading == "[From the program that runs me, not from my human]" and letter.startswith('Note to "Moths"')
+    assert heading == "[From the program that runs me, not from my human]" and letter.startswith(f'Note from {TELLER} to "Moths"')
     assert desk.owed() == {} and token and not letters(desk.mail(TELLER))
 
     from ouroboros.dialogue_provenance import run_origin
@@ -425,9 +425,9 @@ def test_a_start_the_restart_cut_is_told_and_never_started(desk, claimed):
     [letter] = letters(desk.mail(TELLER))
     tid = event["task_id"]
     assert letter["text"] == (
-        f'The program cannot tell whether task {tid} "East case" started: it stopped in the middle of admitting it. '
+        f'The program cannot tell whether task {tid} "East case", sent by {TELLER}, started: it stopped in the middle of admitting it. '
         f"get_task_result('{tid}') shows what is recorded." if claimed else
-        f'Task {tid} "East case" did not start: the program restarted before it was admitted. '
+        f'Task {tid} "East case", sent by {TELLER}, did not start: the program restarted before it was admitted. '
         f"Its whole assignment is kept: get_task_result('{tid}', authority_fields=['promotion_intent']).")
     assert desk.lane == [] and desk.pending == [] and desk.owed() == {}
 
@@ -473,10 +473,53 @@ def test_the_door_refuses_only_what_the_targets_own_record_already_says(desk, mo
 
     with monkeypatch.context() as busy:
         busy.setattr("ouroboros.task_results.load_task_result", unreadable)
-        assert _tell_task(ctx, "ended", "Hello.").startswith("Queued for ended,")
-    assert _tell_task(ctx, "never-heard-of", "Hello.").startswith("Queued for never-heard-of,"), "absent is no refusal here"
+        assert _tell_task(ctx, "ended", "Hello.").startswith("Queued for delivery to ended;")
+    assert _tell_task(ctx, "never-heard-of", "Hello.").startswith("Queued for delivery to never-heard-of;"), "absent is no refusal here"
     desk.catch_up()
-    assert len(letters(desk.mail(TELLER))) == 2, "the supervisor judges both when they arrive"
+    old, absent = (row["text"] for row in letters(desk.mail(TELLER)))  # the supervisor judges both when they arrive
+    assert 'to "Old case" (ended), sent' in old and "that task is no longer running." in old and "get_task_result('ended')" in old
+    assert "to never-heard-of, sent" in absent and "was not delivered: no work with this id is recorded." in absent
+    assert "get_task_result" not in absent, "nothing is recorded there to read"
+
+
+def test_a_place_learns_no_title_of_a_work_that_is_not_its_own(desk):
+    """A place's turn talks to people outside: the answer, the refusal and the landing name the id it gave, nothing more."""
+    here = {"presence": {"binding_id": "example-place"}}
+    desk.work("place-turn", title="What the visitor asked", metadata=here)
+    place = desk.teller("place-turn", chat=1 << 40, **here)
+    desk.work("owner-turn", title="Sell the moth collection")
+    desk.work("elsewhere", title="The other visitor's order", metadata={"presence": {"binding_id": "another-place"}})
+    desk.work("own-root", title="Count the moths", metadata={"presence_binding_authority": {"binding_id": "example-place"}})
+    for target in ("owner-turn", "elsewhere", "own-root"):
+        assert _tell_task(place, target, "Hello.").startswith(f"Queued for delivery to {target}; relay_id=")
+    desk.catch_up()
+    refused = [row["text"] for row in letters(desk.mail("place-turn"))]
+    assert [text.split(", sent ")[0] for text in refused] == ["Note from place-turn to owner-turn", "Note from place-turn to elsewhere"]
+    _shown, [row] = boundary(desk, place)
+    assert "steer_task → own-root: delivered" in row["content"], row["content"]
+    write_queue_document(desk.root / "state" / "queue_snapshot.json",
+                         {"running": [{"id": "owner-turn", "task": desk.running["owner-turn"]["task"]}], "pending": []})
+    at_the_door = _tell_task(place, "owner-turn", "Hello.")
+    assert at_the_door == "TELL_REJECTED: owner-turn: presence_work_not_related. Nothing was delivered."
+    for told in (*refused, row["content"], at_the_door):
+        assert not any(word in told for word in ("moth", "order", "visitor", "get_task_result")), told
+
+
+def test_a_note_nobody_could_verify_comes_back_with_its_words(desk, monkeypatch):
+    from ouroboros import owner_relay
+
+    desk.work(TARGET, title="Moths")
+    desk.work(TELLER, title="Coordinator")
+    _tell_task(desk.teller(), TARGET, "The east case is ready.")
+
+    def torn(*_args, **_kwargs):
+        raise owner_relay.RelayWriteUnconfirmed("the row was not read back")
+
+    monkeypatch.setattr(owner_relay, "write_relay", torn)
+    desk.catch_up()
+    [letter] = letters(desk.mail(TELLER))
+    assert letter["text"].startswith(f'The program cannot tell whether the note from "Coordinator" ({TELLER}) to "Moths" ({TARGET}), sent ')
+    assert letter["text"].endswith('Read that work before repeating it. It said: "The east case is ready."')
 
 
 def test_an_act_that_cannot_be_saved_is_never_sent(desk, monkeypatch):
@@ -544,10 +587,13 @@ def test_a_start_whose_source_failed_is_told_once_and_keeps_its_assignment(desk,
     [letter] = letters(desk.mail(TELLER))
     assert desk.owed() == {}
     if lost:
-        assert letter["text"].startswith(f'The program cannot tell whether task {tid} "East case" started')
+        assert letter["text"] == (
+            f'The program cannot tell whether task {tid} "East case", sent by {TELLER}, started: its admission could not be '
+            "confirmed: the source hand-off could not be published: ZeroDivisionError: division by zero. "
+            f"get_task_result('{tid}') shows what is recorded."), "the program never stopped, so it does not say so"
         return
     assert letter["text"] == (
-        f'Task {tid} "East case" did not start: the project folder could not be attached: no such branch. '
+        f'Task {tid} "East case", sent by {TELLER}, did not start: the project folder could not be attached: no such branch. '
         f"Its whole assignment is kept: get_task_result('{tid}', authority_fields=['promotion_intent']).")
     assert '"objective": "Draw it."' in _get_task_result(ctx, tid, authority_fields=["promotion_intent"]), "the named reader"
     ordinary = _get_task_result(ctx, tid)

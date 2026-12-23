@@ -31,7 +31,7 @@ def _hand_arrival(ctx, target: str, selector) -> str:
 
 
 def _door_check(ctx, event: dict) -> tuple[str, str]:
-    """``(the target's title, why it can take no note)``, each ``""`` when unknown, from the target's own record read once.
+    """``(how the answer names the target, why it can take no note or "")``, from the target's own record read once.
 
     A settled record or a helper's refuses on the spot, and so does a work that its record, or for a record naming no
     place its published queue row, shows is not the sending place's (as for a place's reads and cancels). An absent,
@@ -39,29 +39,30 @@ def _door_check(ctx, event: dict) -> tuple[str, str]:
     from types import SimpleNamespace
 
     from ouroboros.dialogue_provenance import is_presence_task, presence_metadata_relation, presence_queue_task
-    from ouroboros.projects_registry import task_presentation_name
+    from ouroboros.promotion_intent import named_work
     from ouroboros.task_results import load_task_result
     from ouroboros.task_status import SETTLED_STATUSES
     from ouroboros.tool_access import canonical_data_root
 
-    root, target, title = canonical_data_root(ctx), event["target_task_id"], ""
+    root, target, place = canonical_data_root(ctx), event["target_task_id"], "presence_binding_id" in event
+    named = target
     try:
         record = load_task_result(root, target) or {}
-        title = task_presentation_name(record, fallback="")
+        named = named_work(target, {} if place else record)  # whose work it is may be judged only when the note arrives
         if record.get("status") in SETTLED_STATUSES:
-            return title, "target_finished"
+            return named, "target_finished"
         if record.get("delegation_role") == "subagent":
-            return title, "subagent_target"
-        if record and "presence_binding_id" in event and not is_presence_task(record):
+            return named, "subagent_target"
+        if record and place and not is_presence_task(record):
             from supervisor.steering import _presence_target_refused  # the one reading of whose work this is
 
             names_place = presence_metadata_relation(record.get("metadata")) is not None
             row = record if names_place else presence_queue_task(root, target)
             if row and _presence_target_refused(SimpleNamespace(DRIVE_ROOT=root), event, row):
-                return title, "presence_work_not_related"
+                return named, "presence_work_not_related"
     except Exception:
         log.debug("tell_task: the record of %s was not read at the door", target, exc_info=True)
-    return title, ""
+    return named, ""
 
 
 def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, summary: str = "", arrival: bool | str = False) -> str:
@@ -126,7 +127,7 @@ def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, sum
     if (binding := presence_caller_binding(ctx)) is not None:
         event.update(presence_binding_id=binding, sender_origin=presence_sender_origin(ctx))
     replyable = event["issuer"]["kind"] == ISSUER_OWNER_TURN and binding is None
-    title, reason = _door_check(ctx, event)
+    work, reason = _door_check(ctx, event)
     detail = ""
     if not reason:
         sent = send_act(ctx, event, **({"about_work": target} if replyable else {}))
@@ -142,9 +143,8 @@ def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, sum
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",  # the handover stands
             text=f"{handed} Its separate note was not delivered: {said}{facts}",
             meta={"reason_code": reason, "arrival_handed": True}))
-    work = f'"{title}" ({target})' if title else target
     result = ((f"{handed} Its separate note: " if handed else "")
-              + f"Queued for {work}, not delivered yet; relay_id={relay_id}. {RETURN_PROMISE} "
+              + f"Queued for delivery to {work}; relay_id={relay_id}. {RETURN_PROMISE} "
                 "Nothing to check or send again.")
     if replyable:
         result += f"\nFor a reply confirming this handoff, use finish_task(about_work={task_id!r}, …) so Replies address it."
