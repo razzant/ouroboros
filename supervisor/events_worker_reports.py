@@ -343,21 +343,19 @@ def _handle_ui_i18n_updated(evt: Dict[str, Any], ctx: Any) -> None:
 
 def _handle_mcp_signed_in(evt: Dict[str, Any], ctx: Any) -> None:
     """A turn finished a remote MCP server's sign-in (``remote_mcp_sign_in``); this process owns the tool
-    catalog, so it lists that server again, on its own thread: a listing waits on the network."""
-    server_id = evt.get("server_id")
-    if not isinstance(server_id, str) or not server_id.strip():
+    catalog, so it lists the signed-in configuration again, on its own thread."""
+    server_id, expected, consent = (evt.get(key) for key in ("server_id", "expected_identity", "expected_consent"))
+    if not all(isinstance(value, str) and value.strip() for value in (server_id, expected, consent)):
         return
 
     def _list() -> None:
         try:
-            from ouroboros.mcp_client import ensure_configured_from_settings, get_manager
+            from ouroboros.mcp_client import get_manager
 
-            ensure_configured_from_settings()
-            get_manager().refresh_server(server_id.strip())
+            # Refresh reads the saved configuration under the listing lock before contacting this server.
+            get_manager().refresh_server(server_id.strip(), expected_identity=expected, expected_consent=consent)
         except Exception:
-            log.warning("MCP listing after sign-in failed for %s", server_id, exc_info=True)
-
-    import threading
+            log.warning("MCP listing after worker sign-in could not finish")
 
     threading.Thread(target=_list, name="mcp-signed-in", daemon=True).start()
 
