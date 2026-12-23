@@ -193,8 +193,9 @@ def test_a_red_end_its_record_does_not_explain_is_no_green_answer(cli, monkeypat
     (cli.REPO / "web/tests").mkdir()
     (cli.REPO / "web/tests/x.test.js").write_text("", encoding="utf-8")
     monkeypatch.setattr(preflight_node, "run_node_tests", lambda *args, **alone: node)
-    code, _reds, said = _ask(cli, capsys, "--base", "HEAD", "web/tests/x.test.js")
+    code, _reds, said = _ask(cli, capsys, "--base", "HEAD", "web/tests/x.test.js::one of them")
     assert code == 1 and f"DID NOT FINISH: the Node lane ended with {node.get('returncode')}" in said
+    assert "NOT RUN HERE: web/tests/x.test.js::one of them by itself: a web test runs with its whole file" in said
     assert node.get("reap_error", "") in said
 
 

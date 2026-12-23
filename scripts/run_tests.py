@@ -522,9 +522,8 @@ def _whose(args, evidence, named) -> int:
     for stream in (sys.stdout, sys.stderr):  # a Windows console's encoding lacks what a test may say
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
-    root, scratch = evidence or pathlib.Path(tempfile.mkdtemp(prefix="ouroboros-whose-")), pathlib.Path(tempfile.mkdtemp(prefix="whose-"))
+    root = evidence or pathlib.Path(tempfile.mkdtemp(prefix="ouroboros-whose-"))
     root.mkdir(parents=True, exist_ok=True)
-    (scratch / EVIDENCE_POINTER).write_text(str(root), encoding="utf-8")
     os.environ.pop(TEST_DURATIONS_ENV, None)  # a file asked only for its red tests is no weight
     try:
         _retain_selected_evidence(root)
@@ -533,7 +532,8 @@ def _whose(args, evidence, named) -> int:
         print(f"nothing ran: {exc}", file=sys.stderr)
         return 2
     print(f"=== whose: {len(selection.files)} Python modules, {len(web)} web test files; base {selection.base}", flush=True)
-    unfinished: list = []
+    scratch, unfinished = pathlib.Path(tempfile.mkdtemp(prefix="whose-")), []
+    (scratch / EVIDENCE_POINTER).write_text(str(root), encoding="utf-8")
 
     def run_pytest(spec, _left, *node):
         command = [sys.executable, "-m", "pytest", *launch_args(spec.args), "--ci-evidence-dir", str(root / spec.label)]
@@ -588,7 +588,7 @@ def _whose(args, evidence, named) -> int:
             journal = root / f"inventory-{spec.label}.jsonl"
             session, (inventory[spec.label], problem) = whose.read_session(journal, code), read_inventory(root, spec.label)
             ran, skipped = ran + len(session.finished - session.skipped), skipped + len(session.skipped)
-            met |= session.expected | session.failures.keys()
+            met |= session.expected | session.skipped | session.failures.keys()
             if code == 1 and session.whole:
                 red.append((spec, session))
             elif (problem or not session.whole) and code in (0, 1, _PYTEST_EXIT_NO_TESTS):
@@ -608,6 +608,7 @@ def _whose(args, evidence, named) -> int:
         unfinished.append("no test ran")
     notes += [f"{name}: this job has no such test" for name in named if not name.startswith("web/") and not (
         {name, name.split("::", 1)[0]} & met or any(node.startswith((name + "::", name + "[")) for node in met))]
+    notes += [f"{name} by itself: a web test runs with its whole file" for name in named if web and name.startswith("web/") and "::" in name]
     count = {key: len((record or {}).get(key, ())) for key in ("broken", "before", "flaky", "unsettled")}
     text = "\n".join([*([whose.render(record, 200_000)] if record else []), *(f"DID NOT FINISH: {why}" for why in unfinished),
                       *(f"NOT RUN HERE: {note}" for note in notes),

@@ -201,7 +201,7 @@ PROGRESS_SITES = {
     "ouroboros/loop_transport.py": (13, "connection/redial/wait notes, frozen str with dynamic times"),
     "ouroboros/peer_letters.py": (2, "a warning without the Safety audit and a refusal when the place holds delivery"),
     "ouroboros/place_projection.py": (1, "thread card's delivery and custody facts; line for text-only readers"),
-    "ouroboros/preflight_runner.py": (1, "preflight admission wait for the task that asked, with caller-specific observations"),
+    "ouroboros/preflight_runner.py": (2, "preflight admission wait for the task that asked, with caller-specific observations; the repeats of red tests, why the gate takes longer, frozen str"),
     "ouroboros/review_custody.py": (1, "seat execution phase projected onto the review's work card"),
     "ouroboros/review_seat_outcome.py": (1, "the seat produced bytes; the verdict is not inferred"),
     "ouroboros/transcript_prefix.py": (1, "per-task history retirement counts, stable card row identity"),
