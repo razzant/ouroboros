@@ -81,6 +81,8 @@ _PRICED = {"unknown_unmetered": 0, "cost_presentation": {"scope": "root_tree", "
      "; cost $2.07, its subagents included; last answered by google/gemini-4-hydrogen (openrouter)"),
     ({"cost_presentation": {"scope": "root_tree", "has_rows": True, "has_unpriced": True, "tracked_amount": 2.0}},
      "; cost Tracked: $2.00 (total unknown), its subagents included" + UNPRICED[UNPRICED.index("; last"):]),
+    ({**_PRICED, "cost_presentation": None, "cost_usd": 0.07, "cost_usd_with_children": 2.07, "cost_with_children_partial": True,
+      "model_execution": _ANSWERED}, "; cost $2.07 (upper bound, not final), its subagents included; last answered by google/gemini-4-hydrogen (openrouter)"),  # the names of an older record
     ({**_PRICED, "cost_presentation": None, "accounted_upper_bound_usd": 0.07, "accounted_upper_bound_usd_with_children": 2.07,
       "cost_with_children_partial": True, "model_execution": _ANSWERED},
      "; cost $2.07 (upper bound, not final), its subagents included; last answered by google/gemini-4-hydrogen (openrouter)"),

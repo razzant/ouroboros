@@ -500,21 +500,27 @@ class BackgroundConsciousness:
         self._record("consciousness_wake_skipped", **skip)
         return f"skipped:{reason}"
 
+    def _money_skip(self) -> Optional[Tuple[float, float, float]]:
+        """The money skip whose wait is still ahead (``_money_skip_basis``), else None: a wake since then ended it, also
+        one that chose for the next wake the very time that skip had named."""
+        basis = self._skip_basis
+        return basis if basis and basis[0] == self._next_wake_at and basis[2] >= self._last_wake_at else None
+
     def _due_at(self) -> float:
         """When the next check can come: the stored time, or, after a changed limit turned a money skip's wait into
         any skip's retry, MIN after that skip and after boot (#2654). No ledger or state read."""
-        basis = self._skip_basis
-        if basis is None or basis[0] != self._next_wake_at or basis[1] == float(get_consciousness_daily_usd()):
+        skip = self._money_skip()
+        if skip is None or skip[1] == float(get_consciousness_daily_usd()):
             return self._next_wake_at
-        return min(self._next_wake_at, max(basis[2], self._booted_at) + self.floor)
+        return min(self._next_wake_at, max(skip[2], self._booted_at) + self.floor)
 
     def _shortened(self, now: float) -> Optional[float]:
         """The new appointment of a sleep that lies further ahead than the longest wait my human gives, else None: a
         MAX set or lowered since reaches the sleep under way, counted from now. A wait a skip or a refused admission
         chose keeps its own time: its attempt stands apart from the appointment, or, once Start carried both on
-        together, is the one a money skip named (``_skip_basis``)."""
-        ceiling, skipped = self.ceiling, self._skip_basis is not None and self._skip_basis[0] == self._next_wake_at
-        if ceiling is None or skipped or self._next_wake_at != self._appointment_at or self._next_wake_at <= now + ceiling:
+        together, is the one a money skip named (``_money_skip``)."""
+        ceiling = self.ceiling
+        if ceiling is None or self._money_skip() or self._next_wake_at != self._appointment_at or self._next_wake_at <= now + ceiling:
             return None
         return now + ceiling
 

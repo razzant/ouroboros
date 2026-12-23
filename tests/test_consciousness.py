@@ -1036,7 +1036,20 @@ def test_a_longest_wait_my_human_gives_reaches_the_sleep_under_way_once_and_no_s
     alarm.start()
     assert alarm.tick(now + 3900) == "not_due" and alarm.next_wake_at == freed
     monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "40")
-    assert alarm._due_at() == now + 3600 + FLOOR, "MIN after the skip, as before the switch"
+    retry, done = now + 3600 + FLOOR, now + 3600 + FLOOR + 60
+    assert alarm._due_at() == retry, "MIN after the skip, as before the switch"
+    # That retry is a wake like any other: the next one, chosen for the very hour the skip had named, is a sleep of
+    # its own, here and after a restart, not that skip's wait due again at once.
+    monkeypatch.setattr(clock_module, "allowance_window", lambda root, now=None, **_read: AVAILABLE)
+    monkeypatch.setenv("OUROBOROS_BG_WAKEUP_MAX", "")
+    clock.store[clock_module.INTERVAL_STATE_KEY] = freed - done
+    clock.receipt["task_id"] = "wake0002"
+    finished = _launched(clock, now=retry)
+    monkeypatch.setattr(clock_module.time, "time", lambda: done)
+    finished("wake0002", True)
+    assert alarm.next_wake_at == alarm._due_at() == freed and alarm.tick(done + FLOOR) == "not_due"
+    restarted = BackgroundConsciousness(clock.root, clock.root / "repo", lambda: clock.store.get("owner_chat_id"), now=done + 1)
+    assert restarted._due_at() == freed
 
 
 def test_events_during_a_wake_never_shorten_the_next_interval(clock, monkeypatch):

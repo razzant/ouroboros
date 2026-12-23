@@ -171,11 +171,13 @@ def _wake_cost(row: Dict[str, Any]) -> str:
         tree = carrier.get("tracked_amount")
     else:
         tree, final = known.get("accounted_upper_bound_usd_with_children"), final and not row.get("cost_with_children_partial")
-    helped = (row.get("cost_accounting_status") != "unavailable" and isinstance(tree, (int, float))
-              and tree > (known["accounted_upper_bound_usd"] or 0))
+    said, helped = row, False
+    if row.get("cost_accounting_status") != "unavailable" and isinstance(tree, (int, float)):
+        said = {**row, **dict.fromkeys(COST_ALIAS_PAIRS[0], tree), "cost_final": final}
+        helped = tree > (known["accounted_upper_bound_usd"] or 0)
     execution = row.get("model_execution") if isinstance(row.get("model_execution"), dict) else {}
     model, route = execution.get("used_model"), "this computer" if execution.get("used_local") else execution.get("provider")
-    return ("; cost " + cost_display({**row, COST_ALIAS_PAIRS[0][0]: tree, "cost_final": final} if helped else row)
+    return ("; cost " + cost_display(said)
             + (", its subagents included" if helped else "") + (f"; last answered by {model} ({route or 'route not recorded'})" if model else ""))
 
 
