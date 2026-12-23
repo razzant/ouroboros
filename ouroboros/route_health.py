@@ -330,7 +330,12 @@ def extract_provider_words(
     folded = " ".join(text.split()).strip()
     if not folded:
         return ""
-    return folded if len(folded) <= limit else folded[: max(1, limit - 1)].rstrip() + "…"
+    return _whole_words(folded, limit)
+
+
+def _whole_words(text: str, limit: int) -> str:
+    """``text`` within ``limit``, cut between words: these words are links on a card, and half an address leads elsewhere."""
+    return text if len(text) <= limit else text[: max(1, limit - 1)].rsplit(" ", 1)[0].rstrip() + "…"
 
 
 def extract_openrouter_attempts(
@@ -770,7 +775,7 @@ def announce_api_key_wait(waiter: Any, error: Exception, model: str, reason: str
     status = error.status_code if isinstance(error, ApiKeyBodyRefusal) else (
         None if getattr(error, "stream_rejected", False) is True else exception_status_code(error))
     announce_api_connection_refusal(
-        waiter.canonical_root, model=model, task_id=waiter.task_id, task=waiter.task, event_queue=waiter.event_queue,
+        waiter.canonical_root, model=model, task_id=waiter.task_id, task=waiter.task, event_queue=waiter.event_queue, waits=True,
         failure={"ts": utc_now_iso(), "status_code": status, "provider_code": reason,
                  "physical_attempt_id": getattr(capture, "attempt_id", ""), "upstream": extract_openrouter_attempts(exc=error),
                  "failure_code": "auth_error" if reason == API_KEY_AUTH else "quota_exhausted",
@@ -883,7 +888,7 @@ def terminal_connection_refusal_fact(
         "connection_id": cid,
         "connection_display": connection_display_for_id(parsed.kind, parsed.connection) or cid,
         "status_code": status if isinstance(status, int) else None,
-        "words": " ".join(words.split()).strip()[:200],
+        "words": _whole_words(" ".join(words.split()), 200),
         "org_fixed": is_org_fixed_connection(cid),
     }
 

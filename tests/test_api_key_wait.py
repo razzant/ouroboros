@@ -413,6 +413,7 @@ def test_persistent_fallback_switch_waits_for_its_choice_before_sending(scenario
         waiting, = waiter.read_rows().values()
         assert (waiting["state"], waiting["role"], waiting["model"], waiting["refusal_code"]) == (
             "waiting", "fallback:0", FALLBACK, API_KEY_AUTH)
+        assert waiting["refusal_words"] == "Synthetic provider refusal", "the card says the refusal itself, not only its kind"
         if not replies:
             assert persisted_routes() == (PRIMARY, FALLBACK)
             press.update(request_id=request_id, decision_id=f"model_wait:{TASK}:{waiting['wait_id']}",
