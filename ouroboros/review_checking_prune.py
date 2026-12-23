@@ -17,6 +17,11 @@ leftovers expire; a refresh's staging goes once its seat's lock is free, and an 
 staging inside a seat at once (a pristine copy). Evidence, markers and the frozen views needed
 by uncaptured copies stay.
 
+Copies are judged in name order, in turns: a pass ends at the first copy past its time (``enough``) and names where it
+stood (``cursor``) and what it kept so far (``lap``), which the job row carries to the next pass, a restarted server's
+too. The pass that judges the last copy ends the lap: only it reads what every copy that stays needs, and so only it
+retires the checkouts and the views below.
+
 The views pass runs once per process (``views_since``: when the process began), under the
 lock (``.views.lock`` beside ``views/``) a freeze takes to reuse or publish a view. It removes
 discarded views, and a view that no seat holding a copy needs and whose last use predates the
@@ -51,6 +56,7 @@ import json
 import os
 import pathlib
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, Mapping, Optional
@@ -673,14 +679,32 @@ def retire_orphan_checkouts(data_root: Any, chosen: list, live: Callable[[str], 
         _PASS_LOCK.release()
 
 
+def prune_in_turns(data_root: Any, live_task_ids: Any, seconds: float, **options: Any) -> Dict[str, Any]:
+    """The server's pass: SECONDS of judging, from the place the last pass left on the job row. A lap over hundreds of
+    copies outlives a server; one that began again at the first name with every restart never reached the last."""
+    from ouroboros import maintenance_jobs
+
+    row, until = maintenance_jobs.job(data_root, "review_checkout_prune") or {}, time.monotonic() + seconds
+    place = {"cursor": str(row.get("cursor") or ""), "lap": row.get("lap") or []}
+    report = prune_review_checkouts(data_root, live_task_ids, enough=lambda: time.monotonic() > until,
+                                    after=place["cursor"], lap=place["lap"], **options)
+    reached = {key: report.pop(key, value) for key, value in place.items()}
+    if reached != place:  # also of a pass a Restart ends
+        maintenance_jobs.record(data_root, "review_checkout_prune", **reached)
+    return report
+
+
 def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: Optional[float] = None,
                            retention_days: Optional[int] = None, now: Optional[float] = None,
-                           stop: Optional[Callable[[], bool]] = None) -> Dict[str, Any]:
+                           stop: Optional[Callable[[], bool]] = None, enough: Optional[Callable[[], bool]] = None,
+                           after: str = "", lap: Any = ()) -> Dict[str, Any]:
     """One pass over ``state/review_checkouts`` (see the module docstring).
 
     ``live_task_ids`` is a set or a callable asked again for each thread seat; ``stop`` is
-    asked before each seat. ``views_done`` reports a completed views pass, ``partial`` one whose
-    checkouts were not judged (a busy or unread seat, a stop, an unreadable review state)."""
+    asked before each seat, ``enough`` before each copy after the first. ``after`` and ``lap`` are the last pass's
+    ``cursor`` and ``lap``, both empty once a lap ended. ``views_done`` reports a completed views pass, ``partial`` one
+    that did not end its lap or whose checkouts were not judged (a busy or unread seat, a stop, an unreadable review
+    state)."""
     from ouroboros import delegate_custody_current as current
     from ouroboros.body_candidate import _recorded_terminal
     from ouroboros.maintenance_jobs import Holds
@@ -689,9 +713,10 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
     base = (pathlib.Path(data_root) / "state" / "review_checkouts").resolve(strict=False)
     seats, view_root = base / "seats", base / "views"
     views = views_since is not None
-    holds = Holds()  # the shared retirer shape (maintenance_jobs.record_pass): each kept copy by its typed reason
+    holds = Holds(lap)  # the shared retirer shape (maintenance_jobs.record_pass): each kept copy by its typed reason
     report: Dict[str, Any] = {"released": 0, "removed": 0, "kept": 0, "busy": 0, "capture_failed": 0,
-                              "checkouts_removed": 0, "checkouts_kept": 0, "errors": [], "holds": holds.rows()}
+                              "checkouts_removed": 0, "checkouts_kept": 0, "errors": [], "holds": holds.rows(),
+                              "cursor": after, "lap": holds.rows()}
     checkouts = _checkout_entries(base)
     if not (seats.is_dir() or checkouts or views and view_root.is_dir()):
         return {**report, "views_done": views}
@@ -702,9 +727,6 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
             return {**report, "skipped": "custody_unreadable", "rested": True}
         live = live_task_ids if callable(live_task_ids) else (lambda: live_task_ids)
         stopped = stop or (lambda: False)
-        if views:  # existing once-per-process recovery pass; no periodic historical scan
-            from ouroboros.workspace_preflight import restore_seat_scratch_notes
-            restore_seat_scratch_notes(data_root, stop=stopped)
         cutoff = age_cutoff(get_gc_retention_days() if retention_days is None else retention_days, now)
         named, kept_views, unread, busy, sources = set(), set(), [], [], set()
         unknown_source = False
@@ -810,8 +832,8 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                 if held:
                     remove(entry)
 
-        def seat(home: pathlib.Path) -> set:
-            """One seat home; returns the views it still needs."""
+        def seat(home: pathlib.Path, judge: bool) -> set:
+            """One seat home; returns the views it still needs. JUDGE: a copy this pass decides; any other stays."""
             nonlocal unknown_source
             area = unindexed(home, "area")
             if home.is_symlink():  # never followed; it names no copy this pass could own
@@ -829,7 +851,8 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
             with _seat_locked(lock_home, wait=False) as held:  # same owner for active and relocated thread turns
                 if not held:  # a worker is changing it; the views it needs are read in a later pass
                     report["busy"] += 1
-                    holds.note("seat_busy", home.name)
+                    if judge:
+                        holds.note("seat_busy", home.name)
                     busy.append(home.name)
                     return set()
                 try:
@@ -851,7 +874,7 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                         if not thread:  # a copy already gone holds no scratch (a handoff a crash interrupted)
                             scratch(home, str(task_id or ""))
                         return set()
-                    kept = retire(home, area)
+                    kept = retire(home, area) if judge else True
                 except Exception as exc:  # its views are known and stay; the views pass need not wait for it
                     report["errors"].append(f"{home.name}: {type(exc).__name__}: {exc}")
                     kept = True
@@ -863,21 +886,50 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                         report["errors"].append(f"{home.name}: {type(exc).__name__}: {exc}")
                 return views_of if kept else set()
 
-        for home in sorted(seats.iterdir()) if seats.is_dir() else ():
-            if stopped():
-                return {**report, "skipped": "stopped", "rested": True}
+        def visit(home: pathlib.Path, judge: bool = False) -> None:
+            seen.add(home.name)
             try:
                 if home.name.startswith(".next-"):
                     staging(home)
                 elif home.is_symlink() or home.is_dir():  # a stray file (.DS_Store) is not a seat
-                    kept_views |= seat(home)
+                    kept_views.update(seat(home, judge))
             except Exception as exc:  # a seat whose views are unknown never stops the pass; it keeps every view
                 unread.append(home.name)
                 report["errors"].append(f"{home.name}: {type(exc).__name__}: {exc}")
+
+        homes, seen = sorted(seats.iterdir()) if seats.is_dir() else [], set()
+        for home in homes:
+            if home.name <= after or not _copy_present(home):
+                continue
+            if stopped():  # what it released is on record; one that judged nothing rested
+                return {**report, "skipped": "stopped", "rested": not seen, "partial": True}
+            if seen and enough is not None and enough():
+                return {**report, "partial": True}
+            visit(home, judge=True)
+            report["cursor"] = home.name
+        for home in homes:  # the lap ends: what the copies the passes before judged still need
+            if home.name > after:
+                break
+            if stopped():
+                return {**report, "skipped": "stopped", "rested": not seen, "partial": True}
+            if _copy_present(home):
+                visit(home)
+        report["lap"] = [dict(row) for row in holds.rows()]  # the copies' own: the checkouts are judged whole each time
         if checkouts and not unread and not busy and not unknown_source and not stopped():
             _retire_checkouts(data_root, checkouts, live, cutoff, sources, stopped, holds, report)
         elif checkouts:  # a seat could not be judged: the checkouts wait, and the row keeps their holds
             report["partial"] = True
+        if stopped():  # the lap's end, and the checkouts it had not judged, is the next pass's
+            return {**report, "skipped": "stopped", "partial": True}
+        report.update(cursor="", lap=[])  # before the homes that hold no copy: a busy installation has thousands
+        if views:  # existing once-per-process recovery pass; no periodic historical scan
+            from ouroboros.workspace_preflight import restore_seat_scratch_notes
+            restore_seat_scratch_notes(data_root, stop=stopped)
+        for home in homes:
+            if stopped():
+                return {**report, "skipped": "stopped"}  # the lap is whole, only the views wait
+            if home.name not in seen:
+                visit(home)
         if views and not unread and not stopped():
             doomed = []
             with _seat_locked(base, wait=False, name=VIEWS_LOCK_NAME) if view_root.is_dir() else contextlib.nullcontext(
@@ -902,6 +954,6 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
             report["views_done"] = True
         return report
     except Exception as exc:  # housekeeping never breaks startup or maintenance
-        return {**report, "errors": [*report["errors"], f"{type(exc).__name__}: {exc}"]}
+        return {**report, "partial": True, "errors": [*report["errors"], f"{type(exc).__name__}: {exc}"]}
     finally:
         _PASS_LOCK.release()

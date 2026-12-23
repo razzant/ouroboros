@@ -694,6 +694,14 @@ def review_subject_pulse(review_root: Any, layer: str, managed: Any = None, froz
     return pulse
 
 
+def subject_lines(ctx: Any, plan: str, pulse: str) -> str:
+    """The same lines about a change on every seat's brief: the plan of its work
+    (``plan_delivery.plan_of_work_section``), ``review_subject_pulse``, then the selected composition's attribution gap."""
+    from ouroboros.mutation_attribution import selection_disclosure
+
+    return "\n\n".join(line for line in (plan, pulse, selection_disclosure(getattr(ctx, "_commit_attribution", None))) if line)
+
+
 def intent_material() -> list:
     """Review-contract material (``commit_gate.commit_review_contract_fingerprint``): the intent and scope sections
     over fixed placeholders, once per source of the intent (goal with a narrative commit body, scope, commit
@@ -788,7 +796,7 @@ def _run_review_preflight_tests(ctx: "Any", timeout: Optional[int] = None, *, fo
     """Run pytest before expensive review steps unless disabled or unavailable.
 
     The budget is owned by ``run_hermetic_pytest``: none, unless the owner set
-    ``OUROBOROS_PREFLIGHT_TIMEOUT_SEC`` for a selected run, so callers do not re-pin
+    ``OUROBOROS_PREFLIGHT_TIMEOUT_SEC`` for an ordinary selected run, so callers do not re-pin
     a stale literal; an explicit ``timeout`` still bounds any tier (tests use it)."""
     if not force and os.environ.get("OUROBOROS_PRE_PUSH_TESTS", "1") != "1":
         return None

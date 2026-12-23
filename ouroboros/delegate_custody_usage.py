@@ -8,8 +8,9 @@ import logging
 import pathlib
 import time
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 # Standard library only: scripts/safe_test.py imports this chain without site-packages.
-from typing import Any, Dict, Literal, Optional, Tuple, TypedDict
+from typing import Any, Callable, Dict, Literal, Optional, Tuple, TypedDict
 
 from ouroboros._usage_response import provider_cost_value
 from ouroboros.credit_admission_evidence import (
@@ -102,8 +103,22 @@ def _require_project_lock(path, timeout, *, purpose, **facts):
     raise TimeoutError(f"{purpose} lock is unavailable" + (f" (held by {holder})" if holder else ""))
 
 
+REGISTRATION_LOCK_SEC = 20.0  # what a registration lock is waited for when nobody names a wait
+_OWN_WAIT: ContextVar[Optional[Callable[[], float]]] = ContextVar("registration_lock_wait", default=None)
+
+
 @contextmanager
-def project_retirement_lock(drive_root: Any, project_id: str, *, engine=None, timeout_sec=20.0, operation=""):
+def registration_wait(left: Callable[[], float]):
+    """Inside it a lock whose caller names no wait is waited for ``left()`` seconds, never less than usual."""
+    token = _OWN_WAIT.set(left)
+    try:
+        yield
+    finally:
+        _OWN_WAIT.reset(token)
+
+
+@contextmanager
+def project_retirement_lock(drive_root: Any, project_id: str, *, engine=None, timeout_sec=None, operation=""):
     """Cross-process lock for one project's settlement/retirement decision. Its file names the operation holding it
     (``operation``, else the function that entered it), so a busy refusal names its holder; only contention is busy
     (``TimeoutError``); a lock the system refuses is ``LockRefused``, never a busy registration."""
@@ -114,6 +129,8 @@ def project_retirement_lock(drive_root: Any, project_id: str, *, engine=None, ti
 
     lock_path = _project_lock_path(drive_root, project_id, engine)
     name = "".join(ch if ch.isalnum() or ch in "_-." else "_" for ch in (operation or _operation(sys._getframe(1))))
+    if timeout_sec is None:
+        timeout_sec = max(REGISTRATION_LOCK_SEC, left() if (left := _OWN_WAIT.get()) else 0.0)
     fd = _require_project_lock(lock_path, timeout_sec, purpose="project retirement",
                                metadata=f"pid={os.getpid()} ts={time.time()} op={name}\n")
     try:
