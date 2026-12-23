@@ -87,8 +87,8 @@ def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=N
     row's blocks, the one string a string-system lane folded them into, a native
     request's top-level ``system`` blocks (either list put back together where the send's own record
     ``parts`` says it cut one, ``llm_messages.whole_system_blocks``), the OpenAI-family split of that row, or a
-    local server's one system row with its notice, where the send's insertion fact
-    ``notice`` (``llm_messages.project_local_system_prefix``, kept on its manifest) put it.
+    local server's one system row with its notice (Gemini on OpenRouter: behind the host's closing turn), where the
+    send's insertion fact ``notice`` (``llm_messages.project_local_system_prefix``, kept on its manifest) put it.
     Only the composed text at that layout's own position attests the placement; a
     printout of a stamp does not, and any other layout attests nothing.
     """
@@ -151,14 +151,19 @@ def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=N
         fact ``notice`` names (``llm_messages.project_local_system_prefix``): its one system row, as blocks
         or one lane's fold of them, then the user row the fact names, opened by the same notice under the
         same end line, whose first end line closes the body the composed message restores, before the
-        task's own words or alone as the fact says. Without the fact, ordinary delivery stays."""
-        from ouroboros.llm_messages import local_notice_body, project_local_system_prefix
+        task's own words or alone as the fact says. The rows between them, if any, are exactly the host's closing
+        turn (``llm_messages.close_declared_system_prefix``). Without the fact, ordinary delivery stays."""
+        from ouroboros.llm_messages import PREFIX_CLOSING_TURN, local_notice_body, project_local_system_prefix
 
         if "pieces" in (notice or {}):
             return paged_matches(composed, rows)
-        if (notice or {}).get("message") != 1 or len(rows) < 2 or not all(isinstance(row, dict) for row in rows[:2]):
+        at = (notice or {}).get("message")
+        if (at not in (1, 1 + len(PREFIX_CLOSING_TURN)) or len(rows) <= at
+                or not all(isinstance(row, dict) for row in rows[:at + 1])
+                or [(row.get("role"), block_texts(row.get("content"))) for row in rows[1:at]]
+                != [(turn["role"], [turn["content"]]) for turn in PREFIX_CLOSING_TURN[:at - 1]]):
             return False
-        system, opened = rows[:2]
+        system, opened = rows[0], rows[at]
         texts = block_texts(opened.get("content"))
         bounds = local_notice_body(texts[0], notice) if texts else None
         sent, moved, placed = project_local_system_prefix([composed], end=notice["end"]) if bounds else ([], 0, None)

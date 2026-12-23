@@ -172,10 +172,10 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
   curve, `--ease-sheet`, for `--motion-open` (340 ms, coming in), `--motion-close`
   (280 ms, going out) or `--motion-fade` (180 ms: a menu, the work list, a section's page
   arriving beside its list, a strip's fill travelling to the new choice; what leaves eases
-  in); it moves by position, opacity and a small scale, never blur. Four folds change a
-  height: the capsule row, the reply strip and a record's box on that curve, and a stack of notes
-  between works, whose height lands at once inside the reading write while its cards glide by position
-  and opacity on that curve; its ledges are part of the card's own box. The handover between rooms
+  in); it moves by position, opacity and a small scale, never blur. Five folds change a
+  height: the capsule row, the reply strip and a record's box on that curve, a stack of notes between
+  works and a work's earlier message in Main at once, inside the reading write, while the rows glide
+  on that curve (a stack's ledges are part of its card's own box). The handover between rooms
   keeps its own beat (`web/modules/shell_motion.js`); the expensive write of a change
   waits for its motion's end (`web/modules/motion.js`).
 - Where it lives: the values are `web/ui.css` tokens, dark in `:root` and light in
@@ -2109,6 +2109,16 @@ A confirmed answer/closure locks the card at once: the field, its notes and a st
 Unavailable canonical refresh retains text, references and drafts but disables affected controls. Missing, failed or wrong-Project reads say `Status unavailable`; absent form text says `Open the original question for its text.` The chip opens the original; owned refresh retries.
 
 **One message in two rooms.** Main is the owner's own conversation. Routine progress stays on the card and focus line, even in Main. A Project room holds its work's whole conversation. What its work says in Main, or answers in the room a note came from, also stands there at its time: the same words, address, Reply and Copy, never a copy or a link, and one notification (owner 28.10, A). Presence's private contact stands there too, never in its place; work a place started answers in its Project too, with its Done row, while the place hears only its own reply (owner 31.10). Host refusals and move receipts stay where issued.
+
+**A work's earlier message in Main.** Once the same work (with the Continues the page knows) has said something newer
+below it and the owner has written in Main since, a message stands as one line in its place: its time, the Project's dot
+and name (else the place's, else Ouroboros), its first words, a caret; two rows in a narrow column, lines close together,
+no plate. It is the same row, with its address and menus. A press opens it there with its own controls; its caret, Escape
+or a press outside folds it as it folds a group of notes, and only one stands open. A quote, a row link, search, an unread
+opening and a return to the reading place open it before landing. History brings it as a line; what grows old while the
+owner is there waits until none of it shows and the feed rests, and while they hold or answer it. A work's newest word,
+endings, questions, files, pictures and Ouroboros's own messages stay whole, and so does everything below the owner's last
+message (a program's letter is not theirs) and in every other room. A line earns no read (`web/modules/earlier_words.js`).
 
 **Work portal.** Work keeps its Main card at the request’s place after a Project move
 (Turn into project, the mind's move, a binding); start/transfer rows name the destination, no second entry. Its portal: status chip and quiet fact, title,

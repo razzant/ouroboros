@@ -226,7 +226,7 @@ def _drain_incoming_messages(
     defer_content_ack: bool = False,
     place_live_runs: bool = False,
 ) -> Dict[str, Any]:
-    """Injects dialogue; returns typed controls.
+    """Injects dialogue; returns typed keys: controls to act on and facts of this delivery.
 
     ``defer_content_ack``: transcript content (including closure reasons) is ACKed once
     a saved state holds it (``working_checkpoint``: the next ``ready`` save, a
@@ -276,7 +276,7 @@ def _drain_incoming_messages(
         try:
             _append_direct_input(messages, owner_ctx, drive_root, task_id, incoming_messages.get_nowait())
             arrivals.append(len(messages) - 1)
-            controls["owner_words"] = True
+            controls["asks_this_work"] = True
         except queue.Empty:
             break
 
@@ -298,7 +298,7 @@ def _drain_incoming_messages(
         for entry in entries:
             kind = entry.get("kind") or KIND_OWNER_TEXT
             if asks_this_work(entry):
-                controls["owner_words"] = True  # the typed ask that ends a retry's own pause (``interrupted_retry_after``)
+                controls["asks_this_work"] = True  # the typed ask that ends a retry's own pause (``interrupted_retry_after``)
             if kind == "relay_entry":
                 from ouroboros.owner_relay import inject_relay
                 if entry.get("host_carried") and getattr(owner_ctx, "_task_acceptance_sealed_fence_token", None):
