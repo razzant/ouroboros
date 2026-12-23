@@ -909,9 +909,13 @@ def _attempt_request(
 
 def _joined_turns(target: Dict[str, Any], payload: Dict[str, Any], clock_free: Any) -> Optional[list]:
     """The rows of this copy no transcript row stands in whole, where a strict template's copy joined turns or put a
-    bridge (``wire_layout``'s ``alternating_turns``) and where its clock line joined or follows the last turn: the
-    sealed manifest locates no row there (``context_assembly_trace.verified_contributions``)."""
-    fact = (target.get("wire_layout") or {}).get("alternating_turns")
+    bridge (``wire_layout``'s ``alternating_turns``) and where its clock line joined or follows the last turn, or the
+    host's closing turn before its notice (``closed_stable_prefix``): the sealed manifest locates no row there
+    (``context_assembly_trace.verified_contributions``)."""
+    layout = target.get("wire_layout") or {}
+    if layout.get("closed_stable_prefix"):
+        return list(range(1, layout["notice"]["message"]))
+    fact = layout.get("alternating_turns")
     rows, free = payload.get("messages"), (clock_free or {}).get("messages") if isinstance(clock_free, dict) else None
     if not isinstance(fact, dict) or not isinstance(rows, list):
         return None

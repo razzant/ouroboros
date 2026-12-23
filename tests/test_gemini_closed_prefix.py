@@ -8,7 +8,8 @@ it): paid probes of 2026-12-23, recorded at ``llm_attempt.gemini_family_route``.
 * ``llm_openai_compatible.project_route_system`` → ``llm_messages.close_declared_system_prefix``: the copy, its
   ``wire_layout`` fact, and every shape it leaves alone.
 * ``_build_remote_kwargs``: the session key reads the work's own rows, never the host's constant one.
-* ``context_assembly_trace`` and ``local_request_pages.note_sent_form``: the readers of the insertion fact.
+* ``context_assembly_trace``, ``llm_attempt._joined_turns`` and ``local_request_pages.note_sent_form``: the record of
+  the insertion fact and of the host's rows, and its readers.
   (The child's owner words are pinned in ``tests/test_main_authored_context.py``, wrap-up parity in
   ``tests/test_wrapup_real_send_parity.py``.)
 """
@@ -76,12 +77,20 @@ def test_every_gemini_route_of_openrouter_closes_the_stable_system_text_with_a_c
         "message": 3, "part": "alone", "chars": len(notice), "end": "[END SYSTEM NOTICE]"}}
 
 
-def test_another_works_first_request_repeats_the_first_ones_bytes_through_the_closing_turn(monkeypatch):
-    """The property the copy exists for. A new event, clock or room record changes nothing before the notice; a memory
-    or head that was written does. Without a declared head the whole changing block follows the turn."""
-    first = _build(monkeypatch, _work())[1]["messages"]
-    later = _build(monkeypatch, _work("another event", rest="## This room\n\nrow 2\n\n## Clock\n\n12:07"))[1]["messages"]
+@pytest.mark.parametrize("rolling", [False, True], ids=["unmarked", "with_the_rolling_mark"])
+def test_another_works_first_request_repeats_the_first_ones_bytes_through_the_closing_turn(monkeypatch, rolling):
+    """The property the copy exists for, with the transcript's rolling mark as Main seals it (its user rows then go as
+    blocks) and without. A new event, clock or room record changes nothing before the notice; a memory or head that was
+    written does. Without a declared head the whole changing block follows the turn."""
+    one, two = _work(), _work("another event", rest="## This room\n\nrow 2\n\n## Clock\n\n12:07")
+    for rows in (one, two) if rolling else ():
+        rows[1].update(MARK)
+    first, later = (_build(monkeypatch, rows)[1]["messages"] for rows in (one, two))
     assert later[:3] == first[:3] and later[3] != first[3]
+    assert isinstance(first[1]["content"], list) is rolling and first[2] == DOT
+    if rolling:
+        assert first[4]["content"] == [{"type": "text", "text": "look at the order", **MARK}]
+        return
     for changed in ({"memory": "my longer story"}, {"head": HEAD + "\nnew note"}):
         assert _build(monkeypatch, _work(**changed))[1]["messages"][0] != first[0]
     headless = _build(monkeypatch, _work(head=""))[1]["messages"]
@@ -148,11 +157,15 @@ def test_a_reused_target_keeps_no_closed_layout_on_another_route(monkeypatch):
     assert "wire_layout" not in target
 
 
-@pytest.mark.parametrize("task", ["My input", [{"type": "text", "text": "My input"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,QQ=="}}]])
+@pytest.mark.parametrize("task", [
+    "My input", LINE["content"],  # a person may paste the host's own line
+    [{"type": "text", "text": "My input"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,QQ=="}}]])
 def test_the_sealed_request_still_proves_the_changing_block_and_the_opening_input(monkeypatch, task):
     """By the insertion fact its sender stamped: the changing block is its head in the system message and its rest in the
     notice, joined by the blank line that stood between them; the task's row, untouched, carries its producer's note at
-    its own place. Without the fact the rest is located nowhere, and no row is the host's line or dot."""
+    its own place, even one that reads like the host's line. Without the fact the rest is located nowhere, and no row is
+    the host's line or dot."""
+    from ouroboros.llm_attempt import _joined_turns
     from ouroboros.context_assembly_trace import bind_contribution_input, digest, note_contribution, verified_contributions, verified_layout
     from ouroboros.physical_attempt_context import PhysicalAttemptContext
 
@@ -175,7 +188,9 @@ def test_the_sealed_request_still_proves_the_changing_block_and_the_opening_inpu
     assert kwargs["messages"][3]["content"][span["start_char"]:span["end_char"]] == REST
     assert verified_layout(candidate, witnesses)[2]["status"] == "position_unverified"
 
-    entries = verified_contributions(candidate, fit.contribution_input, notice=fact)["entries"]
+    made = _joined_turns(target, kwargs, None)  # what the seal keeps beside the fact: the closing turn's two rows
+    assert made == [1, 2]
+    entries = verified_contributions(candidate, fit.contribution_input, notice=fact, joined=made)["entries"]
     note = next(row for row in entries if row["family"] == "attachment_manifest")
     assert (note["status"], note["path"]) == ("carrier_located", "$.messages[4]")
     assert not any(row.get("path") in ("$.messages[1]", "$.messages[2]") for row in entries)
