@@ -1059,6 +1059,16 @@ class BodyRuntime:
         if gateway is not None:
             gateway.close()
 
+    def _drop_if_lost(self, gateway, exc):
+        """An unanswered read costs the shared client only when it may be an old engine's: other runs are being read
+        on it, and the transport replaces the one connection that failed. While the descriptor names the process the
+        client was opened to, it stays; a client without a descriptor cannot tell, so it is opened again."""
+        from ouroboros.gateways.claudexor_metadata import endpoint_generation
+
+        if (not getattr(exc, "status_code", 0) and not getattr(exc, "observation_answered", False)
+                and endpoint_generation(getattr(gateway, "_endpoint", None)) is None):
+            self._drop_observer_gateway(gateway)
+
     _WATCH, _PRIME = "*watch", "*prime"  # the compact passes, keyed beside the per-run reads
 
     def _observation_refusal(self, entry, gateway):
@@ -1067,7 +1077,15 @@ class BodyRuntime:
             return refusal  # keep the shared gateway and the run's last valid attention token
         return None
 
-    def _observe(self, entry):
+    def _read(self, entry, seen=None):
+        """This run's own detail read, one in flight per run, so a slow one keeps no other run waiting. ``seen`` (the
+        engine's token, or a problem's acknowledgement) is echoed only after this read has kept its facts."""
+        with self.lock:
+            previous = self.reads.get(entry.run_id)
+            if previous is None or previous.done():
+                self.reads[entry.run_id] = self.observers.submit(self._observe, entry, seen)
+
+    def _observe(self, entry, seen=None):
         """One run's full detail: the addressed read a wake, a fallback beat or a problem row earns.
         The capability question (does this engine serve the compact wait?) is asked beside it, in
         its own guard and off the lock: a question that cannot be asked this beat (a catalog hole)
@@ -1081,15 +1099,24 @@ class BodyRuntime:
             supported = observation.wait_many_supported(gateway, timeout_sec=SHORT_POLL_TIMEOUT_SEC)
         except ClaudexorUnavailable:
             supported = False
-        try:
-            detail = gateway.get_run(entry.run_id, timeout_sec=SHORT_POLL_TIMEOUT_SEC)
+        try:  # the client's own bound: the engine drops a detail whose reader left, so a short one never gets it
+            detail = gateway.get_run(entry.run_id)
         except BaseException as exc:
             if self._absorb_refusal(entry, gateway, exc):
                 return
             raise
-        with self.lock:
-            self._compact_wait = supported
+        if not entry.engine_ref:  # a peer's or a work engine's answer says nothing about the owned engine
+            with self.lock:
+                self._compact_wait = supported
         self._absorb_detail(entry, gateway, detail)
+        if seen is None:
+            return
+        row, ended = current.run(self.root, entry.run_id), c.summary_of(detail).get("state") in c.TERMINAL_STATES
+        asked = {str(item.get("interactionId") or "") for item in detail.get("pendingInteractions") or ()}
+        if row is not None and not row.terminal_state and (ended or asked - set(row.pending_interaction_ids)):
+            return  # the busy store refused the write (``emit`` said so in the log): this end or question stays owed
+        with self.lock:
+            self.seen[entry.run_id] = seen
 
     def _absorb_refusal(self, entry, gateway, exc) -> bool:
         """Record a refused read; True when the refusal settled the run (an owning store's absence,
@@ -1110,8 +1137,7 @@ class BodyRuntime:
                 "The daemon returned 404, but ownership by this store is unproven; run outcome remains unknown.")
             with self.lock:
                 self.observation_gaps[entry.run_id] = self._observation_key(entry)
-        if not getattr(exc, "status_code", 0) and not getattr(exc, "observation_answered", False):
-            self._drop_observer_gateway(gateway)
+        self._drop_if_lost(gateway, exc)
         return False
 
     def _absorb_detail(self, entry, gateway, detail):
@@ -1146,13 +1172,14 @@ class BodyRuntime:
         An engine with the compact wait holds the call (its own default window; ``hold=False``
         reads the present state at once, for runs held since the pass in flight began) and
         names the runs whose addressed detail is now due: a question or a terminal, not yet
-        fetched under the token echoed as ``seen``. The detail is read, its facts published,
-        and only then the token acknowledged, so a question is never acknowledged unfetched.
+        fetched under the token echoed as ``seen``. Each due detail is its run's own read (``_read``):
+        its facts are published and only then the token acknowledged, so a question is never
+        acknowledged unfetched, and a run being read is left out of the next pass.
         An engine without the wait keeps today's beat: one detail read per run per tick.
         The hold is the observer's own tick window, not the engine's: closing the client does
         not wake a receive blocked in a hold on every platform (Linux ``close(2)`` leaves the
         blocked thread to the socket's own end), so a pass ends within the tick plus the
-        transport bound (``SHORT_POLL_TIMEOUT_SEC``: about eight seconds), never the engine's window.
+        transport bound (``SHORT_POLL_TIMEOUT_SEC``), never the engine's window.
         """
         from ouroboros.delegate_feed import _TICK_SEC
         from ouroboros.gateways import claudexor_observation as observation
@@ -1206,14 +1233,7 @@ class BodyRuntime:
                 # its store identity, may say the run is absent (``daemon_says_absent``). Once it
                 # answered, the problem is acknowledged so the next pass holds again instead of
                 # answering the same problem at once.
-                try:
-                    self._observe(entry)
-                except Exception:
-                    log.debug("Body observation of %s remains owed after a problem row", entry.run_id, exc_info=True)
-                    continue
-                if row.problem is not None:
-                    with self.lock:
-                        self.seen[entry.run_id] = observation.ACKNOWLEDGED_PROBLEM
+                self._read(entry, observation.ACKNOWLEDGED_PROBLEM if row.problem is not None else None)
                 continue
             if getattr(entry, "resume_start_state", None) == "unknown":
                 from ouroboros.delegate_resume import observe_bound_state, recovered_cancel_store
@@ -1225,35 +1245,21 @@ class BodyRuntime:
                 if (row.run_id != entry.run_id or not recovered_cancel_store(gateway, entry)
                         or observe_bound_state(self.root, entry, row.status) is False):
                     continue
-            if not wake.needs_attention(index):
-                if row.pending is False and entry.pending_interaction_ids:
-                    # Answered since this observer last read the run: one addressed read clears
-                    # the question from custody. Every other quiet row stays read-free.
-                    try:
-                        self._observe(entry)
-                    except Exception:
-                        log.debug("Body observation of %s remains owed after its question was answered",
-                                  entry.run_id, exc_info=True)
-                    continue
+            if wake.needs_attention(index):
+                self._read(entry, row.token)
+            elif row.pending is False and entry.pending_interaction_ids:
+                # Answered since this observer last read the run: one addressed read clears
+                # the question from custody. Every other quiet row stays read-free.
+                self._read(entry)
+            else:
                 self._remember(entry, None, row=row)
                 c.bind_daemon_store(self.root, gateway, entry)
-                continue
-            try:
-                detail = gateway.get_run(entry.run_id, timeout_sec=SHORT_POLL_TIMEOUT_SEC)
-            except BaseException as exc:
-                self._absorb_refusal(entry, gateway, exc)
-                continue
-            self._absorb_detail(entry, gateway, detail)
-            with self.lock:
-                self.seen[entry.run_id] = row.token
 
     def _unanswered(self, entries, hole, gateway):
-        """Nothing was learned about these runs this pass: the hole is each run's execution fact,
-        and a transport that carried no answer is dropped (the next pass opens a fresh one)."""
+        """Nothing was learned about these runs this pass: the hole is each run's execution fact."""
         for entry in entries:
             self._remember(entry, None, error=hole)
-        if not getattr(hole, "status_code", 0) and not getattr(hole, "observation_answered", False):
-            self._drop_observer_gateway(gateway)
+        self._drop_if_lost(gateway, hole)
 
     def _remember(self, entry, detail, *, error=None, row=None):
         """Keep this read's execution fact for readers that must not poll the engine themselves
@@ -1346,8 +1352,10 @@ class BodyRuntime:
             for jobs in (self.reads, self.collections, self.feeds):
                 for rid, future in list(jobs.items()):
                     if future.done():
-                        if not future.cancelled() and future.exception() is not None:
-                            log.debug("Body operation for %s remains owed: %s", rid, future.exception())
+                        if not future.cancelled() and (error := future.exception()) is not None:
+                            slow = getattr(error, "observation_reason", "") == "observation_read_timeout"
+                            log.log(logging.WARNING if slow else logging.DEBUG,
+                                    "Body operation for %s remains owed: %s", rid, error)
                         del jobs[rid]  # Completed history is not an in-flight registry.
             requested, self.requested = self.requested, set()
         for rid in requested:  # an explicit request (sleep custody hands its runs over) reads its run now
@@ -1372,12 +1380,13 @@ class BodyRuntime:
             entry = copy.deepcopy(run.entry)  # every job its own entry: what this body read stays as read
             with self.lock:
                 if run.observe and self.observation_gaps.get(entry.run_id) != self._observation_key(entry):
-                    if compact and not entry.engine_ref:  # one compact wait per pass holds the owned engine's runs
+                    previous = self.reads.get(entry.run_id)
+                    if previous is not None and not previous.done():
+                        pass  # its own read is in flight; asking the wait about it would end the hold at once
+                    elif compact and not entry.engine_ref:  # one compact wait per pass holds the owned engine's runs
                         watch.append(entry)
                     else:
-                        previous = self.reads.get(entry.run_id)
-                        if previous is None or previous.done():
-                            self.reads[entry.run_id] = self.observers.submit(self._observe, entry)
+                        self._read(entry)
                 if run.collect and (ready if ready is not None else (ready := bool(self.collection_ready()))):
                     previous = self.collections.get(entry.run_id)
                     if previous is None or previous.done():
@@ -1415,9 +1424,8 @@ class BodyRuntime:
             self.stop.set()
             # Actual jobs remain owned until their physical return; a caller of
             # close(wait=False) neither joins on the control loop nor forgets them.
-            # The observer transport closes first; a compact pass still held ends within its own
-            # tick plus the transport bound at the latest (``_watch``), so the join below is
-            # bounded by those, never by the engine's window.
+            # The observer transport closes first; the join below then lasts at most as long as the
+            # client's own read bound. The server's exits (Quit, Restart, Panic) do not come through here.
             self._drop_observer_gateway()
             self.observers.shutdown(wait=True)
             with _RUNTIME_LOCK:

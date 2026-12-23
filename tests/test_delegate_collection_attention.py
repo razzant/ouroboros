@@ -128,9 +128,10 @@ def runtime(tmp_path, monkeypatch):
             job.result(timeout=5)
         with instance.lock:
             jobs = list(instance.reads.values())
-        for job in jobs:  # a fallback pass submits per-run reads of its own
-            job.result(timeout=5)
+        for job in jobs:  # the pass hands each due detail to its run's own read, which may fail on its own
+            job.exception(timeout=5)
 
+    step.tick = lambda: tick(instance)
     try:
         yield instance, step
     finally:
@@ -240,6 +241,8 @@ def test_compact_watch_omits_a_foreign_recovered_run_without_skipping_its_neighb
 
     monkeypatch.setattr(Engine, "wait_run_attention", wait)
     instance._watch([entry, neighbor], hold=False)
+    for job in list(instance.reads.values()):
+        job.result(timeout=5)
     assert Engine.requests[0]["targets"] == [{"runId": neighbor.run_id}]
     assert Engine.detail_reads == [neighbor.run_id]
     assert current.run(tmp_path, neighbor.run_id).terminal_source
@@ -281,6 +284,83 @@ def test_a_failed_fetch_leaves_the_token_unacknowledged_so_the_question_wakes_ag
     assert Engine.detail_reads == [entry.run_id]
     assert entry.run_id not in instance.seen
     assert instance.observation(entry.run_id)["error_code"] == "daemon_busy"
+
+
+def test_a_slow_detail_holds_no_other_run_and_still_arrives(tmp_path, runtime, monkeypatch):
+    """#5935: ended runs were read one after another, five seconds for each; the first that took longer closed the
+    shared client, so every run behind it stayed unread and its author slept on."""
+    instance, step = runtime
+    runs = {rid: started(tmp_path, rid=rid, tid="task-" + rid) for rid in ("run-a", "run-b", "run-c", "run-d")}
+    Engine.details.update({rid: terminal(rid, "answer of " + rid) for rid in runs})
+    release, bounds, get_run = threading.Event(), [], Engine.get_run
+
+    def slow(self, rid, **kwargs):
+        bounds.append(kwargs.get("timeout_sec"))
+        assert rid != "run-b" or release.wait(60)
+        return get_run(self, rid, **kwargs)
+
+    monkeypatch.setattr(Engine, "get_run", slow)
+    ended = [_summary("succeeded", token=TOKEN_B)] * 3
+    Engine.wakes.append(_wake("attention", [*ended, _summary()], attention=[0, 1, 2]))
+    try:
+        instance._watch(list(runs.values()), hold=False)
+        with instance.lock:
+            reads = dict(instance.reads)
+        assert set(reads) == {"run-a", "run-b", "run-c"}
+        for rid in ("run-a", "run-c"):
+            reads[rid].result(timeout=30)
+            assert current.run(tmp_path, rid).terminal_source and instance.seen[rid] == TOKEN_B
+        assert not current.run(tmp_path, "run-b").terminal_source and "run-b" not in instance.seen
+        Engine.wakes.append(_wake("timeout", [_summary()]))
+        step.tick()
+        with instance.lock:
+            again, watching = instance.reads["run-b"], instance.reads[instance._WATCH]
+        watching.result(timeout=30)
+        assert again is reads["run-b"], "one read of a run at a time"
+        assert Engine.requests[-1]["targets"] == [{"runId": "run-d"}], "a run being read is not asked about again"
+    finally:
+        release.set()
+    reads["run-b"].result(timeout=30)
+    assert current.run(tmp_path, "run-b").terminal_source and instance.seen["run-b"] == TOKEN_B
+    assert bounds == [None] * 3, "the client's own bound: a short one never gets a long detail"
+
+
+@pytest.mark.parametrize("ended", [True, False])
+def test_a_detail_the_busy_store_refused_stays_owed(tmp_path, runtime, monkeypatch, ended):
+    """``emit`` answers False when the store was busy: acknowledged all the same, the end or the question would never be
+    read again and its author would sleep until something else woke it."""
+    instance, step = runtime
+    entry = started(tmp_path)
+    Engine.details[entry.run_id] = terminal(entry.run_id) if ended else {
+        "summary": {"runId": entry.run_id, **RUNNING, "waitingOnUser": True}, "lastSeq": 2, "pendingInteractions": [_question()]}
+    due = _wake("attention", [_summary("succeeded" if ended else "running", pending=not ended, token=TOKEN_B)], attention=[0])
+    Engine.wakes.extend([due, due])
+    with monkeypatch.context() as busy:
+        busy.setattr(body.c, "emit", lambda *_args, **_kwargs: False)
+        step()
+    assert entry.run_id not in instance.seen
+    step()
+    row = current.run(tmp_path, entry.run_id)
+    assert row.terminal_state == "succeeded" if ended else row.pending_interaction_ids == ["int-1"]
+    assert instance.seen[entry.run_id] == TOKEN_B and Engine.detail_reads == [entry.run_id] * 2
+
+
+def test_only_an_expired_read_bound_is_said_aloud(tmp_path, runtime, caplog):
+    instance, step = runtime
+    late = ClaudexorUnavailable("daemon_unavailable", "failed after 60.0s: ReadTimeout")
+    late.observation_reason = "observation_read_timeout"
+    gone = ClaudexorUnavailable("daemon_unavailable", "connection refused")
+    gone.observation_reason = "daemon_unreachable"
+    for rid, error in (("run-late", late), ("run-gone", gone)):
+        started(tmp_path, rid=rid, tid="task-" + rid)
+        Engine.details[rid] = error
+    Engine.wakes.append(_wake("attention", [_summary("succeeded", token=TOKEN_B)] * 2, attention=[0, 1]))
+    Engine.wakes.append(_wake("timeout", [_summary()] * 2))
+    with caplog.at_level(logging.WARNING, logger=body.log.name):
+        step()
+        step()
+    said = [record.getMessage() for record in caplog.records if "remains owed" in record.getMessage()]
+    assert len(said) == 1 and "run-late" in said[0] and "60.0s" in said[0]
 
 
 def test_a_terminal_wake_retains_the_source_through_one_detail_read(tmp_path, runtime):
