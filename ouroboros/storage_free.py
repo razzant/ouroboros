@@ -1030,17 +1030,17 @@ class FreeSpace:
         return sizes
 
     def _pins_size(self, root: pathlib.Path, row: Dict[str, Any]) -> Optional[int]:
-        """Bytes of the objects only these pins reach (Git 2.31+), or None when Git cannot say within 120 s."""
-        from ouroboros.subagent_worktrees import isolated_git_env
+        """Bytes that go once these pins do: what only they reach (Git 2.31+), or None when Git cannot say within 120 s."""
+        from ouroboros import body_git_store, subagent_worktrees
 
         refs = [str(row.get(key) or "") for key in ("baseline_ref", "result_ref") if row.get(key)]
         cmd = ["git", "rev-list", "--disk-usage", "--objects", *refs, "--not", *(f"--exclude={ref}" for ref in refs), "--all"]
-        where, env = str(row.get("git_dir") or row.get("target_root") or "."), {**isolated_git_env(), "GIT_OPTIONAL_LOCKS": "0"}
+        where, env = str(row.get("git_dir") or row.get("target_root") or "."), subagent_worktrees.isolated_git_env()
         try:
-            done = self._read_git(root, cmd, purpose="storage_free_pins", cwd=where, env=env, stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=120)
-            out = (done.stdout or "").strip()
-            size = int(out) if done.returncode == 0 and out.isdigit() else None
+            done = None if body_git_store.term(row.get("git_dir") or os.path.join(where, ".git")) == "never" else self._read_git(
+                root, cmd, purpose="storage_free_pins", cwd=where, env={**env, "GIT_OPTIONAL_LOCKS": "0"},
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=120)
+            size = 0 if not done else int(done.stdout) if done.returncode == 0 and (done.stdout or "").strip().isdigit() else None
         except Exception:
             log.debug("Pins of %s not sized", row.get("snapshot_id"), exc_info=True)
             size = None
