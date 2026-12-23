@@ -287,7 +287,8 @@ def test_a_refusal_that_writes_no_result_of_its_own_still_replaces_the_stub(swar
     assert stored["promotion_admission"]["reason"] == "attachment_admission_rejected"
     read = _get_task_result(ctx, task_id)
     assert "queued since" not in read and "attachment_admission_rejected" in read
-    assert '"objective": "Build the racer"' in read, "the whole assignment is kept for an explicit retry"
+    kept = _get_task_result(ctx, task_id, authority_fields=["promotion_intent"])
+    assert '"objective": "Build the racer"' in kept, "the whole assignment is kept for an explicit retry"
 
 
 def test_the_attachment_refusal_without_a_stub_still_writes_no_result(swarm_host, monkeypatch):
