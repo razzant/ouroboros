@@ -18,7 +18,7 @@ from tests._delegated_transport_shared import (
     _owned_gateway_uses_each_test_transport as _owned_gateway_fixture,
 )
 from tests._review_session_route_shared import (
-    FakeGateway, _run_session_directly, fake_route as _fake_route,
+    FakeGateway, _agent_request, _agent_slot, _run_session_directly, fake_route as _fake_route,
 )
 from tests._store_journal_shared import use_journal
 from tests.test_delegated_start_contention import hold_request
@@ -619,6 +619,57 @@ def test_a_stop_read_by_a_busy_launch_keeps_a_fresh_reviews_refusal_and_custody(
     assert state.get("pending_invocation_id") == (None if closed else token)
     assert review_custody._worker_exception_operation_state(caught.value, state) == (
         "not_dispatched" if closed else "in_flight")
+
+
+@pytest.mark.parametrize("scope", ["the folder's registration", "the project"])
+def test_a_review_seat_outwaits_the_start_holding_its_registration_and_sends_once(tmp_path, monkeypatch, fake_route, scope):
+    """The seats of one wave queue for the same locks. With an ordinary start's wait the last of them is refused and
+    sent nothing; a seat waits longer and starts once. A lock that never frees still refuses with nothing sent."""
+    import os
+    import threading
+    import time
+
+    from ouroboros import delegate_custody_usage as usage, review_session_preparation as preparation
+    from ouroboros.delegate_registration_policy import engine_facts
+    from ouroboros.review_execution import AgentSessionReviewExecutor, ReviewAssignment
+
+    root = "/tmp/fake-repo"
+    held = "proj-1" if scope == "the project" else "root:" + os.path.normcase(os.path.realpath(root))
+    monkeypatch.setattr(usage, "REGISTRATION_LOCK_SEC", 0.05)
+    taken, free = threading.Event(), threading.Event()
+
+    def another_start():
+        with usage.project_retirement_lock(tmp_path, held, engine=engine_facts(FakeGateway()), timeout_sec=5):
+            taken.set()
+            free.wait(20)
+
+    holder = threading.Thread(target=another_start, daemon=True)
+    holder.start()
+    assert taken.wait(5)
+    with pytest.raises(gateway_module.ClaudexorUnavailable) as busy:  # an ordinary start
+        _run_session_directly(tmp_path)
+    assert busy.value.code == "registration_busy" and FakeGateway.instances[-1].start_requests == []
+
+    def seat(call_id):
+        return AgentSessionReviewExecutor(ReviewAssignment(_agent_request(), _agent_slot(), call_id, custody_root=tmp_path))
+
+    monkeypatch.setattr(preparation, "SEAT_REGISTRATION_WAIT_SEC", 0.2)
+    with pytest.raises(gateway_module.ClaudexorUnavailable) as stuck:
+        seat("never-freed")._run_session()
+    assert stuck.value.code == "registration_busy" and FakeGateway.instances[-1].start_requests == []
+    monkeypatch.setattr(preparation, "SEAT_REGISTRATION_WAIT_SEC", 20.0)
+    with preparation.review_first_start_window(30.0, time.monotonic(), time.monotonic):  # a seat with a clock of its own
+        with pytest.raises(gateway_module.ClaudexorUnavailable) as own_clock:
+            seat("own-clock")._run_session()
+    assert own_clock.value.code == "registration_busy" and FakeGateway.instances[-1].start_requests == []
+    with preparation.outwait_peers({"pending_invocation_id": "on record"}):  # and everything after a start is on record
+        assert usage._OWN_WAIT.get()() == 0.0
+    threading.Timer(0.5, free.set).start()
+    waiting = seat("freed")
+    waiting._run_session()
+    assert waiting._run_id and len(FakeGateway.instances[-1].start_requests) == 1
+    holder.join(5)
+    assert not holder.is_alive()
 
 
 def _deciding_submission(root, monkeypatch, post=None):
