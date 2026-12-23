@@ -883,9 +883,9 @@ def _notify_host_initiated_refusal(ctx: Any, evt: Dict[str, Any], outcome: Any, 
     tells the owner it did not start (Q2=A). No model turn narrates such a
     refusal, so exactly one typed System row lands in the chat the OWNER wrote
     in — never ``task["chat_id"]``, which project admission may have rewritten
-    to a new room — bound to the task that never started. A tool-issued promote
-    gets nothing here (its receipt is the record, and the letter to the work that
-    sent it is told, ``steering.owe_start``); preparing, scheduled and replayed outcomes send nothing.
+    to a new room — bound to the task that never started. A tool-issued promote is
+    told by a letter to the work that sent it (``steering.owe_start``), and here only where
+    that opens no turn (``steering._refusal_line``); preparing, scheduled and replayed outcomes send nothing.
     The row names the carrier its act's receipt selected: ``routing_ack`` when the
     ACK on the owner's message already carried the notice (a transport showing ACKs
     skips this copy), otherwise ``system``. It replies to the owner's message, never
