@@ -93,13 +93,22 @@ def _call_name(func):
 
 
 def _sources():
-    """Each readable runtime source with its tree, for a caller that keeps what it reads and not the tree."""
+    """Each readable runtime source with its tree, one at a time."""
     for path in (REPO / "server.py", *(REPO / "ouroboros").rglob("*.py"), *(REPO / "supervisor").rglob("*.py")):
         try:
             tree = parse(path.read_text(encoding="utf-8"))
         except (OSError, SyntaxError):
             continue
         yield path, tree
+
+
+class _Read(NamedTuple):
+    """What the scans keep of the files they read: what one file names, another may resolve."""
+
+    constants: dict[str, str]
+    returned: list[tuple[str, ast.Dict]]  # a function and a dict literal it returns
+    calls: list[tuple]  # whom the call hands its arguments, its file and line, those arguments
+    handlers: dict[pathlib.Path, set]  # every file read, with the keys of its EVENT_HANDLERS tables
 
 
 def _handed_to(call):
@@ -118,29 +127,29 @@ def _handed_to(call):
 
 
 def _read(files):
-    """The constants, returned dict literals and queue calls of ``files``: what one file names, another may resolve.
-
-    Each tree goes as soon as it is read. Held together the runtime's trees take 1.3 GB, and the Linux post-merge pass
-    kept meeting its memory limit on them (#6040).
-    """
-    constants, returned, calls = {}, [], []
+    """Keep of ``files`` what the scans resolve, and not the trees: held together those of the runtime take 1.3 GB,
+    and the Linux post-merge pass kept meeting its memory limit on them (#6040)."""
+    read = _Read({}, [], [], {})
     collecting = gc.isenabled()
     gc.disable()  # AST nodes are acyclic; avoid a full heap walk between files.
     try:
         for path, tree in files:
+            keys = read.handlers[path] = set()
             for name, value in _string_constants([tree]).items():
-                constants.setdefault(name, value)
+                read.constants.setdefault(name, value)
             for node in ast.walk(tree):
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    returned += [(node.name, inner.value) for inner in ast.walk(node)
-                                 if isinstance(inner, ast.Return) and isinstance(inner.value, ast.Dict)]
+                    read.returned.extend((node.name, inner.value) for inner in ast.walk(node)
+                                         if isinstance(inner, ast.Return) and isinstance(inner.value, ast.Dict))
                 elif isinstance(node, ast.Call) and (reader := _handed_to(node)):
-                    site = f"{path.relative_to(REPO).as_posix()}:{node.lineno}"  # one spelling on every OS
-                    calls.append((reader, site, node.args))
+                    read.calls.append((reader, path, node.lineno, node.args))
+                elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict) and any(
+                        getattr(target, "id", "").endswith("EVENT_HANDLERS") for target in node.targets):
+                    keys |= {key.value for key in node.value.keys if isinstance(key, ast.Constant)}
     finally:
         if collecting:
             gc.enable()
-    return constants, returned, calls
+    return read
 
 
 def _builder_returns(returned, constants):
@@ -156,17 +165,18 @@ def _builder_returns(returned, constants):
 
 def _handed(read, reader, constants=None):
     """Type -> the sites that hand it to ``reader``, by the constants read with them unless a caller names others."""
-    known, returned, calls = read
-    constants = known if constants is None else constants
-    builders = _builder_returns(returned, constants)
+    constants = read.constants if constants is None else constants
+    builders = _builder_returns(read.returned, constants)
     handed = {}
-    for whose, site, args in calls:
+    for whose, path, line, args in read.calls:
         if whose != reader:
             continue
         for arg in args:
             built = builders.get(_call_name(arg.func), ()) if isinstance(arg, ast.Call) else ()
             for event_type in {_dict_type(arg, constants), *built} - {None}:
-                handed.setdefault(event_type, []).append(site)
+                handed.setdefault(event_type, []).append(  # one spelling on every OS
+                    f"{path.relative_to(REPO).as_posix()}:{line}"
+                )
     return MappingProxyType({kind: tuple(sites) for kind, sites in handed.items()})
 
 
@@ -179,29 +189,14 @@ def _emitted_types(trees=None, constants=None):
     return _handed(_read(_sources() if trees is None else trees.items()), "event", constants)
 
 
-def _registered_types():
-    registered = set()
-    for name in (
+def _registered_types(read):
+    """The keys of the four registries; one that the scan did not read is an error here, never an empty table."""
+    return frozenset().union(*(read.handlers[REPO / name] for name in (
         "supervisor/events.py",
         "supervisor/cognitive_operations.py",
         "supervisor/events_chat_delivery.py",
         "supervisor/telemetry_events.py",
-    ):
-        for node in ast.walk(parse((REPO / name).read_text(encoding="utf-8"))):
-            if not isinstance(node, ast.Assign):
-                continue
-            if not any(
-                getattr(target, "id", "").endswith("EVENT_HANDLERS")
-                for target in node.targets
-            ):
-                continue
-            if isinstance(node.value, ast.Dict):
-                registered |= {
-                    key.value
-                    for key in node.value.keys
-                    if isinstance(key, ast.Constant)
-                }
-    return frozenset(registered)
+    )))
 
 
 class EventIndex(NamedTuple):
@@ -214,7 +209,7 @@ class EventIndex(NamedTuple):
 def event_index():
     """Read this candidate once; share only immutable facts, never mutable ASTs."""
     read = _read(_sources())
-    return EventIndex(_handed(read, "event"), _handed(read, "command"), _registered_types())
+    return EventIndex(_handed(read, "event"), _handed(read, "command"), _registered_types(read))
 
 
 def test_every_emitted_literal_type_has_a_handler(event_index):
