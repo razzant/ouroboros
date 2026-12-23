@@ -145,7 +145,7 @@ def test_what_he_wrote_in_that_chat_afterwards_is_shown_as_it_came_and_never_set
     shown = _post(tmp_path, WORDS, "70.2", 12)
     assert evidence_refusal(work, shown) is None
     [alone] = shown_rows(work)
-    assert "reported nothing that account wrote, changed or deleted since then; other rooms were not searched." in alone["host_note"]
+    assert alone["host_note"].endswith("This chat reported nothing that account wrote, changed or deleted since then; other rooms were not searched.")
     assert "no stored fact proves that they typed it" in alone["host_note"] and "posted by an app" not in alone["author"]
     stop = _post(tmp_path, "Stop, wait for me.", "70.3", 13)
     _post(tmp_path, "He is on holiday.", "70.4", 14, actor="U-peer")
@@ -163,6 +163,9 @@ def test_what_he_wrote_in_that_chat_afterwards_is_shown_as_it_came_and_never_set
         (reply, "And only that one.", None), (gone, "", "And only that one.")]
     assert all(item["source"] == SHOWN and item["said_as"] == "place_owner" and item["row_sha256"] for item in followed)
     assert followed[4]["ts"] < followed[4]["reported_at"] and "reported_at" not in followed[3]
+    assert [item["author"] for item in followed] == [
+        "the owner, later in that chat's flow", "the owner, later in that chat's flow: their message changed",
+        "the owner, later in that chat's flow: their message changed", "the owner, later in that thread", "the owner, later in that thread: their message changed"]
     assert "host_note" not in followed[0] and followed[1]["host_note"] == ('A later version of the message sent "2026-03-04T10:13:05+00:00", '
                                                                           'edited "2026-03-04T10:17:00+00:00".')
     assert "changed at a time not given" in followed[2]["host_note"] and '10:19:05+00:00" deleted; who deleted it is not told' in followed[4]["host_note"]
@@ -199,7 +202,10 @@ def test_later_words_in_main_or_out_of_reach_are_not_looked_for(tmp_path, work):
         row, *followed = shown_rows(busy)
     finally:
         place_arrivals.CHAT_ROW_CAP = cap
-    assert [item["content"] for item in followed] == ["Word 15.", "Word 16."] and "(its newest 2 messages were read)" in row["host_note"]
+    assert [item["content"] for item in followed] == ["Word 15.", "Word 16."] and "; only its newest 2 messages were read; other" in row["host_note"]
+    voice = _post(tmp_path, "", "70.18", 18, edited=17, non_text=[{"kind": "voice", "description": "0:07"}])  # first heard after its edit: a new one
+    last = shown_rows(busy)[-1]
+    assert last["msg_id"] == voice and "voice" in last["chat_facts"] and "changed" not in last["author"] and "reported_at" not in last
 
 
 def test_a_version_counts_by_the_moment_it_was_written_and_only_when_the_words_changed(tmp_path, work):
@@ -276,13 +282,23 @@ def test_a_helper_bound_to_one_room_shows_that_rooms_words_alone(tmp_path, work)
     from ouroboros.presence_authority import PresenceCapabilityCeiling, PresenceToolGrant, presence_ceiling_payload
     from ouroboros.presence_capabilities import PresenceArgumentBinding
 
-    here, elsewhere, refused = _said(tmp_path, chat_id=5), _said(tmp_path, "Elsewhere."), (None, "this work may not read that row with memory_read")
-    for tool, own in (("memory_read", True), ("read_file", False)):
-        grant = PresenceToolGrant(tool, (PresenceArgumentBinding(("room_id",), "static", static_value="5"),))
+    def bound(room, tool="memory_read"):
+        grant = PresenceToolGrant(tool, (PresenceArgumentBinding(("room_id",), "static", static_value=str(room)),))
         work.task_contract = {"capability_ceiling": presence_ceiling_payload(PresenceCapabilityCeiling(
             skill_name="behavior", skill_content_hash="a" * 64, profile_fingerprint="b" * 64, state_fingerprint="c" * 64,
             selection_fingerprint="d" * 64, model_slot="main", inline_max_rounds=3, tool_grants=(grant,), resource_grants=(), digest="0" * 64))}
+
+    here, elsewhere, refused = _said(tmp_path, chat_id=5), _said(tmp_path, "Elsewhere."), (None, "this work may not read that row with memory_read")
+    for tool, own in (("memory_read", True), ("read_file", False)):
+        bound(5, tool)
         assert bool(row_at(work, here)[0]) is own and row_at(work, elsewhere) == refused, tool
+    shown = _post(tmp_path, WORDS, "70.2", 12)
+    _post(tmp_path, "And only that one.", "70.5", 13, thread="70.2")
+    _post(tmp_path, "Stop, wait for me.", "70.3", 14)
+    bound(shown.split("@")[0].removeprefix("row:"))
+    assert evidence_refusal(work, shown) is None
+    row, reply = shown_rows(work)  # and what followed there, from its own room alone: the check is told of the rest
+    assert reply["content"] == "And only that one." and "some of its threads are closed to this work" in row["host_note"]
 
 
 def test_one_citation_takes_words_a_label_its_number_or_an_address(tmp_path, work):
@@ -601,6 +617,22 @@ def test_an_unreadable_store_names_itself_and_shows_nothing(tmp_path, work, monk
     monkeypatch.setattr("ouroboros.chat_chain.resolve_row", lambda *a, **k: (_ for _ in ()).throw(StoreError("busy")))
     assert "cannot be read now" in row_at(work, address)[1] and WORDS not in str(shown_rows(work))
     assert "cannot be read now" in evidence_refusal(work, address).text
+    monkeypatch.undo()
+    placed = _in_place(tmp_path)
+    monkeypatch.setattr("ouroboros.place_arrivals.later_in_chat", lambda *a: (_ for _ in ()).throw(StoreError("busy")))
+    assert evidence_refusal(work, placed) is None and "What they wrote in that chat since then cannot be read now" in shown_rows(work)[-1]["host_note"]
+
+
+def test_what_followed_and_reached_the_work_itself_is_counted_and_not_repeated(tmp_path, work, monkeypatch):
+    shown, stop = _post(tmp_path, WORDS, "70.2", 12), _post(tmp_path, "Stop, wait for me.", "70.3", 13)
+    assert evidence_refusal(work, shown) is None
+    [_row, followed] = shown_rows(work)
+    monkeypatch.setattr("ouroboros.owner_words.safety_owner_ids", lambda ctx, **_: [{f"row-sha256:{followed['row_sha256']}"}])
+    [alone] = shown_rows(work)
+    assert followed["msg_id"] == stop and alone["msg_id"] == shown and "since then stands among this work's own rows (1)" in alone["host_note"]
+    late = _post(tmp_path, "Not today.", "70.4", 14)
+    row, last = shown_rows(work)
+    assert last["msg_id"] == late and "follows in 1 rows of its own, as the chat reported it; 1 more stand among this work's own rows" in row["host_note"]
 
 
 def test_a_short_row_id_opens_the_same_row_at_every_door(tmp_path, work):
