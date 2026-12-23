@@ -1328,7 +1328,7 @@ def _defer_chat_for_restart(task: dict, chat_id: int, metadata: Optional[dict], 
     task["drive_root"] = str(_pool().DRIVE_ROOT)
     stamp_conversation_seed(task, str((metadata or {}).get("client_message_id") or ""), quiet=False, census={},
                             reply_expected=reply_expected({"metadata": metadata or {}}))
-    admitted = queue.enqueue_with_admission_receipt(task, durable=True, update_return_id=update or "")
+    admitted = queue.enqueue_with_admission_receipt(task, durable=True, **({"update_return_id": update} if update else {}))
     blocked = (admitted or {}).get("_admission_blocked") or ""
     unknown = str((admitted or {}).get("_admission_uncertain") or "")
     in_app = _in_app(task.get("admission_author"))

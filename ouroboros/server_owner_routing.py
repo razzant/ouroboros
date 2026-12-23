@@ -329,6 +329,14 @@ def _mail_input(message: str, row: Any) -> tuple[str, Optional[dict]]:
     return message, None
 
 
+def _row_as_it_stands(ctx: Any, tid: str) -> tuple[Any, Optional[dict]]:
+    """Under Q: ``(RUNNING meta, task)`` of this id; a saved opening that still waits has its task and no meta."""
+    meta = getattr(ctx, "RUNNING", {}).get(tid)
+    if isinstance(meta, dict):
+        return meta, meta["task"] if isinstance(meta.get("task"), dict) else meta
+    return None, next((row for row in list(getattr(ctx, "PENDING", None) or ()) if str(row.get("id") or "") == tid), None)
+
+
 def _deliver_to_reader(
     ctx: Any,
     candidate: Dict[str, Any],
@@ -492,14 +500,9 @@ def _deliver_to_reader(
             elif not direct_lock_held and not remote_author:
                 _queue_lock.acquire()
                 queue_lock_held = True
-                live_meta = getattr(ctx, "RUNNING", {}).get(tid)
-                if isinstance(live_meta, dict):
-                    task_obj = live_meta.get("task") if isinstance(live_meta.get("task"), dict) else live_meta
-                else:  # a saved opening, read as it stands under Q: a Stop may have taken it since it was chosen
-                    task_obj = next((row for row in list(getattr(ctx, "PENDING", None) or ())
-                                     if str(row.get("id") or "") == tid), None)
-                    if task_obj is None:
-                        return ""
+                live_meta, task_obj = _row_as_it_stands(ctx, tid)
+                if task_obj is None:
+                    return ""  # a Stop took the row since it was chosen
                 from ouroboros.extension_late_result import restricted_return
                 if restricted_return(task_obj):
                     return ""  # including an explicit follow-up in this Project: the owner gets a normal turn

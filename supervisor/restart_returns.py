@@ -81,13 +81,14 @@ def its_places_alone(task: dict, root: Any) -> bool:
 def ends_with_its_place(task: dict, root: Any, named: set) -> bool:
     """Whether boot leaves a queued correspondent's turn out of the queue: no returning door named it (Quit, a crash,
     Panic). Its place's recovery then ends it as an unnamed RUNNING one; a hold may have written its row ``scheduled``,
-    which every reader takes for the queue's custody, so that word goes here. A row this server already runs, or one
-    that cannot be read or written, stays."""
+    which every reader takes for the queue's custody, so that word goes here. An exact pause with its source, a row
+    this server already runs, or one that cannot be read or written, stays."""
     from ouroboros.task_results import STATUS_INTERRUPTED, STATUS_SCHEDULED, load_task_result, write_task_result
     from supervisor import queue
+    from supervisor.restart_retention import exact_pause_row
 
     task_id = str(task.get("id") or "")
-    if task_id in named or task_id in queue.RUNNING or not its_places_alone(task, root):
+    if task_id in named or task_id in queue.RUNNING or exact_pause_row(task) or not its_places_alone(task, root):
         return False
     try:
         if (load_task_result(pathlib.Path(root), task_id, strict=True) or {}).get("status") == STATUS_SCHEDULED:
