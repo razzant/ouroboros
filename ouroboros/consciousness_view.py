@@ -46,16 +46,15 @@ def _clock_of(iso_value: Any) -> str:
     parsed = parse_deadline_ts(str(iso_value or ""))
     if parsed is None:
         return "?"
-    at = parsed.astimezone(_DISPLAY_ZONE)
-    today = datetime.fromtimestamp(time.time()).astimezone(_DISPLAY_ZONE).date()
-    date = f"{at:%b} {at.day} " if at.date() != today else ""
-    return date + at.strftime("%H:%M") + _zone_suffix(at)
+    return clock_at(parsed.timestamp())
 
 
 def clock_at(epoch: float) -> str:
-    """The server's local clock for an epoch instant, with the zone it is printed in."""
-    moment = datetime.fromtimestamp(float(epoch), timezone.utc).astimezone(_DISPLAY_ZONE)
-    return moment.strftime("%H:%M") + _zone_suffix(moment)
+    """``_clock_of`` for an epoch instant."""
+    at = datetime.fromtimestamp(float(epoch), timezone.utc).astimezone(_DISPLAY_ZONE)
+    today = datetime.fromtimestamp(time.time()).astimezone(_DISPLAY_ZONE).date()
+    date = f"{at:%b} {at.day} " if at.date() != today else ""
+    return date + at.strftime("%H:%M") + _zone_suffix(at)
 
 
 def _when(iso_value: Any) -> str:

@@ -1552,16 +1552,16 @@ export function initSkills(ctx = {}) {
     document.addEventListener('visibilitychange', onVisibilityChange);
     const stopFolds = observePurposeFolds(container);
 
-    // Another surface asks for one installed skill's entry ({skill}), a Browse search ({query}) or a Browse category
-    // ({category}): the dictation chooser's engines (dictation_chooser.js), a place's connector (place_sheet.js). The
-    // explicit target opens regardless of the device's previously selected page.
+    // Another surface asks for one installed skill's entry ({skill}), a Browse search ({query}) or category ({category}), as
+    // the dictation chooser's engines (dictation_chooser.js) and a place's connector (place_sheet.js) do, or a page ({path,
+    // opener}: a room's MCP server link, chat_media.js). The explicit target opens regardless of the previously selected page.
     const onOpenSkills = async (event) => {
-        const { skill = '', service = '', query = '', category = '' } = event?.detail || {};
+        const { skill = '', service = '', query = '', category = '', path = '', opener = null } = event?.detail || {};
         const request = ++openRequest;
         const beforeOpen = listingReadController;
         requestedSkill = ''; requestedService = skill ? String(service || '') : '';
         closeMenus();
-        if (!await section.open(skill ? 'installed' : 'browse') || request !== openRequest || destroyed) return;
+        if (!await section.open(path || (skill ? 'installed' : 'browse'), opener ? { opener } : {}) || request !== openRequest || destroyed || path) return;
         if (!skill && category) { await browse?.showCategory(category); return; }
         if (!skill) { await browse?.searchFor(query); return; }
         if (!visible || activeTab !== 'installed') return;

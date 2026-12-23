@@ -7,6 +7,10 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Union
 
 from ouroboros.gateway.claudexor_contracts import ClaudexorStatusResponse
+from ouroboros.gateway.mcp_contracts import (
+    McpLatestCall, McpListingAttempt, McpListingResult, McpRefreshRequest, McpRefreshResponse, McpServerStatus,
+    McpSignIn, McpSignInRequest, McpSignInResponse, McpStatusResponse, McpTestRequest, McpTestResponse,
+)
 from ouroboros.gateway.reference_contracts import ReplyExcerpt
 from ouroboros.gateway.skill_mcp_contracts import SkillMcpServerFact
 from ouroboros.gateway.widgets import ExtensionLiveSnapshot
@@ -896,7 +900,7 @@ class ReviewPoolResponse(TypedDict):
     pool_without_credentials: List[Any]
 
 
-# --- Local model, MCP and the model catalog ----------------------------------------------------
+# --- Local model and the model catalog ---------------------------------------------------------
 
 class ModelPriceTier(TypedDict):
     """Effective USD per 1M tokens above ``min_prompt_tokens`` until the next threshold is exceeded."""
@@ -1026,156 +1030,6 @@ class OpenAICompatibleModelsResponse(TypedDict):
 
     models: List[str]
     error: NotRequired[str]
-
-
-class McpListingAttempt(TypedDict):
-    """The latest listing attempt, independent of any retained successful listing."""
-
-    at: str
-    ok: bool
-    error: str
-    partial: bool
-
-
-class McpSignIn(TypedDict, total=False):
-    """A remote server's sign-in (``mcp_oauth.status``), present once it asked for one."""
-
-    state: Required[str]  # signed_in | sign_in_required
-    reason: str  # not_signed_in | refresh_rejected | token_rejected | expired | insufficient_scope | signed_out ...
-    since: Optional[str]
-    issuer: str
-    pending: bool  # a sign-in was begun and not completed
-    required_scope: str  # with insufficient_scope: what a new sign-in asks for
-    required_scope_since: Optional[str]  # with insufficient_scope: when that gap opened (None when an old record kept none); ISO timestamp, absent outside an open scope requirement.
-
-
-class McpServerStatus(TypedDict, total=False):
-    """One server identity. A rejected row reports its config error and zero tools."""
-
-    id: Required[str]
-    name: str
-    enabled: Required[bool]
-    configured_count: int  # MCP_ID_AMBIGUOUS groups all configured entries claiming this identity
-    transport: str
-    url: str  # credentials redacted
-    auth_header: Any
-    auth_configured: bool
-    header_names: List[str]
-    allowed_tools: List[str]
-    cwd: str
-    env_from_settings: Any
-    configuration_warnings: List[str]
-    schemas_at_start: bool  # the owner's pin: ask for call schemas from task start (Low/Max); grants and model limits apply
-    task_session: bool  # stdio: one task loop's calls share one session (listings stay per call)
-    browser_policy: bool  # that session's process may ask the host's browser policy per request
-    skill: str  # owning skill name, or "" for a server configured directly
-    skill_error: str  # why the skill-owned server is unavailable, or ""
-    instructions: str  # the server's own usage text from initialize, untrusted
-    map_tokens: int  # this server's part of the connections map (Main, Low/Max)
-    schema_tokens: int  # all its call schemas, loaded or not
-    tool_count: Required[int]
-    tools: List[Dict[str, Any]]  # {name, prefixed_name, description}
-    tool_name_collisions: List[Dict[str, Any]]
-    last_error: Required[Optional[str]]
-    last_refreshed: Any
-    last_attempted: Any
-    listed_at: Optional[str]
-    latest_attempt: Optional[McpListingAttempt]
-    complete: bool
-    publication_error: str
-    code: str
-    sign_in: McpSignIn
-
-
-class McpStatusResponse(TypedDict):
-    """``GET /api/mcp/status``: configuration and the last listed tools; makes no network call."""
-
-    enabled: bool
-    sdk_available: bool
-    sdk_error: Any
-    tool_timeout_sec: Any
-    servers: List[McpServerStatus]
-    weights: Dict[str, int]  # {tools, map_tokens, schema_tokens_from_task_start}: catalog potential
-
-
-class McpRefreshRequest(TypedDict, total=False):
-    """``POST /api/mcp/refresh``: one server, or every server without ``server_id``. Safe to repeat."""
-
-    server_id: str
-
-
-class McpRefreshResponse(TypedDict, total=False):
-    """One server: ``{server_id, ok, tool_count, ...}``, failure ``{server_id, ok: false, error,
-    code?, not_started?}``. Every server: ``{refreshed: {server_id: one-server answer}}``, plus
-    ``error`` when MCP is disabled."""
-
-    server_id: str
-    ok: bool
-    published: bool
-    publication_error: str
-    tool_count: int
-    configuration_warnings: List[str]
-    tool_name_collisions: List[Dict[str, Any]]
-    tools: List[Dict[str, Any]]
-    error: str
-    code: str
-    not_started: bool
-    refreshed: Dict[str, Any]
-
-
-class McpSignInRequest(TypedDict, total=False):
-    """``POST /api/mcp/sign-in``: ``begin`` (answers the provider page to open), ``complete`` (the provider's
-    return: ``state`` with ``code`` or ``error``, or the address the browser stopped on as ``returned_url``) or
-    ``sign_out``. ``client_id``/``client_secret``: the owner's own registration where a provider has no other."""
-
-    action: Required[str]
-    server_id: str
-    state: str
-    code: str
-    iss: str
-    error: str
-    error_description: str
-    returned_url: str
-    client_id: str
-    client_secret: str
-
-
-class McpSignInResponse(TypedDict, total=False):
-    """``ok: false`` carries ``code`` (``MCP_AUTH_REQUIRED`` with its ``reason``, or ``MCP_UNAVAILABLE`` with reason
-    ``not_sent``: stopped here before anything changed at the provider, its technical ``detail`` apart) and ``error``."""
-
-    ok: Required[bool]
-    server: str
-    url: str
-    redirect_uri: str
-    scope: str
-    revoked: Optional[bool]
-    listing: Dict[str, Any]
-    code: str
-    reason: str
-    error: str
-    detail: str
-
-
-class McpTestRequest(TypedDict, total=False):
-    """``POST /api/mcp/test``: connect once and list tools; saves nothing. ``server`` is a draft
-    server entry; with ``server_id`` its masked secrets are filled from that saved server."""
-
-    server_id: str
-    server: Dict[str, Any]
-
-
-class McpTestResponse(TypedDict, total=False):
-    """A failed test is 200 with ``ok: false``."""
-
-    ok: Required[bool]
-    server_id: str
-    tool_count: int
-    configuration_warnings: List[str]
-    pagination_truncated: bool
-    tools: List[Dict[str, Any]]  # {name, description}
-    code: str
-    error: str
 
 
 # --- Updates and core control ------------------------------------------------------------------
@@ -1588,7 +1442,7 @@ __all__ = [
     "ModelPriceTier", "ModelPrice",
     "ModelCatalogItem", "ModelCatalogApiSource", "ModelCatalogResponse", "ModelProcessingEndpoint", "ModelProcessing",
     "ModelProcessingResponse", "OpenAICompatibleModelsRequest", "OpenAICompatibleModelsResponse",
-    "McpListingAttempt", "McpSignIn", "McpServerStatus", "McpStatusResponse",
+    "McpLatestCall", "McpListingAttempt", "McpListingResult", "McpSignIn", "McpServerStatus", "McpStatusResponse",
     "McpRefreshRequest", "McpRefreshResponse", "McpSignInRequest", "McpSignInResponse", "McpTestRequest",
     "McpTestResponse",
     "UpdateProgress", "UpdateLetter", "UpdateTransactionState", "UpdateStatusResponse",

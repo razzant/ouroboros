@@ -56,6 +56,7 @@ export const HOST_NOTICE_PREFIXES = new Map(Object.entries({
     review_enforcement_notice: ['⚙️ This install had reviews set to Blocking.'],
     model_cap_notice: ['⚙️ "Requests at once per model" held 3 '],
     subagent_cap_notice: ['⚙️ "At once, for one task" held 6 '],
+    wake_max_notice: ['⚙️ The longest wait between wake-ups held 4 hours '],
     light_local_box_notice: ['⚙️ An empty Light model now follows its “Use the local model for this role” box everywhere.'],
     subscription_roles_notice: ['⚙️ Main runs on a subscription here, so roles you have not set '],
     processing_preference_retired_notice: ['⚙️ Global Processing (', '⚙️ Environment variable '],
