@@ -154,7 +154,7 @@ test('a page module\'s stylesheet is on the page with it and gone with it; only 
         assert.deepEqual(await look('./look.css', { loads: null, [when]: (h) => h.publish([]) }), { seen: ['the module was let go'], left: 0, notices: [] }, when);
     }
     for (const [path, loads, reason] of [['./look.css', false, 'did not load'], ['../plugin.css', true, 'is not a file of this skill'],
-        ['../../r0/ui/look.css', true, 'is not a file of this skill'], ['https://example.com/x.css', true, 'is not a file of this skill']]) {
+        [`${'../'.repeat(2)}r0/ui/look.css`, true, 'is not a file of this skill'], ['https://example.com/x.css', true, 'is not a file of this skill']]) {
         const { left, notices } = await look(path, { loads });
         assert.deepEqual([left, notices.length], [0, 1], path);
         assert.ok(notices[0].includes(reason), notices[0]);
