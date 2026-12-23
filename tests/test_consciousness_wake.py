@@ -1915,7 +1915,7 @@ def test_my_humans_wrap_up_during_an_outage_is_their_decision_and_the_outage_alo
     the real mailbox, ends the wait on the provider's no-resend terminal: the row keeps the provider's cause, facts and
     flags, and its forced rail's record (``trace_refs``) the accepted control beside them, so the next wake names
     nothing and the work does not stand (one test, ``task_finalization.owner_ended``). The same outage with no
-    control is named once, with the row that opened the turn, and stands. Continue reads each row alike with and
+    control, ended by the turn's deadline, is named once, with the row that opened the turn, and stands. Continue reads each row alike with and
     without the control."""
     import time
 
