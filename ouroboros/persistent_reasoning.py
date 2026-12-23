@@ -48,7 +48,7 @@ SELECTOR_CONFLICT = "persistent_selector_conflict"  # explicit arguments that ca
 def persistent_parameter() -> Dict[str, Any]:
     """The one ``persistent`` property ``delegate_start`` and ``schedule_subagent`` share."""
     return {"type": "string", "description": (
-        "My human's words choosing Persistent for this task, or their row address. One concrete Auto-effort agent-session model; "
+        "My human's exact words choosing Persistent for this task, or their row address. One concrete Auto-effort agent-session model; "
         "ask or agent, omit effort.")}
 
 

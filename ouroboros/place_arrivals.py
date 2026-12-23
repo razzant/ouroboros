@@ -136,32 +136,38 @@ def admitted_facts(root, task_id, identity):
 
 
 def later_version(root, row, seq):
-    """The address of the newest event stored after ``seq`` about the provider message of this place row, when it left
-    other words there (an edit, a deletion); "" while the row's words stand, for a row of no place and for a connector that
-    names no message. Such an event names that message by its provider id, or the earlier event it revises
-    (``previous_source_event_id``). Slack files a deletion that lost its thread under the deleted message's own id, so that
-    room is read too. One pass over the bytes of those rooms' later inbound rows; only a match is decoded."""
-    from ouroboros.dialogue_provenance import reaction_fact
+    """The address of the newest event stored after ``seq`` that rewrote or deleted the provider message of this place row;
+    "" while its words stand, and for a row of no place. Such an event names the message by its provider id, or the
+    earlier event it revises (``previous_source_event_id``); one without words counts only where the connector types it as
+    an edit or a deletion (``presence_message_facts.rewrites``): a gesture or a change of state leaves the words. Slack
+    files a deletion that lost its thread under the message's own id or the chat's flow, so those rooms are read too. One
+    pass over the bytes of those rooms' later inbound rows; only a match is decoded."""
     from ouroboros.held_note_sources import room_of
     from ouroboros.own_sends import message_identity
-    from ouroboros.presence_message_facts import exact_route
+    from ouroboros.presence_message_facts import exact_route, rewrites
 
     transport = row.get('transport') if isinstance(row.get('transport'), dict) else {}
     route, event = exact_route(transport), str(row.get('client_message_id') or '')
-    if route is None or (named := message_identity(route[2], transport.get('message'))) is None:
+    named = message_identity(route[2], transport.get('message')) if route else None
+    if route is None or not (named or event):
         return ''
-    rooms = json.dumps([int(row['chat_id']), room_of({**transport, 'thread_id': named[1]})])
-    marks = [f'"{key}": {json.dumps(value, ensure_ascii=False)}' for key, value in (
-        ('message_id', transport['message']['message_id']), ('previous_source_event_id', event))]
+    rooms, marks = {int(row['chat_id'])}, []
+    if named:  # an id may be written as a number or as text
+        rooms |= {room_of({**transport, 'thread_id': thread}) for thread in (named[1], '')}
+        marks += [f'"message_id": {json.dumps(named[1], ensure_ascii=False)}', f'"message_id": {named[1]}']
+    if event:
+        marks.append(f'"previous_source_event_id": {json.dumps(event, ensure_ascii=False)}')
     with dialogue_store.transaction(root, write=False) as conn:
         found = conn.execute("SELECT stream,seq,length,body FROM dialogue INDEXED BY dialogue_inbound WHERE stream='chat' "
                              "AND direction='in' AND chat_id IN (SELECT value FROM json_each(?)) AND seq>? "
-                             "AND (instr(body,?) OR instr(body,?)) ORDER BY seq DESC", (rooms, int(seq), *marks)).fetchall()
+                             "AND EXISTS (SELECT 1 FROM json_each(?) WHERE instr(body,value)) ORDER BY seq DESC",
+                             (json.dumps(sorted(rooms)), int(seq), json.dumps(marks))).fetchall()
     for later in (dialogue_store.decode(dialogue_store.body_text(record)) for record in found):
         there = later.get('transport') if isinstance(later.get('transport'), dict) else {}
         message, where = there.get('message') or {}, exact_route(there)
-        if (where and where[:3] == route[:3] and not reaction_fact(message)
-                and (message_identity(where[2], message) == named or event and message.get('previous_source_event_id') == event)):
+        if where is None or where[:3] != route[:3] or not (str(later.get('text') or '').strip() or rewrites(message)):
+            continue
+        if named and message_identity(where[2], message) == named or event and message.get('previous_source_event_id') == event:
             return '' if later.get('text') == row.get('text') else chat_chain.format_address(chat_chain.row_address(later))
     return ''
 

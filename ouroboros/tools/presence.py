@@ -132,11 +132,11 @@ def get_tools() -> list[ToolEntry]:
         "name": "configure_presence",
         "description": (
             'Inspect places/connector choices; edit state, wakes, notes, folder or model. Only my human '
-            'activates a place or removes their words: on its sheet, by words in Main, or by a message or press of '
-            'theirs that owner_words names. Propose it there. Only an owner-door turn '
+            'activates a place or removes their words: on its sheet, in Main, or by their message or press that '
+            'owner_words names. Propose it there. Only an owner-door turn '
             'confirms an owner account. Replace/remove superseded standing notes in the turn my human changes '
-            'them. Safety reads current notes for host-identified places per call: when they allow or limit something '
-            'in a place from elsewhere, file that message there whole with add_note and owner_words. Exact human words '
+            'them. Safety reads current notes for host-identified places per call; what they allow or limit there from '
+            'elsewhere, file whole with add_note and owner_words. Exact human words '
             "written in an owner-door turn carry their authorship; my summary stays my own. A place inherits its circle's "
             'words beside its own notes. create_circle/edit_circle take name, text and model. delete_circle '
             'preserves connections and notes. set_circle assigns place_id to one circle_id (empty clears). '
@@ -148,9 +148,8 @@ def get_tools() -> list[ToolEntry]:
             "from the connector's tools, connection metadata or event route, not display labels; an actor ID is "
             'not necessarily a conversation ID. For connect, omitting account_id or conversation_id is admitted '
             'only by a generic unrestricted declaration: then empty account_id leaves the account scope '
-            'unrestricted and empty conversation_id covers all conversations in that scope. contribution_id '
-            'selects one ordinary published declaration of the connector; omitted, it selects the single '
-            'non-projected one. Groups for your personal Telegram bot are connected in Circles. For '
+            'unrestricted and empty conversation_id covers all conversations in that scope. '
+            'Groups for your personal Telegram bot are connected in Circles. For '
             "confirm_owner_account/revoke_owner_account, omitted account_id inherits the place's account; empty "
             'targets only a confirmation with no account restriction. Connect starts Silent using the installed '
             "connector's declaration; disconnect keeps room history."
