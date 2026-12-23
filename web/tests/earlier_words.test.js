@@ -117,10 +117,10 @@ test('a work and its Continue are one work only where the page knows it', (t) =>
 });
 
 test('a work continued twice is one work, though each attempt was tied to the first alone', (t) => {
-    const kin = {}, room = desk(t, { kin });
-    kin.second = ['first'];  // as the census names it: a work by its first attempt
+    const kin = { second: ['first'] }, room = desk(t, { kin });  // as the census names it: the latest attempt by the first
     room.earlier.joined('second');
     room.page(words('third', 7), his(8));
+    delete kin.second;
     kin.third = ['first'];
     room.earlier.joined('third');
     room.page(words('first', 1), words('second', 2));
