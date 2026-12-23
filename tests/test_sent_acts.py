@@ -252,7 +252,8 @@ def test_a_finished_works_refusal_opens_exactly_one_turn_in_its_own_room(desk, m
     assert completion_request(opened, {"action": "finish", "silent": True})[1] == "", "it owes nobody words"
 
 
-def test_a_live_turn_in_that_room_hears_it_instead_of_a_second_one(desk):
+@pytest.mark.parametrize("talk", ["my_human", "an_agents_note", "a_place", "a_wake", "another_room"])
+def test_only_my_humans_live_turn_in_that_room_hears_it_instead_of_a_new_one(desk, talk):
     from ouroboros.task_carrier import LANE_CONVERSATION
 
     desk.work(TARGET)
@@ -260,10 +261,77 @@ def test_a_live_turn_in_that_room_hears_it_instead_of_a_second_one(desk):
     _tell_task(desk.teller(work_kind="owner"), TARGET, "Wait.")
     desk.end(TARGET)
     desk.end(TELLER)
-    desk.work("talking")
+    desk.work("talking", chat=2 if talk == "another_room" else 1, metadata={
+        "a_place": {"presence": {"binding_id": "example-place"}},
+        "a_wake": {"initiator": "consciousness", "work_kind": "consciousness"}}.get(talk, {"work_kind": "owner"}))
     desk.running["talking"].update(lane=LANE_CONVERSATION)
+    if talk == "an_agents_note":  # what that turn says never reaches a chat outside the app
+        desk.running["talking"]["task"]["admission_author"] = {"author": {"kind": "agent", "label": "example"}}
     desk.catch_up()
-    assert len(letters(desk.mail("talking"))) == 1 and desk.turns == [] and desk.owed() == {}
+    heard = talk == "my_human"
+    assert (len(letters(desk.mail("talking"))), len(desk.turns)) == ((1, 0) if heard else (0, 1)) and desk.owed() == {}
+
+
+def test_a_helpers_refusal_answers_where_its_root_was_asked(desk):
+    """A helper reads its own letters first, then its root does; with both over, the turn answers the Telegram chat the
+    root's own turn answered, without the anchor of a message nobody is answering."""
+    from ouroboros.chat_references import TURN_ADDRESS
+
+    address = {"kind": "telegram", "host_address": "reply", "conversation_id": "42", "bot_id": "123"}
+    project = create_project(desk.root, "moth-hall", name="Moth Hall")
+    desk.work(TARGET)
+    desk.work(TELLER, chat=project["chat_id"], project_id="moth-hall", metadata={
+        "work_kind": "owner", TURN_ADDRESS: {**address, "exact_reply": {"owner_message_id": 55}}})
+    bind_task_to_project(desk.root, TELLER, "moth-hall", project["chat_id"], origin={"absent": "system"})
+    write_task_result(desk.root, "helper", "completed", chat_id=project["chat_id"], parent_task_id=TELLER, root_task_id=TELLER,
+                      delegation_role="subagent", result="done", terminal_origin="model_final", metadata={"work_kind": "owner"},
+                      outcome_axes={"execution": {"status": "ok"}})
+    helper = desk.teller("helper", chat=project["chat_id"], work_kind="owner", parent_task_id=TELLER, root_task_id=TELLER)
+    _tell_task(helper, TARGET, "While the root works.")
+    _tell_task(helper, TARGET, "After it ended.")
+    desk.end(TARGET)
+    later = desk.lane.pop()
+    desk.catch_up()
+    [letter] = letters(desk.mail(TELLER))
+    assert letter["text"].startswith("Note from helper to ") and desk.turns == [], "its root hears it, and whose it was"
+    desk.end(TELLER)
+    desk.lane.append(later)
+    desk.catch_up()
+    [(chat, text, metadata)] = desk.turns
+    assert chat == project["chat_id"] and "After it ended." in text
+    assert metadata["project_id"] == "moth-hall" and metadata[TURN_ADDRESS] == address
+
+
+def test_a_paused_sender_keeps_its_letter(desk, monkeypatch):
+    from ouroboros import work_reply
+
+    desk.work(TARGET)
+    desk.work(TELLER, metadata={"work_kind": "owner"})
+    _tell_task(desk.teller(work_kind="owner"), TARGET, "Wait.")
+    desk.end(TARGET)
+    monkeypatch.setattr(work_reply, "_state", lambda *_a, **_k: "paused")
+    desk.catch_up()
+    assert len(letters(desk.mail(TELLER))) == 1 and desk.turns == [] and desk.owed() == {}
+
+
+@pytest.mark.parametrize("closed", ["repo_writer_gate_closed", "restart_pending"])
+def test_a_closed_gate_is_waited_for(desk, monkeypatch, closed):
+    from supervisor import worker_chat_lane
+
+    desk.work(TARGET)
+    desk.work(TELLER, metadata={"work_kind": "owner"})
+    _tell_task(desk.teller(work_kind="owner"), TARGET, "Wait.")
+    desk.end(TARGET)
+    desk.end(TELLER)
+    gate = [closed]
+    monkeypatch.setattr(worker_chat_lane, "wake_gate_refusal", lambda: gate[0])
+    desk.catch_up()
+    desk.tick()
+    assert desk.turns == [] and len(desk.owed()) == 1 and not letters(desk.mail(TELLER)), "asked first, nothing refused aloud"
+    gate[0] = ""
+    desk.tick()
+    desk.tick()
+    assert len(desk.turns) == 1 and desk.owed() == {}
 
 
 @pytest.mark.parametrize("case", ["own", "place", "stopped", "closed", "hidden"])
@@ -331,6 +399,35 @@ def test_a_busy_store_delays_the_letter_and_never_doubles_it(desk, monkeypatch):
     desk.tick()
     desk.tick()
     assert len(letters(desk.mail(TELLER))) == 1 and desk.owed() == {}
+
+
+@pytest.mark.parametrize("breaks", ["publication", "receipt"])
+def test_what_fails_after_the_append_takes_no_landing_back(desk, monkeypatch, breaks):
+    from ouroboros import owner_relay
+
+    desk.work(TARGET)
+    desk.work(TELLER)
+    _tell_task(desk.teller(), TARGET, "Hello.")
+
+    def broken(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(*((owner_relay, "publish_relay") if breaks == "publication" else (steering, "_steer_receipt")), broken)
+    desk.catch_up()
+    desk.tick()
+    assert len(desk.mail(TARGET)) == 1 and not letters(desk.mail(TELLER)) and desk.owed() == {}
+
+
+def test_a_note_settled_before_never_gets_its_row_back(desk):
+    desk.work(TARGET)
+    desk.work(TELLER)
+    _tell_task(desk.teller(), TARGET, "Hello.")
+    [event] = desk.lane
+    obligations.remove(desk.root, obligations.SENT_NOTES, event["relay_id"])
+    desk.end(TARGET)
+    desk.catch_up()
+    desk.tick()
+    assert desk.owed() == {} and not letters(desk.mail(TELLER)) and steering._owed(desk.ctx) == {}
 
 
 def test_a_landed_notes_row_leaves_later_when_the_store_is_busy(desk, monkeypatch):

@@ -521,7 +521,11 @@ def _deliver_steer(evt: Dict[str, Any], ctx: Any) -> Tuple[str, str]:
             publish_relay(ctx.DRIVE_ROOT, target, relay_entry, getattr(ctx, "bridge", None), task)
     except Exception:
         log.warning("steer_task: the note to %s landed, but it was not fully published", target, exc_info=True)
-    receipt = _steer_receipt(ctx, evt, target, target_label=target_label, status=status, reason=reason)
+    try:
+        receipt = _steer_receipt(ctx, evt, target, target_label=target_label, status=status, reason=reason)
+    except Exception:
+        log.warning("steer_task: no receipt was written for the note to %s (%s)", target, status, exc_info=True)
+        receipt = {}
     if status == "delivered" or receipt.get("status") == "read":  # read: the target had it before this receipt
         return "landed", ""
     if _notice_row_owed(evt, receipt.get("routing_notice_carrier")):
@@ -553,7 +557,7 @@ def _handle_steer_task(evt: Dict[str, Any], ctx: Any) -> None:
         if not evt.get("relay_id"):
             raise
         log.warning("steer_task: the note to %s failed before its delivery", evt.get("target_task_id"), exc_info=True)
-        outcome, reason = ("landed", "") if _held_relay(ctx, evt) else ("refused", "mailbox_write_failed")
+        outcome, reason = "refused", "mailbox_write_failed"
     if not evt.get("relay_id"):
         return
     if outcome == "landed":
@@ -650,7 +654,7 @@ def _my_humans(work: Dict[str, Any]) -> bool:
 
 
 def _senders_room(root: Any, teller: str, logical: str) -> Optional[Dict[str, Any]]:
-    """Where an ended work of my human's is answered now: its room (chat, project) and, when its own turn answered a
+    """Where an ended work of my human's is answered now: its room (chat, project) and, when its root's turn answered a
     Telegram chat, that address without its anchor. ``{}`` while its end or a hold over it is not settled. None when it
     was stopped or failed, was not my human's (``_my_humans``), or its room is closed, deleted or hidden."""
     from ouroboros.chat_references import reply_transport_from_metadata
@@ -673,17 +677,19 @@ def _senders_room(root: Any, teller: str, logical: str) -> Optional[Dict[str, An
             or project and (project.get("lifecycle") != PROJECT_ACTIVE or "closed" in project)):
         return None
     return {"chat": chat, "project_id": str(project.get("id") or ""),
-            "address": reply_transport_from_metadata(root, work.get("metadata") or {}, anchor=False)}
+            "address": reply_transport_from_metadata(root, head.get("metadata") or {}, anchor=False)}
 
 
 def _live_turns(ctx: Any, room: Dict[str, Any]) -> list:
-    """My human's conversation turns running in this room now: not a wake, a place's turn or a live call."""
+    """My human's conversation turns running in this room now: not a wake, a place's turn, a live call, or a turn an
+    agent's note opened, whose words stay in the app."""
     from supervisor.conversation_lane import conversation_row
 
     rows = [(tid, meta["task"]) for tid, meta in list(getattr(ctx, "RUNNING", {}).items())
             if conversation_row(meta) and isinstance(meta.get("task"), dict)]
     return [tid for tid, task in rows if task.get("chat_id") == room["chat"]
-            and str(task.get("project_id") or "") == room["project_id"] and _my_humans(task)]
+            and str(task.get("project_id") or "") == room["project_id"]
+            and not task.get("admission_author") and _my_humans(task)]
 
 
 def _hand_over(ctx: Any, token: str, debt: Dict[str, Any]) -> bool:
