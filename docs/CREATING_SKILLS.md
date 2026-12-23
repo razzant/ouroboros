@@ -1519,8 +1519,8 @@ Use the connector's ordinary content-hash-bound skill token for:
   and the host verifies the bytes inside a message of theirs that reached that run, or opens that message by its address.
   An address opens no message changed or deleted since: a change names its message (the same `message_id`; without one,
   `previous_source_event_id` names the event that holds the words), a deletion says `event_kind: "message_deleted"` (an
-  empty text alone is a change of state). An app's post for their account carries `provider_facts.posted_via_app`: by
-  its address Safety is shown it as an app's, and no order stands on it.
+  empty text alone is a change of state). An app's post for their account carries `provider_facts.posted_via_app`:
+  Safety, shown its address, reads it as an app's, and no order can cite that address.
   An `actor` the connector marks `origin: "machine"` (a program it authenticated, such as a named A2A peer) is never
   my human's, even from an account they confirmed, at the turn and on every later read: the fact can only lower
   authority. The room and focus show the recorded program as such, and people counts and owner-account suggestions
