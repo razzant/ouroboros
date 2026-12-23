@@ -576,9 +576,8 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
     }
     function keepsContinue(event, seen) {
         const edge = continueEdge(event, seen);
-        if (!edge) return false;
-        (seen.continues ||= new Set()).add(edge.next);
-        return true;
+        if (edge) (seen.continues ||= new Set()).add(edge.next);
+        return Boolean(edge || endings?.has(event.predecessor_task_id));
     }
     function continued(event) {
         endings?.continued(event.predecessor_task_id, event.task_id);
@@ -826,6 +825,7 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
      * row in Main only says where the work went: Main shows that work's own card (its portal), never a second entry
      * beside it; a room has no such row. A completion row is the author's folded final and also settles the portal.
      */
+    const endsWork = msg => isMain && msg.system_type === 'project_completion_summary';
     const bindsPortal = msg => isMain && ['project_started', 'project_handoff'].includes(msg.system_type) && msg.task_id && msg.project_id;
     function row(msg, text, opts) {
         if (bindsPortal(msg)) {
@@ -833,7 +833,7 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
             return bindRow(msg);
         }
         const added = append(msg, text, { ...opts, reply: msg });
-        if (isMain && msg.system_type === 'project_completion_summary') {
+        if (endsWork(msg)) {
             settle(msg);
             endings.note(msg, added);
         }
@@ -841,6 +841,6 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
     }
 
     return { activity, workOf, acceptsDetail, observeDetail, summary, bind, bindRow, continued, keepsContinue, follow, observedRoomAttempt, present, refresh, reflectRecoveredOutcome,
-        rememberHeldBinding: (msg, seen) => { if (bindsPortal(msg)) (seen.continues ||= new Set()).add(key(msg.task_id)); },
+        rememberHeldBinding: (msg, seen) => { if (bindsPortal(msg) || endsWork(msg)) (seen.continues ||= new Set()).add(key(msg.task_id)); },
         relabel, retire, row, settle, sync, syncConvert, turnIntoProject };
 }

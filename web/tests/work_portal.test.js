@@ -3350,6 +3350,10 @@ test('a Continue from another tab turns the row live; a reload says the same fro
         assert.deepEqual(rowEnd(f), ['Continued', 'Working'], 'the census says what the continuation does now');
         f.state(liveSuccessor({ activity: 'paused' }));
         assert.deepEqual(rowEnd(f), ['Continued', 'Paused']);
+        for (const code of ['earlier_attempt_finishing', 'earlier_runs_finishing']) {
+            f.state(liveSuccessor({ because: [{ code, count: 3, text: 'Continue starts when 3 subagents of the earlier attempt finish' }] }));
+            assert.deepEqual(rowEnd(f), ['Continued'], 'admitted, not begun: what works is the earlier attempt\'s');
+        }
         f.state(liveSuccessor({ confirmed: false, activity: 'unknown' }));
         assert.deepEqual(rowEnd(f), ['Continued'], 'an unconfirmed state is not told');
         f.state(partial([]));
@@ -3382,6 +3386,59 @@ test('a Continue from another tab turns the row live; a reload says the same fro
         } finally { g.close(); }
     }
 });
+
+// The chip's look: [word, tone, shape, hue], the same as on the continuation's own card.
+const rowChip = (f) => { const chip = rowFor(f).querySelector('.chat-live-phase');
+    return [chip.textContent, chip.dataset.chipTone, chip.firstElementChild.dataset.shape, chip.firstElementChild.dataset.hue]; };
+
+test('the continuation\'s chip looks as on its card: a live word keeps its colour beside the owner\'s mark, an ending its own', () => {
+    const f = fixture();
+    try {
+        f.frame(cutRow('w-1', goesOn));
+        const waits = { turn: [{ kind: 'question', task_id: 'w-1-h1', quiz_id: 'q-1' }] };
+        for (const [extra, look] of [[{}, ['Working', 'live', 'moving', 'ink']], [waits, ['Working', 'live', 'moving', 'owner']],
+            [{ activity: 'paused', mark: 'pause' }, ['Paused', 'neutral', 'pause', 'ink']],
+            [{ activity: 'waiting', mark: 'still', ...waits }, ['Waiting for your answer', 'owner', 'dot', 'owner']]]) {
+            f.state(liveSuccessor(extra));
+            assert.deepEqual(rowChip(f), look, JSON.stringify(extra));
+        }
+        f.state(partial([]));
+        for (const [phase, look] of [['error', ['Failed', 'failed', 'dot', 'failed']], ['cancelled', ['Stopped', 'neutral', 'dot', 'neutral']]]) {
+            f.frame(endedRow('w-1-c1', phase, { delivery_id: `project-completion:w-1-c1:${phase}` }));
+            assert.deepEqual(rowChip(f), look, phase);
+        }
+    } finally { f.close(); }
+});
+
+test('a row the page unloaded is let go: a later census paints it no more', () => {
+    const f = fixture();
+    try {
+        f.frame(cutRow('w-1', goesOn));
+        f.state(liveSuccessor());
+        const row = rowFor(f), said = () => row.querySelector('.project-ending-next').children.map((node) => node.textContent);
+        row.remove();
+        f.state(liveSuccessor({ activity: 'paused' }));
+        assert.deepEqual(said(), ['Continued', 'Working']);
+    } finally { f.close(); }
+});
+
+for (const arrives of ['before Main is covered', 'while Main is covered']) {
+    test(`a Continue admitted while a Project covers Main reaches the ending row that has no card (row ${arrives})`, async () => {
+        const f = fixture({ held: true });
+        try {
+            f.state({});
+            if (arrives.startsWith('before')) f.frame(cutRow());
+            f.visible(false);
+            if (arrives.startsWith('while')) f.frame(cutRow());
+            f.emit('log', { chat_id: 0, data: admitted().data });
+            f.emit('log', { chat_id: 0, data: admitted('foreign', 'next').data });
+            f.visible(true);
+            await settle();
+            assert.equal(f.card('w-1'), null);
+            assert.deepEqual(rowEnd(f), ['Continued']);
+        } finally { globalThis.document.hidden = false; f.close(); }
+    });
+}
 
 test('a mounted ending row takes what a later history read says of it: the return of a hidden window reads one', async () => {
     const saved = (offer) => ({ ...cutRow('w-1', offer), history_id: 'chat:1', history_position: { source: 'chat', offset: 1 } });

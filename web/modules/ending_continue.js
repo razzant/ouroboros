@@ -14,6 +14,8 @@ import { outcomeTone, paintTaskPhase } from './task_phase_chip.js';
 import { workRowView } from './work_status.js';
 
 const key = (value) => String(value || '').trim();
+// An admitted continuation its work holds back: what works meanwhile are the helpers and runs of the earlier attempt.
+const NOT_BEGUN = new Set(['earlier_attempt_finishing', 'earlier_runs_finishing']);
 const span = (className, words = '') => Object.assign(document.createElement('span'), { className, textContent: words });
 
 /** One feed's ending rows. `onDomWrite` is its stable-viewport seam. */
@@ -27,10 +29,11 @@ export function createEndingRows(onDomWrite) {
     function present(next) {
         for (const seen = new Set(); ended.get(next)?.next && !seen.has(next); next = ended.get(next).next) seen.add(next);
         const work = works?.get(next), phase = ended.get(next)?.phase;
+        if (work?.because?.some((reason) => NOT_BEGUN.has(reason?.code))) return null;
         if (work?.episode?.live && work.confirmed !== false) {
             const { word: text, mark, owner, outcome, tone } = workRowView(work);
             return { phase: outcome || 'working', text, mark, owner, outcome,
-                tone: outcomeTone(outcome) || (owner ? 'owner' : tone === 'live' ? 'live' : 'neutral') };
+                tone: outcomeTone(outcome) || (tone === 'live' ? 'live' : owner ? 'owner' : 'neutral') };  // as its card's (withOwner)
         }
         return phase && { phase, text: taskPresentation(phase).headline, outcome: phase, tone: outcomeTone(phase) };
     }
@@ -53,13 +56,16 @@ export function createEndingRows(onDomWrite) {
         if (now) paintTaskPhase(chip || end.appendChild(span('')), now);
         else chip?.remove();
     }
-    // The row of `id` and every row that says what a continuation does now.
+    // The row of `id` and every row that says what a continuation does now. A row the page unloaded is let go here too.
     function repaint(id = '') {
+        for (const [task, end] of ended) if (task !== id && end.row?.isConnected === false) end.row = null;
         const ids = [...ended.keys()].filter((task) => ended.get(task).row && (task === id || ended.get(task).next));
         if (ids.length) onDomWrite(() => ids.forEach(paint));
     }
 
     return {
+        /** Whether a row stands here for `before`, so a Continue admitted while Main is covered is kept for it. */
+        has: (before) => Boolean(ended.get(key(before))?.row),
         /** The host's word that `next` continues `before` (a press here, or the socket). */
         continued(before, next) {
             const id = key(before);
