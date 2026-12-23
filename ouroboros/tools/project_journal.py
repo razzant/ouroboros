@@ -484,7 +484,7 @@ def _journal_read(
     page = journal_page(_READ_SOURCES[source](pid), pid, source, take=take, skip=skip,
                         snapshot=str(snapshot or "").strip().lower())
     return page if not page.startswith("JOURNAL_READ_SNAPSHOT_CHANGED") else _publish_tool_result(ctx, ToolResult(
-        status="error", code="TOOL_REPORTED_FAILURE", text=page))  # a refused cursor, its text as focus reads it
+        status="error", code="TOOL_REPORTED_FAILURE", text=page))  # a refused cursor
 
 
 def _workpad_page(ctx: ToolContext, project_id: Any = "") -> Tuple[str, Optional[bytes], str]:
