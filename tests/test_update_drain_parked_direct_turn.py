@@ -528,7 +528,7 @@ def test_update_handoff_and_boot_retention_for_all_three_parked_direct_wait_kind
         )
         assert resumed_tuple[4] == limit.round_idx
         assert any(
-            "continued from its saved owner wait after a planned restart" in str(m.get("content") or "")
+            "continued from its saved owner wait in a new process" in str(m.get("content") or "")
             for m in messages
         )
         assert owner_wait.OwnerMailboxPeek().pending(tmp_path, task_id, seen, 1) is True

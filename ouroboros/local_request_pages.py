@@ -49,7 +49,8 @@ def note_sent_form(request: Any) -> None:
     lets the turn page once more, and its server reads what follows its first user message again."""
     notice = (getattr(request, "sealed_layout", None) or {}).get("local_notice")
     turn = _turn(getattr(request, "physical_context", None))
-    if isinstance(notice, Mapping) and "pieces" not in notice and turn and turn not in _ONE_NOTICE_TURNS:
+    if (isinstance(notice, Mapping) and "pieces" not in notice and notice.get("message") == 1  # a cloud copy's stands later
+            and turn and turn not in _ONE_NOTICE_TURNS):
         _ONE_NOTICE_TURNS.append(turn)
 
 

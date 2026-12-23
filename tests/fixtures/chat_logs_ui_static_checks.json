@@ -1125,11 +1125,11 @@
     "id": "test_inflight_queue_eviction_retires_pending",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "markPendingDropped(cid);"
+    "value": "ownerSends.dropped(cid);"
   },
   {
     "id": "test_inflight_queue_eviction_retires_pending",
-    "path": "web/modules/chat.js",
+    "path": "web/modules/chat_send_receipts.js",
     "kind": "contains",
     "value": "Not delivered — send again"
   },

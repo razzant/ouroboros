@@ -51,6 +51,28 @@ export function motionMs(token, win = globalThis.window) {
     try { return toMs(win.getComputedStyle(win.document.documentElement).getPropertyValue(token).trim()); } catch { return 0; }
 }
 
+const SHEET_CURVE = 'cubic-bezier(0.32, 0.72, 0, 1)';  // --ease-sheet's own value, should the stylesheet not answer
+/** The clock of what comes and goes in a feed: `open` and `close` in ms and the one curve, `ease`. */
+export function sheetTiming(win = globalThis.window) {
+    let ease = '';
+    try { ease = win.getComputedStyle(win.document.documentElement).getPropertyValue('--ease-sheet').trim(); } catch { ease = ''; }
+    return { open: motionMs('--motion-open', win), close: motionMs('--motion-close', win), ease: ease || SHEET_CURVE };
+}
+
+/** Plays `frames` (position and opacity only) on `el`. Reduced motion keeps a short fade of what fades and lets nothing
+ * travel; no engine plays nothing. */
+export function play(el, frames, duration, { delay = 0, easing = '', fill = 'backwards' } = {}) {
+    if (!el || typeof el.animate !== 'function' || !duration) return null;
+    let keyframes = frames;
+    if (reducedMotion()) {
+        keyframes = frames.filter((frame) => 'opacity' in frame).map(({ opacity, offset }) => (offset == null ? { opacity } : { opacity, offset }));
+        duration = motionMs('--motion-fade');
+        delay = 0;
+        if (keyframes.length < 2 || !duration) return null;
+    }
+    try { return el.animate(keyframes, { duration, delay, easing: easing || sheetTiming().ease, fill }); } catch { return null; }
+}
+
 /** What closes leaves as its picture: a copy of `el` (no ids, inert, hidden from assistive tech) plays `frames` where
  * `el` stood while `el` itself goes at once, so a close decides nothing later than it did. Reduced motion, a dialog
  * (the top layer) or an engine without element animations: nothing. */

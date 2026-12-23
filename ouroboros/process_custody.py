@@ -1077,15 +1077,14 @@ def _lock_wait() -> float:
 
 
 def custody_lock_budget() -> Any:
-    """One pass's wait for the ledger lock, shared by all its publications, so a held lock costs it one ``_lock_wait``
-    however many launches it publishes: returns what is left of it."""
+    """One step's wait for the ledger lock (a pass's writes before its signals, or those that settle it), shared by them,
+    so a held lock costs the step one ``_lock_wait`` however many launches it publishes: returns what is left of it."""
     until = time.monotonic() + _lock_wait()
     return lambda: max(0.0, until - time.monotonic())
 
 
-def latest_launch_row(drive_root: Any, fallback: Dict[str, Any], ledgers: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def latest_launch_row(drive_root: Any, fallback: Dict[str, Any], ledgers: Dict[str, Any]) -> Dict[str, Any]:
     """The ledger's latest row of ``fallback``'s launch, else ``fallback``. ``ledgers``: one read per drive for a batch."""
-    ledgers = {} if ledgers is None else ledgers
     drive = str(drive_root)
     if drive not in ledgers:
         ledgers[drive] = {custody_key(row): row for row in _read_ledger(pathlib.Path(drive))}
@@ -1111,45 +1110,54 @@ def _owed_names(items: Any) -> set:
 
 def _reconcile_owed(drive_root: Any, entry: Dict[str, Any], known: List[Dict[str, Any]], judged: Any,
                     lock_timeout_sec: Optional[float]) -> tuple:
-    """One stop's answer ``known`` into its launch's custody, UNDER the ledger's append lock: one locked read of the
-    launch's latest row (by its marker, so a stop still registering needs no row of its own) and of its ownership
-    copy (``_owned_copies``), ``owed_after`` with ``judged``, and, only when the ledger does not already name exactly
-    that, one appended row and the set's copy. A row the ledger no longer holds covers nothing. The lock spans read and
-    append so a parallel stop's member cannot be erased by a stale append. Returns ``(row, durable)``. ``row``: the
-    launch's row as now persisted (the latest itself when nothing changed); ``None`` when it could not be reconciled:
-    the ledger or the copy could not be read, the lock was unavailable or the append failed. ``durable``: a later judge
-    reads ``known``. Without the lock or a readable ledger nothing is discharged, and the answer, added to what the
-    launch already owed, lands as a pending ownership copy (the existing lock-free channel, which only adds: an
-    identity only it names is held) unless the ledger read already names all of it. A launch no store names and whose
-    row is unknown takes nothing: ``(entry, True)`` when it owes nothing, else ``(None, False)``."""
+    """One stop's answer ``known`` into its launch's custody: the launch's latest row (by its marker, so a stop still
+    registering needs no row of its own) and its ownership copy (``_owned_copies``) meet it in ``owed_after`` with
+    ``judged``. When both, read strictly, say the result already, that row is the answer and no lock is asked for.
+    Otherwise they meet again UNDER the ledger's append lock, and one row and the set's copy are written unless they
+    say it by then: the lock spans read and append so a parallel stop's member cannot be erased by a stale append. A
+    row the ledger no longer holds covers nothing and, with nothing owed, is not written back. Returns ``(row, durable)``.
+    ``row``: what the launch has now; ``None`` when that is not known: an unreadable store, or a change without its lock
+    or append. ``durable``: a later judge reads ``known``. Without the lock or a readable ledger nothing is discharged:
+    the answer, added to what the launch already owed, lands as a pending ownership copy (it only adds; an identity only
+    it names is held) unless the ledger names it all. No store and no row: ``(entry, True)`` or, owing, ``(None, False)``."""
     from ouroboros.owned_shutdown import record_ledgered_process
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
     from ouroboros.utils import jsonl_append_lock_path
 
+    def meet(*, strict: bool, locked: bool) -> tuple:
+        copies = _owned_copies(drive_root, [entry])  # read first: a publisher writes the ledger, then its copy
+        readable, rows, _ = _read_ledger_records(pathlib.Path(drive_root), strict=strict)
+        stored = next((row for row in rows if custody_key(row) == custody_key(entry)), None)
+        copy = (copies or {}).get(id(entry))
+        latest = stored or copy or (entry if entry.get("purpose") else None)
+        current = owed_after((latest or {}).get("known_members"), (), _copy_names(copy), stale=True)
+        settled = readable and locked
+        owed = owed_after(current, judged if settled else (), known, stale=not settled)
+        # The copy's word too: a child only it names, ended since, is a debt to discharge there. ``entry`` is no store's.
+        said = (stored or {}).get("known_members"), () if latest is entry else current
+        same = all(_owed_names(names) == _owed_names(owed) for names in said)
+        return readable, stored, copies, latest, owed, same
+
+    readable, stored, copies, latest, owed, same = meet(strict=True, locked=True)  # as if it held the lock
+    # The set again, unchanged: a stop without the lock leaves its child only there, also between the two reads.
+    if readable and stored is not None and copies is not None and same and _owned_copies(drive_root, [entry]) == copies:
+        return stored, True
     path = ledger_path(drive_root)
     lock_path = jsonl_append_lock_path(path)
     wait = _lock_wait() if lock_timeout_sec is None else lock_timeout_sec
     lock_fd = acquire_exclusive_file_lock(lock_path, timeout_sec=wait, stale_sec=10.0, owner_aware_stale=True)
     try:
-        readable, rows, _ = _read_ledger_records(pathlib.Path(drive_root), strict=False)
-        stored = next((row for row in rows if custody_key(row) == custody_key(entry)), None)
-        copies = _owned_copies(drive_root, [entry])
-        copy = (copies or {}).get(id(entry))
-        latest = stored or copy or (entry if entry.get("purpose") else None)
+        readable, stored, copies, latest, owed, same = meet(strict=False, locked=lock_fd is not None)
         if latest is None:
             return (entry, True) if not known else (None, False)
-        current = owed_after(latest.get("known_members"), (), _copy_names(copy), stale=True)
-        settled = lock_fd is not None and readable
-        owed = owed_after(current, judged, known) if settled else owed_after(current, (), known, stale=True)
         row = {"ts": utc_now_iso(), **{key: value for key, value in latest.items() if key != "ts"},
                "known_members": owed}
-        changed = _owed_names((stored or {}).get("known_members")) != _owed_names(owed)
-        written = settled and (not changed or append_jsonl(
+        written = lock_fd is not None and readable and (same or append_jsonl(
             path, row, ensure_record_boundary=True, lock_held=True, lock_timeout_sec=0.0))
     finally:
         if lock_fd is not None:
             release_exclusive_file_lock(lock_path, lock_fd)
-    durable = written or (readable and stored is not None and not changed)
+    durable = written or (readable and stored is not None and same)
     try:
         if not durable:
             log.warning("owed identities of process %s are not reconciled in the ledger: kept as a pending "
@@ -1157,11 +1165,11 @@ def _reconcile_owed(drive_root: Any, entry: Dict[str, Any], known: List[Dict[str
             durable = record_ledgered_process(drive_root, row, contended=True)
             if not durable:
                 log.critical("owed identities of process %s were not recorded anywhere", entry.get("pid"))
-        elif written and changed:
+        elif written and not same:
             record_ledgered_process(drive_root, row, judged=judged, timeout_sec=wait)
     except Exception:
         log.warning("owed identities of process %s are not in the ownership set", entry.get("pid"), exc_info=True)
-    return ((row if changed else latest) if written and copies is not None else None), durable
+    return ((latest if same and latest is not entry else row) if written and copies is not None else None), durable
 
 
 def note_owed(drive_root: Any, entry: Dict[str, Any], known: List[Dict[str, Any]], *, judged: Any = (),
@@ -1188,15 +1196,14 @@ def settle_launch(custody: tuple, outcome: Dict[str, Any], judged: List[Dict[str
     known = outcome["known_members"]
     row = note_owed(drive_root, entry, known, judged=judged, lock_timeout_sec=lock_wait())
     answered = {(int(item["pid"]), str(item.get("birth"))) for item in known}
-    others = [item for item in (row or {}).get("known_members") or []
-              if isinstance(item, dict) and (int(item["pid"]), str(item.get("birth"))) not in answered]
+    others = [item for item in _copy_names(row) if (int(item["pid"]), str(item.get("birth"))) not in answered]
     gone = gone_identities(others) if others else []
     if gone:
         row = note_owed(drive_root, entry, known, judged=[*judged, *gone], lock_timeout_sec=lock_wait())
     if row is None:
         outcome.update(exit_confirmed=False, custody="unavailable")
         return
-    owed = [item for item in row.get("known_members") or [] if isinstance(item, dict)]
+    owed = _copy_names(row)
     outcome.update(known_members=owed, row=row)
     if owed and outcome["exit_confirmed"]:
         outcome.update(exit_confirmed=False, custody="owed")
@@ -1303,20 +1310,19 @@ def stop_ledgered_processes(
 def quiesce_custodied_services(
     drive_root: pathlib.Path, *, timeout_sec: float = 5.0
 ) -> tuple[bool, List[str]]:
-    """Kill and verify every ledgered task/session service before repo replacement.
+    """Kill and verify every ledgered task/session service before repo replacement; any other row passes through
+    untouched, the ordinary sweep's to end or to judge.
 
-    A row that recorded its launch identity (``_owned_service_row``) ends in ONE pass with the
-    others by that identity: group, descendants in any group and processes that kept its launch
-    marker, even after its leader died or its pid was reused, never an installation daemon root.
-    A measured stranger on that pid is recorded (``process_not_ours``) only once the launch's end
-    is confirmed: it refutes the leader, never the launch. Older rows keep their group or tree
-    kill. A target stays in custody and blocks the replacement until its end and the row's own
-    liveness both confirm; so does a store that cannot be read (``launch_custody.read_custody``)."""
+    A row that recorded its launch identity (``_owned_service_row``) ends in ONE pass with the others by that identity
+    (``end_service_rows``), even after its leader died or its pid was reused. A measured stranger on that pid is recorded
+    (``process_not_ours``) only once the launch's end is confirmed: it refutes the leader, never the launch. Older rows
+    keep their group or tree kill. A target stays in custody and blocks the replacement, named with what its stop
+    recorded, until its end and the row's own liveness both confirm; so does a store that cannot be read."""
     from ouroboros.launch_custody import read_custody
+    from ouroboros.platform_layer import kill_pid_tree
 
     drive_root = pathlib.Path(drive_root)
     custody = read_custody(drive_root)
-    entries, previous = custody.rows, custody.previous
     if not custody.readable:
         return False, ["custody_ledger:unreadable"]
     if custody.blind:  # it may name a live process: no replacement over what cannot be read
@@ -1324,51 +1330,46 @@ def quiesce_custodied_services(
     targets: List[Dict[str, Any]] = []
     survivors: List[Dict[str, Any]] = []
     blockers: List[str] = []
-    for entry in entries:
-        purpose = str(entry.get("purpose") or "")
-        is_service = purpose.startswith(_LAUNCH_PURPOSES) or purpose == "maintenance"
-        in_scope = is_service and str(entry.get("scope") or "") in {"task", "session"}
-        if in_scope and _owned_service_row(entry):
-            targets.append(entry)  # whatever its leader pid names now: its own reach is read below
-            continue
-        leader_matches = _fingerprint_matches(entry)
-        if in_scope and (leader_matches or _service_group_survives_leader(entry)):
-            targets.append(entry)
-        elif leader_matches:
+
+    def alive(entry: Dict[str, Any]) -> bool:
+        return _fingerprint_matches(entry) or _service_group_survives_leader(entry)
+
+    for entry in custody.rows:
+        purpose, scope = str(entry.get("purpose") or ""), str(entry.get("scope") or "")
+        if scope not in {"task", "session"} or not (purpose == "maintenance" or purpose.startswith(_LAUNCH_PURPOSES)):
             survivors.append(entry)
+        elif _owned_service_row(entry) or alive(entry):
+            targets.append(entry)  # a launch whatever its leader pid names now: its own reach is read below
         else:
             mismatch = measured_identity_mismatch(entry)
             if mismatch and not record_not_ours(drive_root, entry, mismatch):
                 survivors.append(entry)
                 blockers.append(f"custody_identity_unrecorded:{int(entry.get('pid') or 0)}")
 
-    from ouroboros.platform_layer import kill_pid_tree
-
     measured = [entry for entry in targets if _owned_service_row(entry)]
     for entry in targets:
         if not _owned_service_row(entry):
-            pid = int(entry.get("pid") or 0)
             pgid = int(entry.get("pgid") or 0)
             if pgid > 0:
                 kill_process_group_id(pgid)
             else:
-                kill_pid_tree(pid)
+                kill_pid_tree(int(entry.get("pid") or 0))
     ended = end_service_rows(drive_root, measured, retained=live_daemon_root_pids(drive_root)) if measured else {}
     settled: List[Dict[str, Any]] = []
     deadline = time.monotonic() + max(0.0, float(timeout_sec))
-    while targets and time.monotonic() < deadline:
-        if not any(
-            _fingerprint_matches(entry) or _service_group_survives_leader(entry)
-            for entry in targets
-        ):
-            break
+    while time.monotonic() < deadline and any(alive(entry) for entry in targets):
         time.sleep(0.05)
     for entry in targets:
         outcome = ended.get(id(entry))  # a launch row's answer; an older row's end is its liveness below
-        if ((outcome is not None and not outcome["exit_confirmed"])
-                or _fingerprint_matches(entry) or _service_group_survives_leader(entry)):
+        if (outcome is not None and not outcome["exit_confirmed"]) or alive(entry):
             survivors.append(entry)
-            blockers.append(f"custody_service:{int(entry.get('pid') or 0)}")
+            facts = outcome or {}
+            said = [*(["did not end"] if facts.get("survivors") else []),
+                    *(["census_failed"] if facts.get("census_failed") else []),
+                    *sorted({item["reason"] for item in facts.get("unverified") or []}),
+                    *([f"custody {facts['custody']}"] if facts.get("custody") else [])]
+            blockers.append(f"custody_service:{int(entry.get('pid') or 0)} ({entry.get('purpose')}): "
+                            + (", ".join(said) or "did not end, or its end could not be read"))
             continue
         mismatch = measured_identity_mismatch(entry) if outcome is not None else {}
         if mismatch and not record_not_ours(drive_root, entry, mismatch):
@@ -1385,7 +1386,7 @@ def quiesce_custodied_services(
                 "pgid": int(entry.get("pgid") or 0),
                 "purpose": entry.get("purpose"),
             })
-    _rewrite_ledger(drive_root, survivors, previous=previous, settled=settled)
+    _rewrite_ledger(drive_root, survivors, previous=custody.previous, settled=settled)
     return not blockers, blockers
 
 

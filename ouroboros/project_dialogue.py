@@ -657,15 +657,15 @@ def routing_refusal_cause(action: str, status: str, reason: str, options: Any = 
 
     The prefix states only what the act's outcome proves: an UNCONFIRMED act reads "Not confirmed" whatever it was;
     a turn that took the message and ended without finishing "Not answered"; a refused steer "Not delivered"; a refused
-    scope bind "Not moved"; every other refused act "Not started". An unconfirmed act with an unknown reason reads as
-    the honest "may or may not have started"; any other unknown reason stays raw
+    scope bind "Not moved"; every other refused act "Not started". An unconfirmed act with an unknown reason says that
+    its message, or its task, may or may not have got there; any other unknown reason stays raw
     (``Not started (<reason>)`` — DESIGN sanctions raw over invented)."""
     status_text = str(status or "").strip()
     if status_text in _LANDED_ROUTING_STATUSES or (status_text == "needs_manual_target" and isinstance(options, list) and options):
         return ""
-    prefix = {"unconfirmed": "Not confirmed", "unanswered": "Not answered"}.get(status_text) or {
-        "steer_task": "Not delivered", "mailbox_delivery": "Not delivered", "ensure_project_scope": "Not moved",
-    }.get(str(action or "").strip(), "Not started")
+    refused = {"steer_task": "Not delivered", "mailbox_delivery": "Not delivered", "ensure_project_scope": "Not moved",
+               }.get(str(action or "").strip(), "Not started")
+    prefix = {"unconfirmed": "Not confirmed", "unanswered": "Not answered"}.get(status_text, refused)
     reason_text = str(reason or "").strip()
     phrase = ROUTING_REFUSAL_CAUSES.get(reason_text, "")
     if phrase:
@@ -673,7 +673,7 @@ def routing_refusal_cause(action: str, status: str, reason: str, options: Any = 
             return f"{prefix}: {phrase}. Open the project's Working folder"
         return f"{prefix}: {phrase}"
     if status_text == "unconfirmed":
-        return "Not confirmed: the task may or may not have started"
+        return f"{prefix}: the {'message may not have arrived' if refused == 'Not delivered' else 'task may or may not have started'}"
     return f"{prefix} ({reason_text})" if reason_text else prefix
 
 

@@ -851,6 +851,222 @@ def test_stop_waits_for_files_after_adopting_a_completed_workspace(qenv, monkeyp
     assert producer["result"] in owed["text"] and not ci.active_intents(drive, strict=True)
 
 
+def _helper_ended_in_the_queue(qenv, monkeypatch, tid, *, left=None):
+    """End a queued helper on its deadline through the real queue and reaper, before this attempt's first round.
+    ``left`` is the row that its previous attempt wrote into the execution drive."""
+    import queue as stdqueue
+    import time
+
+    from ouroboros import headless
+    from supervisor import queue_timeouts
+
+    drive, attempt = qenv.drive, 1 if left is None else 2
+    lineage = {"chat_id": 77, "parent_task_id": "helper-parent", "root_task_id": "helper-parent",
+               "delegation_role": "subagent"}
+    write_task_result(drive, "helper-parent", STATUS_COMPLETED, chat_id=77, result="The parent work is done")
+    child = headless.prepare_task_drive(drive, tid, "empty")
+    write_task_result(drive, tid, STATUS_SCHEDULED, task_attempt=attempt, child_drive_root=str(child), **lineage)
+    if left is not None:
+        write_task_result(child, tid, left, task_attempt=1, **lineage)
+    jobs = stdqueue.Queue()
+    monkeypatch.setattr(qenv.q, "_ensure_reaper_started", lambda: None)
+    monkeypatch.setattr(qenv.q, "_reap_queue", jobs)
+    qenv.q.PENDING.append({"id": tid, "type": "task", "_attempt": attempt, "drive_root": str(child),
+                           "child_drive_root": str(child), "budget_drive_root": str(drive),
+                           "deadline_at": "2020-01-01T00:00:00Z", **lineage})
+    with qenv.q._queue_lock:
+        queue_timeouts._expire_pending_deadlines_locked(qenv.workers, time.time())
+    queue_timeouts._reap_pending_deadline(jobs.get_nowait())
+    ended = load_task_result(drive, tid, strict=True)
+    assert (ended["status"], ended["reason_code"], ended["total_rounds"]) == ("failed", "deadline", 0)
+    assert not qenv.q.PENDING
+    return child, ended
+
+
+@pytest.mark.parametrize("cascade", [False, True], ids=["single", "cascade"])
+@pytest.mark.parametrize("case", ["never-ran", "open-earlier-attempt", "drive-removed",
+                                  "drive-unreadable", "producer-may-write", "result-not-copied"])
+def test_stop_of_an_ended_helper_waits_only_while_its_drive_can_still_give_an_ending(qenv, monkeypatch, case, cascade):
+    """A readable drive that holds no ending owes the Stop nothing: it settles once, also after refused passes."""
+    import errno
+    import time
+
+    from ouroboros import headless, task_custody
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.store import open_store
+    from tests._store_shared import unreadable_result
+
+    drive, tid, answer = qenv.drive, "ended-helper", "The answer still lying in the drive"
+    bus = _CaptureQueue()
+    monkeypatch.setattr(qenv.workers, "get_event_q", lambda *, create=True: bus)
+    waits = case in {"drive-unreadable", "producer-may-write", "result-not-copied"}
+    child, ended = _helper_ended_in_the_queue(
+        qenv, monkeypatch, tid, left=STATUS_RUNNING if case in {"open-earlier-attempt", "drive-unreadable"} else None)
+    if case == "drive-removed":  # ordinary retention takes such a drive while the Stop is open
+        settled = task_custody.settle_child_drive(drive, tid, child, live=lambda _task: False)
+        assert settled["status"] == "removed", settled
+        ended = load_task_result(drive, tid, strict=True)  # the settlement records what it took on the row
+    if case == "result-not-copied":
+        write_task_result(child, tid, STATUS_COMPLETED, task_attempt=1, result=answer)
+    stop = ci.request_cancel(drive, tid, scope=ci.SCOPE_CASCADE if cascade else ci.SCOPE_SINGLE,
+                             allow_settled_target=True)
+
+    def drive_debt():
+        with open_store(drive, write=False) as txn:
+            return txn.row(tid, "pending_drive"), txn.get_row("pending_drives", tid)
+
+    def sweep():
+        return qenv.tl.sweep_cancel_intents(now=time.time() + 60)
+
+    debt = drive_debt()
+    assert debt[0] == 1
+    if waits:
+        with monkeypatch.context() as held:
+            if case == "drive-unreadable":
+                unreadable_result(held, tid, root=child)
+            elif case == "producer-may-write":
+                held.setattr(qenv.q, "task_has_live_ownership", lambda *_args, **_kwargs: True)
+            else:
+                def full(*_args, **_kwargs):
+                    raise OSError(errno.ENOSPC, "synthetic copy-back failure")
+
+                held.setattr(headless, "write_task_result", full)
+            for _pass in range(2):
+                assert sweep() == {tid: qenv.tl.CANCEL_FAILED}
+                assert ci.active_intent(drive, tid, strict=True)["request_id"] == stop["request_id"]
+                assert load_task_result(drive, tid, strict=True) == ended and drive_debt() == debt
+
+    assert sweep() == {tid: qenv.tl.CANCEL_CANCELLED if cascade else qenv.tl.CANCEL_ALREADY_SETTLED}
+    assert not ci.active_intents(drive, strict=True)
+    row = load_task_result(drive, tid, strict=True)
+    if case == "result-not-copied":
+        (late,) = row["late_attempt_results"]
+        assert answer in read_actor_source_bytes(drive, tid, late["source_ref"]).decode("utf-8")
+    else:
+        assert {key: value for key, value in row.items() if key != "cancel_receipt"} == ended
+        assert drive_debt() == debt  # the drive's own settlement still owes what it owed
+    records = [drive / "state" / "cancel_intents.json", drive / "logs" / "supervisor.jsonl"]
+    written = [path.read_bytes() for path in records]
+    assert sweep() == {} and [path.read_bytes() for path in records] == written
+    # Only the owner's Stop of a tree answers in the chat, once; a helper's own late Stop is the parent's news.
+    assert len([event for event in bus.events if event.get("type") == "send_message"]) == int(cascade)
+
+
+def _engine_with_open_runs(qenv, monkeypatch, tid, root, **runs):
+    """An engine that obeys a cancel, and custody rows for ``runs`` (id=source) that a gone author left open on it."""
+    from ouroboros import delegate_custody, delegate_custody_reconcile
+    from tests._delegated_transport_shared import _LiveRunStub
+
+    class Engine(_LiveRunStub):
+        def get_run(self, rid, *, timeout_sec=None):
+            state = "cancelled" if any(rid == stopped for stopped, _ in self.cancels) else self.state
+            return {"runId": rid, "summary": {"state": state, "spendUsd": 0.0}}
+
+    engine = Engine()
+    monkeypatch.setattr(delegate_custody, "_CUSTODY", {})
+    monkeypatch.setattr(delegate_custody_reconcile, "attach_only_gateway", lambda: engine)
+    for rid, source in runs.items():
+        assert delegate_custody.record_started(qenv.drive, delegate_custody.RunCustody(
+            run_id=rid, task_id=tid, route_id="codex", category="review" if source.startswith("review") else "subagent",
+            source=source, ledger_root=str(qenv.drive), root_task_id=root))
+    delegate_custody._CUSTODY.clear()  # the gone worker's memo cannot supply the Stop
+    return engine
+
+
+@pytest.mark.parametrize("fault", ["engine-unreachable", "cancel-refused"])
+def test_stop_of_an_ended_helper_without_an_ending_stays_open_until_its_own_run_is_stopped(qenv, monkeypatch, fault):
+    """A deadline speaks for no paid run. The Stop that finds nothing to copy is its only canceller, so it cannot close
+    over a run that may still work; a review panel's run is spared and holds nothing."""
+    import time
+
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    drive, tid, asked = qenv.drive, "ended-helper", []
+    monkeypatch.setattr(qenv.workers, "get_event_q", lambda *, create=True: _CaptureQueue())
+    engine = _engine_with_open_runs(qenv, monkeypatch, tid, "helper-parent",
+                                    own="delegated_subagent", review="review_substrate_commit")
+    _child, ended = _helper_ended_in_the_queue(qenv, monkeypatch, tid, left=STATUS_RUNNING)
+    assert not engine.cancels  # the deadline spared both
+    stop = ci.request_cancel(drive, tid, scope=ci.SCOPE_SINGLE, allow_settled_target=True)
+
+    def sweep():
+        return qenv.tl.sweep_cancel_intents(now=time.time() + 60)
+
+    def unreachable(**_kwargs):
+        asked.append("handshake")
+        raise ClaudexorUnavailable("daemon_unreachable", "synthetic silent engine")
+
+    def refuse(rid, reason=""):
+        asked.append(rid)
+        return {"accepted": False, "status": "refused"}
+
+    with monkeypatch.context() as down:
+        down.setattr(engine, *(("handshake", unreachable) if fault == "engine-unreachable" else ("cancel_run", refuse)))
+        for passes in (1, 2):
+            assert sweep() == {tid: qenv.tl.CANCEL_FAILED}
+            assert len(asked) == passes  # one attempt a pass
+            assert ci.active_intent(drive, tid, strict=True)["request_id"] == stop["request_id"]
+            assert not run(drive, "own").settled and load_task_result(drive, tid, strict=True) == ended
+
+    assert sweep() == {tid: qenv.tl.CANCEL_FAILED}  # this pass stops the run, the next one finds it closed
+    assert engine.cancels == [("own", "owner_task_gone")] and run(drive, "own").settled
+    assert sweep() == {tid: qenv.tl.CANCEL_ALREADY_SETTLED}
+    assert engine.cancels == [("own", "owner_task_gone")] and not run(drive, "review").settled
+    assert not ci.active_intents(drive, strict=True)
+
+
+@pytest.mark.parametrize("open_run", [False, True], ids=["no-run", "open-run"])
+@pytest.mark.parametrize("cascade", [False, True], ids=["single", "cascade"])
+def test_stop_over_an_ended_retry_whose_handed_drive_holds_no_ending(qenv, monkeypatch, cascade, open_run):
+    """Both Stops of the logical root ask the same question of its physical retry, whose row names no drive: only the
+    handoff does. Neither holds a claim on the retry, so its open run makes them wait: the cascade cancels the run
+    itself, an older single Stop waits for the run's own end."""
+    import time
+
+    from ouroboros import delegate_custody_reconcile, headless, obligations
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.task_status import execution_owner_record
+
+    drive, root, leaf = qenv.drive, "handed-root", "handed-root-retry"
+    monkeypatch.setattr(qenv.workers, "get_event_q", lambda *, create=True: _CaptureQueue())
+    if not cascade:  # a single Stop stays on the logical root only when it was recorded before the retry existed
+        write_task_result(drive, root, STATUS_RUNNING, chat_id=77)
+        ci.request_cancel(drive, root, scope=ci.SCOPE_SINGLE)
+    _write_root_retry_pair(drive, root, leaf)
+    write_task_result(drive, root, "interrupted", chat_id=77)
+    child = headless.prepare_task_drive(drive, root, "empty").resolve()
+    task = {"id": leaf, "_attempt": 2, "root_task_id": root, "delegation_role": "root", "chat_id": 77,
+            "drive_root": str(child), "budget_drive_root": str(drive)}
+    obligations.drive_started(drive, {**task, "_phase_generation": "a" * 32})
+    write_task_result(drive, leaf, "failed", task_attempt=2, reason_code="deadline", result="Out of time", chat_id=77,
+                      execution_owner=execution_owner_record(drive, task, "pooled"))
+    ended = load_task_result(drive, leaf, strict=True)
+    engine = _engine_with_open_runs(qenv, monkeypatch, leaf, root, **({"own": "delegated_subagent"} if open_run else {}))
+    if cascade:
+        ci.request_cancel(drive, root, scope=ci.SCOPE_CASCADE, allow_settled_target=True)
+    stop = ci.active_intent(drive, root, strict=True)
+
+    def sweep():
+        return qenv.tl.sweep_cancel_intents(now=time.time() + 60)
+
+    if open_run:
+        for _pass in range(1 if cascade else 2):
+            assert sweep() == {root: qenv.tl.CANCEL_FAILED}
+            assert ci.active_intent(drive, root, strict=True)["request_id"] == stop["request_id"]
+        assert engine.cancels == ([("own", "owner_task_gone")] if cascade else [])
+        if not cascade:
+            engine.state = "succeeded"
+            delegate_custody_reconcile.reconcile_task_runs(drive, leaf)
+        assert run(drive, "own").settled
+
+    assert sweep() == {root: qenv.tl.CANCEL_CANCELLED if cascade else qenv.tl.CANCEL_ALREADY_SETTLED}
+    kept = load_task_result(drive, leaf, strict=True)  # a stopped run may add its cost to the row, nothing else
+    assert {key: kept[key] for key in ended if key != "updated_at"} == {
+        key: value for key, value in ended.items() if key != "updated_at"}
+    assert not ci.active_intents(drive, strict=True)
+
+
 @pytest.mark.parametrize("case", ["legacy-no-attempt", "legacy-mark-only", "legacy-unnamed-terminal",
                                   "current-named-attempt", "wrong-attempt", "unrelated-drive"])
 def test_miss_lane_retry_handoff_does_not_cancel_over_an_unconfirmed_result(qenv, monkeypatch, case):

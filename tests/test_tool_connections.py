@@ -778,16 +778,17 @@ def test_the_schema_weight_shown_is_the_weight_loaded(registry):
 # Nano no longer repeats enable_tools' selector syntax.
 # Main's three Low/Max maps take four descriptions their own changes had not recorded: send_links (#5913),
 # set_next_wakeup (#5918, #6014), configure_presence (#5946) and integrate_subagent_patch (#6018).
+# Only send_links changes from #6035: its first sentence names both links and cards for short listings.
 BASE_MAPS = {
-    "main": ("07c70fca84ed11cae9c6bd01689fddbb3c4dd5a1421a019c55aa61a7415bce70",
+    "main": ("583857102f5064bb0c9bdd65ca7fe2aea7e7d4ac004441e28095babe4808a479",
              "d3af1ecc3bb2213f563124ed66b00b45dda93a880be137e0c09333d68e9ca270"),
     "helper": ("6c86b387822213be9278639abd93be54438f6c56134d4f1908652d2e3b30b2c4",
                "d3af1ecc3bb2213f563124ed66b00b45dda93a880be137e0c09333d68e9ca270"),
-    "main without list_available_tools": ("99fc05c3a8515afc0cb8ed431fcf384f63d1c0eb7a37236a6feac0e4c1b1f493",
+    "main without list_available_tools": ("4cda2f16ac2415b6af368e60168f1a28170463799bfde2e7f733ced6518d4a34",
                                           "17777fe02556143fdcc4617f76246363744219f1f8396d4159c950987034d3dd"),
     "helper without list_available_tools": ("48bccd6d792d47fbaff2424695009dbd51b21825b51fc1d6797578377e572cd5",
                                             "17777fe02556143fdcc4617f76246363744219f1f8396d4159c950987034d3dd"),
-    "main without enable_tools": ("af3c53f9a5a64c10c2a6d7928988df7fffec4e8abfe7624803f0363376a9afdb",
+    "main without enable_tools": ("54e86c3496c25d4719443e52b1d9d29b4a99ec07880b1d28d77035f19d90fd15",
                                   "65ea40974c04e22eb778e923126c6469712c3d75bd3ab3f4136fac4cb899c016"),
     "helper without enable_tools": ("52fe4623a7fefa8876b24f2aa2527a36370e54b35cdd52b24ab0f15bed8a185a",
                                     "65ea40974c04e22eb778e923126c6469712c3d75bd3ab3f4136fac4cb899c016"),

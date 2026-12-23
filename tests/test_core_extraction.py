@@ -207,8 +207,10 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # `mcp-server/<server>` and its neutral label without a sign-in fact (bf875031... before).
     # Rolled for search_code's description alone: it promised context that it never returned, and repeated what its
     # max_results parameter says (74eb86a3... before).
+    # send_links alone (#5956, #5963): the first sentence now names both HTTP(S) links and cards;
+    # the full description identifies the owner's sign-in place (5ea89fc7... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "5ea89fc7be1e546ccc90c1733eb0412903c41645563c36de50bfdbda777f8a34"
+        "ac4ea2f8533541da8075690e050ea53ec527dbdf238cdc4ae130ae5d09173f77"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

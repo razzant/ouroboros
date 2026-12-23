@@ -30,13 +30,14 @@ disclosed on the later rows. Nothing here vetoes execution.
 
 from __future__ import annotations
 
+import json
 import pathlib
 import threading
 import time
 import uuid
 from contextvars import ContextVar
-from contextlib import contextmanager
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from contextlib import contextmanager, suppress
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional
 
 from ouroboros._outcome_tool_errors import HOST_INTERRUPTED, SAFETY_HELD_STATUSES
 from ouroboros.utils import append_jsonl, truncate_for_log
@@ -128,6 +129,22 @@ def persist_dispatch_source(meta: Dict[str, Any], drive_logs: pathlib.Path, task
         invocation["args_source_status"] = "ready"
     except Exception as exc:
         invocation["args_source_status"] = f"unavailable:{type(exc).__name__}"
+
+
+def dispatch_times(root: pathlib.Path, task_id: str, tool_prefix: str) -> Iterator[str]:
+    """When this work called a tool so named, by its own dispatch records (``persist_dispatch_source``), which no log
+    rotation removes: the host's proof of who called. A caller may stop early. What cannot be read now raises; a broken
+    record, or one of another work whose id gives the same folder, is passed over."""
+    from ouroboros.observability import call_manifest_directory
+
+    folder = call_manifest_directory(root, task_id)
+    for path in folder.iterdir() if folder.exists() else ():
+        if path.name.startswith("tool_dispatch_") and path.suffix == ".json":
+            with suppress(ValueError, AttributeError):  # broken, or no object
+                record = json.loads(path.read_bytes())
+                ours = [record.get(key) for key in ("call_type", "task_id", "call_id")] == ["tool_dispatch", task_id, path.stem]
+                if ours and str(record.get("tool")).startswith(tool_prefix):
+                    yield str(record.get("created_at"))
 
 
 def elapsed_ms(invocation: Optional[Dict[str, Any]]) -> Optional[int]:

@@ -120,6 +120,13 @@ DECLARED_EXCEPTIONS = (
         payload_path="/send/messages[len]",
         row="openai_family_model: a declared Main system prefix is split for OpenAI's whole-section cache",
     ),
+    DeclaredException(
+        symbol="ouroboros/llm_attempt.py::gemini_family_route",
+        route="openrouter",
+        name_prefixes=("google/gemini-",),
+        payload_path="/send/messages[len]",
+        row="gemini_family_route: a declared Main system prefix is closed by a completed turn for Gemini's implicit cache",
+    ),
 )
 
 

@@ -380,7 +380,7 @@ def repo_writer_gate_held() -> bool:
 
 def open_repo_writer_admission_after_update_abort(expected_reason: str = "") -> bool:
     """Publish stopped saved work before any writer can use a released update gate."""
-    from supervisor.restart_retention import recover_aborted_update
+    from supervisor.restart_retention import panic_recorded, recover_aborted_update
     from supervisor.update_merge import active_update_tx
 
     with _queue_lock:
@@ -389,8 +389,8 @@ def open_repo_writer_admission_after_update_abort(expected_reason: str = "") -> 
         with _repo_writer_gate_lock:
             if expected_reason and _repo_writer_gate_reason != expected_reason:
                 return False
-        if not recover_aborted_update(DRIVE_ROOT, RUNNING, PENDING):
-            log.warning("Update abort retains writer admission: saved-work handoff is unconfirmed")
+        if not recover_aborted_update(DRIVE_ROOT, RUNNING, PENDING) or panic_recorded(DRIVE_ROOT):
+            log.warning("Update abort retains writer admission: Panic, or the saved-work handoff is unconfirmed")
             return False
         return open_repo_writer_admission(expected_reason=expected_reason)
 
