@@ -682,6 +682,60 @@ def test_a_launch_custody_already_calls_ended_passes_the_update_door_under_anoth
     assert (_PID in rows) is (found == "a denied signal")
 
 
+def _at_the_settling(monkeypatch, meanwhile):
+    """``meanwhile`` happens as the pass publishes its settled answer (the first publication here: nothing to write ahead)."""
+    from ouroboros import process_custody
+
+    real, seen = process_custody._publish_owed, []
+    monkeypatch.setattr(process_custody, "_publish_owed",
+                        lambda *args: (seen.append(args), meanwhile() if len(seen) == 1 else None, real(*args))[-1])
+
+
+def test_a_child_appended_between_the_two_reads_without_the_lock_is_seen(tmp_path, monkeypatch):
+    """Another stop of the runner writes its late child to the ledger, then to the ownership copy. This pass has
+    nothing to write, so it reads both without the lock, and that ledger row lands between its two reads: the child
+    still lives, and the update may not go on over it."""
+    from ouroboros import process_census, process_custody
+
+    rows = {_PID: process_census._Row(_PID, 2, _PID, _OLD_BIRTH, 123.0, "alive", {_MARK_A}),
+            _CHILD: process_census._Row(_CHILD, 1, _CHILD, _OLD_BIRTH, 123.0, "alive", set())}  # nothing traces it
+    world = _controlled(tmp_path, monkeypatch, rows)
+    row = _launch_row("t-a", purpose="service:web")
+    world.spawned(row)
+    reads: list = []
+
+    def between(name):
+        real = getattr(process_custody, name)
+
+        def read(*args, **kwargs):
+            reads.append(name)
+            if len(reads) == 2:
+                process_custody.append_jsonl(process_custody.ledger_path(tmp_path), {
+                    **row, "known_members": [{"pid": _CHILD, "birth": _OLD_BIRTH}]})
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(process_custody, name, read)
+
+    _at_the_settling(monkeypatch, lambda: [between(name) for name in ("_read_ledger_records", "_owned_copies")])
+
+    assert process_custody.quiesce_custodied_services(tmp_path, timeout_sec=0) == (
+        False, [f"custody_service:{_PID} (service:web): custody owed"])
+    assert sorted(reads[:2]) == ["_owned_copies", "_read_ledger_records"] and _CHILD in rows
+
+
+def test_a_launch_a_sweep_retired_meanwhile_is_not_written_back(tmp_path, monkeypatch):
+    """The runner and the child it owed have ended. The sweep judges the same launch and retires it from both stores
+    while the update's pass runs: neither names it, it owes nothing, and the pass leaves it at that."""
+    from ouroboros import owned_shutdown, process_custody
+
+    world = _controlled(tmp_path, monkeypatch, {})
+    world.spawned({**_launch_row("t-a", purpose="service:web"), "known_members": [{"pid": _CHILD, "birth": _OLD_BIRTH}]})
+    _at_the_settling(monkeypatch, lambda: process_custody.reap_orphaned_processes(tmp_path, running_task_ids=set()))
+
+    assert process_custody.quiesce_custodied_services(tmp_path, timeout_sec=0) == (True, [])
+    assert process_custody._read_ledger(tmp_path) == [] and owned_shutdown.owned_records(tmp_path) == []
+
+
 def test_a_busy_ledger_before_the_signals_leaves_no_debt_for_the_next_door(tmp_path, monkeypatch):
     """The runner's child is reached only through its chain, so the pass writes it down before its signals; that
     write meets another writer's lock and lands as a pending copy. Both processes end and the settling write is free:

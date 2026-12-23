@@ -1115,28 +1115,27 @@ def _reconcile_owed(drive_root: Any, entry: Dict[str, Any], known: List[Dict[str
     ``judged``. When both, read strictly, say the result already, that row is the answer and no lock is asked for.
     Otherwise they meet again UNDER the ledger's append lock, and one row and the set's copy are written unless they
     say it by then: the lock spans read and append so a parallel stop's member cannot be erased by a stale append. A
-    row the ledger no longer holds covers nothing. Returns ``(row, durable)``. ``row``: the launch's row as now
-    persisted; ``None`` when it could not be reconciled: the ledger or the copy could not be read, or a change had no
-    lock or no append. ``durable``: a later judge reads ``known``. Without the lock or a readable ledger nothing is
-    discharged, and the answer, added to what the launch already owed, lands as a pending ownership copy (the existing
-    lock-free channel, which only adds: an identity only it names is held) unless the ledger read already names all of
-    it. A launch no store names and whose row is unknown takes nothing: ``(entry, True)`` when it owes nothing, else
-    ``(None, False)``."""
+    row the ledger no longer holds covers nothing and, with nothing owed, is not written back. Returns ``(row, durable)``.
+    ``row``: what the launch has now; ``None`` when that is not known: an unreadable store, or a change without its lock
+    or append. ``durable``: a later judge reads ``known``. Without the lock or a readable ledger nothing is discharged:
+    the answer, added to what the launch already owed, lands as a pending ownership copy (it only adds; an identity only
+    it names is held) unless the ledger names it all. No store and no row: ``(entry, True)`` or, owing, ``(None, False)``."""
     from ouroboros.owned_shutdown import record_ledgered_process
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
     from ouroboros.utils import jsonl_append_lock_path
 
     def meet(*, strict: bool, locked: bool) -> tuple:
+        copies = _owned_copies(drive_root, [entry])  # read first: a publisher writes the ledger, then its copy
         readable, rows, _ = _read_ledger_records(pathlib.Path(drive_root), strict=strict)
         stored = next((row for row in rows if custody_key(row) == custody_key(entry)), None)
-        copies = _owned_copies(drive_root, [entry])
         copy = (copies or {}).get(id(entry))
         latest = stored or copy or (entry if entry.get("purpose") else None)
         current = owed_after((latest or {}).get("known_members"), (), _copy_names(copy), stale=True)
         settled = readable and locked
         owed = owed_after(current, judged if settled else (), known, stale=not settled)
-        # ``current`` too: a child only the copy names, ended since, is a debt to discharge there.
-        same = _owed_names((stored or {}).get("known_members")) == _owed_names(current) == _owed_names(owed)
+        # The copy's word too: a child only it names, ended since, is a debt to discharge there. ``entry`` is no store's.
+        said = (stored or {}).get("known_members"), () if latest is entry else current
+        same = all(_owed_names(names) == _owed_names(owed) for names in said)
         return readable, stored, copies, latest, owed, same
 
     readable, stored, copies, latest, owed, same = meet(strict=True, locked=True)  # as if it held the lock
@@ -1169,7 +1168,7 @@ def _reconcile_owed(drive_root: Any, entry: Dict[str, Any], known: List[Dict[str
             record_ledgered_process(drive_root, row, judged=judged, timeout_sec=wait)
     except Exception:
         log.warning("owed identities of process %s are not in the ownership set", entry.get("pid"), exc_info=True)
-    return ((latest if same else row) if written and copies is not None else None), durable
+    return ((latest if same and latest is not entry else row) if written and copies is not None else None), durable
 
 
 def note_owed(drive_root: Any, entry: Dict[str, Any], known: List[Dict[str, Any]], *, judged: Any = (),
