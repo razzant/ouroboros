@@ -9,7 +9,8 @@ rest, verbatim, in a ``[SYSTEM NOTICE]`` up to the end line it names (one no tex
 it: no second system message, which strict chat templates refuse. A room with a closed page goes paged
 (``local_request_pages``): each closed page a user message of its own, the turn's changing rest, the end line and
 the task last, so the next turn reads from the cache everything before that last message; a strict template's
-route takes the one notice. Cloud routes keep their bytes. The real starts of two turns are built by
+route takes the one notice. Cloud routes keep their bytes (Gemini on OpenRouter has a copy of its own:
+``tests/test_gemini_closed_prefix.py``). The real starts of two turns are built by
 ``context.build_context_fit_plan`` and sent through each local lane's own sender.
 """
 from __future__ import annotations

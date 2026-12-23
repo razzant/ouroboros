@@ -444,20 +444,22 @@ def openai_family_route(target: Dict[str, Any]) -> bool:
 
 
 def gemini_family_route(target: Dict[str, Any]) -> bool:
-    """The send-copy predicate for Google's Gemini on OpenRouter, whose implicit cache another request reads only up
-    to the end of a completed turn (a user row and the answer after it). Its copy therefore ends the stable system
-    text with one the host writes (``llm_messages.close_declared_system_prefix``).
+    """The send-copy predicate for Google's Gemini on OpenRouter, whose implicit cache serves another request reliably
+    only up to the end of a completed turn (a user row and the answer after it). Its copy therefore ends the stable
+    system text with one the host writes (``llm_messages.close_declared_system_prefix``).
 
     Dated external fact (paid probes 2026-12-23, ``google/gemini-4-hydrogen``, flex and standard): a later work's first
     request read 0 of 35 times from the cache with the changing context inside the system message, 1 of 154 with it in
-    a user row after that message (one session or many, marked or not), 59 of 59 behind a closing turn; at 440K tokens
-    on flex 291K came from the cache and the request cost 0.122 USD instead of 0.330. Gemini 3.8, 3.6, 3.1 and 2.5 cost
-    the same either way while they cache by our marks, and 3.8 and 3.6 read the closed start without marks. Gemini 4
-    Neon, Carbon and Helium were refused on the probe's account: Google documents one implicit cache for them all.
+    a user row after that message (one session or many, marked or not; 2 of 8 at 440K tokens), 59 of 59 behind a closing
+    turn; at 440K tokens on flex 291K came from the cache and the request cost 0.122 USD instead of 0.330. Gemini 3.8,
+    3.6, 3.1 and 2.5 cost the same either way while they cache by our marks, and 3.8 and 3.6 read the closed start
+    without marks. Gemini 4 Neon, Carbon and Helium were refused on the probe's account and rest on Google's pages,
+    which describe one implicit cache for them all.
     Entries end by idle time (flex: a 17K start within two minutes; one of 440K was read again after three). Google's
     pages (read 2026-12-23) bill Gemini 4 cache writes at 1.25 of the input rate from 2027-01-12, reads at 0.05 as now.
-    Before narrowing or widening, re-probe two works' first requests a minute apart. If stale: a false positive adds two
-    constant rows; a false negative pays every first request in full.
+    Before narrowing or widening, re-probe two works' first requests a minute apart. If stale: a false positive adds the
+    two host rows and moves the changing context's rest to a notice for nothing; a false negative risks a cold first
+    request in every work.
     """
     return (str(target.get("provider") or "").strip().lower() == "openrouter"
             and str(target.get("resolved_model") or "").strip().lstrip("~").lower().startswith("google/gemini-"))

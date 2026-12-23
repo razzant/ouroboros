@@ -1,8 +1,8 @@
-"""Gemini on OpenRouter: the stable system text closed by a completed turn, so the next work's first request is read
+"""Gemini on OpenRouter: the stable system text closed by a completed turn, so the next work's first request can be read
 from the cache its predecessors filled.
 
-Gemini's implicit cache serves another request only up to the end of a completed turn (a user row and the answer after
-it): paid probes of 2026-12-23, recorded at ``llm_attempt.gemini_family_route``. The seams under test:
+Gemini's implicit cache serves another request reliably only up to the end of a completed turn (a user row and the
+answer after it): paid probes of 2026-12-23, recorded at ``llm_attempt.gemini_family_route``. The seams under test:
 
 * ``llm_attempt.gemini_family_route``: which routes take the closed copy.
 * ``llm_openai_compatible.project_route_system`` → ``llm_messages.close_declared_system_prefix``: the copy, its

@@ -562,8 +562,8 @@ def close_declared_system_prefix(
 
     ``project_local_system_prefix``'s copy and insertion fact with the notice as a row of its own, and
     ``PREFIX_CLOSING_TURN`` between the one system message (the declared blocks and the changing block's declared head)
-    and that notice: tools, system text and closing turn are the same bytes in every work until memory or the head is
-    written, so the next work's first request reads them from the cache its predecessors filled. The rest of the
+    and that notice: works with the same tools, governance, memory and head send the same bytes through the closing
+    turn, which the next one's first request can read from the cache while the provider keeps them. The rest of the
     changing block goes verbatim after them, then every row of the transcript as it was; any shape without a
     declaration comes back unchanged with ``0``. A pure function of the canonical messages: round N+1's copy extends
     round N's, and the host's two rows exist in the send copy alone, named to its seal (``llm_attempt._joined_turns``)."""
