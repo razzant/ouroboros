@@ -251,7 +251,7 @@ export function censusTaskFacts(activity, detail = null) {
     const ended = isTerminalTaskDetail(facts);
     const finalizing = facts.task_phase === 'finalizing' || Boolean(!summary.terminal && summary.observedOutcome
         && facts.root_phase_checkpoint?.post_task_synthesis);
-    return { outcome: summary.observedOutcome || (ended ? summary.phase : ''), ended, finalizing,
+    return { outcome: summary.observedOutcome || (ended ? summary.phase : ''), ended, finalizing, cause: summary.observedCause,
         ...(typeof facts.quiet_effective === 'boolean' ? { quietEffective: toldNobody(facts) } : {}) };
 }
 

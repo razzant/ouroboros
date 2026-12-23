@@ -25,7 +25,7 @@ import { tr } from './i18n.js';
 import { showToast } from './toast.js';
 import { isTerminalTaskDetail, lateOutcomeIsCurrent, normalizeLogTs, taskPresentation, toldNobody } from './log_events.js';
 import { censusTaskFacts, liveCardLabel, syncParkedPhase } from './task_phase_chip.js';
-import { boundActivityPreview, refitCollapsedActivity, renderCollapsedActivity, taskCostProjection } from './chat_activity.js';
+import { boundActivityPreview, noteObservedEnding, observedCauseOf, refitCollapsedActivity, renderCollapsedActivity, taskCostProjection } from './chat_activity.js';
 import { DURABLE_RECEIPTS, receiptNotice } from './project_handoff.js';
 import { nameProjectReference, projectReference } from './project_reference.js';
 import { PAGE_ICONS } from './page_icons.js';
@@ -204,9 +204,10 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
     }
 
     function phaseFacts(record, row, finalizing, outcome) {
-        // Only a census outcome of the same lifecycle can enrich the work's bare word.
+        // Only a census outcome of the same lifecycle can enrich the work's bare word (`cancelled` for a failed one that was cut off).
         const status = row?.outcome_axes?.lifecycle?.status || row?.task_terminal_status || row?.status;
-        const source = outcome && outcome !== status ? shownOutcome(outcome) : row;
+        const same = !outcome || outcome === status || (outcome === 'cancelled' && status === 'failed');
+        const source = same ? row : shownOutcome(outcome);
         const facts = censusTaskFacts(finalizing ? { ...source, phase: 'finalizing' } : source);
         return { ...facts, outcome: observePortalOutcome(record, source, facts.outcome) };
     }
@@ -372,10 +373,10 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
         // Its census row also says which place called the work (task_origin.js): a portal has no frame to say it.
         changed = noteOrigin(record, row) || changed;
         const now = portalPresent(row);
-        if (now.line) {
-            record.collapsedActivity = boundActivityPreview(now.line);
-            changed = renderCollapsedActivity(record, record.collapsedActivity) || changed;
-        }
+        if (now.line) record.collapsedActivity = boundActivityPreview(now.line);
+        noteObservedEnding(record, { observedOutcome: facts.outcome, observedCause: facts.cause });
+        const line = observedCauseOf(record) || (now.line && record.collapsedActivity);
+        if (line) changed = renderCollapsedActivity(record, line) || changed;
         if (now.lineAt) {
             record.latestActivityRaw = now.lineAt;
             record.latestActivityTs = normalizeLogTs(now.lineAt);

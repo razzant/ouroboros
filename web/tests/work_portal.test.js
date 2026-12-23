@@ -15,6 +15,7 @@ import { ElementStub, PREVIEW_SCOPE, installDom, restoreDom, walkCard } from './
 import { socketListeners } from './helpers/socket_listeners.js';
 import { projection, room as serverRoom, SERVER_CASES, SERVER_NAMING_REFUSALS, work as fixtureWork } from './work_fixture.js';
 import { CODE_PREFIX, applyPayload, flushMisses, pendingMisses, setMissTransport } from '../modules/i18n.js';
+import { TASK_CAUSE_PHRASES } from '../modules/task_reason_words.js';
 
 const originalQuery = ElementStub.prototype.querySelector;
 after(() => { ElementStub.prototype.querySelector = originalQuery; });
@@ -260,6 +261,24 @@ test('R2: a projected finalizing outcome never inherits a running row’s axes',
         f.state(partial([finishing], [running]));
         assert.deepEqual(status(f), ['Stopped', 'dot', 'Finalizing…', []]);
         assert.equal(f.card('w-1').dataset.finished, '0');
+    } finally { f.close(); }
+});
+
+test('a portal says why its work was cut off while the wrap-up runs; an answered one keeps its last line', () => {
+    const f = fixture(), step = 'Comparing the source notes.';
+    const said = () => [...status(f).slice(0, 3), f.part('w-1', 'live-activity').textContent];
+    const census = (word, row) => f.state(partial([work(audit, { transition: 'finalizing', outcome: word })],
+        [{ ...audit, task_attempt: 1, phase: 'finalizing', last_line: step, ...row }]));
+    const cut = { status: 'failed', reason_code: 'provider_unavailable',
+        outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed' } } };
+    try {
+        f.frame(startedAudit);
+        census('cancelled', cut);
+        assert.deepEqual(said(), ['Stopped', 'dot', 'Finalizing…', TASK_CAUSE_PHRASES.provider_unavailable]);
+        census('completed', { status: 'completed', outcome_axes: { lifecycle: { status: 'completed' } } });
+        assert.deepEqual(said(), ['Done', 'dot', 'Finalizing…', step], 'the cause left with its outcome');
+        census('cancelled', { ...cut, status: 'running', outcome_axes: { lifecycle: { status: 'running' } } });
+        assert.equal(said()[3], step, 'a row still running says nothing of an ending');
     } finally { f.close(); }
 });
 
