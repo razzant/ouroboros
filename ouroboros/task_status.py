@@ -56,6 +56,7 @@ from ouroboros.task_results import (
 from ouroboros.queue_observation import QUEUE_ALIVE_FRESH_SEC, load_queue_document, queue_stamp
 from ouroboros.utils import iter_jsonl_objects, json_dumps_utf8, path_for_prose
 from ouroboros.work_stop import archive_queue_decision, merge_queue_status
+from ouroboros.workspace_copies import own_folder_wait
 
 # Compatibility name used by tests and older callers.
 _merge_queue_status = merge_queue_status
@@ -363,7 +364,7 @@ def task_execution_observation(
                 "reason": "queue_ownership", "status": queued}
     if local := _local_execution_kind(root, tid, live):
         return {**observation, "kind": local, "state": "active", "source": f"local_{local}", "reason": "local_execution"}
-    return {**observation, "queue_snapshot": queue_seen}
+    return {**observation, **own_folder_wait(result), "queue_snapshot": queue_seen}
 
 
 def _local_execution_kind(root, tid, live):

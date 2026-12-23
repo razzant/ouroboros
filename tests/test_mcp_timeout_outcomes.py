@@ -173,6 +173,9 @@ def test_timeout_without_consistent_joined_no_send_keeps_effect_unknown(
     assert (result.status, result.code) == ("timeout", "MCP_TIMEOUT")
     assert result.meta["mcp_call_not_sent"] is not_sent
     assert result.meta["operation_outcome"] == "unknown"
+    if answered:
+        assert result.meta["mcp_server_answered"] is True
+        assert "server answered the tool call" in result.text and "did not respond" not in result.text
     assert not _prior_tool_allows_quota_continue(_trace(result))
 
 

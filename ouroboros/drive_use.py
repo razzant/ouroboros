@@ -682,8 +682,11 @@ class DriveUse:
             holds.extend(launches.holds.get(task, "") for task in use.stamps)
             if overtaken:  # no off-Q read stood; what the last one says this family holds is still said
                 return _strongest((*holds, overtaken))
-            holds.extend(self._execution_processes(path, owners, use, ledger_owners=use.stamps)[0]
-                         for path, owners in sorted(addresses.items()))
+            for drive, owners in sorted(addresses.items()):
+                if _scope_stamp(drive) is None:  # it left: nothing beneath to read, and what comes to stand there moves this proof
+                    use.scopes[drive] = None
+                else:
+                    holds.append(self._execution_processes(drive, owners, use, ledger_owners=use.stamps)[0])
             return _strongest(holds)
         except _Hold as hold:
             return str(hold)

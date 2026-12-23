@@ -29,7 +29,8 @@ import { LIVE_PAGES, liveAnswer, watchLivePage } from './live_pages.js';
 import { START_FAILED_LEAD, bootPhase, createHostStart, startingStatus, supervisorReady } from './host_starting_status.js';
 import { fmt, tr, translateString } from './i18n.js';
 import { modelKeyCounts } from './route_editor_primitives.js';
-import { configuredServerCount, mcpNeedsSignIn, mcpServerOn, mcpStatusSeen, refreshStatus } from './mcp_settings.js';
+import { mcpStatusSeen, refreshStatus } from './mcp_settings.js';
+import { configuredServerCount, mcpNeedsSignIn, mcpServerOn, troubleFacts } from './mcp_recovery.js';
 import { modelCatalog, watchModelCatalog } from './model_catalog_store.js';
 import { ownSourceMark } from './model_source_mark.js';
 import { readNotifyPrefs } from './notifications.js';
@@ -96,7 +97,7 @@ export function needRows(facts = {}) {
                     : fmt('{n} {label} accounts need sign-in again', { n: list.length, label }) });
         }
     }
-    for (const server of (tools?.enabled === false ? [] : tools?.servers || []).filter(mcpNeedsSignIn)) {
+    for (const server of (tools?.enabled === false || tools?.sdk_available === false ? [] : tools?.servers || []).filter(mcpNeedsSignIn)) {
         rows.push({ kind: 'tool-sign-in', id: String(server.id ?? serverName(server)), owner: true, action: 'Open',
             open: `tools/${encodeURIComponent(String(server.id ?? serverName(server)))}`,
             text: fmt('MCP server {name} needs sign-in', { name: serverName(server) }) });
@@ -165,12 +166,14 @@ function accountsWords(accounts, settings) {
 
 function toolsWords(tools) {
     if (tools.enabled === false) return fmt('MCP servers off');
+    if (tools.sdk_available === false) return fmt('MCP client unavailable');
     const servers = Array.isArray(tools.servers) ? tools.servers : [];
     if (!servers.length) return fmt('No MCP servers');
     const on = servers.filter(mcpServerOn).length;
     const n = configuredServerCount(servers);
-    return { text: fmt(n === 1 ? '{on} of {n} MCP server on' : '{on} of {n} MCP servers on', { on, n }),
-        owner: servers.some(mcpNeedsSignIn) };
+    // A failing or silent server is a fact here; only a sign-in it waits for is the owner's move.
+    const words = fmt(n === 1 ? '{on} of {n} MCP server on' : '{on} of {n} MCP servers on', { on, n });
+    return { text: [words, ...troubleFacts(servers)].join(' · '), owner: servers.some(mcpNeedsSignIn) };
 }
 
 /** Extensions' one door: its skills and its MCP servers, with independent read outcomes, then how many page-module

@@ -2490,6 +2490,10 @@ In a conversation the mind offers this card as a button of its links row (a plac
 offered there completes, one System row in that conversation says the skill is signed in, naming no account. Telegram,
 where a sign-in that returns to the computer cannot finish, says instead where to finish it (owner, 2026-11-27).
 
+The same kind of button can open an MCP server. Read the current connection before offering a sign-in. When a
+program or a skill manages access, show where to repair it. Report sign-in and tool discovery separately on the
+server card and on the provider return page. Telegram gives the path and the Server ID.
+
 ### Dashboard › Consciousness
 
 The switch is one (owner 15.11, 5A): its name stays Consciousness, glossed “When Ouroboros acts”, and its positions
