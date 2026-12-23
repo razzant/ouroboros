@@ -101,6 +101,21 @@ def start_sender(intent: dict) -> str:
     return "" if intent.get("host_initiated") or not isinstance(author, dict) else str(author.get("task_id") or "")
 
 
+def letter_with_refusal(root: Any, event: dict, outcome: dict, reason: str, *, unknown: bool) -> Any:
+    """The ``_last_word`` of a refused start's record: its sender is owed a letter in that same transaction, as with the
+    boot's verdict, so a stop right after it loses nothing (``steering._read_rows``). None for a start the host sent."""
+    if not (teller := start_sender(event)):
+        return None
+    detail = ": ".join(filter(None, (str(outcome.get(key) or "") for key in ("worker_pool_disabled_reason", "detail"))))
+    row = {"teller": teller, "target": str(event.get("task_id") or ""), "ts": str(event.get("ts") or ""), "letter": start_letter(
+        root, event, reason, detail, unknown="its admission could not be confirmed" if unknown else "")}
+
+    def owe(txn: Any, _current: dict, document: dict) -> dict:
+        txn.put_row(SENT_NOTES, str(event["routing_token"]), row)
+        return document
+    return owe
+
+
 def prepare_promotion_intent(root: Any, event: dict, *, claim_id: str = "") -> dict:
     """Commit the complete replayable event before any emission; fail closed. ``claim_id``: the picker claim this
     emission answers, kept in a new admission (outside the intent, whose identity a re-pick compares); a re-pick named

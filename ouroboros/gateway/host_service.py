@@ -507,6 +507,7 @@ async def _api_identity(request: Request) -> JSONResponse:
                          "presence_explicit_completion": 1,
                          "presence_reaction_context": 1,
                          "presence_change_context": 1,
+                         "presence_undelivered_return": 1,  # a tool's undelivered message goes back to who sent it
                          "presence_identity": 1,
                          "presence_attention_version": ATTENTION_VERSION,
                          "late_result_version": LATE_RESULT_VERSION,

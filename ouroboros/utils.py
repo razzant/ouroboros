@@ -14,6 +14,7 @@ import pathlib
 import re as _re
 import threading
 import time
+import unicodedata
 import uuid
 from collections import deque
 from collections.abc import Iterable, Iterator
@@ -1101,6 +1102,12 @@ def truncate_for_log(s: str, max_chars: int = 4000) -> str:
 def short(s: Any, n: int = 120) -> str:
     t = str(s or "")
     return t[:n] + "..." if len(t) > n else t
+
+
+def one_line(text: Any) -> str:
+    """Somebody else's words as one line of data: control and format characters, line breaks and bidirectional overrides
+    among them, become spaces, and a run of spaces one."""
+    return " ".join("".join(" " if unicodedata.category(char)[0] == "C" else char for char in str(text or "")).split())
 
 
 def strip_markdown(text: str) -> str:
