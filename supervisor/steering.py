@@ -602,7 +602,8 @@ def _place_name(metadata: Dict[str, Any]) -> str:
     from ouroboros.subagent_messages import place_origin
 
     origin = place_origin(metadata)
-    place, who = origin.get("place_label") or origin.get("provider") or "A place", (origin.get("actor") or {}).get("label")
+    actor, place = origin.get("actor") or {}, origin.get("place_label") or origin.get("provider") or "A place"
+    who = actor.get("label") or actor.get("id")
     return place if not who or f" · {place}".endswith(f" · {who}") else f"{place} · {who}"
 
 

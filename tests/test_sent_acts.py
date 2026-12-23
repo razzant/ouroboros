@@ -466,6 +466,7 @@ def test_main_reads_once_what_a_places_ended_turn_could_not_start(desk, monkeypa
     """A person there may have been promised it, and nobody else would know. One System row in Main names the place, the
     person, the work and the cause. Their own conversation gets nothing, no turn opens or hears it, the letter stays mail."""
     from ouroboros.dialogue_provenance import presence_binding_authority_metadata
+    from ouroboros.room_membership import row_rooms
     from ouroboros.task_carrier import LANE_CONVERSATION
     from ouroboros.task_custody import capture_unread_mail
     from supervisor import worker_promotion
@@ -496,8 +497,17 @@ def test_main_reads_once_what_a_places_ended_turn_could_not_start(desk, monkeypa
     assert [(event["chat_id"], event["text"], event["transport"]) for event in events if event.get("text")] == [(1, said, {})]
     stored = [entry.row for entry in dialogue_store.iter_rows(desk.root, "chat")]
     assert [(row["chat_id"], row["type"], row["text"]) for row in stored] == [(1, "task_not_started", said)]
+    assert row_rooms(1, stored[0], frozenset(), lambda *_a: 0) == {1}, "Main shows it, though the work was a place's"
     assert desk.turns == [] and desk.owed() == {} and not letters(desk.mail("talking"))
     assert "did not start" in json.dumps(capture_unread_mail(desk.root, ctx.task_id)["rows"])
+
+
+@pytest.mark.parametrize("label, person, named", [
+    ("Slack", {"display_name": "Example person", "platform_actor_id": "U1"}, "Slack · Example person"),
+    ("Slack · Example person", {"display_name": "Example person"}, "Slack · Example person"),
+    ("Slack", {"platform_actor_id": "U1"}, "Slack · U1"), ("", {}, "A place")])
+def test_main_names_a_place_and_its_person_once(label, person, named):
+    assert steering._place_name({"focus": {"place_id": "p", "actor": person}, "presence": {"place": {"label": label}}}) == named
 
 
 @pytest.mark.parametrize("case", ["a_note", "stopped", "a_call", "after_a_panic"])
