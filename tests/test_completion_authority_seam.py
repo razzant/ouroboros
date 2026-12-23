@@ -102,7 +102,7 @@ def test_actual_authority_fallback_reaches_phone_as_failure_not_money_or_review(
     assert len(_Rec.sent) == 1
     message = _Rec.sent[0][1]
     print("PHONE", repr(message))
-    assert message.startswith("❌") and "failed" in message
+    assert message.startswith("🚫") and "stopped" in message  # the icon follows the word
     assert "Review and verification details are in the app" not in message  # not the neutral template
     assert "budget exhaustion was not established" in message
     assert "Budget:" not in message and "ran out of budget" not in message.lower()

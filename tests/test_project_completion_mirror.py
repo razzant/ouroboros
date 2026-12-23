@@ -476,7 +476,7 @@ def test_an_authored_ending_offers_nothing_in_main_and_a_refused_one_no_button(t
 def test_a_red_ending_row_saved_before_reads_by_todays_rule_everywhere_it_is_drawn(tmp_path, facts, phase):
     """Before, ``error`` also named cut-off work and a delivered answer whose files were lost. The feed and the search
     results read such a row by the one rule of today, from the row's own facts; its published text is never rewritten."""
-    from ouroboros.gateway.chat_search import _candidate
+    from ouroboros.gateway.chat_search import search_room
 
     dialogue_test.confirm_first_use(tmp_path)
     saved = {"ts": "2026-12-16T00:00:03Z", "direction": "system", "chat_id": 1, "type": "project_completion_summary",
@@ -489,7 +489,8 @@ def test_a_red_ending_row_saved_before_reads_by_todays_rule_everywhere_it_is_dra
     row = _main_ending(tmp_path)
     assert (row["completion_notice"]["phase"], row["completion_notice"]["cause"]) == (phase, "What happened.")
     assert row["text"] == saved["text"]
-    assert _candidate(saved, tmp_path)["completion_notice"] == row["completion_notice"]
+    [found] = search_room(tmp_path, 1, "ship release")["candidates"]
+    assert found["completion_notice"] == row["completion_notice"]
 
 
 def _deliver(root, monkeypatch, chat_id, text, *, ts, task_id="root-project", delivery_id=""):

@@ -371,8 +371,9 @@ def test_an_unreadable_binding_store_is_the_sections_gap_never_the_copy_a_root_s
     _root(tmp_path, "converted", ts=T0 - 1800, project="other", ended=T0 - 600)
     _bind(tmp_path, converted="p1")
     placed = _observe(tmp_path)
-    assert [line.split(",")[0] for line in placed.standing[0].lines] == [
-        "- task converted Stopped (cut off, nobody stopped it) in project Audit", "- task earlier Stopped (cut off, nobody stopped it) in project Other"]
+    told = "Stopped (cut off, nobody stopped it) in project"
+    assert [line.partition(", ended")[0] for line in placed.standing[0].lines] == [
+        f"- task converted {told} Audit", f"- task earlier {told} Other"]
     assert not [gap for gap in placed.gaps if gap.startswith("fallen_work")]
     legacy = store_bindings.legacy_path(tmp_path)
     rows = {"null_row": None, "bad_project_id": {"task_id": "converted", "project_id": "Not a project"}}
@@ -392,7 +393,7 @@ def test_an_unreadable_binding_store_is_the_sections_gap_never_the_copy_a_root_s
     heal_bindings(tmp_path)
     save_bindings(tmp_path, {"bindings": {}})
     absent = _observe(tmp_path)
-    assert [line.split(",")[0] for line in absent.standing[0].lines] == ["- task converted Stopped (cut off, nobody stopped it) in project Other"]
+    assert [line.partition(", ended")[0] for line in absent.standing[0].lines] == [f"- task converted {told} Other"]
     assert not [gap for gap in absent.gaps if gap.startswith("fallen_work")]
 
 

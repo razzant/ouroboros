@@ -261,7 +261,7 @@ def test_memory_read_shows_each_page_stamp_with_the_finality_and_authority_it_re
     assert "t-ok" not in header and "t-fail" not in header
     assert node.index("text:\nBoth shipped.") < node.index("stamp t-ok:")
     assert f"stamp t-ok: status=completed; outcome=Done; phase=done; {PRELIMINARY}; from host_task_facts" in node
-    assert "stamp t-fail: status=failed; outcome=Failed; phase=error; verdict: " in node
+    assert "stamp t-fail: status=failed; outcome=Stopped; phase=cancelled; verdict: The task could not get a usable" in node
     assert f"; {final}; from terminal_root_projection" in node
     old = _memory_read(ctx, node_id=pages["Old."])
     assert "host stamp: 1 task — completed 1 (final=unknown);" in old.split("\n", 1)[0]
