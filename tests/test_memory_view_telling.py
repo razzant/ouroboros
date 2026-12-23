@@ -643,6 +643,27 @@ def test_the_longest_untouched_steps_first_so_a_matter_i_carry_on_outlasts_one_c
         assert order.index(untouched) < order.index(carried), name
 
 
+def test_an_account_over_the_old_memorys_blocks_ages_by_their_newest_row_not_by_when_i_wrote_it(tmp_path):
+    """The import keeps where its rows stood. Two blocks hold rows of one Project: my account of the later block, written
+    first, outlasts the one of the earlier block; an account over that account ages with it; one over a block in which
+    its own room was quiet ages by the block's last row."""
+    from ouroboros import memory_floor as mf
+
+    alpha, store = shared.world(tmp_path)["alpha"], ChronicleStore(tmp_path)
+
+    def account(source):
+        made = store.publish_account(room_id="1", text="Told in one sentence. " + WIDE_REST * 6, sources=[source], author=shared.MIND)
+        assert made.ok and store.select_account(made.record["id"], replaces=[], reason="told", author=shared.MIND).ok
+        return made.record["id"]
+
+    quiet, later, earlier = map(account, ("legacy-b01-r1", f"legacy-b01-r{alpha}", f"legacy-b00-r{alpha}"))
+    over = account(later)
+    snapshot, _story, _room = story_of(tmp_path)
+    order = [ident for step, ident in mf._elements(snapshot).listed if step == "F5l"]
+    assert order == [earlier, later, over, quiet]
+    assert [entry_of(snapshot, ident)["floor_order"][0] for ident in order] == [5, 7, 7, 9]
+
+
 def test_a_start_whose_wide_tellings_filled_a_third_of_the_window_gets_its_work_room_back():
     """The shape of a root's start on 23.12.2026 (its fixed parts, marks and addresses in real tokens, 175K tokens of
     tellings across rooms): it was promised two eighths of the window for the work and had 7K. The oldest go to their
