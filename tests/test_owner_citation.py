@@ -74,15 +74,18 @@ def test_an_address_opens_my_humans_message_or_press_and_nobody_elses(tmp_path, 
 def _in_place(root, text=WORDS, *, ident="77.1", minute=12, actor="U-anna", thread="77.1", **message):
     """A connected chat's stored event by an account that chat confirms as my human's; its address."""
     from ouroboros.held_note_sources import room_of
+    from ouroboros.presence_history import source_order_block
 
+    received = f"2026-03-04T10:{minute}:09+00:00"
+    message = {"message_id": ident, "sent_at": f"2026-03-04T10:{minute}:05+00:00", **message}
     route = {"provider": "slack", "account_id": "T1", "conversation_id": "C-blue", "thread_id": thread}
     place = _place(root, "active")
     if not place.owner_accounts:
         places.edit_place(root, place.place_id, "confirm_owner_account", author="owner", platform_actor_id="U-anna", account_id="T1")
-    return _said(root, text, chat_id=room_of(route), ts=f"2026-03-04T10:{minute}:09+00:00", source="presence:slack", type="place_arrival",
+    return _said(root, text, chat_id=room_of(route), ts=received, source="presence:slack", type="place_arrival",
                  place_id=place.place_id, client_message_id=f"ev-{ident}-{minute}", transport={
-                     **route, "actor": {"platform_actor_id": actor, "display_name": "Anna"}, "conversation": {},
-                     "message": {"message_id": ident, "sent_at": f"2026-03-04T10:{minute}:05+00:00", **message}})
+                     **route, "actor": {"platform_actor_id": actor, "display_name": "Anna"}, "conversation": {}, "message": message},
+                 source_order=source_order_block(message, received=received))
 
 
 GONE, ASSIGNED = {"subtype": "message_deleted"}, {"non_text": [{"kind": "state_change", "description": "Assigned Boris."}]}
@@ -113,16 +116,84 @@ def test_a_message_changed_or_deleted_later_opens_only_as_it_stands(tmp_path, wo
     assert bool(row_at(work, now)[0]) is ("deleted" not in change)  # its current version is citable itself
 
 
-def test_what_a_program_sent_from_his_account_is_not_his_word_and_his_reply_brings_its_question(tmp_path, work):
-    for ident, facts in (("8.1", {"provider_facts": {"posted_via_app": True}}), ("8.2", {"is_automatic_forward": True})):
-        assert "a program's" in row_at(work, _in_place(tmp_path, ident=ident, **facts))[1], ident
+def test_a_program_is_not_him_an_apps_post_is_shown_as_one_and_his_reply_brings_its_question(tmp_path, work):
+    assert "a program's" in row_at(work, _in_place(tmp_path, ident="8.2", is_automatic_forward=True))[1]
     assert row_at(work, _in_place(tmp_path, ident="8.3", actor="U-peer"))[0] is None  # another person there
-    yes = _in_place(tmp_path, "Yes.", ident="8.4", reply_to_message={
+    app = _in_place(tmp_path, ident="8.1", provider_facts={"posted_via_app": True})  # he, or a program, wrote through it
+    assert row_at(work, app)[0] is None and "an app posted" in cited_owner_basis(work, app)[1]
+    assert evidence_refusal(work, app) is None and "posted by an app for it" in shown_rows(work)[-1]["author"]
+    yes = _in_place(tmp_path, "Yes.", ident="8.4", thread="8.4", reply_to_message={
         "message_id": "8.0", "text": "Keep it private?", "from": {"id": 5, "first_name": "Boris"}})
     basis, error = cited_owner_basis(work, yes)
     assert not error and basis["source"] == "place_owner" and basis["ts"] == "2026-03-04T10:12:05+00:00"
     assert basis["reply_to"]["text"] == "Keep it private?" and "Boris" in basis["reply_to"]["author"]
     assert evidence_refusal(work, yes) is None and shown_rows(work)[-1]["reply_to"] == basis["reply_to"]
+
+
+def test_a_shown_place_message_brings_his_later_words_in_its_thread_as_they_stand(tmp_path, work):
+    """One he added, one he changed, one he took back; nobody else's, no other thread's, and each once."""
+    first = _in_place(tmp_path)
+    assert evidence_refusal(work, first) is None
+    [alone] = shown_rows(work)
+    assert "no stored fact proves that they typed it" in alone["host_note"] and "posted by an app" not in alone["author"]
+    _in_place(tmp_path, "Better not.", ident="77.2", minute=13, actor="U-peer")
+    added = _in_place(tmp_path, "Without the prices.", ident="77.3", minute=14)
+    _in_place(tmp_path, "And tell Boris.", ident="77.4", minute=15)
+    changed = _in_place(tmp_path, "And tell nobody.", ident="77.4", minute=16, subtype="message_changed")
+    # Taken back: by a deletion without words, by one that lost its thread, by one that repeats what it took away.
+    for ident, thread, repeated in (("77.5", "77.1", ""), ("77.6", "77.6", ""), ("77.7", "77.1", "Wait a day.")):
+        _in_place(tmp_path, "Wait a day.", ident=ident, minute=17)
+        _in_place(tmp_path, repeated, ident=ident, minute=18, thread=thread, **GONE)
+    _in_place(tmp_path, "Lunch?", ident="90.1", minute=19, thread="90.1")
+    apart = _in_place(tmp_path, "In the evening.", ident="78.1", minute=20, thread="77.1")
+    assert [(row["msg_id"], row["content"]) for row in shown_rows(work)] == [
+        (first, WORDS), (added, "Without the prices."), (changed, "And tell nobody."), (apart, "In the evening.")]
+    assert all(f"later in the thread of {first}" in row["author"] and "host_note" not in row for row in shown_rows(work)[1:])
+    assert evidence_refusal(work, added) is None  # shown by itself too: still once, and nothing before it follows it
+    assert [row["msg_id"] for row in shown_rows(work)] == [first, added, changed, apart]
+
+
+def test_what_arrived_out_of_order_stands_by_when_it_was_written(tmp_path, work):
+    """A connector may deliver a change before the message it changes, and an old message after a new one."""
+    at = "2026-03-04T10:{}:05+00:00".format
+    _in_place(tmp_path, "Not the blue one.", ident="60.2", minute=40, subtype="message_changed", sent_at=at(30), edited_at=at(39))
+    late = _in_place(tmp_path, "The blue one too.", ident="60.2", minute=41, sent_at=at(30))
+    assert "changed or deleted later" in row_at(work, late)[1]  # the older version came last and is not his word now
+    before = _in_place(tmp_path, "Ask Boris first.", ident="60.1", minute=42, sent_at=at(29))
+    first = _in_place(tmp_path, ident="60.3", minute=43, sent_at=at(31))
+    _in_place(tmp_path, "Ask Boris first, then me.", ident="60.0", minute=44, sent_at=at(28))  # sent before it, stored after
+    assert evidence_refusal(work, first) is None
+    [shown, changed] = shown_rows(work)
+    assert shown["msg_id"] == first and (changed["content"], changed["edited_at"]) == ("Not the blue one.", at(39))
+    rewritten = _in_place(tmp_path, "Ask nobody.", ident="60.1", minute=50, subtype="message_changed", sent_at=at(29), edited_at=at(49))
+    assert [row["msg_id"] for row in shown_rows(work)][-1] == rewritten and row_at(work, before)[0] is None
+
+
+def test_his_yes_in_the_shown_thread_lets_the_returned_call_be_read_again(supervisor, tmp_path):
+    h, asked = supervisor, _in_place(tmp_path, "How is stand four doing?")
+
+    def check():
+        h.later()
+        return h.module.check_safety("run_command", RUN, ctx=h.ctx)[0]
+
+    assert evidence_refusal(h.ctx, asked) is None
+    h.replies.append({"status": "DANGEROUS", "reason": "nobody asked for a rollout"})
+    assert not check() and not check() and len(h.calls) == 1
+    _in_place(tmp_path, "Go on.", ident="77.6", minute=30, actor="U-peer")
+    assert not check() and len(h.calls) == 1  # another person's yes earns nothing
+    yes = _in_place(tmp_path, "Yes, roll it out.", ident="77.7", minute=31)
+    assert check() and len(h.calls) == 2 and [row["msg_id"] for row in _read(h)] == [asked, yes]
+
+
+def test_a_long_thread_rides_from_its_newest_word_back_and_says_what_is_missing(tmp_path, work):
+    from ouroboros.owner_citation import _SHOWN_CHARS
+
+    first = _in_place(tmp_path)
+    later = [_in_place(tmp_path, f"{n} " + "y" * (_SHOWN_CHARS // 4), ident=f"70.{n}", minute=20 + n) for n in range(5)]
+    assert evidence_refusal(work, first) is None
+    gap, *rows = shown_rows(work)
+    assert [row["msg_id"] for row in rows] == [first, *later[-3:]] and "2 of their later messages" in gap["content"]
+    assert sum(len(json.dumps(row, ensure_ascii=False)) for row in rows) <= _SHOWN_CHARS
 
 
 def test_a_helper_bound_to_one_room_shows_that_rooms_words_alone(tmp_path, work):

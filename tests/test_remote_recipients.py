@@ -718,6 +718,36 @@ def test_a_composition_changed_between_the_preview_and_the_save_is_shown_again_n
     assert again.json()["recipients"]["fingerprint"] != shown["fingerprint"]
 
 
+@pytest.mark.parametrize("scope", ["safety", "work_safety"])
+def test_a_choice_of_a_checker_names_the_words_from_elsewhere_and_refuses_an_answer_to_other_words(composer, monkeypatch, scope):
+    """The two ways Safety reaches a server engine: following Main there, and one waiting work's switch. The preview says
+    a check can be shown words from another conversation; a yes given to a text without that sentence saves nothing."""
+    root, client = composer
+
+    def ask(shown=None):
+        answer = shown and {"fingerprint": shown["fingerprint"], **({"checker": "send"} if "checker" in shown else {})}
+        if scope == "safety":
+            reply = _main(client, answer=answer)
+            return reply.status_code, reply.json().get("recipients")
+        try:
+            with recipients.owner_answer(recipients.normalize_answer(answer)):
+                recipients.judge_work_switch("safety", THERE, False, root=root, task_id="waiting-task")
+        except recipients.RecipientsUnconfirmed as asked:
+            return 409, asked.view
+        return 200, None
+
+    with monkeypatch.context() as earlier:
+        earlier.setitem(recipients.SCOPES, scope, recipients.SCOPES[scope].removesuffix(recipients._SHOWN_WORDS))
+        _status, short = ask()
+    before = _disk()
+    status, view = ask(short)
+    assert status == 409 and _disk() == before and view["fingerprint"] != short["fingerprint"]
+    [send] = [send for found in view["recipients"] for send in found["sends"] if send["scope"] == scope]
+    for named in ("the messages that led to it", "from another conversation", "a private one included", "later messages in that thread"):
+        assert named in send["carries"], named
+    assert ask(view)[0] == 200
+
+
 def test_a_role_returning_to_follow_main_is_judged_as_the_write_lands(composer):
     _root, _client = composer
     _write(_settings(THERE, grants=[_grant(scope) for scope in ("main", *FOLLOWERS)]))
