@@ -207,8 +207,8 @@ TOOL_POLICY: Dict[str, str] = {
 
     "compare_subagent_patches": POLICY_SKIP,
 
-    "integrate_subagent_patch": POLICY_CHECK,
-    "integrate_delegated_patch": POLICY_CHECK,
+    "integrate_subagent_patch": POLICY_SKIP,  # taking in a helper's work: a check saw the call, never the patch;
+    "integrate_delegated_patch": POLICY_SKIP,  # the tool's own gates read its paths and this caller's write rights
     "fetch_pr_ref": POLICY_CHECK,
     "create_integration_branch": POLICY_CHECK,
     "cherry_pick_pr_commits": POLICY_CHECK,

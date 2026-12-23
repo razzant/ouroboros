@@ -598,10 +598,10 @@ def get_tools() -> List[ToolEntry]:
         }, _toggle_consciousness),
         ToolEntry("set_next_wakeup", {
             "name": "set_next_wakeup", "description": (
-                "Choose the next consciousness wake-up: seconds, how long after a wake-up ends the next one starts, "
-                "and/or at, a named time; the earlier wins, clamped into the owner's OUROBOROS_BG_WAKEUP_MIN/MAX. A "
-                "wake-up calling this sets its own next one; one already pending keeps its time; with consciousness "
-                "off it is stored for later. A failed wake-up doubles the interval (up to MAX), a skipped one retries "
+                "Choose the next consciousness wake-up, minutes or weeks away: seconds from a wake-up's end "
+                "and/or at, a named time; the earlier wins, within the owner's OUROBOROS_BG_WAKEUP_MIN "
+                "and, if set, MAX. A wake-up calling this sets its own next; one already pending keeps its time; with "
+                "consciousness off it is stored. A failed wake-up doubles the interval (up to 4 h), a skipped one retries "
                 "after MIN (an exhausted allowance waits for its reset or a changed daily limit), and none starts "
                 "sooner than MIN after the last wake-up, boot or skip. Events never bring a wake-up forward."),
             "parameters": {"type": "object", "properties": {

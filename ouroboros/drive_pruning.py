@@ -5,7 +5,6 @@ of one subagent drive; ``task_custody.settle_child_drive`` decides each drive, t
 from __future__ import annotations
 
 import contextlib
-import itertools
 import json
 import logging
 import os
@@ -173,6 +172,24 @@ def _drive_names(base: pathlib.Path) -> List[str]:
         return sorted(entry.name for entry in entries if entry.is_dir())
 
 
+def _walk_place(row: Tuple[str, str, Optional[float], bool, Dict[str, Any]]) -> Tuple[str, str]:
+    """Where a candidate stands in a lap: the drives of one work together, by its root's id, then by their own. The row's
+    root only orders the walk: a drive without one stands alone, and each drive's family is read from its signed rows."""
+    return str(row[4].get("root_task_id") or row[0]), row[0]
+
+
+def _cursor(place: Tuple[str, str]) -> str:
+    """A place as the job row keeps it: ``<root>/<task>``, or the id alone where they are one."""
+    root, task_id = place
+    return task_id if root == task_id else f"{root}/{task_id}"
+
+
+def _cursor_place(cursor: str) -> Tuple[str, str]:
+    """The place a cursor names; the id alone an older body left names a root's own (``""``: before every drive)."""
+    root, _, task_id = cursor.rpartition("/")
+    return root or task_id, task_id
+
+
 def _earliest(known: Optional[float], instant: float) -> float:
     return float(instant) if known is None else min(float(known), float(instant))
 
@@ -235,8 +252,9 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
                   only: Optional[Any] = None, progress: Any = None, rest: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """The prune both layouts share: cheap per-name facts select possible work;
     fresh strict canonical status/date and existing checks still decide eligibility.
-    Settlement through ``task_custody.settle_child_drive`` runs in name order after ``after`` (wrapping), at
-    most ``budget`` attempts per call; ``cursor`` is the last drive that walk attempted and never moves back;
+    Settlement through ``task_custody.settle_child_drive`` runs family by family (``_walk_place``) after ``after``
+    (wrapping), at most ``budget`` attempts per call; ``cursor`` is the place of the last drive that walk attempted and
+    never moves back;
     ``deferred`` the unreached rest (no verdict is read and no row decoded for it). A pass's adoption allowance
     (``_ADOPT_PER_PASS_LIMIT`` adoptions, none later than the gate's clock allows after the first one begun:
     ``workspace_residual.try_adopt_unadopted_drive``) can be spent before a drive's turn. A drive retained with
@@ -327,11 +345,16 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
         if task_id in ahead:
             carry.append(task_id)
 
-    # The carried drives in one selection, in the order they were met; then the walk over the others from the cursor.
-    walk = [name for name in names if name not in ahead]
-    for task_id, status, retention_at, inside_wait, fact in stages.rows("select", itertools.chain(
-            drive_candidates(base, parent, cutoff, stop, names=carried),
-            drive_candidates(base, parent, cutoff, stop, after=after, names=walk))):
+    def candidates() -> Iterator[Any]:
+        """The carried drives in one selection, in the order they were met; then the walk over the others from the cursor,
+        family by family: a drive's proof reads its whole family, and what a pass read of one serves all its drives."""
+        yield from drive_candidates(base, parent, cutoff, stop, names=carried)
+        others, cut = [name for name in names if name not in ahead], _cursor_place(after)
+        yield from sorted(drive_candidates(base, parent, cutoff, stop, names=others),
+                          key=lambda row: ((place := _walk_place(row)) <= cut, place))  # those past the cursor, then the wrapped
+
+    for row in stages.rows("select", candidates()):
+        task_id, status, retention_at, inside_wait, fact = row
         task_dir = base / task_id
         report["scanned"] += 1
         try:
@@ -402,7 +425,7 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
             attempts += 1
             adoptions = adopt_budget["attempts"]
             if task_id not in ahead:
-                report["cursor"] = task_id  # the walk's last attempt: a carried drive never moves it
+                report["cursor"] = _cursor(_walk_place(row))  # the walk's last attempt: a carried drive never moves it
             with stages.spent("settle"):
                 outcome = settle_child_drive(parent, task_id, drive_of(task_dir), live=live, guard=guard, stop=stop,
                                              report=report, owed=owed, adopt_budget=adopt_budget, use=use,

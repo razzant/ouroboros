@@ -459,13 +459,13 @@ class TaskSession:
                 value = future.result(timeout=max(0.0, deadline - time.monotonic()))
             except concurrent.futures.TimeoutError:
                 closer.set()
-                self.close("a call did not answer in time")  # the process ends on the worker; nothing is resent
+                self.close("a call did not finish in time")  # the process ends on the worker; nothing is resent
                 ended.wait(MCP_TASK_SESSION_CLOSE_WAIT_SEC)  # the session cancels its calls before it leaves the transport
                 if future.done() and not sent.is_set():
                     raise self._closing_unsent(f"MCP server {self.server_id!r}: the call was never sent") from None
                 raise with_answer(self._session, TimeoutError(  # an answer that came before stays one (mcp_catalog)
-                    f"MCP server {self.server_id!r} did not answer; its session is closing and "
-                    "the call's outcome is unknown")) from None
+                    f"The client timed out waiting for the MCP call to finish; the session for {self.server_id!r} is "
+                    "closing and the call's outcome is unknown")) from None
             except concurrent.futures.CancelledError:
                 ended.wait(MCP_TASK_SESSION_RETURN_WAIT_SEC)
                 if not sent.is_set():

@@ -226,14 +226,15 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
     }
 
     /** Says which page of this section is visible (`detail.path`, '' for the section's list): a page reads and
-     *  repaints on it for its own path. Nothing is said while the section is put away. */
-    function announce() {
+     *  repaints on it for its own path. `passive` reads the same visit again. Nothing is said while the section is put away. */
+    function announce(passive = false) {
         if (!shown()) return;
-        window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: top()?.path || '', place } }));
+        window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: top()?.path || '', place, passive } }));
     }
 
-    /** The page the owner is looking at: this section is shown, `path` is its top level and the window is not hidden. */
-    const onScreen = (path) => shown() && !globalThis.document?.hidden && top()?.path === String(path || '');
+    // The route owns its visit even while the tab is hidden; only its visible page may paint or open a provider.
+    const ownsRoute = (path) => shown() && top()?.path === String(path || '');
+    const onScreen = (path) => ownsRoute(path) && !globalThis.document?.hidden;
     const cancelReveal = () => top()?.watch?.disconnect();
 
     // The page-navigation owner holds this snapshot. Restoring the levels neither makes a jump nor captures a new
@@ -264,7 +265,7 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
         aside.clear();
     }
 
-    return { levels, top, open, closeLevels, arrive, showTop, layer, revealRow, cancelReveal, announce, onScreen, capture, destroy, releasePage,
+    return { levels, top, open, closeLevels, arrive, showTop, layer, revealRow, cancelReveal, announce, ownsRoute, onScreen, capture, destroy, releasePage,
         handleFor: (path) => (levels.find((level) => level.path === path) ?? aside.get(path))?.handle,
         indexOf: (path) => levels.findIndex((level) => level.path === path) };
 }

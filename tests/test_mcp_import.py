@@ -514,17 +514,33 @@ process.stdout.write(JSON.stringify(facts), () => process.exit(0));
 def import_journey(document, tmp_path, settings_client, monkeypatch):  # noqa: F811
     """Paste, Preview, Apply and the two switches on the real MCP servers page, against the real routes on a real port."""
     from ouroboros import config
-    from ouroboros.gateway import mcp as mcp_api
+    from ouroboros.gateway import mcp as mcp_api, owner_settings
 
     client, on_disk, _saved = settings_client
+    app = client.app
+    manager = mcp_client.MCPManager()
+    manager.become_lister()
+
+    def read_settings(*, strict=False):
+        return copy.deepcopy(on_disk.copy())
+
+    def read_view(*, strict=False, snapshot_out=None):
+        raw = read_settings(strict=strict)
+        if snapshot_out is not None:
+            snapshot_out.update(raw=raw, unreadable=False)
+        return {"MCP_SERVERS": [], **raw}, raw
+
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(mcp_api, "load_settings", lambda: copy.deepcopy(on_disk))
-    app = Starlette(routes=[*client.app.routes,
-                            Route("/api/mcp/import/preview", mcp_api.api_mcp_import_preview, methods=["POST"]),
-                            Route("/api/mcp/status", mcp_api.api_mcp_status, methods=["GET"])])
-    app.state.drive_root, app.state.repo_dir = client.app.state.drive_root, client.app.state.repo_dir
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.setattr(config, "load_settings", read_settings)
+    monkeypatch.setattr(mcp_api, "load_settings", lambda: read_settings(strict=True))
+    monkeypatch.setattr(owner_settings, "settings_read_view", read_view)
+    monkeypatch.setattr(mcp_client, "_manager", manager)
+    app.router.routes.extend([
+        Route("/api/mcp/import/preview", mcp_api.api_mcp_import_preview, methods=["POST"]),
+        Route("/api/mcp/status", mcp_api.api_mcp_status, methods=["GET"]),
+    ])
     running = []
-    mcp_client.reset_manager_for_tests()
     try:
         port = start_asgi(app, running, "mcp-import-journey")
         # The journey writes UTF-8 JSON (the Settings copy says "task’s"); decode it as UTF-8, not with the locale's codec.
@@ -537,13 +553,16 @@ def import_journey(document, tmp_path, settings_client, monkeypatch):  # noqa: F
         for server, thread in running:
             server.should_exit = True
             thread.join(10)
+        assert manager.discovery.wait(), "the Save's discovery pass did not exit"
 
 
-def listed_status(server_id, timeout=30.0):
+def listed_status(client, server_id, timeout=30.0):
     """The Save's own background pass, as the status route reports it once it has listed."""
-    manager, deadline = mcp_client.get_manager(), time.monotonic() + timeout
+    deadline = time.monotonic() + timeout
     while True:
-        status = {row["id"]: row for row in manager.status_payload()["servers"]}.get(server_id) or {}
+        response = client.get("/api/mcp/status")
+        assert response.status_code == 200, response.text
+        status = {row["id"]: row for row in response.json()["servers"]}.get(server_id) or {}
         if status.get("listed_at") or status.get("last_error"):
             return status
         assert time.monotonic() < deadline, "the Save's listing pass did not finish"
@@ -589,7 +608,7 @@ def test_setup_document_becomes_a_listed_held_server_through_import_enable_and_s
         assert not errors and not cfg.configuration_warnings
         assert (cfg.id, cfg.enabled, cfg.task_session, cfg.browser_policy) == ("chrome_browser", True, True, True)
 
-        status = listed_status("chrome_browser")
+        status = listed_status(settings_client[0], "chrome_browser")
         assert status["listed_at"] and not status["last_error"] and status["tool_count"]
         assert (status["task_session"], status["browser_policy"]) == (True, True)
         names = {tool["name"] for tool in mcp_client.get_manager().list_tools_for_registry()}
