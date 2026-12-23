@@ -295,6 +295,24 @@ test('a portal says why its work was cut off while the wrap-up runs; an answered
     } finally { f.close(); }
 });
 
+// The copy of a delivered answer whose packaging was cut off (a stop of the app) names no recovery: read alone, its axes
+// would say that nothing came. The host's own reading travels on it (tests/test_project_completion_mirror.py builds it).
+for (const [phase, heading, artifacts, cause] of [
+    ['warn', 'Done with warnings', 'missing', 'The answer was delivered. The task stopped before its review evidence, artifacts and cost accounting were stored · Some result files are missing or could not be preserved.'],
+    ['done', 'Done', 'not_applicable', 'The answer was delivered. The task stopped before its review evidence, artifacts and cost accounting were stored.'],
+]) test(`a portal takes the host's reading of a delivered answer whose packaging was cut off: ${heading}`, () => {
+    const f = fixture();
+    try {
+        f.frame(startedAudit);
+        f.state(partial([work(audit)], [{ ...audit, task_attempt: 1, last_line: 'Comparing the source notes.' }]));
+        f.frame({ role: 'system', system_type: 'project_completion_summary', task_id: 'w-1', project_id: 'p-1', project_name: 'Audit',
+            task_attempt: 1, status: 'failed', completion_answer: 'The audit is complete.', ts: '2026-10-10T12:00:20Z',
+            outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed', reason_code: 'finalization_incomplete' }, artifacts: { status: artifacts } },
+            completion_notice: { neutral: false, detail: cause, phase, salvage: '', cause, undescribed: [] } });
+        assert.deepEqual([status(f)[0], f.part('w-1', 'live-activity').textContent], [heading, cause]);
+    } finally { f.close(); }
+});
+
 for (const [axis, observed, heading] of [['execution', 'degraded', 'Done with warnings'],
     ['review', 'fail', 'Failed']]) test(`bare completed cannot erase a known ${observed} outcome`, () => {
     const f = fixture();

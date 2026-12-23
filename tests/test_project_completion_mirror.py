@@ -403,6 +403,21 @@ def test_a_no_answer_ending_carries_its_web_facts_beside_its_unchanged_text(tmp_
     assert notice["undescribed"] == ([] if known else [reason])
 
 
+@pytest.mark.parametrize("artifacts, phase", [("missing", "warn"), ("not_applicable", "done")])
+def test_a_delivered_answer_cut_in_its_packaging_reaches_main_with_the_hosts_own_reading(tmp_path, monkeypatch, artifacts, phase):
+    """The copy names no recovery, so its axes alone would read as a work that gave nothing: it states the phase and the
+    cause the host read from the whole record, and the open portal takes them (``web/tests/work_portal.test.js``)."""
+    reason = "finalization_incomplete"
+    meta = _enqueue_row(tmp_path, monkeypatch, {
+        "status": "failed", "reason_code": reason, "result": "The audit is complete.", "terminal_origin": "model_final",
+        "finalization_recovery": {"cause": "app_stop", "answer": "delivered", "delivery_bound": True, "attempt": 1},
+        "outcome_axes": {"lifecycle": {"status": "failed"}, "execution": {"status": "infra_failed", "reason_code": reason},
+                         "artifacts": {"status": artifacts}}})["progress_meta"]
+    assert "finalization_recovery" not in meta and meta["completion_answer"] == "The audit is complete."
+    assert meta["completion_notice"]["phase"] == phase
+    assert meta["completion_notice"]["cause"].startswith("The answer was delivered. The task stopped before")
+
+
 def _main_ending(root):
     """Main's saved ending row as a page reads it now."""
     from ouroboros.gateway.history import make_chat_history_endpoint
