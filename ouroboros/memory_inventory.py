@@ -799,10 +799,10 @@ class LegacyUnit:
     folded: bool
     refusal: Optional[Dict[str, Any]]  # the fallback writer's refusal receipt for this unit, if any
     ts_span: Optional[Dict[str, Any]] = None  # ``source_time_span`` of the room's own rows; None without rows
-    first_pos: int = -1  # the stream position of the room's first row in the range; -1 without rows
+    stream_span: Tuple[int, ...] = ()  # the stream positions of the room's first and last row in the range; () without rows
 
 
-_RowSet = Tuple[FrozenSet[str], Optional[Dict[str, Any]], int]  # row_sha256 set, time span, first position
+_RowSet = Tuple[FrozenSet[str], Optional[Dict[str, Any]], Tuple[int, ...]]  # row_sha256 set, time span, first and last position
 _RETELLING_CHARS: Dict[str, Dict[str, int]] = {}
 _Triple = Tuple[str, str, str]  # a row's (task, parent, root) ids, as the room rule takes them
 _UNITS: Dict[str, Tuple[Tuple[Any, ...], Tuple[_Triple, ...], Optional[Tuple[int, ...]], List[LegacyUnit]]] = {}
@@ -860,14 +860,14 @@ def _legacy_row_sets(root: pathlib.Path, ranges: Dict[str, Tuple[str, Tuple[int,
     sets = {}
     for record_id, (room, bounds) in ranges.items():
         if not str(room).lstrip("-").isdigit():  # the room-less retelling names no chat (``_room_entries``)
-            sets[record_id] = (frozenset(), None, -1)
+            sets[record_id] = (frozenset(), None, ())
             continue
         if bounds not in rooms:
             rooms[bounds] = [rooms_of_row(entry[1], facts) for entry in spans[bounds]]
         entries = [entry for entry, held in zip(spans[bounds], rooms[bounds]) if room in held]
         stamps = [row.get("ts") for _addr, row, _pos in entries]
         sets[record_id] = (frozenset(address["row_sha256"] for address, _row, _pos in entries),
-                           source_time_span(stamps) if stamps else None, entries[0][2] if entries else -1)
+                           source_time_span(stamps) if stamps else None, (entries[0][2], entries[-1][2]) if entries else ())
     return sets
 
 
@@ -951,7 +951,7 @@ def legacy_units(store: ChronicleStore, root: Any) -> List[LegacyUnit]:
         units = []
         for pointer in pointers:
             record_id, room = pointer["node_id"], str(pointer["room_id"])
-            rows, span, first = row_sets.get(record_id, (frozenset(), None, -1))
+            rows, span, ends = row_sets.get(record_id, (frozenset(), None, ()))
             uncovered = len(rows - store.sealed_row_refs(room)) if rows else 0
             refusal = refusals.get(record_id)
             block = pointer.get("legacy_block")
@@ -960,7 +960,7 @@ def legacy_units(store: ChronicleStore, root: Any) -> List[LegacyUnit]:
                 raw="exact" if record_id in ranges else "unknown", rows=len(rows), uncovered=uncovered,
                 retelling_chars=chars.get(record_id, 0),
                 folded=bool(pointer.get("folded_into") or pointer.get("held_by")) or (bool(rows) and uncovered == 0),
-                refusal=dict(refusal) if isinstance(refusal, dict) else None, ts_span=span, first_pos=first))
+                refusal=dict(refusal) if isinstance(refusal, dict) else None, ts_span=span, stream_span=ends))
     _UNITS[str(root.resolve())] = (key, triples, answers, units)
     return list(units)
 
@@ -1201,20 +1201,20 @@ def _own_period(record: Mapping[str, Any], units: Mapping[str, LegacyUnit]) -> P
     if record.get("kind") in ("legacy", "gap"):
         unit = units.get(str(record.get("id")))
         if unit is not None and unit.ts_span:
-            return Period(dict(unit.ts_span), unit.first_pos, "rows")
+            return _rows_period(unit.ts_span, unit.stream_span)
         meta = record.get("metadata") if isinstance(record.get("metadata"), Mapping) else {}
         if meta.get("transfer"):  # never a block's: the period its source states, if it states one
             span = meta.get("stated_period") if isinstance(meta.get("stated_period"), Mapping) else {}
             return Period(dict(span) if span.get("start") or span.get("end") else None, -1, "stated")
         raw = covers.get("raw_range") if isinstance(covers.get("raw_range"), Mapping) else {}
-        span, pos = (raw.get("ts_span"), raw.get("pos")) if raw.get("status") == "exact" else (None, None)
-        return _rows_period(span, pos)._replace(source="block")
+        span, pos = raw.get("ts_span") if raw.get("status") == "exact" else None, _exact_range(record)
+        return _rows_period(span, [pos[0], pos[-1] - 1] if pos else pos)._replace(source="block")  # its end is not a row
     return _rows_period(covers.get("ts_span"), covers.get("stream_span"))
 
 
 def _rows_period(span: Any, stream: Any) -> Period:
-    """The period of rows by the time and stream spans their record keeps."""
-    bounds = [at for at in stream if type(at) is int] if isinstance(stream, list) else []
+    """The period of rows by the time and stream spans their record keeps (its first and its last row)."""
+    bounds = [at for at in stream if type(at) is int] if isinstance(stream, (list, tuple)) else []
     return Period(dict(span) if isinstance(span, Mapping) and (span.get("start") or span.get("end")) else None,
                   bounds[0] if bounds else -1, "rows", last=bounds[-1] if bounds else -1)
 
