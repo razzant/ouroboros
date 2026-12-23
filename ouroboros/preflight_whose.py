@@ -349,10 +349,14 @@ def render(record: dict, room: int) -> str:
 
 
 def summary(kept: Optional[dict]) -> str:
-    """The red tests that did not stop an accepted run (``excused``), as one clause; ``""`` when there were none."""
-    said = (("before", "red without this change too"), ("flaky", "seen once and not again when asked alone"))
+    """The red tests that did not stop an accepted run (``excused``), as one clause; ``""`` when there were none. Of a
+    test the change made fail in other words, only its reader can tell whether it added a failure of its own."""
+    kept = kept or {}
+    groups = ((kept.get("before"), "red without this change too"), (kept.get("flaky"), "seen once and not again when asked alone"),
+              ([row["id"] for row in kept.get("reads_otherwise") or ()],
+               "of the first in other words now, so judge whether this change added a failure of its own"))
     return "; ".join(f"{len(ids)} {why}: {', '.join(map(label, ids[:3]))}" + (f" and {len(ids) - 3} more" if len(ids) > 3 else "")
-                     for key, why in said if (ids := (kept or {}).get(key)))
+                     for ids, why in groups if ids)
 
 
 # --- web tests -------------------------------------------------------------------------------------------------------

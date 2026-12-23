@@ -11,7 +11,7 @@ import subprocess
 
 import pytest
 
-from ouroboros import body_candidate, preflight_receipts as receipts, preflight_runner as pr, preflight_whose as whose
+from ouroboros import body_adoption, body_candidate, preflight_receipts as receipts, preflight_runner as pr, preflight_whose as whose
 from ouroboros.preflight_lanes import SHARED_BY_THE_RUN
 from tests._preflight_gate import (  # noqa: F401 -- the gate's shared fixtures
     _ctx, _git, _receipt_files, _tiny_repo, _usable_node, gate_env, receipt_python,
@@ -231,6 +231,11 @@ def test_a_sound_change_on_a_red_computer_is_accepted_and_every_red_is_named(rep
     assert receipts._record_problem(unnamed, document["identity"], ()) == "the accepted red tests are not named"
     (moved,) = document["not_this_change"]["reads_otherwise"]
     assert "b.missing" in moved["now"] and "b.missing" not in moved["without"]
+    # The author after the commit and the person at the adoption hear of it as the seats do, and of nothing without it.
+    caveat, unmoved = "judge whether this change added a failure of its own: " + moved["id"], dict(kept)
+    del unmoved["reads_otherwise"]
+    assert caveat in receipts.reds_note(ctx, tested) and caveat in body_adoption.tests_text({"not_this_change": kept})
+    assert "judge" not in body_adoption.tests_text({"not_this_change": unmoved})
 
     # The same candidate asks no test again, and says the same of itself.
     _none, again = gate()

@@ -496,7 +496,7 @@ def reds_note(ctx: Any, commit: str) -> str:
     if not commit or getattr(proof, "head", None) != commit:
         return ""
     said, selection = summary(accepted_reds(ctx)), getattr(proof, "selection", None)
-    lines = [f"no red test is this change's ({said})."] if said else []
+    lines = [f"no red test is known to be this change's ({said})."] if said else []
     if getattr(selection, "official", False) and selection.tier != "full":
         lines.append(f"{len(selection.files):,} of {selection.available:,} test modules were chosen by what this installation "
                      f"has apart from the official version; {NOT_CHOSEN}.")
