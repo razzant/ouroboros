@@ -7,7 +7,8 @@
 // control opens a card's note as written and all its quotations together inside a stable-viewport write. In Main the
 // open column is one group: a quiet head with the count, range and shared caret folds it, as
 // do Escape and any plain press outside it, and the whole gesture moves every row the reader sees from where it is
-// drawn to its new place.
+// drawn to its new place. Everything that moves here rides the one sheet curve (motion.js), the emerging cards of a
+// fanned stack included (owner question 5, B: no overshoot anywhere).
 import { fmt, tr } from './i18n.js';
 import { formatMsgTime } from './utils.js';
 import { fitText, fullText } from './text_fit.js';
@@ -23,8 +24,6 @@ const EDGES = 2;        // at most two ledges behind the front card
 const MAIN_CHAT = 1;
 const LEDGE_INSET = 12; // one stack level: 12px narrower per side, 8px lower (style.css draws it; the fold animates it)
 const LEDGE_DROP = 8;
-// Everything that moves here rides the one sheet curve, the emerging cards of a fanned stack included (owner question
-// 5, B: no overshoot anywhere).
 export const ARROW = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"'
     + ' stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 8h11"></path>'
     + '<path d="M9.5 4.5 13.5 8l-4 3.5"></path></svg>';
