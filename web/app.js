@@ -799,6 +799,7 @@ async function openProjectPanel(project, { closeDrawer = true, openOnly = false,
     // A registry row opens directly; resolve a reference by id before changing rooms. Only jumps need a return.
     if (!(Number.isSafeInteger(project.chat_id) && project.chat_id > 1)) project = await resolveProjectRoom(project, navigation);
     if (!project) return;
+    state.projectChatIds.add(project.chat_id);  // known from here: a refused send's notice carries no stamp (gateway/ws.py)
     projectReveals.clear();
     // perf2 P4.2: signal chat.js that a panel open is in flight so Main's
     // deferred first hydration yields the CPU to this build/paint.
@@ -1387,9 +1388,8 @@ document.getElementById('nav-projects-add')?.addEventListener('click', async (ev
 });
 
 // Callers that must observe a read taken AFTER their own change (or after a
-// socket open) force one, coalesced behind an in-flight read; the boot prefetch
-// and the periodic poll join whatever page-wide read is in flight. Every read
-// settles within its lifetime, so the boot's socket connect never waits forever.
+// socket open) force one, coalesced behind an in-flight read; the boot read
+// and the periodic poll join whatever page-wide read is in flight.
 async function refreshProjectsNav(force = true, showEvent) {
     const request = await stateSnapshots.gate(force, undefined, showEvent);
     if (request) await readStateSnapshot(stateSnapshots, request);
@@ -1561,8 +1561,7 @@ bindDocumentSelectionDismissal(document, { onPress: () => rooms.forgetShownSelec
 // Every strip (.ui-segment-group) on every page gets the one travelling fill, wherever its markup came from.
 watchSegmentFills(document.body);
 
-// Populate the project-thread isolation set BEFORE opening the socket so the live
-// fan-out never misclassifies an early project frame as main-chat traffic during
-// startup (chat.js::isMyThread relies on state.projectChatIds). Connect even if
-// the prefetch fails, then ws.on('open') keeps it fresh.
-refreshProjectsNav(false).finally(() => ws.connect());
+// The socket waits for no state read. Until a body names the Projects, the server's own stamp (`project_thread`) keeps
+// their rows out of Main (chat_activity.js mainThreadAccepts); the boot read serves a page whose socket cannot open.
+refreshProjectsNav(false);
+ws.connect();

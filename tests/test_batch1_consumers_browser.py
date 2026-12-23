@@ -301,6 +301,8 @@ class _Observer:
                 # read_ahead.js accepts 304 only for the named tag it sent, never for a wildcard.
                 if sent and sent == returned and re.fullmatch(r'W/"[0-9a-f]{64}"', sent):
                     facts["benign"] = "same preferences read received its matching bodyless 304"
+            elif (url.path, status) == ("/api/state", None):
+                facts["benign"] = "the socket's open retired the page's state read in flight and asked again (app.js)"
         self._add("requestfailed", f"{req.method} {req.url} {req.failure}", **facts)
 
     def _response(self, resp):

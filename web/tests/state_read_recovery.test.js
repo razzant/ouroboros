@@ -249,7 +249,7 @@ test('all joined open waiters settle without wire facts when the read is retired
 // ---------------------------------------------------------------- the page's real readers
 
 const APP_SOURCE = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
-const BOOT = 'refreshProjectsNav(false).finally(() => ws.connect());';
+const BOOT = 'refreshProjectsNav(false);\nws.connect();';
 // The page's own state poll while a room is on screen (app.js owns it; no room keeps a timer).
 const POLL = APP_SOURCE.match(/\nsetInterval\(function pollShownRoomState\(\) \{[^\n]*\}, 3000\);\n/g);
 
@@ -982,20 +982,18 @@ for (const [name, chatId, expected] of [
 }
 
 for (const hang of ['fetch', 'body']) {
-    test(`boot: when Main's first read's ${hang} never answers the socket still opens, and a stamped Project frame stays out of Main`, async (t) => {
+    test(`boot: the socket opens while Main's first read's ${hang} has not answered, and a stamped Project frame stays out of Main`, async (t) => {
         const advance = clock(t);
         const tr = transport([{ hang }, { body: FRESH }], chatHistory);
         const main = mountRoom(t, tr);
-        assert.equal(APP_SOURCE.split(BOOT).length, 2, 'app.js boots with exactly this statement');
+        assert.equal(APP_SOURCE.split(BOOT).length, 2, 'app.js boots with exactly these statements');
         assert.equal(POLL?.length, 1, 'app.js polls the state with exactly this statement');
         const refreshProjectsNav = appRefreshProjectsNav(main.stateSnapshots);
         new Function('refreshProjectsNav', 'ws', BOOT)(refreshProjectsNav, main.socket);
+        assert.equal(main.socket.connects, 1, 'the socket waits for no state read');
         new Function('refreshProjectsNav', 'state', 'document', POLL[0])(refreshProjectsNav, main.state, globalThis.document);
         await advance(LIFETIME - 1000);
-        assert.deepEqual([tr.calls.length, main.socket.connects], [1, 0], 'the prefetch joined Main\'s read and waits on it');
-        await advance(1000);
-        assert.equal(main.socket.connects, 1, 'the expired read settles the prefetch: the socket opens as after a failed one');
-        assert.equal(main.unavailable.length, 1);
+        assert.equal(tr.calls.length, 1, 'the boot read and the polls joined Main\'s read');
         assert.equal(main.state.projectChatIds.size, 0, 'nothing has taught the page its Projects yet');
         main.socket.emit('chat', { chat_id: 77, project_thread: true, role: 'assistant', system_type: 'proactive_message',
             content: 'Project-only words', markdown: false, ts: '2026-10-29T00:00:00Z' });
@@ -1003,6 +1001,8 @@ for (const hang of ['fetch', 'body']) {
             content: 'Main words', markdown: false, ts: '2026-10-29T00:00:01Z' });
         assert.match(assistantText(), /Main words/);
         assert.doesNotMatch(assistantText(), /Project-only words/, 'the server stamp keeps an unlearned Project\'s frame out of Main');
+        await advance(1000);
+        assert.equal(main.unavailable.length, 1, 'the expired read is a failed read');
         await advance(3000);
         assert.equal(main.stateSnapshots.latest()?.marker, 'fresh', 'the page\'s poll then reads and applies a newer state');
     });
