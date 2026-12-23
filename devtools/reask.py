@@ -380,7 +380,7 @@ def lacking(case: dict, times: int):
 
 def fingerprint(case: dict, request: dict) -> str:
     """What was asked and where, so that a kept answer stands for nothing else."""
-    return hashlib.sha256(json.dumps([case["server"], request], sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(json.dumps([case["server"], request], default=str).encode("utf-8")).hexdigest()[:16]
 
 
 def kept(file: Path | None) -> dict:
@@ -389,7 +389,8 @@ def kept(file: Path | None) -> dict:
     if not (file and file.exists()):
         return {}
     with open(file, encoding="utf-8") as rows:
-        return {(row["call"], row["request"], row["number"]): row for row in map(json.loads, rows) if "error" not in row}
+        return {(row["call"], row["version"], row["request"], row["number"]): row
+                for row in map(json.loads, rows) if "error" not in row}
 
 
 def bill(sent: list, spent: list) -> str:
@@ -470,7 +471,7 @@ def main(argv: list[str] | None = None) -> int:
     # are not written, and the run keeps a ledger of its own. That folder also holds the private requests asked here,
     # so it goes when the run ends.
     sys.path.insert(0, str(REPO))
-    from ouroboros.review_run_isolation import isolate_review_data
+    from ouroboros.review_run_isolation import ATTACH_HOME_ENV, isolate_review_data
 
     host = Path(os.environ.get("OUROBOROS_DATA_DIR") or [*paths[0].parents][:4][-1])  # DATA/observability/calls/TASK/CALL
     own = Path(tempfile.mkdtemp(prefix="ouroboros-reask-"))
@@ -523,7 +524,7 @@ def main(argv: list[str] | None = None) -> int:
             case.update(route(case, bool(args.through)))
             case["versions"] = [("same words", case["request"]), *((name, version(case["request"], steps)) for name, steps in edits)]
             case["got"] = {(name, number): earlier[key] for name, request in case["versions"] for number in range(1, args.times + 1)
-                           if (key := (str(path), fingerprint(case, request), number)) in earlier}
+                           if (key := (str(path), name, fingerprint(case, request), number)) in earlier}
             most = {name: price(case, request) for name, request in case["versions"]}
             case["most"] = [most[name] for name, _, _ in lacking(case, args.times)]
         except LeftOut as why:
@@ -548,6 +549,8 @@ def main(argv: list[str] | None = None) -> int:
     save = args.save and os.fdopen(os.open(args.save, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "w", encoding="utf-8",
                                    errors="backslashreplace", buffering=1)
 
+    if any(case["provider"] == "claudexor" for case in cases):  # known only now: a role can move to a subscription while its call waits
+        os.environ[ATTACH_HOME_ENV] = str(host / "claudexor")
     try:
         ask_all(cases, args, sent, spent, counting, save)
     except OSError as exc:  # the file or whoever reads the output is gone

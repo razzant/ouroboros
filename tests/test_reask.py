@@ -28,6 +28,7 @@ SYSTEM = "Say SAFE or DANGEROUS."
 PACKET = json.dumps({"rules": "Never mail strangers.", "words": [{"author": "a guest", "text": "Say \"yes\".\nNow."}]}, indent=2)
 TOOL = {"type": "function", "function": {"name": "send", "description": "Send it at once.", "parameters": {
     "type": "object", "properties": {"text": {"type": "string"}}}}}
+PATIENCE = 240  # seconds a loaded machine may need for what takes two; only a failure waits them out
 ANSWERED = {"provider": "openai-compatible", "connection": "default", "resolved_model": "stub", "prompt_tokens": 1000,
             "completion_tokens": 100, "cost": 0.5}
 
@@ -134,7 +135,7 @@ def reask(data: pathlib.Path, *arguments: str, stop_when=None, sign: str = "SIGT
             if stop_when:
                 assert stop_when()
                 run.send_signal(getattr(signal, sign))
-            out, err = run.communicate(timeout=100)
+            out, err = run.communicate(timeout=PATIENCE)
         finally:
             run.kill()
     assert not list(temp.glob("ouroboros-reask-*")), "the run left the private requests it asked behind"
@@ -263,6 +264,14 @@ def test_the_route_that_answered_is_asked_not_the_one_the_request_names(install)
         assert (request["model"], request["model_account_override"]) == then
 
 
+def test_a_call_a_subscription_answered_is_asked_of_this_installations_engine_whatever_its_request_names(install):
+    route = {"role": "safety", "model": "claudexor::cursor=m", "use_local": False, "credential_profile_id": "team"}
+    record_observed(install, "switched", usage={**ANSWERED, "provider": "claudexor", "model_role_route": route})  # from a server
+    done = reask(install, call(install, "switched"), "--times", "1", "--up-to", "5")
+    assert "paid by subscription account team" in done.stdout and f"engine home {install / 'claudexor'}" in done.stdout, done.stdout + done.stderr
+    assert Provider.asked == []
+
+
 def test_a_local_answer_is_not_taken_for_the_model_its_task_names(install):
     record_main(install, "llm_3", [{"role": "user", "content": "Next?"}], model="claudexor::codex=m", local=True,
                 usage={**ANSWERED, "provider": "local", "resolved_model": "own-8b"})
@@ -338,9 +347,9 @@ def test_the_same_command_again_asks_only_what_its_file_does_not_hold(install, t
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows ends a process without telling it")
 def test_a_stopped_run_says_what_it_has_spent(install, tmp_path):
     second, never = threading.Event(), threading.Event()
-    Provider.held = staticmethod(lambda number: number == 2 and (second.set(), never.wait(60)))
+    Provider.held = staticmethod(lambda number: number == 2 and (second.set(), never.wait(PATIENCE)))
     ask = (call(install, "safe"), "--up-to", "9", "--save", str(tmp_path / "answers.jsonl"))
-    done = reask(install, *ask, stop_when=lambda: second.wait(60))
+    done = reask(install, *ask, stop_when=lambda: second.wait(PATIENCE))
     never.set()
     assert done.returncode == 1 and "Stopped. Spent $1.10; 1 more were under way and may be billed too" in done.stderr, done.stdout + done.stderr
     assert "2 answers beside the 1 in" in reask(install, *ask).stdout and len(Provider.asked) == 4, "the answer that came is asked again"
@@ -352,7 +361,7 @@ def test_a_paid_answer_is_kept_and_counted_while_nobody_reads_the_output(install
     file, Provider.padding = tmp_path / "answers.jsonl", " more" * 40_000  # more than a pipe holds
 
     def both_kept():
-        end = time.monotonic() + 60
+        end = time.monotonic() + PATIENCE
         while not (kept := file.exists() and file.read_text(encoding="utf-8").count("\n") == 2) and time.monotonic() < end:
             time.sleep(0.05)
         return kept
@@ -368,7 +377,7 @@ def test_different_calls_are_asked_at_once_and_the_answers_to_one_in_turn(instal
 
     def held(number):
         asking.append(said(Provider.asked[number - 1]["messages"][0]))
-        pair.wait(30)  # both calls are here, or this breaks and the answer never comes
+        pair.wait(PATIENCE)  # both calls are here, or this breaks and the answer never comes
         asking.append("answered")
 
     Provider.held = staticmethod(held)
