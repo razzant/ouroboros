@@ -47,7 +47,6 @@ from ouroboros.tools.review_helpers import (
     build_scope_section,
     review_drive_root,  # noqa: F401 -- facade import surface; leaves read it through the call-time handle
     build_rebuttal_section,
-    CRITICAL_FINDING_CALIBRATION,  # noqa: F401 -- facade import surface (devtools/measure_review_pack.py reads the packet parts here)
     anti_pattern_lock_guard,  # noqa: F401 -- facade import surface (same)
     review_preamble,  # noqa: F401 -- facade import surface (same)
     build_review_history_section as _build_review_history_section,  # noqa: F401 -- retained test/facade patch seam

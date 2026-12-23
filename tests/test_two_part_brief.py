@@ -314,93 +314,37 @@ def _fixture_js(lines: int, word: str = "fixture") -> bytes:
 # fits through 268, with 269 still carrying the nine principles. The 570/571 and 274/275 edges stay put
 # on the 7.14.5-alpha.0, 7.14.5 and 7.14.6-alpha.0 titles.
 
+# Re-measured 23 Dec 2026 on e88174cb50: one severity rule in place of the severity lists and surface whitelists, and
+# no second threshold ahead of the checklist, take about 11,000 characters out of every body packet. The whole design
+# section now holds through about 395 added test lines (was 268), the last reviewed size is about 697 (was 570) and the
+# whole source holds through about 403 touched lines (was 274). The rows stand some 40 lines clear of those edges on
+# either side, so a few words more or less in a book need no re-measure and a growth of about 3,400 characters fails.
+# Rows 440, 560 and 655 stand inside their bands (measured at 420, 564-572 and 620); those bands' far edges are not measured.
+
 # (comment-touched file lines, added test file lines or 0, window, the delivery held)
 MEASURED_DELIVERY = [
     (900, 0, 131_072, "full"),
     (150, 220, 100_000, "diff"),
-    (150, 253, 100_000, "diff"),     # holds all the inline share selected (that target: 305, then refused;
-                                     # ca7009c149c1: 280; d94d2b0788: 281; 1e8e05a7d8: 277; 998836bfc2: 276;
-                                     # 87c17e8df8: 274; 121f4a75bf before row 26's paragraph: 272; 9cb38a83a7: 264;
-                                     # a7eaf8d6a1: 238; af0af6411f: 263; storage step 2: 262; a3f1f86e0f: 255)
-    (150, 254, 100_000, "diff"),     # whole design section still fits
-    # 7324fe6fa0 shortened the inlined chapter 10 on current facts: one more fixture line fits at each edge.
-    (150, 255, 100_000, "diff"),
-    (150, 256, 100_000, "diff"),
-    (150, 257, 100_000, "diff"),     # the previous principles-only case now holds the whole section
-    # On 2102adad9f, swapping just the shorter chapter 05 (−545 characters) gives the same 262/263 edge as #5131.
-    # On 433b900226 with chapter 10 enlarged (#5364), the shorter chapter 05 moves the whole section
-    # from 255 to 261 and the last whole source from 261 to 268. The last diff still omits 05 at 564.
-    # The edge moves with the inlined text (the 06-1 preamble lost 3 characters; the docs/ARCHITECTURE.md title
-    # loses "-alpha.0", 8 more, at the release cut). Before row 26's paragraph, 272, 273 (whole) and 274 (principles)
-    # were measured on both titles, as were 582/583, 279/280 and the history windows below; the re-measures of
-    # 8 and 9 Dec 2026 are on the development title only.
-    (150, 261, 100_000, "diff"),
-    (150, 262, 100_000, "diff"),     # the former principles-only case now holds the whole section
-    (150, 263, 100_000, "diff"),
-    (150, 264, 100_000, "diff"),
-    (150, 266, 100_000, "diff"),
-    (150, 267, 100_000, "diff"),
-    (150, 268, 100_000, "diff"),     # the last size with the whole design section
-    (150, 269, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused
-    (150, 400, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
-    (150, 564, 100_000, "diff"),     # the former edge: every reviewer's rules, the whole diff,
-                                     # and the line naming the protocol as left out (its price moved this from 586
-                                     # to 583; the target's shorter DESIGN.md and chapters gave one line back; 584 at
-                                     # ca7009c149c1; 587 at e915c1724d; 588 at d94d2b0788; 584 at 1e8e05a7d8; 582 at
-                                     # 121f4a75bf before row 26's paragraph; 574 at 9cb38a83a7; 548 at a7eaf8d6a1;
-                                     # 573 at af0af6411f; 572 on storage step 2)
-    (150, 565, 100_000, "diff"),
-    (150, 566, 100_000, "diff"),
-    (150, 568, 100_000, "diff"),
-    (150, 569, 100_000, "diff"),
-    (150, 570, 100_000, "diff"),     # the last reviewed size: rules and diff; the protocol is named as left out
-    (150, 571, 100_000, "refused"),  # one line more: even the irreducible packet does not fit
-    (150, 572, 100_000, "refused"),
-    (261, 0, 100_000, "full"),
-    (262, 0, 100_000, "full"),
-    (268, 0, 100_000, "full"),       # former whole-source edge (that target: 311; ca7009c149c1: 286;
-                                     # e915c1724d: 287; d94d2b0788: 288; 1e8e05a7d8: 284; 998836bfc2: 282;
-                                     # 87c17e8df8: 280; 121f4a75bf before row 26's paragraph: 279; 9cb38a83a7: 272;
-                                     # a7eaf8d6a1: 245; af0af6411f: 270; storage step 2: 269; a3f1f86e0f: 262;
-                                     # 263 gave the diff on that tree)
-    (269, 0, 100_000, "full"),
-    (270, 0, 100_000, "full"),
-    (272, 0, 100_000, "full"),
-    (273, 0, 100_000, "full"),
-    (274, 0, 100_000, "full"),       # the last measured size with the whole source
-    (275, 0, 100_000, "diff"),       # one line more: the staged diff still fits
-    (312, 0, 100_000, "diff"),
+    (150, 355, 100_000, "diff"),     # the whole design section
+    (150, 440, 100_000, "diff"),     # the design bible gave way to its principles, nothing is refused
+    (150, 560, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
+    (150, 655, 100_000, "diff"),     # every reviewer's rules, the whole diff, and the line naming the protocol as left out
+    (150, 740, 100_000, "refused"),  # even the irreducible packet does not fit
+    (360, 0, 100_000, "full"),       # the whole source
+    (445, 0, 100_000, "diff"),       # the staged diff still fits
     (900, 0, 256_000, "full"),       # roomy control
 ]
 _RULES = ["docs/CHECKLISTS.md#Shared Contract Ownership", "docs/architecture/10-key-invariants.md"]
 _PROTOCOL = "docs/development/05-review-and-commit-protocol.md"
 # The governance units (``## <address>`` in the packet, in its order) at the sizes where the selection gives way.
 SELECTED = {
-    (150, 253): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 254): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 255): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 256): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 257): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 261): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 262): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 263): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 264): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 266): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 267): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 268): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 269): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
-    (150, 400): [*_RULES, _PROTOCOL],
-    (150, 564): _RULES,
-    (150, 565): _RULES,
-    (150, 566): _RULES,
-    (150, 568): _RULES,
-    (150, 569): _RULES,
-    (150, 570): _RULES,
+    (150, 355): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 440): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
+    (150, 560): [*_RULES, _PROTOCOL],
+    (150, 655): _RULES,
 }
 # What a packet's seat is told of a matched unit it was not given (``governance_context.PACKET_LEFT_OUT``).
-LEFT_OUT = {(150, 253): None, (150, 400): None, (150, 564): _PROTOCOL, (150, 565): _PROTOCOL,
-            (150, 566): _PROTOCOL, (150, 568): _PROTOCOL, (150, 569): _PROTOCOL, (150, 570): _PROTOCOL,
-            (900, 0): None}
+LEFT_OUT = {(150, 355): None, (150, 560): None, (150, 655): _PROTOCOL, (900, 0): None}
 
 
 def _unit_holds_its_source(root: pathlib.Path, text: str, address: str) -> bool:
@@ -467,7 +411,7 @@ def test_a_tool_less_packet_delivers_at_least_its_measured_delivery(tmp_path, mo
             assert delivered == "refused" and "REVIEW_BLOCKED" in str(refusal), where
             continue
         # The irreducible control is refused, not merely "no better than refused": a rendering that delivers it has
-        # either passed the seat's bound or moved the boundary, and a moved boundary is re-measured one line past it.
+        # either passed the seat's bound or moved the boundary, and a moved boundary is re-measured clear of it.
         assert delivered != "refused", where
         omitted = "Full post-change snapshots were omitted" in text
         got = "diff" if omitted else "full"
@@ -702,11 +646,11 @@ HISTORY = [
     ({"docs/DESIGN.md": (1, 1, 317_362), "tests/test_phone_keyboard_recovery_browser.py": (5, 5, 81_942),
       "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 102_600, "diff",
      (UI_CONTRACTS, DIRECTORY_ROWS)),
-    # the same change at 100,000, where no rendering holds all the share selected: its units return in its order, each
+    # the same change at 94,600, where no rendering holds all the share selected: its units return in its order, each
     # against the packet's measured size, so the directory's rows (108 tokens) ride; a sum of standalone prices had
     # left them out. The contracts (1,538, never the share's own here) do not fit beside them and are named as left out.
     ({"docs/DESIGN.md": (1, 1, 317_362), "tests/test_phone_keyboard_recovery_browser.py": (5, 5, 81_942),
-      "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 100_000, "diff",
+      "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 94_600, "diff",
      (DIRECTORY_ROWS,)),
     (CI_CHANGE, 340_892, "diff", (CI_TOPOLOGY,)),
     (CI_CHANGE, 344_811, "diff", (CI_TOPOLOGY,)),
@@ -826,7 +770,7 @@ def test_replayed_history_keeps_the_target_sections_and_directory_rows(tmp_path,
         trust = [row for row in _delivered_unit(text, CI_TOPOLOGY).splitlines()
                  if row.startswith(("| Context PRs", "| Read-only checks", "| Trusted skill matrix"))]
         assert len(trust) == 3, trust
-    if window == 100_000:
+    if window == 94_600:
         from ouroboros.tools.governance_context import PACKET_LEFT_OUT
 
         [told] = [line for line in text.splitlines() if line.startswith(PACKET_LEFT_OUT)]

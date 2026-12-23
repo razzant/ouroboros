@@ -3,7 +3,7 @@
 A seat that RETRIEVES (a pool seat, a delegated session, a native inspection
 episode) reads the repository with its own tools, so the commit gate asks it
 BOTH questions in one brief: ``## Part 1 — The change`` (the same preamble,
-calibration, anti-pattern guard, checklist, governance tiers, intent, history
+anti-pattern guard, checklist, governance tiers, intent, history
 and staged change every packet seat is given) and ``## Part 2 — Coupling
 questions`` (the whole-repository reviewer's role frame, the coupling
 questions, the required-source manifest the seat is OWED, the repository index
@@ -688,7 +688,7 @@ def _retrieving_brief(
     """The two-part brief for ONE retrieving seat, plus the manifest of what it
     delivered.
 
-    Same role, checklist, output contract, calibration and intent context for
+    Same role, checklist, output contract and intent context for
     both retrieving transports; the transport decides only the reachable address
     of a paged source. The returned manifest is the pre-run disclosure record:
     which governance documents were inlined and which were left as navigation,

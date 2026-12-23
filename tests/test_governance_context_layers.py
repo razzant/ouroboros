@@ -24,7 +24,6 @@ from ouroboros.tools.governance_context import (
     governance_context,
 )
 from ouroboros.tools.review_helpers import (
-    CRITICAL_FINDING_CALIBRATION,
     REVIEW_PREAMBLE,
     REVIEW_PREAMBLE_CORE,
     anti_pattern_lock_guard,
@@ -113,7 +112,6 @@ def _packet_prompt(governance_root, *, layer: str, subject_root=None, explicit: 
         [ReviewSlot(slot_id="triad_slot_1", model="openai/packet")], **layer_kwargs)
     stable = review._REVIEW_PROMPT_TEMPLATE_STABLE.format(
         preamble=REVIEW_PREAMBLE_CORE if layer == "core" else REVIEW_PREAMBLE,
-        critical_calibration=CRITICAL_FINDING_CALIBRATION,
         json_contract=REVIEW_JSON_ARRAY_CONTRACT,
         anti_pattern_lock_guard=anti_pattern_lock_guard(layer),
         checklist_section=checklist,
