@@ -4259,7 +4259,7 @@ def test_a_rows_outcome_says_its_warnings_and_the_door_marks_who_needs_attention
         page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         room["emit"]([*_note_end(0, "22:10"), *_note_end(1, "22:11", delegated_runs_unreconciled=["run-x"]),
-                      *_note_end(2, "22:12", outcome_axes={"review": {"status": "fail"}})])  # a rejected result: Failed
+                      *_note_end(2, "22:12", axes={"review": {"status": "fail"}})])  # a rejected result: Failed
         page.wait_for_function("() => ['w-a', 'w-b', 'w-c'].every((id) => document.querySelector("
                                "`.chat-live-card[data-task-id=\"${id}\"]`)?.dataset.finished === '1')")
         _settle(page)
