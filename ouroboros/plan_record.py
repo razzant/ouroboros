@@ -198,7 +198,7 @@ _REPLY_KEYS = ("prose", "objections", "withdrawn")
 _LONE_SURROGATE = re.compile(r"[\ud800-\udfff]")
 _REPLY_START = re.compile(r'\{\s*"(?:prose|objections|withdrawn)"\s*:')
 _OBJECTIONS = re.compile(r'"objections"\s*:')
-_AFTER_REPLY = "` \r\n\t"  # what may follow the reply object: its fence and blanks
+_FENCE_AND_BLANKS = "` \r\n\t"  # what may follow the reply object
 
 
 def _reply_object(text: str) -> Optional[Dict[str, Any]]:
@@ -215,7 +215,7 @@ def _reply_object(text: str) -> Optional[Dict[str, Any]]:
         except (ValueError, RecursionError):
             value, end, broken = None, start, broken or bool(_REPLY_START.match(raw, start))
         if (isinstance(value, dict) and any(key in value for key in _REPLY_KEYS)
-                and not (broken and raw[end:].strip(_AFTER_REPLY))):
+                and not (broken and raw[end:].strip(_FENCE_AND_BLANKS))):
             return value
         start = raw.find("{", start + 1)
     return None
@@ -251,7 +251,7 @@ def _damaged_reply(text: str, error: str) -> tuple[Optional[Dict[str, Any]], str
             value, end = json.JSONDecoder(strict=False).raw_decode(rest)
         except (ValueError, RecursionError):
             continue
-        if isinstance(value["objections"], (list, type(None))) and not rest[end:].strip(_AFTER_REPLY):
+        if isinstance(value["objections"], (list, type(None))) and not rest[end:].strip(_FENCE_AND_BLANKS):
             listed, lost = value["objections"], ["withdrawn"]
             break
     reply, _ = _read_reply({"prose": raw, "objections": listed})
