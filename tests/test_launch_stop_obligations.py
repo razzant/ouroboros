@@ -695,11 +695,12 @@ def _at_the_settling(monkeypatch, meanwhile):
                         lambda *args: (seen.append(args), meanwhile() if len(seen) == 1 else None, real(*args))[-1])
 
 
-def test_a_child_appended_between_the_two_reads_without_the_lock_is_seen(tmp_path, monkeypatch):
+@pytest.mark.parametrize("lands", ["ledger row", "pending copy after the first read of the set"])
+def test_a_child_written_down_between_the_reads_without_the_lock_is_seen(tmp_path, monkeypatch, lands):
     """Another stop of the runner writes its late child to the ledger, then to the ownership copy. This pass has
-    nothing to write, so it reads both without the lock, and that ledger row lands between its two reads: the child
-    still lives, and the update may not go on over it."""
-    from ouroboros import process_census, process_custody
+    nothing to write, so it reads both without the lock, and that ledger row lands between its two reads, or, where
+    that stop met a held lock, only a pending copy does: the child still lives, and the update may not go on over it."""
+    from ouroboros import owned_shutdown, process_census, process_custody
 
     rows = {_PID: process_census._Row(_PID, 2, _PID, _OLD_BIRTH, 123.0, "alive", {_MARK_A}),
             _CHILD: process_census._Row(_CHILD, 1, _CHILD, _OLD_BIRTH, 123.0, "alive", set())}  # nothing traces it
@@ -714,8 +715,11 @@ def test_a_child_appended_between_the_two_reads_without_the_lock_is_seen(tmp_pat
         def read(*args, **kwargs):
             reads.append(name)
             if len(reads) == 2:
-                process_custody.append_jsonl(process_custody.ledger_path(tmp_path), {
-                    **row, "known_members": [{"pid": _CHILD, "birth": _OLD_BIRTH}]})
+                owing = {**row, "known_members": [{"pid": _CHILD, "birth": _OLD_BIRTH}]}
+                if lands == "ledger row":
+                    process_custody.append_jsonl(process_custody.ledger_path(tmp_path), owing)
+                else:
+                    assert owned_shutdown.record_ledgered_process(tmp_path, owing, contended=True)
             return real(*args, **kwargs)
 
         monkeypatch.setattr(process_custody, name, read)

@@ -355,6 +355,28 @@ def test_work_stays_held_while_this_attempts_pool_is_not_proven_ended(tmp_path, 
     assert "saved" in system.workers.RUNNING and not system.workers.PENDING and not system.launches
 
 
+def test_a_second_press_returns_no_work_beside_a_worker_the_first_could_not_end(tmp_path, monkeypatch):
+    """The first refused stop drops a worker that outlived its kill from the pool, with its task's next attempt already
+    queued. The empty pool the second press finds proves nothing about that worker, so nothing starts beside it."""
+    from supervisor import worker_pool_lifecycle
+
+    system = _system(tmp_path, monkeypatch)
+    stuck = _Process(799999)
+    system.workers.WORKERS[99] = system.workers.Worker(99, stuck, stdqueue.Queue())
+    for module in (system.workers, worker_pool_lifecycle):
+        monkeypatch.setattr(module, "kill_worker_tree", lambda pid, **_kw: None)
+    _a_service_survives(monkeypatch)
+    press = _open_door(system, monkeypatch, "smart")
+    assert press()[1]["blockers"] == ["worker:799999"]
+    assert not system.workers.WORKERS and system.queue.enqueue_task(_queued("next", root_task_id="next"))
+
+    body = press()[1]
+    assert (body["blockers"], body["restart_required"]) == ([_ALIVE], True)
+    system.workers.assign_tasks()
+    assert system.workers.repo_writer_gate_held() and stuck.is_alive()
+    assert not system.workers.WORKERS and not system.processes and not system.launches
+
+
 def test_unknown_old_process_is_not_recovered_by_the_retention_marker(tmp_path, monkeypatch):
     from supervisor import worker_pool_lifecycle
 

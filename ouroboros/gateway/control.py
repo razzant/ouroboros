@@ -770,17 +770,18 @@ def _stop_repo_writers(reason: str) -> list[str]:
 def _refused_stop(reason: str) -> JSONResponse | None:
     """Stop the writers for one door (Update, Replace, Restore, ``vcs_rollback``): ``None``, or its refusal with the
     work already given back. A service that did not end forbids the change of files, not the tasks, so the return asks
-    only that every worker of THIS attempt's pool ended. A survivor, an unsaved queue, a failed capture and an
-    earlier attempt's batch prove no such thing: the gate stays closed over the work."""
+    only that every worker of THIS attempt's pool ended. A survivor, an unsaved queue, a failed capture, an earlier
+    attempt's batch and the empty pool an earlier refused stop left prove no such thing: the gate stays closed."""
     from supervisor import restart_retention as returns
+    from supervisor.workers import repo_writer_gate_held
 
-    earlier = returns._update_returns
+    earlier, held = returns._update_returns, repo_writer_gate_held()
     blockers = _quiesce_repo_writers(reason)
     if not blockers:
         return None
     log.warning("The repository writers did not all stop (%s): %s", reason, "; ".join(blockers))
     batch = returns._update_returns
-    ended = batch is not earlier and batch["quiesced"]
+    ended = not held and batch is not earlier and batch["quiesced"]
     update_progress.refuse("update_writer_fence_blocked", blockers)  # the returned work may read it at once
     return _fence_failure(blockers, returned=_respawn_workers_after_failed_update() if ended else None)
 

@@ -1139,7 +1139,8 @@ def _reconcile_owed(drive_root: Any, entry: Dict[str, Any], known: List[Dict[str
         return readable, stored, copies, latest, owed, same
 
     readable, stored, copies, latest, owed, same = meet(strict=True, locked=True)  # as if it held the lock
-    if readable and stored is not None and copies is not None and same:
+    # The set again, unchanged: a stop without the lock leaves its child only there, also between the two reads.
+    if readable and stored is not None and copies is not None and same and _owned_copies(drive_root, [entry]) == copies:
         return stored, True
     path = ledger_path(drive_root)
     lock_path = jsonl_append_lock_path(path)
