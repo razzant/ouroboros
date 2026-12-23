@@ -415,7 +415,7 @@ curl -sG http://127.0.0.1:8765/api/recall --data-urlencode 'row=row:1@…#…'  
 
 The server checks the connection itself: a numeric loopback peer and no `Forwarded`, `X-Forwarded-*` or `X-Real-IP` header. A relay on this computer that adds none looks like a local program, here as on every other route ([docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)). In Docker with ordinary port publishing, run the command inside the container. A tool whose own sandbox blocks network access (Codex in its default workspace-write mode) cannot reach it until that sandbox allows loopback connections. A search across rooms uses the word index when available. Broad searches can take several seconds. A very common word or an unusable index, including one still building, can require a full scan lasting a minute or more. Give `room_id` to search one room. Shapes: [docs/CLIENT_CONTRACT.md](docs/CLIENT_CONTRACT.md).
 
-To change Ouroboros itself, follow [CONTRIBUTING.md](CONTRIBUTING.md): read [docs/CHECKLISTS.md](docs/CHECKLISTS.md) in full, and map [BIBLE.md](BIBLE.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md), and [docs/DESIGN.md](docs/DESIGN.md) by their headings, reading every section relevant to your change in full before editing.
+To change Ouroboros itself, follow [CONTRIBUTING.md](CONTRIBUTING.md): read in full the [docs/CHECKLISTS.md](docs/CHECKLISTS.md) sections it names, and map [BIBLE.md](BIBLE.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md), and [docs/DESIGN.md](docs/DESIGN.md) by their headings, reading every section relevant to your change in full before editing.
 
 #### Configuration
 

@@ -20,9 +20,11 @@ this flow.
 ## 1. Read the Project Before Editing
 
 For a substantive change, ground yourself in the project documents before
-designing or editing. Read [`docs/CHECKLISTS.md`](docs/CHECKLISTS.md) — the
-review checklist single source of truth — **in full**: your change will be
-judged against it. For the other four, build a navigation map from their
+designing or editing. In [`docs/CHECKLISTS.md`](docs/CHECKLISTS.md) read **in
+full** the sections your change will be judged by, `Change Review Checklist`,
+`Ouroboros Body Layer`, `Shared Contract Ownership` and `Coupling questions`,
+and the author's own `Pre-Commit Self-Check`; a change to a skill adds
+`Skill Review Checklist`. For the other four, build a navigation map from their
 headings first, then read every section relevant to your change **in full**
 (skimming a relevant section does not count):
 
@@ -42,9 +44,10 @@ feature usually belongs in a skill: read DEVELOPMENT "Capability placement";
 a pull request that opens a seam ships its first consumer. A useful
 first instruction for a coding agent is:
 
-> Read CONTRIBUTING.md and docs/CHECKLISTS.md in full. Map BIBLE.md,
-> docs/ARCHITECTURE.md, docs/DEVELOPMENT.md, and docs/DESIGN.md by their
-> headings and read every section relevant to the requested change in full.
+> Read in full CONTRIBUTING.md and the docs/CHECKLISTS.md sections that
+> CONTRIBUTING.md section 1 names. Map BIBLE.md, docs/ARCHITECTURE.md,
+> docs/DEVELOPMENT.md, and docs/DESIGN.md by their headings and read every
+> section relevant to the requested change in full.
 > Follow their current architecture and keep the requested change focused.
 
 These documents may themselves be improved, but constitutional changes must
@@ -191,9 +194,10 @@ instruction:
 ```text
 Review the final pull request diff from <base SHA> to <head SHA>. Do not edit.
 
-Read CONTRIBUTING.md and docs/CHECKLISTS.md in full. Map BIBLE.md,
-docs/ARCHITECTURE.md, docs/DEVELOPMENT.md, and docs/DESIGN.md by their
-headings and read every section relevant to this change in full.
+Read in full CONTRIBUTING.md and the docs/CHECKLISTS.md sections that
+CONTRIBUTING.md section 1 names. Map BIBLE.md, docs/ARCHITECTURE.md,
+docs/DEVELOPMENT.md, and docs/DESIGN.md by their headings and read every
+section relevant to this change in full.
 Inspect the complete diff, touched files, relevant callers, tests, and docs.
 
 Cover the Coupling questions from docs/CHECKLISTS.md exactly:
@@ -365,8 +369,8 @@ commit, push, merge, release, or publication.
 
 - [ ] The PR targets `ouroboros` and is current with its recorded base.
 - [ ] The PR has one coherent purpose and explicit non-goals.
-- [ ] `docs/CHECKLISTS.md` was read in full and every relevant section of the
-      other project documents was read in full.
+- [ ] The `docs/CHECKLISTS.md` sections named in section 1 and every relevant
+      section of the other project documents were read in full.
 - [ ] Relevant tests and UI evidence are recorded honestly.
 - [ ] No release-version carrier was changed.
 - [ ] No secret, runtime state, generated run, or build artifact is in the diff.
