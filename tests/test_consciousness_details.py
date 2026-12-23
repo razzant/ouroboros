@@ -251,13 +251,19 @@ def _epoch(text: str) -> float:
 ])
 def test_the_clock_names_the_zone_of_that_instant(monkeypatch, instant, zone, expected):
     monkeypatch.setattr(view, "_DISPLAY_ZONE", ZoneInfo(zone))
+    monkeypatch.setattr(view, "time", SimpleNamespace(time=lambda: _epoch(instant)))
     assert view.clock_at(_epoch(instant)) == remote_engines._clock(_epoch(instant)) == expected
     # the same instant through the status formatter carries it once
     assert expected in view._clock_of(instant)
+    # A wake can be days away (#5918): an hour of another day names that day.
+    monkeypatch.setattr(view, "time", SimpleNamespace(time=lambda: _epoch(instant) - 3 * 86400))
+    day = "Jul 15" if "-07-" in instant else "Jan 15"
+    assert view.clock_at(_epoch(instant)) == remote_engines._clock(_epoch(instant)) == f"{day} {expected}"
 
 
 def test_the_start_sentence_carries_the_zoned_clock(monkeypatch):
     monkeypatch.setattr(view, "_DISPLAY_ZONE", ZoneInfo("Europe/Berlin"))
+    monkeypatch.setattr(view, "time", SimpleNamespace(time=lambda: _epoch("2026-07-15T05:30:00+00:00")))
     at = view.clock_at(_epoch("2026-07-15T06:30:00+00:00"))
     said = view.on_sentence(at, [], "act")
     assert "next wake at 08:30 (UTC+02:00)." in said
