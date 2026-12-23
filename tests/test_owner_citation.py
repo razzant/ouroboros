@@ -162,6 +162,7 @@ def test_what_he_wrote_in_that_chat_afterwards_is_shown_as_it_came_and_never_set
         (stop, "Stop, wait for me.", None), (again, "Go on then.", "Stop, wait for me."), (preview, "Do not touch stand four: <link>", None),
         (reply, "And only that one.", None), (gone, "", "And only that one.")]
     assert all(item["source"] == SHOWN and item["said_as"] == "place_owner" and item["row_sha256"] for item in followed)
+    assert followed[4]["ts"] < followed[4]["reported_at"] and "reported_at" not in followed[3]
     assert "host_note" not in followed[0] and followed[1]["host_note"] == ('A later version of the message sent "2026-03-04T10:13:05+00:00", '
                                                                           'edited "2026-03-04T10:17:00+00:00".')
     assert "changed at a time not given" in followed[2]["host_note"] and '10:19:05+00:00" deleted; who deleted it is not told' in followed[4]["host_note"]
@@ -169,9 +170,7 @@ def test_what_he_wrote_in_that_chat_afterwards_is_shown_as_it_came_and_never_set
     assert [item["msg_id"] for item in shown_rows(work)] == [shown, again, stop, preview, reply, gone]  # shown by name, it stands once
 
 
-def test_a_change_of_his_message_by_another_hand_is_listed_and_is_not_his_word(supervisor, tmp_path, work):
-    from ouroboros.safety_evidence import same_words_once
-
+def test_a_change_of_his_message_by_another_hand_is_listed_and_is_not_his_word(tmp_path, work):
     shown = _post(tmp_path, WORDS, "70.2", 12)
     _post(tmp_path, "Stop.", "70.3", 13)
     _post(tmp_path, "Do not stop.", "70.3", 14, sent=13, edited=14, actor="U-peer", subtype="message_changed")
@@ -179,11 +178,8 @@ def test_a_change_of_his_message_by_another_hand_is_listed_and_is_not_his_word(s
     _post(tmp_path, "Stop at once.", "70.7", 16, sent=15, edited=16, actor="U-peer", subtype="message_changed")  # his own message, his own change
     assert evidence_refusal(work, shown) is None
     _row, stop, other = shown_rows(work)
-    assert stop["content"] == "Stop." and other["content"] == "Do not stop." and other["words_before"] == "Stop."
-    assert "not the owner's words" in other["author"] and not {"said_as", "row_sha256"} & set(other)
-    his = {**stop, "content": other["content"] * 9}
-    listed = same_words_once(lambda row: json.dumps(row), [{**other, "content": his["content"]}, his])
-    assert listed[1]["content"] == his["content"]  # his words are never named by a row that is not his
+    assert stop["content"] == "Stop." and other["changed_to"] == "Do not stop." and other["words_before"] == "Stop."
+    assert "not the owner's words" in other["author"] and not {"content", "said_as", "row_sha256"} & set(other)
 
 
 def test_later_words_in_main_or_out_of_reach_are_not_looked_for(tmp_path, work):

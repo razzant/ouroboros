@@ -309,8 +309,10 @@ def _later_views(ctx: Any, row: Mapping[str, Any], accounts: Any, held: set) -> 
                  f"{', posted by an app for it' * posted_via_app(event)}" if own else
                  "another account, or one the chat does not name, about a message of the owner's there; not the owner's words")
         views[at] = {"source": SHOWN, **({"said_as": "place_owner"} if own else {}), "author": f"{whose}, in {_said_in(ctx, address)}",
-                     "content": str(item.get("content") or event.get("text") or ""), **({"host_note": note} if note else {}),
+                     # Another hand's words are no ``content``: a row of the owner's is never folded into them.
+                     ("content" if own else "changed_to"): str(item.get("content") or event.get("text") or ""), **({"host_note": note} if note else {}),
                      **({"words_before": before} if before is not None and changed else {}),
+                     **({"reported_at": event["ts"]} if changed else {}),  # ``ts`` is when that message was sent
                      **({"edited_at": message["edited_at"]} if message.get("edited_at") else {}),
                      **{key: item[key] for key in ("msg_id", "ts", "reply_to") if item.get(key)},
                      **({"row_sha256": item["row_sha256"]} if own else {})}
