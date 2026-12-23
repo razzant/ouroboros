@@ -712,8 +712,8 @@ def _reply_wait_here(event: Dict[str, Any]) -> bool:
     else says why, so they come with progress hidden too, under the address the host proved for the turn
     (``chat_references.live_transport``). A reply asked for on the web has its card there."""
     transport = event.get("transport")
-    return bool(event.get("reply_wait")) and isinstance(transport, dict) and transport.get("kind") == "telegram" \
-        and bool(transport.get("host_address"))
+    return isinstance(transport, dict) and transport.get("kind") == "telegram" \
+        and bool(transport.get("host_address") and transport.get("reply_wait"))
 
 
 def _child_row_held_for_root(api, event: Dict[str, Any]) -> bool:

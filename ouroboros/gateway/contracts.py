@@ -192,9 +192,6 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     secret_request: NotRequired[SecretRequestMeta]
     secret_outcome: NotRequired[SecretOutcome]
     secret_save: NotRequired[Dict[str, Any]]  # An attempt's claim; state "writing" is an unconfirmed save.
-    # A note of the host about a reply its owner awaits: its model has been out of reach past the quick redials, or
-    # answers again. A messenger, which hides progress and has no card of the wait, shows these two.
-    reply_wait: NotRequired[Literal["entered", "recovered"]]
     task_incident: NotRequired[str]
     # Historical rows only: the retired cancellation-fault notice named the PHYSICAL task it could not
     # settle when that differed from the logical id. Declared so stored rows keep their shape.

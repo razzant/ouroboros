@@ -584,7 +584,7 @@ def test_only_the_accepted_exact_reply_gives_its_turn_a_physical_address(tmp_pat
     def carried(turn, **meta):
         return live_transport(tmp_path, meta, dict, turn, role="system", system_type="host_progress", is_progress=True)
 
-    assert carried("plain-turn", reply_wait="entered") == {**address, "host_address": "reply"}
+    assert carried("plain-turn", reply_wait="entered") == {**address, "host_address": "reply", "reply_wait": "entered"}
     assert carried("plain-turn") == carried("web-turn", reply_wait="entered") == {}
     # A row accepted before the bridge sent its bot proves one only by its bot-qualified id, in exact agreement.
     before = {"kind": "telegram", "conversation_id": "42", "sender_label": "Telegram (Owner)"}
