@@ -6,6 +6,7 @@ import logging
 
 from ouroboros.chat_references import origin_reply
 from ouroboros.cost_projection import carry_cost_meta
+from ouroboros.outcome_ending import recorded_phase
 from ouroboros.outcomes import _merge_objective_warning, normalize_outcome_axes
 from ouroboros.task_finalization import schedule_report_run
 
@@ -917,6 +918,8 @@ def _copy_recorded_outcomes(rec: dict, entry: dict) -> None:
             facts = recorded_ending_details(outcome)
             facts.update({k: outcome[k] for k in ("status", "task_terminal_status", "outcome_phase", "outcome_final",
                           "task_completion", "artifact_status", "terminal_delivery", "revision") if k in outcome})
+            if "outcome_phase" in outcome:
+                facts["outcome_phase"] = recorded_phase(outcome)
             if (isinstance(outcome.get("terminal_time"), dict)
                     and outcome["terminal_time"].get("source") in {"executor_terminal", "supervisor_cancel"}):
                 facts["terminal_time"] = dict(outcome["terminal_time"])
@@ -974,4 +977,6 @@ def copy_task_summary_metadata(rec: dict, entry: dict) -> None:
     # converts legacy pairs deprecated-wins, exposing only honest names.
     rec.update(carry_cost_meta(entry))
     # Live-card axes/origin are row fallbacks; persisted task_results override them.
-    rec.update({key: entry[key] for key in ("outcome_phase", "outcome_final", "initiator", "continue_requester") if key in entry})
+    rec.update({key: entry[key] for key in ("outcome_final", "initiator", "continue_requester") if key in entry})
+    if "outcome_phase" in entry:
+        rec["outcome_phase"] = recorded_phase(entry)

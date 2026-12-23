@@ -12,7 +12,7 @@ import { cardMetaKeys, closingWords, isReplayEvidenceRow, positiveTaskTerminalFa
 import { anchorCard, referencesTaskOnly } from './chat_row_placement.js';
 import { resetToolFoldRow, retireToolFoldRow } from './chat_render_batch.js';
 import { awaitsNamedWait, noteToolAttempt, noteToolCount, noteToolGap, noteToolHostMetrics, noteZeroBased, toolEvidenceIncomplete, toolEvidenceView } from './tool_evidence.js';
-import { childCauseFacts, childFailureText, childLineCause, isTerminalTaskDetail, taskCancelPending, taskDoneIsTerminal, taskTerminalPhase } from './log_events.js';
+import { childCauseFacts, childFailureText, childLineCause, isTerminalTaskDetail, taskCancelPending, taskDoneIsTerminal, taskFellShort, taskTerminalPhase } from './log_events.js';
 import { selectedRoute } from './harness_presentation.js';
 import { isoMicros, plainCauseText } from './utils.js';
 import { READ_EPOCH, syncContinueAction } from './task_continue.js';
@@ -246,10 +246,10 @@ const selectedChildAttempt = record => Math.max(record.cardAttempt ?? -1, record
 export function reconcileFailedChildDetail(record, id, detail, settleChildFrom) {
     const attempt = attemptOf(detail) ?? -1;
     if (!record?.isSubagent || detail?.task_id !== id || !isTerminalTaskDetail(detail)
-            || taskTerminalPhase(detail) !== 'error' || attempt !== selectedChildAttempt(record)) return false;
+            || !taskFellShort(detail) || attempt !== selectedChildAttempt(record)) return false;
     const prior = record.childFailure?.attempt === attempt ? record.childFailure : null;
     const next = childLineCause({ ...detail, subagent_event: 'failed' }).failure;
-    if (record.finished && record.phaseEl?.dataset.phase === 'error' && (!next || prior && (next.priority < prior.priority
+    if (record.finished && record.phaseEl?.dataset.phase === taskTerminalPhase(detail) && (!next || prior && (next.priority < prior.priority
             || next.priority === prior.priority && next.source.kind === prior.source.kind
                 && next.source.value === prior.source.value))) return false;
     if (!acceptLiveFrame({ ...detail, ts: detail.terminal_time?.occurred_at || detail.updated_at || detail.ts },
@@ -266,7 +266,7 @@ function noteChildFailure(record, evt, summary) {
     const attempt = attemptOf(evt) ?? -1;
     if (summary.terminal && attempt >= selectedChildAttempt(record)) {
         const previous = record.childFailure;
-        if (summary.phase !== 'error' || previous?.attempt !== attempt) record.childFailure = null;
+        if (summary.childFailure === undefined || previous?.attempt !== attempt) record.childFailure = null;
         const failure = summary.childFailure;
         if (failure && failure.priority >= (record.childFailure?.priority || 0)) {
             record.childFailure = { attempt, priority: failure.priority, source: failure.source };
@@ -276,7 +276,7 @@ function noteChildFailure(record, evt, summary) {
 
 export function childFailureLine(record) {
     const failure = record.childFailure;
-    return record.isSubagent && record.finished && record.phaseEl?.dataset.phase === 'error'
+    return record.isSubagent && record.finished && record.phaseEl?.dataset.phase !== 'done'
         && failure?.attempt === selectedChildAttempt(record) ? childFailureText(failure.source) : null;
 }
 
@@ -321,7 +321,7 @@ export function childLifecycleWriter({ registerChild, routeSubagentProgressToCar
 export function terminalChildFrame(childId, info, evt, phase = taskTerminalPhase(evt)) {
     const status = String(evt.status || '').toLowerCase();
     const event = status === 'interrupted' ? 'interrupted'
-        : phase === 'error' ? 'failed'
+        : phase === 'error' || (phase === 'cancelled' && taskFellShort(evt)) ? 'failed'
             : phase === 'cancelled' ? 'cancelled'
                 : status === 'rejected_duplicate' ? 'rejected'
                     : phase === 'warn' ? 'completed_warn' : 'completed';

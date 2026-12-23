@@ -27,6 +27,7 @@ from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID, is_a2a_chat_id
 from ouroboros.deployment_policy import managed_model_roles, served_wait
 from ouroboros.dialogue_provenance import agent_note_text, declared_author
 from ouroboros.host_notice import project_notice_display
+from ouroboros.outcome_ending import recorded_phase
 from ouroboros.project_registry_recovery import recovery_notice
 from ouroboros.room_archive import registry_reservations
 from ouroboros.gateway._helpers import coerce_int
@@ -613,6 +614,9 @@ def _annotate_terminal_task_truth(
             final_row = not message.get("is_progress") and message.get("task_terminal_status")
             if same_attempt and (system_type in {"task_summary", "task_evidence"} or final_row or (is_latest and task_id not in summary_anchors)):
                 apply_current_ending(message, truth)
+            elif (same_attempt and system_type == "project_completion_summary" and not message.get("completion_answer")
+                    and task_id in terminal_status_by_task and "continuation_offer" in truth):
+                message["continuation_offer"] = truth["continuation_offer"]  # Main's ending row offers what its card does
             elif same_attempt and system_type == "subagent_terminal_notice" and "delegated_runs_unreconciled" in truth:
                 # Older terminal notices also state the current list, including an explicit [].
                 message["delegated_runs_unreconciled"] = truth["delegated_runs_unreconciled"]
@@ -820,6 +824,8 @@ def _collect_chat_rows(
                 for key in ("terminal_time", "completion_notice", "outcome_axes"):
                     if isinstance(entry.get(key), dict):
                         rec[key] = dict(entry[key])
+                if rec.get("completion_notice", {}).get("phase"):
+                    rec["completion_notice"]["phase"] = recorded_phase(entry)
                 for key in ("project_id", "project_name", "task_name", "target_label", "status", "completion_answer",
                             "completion_reason", "delivery_id", "handoff_id", "wake_summary", "project_row_address"):
                     if key in entry:

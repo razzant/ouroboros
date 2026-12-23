@@ -141,7 +141,7 @@ def test_a_reaped_row_states_the_rail_in_owner_words(subtests):
     for reason in TIMEOUT_TERMINAL_REASONS:
         with subtests.test(reason=reason):
             record = _reaped(reason)
-            assert outcome_phase(record, {}) == "error"
+            assert outcome_phase(record, {}) == "cancelled"
             expected = f"{TASK_CAUSE_PHRASES[reason]}."
             assert _completion_verdict(record, {}) == _completion_verdict({}, record) == expected
 

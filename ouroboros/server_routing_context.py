@@ -257,17 +257,18 @@ def _chat_running_tasks(ctx: Any, chat_id: int) -> list:
 
 
 STOP_REASON_LABEL = "the stopping author's own account, not an owner instruction"
-_REFERENCE_KEYS = ("task_id", "status", "title", "authority_source", "outcome", "cause", "cancelled_by", "earlier_stop",
+_REFERENCE_KEYS = ("task_id", "status", "title", "authority_source", "outcome", "stopped_by", "cause", "cancelled_by", "earlier_stop",
                    "ended_at", "continuation_offer", "stop_reason", "read_error")
 
 
 def _ended_work_facts(row: Dict[str, Any], task_id: str) -> Dict[str, Any]:
     """How this result's work ended, as the consciousness wake reads it (``consciousness_wake``'s terminal line):
-    the card's word, the recorded cause, the terminal time, the Continue offer (``owner_continue.offer_view``, the
+    the card's word and who ended a Stopped one, the recorded cause, the terminal time, the Continue offer (``owner_continue.offer_view``, the
     one projection ``get_task_result``'s short views share) and an author stop's own reason verbatim, labelled as
     that author's account. Computed on the LOADED row, whose stop the stripped projection no longer holds; a row
     these facts cannot be read from is unknown, never ``author_finished``."""
     try:
+        from ouroboros.outcome_ending import stopped_by
         from ouroboros.outcomes import normalize_outcome_axes, recorded_cause
         from ouroboros.owner_continue import offer_view
         from ouroboros.project_dialogue import OUTCOME_PHASE_HEADLINE, outcome_phase
@@ -277,6 +278,7 @@ def _ended_work_facts(row: Dict[str, Any], task_id: str) -> Dict[str, Any]:
         ended = {**row, "root_phase_checkpoint": {}}  # an open post-task synthesis is not how the work ended
         facts: Dict[str, Any] = {
             "outcome": "Interrupted" if row.get("status") == "interrupted" else OUTCOME_PHASE_HEADLINE[outcome_phase(ended, {})],
+            **({"stopped_by": who} if (who := stopped_by(ended)) else {}),
             "cause": recorded_cause(row), "ended_at": terminal_time_fact(row).get("occurred_at")}
         origin = row.get("cancel_origin") if isinstance(row.get("cancel_origin"), dict) else {}
         if row.get("status") == "cancelled":

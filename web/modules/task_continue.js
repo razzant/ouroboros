@@ -116,6 +116,38 @@ export async function continueTaskAction(taskId, { request = continueTask, stora
     }
 }
 
+/** A task's Continue control: the one primary its settled card may offer, and Main's ending row beside it. */
+export function continueControl(taskId) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-sm btn-primary';
+    button.dataset.continueTask = String(taskId || '');
+    return button;
+}
+
+/** Say the offer `view` on a Continue control and wire its press. Wherever a task's Continue is pressed it has one
+ *  request in flight; a confirmed press calls `accepted(successorId)`, then says it on the page (`ouro:task-continued`). */
+export function paintContinue(button, view, accepted) {
+    const id = button.dataset.continueTask;
+    button.textContent = view.kind === 'retry' ? tr('task.continue.retry', 'Retry Continue') : tr('task.continue.label', 'Continue');
+    button.disabled = false;
+    button.title = view.kind === 'retry' ? tr('task.continue.retry_title', 'Retry the same unconfirmed Continue action')
+        : view.cause === 'author_stop' ? tr('task.continue.stopped_title', 'Start a new task that continues this unfinished work')
+        : view.cause === 'subscription_window_exhausted' ? tr('task.continue.quota_title', 'Continue this work when model quota is available')
+        : fmt('Start a new task that continues this interrupted one ({cause})', { cause: tx(view.cause || 'technical interruption') });
+    button.onclick = async (event) => {
+        event.stopPropagation();
+        button.disabled = true;
+        const successor = await continueTaskAction(id, { actionNonce: view.actionNonce || '' });
+        if (!successor) { button.disabled = false; return; }
+        const place = button.parentNode;  // the control may leave its row once the work went on
+        accepted(successor);
+        // The chat reads the predecessor's record now, so its successor joins the card and the row (work_portal.js).
+        (button.isConnected ? button : place)?.dispatchEvent?.(new CustomEvent('ouro:task-continued', { bubbles: true,
+            detail: { taskId: id, successorId: successor } }));
+    };
+}
+
 function renderSuccessor(record, button, successorId) {
     button.textContent = tr('task.continue.continued', 'Continued');
     button.disabled = true;
@@ -185,33 +217,8 @@ export function syncContinueAction(record, detail, { read = fetchTaskDetail, wri
         return !refusal;
     }
     refusal?.remove();
-    const button = existing || document.createElement('button');
-    if (!existing) {
-        button.type = 'button';
-        // Continue is the one primary a settled card may offer; Continued (disabled) reads as a record.
-        button.className = 'btn btn-sm btn-primary';
-        button.dataset.continueTask = String(record.groupId || '');
-        actions.appendChild(button);
-    }
-    if (view.kind === 'successor') {
-        renderSuccessor(record, button, view.successorId);
-        return !existing;
-    }
-    button.textContent = view.kind === 'retry' ? tr('task.continue.retry', 'Retry Continue') : tr('task.continue.label', 'Continue');
-    button.disabled = false;
-    button.title = view.kind === 'retry' ? tr('task.continue.retry_title', 'Retry the same unconfirmed Continue action')
-        : view.cause === 'author_stop' ? tr('task.continue.stopped_title', 'Start a new task that continues this unfinished work')
-        : view.cause === 'subscription_window_exhausted' ? tr('task.continue.quota_title', 'Continue this work when model quota is available')
-        : fmt('Start a new task that continues this interrupted one ({cause})', { cause: tx(view.cause || 'technical interruption') });
-    button.onclick = async (event) => {
-        event.stopPropagation();
-        button.disabled = true;
-        const successor = await continueTaskAction(record.groupId, { actionNonce: view.actionNonce || '' });
-        if (!successor) { button.disabled = false; return; }
-        renderSuccessor(record, button, successor);
-        // The card's own chat reads the predecessor's record now, so the successor joins this card (work_portal.js).
-        record.root?.dispatchEvent?.(new CustomEvent('ouro:task-continued', { bubbles: true,
-            detail: { taskId: String(record.groupId || ''), successorId: successor } }));
-    };
+    const button = existing || actions.appendChild(continueControl(record.groupId));
+    if (view.kind === 'successor') renderSuccessor(record, button, view.successorId);  // disabled, it reads as a record
+    else paintContinue(button, view, (successor) => renderSuccessor(record, button, successor));
     return !existing;
 }

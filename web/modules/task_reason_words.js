@@ -127,6 +127,7 @@ export const TASK_CAUSE_PHRASES = {
     worker_crash_budget_pausing: "The worker process died while a continuation was being saved; no exact continuation was available",
     orphaned_running_after_worker_restart: "The workers restarted while the task was running, and it recorded no ending",
     interrupted_retry_lost: "The task was interrupted, and its retry was lost when the workers restarted",
+    presence_attempt_lost: "The turn was cut off. Whether its last words or actions took effect is unknown, and it will not run again by itself.",
     // Recovery finalized a dead attempt from its registered answer; the Done card's delivery
     // disposition keys (the row's typed terminal_delivery), rendered by terminalDeliveryClause.
     finalization_incomplete: "The answer was authored, but the task's finalization did not complete, so its review evidence, artifacts and cost accounting are incomplete.",
@@ -136,8 +137,9 @@ export const TASK_CAUSE_PHRASES = {
     // Beside an author's finish, a card's row fact: the sender's receipt of that exact answer, else its sending unconfirmed.
     answer_sent: "Ouroboros sent this exact answer to the task's room.",
     answer_delivery_unconfirmed: "Sending this exact answer to the task's room is not confirmed.",
-    // Presentation only; no producer stamps this as a reason code.
+    // Presentation only; no producer stamps these as reason codes. The second: a cut-off work never reads a bare Stopped.
     reason_undescribed: "The recorded reason has no description yet.",
+    cause_unrecorded: "The task was cut off before it could finish, and no cause was recorded.",
 };
 
 // The codes above of a helper the host could not start: its only result is the host's notice to its parent (codes,

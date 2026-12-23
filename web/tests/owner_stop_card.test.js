@@ -1,7 +1,7 @@
 // The status word a task card paints for an owner stop and for an old Advisory review refusal,
 // live and on replay, through the real chat instance: Stop now reads Stopped whatever it kept,
 // a Wrap up reads Done over its answer and Stopped without one, an older record that names no
-// button keeps its word, and an old procedural refusal over a delivered answer reads Done with
+// button reads the same, and an old procedural refusal over a delivered answer reads Done with
 // warnings with its sentence. The shared fold itself is pinned by outcome_phase_parity.json.
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -91,8 +91,8 @@ test('Wrap up reads Done over its answer and Stopped without one', async () => {
     assert.equal(hardened.line, 'Stopped from the app (Stop now)');
 });
 
-test('an older owner stop that names no button keeps the word it was recorded with', async () => {
-    assert.equal((await replayWord({ status: 'failed', axes: UNANSWERED })).word, 'Failed');
+test('an older owner stop that names no button reads Done over its answer and Stopped without one', async () => {
+    assert.equal((await replayWord({ status: 'failed', axes: UNANSWERED })).word, 'Stopped');
     assert.equal((await replayWord({ status: 'completed', axes: ANSWERED, answer: 'Summary.' })).word, 'Done');
 });
 

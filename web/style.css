@@ -1113,9 +1113,11 @@ html[data-layout="stack"] .resize-handle { display: none; }
     }
 }
 .project-answer-limitation { color: var(--text-meta); white-space: normal; overflow-wrap: anywhere; }
-/* A Project ending with no authored answer (project_answer.js paintEnding): the work's name and true outcome, then its
-   cause, recorded details and labelled preserved output, in the System voice at reading size; the Project's name is the
-   reference under it. The same details follow an answer's limitation that names an undescribed code. */
+/* A Project ending with no authored answer (project_answer.js paintEnding): the work's name, its true outcome and its
+   cause on one line, then recorded details and labelled preserved output, in the System voice at reading size; the
+   Project's name is the reference under it, and at that row's end Continue or, once the work went on, Continued and the
+   continuation's present state (ending_continue.js). The same details follow an answer's limitation that names an
+   undescribed code. */
 .chat-bubble.system > .message.project-ending {
     display: flex;
     flex-direction: column;
@@ -1124,10 +1126,23 @@ html[data-layout="stack"] .resize-handle { display: none; }
     white-space: normal;
     overflow-wrap: anywhere;
 }
-.project-ending-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-2); min-width: 0; }
-.project-ending-title { min-width: 0; font-weight: 500; }
-.project-ending-cause, .project-ending-salvage { margin: 0; }
-.project-ending-salvage { color: var(--text-meta); }
+.project-ending-head { min-width: 0; }
+.project-ending-head > .ui-status { white-space: nowrap; }
+.project-ending-title { font-weight: 500; }
+.project-ending-title + .ui-status { margin-inline-start: var(--space-1); }
+.project-ending-salvage { margin: 0; color: var(--text-meta); }
+.project-ending-next {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    margin-inline-start: auto;
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    font-weight: 600;
+    line-height: var(--line-meta);
+    white-space: nowrap;
+}
+@container chatcol (max-width: 560px) { .project-ending-next { margin-inline-start: 0; } }
 .project-ending-details, .chat-episode-codes { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
 .project-answer-limitation + .project-ending-details { margin-top: var(--space-1); }
 .project-ending-details > summary { width: fit-content; min-height: var(--touch-target-min); align-content: center; cursor: pointer; }

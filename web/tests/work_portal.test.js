@@ -378,7 +378,7 @@ test('R2: delayed detail can file reviews without concluding an again-live Main 
 });
 
 for (const [reader, missing, rootOnly] of [['census', false, true], ['census', true, false],
-    ['review reference', false, false]]) test(`late ${reader} detail (${missing ? '404' : 'Failed'}) cannot settle after a positive return`, async () => {
+    ['review reference', false, false]]) test(`late ${reader} detail (${missing ? '404' : 'Stopped'}) cannot settle after a positive return`, async () => {
     let release;
     const id = 'w-1';
     const details = { [id]: missing ? null : { task_id: id, status: 'failed', plan_review_state: { waves_omitted: 0,
@@ -418,7 +418,7 @@ for (const [reader, missing, rootOnly] of [['census', false, true], ['census', t
     } finally { release(); f.close(); }
 });
 
-test('fresh detail with failed open synthesis says Failed; fresh absence cannot hide the outcome', async () => {
+test('fresh detail with failed open synthesis says Stopped; fresh absence cannot hide the outcome', async () => {
     const id = 'w-1';
     const details = { [id]: null };
     const f = fixture({ details });
@@ -433,15 +433,15 @@ test('fresh detail with failed open synthesis says Failed; fresh absence cannot 
         details[id] = { task_id: id, status: 'failed', root_phase_checkpoint: { post_task_synthesis: 'running' } };
         f.state({ active_chat_activities: [] });
         await settle();
-        assert.equal(status(f)[0], 'Failed');
+        assert.equal(status(f)[0], 'Stopped');
         assert.equal(f.card(id).dataset.finished, '0');
         f.state(partial([]));
-        assert.deepEqual(status(f), ['Failed', 'dot', '', []]);
+        assert.deepEqual(status(f), ['Stopped', 'dot', '', []]);
         details[id] = null;
         f.state({ active_chat_activities: [] });
         await settle();
         assert.deepEqual(f.reads, [id, id, id]);
-        assert.deepEqual(status(f), ['Failed', 'dot', '', []]);
+        assert.deepEqual(status(f), ['Stopped', 'dot', '', []]);
         assert.equal(f.card(id).dataset.finished, '0');
         details[id] = { task_id: id, status: 'failed' };
         f.state({ active_chat_activities: [] });
@@ -525,14 +525,14 @@ test('a new finalizing result replaces a bare hold; only a known outcome survive
         f.state(partial([]));
         assert.deepEqual(status(f), unconfirmed, 'a bare prior hold cannot attest current activity');
         f.state(open(undefined));
-        f.state(open('failed'));
-        assert.deepEqual(status(f), ['Failed', 'dot', 'Finalizing…', []], 'fresh answer through the existing hold');
+        f.state(open('cancelled'));
+        assert.deepEqual(status(f), ['Stopped', 'dot', 'Finalizing…', []], 'fresh answer through the existing hold');
         f.state(partial([]));
-        assert.deepEqual(status(f), ['Failed', 'dot', '', []], 'observed outcome stays without current Finalizing evidence');
+        assert.deepEqual(status(f), ['Stopped', 'dot', '', []], 'observed outcome stays without current Finalizing evidence');
         assert.equal(f.card('w-1').dataset.finished, '0');
         f.frame({ role: 'system', system_type: 'project_completion_summary', task_id: 'w-1', project_id: 'p-1',
             outcome_axes: { lifecycle: { status: 'failed' } }, status: 'failed', content: 'Export failed.' });
-        assert.deepEqual(status(f), ['Failed', 'dot', '', []]);
+        assert.deepEqual(status(f), ['Stopped', 'dot', '', []]);
     } finally { f.close(); }
 });
 
@@ -1423,7 +1423,7 @@ function assertFollowed(f, node) {
     assert.deepEqual(controls(f, 'w-1-c1'), ['Stop…'], 'its own controls: Stop… while the room runs it');
     const episodes = f.part('w-1-c1', 'live-episodes');
     assert.equal(episodes.hidden, false);
-    assert.match(episodes.innerHTML, /Episode 1<\/span> · <span class="chat-live-episode-name">Audit the projects<\/span> · <span class="chat-live-episode-span">[^<]+<\/span> · <span class="chat-live-episode-outcome" data-tone="failed">Failed<\/span>/,
+    assert.match(episodes.innerHTML, /Episode 1<\/span> · <span class="chat-live-episode-name">Audit the projects<\/span> · <span class="chat-live-episode-span">[^<]+<\/span> · <span class="chat-live-episode-outcome" data-tone="neutral">Stopped<\/span>/,
         'the ended episode is one meta line on the same card');
     assert.match(episodes.innerHTML, /data-episode="2" data-current="1"/);
 }
@@ -1469,7 +1469,7 @@ test('a Continue made in the room: the successor\'s census row takes the work\'s
         await settle();
         assert.ok(!f.card('w-1-c1'), 'without the successor\'s own facts Main mints nothing');
         assert.equal(node.hidden, false, 'and the card stays as it was');
-        assert.equal(f.part('w-1', 'live-phase').textContent, 'Failed');
+        assert.equal(f.part('w-1', 'live-phase').textContent, 'Stopped');
         // The census that lists it arrives while Main is open.
         f.state({ task_bindings: bindings, active_chat_activities: [successorRow()] });
         await settle();
@@ -1813,7 +1813,7 @@ async function failedInRoom(f, details, here = room) {
         outcome_axes: { lifecycle: { status: 'failed' } }, content: 'The model provider failed.', ts: '2026-10-10T12:00:20Z' });
     f.state({ active_chat_activities: [] });
     await settle();
-    assert.equal(f.part('w-1', 'live-phase').textContent, 'Failed');
+    assert.equal(f.part('w-1', 'live-phase').textContent, 'Stopped');
     assert.ok(controls(f, 'w-1').includes('Continue'), 'the interrupted work offers Continue on its own card');
     return f.card('w-1');
 }
@@ -1863,7 +1863,7 @@ function assertRoomFollowed(f, node, chatId = 7, startedAt = '2026-10-10T12:00:4
     assert.ok(!controls(f, 'w-1-c1').includes('Continued'));
     const episodes = f.part('w-1-c1', 'live-episodes');
     assert.equal(episodes.hidden, false);
-    assert.match(episodes.innerHTML, /Episode 1<\/span> · <span class="chat-live-episode-name">Audit the projects<\/span> · <span class="chat-live-episode-span">[^<]+<\/span> · <span class="chat-live-episode-outcome" data-tone="failed">Failed<\/span>/,
+    assert.match(episodes.innerHTML, /Episode 1<\/span> · <span class="chat-live-episode-name">Audit the projects<\/span> · <span class="chat-live-episode-span">[^<]+<\/span> · <span class="chat-live-episode-outcome" data-tone="neutral">Stopped<\/span>/,
         'the ended episode is one meta line on the same card');
     assert.match(episodes.innerHTML, /data-episode="2" data-current="1"/);
 }
@@ -2238,7 +2238,7 @@ function assertSettledFollow(f, folded, { id = 'w-1-c1', episodes = 2, settledOu
     assert.ok(!controls(f, id).includes('Stop…') && !controls(f, id).includes('Continued'), 'a settled work offers no Stop');
     const lines = f.part(id, 'live-episodes').innerHTML;
     assert.equal((lines.match(/data-episode="/g) || []).length, episodes);
-    assert.match(lines, /Episode 1<\/span> · <span class="chat-live-episode-name">Audit the projects<\/span> · <span class="chat-live-episode-span">[^<]+<\/span> · <span class="chat-live-episode-outcome" data-tone="failed">Failed<\/span>/);
+    assert.match(lines, /Episode 1<\/span> · <span class="chat-live-episode-name">Audit the projects<\/span> · <span class="chat-live-episode-span">[^<]+<\/span> · <span class="chat-live-episode-outcome" data-tone="neutral">Stopped<\/span>/);
     assert.match(lines, new RegExp(`data-episode="${episodes}" data-current="1"><span class="chat-live-episode-label">Episode ${episodes}</span> · (?:<span class="chat-live-episode-name">[^<]+</span> · )?<span class="chat-live-episode-span">[^<]+–[^<]+</span></div>`),
         'the finished current episode carries its own span; the chip is its outcome');
 }
@@ -2251,7 +2251,7 @@ test('a successor that finished before Main\'s census is the work\'s current epi
             const node = await runningPortal(f);
             details['w-1'] = failedDetail({ ...continuedBy(claim), wake_summary: 'The first attempt stopped here.' });
             details['w-1-c1'] = successor;
-            // Failed, continued in its room, and the successor already finished: the census lists neither.
+            // Stopped, continued in its room, and the successor already finished: the census lists neither.
             f.state({ task_bindings: { ...bindings, 'w-1-c1': { project_id: 'p-1', chat_id: 7 } }, active_chat_activities: [] });
             await settle();
             f.frame({ role: 'system', system_type: 'project_completion_summary', task_id: 'w-1-c1', project_id: 'p-1',
@@ -2260,7 +2260,7 @@ test('a successor that finished before Main\'s census is the work\'s current epi
             if (claim === 'bound' || successor === null) {
                 assert.ok(!f.card('w-1-c1'), `${claim}/${successor ? 'record' : 'no record'}: no successor card`);
                 assert.equal(node.hidden, false, 'the old card stays as it was');
-                assert.equal(f.part('w-1', 'live-phase').textContent, 'Failed');
+                assert.equal(f.part('w-1', 'live-phase').textContent, 'Stopped');
                 assert.equal(f.reads.includes('w-1-c1'), claim !== 'bound', `${claim}: only an admitted claim reads its successor`);
                 continue;
             }
@@ -2307,7 +2307,7 @@ test('a chain of successors that each ended unseen follows its proven links to o
     } finally { f.close(); }
 });
 
-// Main already read the moved work's Failed record (no link yet) and offers Continue; the owner continues in the room and
+// Main already read the moved work's Stopped record (no link yet) and offers Continue; the owner continues in the room and
 // the successor finishes before any census lists it (astra W3). What Main still receives about it: its new Project
 // binding and its mirrored final. Either is a reason for the settled portals of that Project to read their own record
 // once; only the record's admitted link joins the cards. Project membership alone never does.
@@ -2346,7 +2346,7 @@ test('a Project receipt revises only its existing Main portal and only at its st
         await settle();
         const node = f.card('w-1'), link = reference(node), rows = f.messages.children.length;
         assert.equal(node.dataset.portal, '1');
-        assert.equal(outcome(), 'Failed');
+        assert.equal(outcome(), 'Stopped');
         const readsBefore = f.reads.slice();
         for (const [bad, room] of [
             [{ ...receipt, task_id: 'unshown', current_outcome: { ...receipt.current_outcome, task_id: 'unshown' } }],
@@ -2362,7 +2362,7 @@ test('a Project receipt revises only its existing Main portal and only at its st
                 finalization_recovery: { attempt: 2, answer: 'delivered', chat_id: 7 } } }],
         ]) {
             emit(bad, room);
-            assert.equal(outcome(), 'Failed');
+            assert.equal(outcome(), 'Stopped');
         }
         assert.ok(!f.card('unshown'));
         emit(receipt);
@@ -2393,7 +2393,7 @@ const deliveredReceipt = (attempt = 2) => ({ type: 'task_outcome_updated', task_
     ts: '2026-10-10T12:42:30Z', current_outcome: { task_id: 'w-1', task_attempt: attempt, revision: deliveredAt,
         status: 'failed', outcome_phase: 'done', reason_code: 'finalization_incomplete', terminal_origin: 'model_final',
         finalization_recovery: { attempt, delivery_bound: true, chat_id: 7 } } });
-// The record after the binding, and the attempt's own Failed publication and Main summary from before it.
+// The record after the binding, and the attempt's own Stopped publication and Main summary from before it.
 const deliveredRecord = { ...storedFailure, finalization_recovery: { attempt: 2, answer: 'exhausted', delivery_bound: true, chat_id: 7 },
     continuation_offer: { eligible: false, cause: 'finalization_incomplete_delivered', refusal: 'final_answer_delivered' } };
 const lateFailedDone = { type: 'task_done', task_id: 'w-1', chat_id: 1, ts: failedAt, revision: failedAt, status: 'failed',
@@ -2403,7 +2403,7 @@ const lateFailedSummary = { role: 'system', system_type: 'project_completion_sum
     reason_code: 'finalization_incomplete', outcome_axes: { lifecycle: { status: 'failed' } } };
 const logFrame = (f, data) => f.emit('log', { type: 'log', chat_id: data.chat_id, project_thread: data.chat_id > 1, data });
 
-test('a delivered-answer receipt ends a still-open Main portal at its census attempt; a late Failed summary, publication, census or earlier read cannot undo it', async () => {
+test('a delivered-answer receipt ends a still-open Main portal at its census attempt; a late Stopped summary, publication, census or earlier read cannot undo it', async () => {
     let release;
     const f = fixture({ hold: { 'w-1': new Promise((resolve) => { release = resolve; }) }, details: { 'w-1': storedFailure } });
     const outcome = () => f.part('w-1', 'live-phase').textContent;
@@ -2425,7 +2425,7 @@ test('a delivered-answer receipt ends a still-open Main portal at its census att
         assert.equal(outcome(), 'Done');
         assert.match(f.part('w-1', 'live-activity').textContent, /The answer was delivered/);
         assert.equal(f.messages.children.length, rows, 'the receipt draws no row');
-        release();  // the read sent before the receipt answers with the stored Failed
+        release();  // the read sent before the receipt answers with the stored Stopped
         await settle();
         logFrame(f, lateFailedDone);
         f.frame(lateFailedSummary);
@@ -2463,11 +2463,11 @@ for (const [holds, record, ended] of [
         assert.equal(node.dataset.finished, '0', 'the receipt alone does not name this portal\'s attempt');
         await settle();
         assert.deepEqual(f.reads, ['w-1', 'w-1'], 'its record is read again');
-        release();  // the read sent before the receipt answers with the stored Failed
+        release();  // the read sent before the receipt answers with the stored Stopped
         await settle();
         assert.equal(node.dataset.finished, ended ? '1' : '0');
-        assert.notEqual(outcome(), 'Failed');
-        if (ended) {  // proven Done: the attempt's late Failed publication and summary, and a lagging census, undo nothing
+        assert.notEqual(outcome(), 'Stopped');
+        if (ended) {  // proven Done: the attempt's late Stopped publication and summary, and a lagging census, undo nothing
             assert.equal(outcome(), 'Done');
             logFrame(f, lateFailedDone);
             f.frame(lateFailedSummary);
@@ -2480,11 +2480,11 @@ for (const [holds, record, ended] of [
     } finally { release(); f.close(); }
 });
 
-// The opposite order: the attempt's own Failed publication lands between the receipt and the answer of the record read
-// after it, and the Continue control's read of the now Failed card can answer first. Only a record that holds the
-// receipt's delivery ends the portal Done; one that does not keeps its Failed.
-for (const [holds, record, shown] of [['the delivered answer', deliveredRecord, 'Done'], ['no delivery', storedFailure, 'Failed']]) {
-    test(`a late Failed publication before an unnumbered Main portal's record answers: the record holds ${holds}`, async () => {
+// The opposite order: the attempt's own Stopped publication lands between the receipt and the answer of the record read
+// after it, and the Continue control's read of the now Stopped card can answer first. Only a record that holds the
+// receipt's delivery ends the portal Done; one that does not keeps its Stopped.
+for (const [holds, record, shown] of [['the delivered answer', deliveredRecord, 'Done'], ['no delivery', storedFailure, 'Stopped']]) {
+    test(`a late Stopped publication before an unnumbered Main portal's record answers: the record holds ${holds}`, async () => {
         const gates = [];
         const held = [0, 1].map(() => new Promise((resolve) => { gates.push(resolve); }));
         const answer = (body) => ({ ok: true, json: async () => body });
@@ -2544,7 +2544,7 @@ for (const [started, reads] of [[2, 0], [1, 1]]) {
             await settle();
             assert.equal(outcome(), 'Done');
             assert.equal(f.reads.length - before, reads, 'a card that started an older attempt reads its record once');
-            logFrame(f, lateFailedDone);  // the attempt's own Failed publication and summary, and a lagging census
+            logFrame(f, lateFailedDone);  // the attempt's own Stopped publication and summary, and a lagging census
             f.frame(lateFailedSummary);
             f.state(partial([], [{ ...audit, task_attempt: 2 }]));
             await settle();
@@ -2616,10 +2616,10 @@ for (const [intervening, shown] of [
 });
 
 // The record read for the receipt speaks for the attempt it holds: a newer attempt keeps the portal open, and the counted
-// attempt without the receipt's delivery keeps its own Failed.
+// attempt without the receipt's delivery keeps its own Stopped.
 for (const [holds, record, finished, phase] of [
     ['a newer running attempt', { task_id: 'w-1', task_attempt: 3, status: 'running' }, '0', 'Working'],
-    ['no delivery', storedFailure, '1', 'Failed'],
+    ['no delivery', storedFailure, '1', 'Stopped'],
 ]) test(`a receipt reaching a portal whose card started an older attempt: its record holds ${holds}`, async () => {
     const f = fixture({ details: { 'w-1': record } });
     try {
@@ -2634,7 +2634,7 @@ for (const [holds, record, finished, phase] of [
     } finally { f.close(); }
 });
 
-test('W3: a portal already showing Failed follows a later Continue that finished between censuses', async () => {
+test('W3: a portal already showing Stopped follows a later Continue that finished between censuses', async () => {
     for (const via of ['binding and final', 'binding', 'final']) {
         const details = {};
         const f = fixture({ details });
@@ -2652,7 +2652,7 @@ test('W3: a portal already showing Failed follows a later Continue that finished
     }
 });
 
-test('W3: an unrelated work in the same Project, or a claim still bound, leaves the Failed card as it was', async () => {
+test('W3: an unrelated work in the same Project, or a claim still bound, leaves the Stopped card as it was', async () => {
     for (const [claim, other] of [['none', 'w-7'], ['bound', 'w-1-c1']]) {
         const details = {};
         const f = fixture({ details });
@@ -2667,7 +2667,7 @@ test('W3: an unrelated work in the same Project, or a claim still bound, leaves 
             for (let pass = 0; pass < 3; pass += 1) { f.state(after); await settle(); }
             assert.ok(!f.card(other), `${claim}: no second card for ${other}`);
             assert.equal(node.hidden, false, 'the old card stays');
-            assert.equal(f.part('w-1', 'live-phase').textContent, 'Failed');
+            assert.equal(f.part('w-1', 'live-phase').textContent, 'Stopped');
             assert.ok(reads() > read, 'the observation made the settled portal read its own record');
             assert.ok(reads() <= read + 2, 'once per observation, never a poll');
             assert.deepEqual(controls(f, 'w-1'), [claim === 'bound' ? 'Retry Continue' : 'Continue']);
@@ -3045,7 +3045,7 @@ for (const order of ['worker before eviction', 'worker after eviction', 'termina
     const expectOrder = (time) => {
         const card = f.card(id), other = f.messages.children.find((row) => row.dataset.historyId === 'middle');
         assert.ok(card && !card.hidden && other, 'the actual card and intervening owner row are visible');
-        assert.equal(f.part(id, 'live-phase').textContent, 'Failed');
+        assert.equal(f.part(id, 'live-phase').textContent, 'Stopped');
         assert.equal(card.dataset.ts, String(at(time) * 1000));
         assert.equal(f.messages.children.indexOf(card) < f.messages.children.indexOf(other), time < '11:15:00', 'feed order');
     };
@@ -3147,7 +3147,7 @@ for (const order of ['both shells leave', 'retry worker first', 'retry terminal 
             if (retry) snapshot(worker(1, '11:04:00')); // a late old attempt cannot take the card back
             const time = retry ? '11:19:00' : '11:05:00';
             placedAt(time);
-            assert.equal(f.part(b, 'live-phase').textContent, 'Failed');
+            assert.equal(f.part(b, 'live-phase').textContent, 'Stopped');
             assert.ok(!f.card(a), 'neither a census nor settlement resurrects A');
 
             // Re-open A's page to make the episode line visible again. Its date and placement must agree.
@@ -3206,7 +3206,7 @@ for (const scenario of ['worker mints retry', 'older history after retry ends', 
             const initial = cardView();
             assert.equal(initial.at, at('11:28:00') * 1000);
             assert.equal(initial.before, false);
-            assert.equal(initial.phase, 'Failed');
+            assert.equal(initial.phase, 'Stopped');
             assert.match(initial.time, new RegExp(`^End time not recorded · added .*${clockAt('11:28:00')}$`));
 
             const oldTime = '2026-10-10T11:08:00Z';
@@ -3216,7 +3216,7 @@ for (const scenario of ['worker mints retry', 'older history after retry ends', 
                 // orders outcome updates; the result carries no publication ts or unobserved terminal_time.
                 ? { ...old, role: 'assistant', text: 'Reading the logs.', is_progress: true, narration: true,
                     current_outcome: { task_id: b, task_attempt: 2, status: 'failed', task_terminal_status: 'failed',
-                        outcome_phase: 'error', outcome_axes: ended.outcome_axes, _result_text_present: false,
+                        outcome_phase: 'cancelled', outcome_axes: ended.outcome_axes, _result_text_present: false,
                         quiet_effective: false, continuation_offer: null, revision: '2026-10-10T11:29:00Z' } }
                 : { ...old, role: 'system', system_type: 'task_evidence', text: '', is_progress: false, narration: false,
                     tool_evidence: { observations: [{ key: 'older-call', tool: 'read_file', fact: 'settled', status: 'ok', ts: oldTime }] } };
@@ -3247,7 +3247,7 @@ for (const scenario of ['worker mints retry', 'older history after retry ends', 
                 await settle();
             }
             assert.deepEqual(cardView(), { at: at('11:18:00') * 1000, before: false,
-                time: `${clockAt('11:18:00')}–${clockAt('11:28:00')}`, phase: 'Failed' });
+                time: `${clockAt('11:18:00')}–${clockAt('11:28:00')}`, phase: 'Stopped' });
         } finally { f.close(); }
     });
 }
