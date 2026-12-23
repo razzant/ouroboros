@@ -143,7 +143,7 @@ def test_a_stable_managed_postcommit_run_serves_a_fresh_ctx(tmp_path, monkeypatc
     assert len(physical_passes) == 2 and restarted._preflight_test_disclosure["receipt"]["status"] == "reused"
     # Its author hears how little of the suite that was, and that this small tree has no test that starts a server.
     said = receipts.reds_note(restarted, managed_git(repo, "rev-parse", "HEAD").stdout.strip())
-    assert "1 of 1 test modules were chosen by what this installation has apart" in said and "NONE of them really starting" in said
+    assert "1 of 1 test modules were chosen by what this installation has apart" in said and "NO proof that its server starts" in said
 
 
 # One process life of the authorized resolver: a fresh interpreter starts as a pool worker

@@ -490,7 +490,7 @@ def reds_note(ctx: Any, commit: str) -> str:
     an official update's resolution ran; ``""`` when neither, or when the proof the task still holds is of another commit
     (``skip_tests``)."""
     from ouroboros.preflight_whose import summary
-    from ouroboros.test_selection import NOT_CHOSEN
+    from ouroboros.test_selection import BOOT_WITNESS, NOT_CHOSEN
 
     proof = getattr(ctx, "_preflight_test_proof", None)
     if not commit or getattr(proof, "head", None) != commit:
@@ -499,8 +499,9 @@ def reds_note(ctx: Any, commit: str) -> str:
     lines = [f"no red test is this change's ({said})."] if said else []
     if getattr(selection, "official", False) and selection.tier != "full":
         lines.append(f"{len(selection.files):,} of {selection.available:,} test modules were chosen by what this installation "
-                     f"has apart from the official version{', NONE of them really starting the server' if selection.unstarted else ''}"
-                     f"; {NOT_CHOSEN}.")
+                     f"has apart from the official version; {NOT_CHOSEN}.")
+    if getattr(selection, "unstarted", False):
+        lines.append(f"NO proof that its server starts: this tree lacks {BOOT_WITNESS}.")
     return "\n\nTests: " + " ".join(lines) if lines else ""
 
 

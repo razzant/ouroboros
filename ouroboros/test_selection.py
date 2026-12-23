@@ -334,7 +334,7 @@ class TestSelection:
 
     @property
     def unstarted(self) -> bool:
-        """An official update's run that proves no real start of the server it resolved."""
+        """An official update's run without the named proof that the server it resolved starts."""
         return self.official and BOOT_WITNESS not in self.files
 
     def scope(self) -> dict:
@@ -347,7 +347,7 @@ class TestSelection:
         """What a run records of this selection, as its JSON copies read back (lists, never tuples)."""
         rule = SELECTION_RULE + ("" if self.tier == "full" else f"; {NOT_CHOSEN}")
         if self.official:
-            rule = OFFICIAL_RULE + (f"NO real start of the server, for this tree lacks {BOOT_WITNESS}; "
+            rule = OFFICIAL_RULE + (f"NO proof that the server starts, for this tree lacks {BOOT_WITNESS}; "
                                     if self.unstarted else "a real start of the server + ") + rule
         record = json.loads(json.dumps({**asdict(self), "rule": rule, "omitted_files": self.available - len(self.files)}))
         # A full run would list every module; its count and the rule say the same far smaller.

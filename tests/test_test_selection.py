@@ -629,7 +629,8 @@ def test_an_official_update_is_measured_from_the_version_it_merges_and_no_file_a
     # A tree that has no such test is told apart: the installed version named it, and a later one may call it otherwise.
     (repo / selection.BOOT_WITNESS).unlink()
     blind = selection.select_tests(repo, base=official, official=True)
-    assert blind.unstarted and f"NO real start of the server, for this tree lacks {selection.BOOT_WITNESS}" in blind.record()["rule"]
+    assert blind.unstarted and f"NO proof that the server starts, for this tree lacks {selection.BOOT_WITNESS}" in blind.record()["rule"]
+    assert selection.select_tests(repo, base=official, official=True, full_tests=True, test_reason="x").unstarted
     write(repo, selection.BOOT_WITNESS)
     # The person's own line would run what the update brought instead, and an ordinary change of these files everything.
     assert set(selection.select_tests(repo).changed) == {"official.py"}
