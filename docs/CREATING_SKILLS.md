@@ -1157,13 +1157,14 @@ tools:
     effect: gesture            # a nonverbal response (a reaction) on one message
     target: channel
     conversation: channel
-    message: timestamp         # required for gesture: the message id argument
+    message: timestamp         # required for gesture, wanted for a deletion or an edit: the message id argument
   - name: slack_history
     effect: read
     target: channel_id
   - name: slack_api            # a generic tool: its own effect, and the calls that deliver words
     effect: write
     target: []
+    description: Calls any Slack Web API method as the connected bot.   # one sentence, shown to Safety with the call
     sends:
       when: {path: [chat.postMessage, chat.update]}   # each (dotted) selector holds one of its values
       target: body.channel
@@ -1206,6 +1207,10 @@ contributes:
 - `gesture` adds or removes a reaction-like response on one message, never speech, a pin or an edit. A focus sees its
   door beside the send doors, `message` prefilled only from `event.message.message_id`. With no send door a non-silent
   finish is still posted, so a reaction alone finishes `silent=true`.
+- `description` is one plain sentence on what the tool does and where it acts. Safety reads it (600 characters at most)
+  beside the call as your words, never as the owner's: without it a check sees a name and arguments, and an address it cannot place reads as
+  an unknown recipient. `message` lets it see the text and author of the message a call reacts to, edits or deletes, or
+  that this turn did not receive it.
 - `target`/`conversation`/`thread` attribute each destination; dotted names select nested arguments. Where Places
   apply, independent lists of several conversations and several threads refuse non-read calls, even without `touches`.
   `text` (default: `text`) names the words. Where mode and deployment policy allow, your human's answer on a card
