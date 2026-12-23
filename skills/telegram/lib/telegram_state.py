@@ -785,6 +785,14 @@ def _told_event(event: Dict[str, Any], sub_event: str) -> str:
     return _SUBAGENT_ENDED_AS.get(outcome_phase({}, event), sub_event)  # a frame without its facts keeps its own word
 
 
+def _cut_cause(event: Dict[str, Any]) -> str:
+    """Why a helper nobody stopped was cut off, in the host's own sentence; '' for every other ending."""
+    from ouroboros.outcome_ending import outcome_ending
+    from ouroboros.project_dialogue import _completion_verdict
+
+    return _completion_verdict({}, event, include_review_details=False) if outcome_ending({}, event) == "cut" else ""
+
+
 def _subagent_card_text(event: Dict[str, Any], sub_event: str, lang: str) -> str:
     """One subagent's card: a status header plus the latest work note.
 
@@ -810,6 +818,8 @@ def _subagent_card_text(event: Dict[str, Any], sub_event: str, lang: str) -> str
         cost = 0.0
     if sub_event in _SUBAGENT_TERMINAL and cost > 0:
         header += f" · ${cost:.2f}"
+    if sub_event == "cancelled" and (cause := _cut_cause(event)):
+        header += f"\n{cause}"
     # Live work commentary: the in-flight note, or the result/summary on finish. A
     # delegated run's observation carries its typed parts: the card then leads with the
     # executor's attributed latest words (an earlier one when this batch had none), then
