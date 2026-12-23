@@ -66,15 +66,15 @@ def outcome_ending(result: Dict[str, Any], event: Dict[str, Any]) -> str:
 def stopped_by(row: Dict[str, Any]) -> str:
     """Who ended a stored work that reads Stopped, for the mind, whose lines say it beside the word: alone the word could
     sound like my human's wish to leave the work. ``""`` for every other ending."""
-    ending = outcome_ending(row, {})
-    if ending == "cut":
-        return "cut off, nobody stopped it"
-    if ending != "stop":
-        return ""
     from ouroboros.task_finalization import owner_ended
 
-    if owner_ended(row):
+    ending = outcome_ending(row, {})
+    if ending not in DISPLAY_PHASE:
+        return ""
+    if owner_ended(row):  # a provider that never answered their Wrap up included
         return "by my human"
+    if ending == "cut":
+        return "cut off, nobody stopped it"
     origin = row.get("cancel_origin") if isinstance(row.get("cancel_origin"), dict) else {}
     if origin.get("source"):
         return f"cancelled by {origin['source']}"

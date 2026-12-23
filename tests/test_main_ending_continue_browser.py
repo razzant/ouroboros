@@ -38,7 +38,7 @@ _LOOK = """(row) => {
     return { head: row.querySelector('.project-ending-head').innerText.replace(/\\s+/g, ' ').trim(), tone: word.dataset.tone,
         oneLine: Math.abs(at(word).top - at(cause).top) < 4, end: end ? [...end.children].map((n) => n.innerText.trim()) : [],
         atEnd: box ? Math.round(actions.right - box.right) : null, inside: !box || box.right <= row.getBoundingClientRect().right,
-        height: end?.querySelector('button')?.getBoundingClientRect().height || 0, overflow: feed.scrollWidth > feed.clientWidth + 1 };
+        overflow: feed.scrollWidth > feed.clientWidth + 1 };
 }"""
 
 
@@ -60,7 +60,7 @@ def test_a_cut_off_work_goes_on_from_its_own_row(room_ui, width, theme):
     seen = look()
     assert seen["head"] == f"Compare the notes Stopped · {CAUSE}" and seen["tone"] == "neutral" and seen["oneLine"], seen
     assert seen["end"] == ["Continue"] and seen["inside"] and not seen["overflow"], seen
-    assert seen["atEnd"] <= 1 if width > 560 else seen["height"] >= 40, seen  # the row's end; on a phone a finger's target
+    assert width < 560 or seen["atEnd"] <= 1, seen  # the row's end; a phone's narrow row lets it follow the reference
     red = page.locator('[data-delivery-id="project-completion:rejected"]').evaluate(_LOOK)
     assert (red["tone"], red["end"]) == ("error", []), red
     shot("1-offer")

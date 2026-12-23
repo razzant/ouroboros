@@ -9,7 +9,7 @@ import pytest
 
 from ouroboros import agent_task_pipeline as pipeline, loop, loop_transport
 from ouroboros import usage_accounting as accounting
-from ouroboros.outcome_ending import outcome_ending
+from ouroboros.outcome_ending import outcome_ending, stopped_by
 from ouroboros.project_dialogue import _completion_verdict, completion_status_label
 from ouroboros.task_results import load_task_result, write_task_result
 from supervisor.owner_stop import HOST_STOP_PREFIX, REASON_OWNER_STOPPED_DIRECT_TURN, owner_stop_control_id
@@ -146,6 +146,7 @@ def test_accepted_provider_wait_control_survives_storage_and_both_presenters(tmp
     assert all(completion_status_label(row, {}) == "Stopped" for row in (stored, *rows))  # the raw saved record too
     # One word; who ended it is the ending's own fact: the accepted Stop now, or a Wrap up the provider never let answer.
     assert {outcome_ending(row, {}) for row in (stored, *rows)} == {"stop" if button == "stop_now" else "cut"}
+    assert stopped_by(stored) == "by my human", "the mind never reads its human's Wrap up as an accident"
     controls = []
     if button == "stop_now":
         for change in ({"cancel_origin": {**stored["cancel_origin"], "control_reason": "deadline_local"}},

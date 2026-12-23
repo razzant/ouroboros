@@ -188,7 +188,7 @@ export function childLineCause(frame) {
     const earlier = evt.outcome_axes?.execution?.earlier_stop;
     const originless = !evt.cancel_origin && typeof earlier === 'string' && Boolean(earlier) && stop;
     const stopped = (evt.task_completion ?? evt.outcome_axes?.execution?.task_completion)?.action === 'stop';
-    const failed = ['error', 'cut'].includes(outcome), lostFiles = outcome === ARTIFACT_FAILURE_CAUSE;
+    const failed = FELL_SHORT.includes(outcome), lostFiles = outcome === ARTIFACT_FAILURE_CAUSE;
     const composed = cancelled || originless || stopped || taskStoppedWithSummary(evt) || evt.terminal_plan_review_open === true
         || evt.outcome_axes?.execution?.plan_review || failed || (['completed', 'completed_warn'].includes(event) && (evt.outcome_axes || debt !== undefined))
         || (event === 'cancelled' && Array.isArray(debt));  // an origin-less stop folds its custody debt; a stated list, [] too, answers the stamp — no actor
@@ -482,7 +482,7 @@ function taskReasonView(evt, codes, { includeDetails = true, leftoverFiles = tru
     const reviewCause = !taskStoppedWithSummary(evt) && decision?.status
         && (decision.status !== 'accepted' || Object.hasOwn(TASK_CAUSE_PHRASES, decisionCause))
         && (['done', 'warn'].includes(severity) || explicitAuthorStop(decision)
-            || ((taskFellShort(evt) || (stop && authorStop)) && decision.status !== 'accepted' && !custody
+            || ((FELL_SHORT.includes(outcome) || (stop && authorStop)) && decision.status !== 'accepted' && !custody
                 && ['', 'final_message'].includes(reason))) ? decisionCause : '';
     const bypass = { budget_exhausted: 'acceptance_bypassed_budget_exhausted', round_limit: 'acceptance_bypassed_round_limit',
         finalization_grace: 'acceptance_bypassed_deadline', deadline_local: 'acceptance_bypassed_deadline',
@@ -514,7 +514,7 @@ function taskReasonView(evt, codes, { includeDetails = true, leftoverFiles = tru
         const veto = objective?.receipt_veto;
         const receipt = veto?.reason === reason && typeof veto.detail === 'string' && veto.detail.trim().replace(/\s+/g, ' ');
         const candidate = record.completion_notice?.provider_incident;
-        const incident = taskFellShort(evt) && ['provider_unavailable', 'context_capacity'].includes(reason)
+        const incident = FELL_SHORT.includes(outcome) && ['provider_unavailable', 'context_capacity'].includes(reason)
             && typeof candidate === 'string' && candidate.trim();
         const key = configuredActorCauseKey(reason === 'plan_review_advisory' ? planReviewKey(record, reason)
             : deliveredAnswerCause(record, reason) || resourceRefusalCause(record, reason), execution);
@@ -597,7 +597,8 @@ export function taskOutcomeSeverity(evt) {
 }
 
 /** No accepted result, and nobody's decision to stop: its cause is owed on every surface, whatever its colour. */
-export const taskFellShort = evt => ['error', 'cut'].includes(taskOutcome(evt));
+const FELL_SHORT = ['error', 'cut'];
+export const taskFellShort = evt => FELL_SHORT.includes(taskOutcome(evt));
 
 // The one classification of an ending; Python twin outcome_ending.outcome_ending, pinned by outcome_phase_parity.json.
 function taskOutcome(evt, record = normalizeTaskTerminalRecord(evt)) {
