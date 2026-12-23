@@ -706,6 +706,16 @@ def _mirror_progress_enabled(settings: Dict[str, Any]) -> bool:
     return raw in ("on", "true", "1", "yes")
 
 
+def _reply_wait_here(event: Dict[str, Any]) -> bool:
+    """The host's two lines about a reply asked for in Telegram whose model is out of reach (``reply_wait``): that it
+    waits, and that the model answers again. The web shows the wait on a card; here typing has gone dark and nothing
+    else says why, so they come with progress hidden too, under the address the host proved for the turn
+    (``chat_references.live_transport``). A reply asked for on the web has its card there."""
+    transport = event.get("transport")
+    return isinstance(transport, dict) and transport.get("kind") == "telegram" \
+        and bool(transport.get("host_address") and transport.get("reply_wait"))
+
+
 def _child_row_held_for_root(api, event: Dict[str, Any]) -> bool:
     """Whether a child's card-internal host row stays out of this chat for now.
 
