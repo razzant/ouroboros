@@ -118,10 +118,11 @@ records nor keys) and with a long `timeout_sec`, since one answer can take minut
 installation that holds the records; `OUROBOROS_DATA_DIR` names it when the records are a copy of its folder. Its records,
 settings and Costs stay as they are: the run keeps its own ledger, prints what it spent and removes it.
 
-**Money.** `--up-to` has to cover every answer before the first is asked, each at the provider's public price as if nothing
-were cached and it were as long as the recorded one. A repeat costs about a tenth where the provider caches the request; of a
-Safety check on Claude only the instruction is cached. A subscription, or a route without a known price, is bounded only by
-the number of answers.
+**Money.** The plan names who pays: a connection, the installation's default key (and when it is not the key that paid then),
+or a subscription account. `--up-to` has to cover every answer before the first is asked, each at the provider's public price
+as if nothing were cached and it were as long as the recorded one. A repeat costs about a tenth where the provider caches the
+request; of a Safety check on Claude only the instruction is cached. A subscription, or a route without a known price, is
+bounded only by the number of answers.
 
 **What it cannot do.** It asks only the provider, connection, address and pinned account the call went to. The address is in
 the installation's usage ledger; where that has none, the plan says so beside today's. One answer is not what happens ten steps later, and

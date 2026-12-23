@@ -131,6 +131,7 @@ def test_until_a_sum_is_named_it_only_says_what_would_be_asked(install):
     assert "-Say SAFE or DANGEROUS." in done.stdout and "+Be strict." in done.stdout and KEY not in done.stdout
     # 1,000 tokens in, 100 out at $1 a thousand, twice three answers; the new words are a little longer
     assert "6 answers cost at most about $7." in done.stdout and "Nothing was asked" in done.stdout
+    assert "Paid by the installation's default openai-compatible key." in done.stdout
     assert Provider.asked == []
     refused = reask(install, call(install, "safe"), "--up-to", "3")
     assert refused.returncode == 2 and "does not fit" in refused.stdout and Provider.asked == []
@@ -194,9 +195,10 @@ def test_what_a_record_masks_is_asked_masked_even_where_the_raw_copy_is_kept_too
 
 
 @pytest.mark.parametrize("usage, target, model, left_out", [
-    ({"provider": "anthropic"}, {"provider": "anthropic", "connection": "work"}, "anthropic@work::m", ""),  # its usage names none
+    ({"provider": "anthropic", "then": {"credential_sha256": "0" * 64}},  # its usage names no connection
+     {"provider": "anthropic", "connection": "work", "api_key": "k"}, "anthropic@work::m", ""),
     ({"provider": "openai-compatible", "connection": "default"}, {"provider": "openai-compatible", "connection": "lan"}, "m", "today it would go to"),
-    ({"provider": "openai-compatible", "at": "https://old.example/v1"}, {"provider": "openai-compatible"}, "m", "it went to https://old.example; today"),
+    ({"provider": "openai-compatible", "then": {"endpoint": "https://old.example/v1"}}, {"provider": "openai-compatible"}, "m", "it went to https://old.example; today"),
     ({"provider": "openrouter"}, {"provider": "openrouter"}, "openai/gpt-x:online", "search the web"),
     ({"provider": "anthropic"}, OSError("switched off"), "anthropic@work::m", "not there today"),
 ])
@@ -207,13 +209,15 @@ def test_a_route_is_the_recorded_one_or_the_call_is_left_out(monkeypatch, usage,
         return {"base_url": "https://user:secret@api.example/v1", **target}
 
     monkeypatch.setattr("ouroboros.llm_routing.resolve_target", resolve)
-    monkeypatch.setattr(command, "recorded_address", lambda root, usage: usage.get("at", ""))
+    monkeypatch.setattr(command, "recorded_binding", lambda root, usage: usage.get("then", {}))
     case = {"path": pathlib.Path("/data/observability/calls/t/c.json"), "request": {"model": model, "messages": []}, "usage": usage}
     if left_out:
         with pytest.raises(command.LeftOut, match=left_out):
             command.route(case)
     else:
-        assert command.route(case)[1].startswith("https://api.example") and "secret" not in command.route(case)[1]
+        goes = command.route(case)
+        assert goes["address"].startswith("https://api.example") and "secret" not in str(goes)
+        assert goes["payer"] == "connection work, not the key that paid then"
 
 
 def test_a_server_that_moved_since_does_not_get_the_old_words(install):

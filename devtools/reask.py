@@ -25,6 +25,7 @@ import atexit
 import copy
 import difflib
 import glob
+import hashlib
 import inspect
 import json
 import os
@@ -99,24 +100,24 @@ def recorded(path: Path) -> dict:
             "web": bool(body.get("allow_server_web_search") or (body.get("kwargs") or {}).get("allow_server_web_search"))}
 
 
-def recorded_address(root: Path, usage: dict) -> str:
-    """The endpoint the usage ledger kept for the attempt that answered: the call itself names none. Empty where the
-    ledger did not keep one, and beside a copy of records without it."""
+def recorded_binding(root: Path, usage: dict) -> dict:
+    """The endpoint and the key's fingerprint the usage ledger kept for the attempt that answered: the call itself names
+    neither. Empty where the ledger kept none, and beside a copy of records without it."""
     from ouroboros import usage_store
     from ouroboros.usage_accounting import UsageAccountingError
 
     if not (ids := usage.get("ledger_attempt_ids")) or not (root / usage_store.STORE_REL).is_file():
-        return ""
+        return {}
     try:
         with usage_store.hold(root, write=False, migrate=False, timeout_sec=5, inspect_only=True) as ledger:
-            row = ledger.attempt(ids[-1]) or {}
+            return (ledger.attempt(ids[-1]) or {}).get("provider_receipt_binding") or {}
     except (UsageAccountingError, OSError, sqlite3.Error):
-        return ""
-    return str((row.get("provider_receipt_binding") or {}).get("endpoint") or "")
+        return {}
 
 
-def route(case: dict) -> tuple[str, str]:
-    """The provider and the address a new ask goes to; ``LeftOut`` when the recorded one went elsewhere."""
+def route(case: dict) -> dict:
+    """The provider and the address a new ask goes to, and who pays for it; ``LeftOut`` when the recorded one went
+    elsewhere."""
     from ouroboros.llm_ollama_guard import shown_address
     from ouroboros.llm_routing import resolve_target
     from ouroboros.transport_custody import carries_add_on_charge
@@ -132,11 +133,19 @@ def route(case: dict) -> tuple[str, str]:
     if usage.get("provider") != target.get("provider") or (usage.get("connection") or connection) != connection:
         raise LeftOut(f"it went to {usage.get('provider')}/{usage.get('connection') or 'default'}; today it would go to "
                       f"{target.get('provider')}/{connection}")
-    then = recorded_address(case["path"].parents[3], usage)
-    if then and address and then.rstrip("/") != address.rstrip("/"):
-        raise LeftOut(f"it went to {shown_address(then)}; today that connection is {shown_address(address)}")
-    unsure = "" if then or target["provider"] != "openai-compatible" else " (nothing recorded says which server it went to)"
-    return str(target["provider"]), (shown_address(address) if address else "this computer") + unsure
+    provider, then = str(target["provider"]), recorded_binding(case["path"].parents[3], usage)
+    if (was := str(then.get("endpoint") or "")) and address and was.rstrip("/") != address.rstrip("/"):
+        raise LeftOut(f"it went to {shown_address(was)}; today that connection is {shown_address(address)}")
+    unsure = "" if was or provider != "openai-compatible" else " (nothing recorded says which server it went to)"
+    if provider == "claudexor":
+        account = request.get("model_account_override")
+        payer = f"subscription account {account}" if account else "a subscription account its engine picks"
+    else:  # a key that was replaced since is another person's bill
+        payer = f"connection {connection}" if connection != "default" else f"the installation's default {provider} key"
+        key = hashlib.sha256(str(target.get("api_key") or "").encode("utf-8")).hexdigest()
+        payer += ", not the key that paid then" if then.get("credential_sha256") not in (None, key) else ""
+    return {"provider": provider, "address": (shown_address(address) if address else "this computer") + unsure,
+            "payer": "nobody, it runs here" if provider == "local" else payer}
 
 
 # --- what should differ ----------------------------------------------------------------------------------------------
@@ -288,7 +297,8 @@ def plan(case: dict, times: int, printed: list[str]) -> str:
     differ alike (``printed``: the last difference); what was answered."""
     usage, most = case["usage"], case["most"]
     then = "" if usage.get("cost") is None else f" (it cost {usd(usage['cost'])} then)"
-    facts = [f"{times * len(most)} answers cost " + ("no known sum" if None in most else f"at most about {usd(times * sum(most))}") + then]
+    facts = [f"{times * len(most)} answers cost " + ("no known sum" if None in most else f"at most about {usd(times * sum(most))}") + then,
+             f"paid by {case['payer']}"]
     facts += [f"{case['masked']} masked secrets are read as masks"] if case["masked"] else []
     facts += ["the provider's web search was on then and is off now"] if case["web"] else []
     turns = [row for row in case["request"]["messages"] if row.get("role") == "assistant"]
@@ -394,7 +404,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{path}\n   {case['at']}  {case['kind']}  {case['usage'].get('prompt_tokens') or 'unknown'} tokens read by "
                       f"{case['request']['model']}  → {glance(shown(case['message']))}")
                 continue
-            case["provider"], case["address"] = route(case)
+            case.update(route(case))
             case["versions"] = [("same words", case["request"]), *((name, version(case["request"], steps)) for name, steps in edits)]
             case["most"] = [price(case, request) for _, request in case["versions"]]
         except LeftOut as why:
@@ -408,7 +418,7 @@ def main(argv: list[str] | None = None) -> int:
     most = [value for case in cases for value in case["most"]] * args.times
     priced = [value for value in most if value is not None]
     print(f"{len(most)} answers" + (f": at most about {usd(sum(priced))}, when none is read from the cache and each is as long as the recorded one" if priced else "")
-          + (f"; {len(most) - len(priced)} have no price in dollars, so only their number bounds those" if len(priced) < len(most) else "") + ".")
+          + (f"; {len(most) - len(priced)} have no price in dollars, so only their number bounds those" if len(priced) < len(most) else "") + f". Paid by {'; '.join(dict.fromkeys(case['payer'] for case in cases))}.")
     if args.up_to is None or sum(priced) > args.up_to:
         print("Nothing was asked. " + ("Add --up-to USD to ask." if args.up_to is None else f"That does not fit --up-to {args.up_to:g}."))
         return 0 if args.up_to is None else 2
