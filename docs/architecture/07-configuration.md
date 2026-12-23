@@ -177,7 +177,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_ACCEPTANCE_MAX_IMPROVEMENT_PASSES | (none) | Alias → `OUROBOROS_REVIEW_MAX_CYCLES` (passes + 1) |
 | OUROBOROS_REVIEW_MODEL_TIMEOUT_SEC | unset | Logical review window (late results stay in custody) |
 | OUROBOROS_REVIEW_MAX_TOKENS | 65536 | Env-only: reviewer output budget (floor 8192; proven >=262k routes grow up to 131072 unless lowered) |
-| OUROBOROS_PREFLIGHT_TIMEOUT_SEC | unset | Bounded preflight budget (`preflight_runner.py`; unset 1800, Android 3600, full none) |
+| OUROBOROS_PREFLIGHT_TIMEOUT_SEC | unset | Total time limit of a selected preflight run (`preflight_runner.py`; unset none, never the full suite's) |
 | OUROBOROS_PREFLIGHT_SERIAL | unset | `1` serial pytest; scrubbed from candidate |
 | OUROBOROS_PREFLIGHT_TEST_WORKERS | unset | Env-only: requested xdist workers, capped by memory and other runs (`test_parallelism.py`); scrubbed from candidate |
 | OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS | true | Grant accepted requests before a key is saved (§13) |

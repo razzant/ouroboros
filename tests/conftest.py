@@ -704,8 +704,7 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "program_observations: explicitly exercise and join vendor-program observation work")
     evidence = os.environ.get("OUROBOROS_TEST_EVIDENCE_ROOT")
     if not getattr(config.option, "ci_evidence_dir", None) and evidence and _PYTEST_ROOT is not None:
-        config.option.ci_evidence_dir = os.environ.get("OUROBOROS_PRECOMMIT_SESSION_DIR") or str(
-            pathlib.Path(evidence) / ("pytest-" + _PYTEST_ROOT.name))
+        config.option.ci_evidence_dir = str(pathlib.Path(evidence) / ("pytest-" + _PYTEST_ROOT.name))
     _hold_selected_reports(config)
     if _PYTEST_ROOT is not None:
         config.inicfg["cache_dir"] = str(_PYTEST_ROOT / "pytest-cache")
@@ -1484,7 +1483,6 @@ def _reset_executing_source_baseline_between_tests(monkeypatch):
     from ouroboros import preflight_receipts
 
     monkeypatch.setattr(preflight_receipts, "_baseline", None)
-    monkeypatch.setattr(preflight_receipts, "_precommit_reader", None)
 
 
 @pytest.fixture(autouse=True)

@@ -591,6 +591,8 @@ export class WS {
                 if (!event.offerStateRead || first) return;
                 first = initial(owns); recover = retry;
             } };
+            // An earlier attempt ended unopened. A room mounted after that end never heard its `close` (#5848).
+            if (!previouslyConnected && attempt > 1) event.failedSetup = true;
             try {
                 this.emit('open', event);
             } finally {  // a throwing listener still surfaces; the version read and the queued frames do not wait on it
