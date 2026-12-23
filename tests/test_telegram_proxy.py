@@ -8,59 +8,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import importlib.util
 import json
 import logging
 import shutil
-import sys
-import types
-from pathlib import Path
 
 import httpx
 import pytest
 
-_ROOT = Path(__file__).resolve().parents[1] / "skills" / "telegram"
-_PACKAGE = "telegram_proxy_test"
-_TOKEN = "123456:SECRET-BOT-TOKEN"
+from tests._telegram_bridge import _PACKAGE, _ROOT, _TOKEN, _Api, _load  # noqa: F401 - _PACKAGE for importers
+
 _PROXY = "socks5://owner:proxy-secret@127.0.0.1:1080"
-
-
-def _load():
-    for name in [key for key in sys.modules if key == _PACKAGE or key.startswith(f"{_PACKAGE}.")]:
-        sys.modules.pop(name, None)
-    package = types.ModuleType(_PACKAGE)
-    package.__path__ = [str(_ROOT)]
-    sys.modules[_PACKAGE] = package
-    spec = importlib.util.spec_from_file_location(f"{_PACKAGE}.plugin", _ROOT / "plugin.py")
-    plugin = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = plugin
-    assert spec.loader is not None
-    spec.loader.exec_module(plugin)
-    return plugin, sys.modules[f"{_PACKAGE}.lib.telegram_api"], sys.modules[f"{_PACKAGE}.lib.telegram_notifier"]
-
-
-class _Api:
-    """PluginAPI stand-in: ``get_settings`` answers only what was granted and asked for."""
-
-    def __init__(self, state_dir, granted):
-        self.state_dir = Path(state_dir)
-        self.granted = dict(granted)
-        self.logs = []
-
-    def get_state_dir(self):
-        return str(self.state_dir)
-
-    def get_settings(self, keys):
-        return {key: self.granted[key] for key in keys if key in self.granted}
-
-    def get_runtime_info(self):
-        return {"data_dir": str(self.state_dir)}
-
-    def get_skill_token(self):
-        return types.SimpleNamespace(use_in_request=lambda: "skill-token")
-
-    def log(self, level, message, **_fields):
-        self.logs.append((level, message))
 
 
 @pytest.mark.parametrize("value", [

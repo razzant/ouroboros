@@ -743,6 +743,16 @@ def _child_row_held_for_root(api, event: Dict[str, Any]) -> bool:
     return status not in FINAL_STATUSES
 
 
+def _native_tables(event: Dict[str, Any], chat_id: int, text: str) -> bool:
+    """Whether ``text``'s tables go as Telegram's own: those of a message of Ouroboros's in the owner's private chat,
+    unless parts already saved for it hold their earlier form."""
+    source = event.get("text") if event.get("text") is not None else event.get("content")
+    return (chat_id > 0 and text == source and event.get("role") in (None, "", "assistant")
+            and event.get("system_type") in (None, "", "proactive_message", "main_notice", "relay_reply")
+            and not any(event.get(key) for key in ("notice", "annotation_type", "is_progress", "card_row", "terminal_receipt"))
+            and not getattr(OUTBOUND_JOURNAL.get(), "older_tables", False))
+
+
 def _child_final_report(event: Dict[str, Any]) -> bool:
     """Whether a row is a child task's own final report to its parent, never sent here.
 
