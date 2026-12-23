@@ -95,6 +95,15 @@ test('the name-substring remainder is disclosed: unknown names with no typed fac
     assert.equal(summarizeLogEvent({ type: 'extension_ws', level: 'error', message: 'handler raised' }).body, 'handler raised');
 });
 
+test('a helper\'s ending in Logs says its card\'s word: cut off or never started is stopped, a rejected result failed', () => {
+    const helper = (extra) => summarizeLogEvent({ type: 'send_message', is_progress: true, delegation_role: 'subagent',
+        subagent_task_id: 'kid', subagent_role: 'reader', ...extra }).headline;
+    const failed = { subagent_event: 'failed', status: 'failed' };
+    assert.equal(helper({ ...failed, reason_code: 'subagent_executor_unavailable' }), 'reader — stopped');
+    assert.equal(helper({ ...failed, outcome_axes: { objective: { status: 'fail', source: 'task_acceptance_review' } } }), 'reader — failed');
+    assert.equal(helper({ subagent_event: 'completed', status: 'completed' }), 'reader — completed');
+});
+
 test('a delegated harness run is not labelled as a subagent in the fan-out row (#318)', () => {
     const delegated = summarizeLogEvent({
         type: 'swarm_fanout', role: 'delegated_run', requested_count: 1, task_group_id: 'g1',
