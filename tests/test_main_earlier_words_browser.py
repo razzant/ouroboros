@@ -43,6 +43,7 @@ def _said(minute: int, text: str, **fields) -> dict:
 FIRST = ("**The page** opens in 0.9 s instead of 3.4 s.\n\nThe pictures now load as they come into view, and the list keeps "
          "its place when you come back to it.\n\n- the catalogue: 1.1 s\n- a film: 0.7 s\n- search: 0.4 s")
 LONG = "\n\n".join(f"Part {n}. The restore reads one volume after another and says what it found in each." for n in range(1, 30))
+TALL = "\n\n".join(LONG.split("\n\n")[:14])
 WORKS = {
     203: [_word(203, 6, "page", FIRST, **PAGE),
           _word(203, 7, "cloud", "The nightly copy ran at 03:10 and finished in eleven minutes; the restore test comes next.", **CLOUD),
@@ -71,7 +72,16 @@ _WORDS = """() => Object.fromEntries([...document.querySelectorAll('#chat-messag
         said: row.querySelector('.msg-time')?.textContent, time: part('.chat-earlier-time'), dot: part('.chat-earlier-dot'),
         name: part('.chat-earlier-name'), text: part('.chat-earlier-words'), caret: part('.ui-caret') }];
 }))"""
-# Every painted frame from now on: where each row in sight is drawn, how tall, and whether it is a line.
+# What the room itself draws a Project, a name and quiet words with.
+_INK = """() => ['--project', '--text-meta', '--text-secondary'].map((name) => {
+    const probe = document.querySelector('#chat-messages').appendChild(document.createElement('i'));
+    probe.style.color = `var(${name})`;
+    const { color } = getComputedStyle(probe);
+    probe.remove();
+    return color;
+})"""
+# Every painted frame from now on: where each row in sight is drawn, how tall, and whether it is a line; and every line and
+# every message of a work that stands whole, in sight or not.
 _FRAMES = """() => {
     const feed = document.querySelector('#chat-messages'), frames = window.__earlier = [];
     const frame = () => {
@@ -82,7 +92,8 @@ _FRAMES = """() => {
             const r = row.dataset.rowAddress && row.getBoundingClientRect();
             if (r && r.height && r.bottom > box.top && r.top < bottom) rows[row.dataset.rowAddress] = [r.top, r.height, row.classList.contains('is-folded')];
         }
-        frames.push({ rows, lines: [...feed.children].filter((n) => n.classList.contains('is-folded')).map((n) => n.dataset.rowAddress) });
+        const said = [...feed.querySelectorAll(':scope > [data-system-type="main_notice"]')], folded = (n) => n.classList.contains('is-folded');
+        frames.push({ rows, lines: said.filter(folded).map((n) => n.dataset.rowAddress), whole: said.filter((n) => !folded(n)).map((n) => n.dataset.rowAddress) });
         requestAnimationFrame(frame);
     };
     requestAnimationFrame(frame);
@@ -176,6 +187,8 @@ def test_what_a_work_said_before_is_a_line_and_opens_where_it_stands(room_ui, si
     assert [seen[address]["name"]["text"] for address in LINES] == ["Film page", CLOUD["project_name"], "Ouroboros", "Film page", CLOUD["project_name"]]
     assert first["text"]["text"].startswith("The page opens in 0.9 s instead of 3.4 s. The pictures now load"), first["text"]
     assert first["dot"]["paint"] == second["dot"]["paint"] != seen[C]["dot"]["paint"], "a Project's dot, and Ouroboros's own"
+    room = page.evaluate(_INK)
+    assert [first["dot"]["paint"], first["name"]["color"], first["text"]["color"]] == room, "the room's own inks, not the voice's"
     assert abs(second["top"] - first["top"] - first["height"]) <= 0.5, "neighbouring lines stand close"
     if size == "desk":
         assert first["height"] == 30 and first["name"]["left"] == second["name"]["left"] and first["text"]["left"] == second["text"]["left"], seen
@@ -290,11 +303,7 @@ def test_older_history_lands_with_its_lines_and_moves_nothing(room_ui):
     settle_frames(page)
     frames = _frames(page)
     assert _lines(page) == ["row:chat:1027", "row:chat:1047", *LINES], transport.reads
-    for frame in frames:
-        assert all(frame["rows"].get(address, [0, 0, True])[2] for address in ("row:chat:1027", "row:chat:1047")), "never painted whole"
-    joined = next(i for i, frame in enumerate(frames) if "row:chat:1027" in frame["lines"])
-    kept = frames[joined - 1]["rows"].keys() & frames[joined]["rows"].keys()
-    assert kept, frames[joined]
+    assert not [frame for frame in frames if {"row:chat:1027", "row:chat:1047"} & set(frame["whole"])], "no frame has them whole"
 
 
 def test_a_quote_and_the_search_open_the_message_they_land_on(room_ui):
@@ -396,8 +405,9 @@ def test_on_his_return_to_main_what_grew_old_meanwhile_is_a_line_at_once(room_ui
     assert E in _lines(page) and 0 <= line["y"] - (bar["y"] + bar["height"]) <= 40, (line, bar)
 
 
-def test_a_line_near_the_composer_rises_to_be_read_and_gives_the_newest_message_back(room_ui):
-    late = [_said(212, "And the copy?"), _word(212, 6, "copy", FIRST, **CLOUD), _said(213, "Go on."),
+@pytest.mark.parametrize("text", [FIRST, TALL], ids=["fits", "tall"])
+def test_a_line_by_the_composer_opens_in_place_or_rises_and_gives_the_newest_message_back(room_ui, text):
+    late = [_said(212, "And the copy?"), _word(212, 6, "copy", text, **CLOUD), _said(213, "Go on."),
             _word(213, 6, "copy", "The copy is whole.", **CLOUD)]
     page, transport = _open(room_ui, [[*NEWEST, *late]], viewport=DESK)
     line = _line(page, "row:chat:2126")
@@ -406,13 +416,32 @@ def test_a_line_near_the_composer_rises_to_be_read_and_gives_the_newest_message_
     line.click()
     _settled(page)
     box = _at(page, "row:chat:2126").bounding_box()
-    assert box["y"] <= before + 1 and box["y"] + box["height"] <= composer + 1, (box, before, composer)
+    if text == FIRST:
+        assert abs(box["y"] - before) <= 1 and box["y"] + box["height"] <= composer, "he follows the newest, yet the row pressed stays"
+    else:
+        assert box["y"] < before - 20 and abs(box["y"] + box["height"] - composer) <= 1, (box, before, composer)
     line.click()
     _settled(page)
     transport.send(_live(_word(214, 6, "copy", LONG, **CLOUD)))
     _at(page, "row:chat:2146").wait_for()
     _rest(page)
     assert page.locator(FEED).evaluate("f => f.scrollHeight - f.scrollTop - f.clientHeight") <= 2, "he follows the newest again"
+
+
+@pytest.mark.parametrize("motion", ["no-preference", "reduce"])
+def test_the_rows_around_ride_to_their_places_unless_motion_is_reduced(room_ui, motion):
+    page, _ = _open(room_ui, [NEWEST], viewport=DESK)
+    page.emulate_media(reduced_motion=motion)
+    _to(page, A)
+    played = """(address) => { const feed = document.querySelector('#chat-messages');
+        feed.querySelector(`:scope > [data-row-address="${address}"] > .chat-earlier-line`).click();
+        return Object.fromEntries(feed.getAnimations({ subtree: true }).filter((a) => a.effect.target.dataset.rowAddress).map((a) => [
+            a.effect.target.dataset.rowAddress, a.effect.getKeyframes().some((frame) => /[1-9]/.test(frame.transform || ''))])); }"""
+    for _ in ("opens", "folds"):
+        rows = page.evaluate(played, A)
+        assert A in rows and not rows[A], "it fades in where it stands"
+        assert (B in rows and rows[B]) == (motion != "reduce"), rows
+        _settled(page)
 
 
 def test_a_project_room_keeps_every_message_whole(room_ui):
