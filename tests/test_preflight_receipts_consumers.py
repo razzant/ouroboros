@@ -668,13 +668,16 @@ def test_inventory_phases_distinguish_failures_from_worker_loss_of_a_run_that_di
     from ouroboros.preflight_inventory import compact_inventory, read_inventory
 
     failed, lost, unknown = (f"tests/test_a.py::test_{kind}" for kind in ("sum", "product", "other"))
-    rows = [{"event": "collection", "ids": [failed, lost, unknown]},
+    hung = "tests/test_a.py::test_hung"
+    rows = [{"event": "collection", "ids": [failed, lost, unknown, hung]},
+            *({"event": "running", "nodeid": node} for node in (failed, lost, unknown, hung)),
             *({"event": "report", "nodeid": node, "outcome": "failed", "when": phase}
               for node, phase in zip((failed, lost, unknown), ("call", "???", "unknown-phase"))),
             {"event": "finish", "exitcode": 1}]
     (tmp_path / "inventory-parallel.jsonl").write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
     row, error = read_inventory(tmp_path, "parallel")
-    assert error and row["failed"] == [failed, lost, unknown]
+    assert error and row["failed"] == [failed, lost, unknown] and row["in_flight"] == [hung]
+    assert compact_inventory({"parallel": row})["parallel"]["in_flight"] == [hung]
     run, section = _attempt(tmp_path, inventory=compact_inventory({"parallel": row}),
                             verdict=lambda _e, _r: "⚠️ PRE_PUSH_TEST_ERROR: pytest timed out")
     assert run["failures_from"] == "inventory"

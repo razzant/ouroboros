@@ -65,9 +65,17 @@ def _exact_proof(ctx, repo, commit, *, require_full):
 
 
 def full_proof_error(ctx, repo, commit="") -> str:
-    if _exact_proof(ctx, repo, commit, require_full=True) is not None:
-        return ""
-    return "a full exact-tree test proof is required; selected, skipped or stale evidence cannot qualify"
+    """Why ``commit`` cannot be published by itself, or ``""``. A push carries every unpublished commit below it, so a
+    test that was red before this one counts as such only on a commit already published."""
+    from ouroboros.preflight_receipts import accepted_reds
+
+    if _exact_proof(ctx, repo, commit, require_full=True) is None:
+        return "a full exact-tree test proof is required; selected, skipped or stale evidence cannot qualify"
+    kept = accepted_reds(ctx)
+    unpublished = [start for start in kept.get("starts", ())
+                   if not _git(repo, "for-each-ref", "--count=1", "--contains", start, "refs/remotes").stdout.strip()]
+    return (f"{len(kept['before'])} of its tests were already red on {unpublished[0][:12]}, which is not published: "
+            "the push would carry what broke them") if unpublished else ""
 
 
 def _start_gap(kept, onto) -> str:

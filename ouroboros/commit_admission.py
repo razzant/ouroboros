@@ -526,13 +526,14 @@ class PreflightTestProof(NamedTuple):
         if self.selection is not None:
             return self.selection.tier
         from ouroboros.preflight_inventory import MODULE
-        from ouroboros.preflight_runner import DEFAULT_PYTEST_ARGS
+        from ouroboros.preflight_runner import DEFAULT_PYTEST_ARGS, SINGLE_PASS_ARGS
 
         specs = self.workload[0]
         complete = ([spec[0] for spec in specs] == ["parallel", "serial"]
                     and all(spec[1][0] == "tests/" for spec in specs))
-        single = tuple(DEFAULT_PYTEST_ARGS)  # OUROBOROS_PREFLIGHT_SERIAL's one pass, or an explicitly empty argv
-        legacy = len(specs) == 1 and tuple(specs[0][1]) in (single, (*single, "-p", MODULE))
+        # OUROBOROS_PREFLIGHT_SERIAL's one pass, or an explicitly empty argv.
+        legacy = len(specs) == 1 and tuple(specs[0][1]) in {
+            (*args, *plugin) for args in (DEFAULT_PYTEST_ARGS, SINGLE_PASS_ARGS) for plugin in ((), ("-p", MODULE))}
         return "full" if complete or legacy else "selected"
 
     def covers(self, candidate: PreflightTestProof | None) -> bool:

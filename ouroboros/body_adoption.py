@@ -932,15 +932,15 @@ def settle_on_boot(data_dir: Any, repo_dir: Any, *, supervisor_ready: bool) -> D
 
         branch = _git(repo_dir, "symbolic-ref", "-q", "--short", "HEAD", check=False).stdout.strip()
         _record_checkout_facts({"current_branch": branch, "current_sha": result["sha"]})
-        tier = str(result["tests"].get("tier") or "")
+        tier = str(result["tests"].get("tier") or ("no" if result["tests"].get("missing") else "unrecorded"))
         if tier != "full":
             # This boot's automatic push needs full evidence; ordinary later pushes are separate.
             # Neither the branch nor a tag is pushed and nothing schedules it later: the intent stays
             # on record, withheld rather than failed or done.
             result["publication"] = {"status": "withheld", "branch": branch, "sha": result["sha"],
-                                     "tier": tier or "unrecorded",
+                                     "tier": tier,
                                      **({"created_tag": result["created_tag"]} if result.get("created_tag") else {})}
-            published(f"Publication withheld: this adoption rests on {tier or 'unrecorded'} test evidence "
+            published(f"Publication withheld: this adoption rests on {tier} test evidence "
                       "and the automatic post-adoption push needs a full run, so nothing was pushed.")
             _log(data_dir, "body_adoption_publication",
                  {"id": result["adoption_id"], "cand": result["sha"], "old": result["previous"]}, **result["publication"])

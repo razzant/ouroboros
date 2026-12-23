@@ -10,7 +10,7 @@ import pathlib
 
 import pytest
 
-from ouroboros import preflight_receipts as receipts, preflight_runner as pr, preflight_whose as whose
+from ouroboros import body_candidate, preflight_receipts as receipts, preflight_runner as pr, preflight_whose as whose
 from tests._preflight_gate import (  # noqa: F401 -- the gate's shared fixtures
     _ctx, _git, _receipt_files, _tiny_repo, _usable_node, gate_env, receipt_python,
 )
@@ -35,7 +35,7 @@ def test_a_worker_dies():
     os._exit(7)
 
 
-@pytest.mark.serial("exclusive")
+@pytest.mark.exclusive
 def test_alone_and_red():
     raise OSError("no such device here")
 
@@ -54,6 +54,7 @@ def test_red_after_it_passed(left):
 def test_queued_behind_the_dead_worker(n):
     assert n < 6
 '''
+UNLOADED = "web/tests/unloadable.test.js"
 UNIMPORTABLE = "import a_module_this_computer_lacks\n\n\ndef test_never_collected():\n    pass\n"
 # Red the first time it runs in a gate's own scratch, green ever after.
 FLAKY = '''import pathlib
@@ -66,7 +67,12 @@ def test_red_once():
     SEEN.touch()
     assert not first
 '''
-SOUND = '''from product import answer
+SOUND = '''import os
+import pathlib
+
+import pytest
+
+from product import alone, answer, read, start
 
 
 def test_the_answer():
@@ -75,11 +81,66 @@ def test_the_answer():
 
 def test_red_here_too():
     assert answer() == 42 and False, "red before any change"
+
+
+@pytest.mark.exclusive
+def test_in_the_one_process_pass():
+    assert alone() == 42
+
+
+def test_the_service_starts():
+    assert start()
+
+
+def test_every_kind_is_read(subtests):
+    for kind in ("device", "picture"):
+        with subtests.test(kind=kind):
+            assert read(kind) == kind
+
+
+def test_a_copy_laid_out_once_per_run():  # as tests/_worlds.py lays one
+    shared = pathlib.Path(os.environ["OUROBOROS_TEST_TEMP_ROOT"], "worlds")
+    if not shared.is_dir():
+        shared.mkdir()
+        (shared / "OUROBOROS_TEST_SCRATCH.txt").write_text("process-temp\\nshared test worlds of this run\\n")
+        (shared / "copy").write_text(pathlib.Path(__file__).parents[1].joinpath("product.py").read_text())
+    assert "def answer():\\n    return 42" in (shared / "copy").read_text()
 '''
+PRODUCT = """import os
+
+
+def answer():
+    return 42
+
+
+def alone():
+    return 42
+
+
+def read(kind):
+    return None if kind == "device" else kind
+
+
+def start(port="port"):
+    try:
+        raise {"port": OSError("no such device")}[port]
+    except Exception as why:
+        raise RuntimeError("the service did not start") from why
+"""
 WEB = '''const test = require('node:test');
 const assert = require('node:assert');
 test('this computer lacks a font', () => assert.strictEqual('Arial', 'Inter'));
 test('sound', () => assert.ok(true));
+'''
+UNLOADABLE = "require('../the_module_this_computer_lacks.js');\n"
+# A check of the whole session, as the project's own on files its tests left in the repository.
+CONFTEST = '''import pathlib
+
+
+def pytest_sessionfinish(session):
+    if not hasattr(session.config, "workerinput") and pathlib.Path(__file__).with_name("left-behind").exists():
+        print("LEFT BEHIND")
+        session.exitstatus = 1
 '''
 
 
@@ -88,8 +149,8 @@ def repo(tmp_path):
     """A clean starting commit that is already red on this computer in every way a test can be."""
     repo = _tiny_repo(tmp_path, web=_usable_node())
     for name, text in {"tests/test_host.py": HOST, "tests/test_unimportable.py": UNIMPORTABLE, "tests/test_flaky.py": FLAKY,
-                       "tests/test_sound.py": SOUND, "product.py": "def answer():\n    return 42\n",
-                       "a.missing": "", **({"web/tests/host.test.js": WEB} if _usable_node() else {})}.items():
+                       "tests/test_sound.py": SOUND, "tests/conftest.py": CONFTEST, "product.py": PRODUCT, "a.missing": "",
+                       **({"web/tests/host.test.js": WEB, UNLOADED: UNLOADABLE} if _usable_node() else {})}.items():
         (repo / name).write_text(text, encoding="utf-8")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "red on this computer")
@@ -116,7 +177,7 @@ def _ids(rows) -> set:
 
 
 HERE = {"test_this_computer_lacks_a_file", "test_a_worker_dies", "test_alone_and_red", "test_red_after_it_passed",
-        "test_red_here_too", "tests/test_unimportable.py"}
+        "test_red_here_too", "test_every_kind_is_read", "test_the_service_starts", "tests/test_unimportable.py"}
 
 
 def test_a_sound_change_on_a_red_computer_is_accepted_and_every_red_is_named(repo, gate, tmp_path):
@@ -126,7 +187,8 @@ def test_a_sound_change_on_a_red_computer_is_accepted_and_every_red_is_named(rep
     assert verdict is None, verdict
     record = _whose(ctx)
     assert record["broken"] == record["unsettled"] == []
-    assert _ids(record["before"]) == HERE | ({"this computer lacks a font"} if _usable_node() else set())
+    assert _ids(record["before"]) == HERE | ({"this computer lacks a font", UNLOADED} if _usable_node() else set())
+    assert len(record["before"]) == len(_ids(record["before"]))  # both passes met the module that does not import
     assert _ids(record["flaky"]) == {"test_red_once"}
     assert record["starts"] == [_git(repo, "rev-parse", "HEAD")]
 
@@ -137,7 +199,11 @@ def test_a_sound_change_on_a_red_computer_is_accepted_and_every_red_is_named(rep
         row["id"] for row in record["before"]}
     exhibit = receipts.execution_exhibit(ctx)
     assert exhibit["status"] == receipts.NO_NEW_RED and "gate passed" not in receipts.execution_section(exhibit)
-    assert f"{len(record['before'])} red without this change too: tests/test_host.py::" in receipts.reds_note(ctx)
+    tested = ctx._preflight_test_proof.head
+    assert f"({len(record['before'])} red without this change too: " in receipts.reds_note(ctx, tested)
+    assert receipts.reds_note(ctx, "a later commit, whose tests were skipped") == ""
+    unnamed = {**document, "not_this_change": {**document["not_this_change"], "starts": []}}
+    assert receipts._record_problem(unnamed, document["identity"], ()) == "the accepted red tests are not named"
     (moved,) = document["not_this_change"]["reads_otherwise"]
     assert "b.missing" in moved["now"] and "b.missing" not in moved["without"]
 
@@ -148,18 +214,38 @@ def test_a_sound_change_on_a_red_computer_is_accepted_and_every_red_is_named(rep
 
 
 def test_what_the_change_broke_stops_it_beside_the_reds_that_were_there(repo, gate, tmp_path):
-    (repo / "product.py").write_text("def answer():\n    raise KeyError('gone')\n", encoding="utf-8")
-    (repo / "tests" / "test_new.py").write_text("def test_new():\n    assert not 'red from birth'\n", encoding="utf-8")
+    for name, text in {
+            "product.py": PRODUCT.replace("    return 42\n", "    raise KeyError('gone')\n", 1).replace(
+                "return 42", "return 42 if 'PYTEST_XDIST_WORKER' in os.environ else 41").replace("else kind", "else None").replace(
+                '="port"', '="prt"'),
+            "tests/test_new.py": "def test_new():\n    assert not 'red from birth'\n",
+            "tests/test_unimportable.py": "import the_module_this_change_forgot\n" + UNIMPORTABLE,
+            **({UNLOADED: "throw new RangeError('this change');\n" + UNLOADABLE} if _usable_node() else {})}.items():
+        (repo / name).write_text(text, encoding="utf-8")
     verdict, ctx = gate()
     record = _whose(ctx)
-    # A test that was red already and now fails another way was broken too: a name alone would have excused it.
-    assert _ids(record["broken"]) == {"test_the_answer", "test_red_here_too", "test_new"}
-    assert _ids(record["before"]) >= HERE - {"test_red_here_too"} and record["unsettled"] == []
     without = {row["id"].split("::")[-1]: list(row["without"].values()) for row in record["broken"]}
-    assert without == {"test_the_answer": ["passes"], "test_red_here_too": ["fails another way"], "test_new": ["no such test"]}
+    # A test that was red already and now fails another way was broken too: a name alone would have excused it.
+    assert without == {
+        "test_the_answer": ["passes"], "test_red_here_too": ["fails another way"], "test_new": ["no such test (new, or renamed)"],
+        "test_in_the_one_process_pass": ["passes"],  # asked again on an xdist worker it would pass
+        "test_every_kind_is_read": ["fails another way"],  # one of its cases was red already, not this one
+        "test_the_service_starts": ["fails another way"],  # the same words over another first error
+        "test_a_copy_laid_out_once_per_run": ["passes"],  # the copy the changed code laid out answers for no commit before it
+        "tests/test_unimportable.py": ["fails another way"], **({UNLOADED: ["fails another way"]} if _usable_node() else {})}
+    assert _ids(record["before"]) == HERE - set(without) | ({"this computer lacks a font"} if _usable_node() else set())
+    assert record["unsettled"] == []
     broken, _heading, rest = verdict.partition("RED WITHOUT THIS CHANGE TOO")
-    assert "BROKEN BY THIS CHANGE (3)" in broken and "KeyError" in broken and "test_alone_and_red" in rest
+    assert f"BROKEN BY THIS CHANGE ({len(without)})" in broken and "KeyError" in broken and "test_alone_and_red" in rest
     assert ctx._preflight_tests_passed is False and not _receipt_files(tmp_path / "canonical")
+
+
+def test_a_red_session_no_test_owns_stops_the_change_whatever_else_is_red(repo, gate):
+    (repo / "tests" / "left-behind").write_text("", encoding="utf-8")
+    verdict, ctx = gate()
+    assert "LEFT BEHIND" in verdict and ctx._preflight_tests_passed is False
+    result = json.loads((pathlib.Path(ctx._preflight_test_evidence) / "result.json").read_text(encoding="utf-8"))
+    assert result["block_cause"] == "pytest_exit" and "whose" not in result  # nothing was excused: no test was asked
 
 
 def test_a_starting_commit_that_cannot_be_asked_stops_without_blaming(repo, gate, monkeypatch):
@@ -170,7 +256,7 @@ def test_a_starting_commit_that_cannot_be_asked_stops_without_blaming(repo, gate
     verdict, ctx = gate()
     record = _whose(ctx)
     assert record["broken"] == [] and HERE <= _ids(record["unsettled"]) and "BROKEN" not in verdict
-    assert "NOT ESTABLISHED WHOSE" in verdict and "could not be checked out (the disk is full)" in verdict
+    assert "NOT ESTABLISHED WHOSE" in verdict and "could not be asked (the disk is full)" in verdict
     assert ctx._preflight_tests_passed is False
 
 
@@ -198,9 +284,9 @@ def test_an_official_updates_resolution_answers_for_neither_parents_reds(repo, g
     assert record["starts"] == [_git(repo, "rev-parse", f"HEAD^{n}") for n in ((1, 2) if resolving else (1,))]
 
 
-def test_a_candidate_starts_at_the_serving_head_not_at_its_own_last_commit(repo, gate):
+def test_a_candidate_starts_at_the_serving_head_not_at_its_own_last_commit(repo, gate, monkeypatch):
     serving = _git(repo, "rev-parse", "HEAD")
-    (repo / "product.py").write_text("def answer():\n    return 41\n", encoding="utf-8")
+    (repo / "product.py").write_text(PRODUCT.replace("42", "41", 1), encoding="utf-8")
     _git(repo, "commit", "-qam", "a break committed past the gate")
     (repo / "notes.md").write_text("an unrelated edit\n", encoding="utf-8")
     _git(repo, "add", "-A")
@@ -209,6 +295,22 @@ def test_a_candidate_starts_at_the_serving_head_not_at_its_own_last_commit(repo,
     assert "test_the_answer" in _ids(_whose(ctx)["before"])  # red before the last commit
     verdict, ctx = gate(phase="post_commit", base=serving)
     assert "test_the_answer" in _ids(_whose(ctx)["broken"]) and verdict  # and new to the serving body
+    # Before its commit too: the seats must not hear "red before" of what the candidate itself broke.
+    monkeypatch.setattr(body_candidate, "is_bound", lambda ctx: True)
+    monkeypatch.setattr(body_candidate, "adoption_base", lambda ctx: serving)
+    assert pr._starting_commits(repo, pr.PRE_COMMIT_PHASE, None, ctx) == [serving]
+
+
+def test_a_checkout_the_owner_keeps_is_never_set_to_a_starting_commit(tmp_path):
+    from ouroboros import preflight_lanes
+    from ouroboros.test_environment import retain_tree
+    from tests._shared import retire_synthetic_retention
+
+    lanes = preflight_lanes.Lanes({"path": tmp_path}, tmp_path / "repo", tmp_path, None, 8000,
+                                  run_pytest=None, run_web=None, run_git=lambda args: pytest.fail(f"git {args}"))
+    assert retain_tree(tmp_path, "explicit preflight debug retention")
+    assert "kept for you" in lanes._set_to("a starting commit")
+    retire_synthetic_retention(tmp_path, "explicit preflight debug retention")
 
 
 # --- the comparison's own rules -------------------------------------------------------------------------------------
@@ -216,14 +318,24 @@ def test_a_candidate_starts_at_the_serving_head_not_at_its_own_last_commit(repo,
 BUG = ["call", ["AssertionError", "tests/t.py::test: assert found == []"], "assert ['a'] == []"]
 MORE = ["call", BUG[1], "assert ['a', 'b'] == []"]
 OTHER = ["call", ["KeyError", "tests/t.py::test: assert found == []", "product.py::found: raise KeyError()"], "KeyError"]
+UNREAD = ["call", [], "its failure could not be read (AssertionError)"]
+# The same raise, reached through a statement the change edited; and one with the same words from another place.
+DEVICE, EDITED, ELSEWHERE = (["call", ["OSError", "tests/t.py::test: start(1)", *way], "no such device"] for way in (
+    ["product.py::start: return device(port)", "product.py::device: raise OSError(WHY)"],
+    ["product.py::start: return device(number)", "product.py::device: raise OSError(WHY)"],
+    ["product.py::start: return device(port)", "product.py::other: raise OSError(WHY)"]))
 
 
 def _judge(seen, *starts, unanswered=()):
     record = whose.judge({"t": [(kind, [failure] if failure else []) for kind, failure in seen]}, unanswered,
                          [(f"start{n}", {"t": (kind, [failure] if failure else [])} if kind else {})
                           for n, (kind, failure) in enumerate(starts)])
-    (answer,) = [key for key in ("broken", "before", "flaky", "unsettled") if record[key]] or [""]
-    return answer, record
+    return next((key for key in ("broken", "before", "flaky", "unsettled") if record[key]), ""), record
+
+
+def test_a_failure_seen_once_beside_a_known_one_is_named():
+    _answer, record = _judge([("red", OTHER), ("red", BUG)], ("red", BUG))
+    assert _ids(record["before"]) == _ids(record["flaky"]) == {"t"} and record["flaky"][0]["failures"] == [OTHER]
 
 
 @pytest.mark.parametrize("seen,starts,answer", [
@@ -233,7 +345,8 @@ def _judge(seen, *starts, unanswered=()):
     ([("red", BUG), ("red", BUG)], [("absent", None)], "broken"),
     ([("red", BUG), ("red", BUG)], [("skipped", None)], "broken"),
     ([("red", OTHER), ("red", OTHER)], [("red", BUG)], "broken"),  # the known red masks nothing
-    ([("red", BUG), ("red", OTHER)], [("red", BUG)], "broken"),  # every failure seen with the change must be known
+    ([("red", BUG), ("red", OTHER)], [("red", BUG)], "broken"),  # what it says alone is what the start is asked about
+    ([("red", ["call", ["Timeout"], "Timeout (>300s)"]), ("red", BUG)], [("red", BUG)], "before"),  # a crowded first run
     ([("red", BUG), ("passed", None)], [], "flaky"),
     ([("red", BUG), ("skipped", None)], [("red", BUG)], "unsettled"),
     ([("red", BUG)], [("red", BUG)], "unsettled"),  # never asked again: the budget ended
@@ -241,12 +354,87 @@ def _judge(seen, *starts, unanswered=()):
     ([("red", BUG), ("red", BUG)], [(None, None)], "unsettled"),  # the starting commit gave no answer
     ([("red", BUG), ("red", BUG)], [("passed", None), ("red", BUG)], "before"),  # either parent explains it
     ([("red", BUG), ("red", BUG)], [("passed", None), (None, None)], "unsettled"),
+    ([("red", UNREAD), ("red", UNREAD)], [("red", UNREAD)], "unsettled"),  # two unread failures are no known one
+    ([("red", BUG), ("red", BUG)], [("red", UNREAD)], "unsettled"),
+    ([("red", UNREAD), ("red", UNREAD)], [("passed", None)], "broken"),
+    ([("red", EDITED), ("red", EDITED)], [("red", DEVICE)], "before"),
+    ([("red", ELSEWHERE), ("red", ELSEWHERE)], [("red", DEVICE)], "broken"),
     ([("passed", None)], [], ""),
 ])
 def test_the_answer_to_whose_a_red_is(seen, starts, answer):
     found, record = _judge(seen, *starts)
     assert found == answer and whose.stops(record) is (answer in ("broken", "unsettled"))
     assert bool(whose.excused(record)) is (answer in ("before", "flaky"))
+
+
+def test_an_interpreter_kept_inside_the_checkout_is_no_part_of_a_failure(tmp_path, monkeypatch):
+    """A checkout's own `.venv` puts pytest's frames under its root, and a copy beside it has none of them: counted as
+    the tree's statements, they made a red that was there before read as another failure (run 51206147363)."""
+    import runpy
+    import sys
+    from types import SimpleNamespace
+
+    from ouroboros import preflight_inventory as inventory
+
+    inventory.selection_passes(None, temp_root=tmp_path / "scratch")
+    (path,) = sorted(pr.probe_dir(tmp_path / "scratch").glob(f"{inventory.MODULE}_*.py"))[:1]
+    root = tmp_path / "checkout"
+    installed, own, elsewhere = files = [root / ".venv/lib/python3.12/site-packages/_pytest/runner.py", root / "tests/test_a.py",
+                                         tmp_path / "elsewhere/test_a.py"]
+    for file in files:
+        file.parent.mkdir(parents=True)
+        file.touch()
+    monkeypatch.setattr(sys, "prefix", str(root / ".venv"))
+    monkeypatch.chdir(root)
+    plugin = runpy.run_path(str(path))
+    plugin["pytest_configure"](SimpleNamespace(invocation_params=SimpleNamespace(dir=root)))
+    assert plugin["_source_of"](own) == "tests/test_a.py"
+    assert {plugin["_source_of"](place) for place in (installed, elsewhere, "<frozen importlib._bootstrap>")} == {""}
+    # A worker pytest-timeout ended is told from one the test itself killed.
+    ended, died = (plugin["_failure"](SimpleNamespace(failed=True, when="???", ci_timeout_callback=seconds)) for seconds in (300.0, None))
+    assert not whose.same_failure([["crash", died["cause"], ""]], [["crash", ended["cause"], ""]])
+    # A report another hook made a failure afterwards is told by its words, not as a lost worker.
+    skipped = SimpleNamespace(failed=True, when="setup", longrepr="UI_BROWSER_SKIPPED: no Caddy here")
+    assert plugin["_failure"](skipped)["cause"] == ["no exception", skipped.longrepr]
+
+
+ROWS = [{"event": "collection", "ids": ["t.py::red", "t.py::green"]},
+        {"event": "report", "nodeid": "t.py::red", "when": "call", "outcome": "failed", "cause": BUG[1], "text": "\u2028"},
+        {"event": "report", "nodeid": "t.py::red", "when": "teardown", "outcome": "passed"},
+        {"event": "report", "nodeid": "t.py::green", "when": "teardown", "outcome": "passed"}]
+END = {"event": "finish", "exitcode": 1}
+
+
+@pytest.mark.parametrize("rows,returncode,answers", [
+    ([*ROWS, END], 1, ("red", "passed", "absent")),
+    ([*ROWS, {**END, "exitcode": None}], 1, ("red", "passed", "absent")),  # Node's reporter does not know its exit status
+    ([*ROWS, END], None, ("red", "none", "none")),  # its time ended while it was closing
+    ([*ROWS, END], 2, ("red", "none", "none")),  # its launcher found processes left behind
+    (ROWS, 1, ("red", "none", "none")),  # it died at its end
+    ([*ROWS, {**END, "session_red": True}], 1, ("red", "none", "none")),  # red for more than the tests it names
+    ([*ROWS[:1], {"event": "collection", "ids": ["t.py::red"]}, *ROWS[1:], END], 1, ("red", "none", "none")),
+    ([ROWS[0], *ROWS[3:], END], 1, ("none", "none", "none")),  # red for nothing it names
+    ([ROWS[0], *ROWS[3:], {**END, "exitcode": 0}], 0, ("none", "passed", "absent")),
+])
+def test_only_a_session_that_came_to_its_own_end_says_a_test_passed_or_is_not_there(tmp_path, rows, returncode, answers):
+    journal = tmp_path / "inventory.jsonl"
+    journal.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
+    session = whose.read_session(journal, returncode)
+    assert tuple(session.answer(f"t.py::{name}")[0] for name in ("red", "green", "gone")) == answers
+    assert (whose.red_session(returncode, journal) is not None) is (returncode == 1 and answers[1] == "passed")
+
+
+def test_what_a_recovered_module_brings_is_asked_too_even_when_its_session_ended_early():
+    """The module does not import at first; its repeat collects two tests and a dead worker takes the second unrun."""
+    red = whose.Session(failures={"t.py": [["collect", ["ImportError"], ""]]}, collected=True, whole=True)
+    early = whose.Session(expected=frozenset({"t.py::a", "t.py::b"}), finished=frozenset({"t.py::a"}), collected=True, whole=True)
+    asked = []
+
+    def alone(ids):
+        asked.append(ids)
+        return early if ids == ["t.py"] else early._replace(expected=frozenset(ids), finished=frozenset(ids))
+    tries, unanswered = whose.attempts(red, None, alone)
+    assert asked == [["t.py"], ["t.py::b"]] and unanswered == [] and tries["t.py::b"] == [("passed", [])]
 
 
 def test_a_test_that_never_ran_with_the_change_stops_it():

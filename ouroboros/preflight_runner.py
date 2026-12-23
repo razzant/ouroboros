@@ -36,6 +36,8 @@ from ouroboros.test_environment import gate_root
 
 
 DEFAULT_PYTEST_ARGS = ["tests/", "-q", "--tb=line", "--no-header"]
+# The one legacy pass: like every other, it runs on past a module that does not import.
+SINGLE_PASS_ARGS = [*DEFAULT_PYTEST_ARGS, "--continue-on-collection-errors"]
 
 # SSOT for the costly marker lanes that never belong in a local/gate run. It is
 # byte-identical to the ``-m`` expression in pyproject.toml ``addopts`` and is
@@ -180,7 +182,7 @@ def _preflight_pass_specs(
         explicit = list(pytest_args)
         return [_make_pass("single", explicit or list(DEFAULT_PYTEST_ARGS))]
     if _serial_escape_hatch_enabled():
-        return [_make_pass("single", list(DEFAULT_PYTEST_ARGS))]
+        return [_make_pass("single", list(SINGLE_PASS_ARGS))]
     target, *output_flags = DEFAULT_PYTEST_ARGS
     return [
         _make_pass(
@@ -1102,16 +1104,18 @@ def _parallelism_lost(spec, probe_module, temp_root, max_output) -> Optional[str
         "workers observed: " + (", ".join(sorted(observed)) or "none"), max_output)
 
 
-def _pass_block(spec, result, elapsed, remaining, timeout, inventory_error,
+def _pass_block(spec, result, elapsed, remaining, timeout, inventory_error, in_flight,
                 recorded, collected, probe_module, temp_root, agent_python, max_output):
     """The runner's order of blockers. ``pytest_exit`` is the one a red test explains (``whose.red_session``)."""
     returncode, output, reap_error = result
     if reap_error:
         return "containment", _containment_failed(spec.label, reap_error, max_output)
     if returncode is None:
+        running = ", ".join(map(whose.label, in_flight[:5]))
         return "timeout", _with_timeout_excerpt(
             f"⚠️ PRE_PUSH_TEST_ERROR: pytest timed out after {remaining:.0f} seconds "
-            f"in the {spec.label} pass (total budget {timeout} seconds)", output, max_output)
+            f"in the {spec.label} pass (total budget {timeout} seconds)"
+            + (f"; {len(in_flight)} test(s) were running, first {running}" if running else ""), output, max_output)
     if inventory_error and returncode in (0, _PYTEST_EXIT_NO_TESTS):
         return "inventory", f"⚠️ PRE_PUSH_TEST_ERROR: PREFLIGHT_INVENTORY: {spec.label}: {inventory_error}"
     if returncode == _PYTEST_EXIT_NO_TESTS or returncode == 0 and collected == 0:
@@ -1128,15 +1132,18 @@ def _pass_block(spec, result, elapsed, remaining, timeout, inventory_error,
 
 
 def _starting_commits(repo: pathlib.Path, phase: str, base: Optional[str], ctx) -> list:
-    """The commits the tested change started from, where its red tests are asked again: the serving HEAD a candidate is
-    measured from (``base``), else its own parent. An official update being resolved has two, the person's HEAD and the
-    official version: a test red in either on this computer is not the resolution's. Whatever else a merge brings in is
-    its change. What Git cannot name is left out, and a red with no starting commit stays unsettled."""
+    """The commits the tested change started from, where its red tests are asked again: where a candidate left the
+    serving line (``base`` once it is committed; what an earlier commit of its own broke is its change), else its own
+    parent. An official update being resolved has two, the person's HEAD and the official version: a test red in either
+    on this computer is not the resolution's. Whatever else a merge brings in is its change. What Git cannot name is
+    left out, and a red with no starting commit stays unsettled."""
+    from ouroboros import body_candidate
     from ouroboros.tools.registry_guards import _authorized_managed_update_resolver
 
     names = ["HEAD", "MERGE_HEAD"] if phase == PRE_COMMIT_PHASE else ["HEAD^1", "HEAD^2"]
     if ctx is None or not _authorized_managed_update_resolver(ctx):
-        names = [base or names[0]]
+        fork = body_candidate.adoption_base(ctx) if ctx is not None and body_candidate.is_bound(ctx) else ""
+        names = [base or fork or names[0]]
     found = (_run_git(repo, ["rev-parse", "--verify", "--quiet", f"{name}^{{commit}}"]) for name in names)
     return list(dict.fromkeys(proc.stdout.strip() for proc in found if proc.returncode == 0))
 
@@ -1341,11 +1348,13 @@ def _run_hermetic_pytest(
         owed = None if subject is None else subject.workload[4][1] if subject.workload[4] else ()  # web tests bound
         red, said, lost = [], [], None  # red lanes are asked about before anything is decided
         scope_error = node_scope_error(node_result, owed)
-        web = None if lanes.unproven or scope_error else whose.red_session(node_result.get("returncode"), node_result.get("journal"))
         if node_error := node_result.get("error") or scope_error:
+            web = None if lanes.unproven or scope_error else whose.red_session(
+                node_result.get("returncode"), node_result.get("journal"))
             if web is None:
                 evidence["block_cause"] = "node"
                 return _with_retention_notice(node_error, lanes.unproven, worktree, max_output)
+            red.append((None, web))
             said.append(node_error)
         lanes.node = [node_result["node"]] if node_result.get("node") else []  # the passes run the lane's Node
         lanes.unproven = "the bytecode warm did not return, so its teardown is unconfirmed"
@@ -1393,7 +1402,7 @@ def _run_hermetic_pytest(
             recorded = recorded_session(temp_root) if fresh and returncode not in (0, _PYTEST_EXIT_NO_TESTS, None) else None
             cause, message = _pass_block(spec, lane_result, elapsed, remaining, timeout,
                                          inventory_error if selection is not None else "",
-                                         recorded, collected, probe_module, temp_root, agent_python, max_output)
+                                         (inventory.get(spec.label) or {}).get("in_flight") or [], recorded, collected, probe_module, temp_root, agent_python, max_output)
             if message is not None:
                 session = whose.red_session(returncode, evidence["path"] / f"inventory-{spec.label}.jsonl") if (
                     cause == "pytest_exit" and pytest_args is None) else None
@@ -1405,29 +1414,27 @@ def _run_hermetic_pytest(
                 lost = lost or _parallelism_lost(spec, probe_module, temp_root, max_output)
             if returncode == _PYTEST_EXIT_NO_TESTS or (returncode == 0 and collected == 0):
                 empty_passes.append(spec.label)
-        settled, asked = None, red or web is not None
-        if asked:
+        settled = None
+        if red:
             progress("Tests preflight: red tests are asked once more, then without this change")
-            tries, unanswered = lanes.with_change(passes, red, web)
+            asked = lanes.with_change(red)
         if len(empty_passes) == len(passes):
             evidence["block_cause"] = "all_passes_empty"
             return (
                 "⚠️ PRE_PUSH_TEST_ERROR: no tests were collected in any preflight pass — "
                 "a repository with a tests/ directory must yield at least one runnable test"
             )
-        bound = False
-        if ctx is not None:
-            if blocked := packages.drift():
-                return blocked
-            # Read while the checkout still holds the candidate. The Node lane ran exactly the web tests the subject
-            # owes (``node_scope_error`` above), or none.
-            bound = bool(subject) and packages.unchanged(subject, worktree, timeout=timeout, pytest_args=pytest_args,
-                                                         selection=selection)
-        if asked:
-            settled = evidence["whose"] = lanes.without_change(tries, unanswered, starts)
+        # Read while the checkout still holds the candidate. The Node lane ran exactly the web tests the subject owes
+        # (``node_scope_error`` above), or none.
+        bound = bool(subject) and packages.unchanged(subject, worktree, timeout=timeout, pytest_args=pytest_args,
+                                                     selection=selection)
+        if red:
+            settled = evidence["whose"] = lanes.without_change(asked, starts)
             if whose.stops(settled) or lost:
                 evidence["block_cause"] = "red_tests" if whose.stops(settled) else "parallelism"
                 return settled_block(settled, "\n\n".join(said), max_output) if whose.stops(settled) else lost
+        if ctx is not None and (blocked := packages.drift()):  # where a verdict is accepted: a red keeps its own
+            return blocked
         if selection and (problem := inventory_problem(selection, inventory, settled)):
             evidence["block_cause"] = "floor_inventory"
             return f"⚠️ PRE_PUSH_TEST_ERROR: PREFLIGHT_INVENTORY: {problem}"

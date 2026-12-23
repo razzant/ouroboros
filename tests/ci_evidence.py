@@ -1013,7 +1013,7 @@ class _Results:
             row["worker"] = cause["worker"] = getattr(getattr(getattr(report, "node", None), "gateway", None), "id", "")
         seconds = _timeout_callback(output_dir(self.config), report) if crashed else None
         if seconds is not None:  # A fact about this test only; the worker's end stays unexplained beyond it.
-            row["timeout_callback_seconds"] = cause["timeout_callback_seconds"] = seconds
+            row["timeout_callback_seconds"] = cause["timeout_callback_seconds"] = report.ci_timeout_callback = seconds
             reporter = self.config.pluginmanager.get_plugin("terminalreporter")
             if reporter is not None:  # For readers, on its own line after xdist's "F"; this row is the record.
                 reporter.write_line(f"\n[{report.node.gateway.id}] pytest-timeout callback invoked ({seconds:g}s) "

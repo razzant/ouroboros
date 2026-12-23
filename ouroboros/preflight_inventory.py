@@ -24,16 +24,21 @@ SELECT = "--select-test"
 SOURCE = '''import json
 import os
 from pathlib import Path
+import re
+import sys
+import tempfile
 import pytest
 
 _path = Path(__RESULT_PATH__)
 _scope = __SCOPE__
 _only = __ONLY__  # None, or the exact tests, tests with every parameter and whole modules this session owes
 _root = ""
+_installed = ()
 _worker = False
 _selected = None
 _reached = set()
 _collected = None
+_named_loss = False
 
 def _emit(event, **fields):
     if not _worker:
@@ -62,8 +67,11 @@ def pytest_ignore_collect(collection_path, config):
     return True
 
 def pytest_configure(config):
-    global _worker, _root
+    global _worker, _root, _installed
     _worker, _root = hasattr(config, "workerinput"), os.path.realpath(config.invocation_params.dir)
+    # An interpreter kept inside the checkout (.venv, python-standalone) is no part of the tree: a copy beside it has none.
+    _installed = tuple(prefix + os.sep for prefix in map(os.path.realpath, (sys.prefix, sys.base_prefix))
+                       if prefix.startswith(_root + os.sep))
     _emit("start")
 
 @pytest.hookimpl(tryfirst=True)
@@ -74,11 +82,14 @@ def pytest_collection_modifyitems(config, items):
             (_plain(item.nodeid), item.nodeid.split("[", 1)[0], item.nodeid.split("::", 1)[0]))]
 
 def _source_of(path):
+    # A frame of no file (`<frozen importlib._bootstrap>`, in every failed import; `<string>`) has no source to name.
     path = os.path.realpath(str(path))
-    return os.path.relpath(path, _root).replace(os.sep, "/") if path.startswith(_root + os.sep) else ""
+    own = path.startswith(_root + os.sep) and not path.startswith(_installed) and os.path.isfile(path)
+    return os.path.relpath(path, _root).replace(os.sep, "/") if own else ""
 
 def _cause(error):
-    """What failed, as source: the exception's type and the statements of this tree that led to it.
+    """What failed, as source: the exception's type and the statements of this tree that led to it, then the same of
+    the error it was raised over, down to the first.
 
     No line number (an edit above moves it) and no value (it varies): preflight_whose.py compares these. A module
     that does not import is the exception behind pytest's CollectError; a syntax error is also its own line. A test
@@ -93,13 +104,18 @@ def _cause(error):
              for entry in info.traceback if (source := _source_of(entry.path))]
     if isinstance(error, SyntaxError):
         chain.append(f"{_source_of(error.filename) or error.filename}: {(error.text or '').strip()}")
-    return [type(error).__name__, *chain], info.exconly(tryshort=True)
+    said, under = info.exconly(tryshort=True), error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+    first, words = _cause(under) if under is not None else ([], "")
+    return [type(error).__name__, *chain, *first], said + (f"; over {words}" if words else "")
 
 def _explain(report, call):
     try:
-        found = _cause(call.excinfo.value) if call is not None and call.excinfo else (["no exception"], str(report.longrepr))
-    except Exception as failure:  # an exception that cannot be read stays a failure, one that matches no other
-        found = (["unreadable: " + type(failure).__name__], "")
+        if call is not None and call.excinfo:
+            found = _cause(call.excinfo.value)
+        else:  # a strict xfail that passed, a skip the lane forbids: its words are all there is
+            found = (["no exception", str(report.longrepr)], str(report.longrepr))
+    except Exception as failure:  # stays a failure, with no cause: the comparison settles nothing by it
+        found = ([], f"its failure could not be read ({type(failure).__name__})")
     report.gate_cause, report.gate_text = found
 
 @pytest.hookimpl(hookwrapper=True)
@@ -114,8 +130,26 @@ def pytest_make_collect_report(collector):
     if report.failed:
         _explain(report, getattr(report, "call", None))
 
+def _case(report):
+    # Which case of a test this is (`subtests.test(kind="page")`): one of them red already excuses no other. An address
+    # and a folder of this run are no part of its name.
+    context = getattr(report, "context", None)
+    if context is None:
+        return {}
+    said = ", ".join([context.msg or "", *(f"{name}={value}" for name, value in sorted(context.kwargs.items()))])
+    places = [os.environ.get("OUROBOROS_TEST_TEMP_ROOT") or _root, tempfile.gettempdir()]
+    places += [os.path.realpath(place) for place in places]
+    return dict(case=re.sub("|".join(["0x[0-9a-fA-F]+", *(re.escape(place) + r"""[^\\s'"]*[/\\\\]""" for place in places)]), "", said))
+
 def _failure(report):
-    return dict(cause=getattr(report, "gate_cause", ["worker lost"]), text=getattr(report, "gate_text", "")) if report.failed else {}
+    if not report.failed:
+        return {}
+    if report.when == "???":  # a dead worker says nothing; tests/ci_evidence.py found whether pytest-timeout had ended it
+        return dict(cause=["worker lost", *(["at the test's time limit"] if getattr(report, "ci_timeout_callback", None) else [])],
+                    text="")
+    if not hasattr(report, "gate_cause"):  # made a failure after its report was (tests/browser_lane.py: no screen may skip)
+        _explain(report, None)
+    return dict(cause=report.gate_cause, text=report.gate_text)
 
 def pytest_sessionstart(session):
     identity = getattr(session.config, "_ci_evidence_session", None)
@@ -139,18 +173,33 @@ def _plain(nodeid):
 def pytest_xdist_node_collection_finished(node, ids):
     _emit_collection([_plain(nodeid) for nodeid in ids])
 
+def pytest_runtest_logstart(nodeid):
+    _emit("running", nodeid=_plain(nodeid))
+
 def pytest_runtest_logreport(report):
+    global _named_loss
+    _named_loss |= report.when == "???"  # xdist's report of the test a dead worker was running
+    if report.failed and re.fullmatch("contains [0-9]+ failed subtests?", str(report.longrepr)):
+        return  # pytest's count of cases each reported by itself: no failure of its own
     if report.when == "teardown" or report.skipped or report.failed:
-        _emit("report", nodeid=_plain(report.nodeid), when=report.when, outcome=report.outcome, **_failure(report))
+        _emit("report", nodeid=_plain(report.nodeid), when=report.when, outcome=report.outcome, **_case(report), **_failure(report))
 
 def pytest_collectreport(report):
     if report.failed or report.skipped:
         _emit("collector", nodeid=report.nodeid, outcome=report.outcome, **_failure(report))
 
+class _Given(int):
+    """The status pytest gave the session, told apart from an equal one a check of the whole session assigned."""
+
 @pytest.hookimpl(hookwrapper=True, tryfirst=True)
 def pytest_sessionfinish(session, exitstatus):
+    given = session.exitstatus = _Given(session.exitstatus)
     yield
-    _emit("finish", exitcode=int(session.exitstatus))
+    # tests/conftest.py fails a session that left files in the repository, and one whose worker died between tests: a
+    # red no test owns, whatever else is red.
+    unowned = (session.exitstatus is not given and int(session.exitstatus) != 0
+               or getattr(session.config, "_ouroboros_worker_crash", None) and not _named_loss)
+    _emit("finish", exitcode=int(session.exitstatus), **({"session_red": True} if unowned else {}))
 '''
 
 
@@ -192,15 +241,17 @@ def selection_passes(selection, *, probe_module="", temp_root=None, inventory_di
             for spec in pr._preflight_pass_specs(probe_module=probe_module)]
 
 
-def repeat_pass(spec, ids, label, *, alone, temp_root, inventory_dir):
-    """``spec`` again over exactly ``ids`` (tests, and modules that did not collect). ``alone``: one test at a time on
-    one xdist worker, whichever pass a test belongs to, so neither load nor a neighbour decides and a dead worker costs
-    one round, not the session; a pass that never used xdist repeats as it is."""
+def repeat_pass(spec, ids, label, *, alone, temp_root, inventory_dir, here=True):
+    """``spec`` again over exactly ``ids`` (tests, and modules that did not collect), in the process that pass runs
+    its tests in: a break only one of them shows is a break. ``alone``: one xdist worker, so neither load nor a
+    neighbour decides and a dead worker costs one round, not the session. Not ``here`` (a starting commit): which
+    pass a test belongs to may be what the change changed, so the ids alone choose."""
     from ouroboros import preflight_runner as pr
 
     args = spec.args[spec.args.index("tests/") + 1:-2]  # what ``_placed`` put around it goes
     if alone and spec.parallel:
         args[args.index("-n") + 1] = "1"
+    if not here and "-m" in args and pr.LANE_EXCLUSION_EXPR in args[args.index("-m") + 1]:
         args[args.index("-m") + 1] = pr.LANE_EXCLUSION_EXPR
     modules = sorted({node.split("::", 1)[0] for node in ids})
     return pr._make_pass(label, _placed(args, modules, sorted(ids), temp_root=temp_root,
@@ -241,6 +292,8 @@ def read_inventory(temp_root, label):
                   "exitcode": rows[-1].get("exitcode") if rows and rows[-1]["event"] == "finish" else None}
         if failures:
             result["failed_phases"] = [r["when"] for r in failures]
+        if cut := sorted({r["nodeid"] for r in rows if r["event"] == "running"} - set(result["executed"]) - set(result["failed"])):
+            result["in_flight"] = cut  # started, with no end on record: what a stopped session was running
         if sessions := [row["session"] for row in rows if row["event"] == "evidence_session"]:
             if len(sessions) != 1 or not isinstance(sessions[0], str) or not sessions[0]:
                 raise ValueError("ambiguous evidence session")
@@ -289,6 +342,7 @@ def compact_inventory(inventory):
             "failed": failed[:_LISTED_IDS],
             **({"failed_phases": phases[:_LISTED_IDS]} if isinstance(phases, list) and len(phases) == len(failed)
                else {}),
+            **({"in_flight": row["in_flight"][:_LISTED_IDS]} if row.get("in_flight") else {}),
             "missing": sorted((Counter(expected) - Counter(executed)).elements())[:_LISTED_IDS],
             "unexpected": sorted((Counter(executed) - Counter(expected)).elements())[:_LISTED_IDS],
             "exitcode": row.get("exitcode"),

@@ -261,7 +261,7 @@ def _record_problem(document: Any, identity: dict, node_tests) -> str:
                           ("result", NO_NEW_RED if kept else "passed")):
         if document.get(key) != expected:
             return f"{key} does not match"
-    if kept and not (isinstance(kept, dict) and isinstance(kept.get("starts"), list)
+    if kept and not (isinstance(kept, dict) and isinstance(kept.get("starts"), list) and bool(kept["starts"]) >= bool(kept.get("before"))
                      and any(isinstance(kept.get(key), list) and kept[key] for key in ("before", "flaky"))):
         return "the accepted red tests are not named"
     scope = identity.get("scope")
@@ -483,11 +483,13 @@ def accepted_reds(ctx: Any) -> dict:
     return dict(preflight_proof_disclosure(ctx, proof).get("not_this_change") or {}) if isinstance(proof, PreflightTestProof) else {}
 
 
-def reds_note(ctx: Any) -> str:
-    """What the author is told beside an accepted run that was not all green; ``""`` when it was."""
+def reds_note(ctx: Any, commit: str) -> str:
+    """What the author is told beside ``commit`` when the run that accepted it was not all green; ``""`` when it was, or
+    when the proof the task still holds is of another commit (``skip_tests``)."""
     from ouroboros.preflight_whose import summary
 
-    said = summary(accepted_reds(ctx))
+    head = getattr(getattr(ctx, "_preflight_test_proof", None), "head", None)
+    said = summary(accepted_reds(ctx)) if commit and head == commit else ""
     return f"\n\nTests: no red test is this change's ({said})." if said else ""
 
 
@@ -553,7 +555,7 @@ def execution_exhibit(ctx: Any, *, otherwise: str = "", staged: Optional[dict] =
     except Exception:
         bound = False
     if not bound:
-        return {"status": "not_run", "reason": "the green run's proof does not cover this candidate",
+        return {"status": "not_run", "reason": "the accepted run's proof does not cover this candidate",
                 "observed": [_green_run(ctx, proof, subject), *_host_runs(ctx, staged)]}
     event = preflight_proof_disclosure(ctx, proof)
     receipt = dict(event.get("receipt") or {})
@@ -1090,7 +1092,7 @@ def _reds_lines(kept: Any, indent: str = "") -> list:
     counts, starts = kept.get("counts") or {}, ", ".join(str(sha)[:12] for sha in kept.get("starts") or ())
     lines = [f"{indent}- {title} ({len(kept[key])} of {counts.get(key, 'an unknown number')}): {json.dumps(kept[key])}."
              for key, title in (("before", f"Red the same way without this change, on {starts}"),
-                                ("flaky", "Red once with this change, passed when asked again alone")) if kept.get(key)]
+                                ("flaky", "Seen once with this change, and not again when asked alone")) if kept.get(key)]
     if rows := kept.get("reads_otherwise"):
         lines.append(f"{indent}- The change altered what {counts.get('reads_otherwise', len(rows))} of the first say while "
                      "the failing statements stayed the same. Judge whether it added a failure of its own:")
@@ -1236,7 +1238,7 @@ def observe_commit_tests(ctx: Any, before: tuple, skip_tests: bool, forced: bool
     if getattr(ctx, "_preflight_tests_passed", None) is not True:
         return None, "not run: the suite is disabled or no lane applies"
     if event.get("type") == "preflight_test_proof" and event.get("action") == "reused":
-        source = "an unsigned durable receipt" if (event.get("receipt") or {}).get("status") == "reused" else "a passing run of this process"
+        source = "an unsigned durable receipt" if (event.get("receipt") or {}).get("status") == "reused" else "an earlier run of this process"
         return None, f"not run: {source} already covers the candidate"
     executed = event.get("type") == "preflight_test_proof" and event.get("action") == "created"
     return "executed" if executed else "completed", (

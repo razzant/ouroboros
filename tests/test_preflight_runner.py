@@ -363,7 +363,11 @@ def test_serial_escape_hatch_forces_single_pass(monkeypatch):
     monkeypatch.setenv("OUROBOROS_PREFLIGHT_SERIAL", "1")
     specs = pr._preflight_pass_specs()
     assert len(specs) == 1
-    assert specs[0].args == pr.DEFAULT_PYTEST_ARGS
+    assert specs[0].args == [*pr.DEFAULT_PYTEST_ARGS, "--continue-on-collection-errors"]  # as the two passes run on
+    from types import SimpleNamespace
+
+    from ouroboros.commit_admission import PreflightTestProof
+    assert PreflightTestProof.tier.fget(SimpleNamespace(selection=None, workload=((("single", tuple(specs[0].args)),),))) == "full"
     assert "-n" not in specs[0].args
     assert "-m" not in specs[0].args
     assert specs[0].parallel is False
@@ -814,7 +818,7 @@ def test_a_pass_without_its_own_readable_results_has_no_record(tmp_path):
 def test_unrecorded_crash_asks_for_a_diagnosis_before_any_serial_mark():
     """A worker that dies with no record of why may be a native crash, an OS kill,
     an os._exit or a timeout nothing recorded. Serial fixes only the shared-resource
-    class, so the gate asks for the cause first and never for a retry."""
+    class, so the gate asks for the cause first."""
     from ouroboros.preflight_runner import _classify_pass_result
 
     output = "worker gw0 crashed and worker restarting disabled\n"
@@ -822,7 +826,6 @@ def test_unrecorded_crash_asks_for_a_diagnosis_before_any_serial_mark():
 
     assert "PARALLEL_WORKER_CRASH" in result
     assert "nothing recorded why" in result and "Rerun the test" in result
-    assert "never a flake/retry" in result
     assert "faster or split" not in result
 
 
@@ -948,7 +951,6 @@ def test_a_genuine_crash_is_not_reclassified_by_timeout_text_elsewhere_in_the_ou
 
     assert "PARALLEL_WORKER_CRASH" in result
     assert "nothing recorded why" in result, "a real crash lost its request for a diagnosis"
-    assert "never a flake/retry" in result
     assert "faster or split" not in result
 
 

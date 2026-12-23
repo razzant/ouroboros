@@ -6,6 +6,7 @@ with the change, then on each commit the change started from. What the answers m
 """
 from __future__ import annotations
 
+from pathlib import Path
 import time
 from typing import Optional
 
@@ -39,6 +40,7 @@ class Lanes:
         self.evidence, self.worktree, self.temp_root = evidence, worktree, temp_root
         self.timeout, self.max_output = timeout, max_output
         self.run_pytest, self.run_web, self.run_git = run_pytest, run_web, run_git
+        self.shared = temp_root  # OUROBOROS_TEST_TEMP_ROOT of every session here
         self.started, self.asked, self.node = time.monotonic(), 0, ()
         self.unproven = ""  # armed before a session starts, cleared only by that session's own proven reap
 
@@ -68,8 +70,9 @@ class Lanes:
                      **{"pass": spec.label, "tests_collected": collected()})
         return result
 
-    def _again(self, spec, ids, alone) -> whose.Session:
-        """The recorded answers of one more session over exactly ``ids``; a module this tree lacks is not asked."""
+    def _again(self, spec, ids, *, alone, here=True) -> whose.Session:
+        """The recorded answers of one more session over exactly ``ids``, ``spec``'s (``None``: the Node lane's); a
+        module this tree lacks is not asked."""
         from ouroboros.preflight_inventory import repeat_pass
 
         web = spec is None
@@ -78,56 +81,72 @@ class Lanes:
         ids = [node for node in ids if node.split("::", 1)[0] not in missing]
         left = self.left()
         if not ids or left is not None and left <= 0:
-            return whose.Session(collected=not ids, missing=missing)
+            return whose.Session(collected=not ids, missing=missing, whole=not ids)
         self.asked += 1
         if web:
             result = self.web(whose.web_files(ids), alone=True) or {}
-            leaked, journal = result.get("reap_error"), result.get("journal")
+            code, leaked, journal = result.get("returncode"), result.get("reap_error"), result.get("journal")
         else:
             label = f"again-{self.asked}"
-            leaked = self.pytest(repeat_pass(spec, ids, label, alone=alone, temp_root=self.temp_root,
-                                             inventory_dir=self.evidence["path"]))[2]
+            code, _said, leaked = self.pytest(repeat_pass(spec, ids, label, alone=alone, temp_root=self.temp_root,
+                                                          inventory_dir=self.evidence["path"], here=here))[:3]
             journal = self.evidence["path"] / f"inventory-{label}.jsonl"
         if leaked:
             raise Leaked(_containment_failed(f"again-{self.asked}", leaked, self.max_output))
-        return whose.read_session(journal)._replace(missing=missing) if journal else whose.Session(missing=missing)
+        return whose.read_session(journal, code)._replace(missing=missing) if journal else whose.Session(missing=missing)
 
-    def with_change(self, specs, passes, web) -> tuple:
-        """``(tries, unanswered)`` of the red lanes: ``passes`` as ``[(spec, session)]``, ``web`` the Node lane's session.
-        A test is asked again under the run's own xdist pass, whichever of ``specs`` it was red in."""
+    def with_change(self, red) -> list:
+        """``[(spec, tries, unanswered)]`` of the red lanes, ``red`` as ``[(spec, session)]``."""
         from ouroboros.test_evidence import DURATIONS_POINTER
 
         (self.temp_root / DURATIONS_POINTER).unlink(missing_ok=True)  # a partial file's time is no weight
-        self.alone = next((spec for spec in specs if spec.parallel), specs[0] if specs else None)
-        tries, unanswered = whose.attempts(
-            [session for _spec, session in passes], lambda index, ids: self._again(passes[index][0], ids, False),
-            lambda ids: self._again(self.alone, ids, True))
-        if web is not None:
-            more, left = whose.attempts([web], lambda _index, ids: self._again(None, ids, True),
-                                        lambda ids: self._again(None, ids, True))
-            tries, unanswered = {**tries, **more}, unanswered + left
-        return tries, unanswered
+        return [(spec, *whose.attempts(session, lambda ids, spec=spec: self._again(spec, ids, alone=False),
+                                       lambda ids, spec=spec: self._again(spec, ids, alone=True))) for spec, session in red]
 
-    def without_change(self, tries, unanswered, starts) -> dict:
-        """The settlement, once each starting commit was asked what stayed red with the change and no earlier one explained."""
-        answers, unasked = [], {}
+    def without_change(self, asked, starts) -> dict:
+        """The settlement of ``with_change``'s lanes, once each starting commit was asked what stayed red with the change
+        and no earlier one explained."""
+        answers: list = [[] for _lane in asked]
+        unasked = {}
         for commit in starts:
-            known = {row["id"] for row in whose.judge(tries, (), answers)["before"]} if answers else set()
-            owed = [node for node in whose.persistent(tries) if node not in known]
-            if not owed:
+            owed = []
+            for (_spec, tries, _unanswered), seen in zip(asked, answers):
+                known = {row["id"] for row in whose.judge(tries, (), seen)["before"]}
+                owed.append([node for node in whose.persistent(tries) if node not in known])
+            if not any(owed):
                 break
-            found: dict = {}
             if problem := self._set_to(commit):
                 unasked[commit] = problem
-            else:
-                for web in (True, False):
-                    if ids := [node for node in owed if node.startswith("web/") is web]:
-                        found.update(whose.ask(lambda ids, web=web: self._again(None if web else self.alone, ids, True), ids)[0])
-            answers.append((commit, found))
-        return {**whose.judge(tries, unanswered, answers), **({"unasked": unasked} if unasked else {})}
+            for (spec, _tries, _unanswered), seen, ids in zip(asked, answers, owed):
+                seen.append((commit, {} if problem or not ids else whose.ask(
+                    lambda ids, spec=spec: self._again(spec, ids, alone=True, here=False), ids, here=False)[0]))
+        record = whose.together([whose.judge(tries, unanswered, seen)
+                                 for (_spec, tries, unanswered), seen in zip(asked, answers)])
+        return {**record, **({"unasked": unasked} if unasked else {})}
+
+    def _forget_built(self) -> str:
+        """Remove what this run's sessions built for each other (``tests/_worlds.py``: copies of the source, installed
+        bodies): laid out by the changed code, it would answer for a starting commit."""
+        from ouroboros.test_environment import SCRATCH_MARKER
+        from ouroboros.test_evidence import remove_scratch_tree
+
+        try:
+            for marker in list(Path(self.shared).glob(f"*/{SCRATCH_MARKER}")):
+                if "shared test " in marker.read_text(encoding="utf-8"):
+                    remove_scratch_tree(marker.parent)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return f"what the change's tests built is still there: {exc}"
+        return ""
 
     def _set_to(self, commit: str) -> str:
-        """Set the checkout to ``commit`` with nothing of the change or of its tests left in it, ignored files included."""
+        """Set the checkout to ``commit`` with nothing of the change or of its tests left in it, ignored files included.
+        One the owner asked to keep (``OUROBOROS_PREFLIGHT_KEEP``, a diagnostic folder inside it) stays as it is."""
+        from ouroboros.test_environment import RETENTION_MARKER
+
+        if (self.temp_root / RETENTION_MARKER).exists():
+            return "this run's checkout is kept for you as the change's tests left it"
+        if problem := self._forget_built():
+            return problem
         for args in (["-c", "core.autocrlf=false", "-c", "core.eol=lf", "checkout", "--quiet", "--force", "--detach", commit],
                      ["clean", "-ffdxq"]):
             done = self.run_git(args)
