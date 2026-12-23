@@ -926,6 +926,25 @@ def test_an_owner_source_opens_separate_work_on_that_message_through_admission_r
     assert corpus[-1]["reply_to"]["text"].startswith(CARD["question"]), "the card rides beside the choice it answered"
 
 
+def test_an_inherited_opening_is_named_with_the_way_to_choose_another(tmp_path, monkeypatch):
+    """The run A started holds B and C too and names no source: the start opens on A as before and is never refused;
+    its receipt shows A's words and that others are held, so a wrong opening is seen and corrected. A run holding
+    A alone, and a chosen source, say nothing more."""
+    from ouroboros.owner_relay import owner_row_address
+    from ouroboros.tools.control import _start_task
+
+    _queue, _workers, turn, (a, b, _c), events, _sup = _owner_turn(tmp_path, monkeypatch, "words_and_file")
+    start = lambda title, **chosen: _start_task(turn, "Check the seed table totals", title=title, workspace="none", **chosen)
+    inherited = start("Inherited")
+    assert inherited.startswith("OK: task") and events[-1]["client_message_id"] == "owner-a"
+    assert f"It answers the owner message {owner_row_address(a)} (inherited): «{A_WORDS[:20]}" in inherited, inherited
+    assert "You hold 2 other message(s) of theirs" in inherited and "owner_source" in inherited
+    assert "You hold" not in start("Chosen", owner_source=owner_row_address(b))
+    turn._held_owner_messages = {owner_row_address(a): turn._held_owner_messages[owner_row_address(a)]}
+    alone = start("Alone")
+    assert "(inherited)" in alone and "You hold" not in alone
+
+
 @pytest.mark.parametrize("shape", ["words_and_file", "file_only"])
 @pytest.mark.parametrize("comment", ["", "Use a thicker line for the border."], ids=["press", "press-with-words"])
 def test_a_second_start_opens_on_a_relayed_card_answer_and_main_answers_under_the_choice(tmp_path, monkeypatch, shape, comment):

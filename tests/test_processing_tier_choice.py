@@ -1600,7 +1600,7 @@ def test_a_root_that_already_carries_a_tier_is_never_restamped(room, carrier):
     ({"actor_id": "consciousness", "metadata": {"schedule_writer_kind": "consciousness", "work_kind": "consciousness"}},
      True),
     ({"_presence_turn": True}, False),
-    ({"metadata": {"presence_binding_authority": {"binding_id": "place"}}}, False),
+    ({"metadata": {"presence_binding_authority": {"binding_id": "place"}}}, True),  # a messenger's work in this Project
     ({"metadata": {"work_kind": "consciousness"}}, False),
     ({"actor_id": "consciousness"}, False),
     ({"type": "evolution"}, False),

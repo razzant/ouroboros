@@ -4,7 +4,8 @@ A pass reads each body once, signed by the store in the same transaction. A reus
 re-checks that signature — UNCHANGED, CHANGED or BUSY — without waiting under the
 queue RLock: a changed or unreadable row means unknown ownership, never permission
 to mutate, and a busy store is neither a change nor proof of sameness. Locked
-callers supply the reads they prepared before acquiring the lock. A diagnostic
+callers supply the reads they prepared before acquiring the lock. A drive's move
+brings its own signed rows and compares them all once, at its barrier. A diagnostic
 caller can check the exact store error on a fresh preparation even when the
 ownership predicate conservatively reports a holder.
 """
@@ -46,6 +47,9 @@ def settlement_control_fields(row):
 class TaskOwnershipRead:
     def __init__(self, root, *, signed_result=None):
         self.root = pathlib.Path(root)
+        # A drive move's own signed reads (``drive_use.DriveUse.for_move``, their one caller): its barrier compares every
+        # stamp kept here, with its family's, in the transaction it moves under (``DriveUse.recheck``), so a reuse on the
+        # way there re-checks nothing. A caller that acts without such a barrier must not pass them.
         self.signed_result = signed_result
         self.rows = {}
         self.stamps = {}
@@ -65,7 +69,7 @@ class TaskOwnershipRead:
         if task_id in self.errors:
             raise self.errors[task_id]
         if task_id in self.rows:
-            state = self.recheck((task_id,))
+            state = self.recheck((task_id,))  # a drive move's: at its barrier
             if state == BUSY:  # unknown, not a change: the cause names the contention a sweep waits out
                 from ouroboros.store import StoreBusy
                 raise ValueError('ownership result busy during this pass') from StoreBusy(
@@ -100,12 +104,14 @@ class TaskOwnershipRead:
         return self.load(task_id)
 
     def recheck(self, task_ids):
-        """UNCHANGED, CHANGED or BUSY for prepared rows. Under the queue lock the signature
-        probe never waits (``acquisition_budget(0)``): a busy store is unknown."""
+        """UNCHANGED, CHANGED or BUSY for prepared rows (a drive move's: UNCHANGED, its barrier
+        compares them). Under the queue lock the signature probe never waits (``acquisition_budget(0)``): a busy store is unknown."""
         from contextlib import nullcontext
         from ouroboros.store import StoreBusy, StoreError, acquisition_budget
         from supervisor import queue
 
+        if self.signed_result is not None:
+            return UNCHANGED
         budget = acquisition_budget(0) if queue._queue_lock._is_owned() else nullcontext()
         try:
             with budget:
@@ -118,7 +124,8 @@ class TaskOwnershipRead:
             raise
 
     def unchanged(self, task_ids):
-        """True only for a proven-unchanged set; busy or changed cannot authorize a mutation."""
+        """True only for a proven-unchanged set; busy or changed cannot authorize a mutation. A read of rows the mover signed
+        proves nothing here: its barrier does (``recheck``)."""
         return self.recheck(task_ids) == UNCHANGED
 
 

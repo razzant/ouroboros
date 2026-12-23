@@ -606,7 +606,7 @@ def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[st
     route (``label_under_route``), else ``author``; ``reaction_excerpt``: ``render_memory_row``'s. Only another
     conversation's room sets them (``memory_view_conversations._write_lines``). ``person``: ``recorded_person``."""
     from ouroboros.dialogue_provenance import owner_speech, reaction_target_excerpt, recorded_person, wordless_reaction
-    from ouroboros.memory_view_work import speech_facts
+    from ouroboros.memory_view_work import speech_facts, spoken_chars
 
     row = texts.get(entry[0]["row_sha256"])
     facts = speech_facts(row or entry[1], author)
@@ -625,7 +625,7 @@ def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[st
             "line": line, "head": head, "kind": author.get("kind"),
             "address": chat_chain.format_address(entry[0]), "ts": entry[1].get("ts"), "pos": entry[2],
             **({"reader_rank": entry[1]["_reader_rank"]} if "_reader_rank" in entry[1] else {}),
-            "chars": len(facts["program_words"]) if "program_words" in facts else entry[1].get("text_chars", 0)}
+            "chars": spoken_chars(row, entry[1], facts)}
 
 
 def _typed_fact(meta: Mapping[str, Any]) -> str:

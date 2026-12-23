@@ -15,8 +15,10 @@ unchanged; ``round_clock_fact`` is the per-round time segment of the facts line
 
 from __future__ import annotations
 
+import json
 import logging
 import pathlib
+import unicodedata
 from typing import Any, Dict, Optional, Tuple
 
 from ouroboros.task_pacing import in_task_cost_ceiling_disclosure as _in_task_cost_ceiling
@@ -120,6 +122,8 @@ def round_clock_fact(ctx: Any, now: Optional[float] = None, *,
     missing start is unknown, never zero; every value is as of the one sample
     instant, with the live wait owner's clock when it owns this task and otherwise
     the same carriers ``model_wait.execution_window_remaining_for_context`` reads.
+    A turn that answers a person counts from their message, not from its own start
+    (``_person_clock``), and names its working time only beside a limit that spends it.
     An owner turn in this process ends the segment with its own wait so far
     (``_owner_wait_fact``); a wake, a pooled task or a resume has none.
     """
@@ -149,7 +153,9 @@ def round_clock_fact(ctx: Any, now: Optional[float] = None, *,
             paused = budget_paused_seconds(getattr(ctx, "budget_pause_resume", None) or {})
         executed = execution_elapsed_seconds({**meta, "started_at": start, "budget_paused_sec": paused}, now)
         left = None if limit is None else max(0.0, limit - executed)
-    if start is None:
+    if asked := _person_clock(ctx, meta, now, carried, delta_state):
+        parts.append(asked)
+    elif start is None:
         if carried is not None and delta_state is not None:
             delta_segment(parts, carried, delta_state, "clock_start", "wall elapsed unknown (no recorded start)")
         else:
@@ -162,7 +168,9 @@ def round_clock_fact(ctx: Any, now: Optional[float] = None, *,
             parts.append(f"wall {max(0.0, now - start) / 60:.1f} min since start {start_iso}")
             if delta_state is not None:
                 delta_state["clock_start"] = start_iso
-    if executed is None:
+    if asked and limit is None:
+        pass  # nothing here spends my working time, and beside the person's clock it only misleads
+    elif executed is None:
         if carried is not None and delta_state is not None:
             delta_segment(parts, carried, delta_state, "clock_exec_state", "execution elapsed unknown")
         else:
@@ -199,6 +207,58 @@ def round_clock_fact(ctx: Any, now: Optional[float] = None, *,
                      f"({grace / 60:.1f} min before the nearer explicit bound)")
     parts.extend(filter(None, [_owner_wait_fact(ctx)]))
     return "; ".join(parts)
+
+
+def _person_clock(ctx: Any, meta: Dict[str, Any], now: float, carried: Optional[Dict[str, str]],
+                  delta_state: Optional[Dict[str, Any]]) -> str:
+    """The clock of a place's turn a person opened: how long ago they wrote (as the connector recorded it, by the
+    arrival's own rule: a time later than its receipt is none), how long the message was on its way to me and whether
+    this turn tried to write there. The date and the way are said once. "" for a program's message or a mere change,
+    for any other work and for a message whose time nobody recorded. A fact without a threshold or advice: what the
+    wait asks of me is my judgment."""
+    from ouroboros.dialogue_provenance import AUTHOR_LABEL_MAX, MACHINE_ORIGIN
+    from ouroboros.place_guard import message_calls
+    from ouroboros.place_intake import observed_change
+    from ouroboros.presence_history import instant
+
+    presence = meta.get("presence") if meta.get("presence_event_identity") else None
+    if not isinstance(presence, dict):
+        return ""
+    event = presence.get("event") or {}
+    message, actor = event.get("message") or {}, (meta.get("focus") or {}).get("actor") or event.get("actor") or {}
+    if actor.get("is_bot") or actor.get("origin") == MACHINE_ORIGIN or observed_change(message):
+        return ""
+    wrote, reached = instant(message.get("sent_at")), instant(presence.get("recorded_at"))
+    if wrote and reached and wrote > reached:
+        wrote = None
+    since = wrote or reached
+    if since is None:
+        return ""
+
+    def minutes(at: Any) -> str:
+        return f"{max(0.0, now - at.timestamp()) / 60:.1f} min ago"
+
+    # Their name is their own words: one quoted line, bounded, without control characters or the row's ``|``.
+    names = (" ".join("".join(" " if unicodedata.category(char)[0] == "C" else char for char in str(actor.get(key) or ""))
+                      .replace("|", "/").split()) for key in ("display_name", "username", "platform_actor_id"))
+    who = json.dumps(next(filter(None, names), "a person")[:AUTHOR_LABEL_MAX], ensure_ascii=False)
+    calls, mine = message_calls(ctx, str(event.get("conversation_key") or "")), ""
+    if getattr(ctx, "_message_address_unknown", False):
+        calls = None  # some words left without naming a conversation: whether and when they landed here is not known
+    if last := instant(calls[-1].get("at")) if calls else None:
+        mine = f"; this turn last tried to write here {minutes(last)}"  # a call, not proof of delivery
+    elif calls == [] and int(getattr(ctx, "task_attempt", None) or 1) == 1 and not getattr(ctx, "_restored_send_unknown", False):
+        mine = "; no message from this turn here is on record yet"  # unsaid where one may have left unseen
+    at = since.strftime("%Y-%m-%dT%H:%M:%SZ")
+    head = f"opened by {who}, " + (f"who wrote {minutes(since)}" if wrote else f"whose message reached me {minutes(since)}")
+    if carried is not None and delta_state is not None and carried.get("clock_start") == at:
+        return head + mine
+    if delta_state is not None:
+        delta_state["clock_start"] = at
+    way = f"{max(0.0, (reached - wrote).total_seconds()) / 60:.1f}" if wrote and reached else "0.0"
+    once = (f"{at}; when it was written is unknown" if not wrote else
+            f"{at}; it reached me {way} min after that" if way != "0.0" else at)
+    return f"{head} ({once}){mine}"
 
 
 def _owner_wait_fact(ctx: Any) -> str:

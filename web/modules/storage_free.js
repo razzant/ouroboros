@@ -57,7 +57,7 @@ export const FREE_GROUPS = {
     },
     result_pins: {
         label: 'Git marks of results never applied',
-        loss: 'Git marks of subagent results their finished task never applied or rejected. The saved change stays in the task results and can still be applied as a plain patch; the space returns at Git’s next cleanup.',
+        loss: 'Git marks of subagent results their finished task never applied or rejected. The saved change stays in the task results and can still be applied as a plain patch; the space returns at Git’s next cleanup, unless the repository keeps old history, as Ouroboros’s own program folder does.',
         unit: ['{n} result', '{count} results'],
         saved: true,
     },

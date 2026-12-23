@@ -650,7 +650,7 @@ def test_the_owners_work_in_main_takes_the_main_chats_choice_and_a_schedule_keep
     ({"actor_id": "consciousness", "metadata": {"schedule_writer_kind": "consciousness", "work_kind": "consciousness"}}, True),
     ({"metadata": {"schedule_writer_kind": "owner", "presence_binding_authority": {"binding_id": "place"}}}, True),
     ({"_presence_turn": True}, False),
-    ({"metadata": {"presence_binding_authority": {"binding_id": "place"}}}, False),
+    ({"metadata": {"presence_binding_authority": {"binding_id": "place"}}}, True),  # a messenger's work in this Project
     ({"metadata": {"work_kind": "consciousness"}}, False),
     ({"actor_id": "consciousness"}, False),
     ({"type": "evolution"}, False),
@@ -667,6 +667,32 @@ def test_admission_stamps_owner_roots_only(room, extra, stamp):
     task = {"id": "admission", "project_id": "alpha", **extra}
     route_choice.capture_lead(task, root)
     assert task.get("metadata", {}).get("lead") == (LEAD if stamp else None)
+
+
+def test_a_messengers_work_takes_its_projects_model_and_tier_and_nothing_of_the_main_chats(room):
+    from ouroboros.composer_cognition import _update_room
+
+    root, client = room
+    client.post("/api/owner/chat-model", json={"kind": "model", "model": OPUS, **MAIN_CHAT})
+    save_owner({**_saved(), "OUROBOROS_MAIN_CHAT_PROCESSING": "economy"})
+    client.post("/api/owner/chat-model", json={**CHOSEN, "project_id": "alpha"})
+    _update_room(root, "alpha", lambda row: row.update(processing_choice="fast"))
+    place = {"presence_binding_authority": {"binding_id": "place"}}
+    inside = {"id": "inside", "project_id": "alpha", "metadata": dict(place)}
+    route_choice.capture_lead(inside, root)
+    assert inside["metadata"] == {**place, "lead": LEAD, "processing": {"source": "room", "tier": "fast"}}
+    outside = {"id": "outside", "metadata": dict(place)}
+    route_choice.capture_lead(outside, root)
+    assert outside["metadata"] == place
+    # A Project on my human's routing rules gives a place's work its ordinary model, not the rules: they are for owner work.
+    ordinary = {key: LEAD[key] for key in ("model", "use_local")}
+    _update_room(root, "alpha", lambda row: row.update(
+        model_choice={"kind": "rules", "fallback": {"kind": "model", **ordinary}, "fallback_copied": True}))
+    ruled, owned = {"id": "ruled", "project_id": "alpha", "metadata": dict(place)}, {"id": "owned", "project_id": "alpha"}
+    route_choice.capture_lead(ruled, root)
+    route_choice.capture_lead(owned, root)
+    assert ruled["metadata"]["lead"] == owned["metadata"]["lead"] == {**LEAD, "copied": True}
+    assert "model_routing" not in ruled["metadata"] and "model_routing" in owned["metadata"]
 
 
 def test_a_separately_started_root_reads_its_destination_on_its_own_admission(room):

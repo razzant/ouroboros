@@ -823,26 +823,26 @@ def test_a_drive_moved_whose_record_then_fails_is_one_move_and_one_step(tmp_path
 
 def test_every_drive_the_pass_judged_is_the_runs_once_though_the_listing_then_fails(tmp_path, monkeypatch):
     """The real pass tells each drive's row as it writes it, a kept or a failed one like a moved one: the run has it
-    before the next drive is looked at, and before the trash lane is asked. The candidate listing then fails: what was
-    judged stands, once, each with its reason, and only the drive never reached reads as not started."""
+    before the next drive is looked at, and before the trash lane is asked. The other layout's listing then fails: what
+    was judged stands, once, each with its reason, and only the drive never reached reads as not started."""
     from ouroboros import drive_pruning, maintenance
 
     root = tmp_path / "data"
-    probes = _drives(root, [(name, "direct", "completed", OLD) for name in ("again", "broken", "moved", "never")])
+    probes = _drives(root, [*((name, "headless", "completed", OLD) for name in ("again", "broken", "moved")),
+                            ("never", "direct", "completed", OLD)])
     owner = _owner(probes)
     _preview(owner, root, tmp_path, measure=False)
     _add(root, [document("again", "running", ts=OLD)])  # at work again since the preview: kept before any settlement
     asked, looked = [], []
     monkeypatch.setattr(maintenance.child, "request", lambda **_kw: asked.append(
         (owner._run["done"], dict(owner._run["kept_items"]), list(owner._run["failed"]), list(owner._run["moved"]))))
-    listed, settle = drive_pruning.drive_candidates, task_custody.settle_child_drive
+    listed, looked_at, settle = drive_pruning.drive_candidates, drive_pruning.validate_task_id, task_custody.settle_child_drive
 
-    def failing_listing(*args, **kwargs):
-        for candidate in listed(*args, **kwargs):
-            looked.append((candidate[0], owner._run["done"]))
-            if candidate[0] == "never":
-                raise OSError("the drive listing failed")
-            yield candidate
+    def failing_listing(base, *args, **kwargs):
+        if base.name == headless.TASK_DRIVES_DIR.name:
+            looked.append(("never", owner._run["done"]))
+            raise OSError("the drive listing failed")
+        return listed(base, *args, **kwargs)
 
     def settled(canonical_root, task_id, drive, **kwargs):
         if task_id == "broken":
@@ -850,13 +850,15 @@ def test_every_drive_the_pass_judged_is_the_runs_once_though_the_listing_then_fa
         return settle(canonical_root, task_id, drive, **kwargs)
 
     monkeypatch.setattr(drive_pruning, "drive_candidates", failing_listing)
+    monkeypatch.setattr(drive_pruning, "validate_task_id",
+                        lambda task_id: looked.append((task_id, owner._run["done"])) or looked_at(task_id))
     monkeypatch.setattr(task_custody, "settle_child_drive", settled)
     view = _run(owner, root, tmp_path)
     assert looked == [("again", 0), ("broken", 1), ("moved", 2), ("never", 3)], "each row is the run's before the next drive"
-    assert asked[0] == (3, {"direct:again": "in_use"}, ["direct:broken"], ["direct:moved"])
+    assert asked[0] == (3, {"headless:again": "in_use"}, ["headless:broken"], ["headless:moved"])
     run = view["run"]
     assert (view["state"], run["error"], run["done"], run["not_started"], run["failed"], run["deleting"]) == ("failed", "OSError", 3, 1, 1, 1)
-    assert run["kept"] == [{"reason": "in_use", "count": 1, "causes": [{"cause": "task_not_terminal", "count": 1}]}]
+    assert run["kept"] == [{"reason": "in_use", "count": 1, "causes": [{"cause": "parent_not_terminal", "count": 1}]}]
 
 
 @pytest.mark.parametrize("cadence_first", [False, True])
@@ -2868,6 +2870,9 @@ def test_result_pins_of_a_finished_writer_without_a_disposition_are_offered_and_
     pins = _group(view, "result_pins")
     assert [item["id"] for item in pins["items"]] == ["pins:snap-w"] and pins["items"][0]["bytes"] > 0
     assert _group(view, "working_copies")["count"] == 0, "a released checkout is no working copy"
+    subprocess.run(["git", "config", "gc.pruneExpire", "never"], cwd=repo, check=True)
+    assert _group(_preview(owner, root, tmp_path), "result_pins")["items"][0]["bytes"] == 0, "that repository drops nothing"
+    subprocess.run(["git", "config", "--unset", "gc.pruneExpire"], cwd=repo, check=True)
 
     before = sw.find_execution_snapshot("snap-w", root)
     real = work_domain.run

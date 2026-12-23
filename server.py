@@ -36,9 +36,9 @@ from ouroboros.server_auth import (
     get_network_auth_startup_warning,
     validate_network_auth_configuration,
 )
-from ouroboros.server_entrypoint import (ResetLaunch, ServerAdmissionRefused, admit_data_root, bound_service_socket,
-                                         find_free_port, parse_server_args, raise_gc_threshold, reserved_service_ports,
-                                         shorten_switch_interval, unisolated_test_root, write_port_file)
+from ouroboros.server_entrypoint import (ResetLaunch, ServerAdmissionRefused, admit_data_root, bind_refusal_words,
+                                         bound_service_socket, find_free_port, parse_server_args, raise_gc_threshold,
+                                         reserved_service_ports, shorten_switch_interval, unisolated_test_root, write_port_file)
 from ouroboros.launcher_bootstrap import automatic_launch_allowed
 from ouroboros import body_adoption, display_projections, host_notice, places, server_boot, starlette_backport, store_switch
 from ouroboros.server_web import TEXT_COMPRESSION, ServedUI
@@ -1186,13 +1186,14 @@ async def lifespan(app):
     def _extensions() -> None:  # reload enabled+reviewed extensions across restarts
         try:
             from ouroboros.config import get_skills_repo_path, load_settings as _load_settings
+            from ouroboros.extension_import_staging import retire_extension_import_trees
             from ouroboros.extension_loader import reload_all as _reload_extensions, set_ws_broadcaster as _set_extension_ws_broadcaster
             _set_extension_ws_broadcaster(broadcast_ws_sync)
-            repo_path = get_skills_repo_path()
             if not live:
                 log.info("Skipping extension reload_all against real DATA_DIR during pytest")
             else:
-                _reload_extensions(lifespan_drive_root, _load_settings, repo_path=repo_path or None)
+                _reload_extensions(lifespan_drive_root, _load_settings, repo_path=get_skills_repo_path() or None)
+                retire_extension_import_trees(lifespan_drive_root)  # before a worker loads any
         finally:
             _extensions_ready.set()  # loaded or not, the subscribers that exist are registered: the supervisor may start
 
@@ -1476,9 +1477,11 @@ def main() -> int:
         return 2
     server = _SignalStopServer(None)  # the config follows the port choice; the stop watcher must not
     server.watch_launcher_stop()  # wait for it: a launcher quit or exit from here on ends this start
-    actual_port = find_free_port(args.host, args.port, reserved=reserved_service_ports())
-    if actual_port != args.port:
-        log.info("Port %d busy on %s, using %d instead", args.port, args.host, actual_port)
+    try:
+        actual_port = find_free_port(args.host, args.port, reserved=reserved_service_ports())
+    except OSError as refusal:
+        log.error("Server not started: %s", bind_refusal_words(args, refusal))
+        return 2
     if _exit_signalled.is_set():
         log.info("Stop requested before the server started serving; exiting.")
         return 0

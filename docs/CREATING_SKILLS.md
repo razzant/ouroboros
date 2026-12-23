@@ -376,6 +376,7 @@ capability a later version adds is absent from an older context, never a stub.
 | `providers.register(kind, impl)` | Registers the client provider this contribution declares (`provides` equal to `kind`, `runtime: client`) and returns its unregister. Any other kind throws. |
 | `notice(text)` | One line in the page, prefixed with the skill's name. |
 | `draft.insert(text)` | Puts words into the visible room's draft at the caret, never sends; answers false when there is no draft. |
+| `style(path)` | Puts a stylesheet of the skill's own `ui/` folder on the page until the module is disposed; `path` is relative to the module, as an import's. Resolves once it applies, rejects when it cannot load or the module is let go first, throws for a file outside the folder. |
 | `theme.dark`, `theme.reducedMotion` | The painted theme and the motion preference, read when asked. |
 | `origin.secure`, `origin.loopback` | The page is a secure context; it is served from this computer. |
 
@@ -394,7 +395,8 @@ owner chose that cannot run is reported with its reason; the host never picks
 another one in its place.
 
 There is no composer, feed or other page DOM in the context: placements are
-the way into those. A module that cannot be imported, throws or rejects in
+the way into those, and `style` the way to change how the page looks (the
+bundled `templates` skill has the recipe). A module that cannot be imported, throws or rejects in
 `mount`, does not start within the host's module bound
 (`WIDGET_REQUEST_TIMEOUT_MS`, `web/modules/widget_job.js`) or registers a
 provider it does not declare is off for that page: its providers are
@@ -1134,6 +1136,12 @@ is unknown, not definitely undelivered.
 
 ### Declaring a place, tool effects and an icon
 
+Any skill with tools says in `tools:` which of them only read. A tool without a row reads as a `write`: the Safety
+Supervisor, while it is on, checks its calls, and Advises refuses them. Give `effect: read` to a tool that changes no
+data, the skill's own store included; its own answer's files (a report, the frames asked for) and its own record of the
+read (a cache, a queued request) are no change. One that sometimes changes something is a `write`, and a false `read`
+fails the review.
+
 A connector skill (it connects a place: a Slack workspace, a Telegram group, an inbox) declares three facts in its
 manifest; core reads them from the reviewed, published release:
 
@@ -1149,13 +1157,14 @@ tools:
     effect: gesture            # a nonverbal response (a reaction) on one message
     target: channel
     conversation: channel
-    message: timestamp         # required for gesture: the message id argument
+    message: timestamp         # required for gesture, wanted for a deletion or an edit: the message id argument
   - name: slack_history
     effect: read
     target: channel_id
   - name: slack_api            # a generic tool: its own effect, and the calls that deliver words
     effect: write
     target: []
+    description: Calls any Slack Web API method as the connected bot.   # one sentence, shown to Safety with the call
     sends:
       when: {path: [chat.postMessage, chat.update]}   # each (dotted) selector holds one of its values
       target: body.channel
@@ -1198,6 +1207,10 @@ contributes:
 - `gesture` adds or removes a reaction-like response on one message, never speech, a pin or an edit. A focus sees its
   door beside the send doors, `message` prefilled only from `event.message.message_id`. With no send door a non-silent
   finish is still posted, so a reaction alone finishes `silent=true`.
+- `description` is one plain sentence on what the tool does and where it acts. Safety reads it (600 characters at most)
+  beside the call as your words, never as the owner's: without it a check sees a name and arguments, and an address it cannot place reads as
+  an unknown recipient. `message` lets it see the text and author of the message a call reacts to, edits or deletes, or
+  that this turn did not receive it.
 - `target`/`conversation`/`thread` attribute each destination; dotted names select nested arguments. Where Places
   apply, independent lists of several conversations and several threads refuse non-read calls, even without `touches`.
   `text` (default: `text`) names the words. Where mode and deployment policy allow, your human's answer on a card
@@ -2633,7 +2646,8 @@ newer image of it replaces older pixels in what is sent.
 
 ### Async tool handlers
 
-Tool handlers may be plain functions or `async def`. A coroutine runs on a helper thread's own loop or in the
+Tool handlers may be plain functions or `async def`. A handler answers with text, or with data the host writes as
+JSON: a returned `{"ok": False, …}` is the same failure as its JSON text. A coroutine runs on a helper thread's own loop or in the
 per-call child's loop. Returning or raising closes the handler's Stop reader before loop cleanup. Its report is
 distinct from runner shutdown. If a child exits or times out before handing over its result, neither its report nor its refusal is confirmed.
 Do not rely on loop-local state captured at registration. Supervised tasks and async event subscribers share

@@ -311,20 +311,29 @@ def test_show_reads_one_exact_saved_header_value(reveal_settings):  # noqa: F811
 # --- Test uses Save's restoration as its only path -------------------------------
 
 @pytest.fixture
-def test_endpoint(monkeypatch):
+def test_endpoint(tmp_path, monkeypatch):
+    from ouroboros import config as app_config
     from ouroboros.gateway import mcp
 
     saved = http(headers={"Authorization": BEARER, "X-Api-Key": CUSTOM}, auth_token="Bearer legacy-0009",
                  auth_header="X-Legacy")
     probes = []
+    manager = mcp_client.MCPManager()
+    test_server = manager.test_server
 
-    def probe(candidate, *, settings):
+    def probe(candidate, *, settings, saved=False):
         probes.append(copy.deepcopy(candidate))
-        return {"ok": True, "tool_count": 0}
+        return test_server(candidate, settings=settings, saved=saved)
 
-    monkeypatch.setattr(mcp, "_ensure_configured", lambda: None)
+    async def list_tools(_cfg, _timeout):
+        return []
+
+    monkeypatch.setattr(app_config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(app_config, "SETTINGS_PATH", tmp_path / "settings.json")
     monkeypatch.setattr(mcp, "load_settings", lambda: {"MCP_SERVERS": [copy.deepcopy(saved)]})
-    monkeypatch.setattr(mcp, "get_manager", lambda: SimpleNamespace(test_server=probe))
+    monkeypatch.setattr(mcp, "get_manager", lambda: manager)
+    monkeypatch.setattr(manager, "test_server", probe)
+    monkeypatch.setattr(manager, "_async_list_tools", list_tools)
     with TestClient(Starlette(routes=[Route("/test", mcp.api_mcp_test, methods=["POST"])])) as client:
         yield client, saved, probes
 
