@@ -571,8 +571,11 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             // host's own reading; what its list or its Context Length says of this very model still stands.
             // An accepted size (`accepted`) proves the listing too low and names no limit: nothing to warn of.
             const measured = hold ? null : row.windowPreview?.window, known = Number(measured?.tokens || catalogWindow) || 0;
-            const small = (row.slot.role || row.slot.slot) === 'main' && sizable && measured?.source !== 'accepted' && known > 0 && known < MAIN_WINDOW.works ? fmt('Its window is {window}. Ouroboros needs about {starts} to start and {works} to work.',
-                { window: windowWords(known), starts: windowWords(MAIN_WINDOW.starts), works: windowWords(MAIN_WINDOW.works) }) : '';
+            const short = (row.slot.role || row.slot.slot) === 'main' && sizable && measured?.source !== 'accepted' && known > 0 && known < MAIN_WINDOW.works;
+            const sizes = { window: windowWords(known), starts: windowWords(MAIN_WINDOW.starts), works: windowWords(MAIN_WINDOW.works) };
+            const small = !short ? '' : known < MAIN_WINDOW.starts
+                ? fmt('Too small for Ouroboros: its context window is {window}, it needs about {starts} to start and {works} to work.', sizes)
+                : fmt('Its context window is {window}. Ouroboros works best from about {works}.', sizes);
             const sized = size && !small && fmt('{window} window', { window: size });
             const sameLaneInherit = !row.model && row.source === 'inherit' && !roleBreaksFollow(row, mainRow(), localSlot);
             const inheritedSize = windowWords(row.windowPreview?.window?.tokens ?? (!hasAccount(row) && context.window));
@@ -592,7 +595,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const modelFacts = !sized ? plain : routed && !subscription ? `${price || translateString(PRICE_UNKNOWN)} · ${sized}`
                 : `${translateString(plain)}${local && inheritFacts.length ? ' · ' : ' '}${sized}.`;
             if (small) Object.assign(status.dataset, { tone: 'warn' }), status.classList.add('ui-status');
-            status.textContent = [translateString(sourceIssue.trim()), small ? translateString(modelFacts).replace(/[.]?$/, '.') : modelFacts, small].filter(Boolean).join(' ').trim();
+            status.textContent = [translateString(sourceIssue.trim()), small, small ? translateString(modelFacts).replace(/[.]?$/, '.') : modelFacts].filter(Boolean).join(' ').trim();
             // A price or a window is composed through the translation seam: the overlay leaves such a line alone.
             if (price || sized || small || inheritFacts.length) status.dataset.i18nFmt = 'model price'; else delete status.dataset.i18nFmt;
             const errors = validationAttempted ? rowErrors(row) : [];

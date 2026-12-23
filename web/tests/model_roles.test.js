@@ -1709,7 +1709,7 @@ test('a late local list redraws a role held on the local runtime that is not tic
     assert.equal(page.status(), 'Uses the local runtime.');
     local.done({ items: [{ use_local: true, value: 'fixture.gguf', max_context_window: 32768 }], read_state: 'ok' });
     await page.settle();
-    assert.equal(page.status(), 'Uses the local runtime. Its window is 33K. Ouroboros needs about 45K to start and 80K to work.');
+    assert.equal(page.status(), 'Too small for Ouroboros: its context window is 33K, it needs about 45K to start and 80K to work. Uses the local runtime.');
 });
 
 // A newcomer hears it before Start (owner 22.12.2026): under Main alone, only of a window somebody stated, and nothing is
@@ -1718,13 +1718,14 @@ test('Main with a stated window under what Ouroboros needs says so in the warnin
     const model = 'openai-compatible::qwen3-32b';
     const row = (window) => ({ items: [{ id: 'qwen3-32b', value: model, provider_id: 'openai-compatible', ...(window && { context_window: window }) }],
         model_sources: [], read_state: 'ok' });
-    for (const [slot, window, warned] of [['main', 32768, '33K'], ['main', 64000, '64K'], ['main', 80000, ''], ['main', 0, ''], ['light', 32768, '']]) {
+    for (const [slot, window, warned] of [['main', 32768, 'Too small for Ouroboros: its context window is 33K, it needs about 45K to start and 80K to work. '],
+        ['main', 64000, 'Its context window is 64K. Ouroboros works best from about 80K. '], ['main', 80000, ''], ['main', 0, ''], ['light', 32768, '']]) {
         const page = await readsPage(t, { [slot === 'main' ? 'OUROBOROS_MODEL' : 'OUROBOROS_MODEL_LIGHT']: model, OPENAI_COMPATIBLE_BASE_URL: 'http://127.0.0.1:1/v1' },
             { only: false, slots: [slot], responseHold: () => 'This connection is not saved yet.', answer: () => row(window) });
         const status = page.host.querySelector('[data-model-role-status]');
         assert.equal(status.dataset.tone, warned ? 'warn' : undefined, `${slot} ${window}`);
-        if (warned) assert.ok(page.status().endsWith(`Its window is ${warned}. Ouroboros needs about 45K to start and 80K to work.`), page.status());
-        else assert.ok(!page.status().includes('Ouroboros needs'), page.status());
+        if (warned) assert.ok(page.status().startsWith(warned), page.status());  // the reason of the colour first, the price after it
+        else assert.ok(!page.status().includes('Ouroboros'), page.status());
         page.close();
     }
 });
