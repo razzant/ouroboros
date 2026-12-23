@@ -637,6 +637,23 @@ def _live_turns(ctx: Any, room: Dict[str, Any]) -> list:
             and not task.get("admission_author") and _my_humans(task)]
 
 
+def _refusal_line(ctx: Any, chat: int, debt: Dict[str, Any]) -> None:
+    """A refusal of a turn that a letter opened opens no further turn: its room reads the one System row a refused act of
+    my human's gets there, so nobody waits for what did not start, and its next turn reads it too. An act of the last
+    process left no cause on its row: its letter alone tells it."""
+    from ouroboros.project_dialogue import routing_target_label
+    from supervisor.events_project_routing import _notify_host_initiated_refusal
+
+    evt = {**(debt.get("event") or {}), "chat_id": chat}
+    status = "unconfirmed" if debt.get("outcome") == "unknown" else "needs_manual_target"
+    if debt.get("start"):
+        _notify_host_initiated_refusal(ctx, {**evt, "host_initiated": True}, {
+            "status": status, "reason": debt["reason"], "task_id": debt["target"]})
+    elif debt.get("event"):
+        _refusal_row(ctx, evt, debt["target"], routing_target_label(ctx.DRIVE_ROOT, "steer_task", debt["target"]),
+                     status, debt["reason"])
+
+
 def _hand_over(ctx: Any, token: str, debt: Dict[str, Any]) -> bool:
     """Whether somebody has the letter: its sender while it reads or is paused, then a helper's root; once its last words
     are surely out, the room it lived in, through my human's live turn there or one ordinary turn with the letter as its
@@ -666,8 +683,13 @@ def _hand_over(ctx: Any, token: str, debt: Dict[str, Any]) -> bool:
         for tid in _live_turns(ctx, room) if room else ():
             if (heard := mail_letter(ctx, tid, tid, letter, states=("reading",), **facts)) != "not_reading":
                 return heard == "taken"
-        if room is None or room["again"]:
-            return write_task_message(root, letter, teller, **facts)
+        if (room is None or room["again"]) and not write_task_message(root, letter, teller, **facts):
+            return False
+    if room is None:
+        return True
+    if room["again"]:
+        _refusal_line(ctx, room["chat"], debt)
+        return True
     if wake_gate_refusal():
         return False  # asked first, so nobody reads a refusal of a message they never sent
     if ctx.handle_chat_direct(room["chat"], f"{_ROOM_HEADING}\n{letter}", None, task_metadata={
