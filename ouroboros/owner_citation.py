@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+from operator import itemgetter
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.store import StoreError
@@ -17,6 +18,8 @@ from ouroboros.store import StoreError
 OWNER_EVIDENCE = "owner_evidence"  # ``call_tool``'s own key, beside the target's arguments
 SHOWN = "shown_owner_row"  # a source of Safety's bundle outside ``owner_words.OWNER_SOURCES``: it answers no card
 _SHOWN_CHARS = 64 * 1024  # what the shown rows may take of one check's request
+_UNWORDED = ("there are no words there, or the connector does not give them to this person alone (a file or a voice note, a "
+             "forward, a change by another account or one it could not attribute, imported history)")
 
 
 def _mapping(value: Any) -> Mapping[str, Any]:
@@ -40,13 +43,13 @@ def _accounts(ctx: Any) -> Mapping[str, Any]:
     return owner_place_accounts(canonical_data_root(ctx))
 
 
-def _opened(ctx: Any, address: str, accounts: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]], str, List[Tuple[Any, bool, str]]]:
+def _opened(ctx: Any, address: str, accounts: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]], str, List[Tuple[Any, bool, bool]]]:
     """``(row, "", later)`` for the words my human wrote or pressed at ``address``, as they stand; else ``(None, why, [])``.
     Read now, every time: this focus's own right to that exact ``memory_read``, the row, whose it is
     (``quotable_owner_row``: a place row by the account its place confirms now, never a program's, a forward or a secret's
     outcome) and what the chat stored of its message since (``thread_since``). Speech heard in a call is a recognition, not
-    their written word. ``later``: what they wrote or changed in that thread after the message was sent, oldest first, each
-    as ``(Told, whether it was sent before, why its words are not theirs to show)``."""
+    their written word. ``later``: their messages written or changed in that thread after this one was sent, oldest first,
+    each as ``(Told, whether it was sent before, whether the words standing there are recorded as theirs)``."""
     from ouroboros.chat_chain import format_address, parse_address, resolve_row, row_address
     from ouroboros.held_notes import tool_restriction
     from ouroboros.owner_relay import owner_text, quotable_owner_row
@@ -62,8 +65,8 @@ def _opened(ctx: Any, address: str, accounts: Mapping[str, Any]) -> Tuple[Option
     def from_them(row: Mapping[str, Any]) -> bool:  # with words of theirs or without
         return owner_confirmed_row(row, accounts) and not sent_by_program(row)
 
-    def begun_by_them(said: Any) -> bool:  # a program's or my own post stays that when its edit forgets to say so
-        return from_them({**said.events[0], "historical_import": None})
+    def by_them(said: Any) -> bool:  # the original tells whose a message is, also when a later edit forgets to say so
+        return from_them({**(said.original or said.now), "historical_import": None})
 
     address, root = str(address or "").strip(), canonical_data_root(ctx)
     try:
@@ -81,18 +84,15 @@ def _opened(ctx: Any, address: str, accounts: Mapping[str, Any]) -> Tuple[Option
         return None, f"that room's history cannot be read now ({type(exc).__name__}); try again", []
     if row is None:
         return None, f"no stored row has that address ({found['status']})", []
-    if not theirs(row) or mine and not begun_by_them(mine):
+    if not theirs(row) or mine and not by_them(mine):
         return None, ("that row is not my human's own message or answer (another author's, a program's, a forward, "
                       "speech heard in a call, or an account its place does not confirm as theirs)"), []
     if mine and mine.words != str(row.get("text") or "").strip():
         return None, f"that message was changed or deleted later, by {format_address(row_address(mine.now))}", []
     if not owner_text(row).strip():
         return None, "that message holds no words of theirs, only a file", []
-    return row, "", [
-        (said, said.sent < mine.sent, "" if theirs(said.now) and owner_text(said.now).strip() else
-         "it holds no words of theirs, only a file, a voice note or a forward" if from_them(said.now) else
-         "another account changed it last, or none the connector named, or it came with imported history")
-        for said in others if begun_by_them(said)]
+    return row, "", [(said, said.sent < mine.sent, theirs(said.now) and bool(owner_text(said.now).strip()))
+                     for said in others if by_them(said)]
 
 
 def row_at(ctx: Any, address: str) -> Tuple[Optional[Dict[str, Any]], str]:
@@ -284,8 +284,8 @@ def _shown_view(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any, b
                          "belongs to the card)", "owner_quiz_answer": "their answer to the card in reply_to; the card is not "
                          "their wording", "place_owner": "a message from their confirmed account"}.get(item["source"], "their message")
     around = ("Their account sent it; no stored fact proves that they typed it, and not a program or someone else on that "
-              "account. What they wrote or changed in that thread after it was sent follows, as last recorded here; later words "
-              "elsewhere were not searched."
+              "account. What they wrote or changed in that thread after it was sent is included, as last recorded here; later "
+              "words elsewhere were not searched."
               if item["source"] == "place_owner" else "Later words of theirs in that room were not searched.")
     view = {"source": SHOWN, "said_as": item["source"],
             "author": f"the owner, shown by this work: {said}{', posted by an app for it' * posted_via_app(row)}, "
@@ -314,28 +314,28 @@ def shown_rows(ctx: Any, arguments: Any = None) -> List[Dict[str, Any]]:
     named = [*(getattr(ctx, "_owner_evidence", None) or ()), _mapping(arguments).get("owner_words")]
     if not (named := list(dict.fromkeys(value.strip() for value in reversed(named) if is_address(value)))):
         return []
-    accounts, rows, after, left, unread = _accounts(ctx), [], [], [], {}
+    accounts, rows, left, unread = _accounts(ctx), [], [], {}
     for address in named:  # the newest showing first
         row, refusal, later = _opened(ctx, address, accounts)
         if row is None:
             left.append(f"{address} does not open now: {refusal}")
             continue
-        rows.append((address, row, "", address))
-        for said, before, why in later:
+        rows.append(((1,), address, row, "", address))
+        for said, before, worded in later:
             at = format_address(row_address(said.now))
-            if why:
-                unread.setdefault((address, why), []).append(at)
+            if worded:
+                rows.append(((0, said.written), at, said.now, f"an earlier one in the thread of {address}, changed since" if before
+                             else f"in the thread of {address}, after it was sent", address))
             else:
-                after.append((said.written, (at, said.now, f"an earlier one in the thread of {address}, changed since" if before
-                                             else f"in the thread of {address}, after it was sent", address)))
+                unread.setdefault((address, _UNWORDED), []).append(at)
     shown, room, held = [], _SHOWN_CHARS, set().union(*safety_owner_ids(ctx))
-    for address, row, beside, showing in [*rows, *(item for _, item in sorted(after, key=lambda item: item[0], reverse=True))]:
+    for _, address, row, beside, showing in sorted(rows, key=itemgetter(0), reverse=True):
         view, size = _shown_view(ctx, address, row, accounts, beside)
         names = {f"row-sha256:{view['row_sha256']}", *([_chat_ref(row)] if row.get("client_message_id") else [])}
         if names & held:
             continue
         if size > room and beside:
-            unread.setdefault((showing, "newer words take the room"), []).insert(0, address)
+            unread.setdefault((showing, "no room is left here for their words"), []).insert(0, address)
         elif size > room:
             left.append(f"{address} is not repeated: newer showings take the room for it")
         else:
