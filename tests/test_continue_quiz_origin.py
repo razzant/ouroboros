@@ -161,7 +161,7 @@ def _wake_started_root(tmp_path, monkeypatch, *, answers=True, image=None, relay
         task_metadata=dict(wake_metadata), _owner_directives=wake._owner_directives,
         event_queue=types.SimpleNamespace(put_nowait=lambda evt: _handle_promote_chat_to_task(evt, sup)))
     out = _start_task(tool, OBJECTIVE, title="Q4 market research", workspace="none", owner_words=cite)
-    assert out.startswith("OK: task"), out
+    assert out.startswith("Queued to start: separate task"), out
     workers.RUNNING.pop(WAKE)  # the wake's own turn ends after its routing act
     [root] = [task for task in workers.PENDING if task["id"] != WAKE]
     return queue, workers, bridge, root, wake
@@ -533,7 +533,7 @@ def test_an_owner_turn_root_keeps_its_original_and_the_words_it_started_with(tmp
         _owner_directives=[{"source": "initial_user", "content": words},
                            {"source": "owner_mailbox", "content": "Only public data, please", "msg_id": "owner-msg-2"}],
         event_queue=types.SimpleNamespace(put_nowait=lambda evt: _handle_promote_chat_to_task(evt, sup)))
-    assert _start_task(tool, "Research the market", title="Market research", workspace="none").startswith("OK")
+    assert _start_task(tool, "Research the market", title="Market research", workspace="none").startswith("Queued to start: separate task")
     [root] = workers.PENDING
     assert "origin_message_absent" not in root["metadata"] and root["origin_message_ref"] == ref
     _run_interrupted_by_restart(tmp_path, monkeypatch, queue, workers, None, root, own_card=False)
@@ -625,7 +625,7 @@ def test_an_owner_screenshot_sent_while_main_runs_survives_the_start_the_restart
         task_metadata=dict(metadata), _owner_directives=turn._owner_directives,
         event_queue=types.SimpleNamespace(put_nowait=lambda evt: (
             events.append(copy.deepcopy(evt)), _handle_promote_chat_to_task(evt, sup))))
-    assert _start_task(tool, "Research the market", title="Market research", workspace="none").startswith("OK")
+    assert _start_task(tool, "Research the market", title="Market research", workspace="none").startswith("Queued to start: separate task")
     [root] = workers.PENDING
     expected = [{"client_message_id": "owner-msg-1", "chat_id": "7", "source": "origin_message", "content": words,
                  "ts": origin_ts},  # the ingress stamp, not the time the drain read the screenshot
@@ -864,7 +864,7 @@ def test_an_owner_source_opens_separate_work_on_that_message_through_admission_r
     assert {owner_row_address(row) for row in (a, b, c)} <= set(turn._held_owner_messages)
     out = _start_task(turn, "Check the seed table totals", title="Seed table totals",
                       project_name="Seed table", workspace="none", owner_source=handle)
-    assert out.startswith("OK: task") and f"It answers the owner message {handle} (selected)" in out, out
+    assert out.startswith("Queued to start: separate task") and f"It answers the owner message {handle} (selected)" in out, out
     [root] = workers.PENDING
     ref_b, words_b = owner_row_source(b)
     [evt] = events
@@ -926,6 +926,25 @@ def test_an_owner_source_opens_separate_work_on_that_message_through_admission_r
     assert corpus[-1]["reply_to"]["text"].startswith(CARD["question"]), "the card rides beside the choice it answered"
 
 
+def test_an_inherited_opening_is_named_with_the_way_to_choose_another(tmp_path, monkeypatch):
+    """The run A started holds B and C too and names no source: the start opens on A as before and is never refused;
+    its receipt shows A's words and that others are held, so a wrong opening is seen and corrected. A run holding
+    A alone, and a chosen source, say nothing more."""
+    from ouroboros.owner_relay import owner_row_address
+    from ouroboros.tools.control import _start_task
+
+    _queue, _workers, turn, (a, b, _c), events, _sup = _owner_turn(tmp_path, monkeypatch, "words_and_file")
+    start = lambda title, **chosen: _start_task(turn, "Check the seed table totals", title=title, workspace="none", **chosen)
+    inherited = start("Inherited")
+    assert inherited.startswith("Queued to start: separate task") and events[-1]["client_message_id"] == "owner-a"
+    assert f"It answers the owner message {owner_row_address(a)} (inherited): «{A_WORDS[:20]}" in inherited, inherited
+    assert "You hold 2 other message(s) of theirs" in inherited and "owner_source" in inherited
+    assert "You hold" not in start("Chosen", owner_source=owner_row_address(b))
+    turn._held_owner_messages = {owner_row_address(a): turn._held_owner_messages[owner_row_address(a)]}
+    alone = start("Alone")
+    assert "(inherited)" in alone and "You hold" not in alone
+
+
 @pytest.mark.parametrize("shape", ["words_and_file", "file_only"])
 @pytest.mark.parametrize("comment", ["", "Use a thicker line for the border."], ids=["press", "press-with-words"])
 def test_a_second_start_opens_on_a_relayed_card_answer_and_main_answers_under_the_choice(tmp_path, monkeypatch, shape, comment):
@@ -942,7 +961,7 @@ def test_a_second_start_opens_on_a_relayed_card_answer_and_main_answers_under_th
 
     _queue, workers, turn, (a, b, c), events, _sup = _owner_turn(tmp_path, monkeypatch, shape, comment=comment)
     assert _start_task(turn, "Check the seed table totals", title="Seed table", workspace="none",
-                       owner_source=owner_row_address(b)).startswith("OK: task")
+                       owner_source=owner_row_address(b)).startswith("Queued to start: separate task")
     [first] = workers.PENDING
     _relay(tmp_path, c, first["id"], "relay-c2")
     worker = _held_turn(tmp_path, first["id"], {**first["metadata"], "origin_message_ref": first["origin_message_ref"],
@@ -952,7 +971,7 @@ def test_a_second_start_opens_on_a_relayed_card_answer_and_main_answers_under_th
     out = _start_task(worker, "Update the table legend", title="Table legend", workspace="none",
                       owner_source=owner_row_address(c))
     answer_words, source = (comment, "owner_quiz_answer") if comment else (CHOICE, "owner_press")
-    assert out.startswith("OK: task") and f"«{answer_words}»" in out, out
+    assert out.startswith("Queued to start: separate task") and f"«{answer_words}»" in out, out
     second = next(task for task in workers.PENDING if task["id"] != first["id"])
     ref_c, words_c = owner_row_source(c)
     assert (events[-1]["source_ref"], events[-1]["source_text"], events[-1]["client_message_id"]) == (
@@ -1075,7 +1094,7 @@ def test_continue_keeps_the_selected_relayed_quiz_terms_without_its_chat_row(tmp
     ref, words = owner_row_source(answer)
     output = _start_task(turn, "Update the table legend", title="Table legend", project_name="Table legend",
                          workspace="none", owner_source=owner_row_address(answer))
-    assert output.startswith("OK: task"), output
+    assert output.startswith("Queued to start: separate task"), output
     [root] = workers.PENDING
     bound = project_binding_for_task(tmp_path, root["id"])
     answer_input = bound["source_input"]
@@ -1088,7 +1107,7 @@ def test_continue_keeps_the_selected_relayed_quiz_terms_without_its_chat_row(tmp
     if start_again:
         reader = _resumed_reading(tmp_path, root)
         reader.event_queue = turn.event_queue
-        assert _start_task(reader, "Check the table legend", title="Check legend", workspace="none").startswith("OK: task")
+        assert _start_task(reader, "Check the table legend", title="Check legend", workspace="none").startswith("Queued to start: separate task")
         workers.PENDING.remove(root)  # only the second start meets the Restart below
         [root] = workers.PENDING
         assert root["origin_message_ref"] == ref and root["origin_message_text"] == words
@@ -1175,7 +1194,7 @@ def test_continue_keeps_an_ordinary_late_comment_started_without_source_selectio
     assert first["source"] == "initial_user" and first["content"] == words
     reply = first["reply_to"]
     assert reply["author"] == f"Ouroboros, task {asker}" and detail in reply["text"]
-    assert _start_task(turn, "Check the table legend", title="Check legend", workspace="none").startswith("OK: task")
+    assert _start_task(turn, "Check the table legend", title="Check legend", workspace="none").startswith("Queued to start: separate task")
     [root] = workers.PENDING
     assert root["origin_message_ref"] == ref
     assert root["metadata"]["owner_corpus"][0]["reply_to"] == reply
@@ -1316,13 +1335,13 @@ def test_a_new_start_still_answers_the_same_request_if_no_other_message_was_sele
 
     _queue, workers, turn, (_a, b, _c), events, _sup = _owner_turn(tmp_path, monkeypatch, "words_and_file")
     handle = owner_row_address(b)
-    assert _start_task(turn, "Check the totals", title="Totals", workspace="none", owner_source=handle).startswith("OK: task")
+    assert _start_task(turn, "Check the totals", title="Totals", workspace="none", owner_source=handle).startswith("Queued to start: separate task")
     [first] = workers.PENDING
     reader = _resumed_reading(tmp_path, first)
     reader.event_queue = turn.event_queue
     choice = {"owner_source": handle} if select_again else {}
     out = _start_task(reader, "Draw a chart of the totals", title="Chart", workspace="none", **choice)
-    assert out.startswith("OK: task"), out
+    assert out.startswith("Queued to start: separate task"), out
     second = next(task for task in workers.PENDING if task["id"] != first["id"])
     ref, words = owner_row_source(b)
     assert (second["origin_message_ref"], second["origin_message_text"]) == (ref, words)
@@ -1330,7 +1349,7 @@ def test_a_new_start_still_answers_the_same_request_if_no_other_message_was_sele
     assert events[-1]["source_ref"] == ref and handle in out
     [attachment] = second["attachments"]  # the files of the message it answers, whether or not it was selected again
     assert attachment["status"] == "staged" and pathlib.Path(attachment["abs_path"]).read_bytes() == B_BYTES
-    assert "Its source's files: seed-counts.csv (staged at start)." in out, out
+    assert "Its source's files: seed-counts.csv (pending with its admission)." in out, out
     assert all(spec["inherited"] is True and bool(spec.get("path_only")) is not select_again
                for spec in events[-1]["attachment_uploads"])
 
@@ -1349,7 +1368,7 @@ def test_work_started_without_a_selection_receives_the_bytes_of_the_message_it_a
     _queue, workers, turn, (_a, b, _c), events, _sup = _owner_turn(
         tmp_path, monkeypatch, shape, snapshot=True, files=("table.csv", "table.csv"))
     assert _start_task(turn, "Check the totals", title="Totals", workspace="none",
-                       owner_source=owner_row_address(b)).startswith("OK: task")
+                       owner_source=owner_row_address(b)).startswith("Queued to start: separate task")
     [first] = workers.PENDING
     _d_path, d_file = store_upload(b"bed,seeds\neast,1\n", "table.csv", data_dir=tmp_path)
     d = message_bus.log_chat("in", 1, 1, "Use this newer table", ts="2024-04-08T14:10:00+00:00",
@@ -1360,7 +1379,7 @@ def test_work_started_without_a_selection_receives_the_bytes_of_the_message_it_a
         reader.event_queue = turn.event_queue
         assert retain_owner_message(reader, d), "the starting work holds the later message too"
         out = _start_task(reader, f"Draw the {title.lower()}", title=title, workspace="none")
-        assert out.startswith("OK: task") and "Its source's files: table.csv (staged at start)." in out, out
+        assert out.startswith("Queued to start: separate task") and "Its source's files: table.csv (pending with its admission)." in out, out
         known = {task["id"] for task in started}
         [new] = [task for task in workers.PENDING if task["id"] not in known]
         started.append(new)
@@ -1386,13 +1405,13 @@ def test_a_carried_message_keeps_its_files_named_and_not_given(tmp_path, monkeyp
 
     _queue, workers, turn, (a, b, _c), _events, _sup = _owner_turn(tmp_path, monkeypatch, "words_and_file", snapshot=True)
     out = _start_task(turn, "Check the totals", title="Totals", workspace="none", owner_source=owner_row_address(b))
-    assert "Its source's files: seed-counts.csv (staged at start)." in out, out
+    assert "Its source's files: seed-counts.csv (pending with its admission)." in out, out
     assert f"This turn's own files are {NOT_GIVEN} (garden-beds.txt)" in out, out
     [first] = workers.PENDING
     assert [(row["label"], row["status"]) for row in first["attachments"]] == [("seed-counts.csv", "staged")]
     reader = _resumed_reading(tmp_path, first)
     reader.event_queue = turn.event_queue
-    assert _start_task(reader, "Draw a chart of the totals", title="Chart", workspace="none").startswith("OK: task")
+    assert _start_task(reader, "Draw a chart of the totals", title="Chart", workspace="none").startswith("Queued to start: separate task")
     second = next(task for task in workers.PENDING if task["id"] != first["id"])
     handle = owner_row_address(a)
     act = f"owner_source='{handle}' at start_task, or tell_task(quote=['{handle}']) to a running work, gives it"
@@ -1417,18 +1436,21 @@ def test_a_source_file_that_cannot_be_staged_is_named_and_never_refuses_the_star
     from ouroboros.chat_uploads import uploads_dir
     from ouroboros.owner_relay import owner_row_address
     from ouroboros.tools.control import _start_task
+    from tests._sent_acts import told
 
     _queue, workers, turn, (_a, b, _c), _events, _sup = _owner_turn(tmp_path, monkeypatch, "words_and_file")
     starter, choice, known = turn, {"owner_source": owner_row_address(b)}, set()
     if not selected:
-        assert _start_task(turn, "Check the totals", title="Totals", workspace="none", **choice).startswith("OK: task")
+        assert _start_task(turn, "Check the totals", title="Totals", workspace="none", **choice).startswith("Queued to start: separate task")
         [first] = workers.PENDING
         assert first["attachments"][0]["status"] == "staged", "the first work holds its own copy of those bytes"
         starter, choice, known = _resumed_reading(tmp_path, first), {}, {first["id"]}
         starter.event_queue = turn.event_queue
     (uploads_dir(tmp_path) / b["attachments"][0]["upload"]).unlink()
+    starter.unconfirmed_routing_acts = []
     out = _start_task(starter, "Draw a chart of the totals", title="Chart", workspace="none", **choice)
-    assert out.startswith("OK: task") and "seed-counts.csv (not staged: source_missing)" in out, out
+    assert out.startswith("Queued to start: separate task") and "seed-counts.csv (pending with its admission)" in out, out
+    assert "files not staged: seed-counts.csv (source_missing)" in told(tmp_path, starter)[0], "named with its landing"
     [new] = [task for task in workers.PENDING if task["id"] not in known]
     assert [(row["label"], row["status"], row["reason"]) for row in new["attachments"]] == [
         ("seed-counts.csv", "rejected", "source_missing")]
@@ -1440,13 +1462,14 @@ def test_a_direct_turn_gives_its_own_fresh_files_once_and_they_stay_atomic(tmp_p
     files its origin snapshot names are the same ones and add no second copy. Those stay all-or-nothing: with the
     only fresh file gone the start is refused, also when the turn selects its own incoming message, where a held
     earlier message's file would be named and the start would proceed."""
+    from ouroboros.task_results import load_task_result
     from ouroboros.tools.control import _start_task
     from supervisor import workers as pool
 
     _queue, workers, turn, (a, _b, _c), events, _sup = _owner_turn(tmp_path, monkeypatch, "words_and_file", snapshot=True)
     fresh = turn.task_metadata["chat_attachment_uploads"]
     out = _start_task(turn, "Draw the garden beds", title="Garden beds", workspace="none")
-    assert out.startswith("OK: task") and "Its source's files: garden-beds.txt (staged at start)." in out, out
+    assert out.startswith("Queued to start: separate task") and "Its source's files: garden-beds.txt (pending with its admission)." in out, out
     assert events[-1]["attachment_uploads"] == fresh and not pool._historical_uploads(events[-1])
     [root] = workers.PENDING
     [attachment] = root["attachments"]
@@ -1456,7 +1479,8 @@ def test_a_direct_turn_gives_its_own_fresh_files_once_and_they_stay_atomic(tmp_p
     from ouroboros.owner_relay import owner_row_address
     for choice in ({}, {"owner_source": owner_row_address(a)}):  # unselected, or its own incoming message selected
         out = _start_task(turn, "Draw the garden beds again", title="Garden beds again", workspace="none", **choice)
-        assert "PROMOTE_REJECTED" in out and "attachment_admission_rejected" in out, out
+        refused = load_task_result(tmp_path, events[-1]["task_id"])["promotion_admission"]
+        assert out.startswith("Queued to start: separate task") and refused["reason"] == "attachment_admission_rejected", refused
         assert events[-1]["attachment_uploads"] == fresh and not pool._historical_uploads(events[-1])
     assert [task["id"] for task in workers.PENDING] == [root["id"]]
 
@@ -1475,13 +1499,13 @@ def test_an_inherited_image_is_read_by_path_in_the_new_work_and_in_its_continue(
     _queue, workers, turn, (_a, b, _c), _events, _sup = _owner_turn(
         tmp_path, monkeypatch, "words_and_file", files=("garden-beds.txt", "seed-chart.png"), b_data=image)
     assert _start_task(turn, "Check the chart", title="Chart check", workspace="none",
-                       owner_source=owner_row_address(b)).startswith("OK: task")
+                       owner_source=owner_row_address(b)).startswith("Queued to start: separate task")
     [first] = workers.PENDING
     assert [row["label"] for row in first["attachment_images"]] == ["seed-chart.png"]
     assert "path_only" not in first["attachments"][0], "a selected message's image rides as before"
     reader = _resumed_reading(tmp_path, first)
     reader.event_queue = turn.event_queue
-    assert _start_task(reader, "Redraw the chart", title="Chart redraw", workspace="none").startswith("OK: task")
+    assert _start_task(reader, "Redraw the chart", title="Chart redraw", workspace="none").startswith("Queued to start: separate task")
     second = next(task for task in workers.PENDING if task["id"] != first["id"])
     OuroborosAgent._persist_running_record(types.SimpleNamespace(env=types.SimpleNamespace(drive_root=tmp_path)),
                                            dict(second))
@@ -1528,21 +1552,21 @@ def test_continue_of_work_started_without_a_selection_keeps_its_source_file_or_t
 
     _queue, workers, turn, (_a, b, _c), _events, _sup = _owner_turn(tmp_path, monkeypatch, "words_and_file")
     assert _start_task(turn, "Check the totals", title="Totals", workspace="none",
-                       owner_source=owner_row_address(b)).startswith("OK: task")
+                       owner_source=owner_row_address(b)).startswith("Queued to start: separate task")
     [first] = workers.PENDING
     reader = _resumed_reading(tmp_path, first)
     reader.event_queue = turn.event_queue
     upload = uploads_dir(tmp_path) / b["attachments"][0]["upload"]
     if gone == "before":
         upload.unlink()
-    assert _start_task(reader, "Draw a chart of the totals", title="Chart", workspace="none").startswith("OK: task")
+    assert _start_task(reader, "Draw a chart of the totals", title="Chart", workspace="none").startswith("Queued to start: separate task")
     second = next(task for task in workers.PENDING if task["id"] != first["id"])
     if gone == "after":
         upload.unlink()
         later = _resumed_reading(tmp_path, second)
         later.event_queue = turn.event_queue
         out = _start_task(later, "Label the chart axes", title="Chart axes", workspace="none")
-        assert out.startswith("OK: task") and "seed-counts.csv (not staged: source_missing)" in out, out
+        assert out.startswith("Queued to start: separate task") and "seed-counts.csv (pending with its admission)" in out, out
         third = next(task for task in workers.PENDING if task["id"] not in (first["id"], second["id"]))
         assert [(row["status"], row["reason"]) for row in third["attachments"]] == [("rejected", "source_missing")]
     OuroborosAgent._persist_running_record(types.SimpleNamespace(env=types.SimpleNamespace(drive_root=tmp_path)),
@@ -1641,14 +1665,14 @@ def test_pause_resume_and_continue_keep_each_selected_source_through_a_restart(t
     monkeypatch.setattr(state_mod, "budget_remaining", lambda _st, **_k: 5.0)
     sent = _dispatch_slots(workers)
     assert _start_task(turn, "Check the seed table totals", title="Seed table", workspace="none",
-                       owner_source=owner_row_address(b)).startswith("OK: task")
+                       owner_source=owner_row_address(b)).startswith("Queued to start: separate task")
     workers.assign_tasks()
     [first] = sent
     _relay(tmp_path, c, first["id"], "relay-c3")
     worker = _resumed_reading(tmp_path, first)
     worker.pending_events, worker.event_queue = [], turn.event_queue
     assert _start_task(worker, "Update the table legend", title="Table legend", workspace="none",
-                       owner_source=owner_row_address(c)).startswith("OK: task")
+                       owner_source=owner_row_address(c)).startswith("Queued to start: separate task")
     [second_id] = [row["id"] for row in workers.PENDING]
     # C's choice reads with the card it answers (its reply target, under the card's own address), wherever C rides.
     choice, card = f"chat {TABLE_ROOM} / {c['client_message_id']}", f"quiz {CARD['quiz_id']} of task palette-asker"

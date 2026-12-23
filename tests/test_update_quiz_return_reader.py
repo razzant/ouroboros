@@ -308,7 +308,7 @@ def test_verified_update_windows_choose_the_apply_admission_door(runtime, monkey
     assisted = case in {"assisted", "recovered-assist", "wrong-resolver"}
     monkeypatch.setattr(restart, "_AGENT_RESTART", {"status": "ready", "request_id": "new-return",
         "task_id": "other" if case == "wrong-resolver" else "resolver"} if assisted else {})
-    reads, saved, notices = [], [], []
+    reads, saved, words, notices = [], [], [], []
 
     def marker():
         reads.append("marker")
@@ -324,12 +324,13 @@ def test_verified_update_windows_choose_the_apply_admission_door(runtime, monkey
     monkeypatch.setattr(worker_chat_lane, "open_owner_intake", lambda *a: "")
     monkeypatch.setattr(worker, "send_with_budget", lambda *a, **k: notices.append(k.get("system_type")))
     monkeypatch.setattr(quiz, "defer_quiz_turn", lambda root, row, return_id: saved.append((row["id"], return_id)))
+    monkeypatch.setattr(worker_chat_lane, "_defer_chat_for_restart", lambda row, *a: words.append((row["id"], a[-1])))
     assert worker_chat_lane.admit_owner_turn(1, "A choice") is None
     expected = {"assisted": RETURN, "recovered-assist": "new-return", "landed": None}
     if case in expected:
-        assert saved == [("owner-quiz", expected[case])] and not notices
-    else:
-        assert not saved and notices == ["managed_update_notice"]
+        assert saved == [("owner-quiz", expected[case])] and not words and not notices
+    else:  # nothing proves this window is that Apply's: the answer waits as ordinary words, under no return of it
+        assert not saved and words == [("owner-quiz", "")] and not notices
     assert reads == ([] if case in {"assisted", "manual-restore"} else ["marker"])
 
 

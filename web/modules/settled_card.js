@@ -11,7 +11,7 @@ import { cardMetaKeys, closingWords, isReplayEvidenceRow, positiveTaskTerminalFa
     TERMINAL_SUBAGENT_EVENTS, TERMINAL_TASK_STATUSES } from './chat_activity.js';
 import { anchorCard, referencesTaskOnly } from './chat_row_placement.js';
 import { resetToolFoldRow, retireToolFoldRow } from './chat_render_batch.js';
-import { noteToolAttempt, noteToolCount, noteToolGap, noteToolHostMetrics, noteZeroBased, toolEvidenceIncomplete, toolEvidenceView } from './tool_evidence.js';
+import { awaitsNamedWait, noteToolAttempt, noteToolCount, noteToolGap, noteToolHostMetrics, noteZeroBased, toolEvidenceIncomplete, toolEvidenceView } from './tool_evidence.js';
 import { childCauseFacts, childFailureText, childLineCause, isTerminalTaskDetail, taskCancelPending, taskDoneIsTerminal, taskTerminalPhase } from './log_events.js';
 import { selectedRoute } from './harness_presentation.js';
 import { isoMicros, plainCauseText } from './utils.js';
@@ -487,6 +487,12 @@ export function noteCardGap(record, order) {
     (record.write || (write => write()))(() => { sayToolCount(record, view); record.paintMeta?.(); });
     return true;
 }
+
+/** Whether a card marked by such a gap still waits for that proof, however many calls it has shown (none included) and
+ *  even if it has ended since. One that had ended before the gap keeps its count unmarked, but a wait it left open may
+ *  have settled unheard, so it asks too. One that became a portal after the mark says its census's count. */
+export const owesToolProof = (record, order) => order != null && !portalCard(record)
+    && (record.toolsGap === order || record.finished && awaitsNamedWait(record.toolFold, order));
 
 // A numbered ending/metric owns only its presentation. The task's anchor, money, history and review receipts
 // survive a new physical attempt of the same task. An unnumbered carrier cannot assert a metric for it.

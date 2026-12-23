@@ -549,7 +549,7 @@ def test_primary_refusal_policy_preserves_every_wire_status_and_ending(subtests,
             common = {"drive_logs": tmp_path, "task_id": "task-one", "model": MODEL,
                       "emit_progress": lambda text, **_kw: notes.append(text)}
             episode = loop_transport.reconcile_transport_wait(None, ctx, msg_present=False, error_kind=refusal.kind, **common)
-            assert episode.wait_cause == refusal.kind and episode.interactive is (ending != "wrap")
+            assert episode.wait_cause == refusal.kind
             step = {**common, "tools": SimpleNamespace(_ctx=ctx), "drive_root": None,
                     "incoming_messages": None, "owner_msg_seen": set()}
             assert loop_transport.transport_wait_step(episode, error_kind=refusal.kind, **step)
@@ -572,14 +572,14 @@ def test_primary_refusal_policy_preserves_every_wire_status_and_ending(subtests,
                     return loop_transport.provider_terminal_fallback_text(
                         {"_last_llm_error_kind": refusal.kind, "_last_llm_status_code": status},
                         is_context_overflow=False, is_transport_wait=True, is_deadline_exhausted=ending == "deadline",
-                        waited_sec=facts["waited_sec"], interactive=facts["interactive"],
+                        waited_sec=facts["waited_sec"],
                         control_reason=facts["control_reason"], wait_cause=facts["wait_cause"])
 
                 if ending == "deadline":
                     ctx.task_metadata["deadline_at"] = datetime.fromtimestamp(now[0] - 1, timezone.utc).isoformat()
                     assert not loop_transport.transport_wait_step(episode, error_kind="deadline_exhausted", **step)
                     notice = terminal(error_kind=refusal.kind, wait_cause=episode.wait_cause,
-                                      waited_sec=episode.waited_sec, interactive=episode.interactive, control_reason="")
+                                      waited_sec=episode.waited_sec, control_reason="")
                 else:
                     notice = loop_transport.finalize_now_transport_terminal(episode, drive_logs=tmp_path,
                         task_id="task-one", model=MODEL, handle_provider_unavailable=terminal, control_reason=control)
@@ -589,8 +589,7 @@ def test_primary_refusal_policy_preserves_every_wire_status_and_ending(subtests,
                 assert waits == [4.0] and episode.redials == 1
             assert any("primary provider temporarily refused" in note for note in notes)
             assert not any("$0" in note or "connection restored" in note.lower() for note in notes)
-            if ending == "wrap":
-                assert any(note.endswith("Stop cancels.") for note in notes)
+            assert any(note.endswith("Stop cancels.") for note in notes)
             events = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text(encoding="utf-8").splitlines()]
             assert events[0]["detail"] == refusal.kind
             assert events[-1]["phase"] == ("recovered" if ending == "answer" else "ended")
@@ -697,7 +696,7 @@ def test_primary_refusal_wait_paces_real_requests_without_catalog_recovery(
             assert "No new summary request was sent" in notice
         if ending == "wrap":
             assert "owner requested Wrap up while the primary provider was refusing requests" in notice
-            assert any(note.endswith("Stop cancels.") for note in notes)
+        assert any(note.endswith("Stop cancels.") for note in notes)
         assert "provider connection was unavailable" not in notice and "$0" not in notice
 
 

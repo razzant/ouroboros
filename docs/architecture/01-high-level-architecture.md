@@ -135,7 +135,7 @@ Default root (overrides: §7). This tree orients; `docs/PERSISTENCE.md` register
 │   │   ├── workspace_executor_processes/
 │   │   ├── headless_tasks/<task_id>/data ← forked/empty child drives
 │   │   ├── custody_staging/ ← unserved settlement copies
-│   │   ├── custody_trash/ ← settled drives, released files
+│   │   ├── custody_trash/ ← settled drives, released files, older skill copies
 │   │   ├── betterleaks/ ← explicit installer
 │   │   ├── cx/ ← Claudexor: immutable `<version>-<sha12>/`, retained `node/<version>-<platform>.g-*`, install.lock
 │   │   ├── skill_grant_receipts.json ← (§13)

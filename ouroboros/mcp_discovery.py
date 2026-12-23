@@ -52,6 +52,13 @@ def settings_fingerprint(settings: dict, *, values: bool = True, path=None) -> s
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
 
 
+class SettingsChanged(RuntimeError):
+    """The observed settings could not be bound to an action's target."""
+
+    def __init__(self) -> None:
+        super().__init__("MCP settings changed. Reload the connection before trying again.")
+
+
 class Discovery:
     """Owned by one MCPManager; settle and listing share its one coalescing thread."""
 
@@ -113,6 +120,55 @@ class Discovery:
             self._settle = reason
             self._start()
 
+    def adopt_saved(self, read=None, *, discover: str = "", configuration_event: str = "", target: str | None = None,
+                    confirm: bool = False, bind_revision: bool = False):
+        """Adopt only if the manager's configuration didn't change while reading.
+
+        A supplied reader or ``confirm`` asks for a fresh owner-surface observation; otherwise mtime gates reads.
+        Passive reads cannot undo a newer Settings event. The event itself re-reads once on a conflict,
+        since it can owe discovery. No Settings read, listing or sign-in work waits under the manager lock.
+        An action gets the settings and selected config together; a bound display gets the adopted revision.
+        Both refuse if their read lost the race.
+        """
+        from ouroboros.config import SETTINGS_PATH, load_settings
+
+        manager = self.manager
+        discover = discover if manager.is_lister else ""
+        for _attempt in range(2 if configuration_event or discover else 1):
+            try:
+                mtime = SETTINGS_PATH.stat().st_mtime_ns
+            except OSError:
+                mtime = None
+            with manager._lock:
+                revision = manager._configuration_revision
+                owed = discover and manager._listing_fingerprint != manager._settings_fingerprint
+                if (read is None and target is None and not bind_revision and not confirm
+                        and not configuration_event and not owed and manager.is_configured()
+                        and mtime is not None and manager.settings_mtime_ns() == mtime):
+                    return
+            # Publication and confirmed reads never adopt defaults for an unreadable file.
+            if read is not None:
+                settings = read()
+            elif confirm or configuration_event or discover:
+                settings = load_settings(strict=True)
+            else:
+                settings = load_settings()
+            with manager._lock:
+                if manager._configuration_revision != revision:
+                    continue
+                manager.reconfigure(settings, settings_mtime_ns=mtime)
+                if configuration_event or (discover and manager._listing_fingerprint != manager._settings_fingerprint):
+                    manager.configuration_changed(settings, reason=configuration_event or discover)
+                if target is not None:
+                    return settings, manager.server_config(target)
+                if bind_revision:
+                    return manager._configuration_revision
+                return
+        if configuration_event:
+            raise RuntimeError("MCP settings changed during application; discovery will use the next stable read.")
+        if target is not None or bind_revision:
+            raise SettingsChanged()
+
     def refresh(self, reason: str, *, missing_only: bool = False):
         with self.manager._lock:
             if not self.manager._enabled or not any(
@@ -132,11 +188,7 @@ class Discovery:
                 self._start()
 
     def _settle_skill(self, reason):
-        from ouroboros.config import load_settings
-
-        settings = load_settings()
-        if not self.manager.listed(settings):
-            self.manager.configuration_changed(settings, reason=reason)
+        self.adopt_saved(discover=reason)
         if self.manager.rebind():  # the report's own missing listings, whatever that event scheduled
             self.refresh(reason, missing_only=True)
 

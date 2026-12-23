@@ -15,7 +15,7 @@ from tests._store_shared import seed_result
 from tests.fixtures_usage_store import _seed_mixed_ledger, data_root  # noqa: F401 -- the usage fixture
 
 CHAT_IDS = [5, 7.9, "12", True, False, {"x": 1.5}, None, "abc", -2.5, "", [1]]
-RETENTION = ("task_id", "status", "delegation_role", "drive_retention_at", "body_present")
+RETENTION = ("task_id", "root_task_id", "status", "delegation_role", "drive_retention_at", "body_present")
 
 
 @pytest.fixture(autouse=True)
@@ -128,7 +128,7 @@ def _old_list_candidates(root, statuses, limit):
 
 def _old_retention(root, ids):
     return {row[0]: dict(zip(RETENTION, row)) for row in _old_scalar(
-        root, "SELECT t.task_id, t.status, t.delegation_role, t.drive_retention_at, b.task_id IS NOT NULL AS "
+        root, "SELECT t.task_id, t.root_task_id, t.status, t.delegation_role, t.drive_retention_at, b.task_id IS NOT NULL AS "
         "body_present FROM tasks AS t LEFT JOIN task_bodies AS b ON b.task_id=t.task_id WHERE t.task_id IN "
         f"({','.join('?' * len(ids))})", ids)}
 

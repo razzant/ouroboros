@@ -288,7 +288,7 @@ def test_maintenance_job_order_and_one_promotion_run_attempts_every_member(tmp_p
         })
 
     monkeypatch.setattr("ouroboros.obligations.members", lambda *_a, **_k: candidates)
-    monkeypatch.setattr("ouroboros.child_promotion_retry.retention_memo", lambda *_a, **_k: {})
+    monkeypatch.setattr("ouroboros.child_promotion_retry.retention_memo", lambda *_a, **_k: SimpleNamespace(logged={}, observed={}))
     monkeypatch.setattr("ouroboros.child_promotion_retry.unchanged_unavailable_retry", lambda *_a, **_k: False)
     monkeypatch.setattr("ouroboros.child_promotion_retry.remember_unavailable_retry", lambda *_a, **_k: None)
     monkeypatch.setattr("ouroboros.child_promotion_retry.log_retention_change", lambda *_a, **_k: None)
@@ -299,7 +299,7 @@ def test_maintenance_job_order_and_one_promotion_run_attempts_every_member(tmp_p
 
     monkeypatch.setattr("ouroboros.child_promotion_retry._retry_pending_child_ref_promotion", fake_retry)
 
-    # A cursor an earlier body left is read by nothing: one run attempts every member, in the set's order.
+    # A cursor an earlier body left is read by nothing: one run attempts every member, equal histories in the set's order.
     cursor_file = parent / "state" / "child_ref_promotion_cursor.json"
     cursor_file.parent.mkdir(parents=True, exist_ok=True)
     cursor_file.write_text(json.dumps({"cursor": "t-a"}), encoding="utf-8")

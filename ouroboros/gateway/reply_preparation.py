@@ -83,8 +83,7 @@ def _owner_facts(drive_root: Any, task_ids: set, now: float) -> Dict[str, Dict[s
                 "expected": reply_expected(task), "handed_off": bool(meta.get("reply_handed_off")), "attempt": attempt,
                 "logical_root": str(task.get("root_task_id") or task_id),
                 "root": str(task.get("budget_drive_root") or drive_root),
-                "waits": [key[len(_SLOT_WAIT):] for key, row in rows if row.get("kind") == "in_slot_wait"
-                          and key.startswith(_SLOT_WAIT)],
+                "waits": [key[len(_SLOT_WAIT):] for key, _row in rows if key.startswith(_SLOT_WAIT)],
                 "park": park, "sleep": _sleep_runs(wait.get("sleep")) if park == "sleep" else None,
                 "seats": {(str(row.get("owner_id") or ""), str(row.get("slot_id") or ""))
                           for _key, row in rows if row.get("kind") == "review"}}

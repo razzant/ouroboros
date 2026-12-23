@@ -157,7 +157,8 @@ def test_nonrefused_gate_keeps_real_test_and_skip_exhibits(tmp_path, monkeypatch
             combined_findings=None, dispatch_refusal=None, pending=False)["tests"]
 
     tests = gate(skip_tests=outcome in ("skip", "managed_unbound"))
-    assert len(lanes) == (1 if failed else {"green_worktree": 2, "skip": 0, "managed_unbound": 2}[outcome])
+    # A red is asked twice more: alone, then on HEAD, whose module has no such test.
+    assert len(lanes) == (4 if failed else {"green_worktree": 2, "skip": 0, "managed_unbound": 2}[outcome])
     if outcome == "green_worktree":
         exhibit = ctx._preflight_execution
         assert exhibit["status"] == "passed" and exhibit["lanes"] == ["parallel", "serial"]
@@ -226,7 +227,7 @@ def test_nonrefused_gate_keeps_real_test_and_skip_exhibits(tmp_path, monkeypatch
         assert "test_red" in run["diagnosis"] and f"proof_import.VALUE: {actual}" in run["diagnosis"]
         if same:
             imported.write_text("VALUE = 'later-unselected-edit'\n", encoding="utf-8")
-            assert gate(skip_tests=True) == {"policy": "NOT_RUN", "result": "unknown"} and len(lanes) == 1
+            assert gate(skip_tests=True) == {"policy": "NOT_RUN", "result": "unknown"} and len(lanes) == 4
             [earlier] = ctx._preflight_execution["observed"]
             assert earlier["tested"] == tested and earlier["relation"] == "other_bytes" and earlier["differs"] == ["tree"]
         handback = receipts.exhibit_handback({"preflight_execution": ctx._preflight_execution}, ctx)

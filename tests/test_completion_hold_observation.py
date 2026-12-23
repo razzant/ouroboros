@@ -656,7 +656,7 @@ def _nudge_case(case, tmp_path, monkeypatch):
 @pytest.mark.parametrize("case", ["pre_delivery_notice"])
 def test_each_finalization_nudge_names_its_own_hold_cause(tmp_path, monkeypatch, case):
     tools, trace, content = _nudge_case(case, tmp_path, monkeypatch)
-    assert loop._maybe_inject_finalization_nudges(tools, tmp_path, "t", trace, content, [], lambda *_: None) is True
+    assert loop._maybe_inject_finalization_nudges(tools, tmp_path, "t", trace, content, []) is True
     assert getattr(tools._ctx, "_completion_hold_cause", None) == case
     from ouroboros.loop_delivery import _hold_cause
 
@@ -1258,7 +1258,7 @@ def test_the_works_a_task_started_ride_a_due_notice_and_never_return_an_answer_a
     assert _pre_delivery_facts(tools, tmp_path, "t", quiet, []) == ("", False, False, "")
     assert _claim_pre_delivery_notice(tools, tmp_path, "t", quiet, receipt_rows=[]) == ""
     assert not getattr(tools._ctx, "_pre_delivery_noticed", False), "no part latched"
-    assert loop._maybe_inject_finalization_nudges(tools, tmp_path, "t", quiet, content, [], lambda *_: None) is False
+    assert loop._maybe_inject_finalization_nudges(tools, tmp_path, "t", quiet, content, []) is False
 
     red = [{"status": "fail", "contract_kind": "explicit_command", "check": "pytest -q", "returncode": 1}]
     red_notice, facts, red_due, _digest = _pre_delivery_facts(tools, tmp_path, "t", quiet, red)

@@ -588,17 +588,22 @@ def test_set_next_wakeup_clamps_persists_and_speaks_honestly(tmp_path, monkeypat
     ctx = SimpleNamespace(task_id="w1")
     with mock.patch.dict(os.environ, {"OUROBOROS_BG_WAKEUP_MIN": "120", "OUROBOROS_BG_WAKEUP_MAX": "600"}):
         low = control._set_next_wakeup(ctx, 30)
-        assert low.startswith("OK: consciousness is off") and "120 s" in low and "clamped into 120-600 s" in low
+        assert low.startswith("OK: consciousness is off") and "120 s (2 min)" in low
+        assert "(requested 30 s; my human's shortest wait is 120 s)" in low
         assert state.load_state()["consciousness_next_interval_sec"] == 120
         high = control._set_next_wakeup(ctx, 99999)
-        assert "600 s" in high and "clamped" in high
+        assert "600 s (10 min) (requested 99999 s; my human's longest wait is 600 s)" in high
         assert state.load_state()["consciousness_next_interval_sec"] == 600
         state.update_state(lambda st: st.__setitem__("bg_consciousness_enabled", True))
         spoken = control._set_next_wakeup(ctx, 300)
-        assert spoken.startswith("OK: the wake-up interval is now 300 s;") and "pending keeps its time" in spoken
+        assert spoken.startswith("OK: the wake-up interval is now 300 s (5 min);") and "pending keeps its time" in spoken
+        for invalid in ("soon", float("inf"), 10 ** 15):  # the last ends on no calendar's day
+            assert "TOOL_ARG_ERROR" in control._set_next_wakeup(ctx, invalid)
         assert state.load_state()["consciousness_next_interval_sec"] == 300
-        assert "TOOL_ARG_ERROR" in control._set_next_wakeup(ctx, "soon")
-        assert state.load_state()["consciousness_next_interval_sec"] == 300
+        with mock.patch.dict(os.environ, {"OUROBOROS_BG_WAKEUP_MAX": ""}):  # they gave no longest wait
+            week = control._set_next_wakeup(ctx, 604800)
+        assert week.startswith("OK: the wake-up interval is now 604800 s (7 d 0 h);")
+        assert state.load_state()["consciousness_next_interval_sec"] == 604800
 
 
 def test_set_next_wakeup_names_a_time_with_its_offset_and_the_pending_wake_keeps_its_own(tmp_path, monkeypatch):
@@ -638,7 +643,8 @@ def test_set_next_wakeup_names_a_time_with_its_offset_and_the_pending_wake_keeps
         off = control._set_next_wakeup(ctx, seconds=900, at="2030-03-18T09:00:00+03:00")
         assert off.startswith("OK: the named next wake-up time is now 2030-03-18T09:00:00+03:00 (2030-03-18T06:00:00Z). "
                               "Consciousness is off: it is stored for when it is enabled.")
-        assert "MIN (300 s)" in off and "MAX (3600 s)" in off and off.endswith(" The wake-up interval is now 900 s.")
+        assert "MIN (300 s)" in off and "MAX (3600 s)" in off
+        assert off.endswith(" The wake-up interval is now 900 s (15 min).")
         record = {"at": "2030-03-18T09:00:00+03:00", "stored_at": iso(now), "standing_appointment": None}
         assert stored() == (900, record)
         rhythm = control._set_next_wakeup(ctx, 1800)
@@ -706,7 +712,7 @@ def test_set_next_wakeup_says_a_choice_stands_when_only_the_states_backup_copy_f
         kept = control._set_next_wakeup(ctx, seconds=1800, at=at)
         monkeypatch.setattr(state, "atomic_write_text", real)
     assert kept.startswith(f"OK: the named next wake-up time is now {at} (2030-03-18T06:00:00Z). Consciousness is off")
-    assert kept.endswith(" The wake-up interval is now 1800 s. Saved, but the state's backup copy was not written "
+    assert kept.endswith(" The wake-up interval is now 1800 s (30 min). Saved, but the state's backup copy was not written "
                          "(backup_write_failed).")
     live = state.load_state()
     assert live["consciousness_next_interval_sec"] == 1800 and live[WAKE_TARGET_STATE_KEY]["at"] == at
@@ -750,7 +756,8 @@ def test_consciousness_status_answers_the_caller_only_with_sourced_persisted_fac
     assert facts["enabled"] is True and facts["chosen_interval_sec"] == 900
     assert facts["stored_next_wake_at"] == "2026-09-26T10:00:00+00:00"
     assert facts["last_wake_ended_at"] == "2026-09-26T09:00:00+00:00"
-    assert facts["configured_bounds_sec"] == {"min": 120, "max": 600, "source": "owner settings, not the state file"}
+    assert facts["configured_bounds_sec"] == {
+        "min": 120, "max": 600, "source": "owner settings, not the state file; max null: they gave no longest wait"}
     assert facts["last_skip"] == skip and facts["notes"][1].startswith("last_skip is the newest skipped wake")
     assert "last_wake_outcome" not in facts and "early-wake" not in facts["notes"][1]
     assert "no event moves it" in facts["notes"][0]
@@ -917,8 +924,9 @@ def test_wake_affordances_describe_the_real_alarm_and_the_status_audience():
 
     schemas = {entry.name: entry.schema for entry in get_tools()}
     wake = schemas["set_next_wakeup"]["description"]
-    for phrase in ("after a wake-up ends", "OUROBOROS_BG_WAKEUP_MIN/MAX", "already pending keeps its time",
-                   "stored for later", "failed wake-up doubles the interval (up to MAX)", "retries after MIN",
+    for phrase in ("seconds from a wake-up's end", "OUROBOROS_BG_WAKEUP_MIN and, if set, MAX",
+                   "already pending keeps its time", "with consciousness off it is stored",
+                   "failed wake-up doubles the interval (up to 4 h)", "retries after MIN",
                    "exhausted allowance waits for its reset or a changed daily limit",
                    "sooner than MIN after the last wake-up, boot or skip",
                    "Events never bring a wake-up forward"):
@@ -926,6 +934,8 @@ def test_wake_affordances_describe_the_real_alarm_and_the_status_audience():
     # #1603 (owner 12 Oct): only the scheduled time; no event pulls the alarm earlier
     assert "brings the next wake-up forward" not in wake and "pending event" not in wake
     assert len(wake) < 600, "an operational paragraph, not the alarm's whole algorithm"
+    # A wake reads this tool in the list of those not loaded, cut after its first words: the freedom stands in them.
+    assert wake.startswith("Choose the next consciousness wake-up, minutes or weeks away:")
     # The named time: the earlier of it and the interval; the ISO rule lives in its own parameter.
     assert "and/or at, a named time; the earlier wins" in wake
     parameters = schemas["set_next_wakeup"]["parameters"]

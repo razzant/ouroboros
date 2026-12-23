@@ -10,7 +10,7 @@ from typing import NamedTuple
 import httpx
 import pytest
 
-from ouroboros import config, loop, loop_llm_call, model_wait, owner_model, route_choice, task_pacing, usage_accounting
+from ouroboros import config, loop, loop_llm_call, loop_transport, model_wait, owner_model, route_choice, task_pacing, usage_accounting
 from ouroboros.llm import LLMClient
 from ouroboros.remote_recipients import SEND_REFUSAL
 from ouroboros.route_health import API_KEY_AUTH, API_KEY_BILLING, active_connection_refusal, api_key_refusal_reason
@@ -51,7 +51,8 @@ def _result(model, *, content=ANSWER, finish="stop", **extra):
 def scenario(tmp_path, monkeypatch):
     def run(rows, *, fallback="", task_type="", explicit_model="", on_wait=None, wait_primary=False,
             stop_transport_recovery=False, exact=False, stream=False, named_profile="", on_post=None, real_wait=False,
-            prepare_settings=None, place_work=False, real_fit=False, prior_switch="", primary=PRIMARY):
+            prepare_settings=None, place_work=False, real_fit=False, prior_switch="", switch_role="main",
+            primary=PRIMARY):
         sent, waits = [], []
 
         def from_provider(request):
@@ -65,7 +66,7 @@ def scenario(tmp_path, monkeypatch):
                        "unknown-outcome recovery" if "[Transport recovery]" in text else
                        "configured alternative" if "[Fallback route]" in text else "solve")
             streamed = bool(body.get("stream"))
-            status, payload = rows.get(model, (200, _result(model)))
+            status, payload, *headers = rows.get(model, (200, _result(model)))
             sent.append(Post(model, request.url.host, purpose, status, streamed))
             if on_post is not None:
                 on_post(request, sent[-1])
@@ -80,7 +81,7 @@ def scenario(tmp_path, monkeypatch):
                            {"id": "gen-test", "model": model, "object": "chat.completion.chunk",
                             "choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})
                 return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=data)
-            return httpx.Response(status, json=payload)
+            return httpx.Response(status, json=payload, headers=dict(*headers))
 
         wait = model_wait.TaskModelWait.wait
 
@@ -152,8 +153,8 @@ def scenario(tmp_path, monkeypatch):
             waiter.tool_context = registry._ctx
             registry._ctx.model_wait_context = waiter
             if prior_switch:  # the already-applied override carried by a restored wait owner
-                waiter.restore_continuation({"overrides": {"main": {"model": prior_switch, "use_local": False,
-                                                                     "model_account_override": ""}}}, started_at=None)
+                waiter.restore_continuation({"overrides": {switch_role: {
+                    "model": prior_switch, "use_local": False, "model_account_override": ""}}}, started_at=None)
             text, usage, _trace = loop.run_llm_loop(
                 messages=[{"role": "user", "content": PROMPT}], tools=registry, llm=LLMClient(),
                 drive_logs=tmp_path / "logs", emit_progress=lambda *_a, **_kw: None,
@@ -336,6 +337,65 @@ def test_fallback_card_send_owns_outcome(scenario, choose_wait_card, tmp_path, m
     assert final_words in text and final_words in usage["terminal_provider_notice"]
 
 
+@pytest.mark.parametrize("deferred", [False, True], ids=["live-card", "deferred-card"])
+@pytest.mark.parametrize("target,due", [(PRIMARY, 124), ("openai-compatible@named::primary", 4)],
+                         ids=["back-to-primary-waits", "another-connection-goes-at-once"])
+def test_wait_card_switch_keeps_the_targets_own_retry_after(scenario, choose_wait_card, tmp_path, monkeypatch,
+                                                            target, due, deferred):
+    """A lost answer, then the primary's 503 with Retry-After 120: a Switch on the spare's key card back to that primary
+    is applied, but sent only when the delay ends. The same model on another connection owes no delay."""
+    from tests.test_unknown_fallback_first import _redial_clock
+
+    request_id = choose_wait_card("switch", role="fallback:0", model=target, use_local=False, credential_profile_id="")
+    probe, probes, sent_at = loop_transport.upstream_transport_reachable, [], []
+    _redial_clock(monkeypatch, SimpleNamespace(chat=None))
+    now = loop_transport.time.monotonic
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable",
+                        lambda *args, **kw: probes.append(now()) or probe(*args, **kw))
+    rows = {"primary": (None, None), "alternative": (401, _error(401)), "second": (403, _error(403))}
+
+    def at_wire(_request, post):
+        sent_at.append(now())
+        if post.model == "primary" and post.status is None:
+            rows["primary"] = (503, _error(503), {"Retry-After": "120"})
+        elif post.model == "primary":
+            rows.pop("primary", None)
+
+    sent, waits, text, _usage = scenario(rows, real_wait=True, on_post=at_wire,
+                                         fallback=f"{FALLBACK},openai-compatible::second" if deferred else FALLBACK)
+    assert [(post.model, post.origin, post.status) for post in sent] == [
+        ("primary", "model.invalid", None), ("primary", "model.invalid", 503), ("alternative", "model.invalid", 401),
+        *[("second", "model.invalid", 403)] * deferred,
+        ("primary", "model.invalid" if target == PRIMARY else "named.invalid", 200)]
+    assert sent_at == pytest.approx([0, 4, 4, *[4] * deferred, due]) and probes == [4]
+    assert len(waits) == 1 and waits[0][:3] == (API_KEY_AUTH, FALLBACK, "fallback:0") and waits[0][4:] == (deferred, 3 + deferred)
+    card, = load_task_result(tmp_path, TASK, strict=True)["model_waits"].values()
+    assert (card["resolution"], card["applied_request_id"]) == ("model_switched", request_id) and text == ANSWER
+
+
+def test_saved_switch_of_a_spare_does_not_inherit_its_settings_models_retry_after(scenario, monkeypatch):
+    """The work's own model is also the configured spare, and its 503 asks for 120 seconds. An earlier wait card had
+    switched that spare to another connection's model: the walk sends there at once and asks the delayed one no more."""
+    from ouroboros.failure_classification import retry_after_remaining
+    from tests.test_unknown_fallback_first import _redial_clock
+
+    rows, sent_at = {"alternative": (503, _error(503), {"Retry-After": "120"})}, []
+    _redial_clock(monkeypatch, SimpleNamespace(chat=None))
+    now = loop_transport.time.monotonic
+
+    def at_wire(_request, post):
+        sent_at.append(now())
+        rows.pop(post.model, None)  # a second request of the delayed model would be answered, and so be seen here
+
+    sent, waits, text, usage = scenario(rows, explicit_model=FALLBACK, fallback=FALLBACK, on_post=at_wire,
+                                        prior_switch=NAMED, switch_role="fallback:0")
+    assert [(post.model, post.origin, post.status) for post in sent] == [
+        ("alternative", "model.invalid", 503), ("work-model", "named.invalid", 200)]
+    refused, answered = usage["llm_call_refs"]
+    assert refused["round_id"] == answered["round_id"] and retry_after_remaining(refused) == pytest.approx(120)
+    assert sent_at == [0, 0] and not waits and text == ANSWER
+
+
 @pytest.mark.parametrize("status", [401, 402], ids=["pending-auth", "place-billing"])
 def test_fallback_output_limit_retires_earlier_key_refusal(scenario, status):
     rows = {"primary": (status, _error(status)), "alternative": (200, _result("alternative", content="", finish="length"))}
@@ -413,6 +473,7 @@ def test_persistent_fallback_switch_waits_for_its_choice_before_sending(scenario
         waiting, = waiter.read_rows().values()
         assert (waiting["state"], waiting["role"], waiting["model"], waiting["refusal_code"]) == (
             "waiting", "fallback:0", FALLBACK, API_KEY_AUTH)
+        assert waiting["refusal_words"] == "Synthetic provider refusal", "the card says the refusal itself, not only its kind"
         if not replies:
             assert persisted_routes() == (PRIMARY, FALLBACK)
             press.update(request_id=request_id, decision_id=f"model_wait:{TASK}:{waiting['wait_id']}",
@@ -950,6 +1011,43 @@ def _write_recorded_settings(document):
     plan = connections.plan_connection_revisions(connections.settings_snapshot(), before, document)
     write_text_atomic(path, config.serialize_settings(document))
     connections.record_connection_revisions(document, plan["after"])
+
+
+@pytest.mark.parametrize("change,origin,key", [
+    ({"OPENAI_COMPATIBLE_API_KEY": "replacement-key"}, "model.invalid", "Bearer replacement-key"),
+    ({"OPENAI_COMPATIBLE_BASE_URL": "https://moved.invalid/v1"}, "moved.invalid", "Bearer synthetic-key"),
+], ids=["key", "endpoint"])
+def test_a_connection_saved_while_the_granted_send_is_prepared_is_probed_before_it_is_used(
+        scenario, monkeypatch, change, origin, key):
+    """The first retry after a lost answer reaches only the connection its probe observed: one saved while the request is
+    being prepared gets its own probe first, and nothing is posted in between."""
+    from tests.test_unknown_fallback_first import _redial_clock
+
+    probe, prepare = loop_transport.upstream_transport_reachable, loop_llm_call._prepare_main_messages
+    steps, rows = [], {"primary": (None, None)}
+
+    def probed(*args, **kw):
+        steps.append("probe")
+        return probe(*args, **kw)
+
+    def prepared(*args, **kw):
+        messages = prepare(*args, **kw)
+        if steps[-1:] == ["probe"] and "saved" not in steps:  # the probe answered; the new request has not left yet
+            _write_recorded_settings({**json.loads(config.SETTINGS_PATH.read_text("utf-8")), **change})
+            steps.append("saved")
+        return messages
+
+    def at_wire(request, post):
+        steps.append((post.origin, request.headers["authorization"]))
+        rows.clear()
+
+    _redial_clock(monkeypatch, SimpleNamespace(chat=None))
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", probed)
+    monkeypatch.setattr(loop_llm_call, "_prepare_main_messages", prepared)
+    sent, waits, text, _usage = scenario(rows, on_post=at_wire, prepare_settings=lambda path: _write_recorded_settings(
+        json.loads(path.read_text("utf-8"))))
+    assert steps == [("model.invalid", "Bearer synthetic-key"), "probe", "saved", "probe", (origin, key)]
+    assert len(sent) == 2 and not waits and text == ANSWER
 
 
 @pytest.mark.parametrize("fallback, rotate_primary, proof", [

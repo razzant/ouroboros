@@ -368,7 +368,7 @@ def _clock_section(facts: StandingFacts) -> Optional[StandingSection]:
     clock = facts.clock or {}
     if not has_own_clock_fact(clock):
         return None
-    lines = own_clock_lines(clock, now=facts.now, floor=int(clock["floor"]), ceiling=int(clock["ceiling"]))
+    lines = own_clock_lines(clock, now=facts.now, floor=int(clock["floor"]), ceiling=clock["ceiling"])
     return StandingSection(CLOCK_KIND, CLOCK_TITLE, CLOCK_WORDS, tuple(lines))
 
 

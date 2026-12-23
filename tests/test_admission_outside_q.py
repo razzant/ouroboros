@@ -252,6 +252,8 @@ def test_put_row_whose_admitted_marker_was_never_written_is_retired_by_recovery(
 
 
 def test_marker_less_requested_rows_resolve_only_once_their_request_cannot_arrive(env, monkeypatch):
+    from ouroboros.headless import task_requires_workspace_capture
+    from ouroboros.task_status import load_effective_task_result
     from supervisor import message_bus
 
     sent = []
@@ -270,6 +272,8 @@ def test_marker_less_requested_rows_resolve_only_once_their_request_cannot_arriv
     for tid, (parent, stamp) in rows.items():
         write_task_result(env.data, tid, STATUS_REQUESTED, parent_task_id=parent, root_task_id=parent,
                           delegation_role="subagent", chat_id=7, result="Awaiting supervisor acceptance.",
+                          workspace_root=str(env.source), workspace_mode="external",
+                          task_constraint={"mode": "acting_subagent", "surface": "self_worktree"},
                           **({"requested_by": stamp} if stamp else {}))
     with queue._queue_lock:
         queue.PENDING.append({"id": "queued-elsewhere", "root_task_id": "live-parent"})
@@ -280,6 +284,9 @@ def test_marker_less_requested_rows_resolve_only_once_their_request_cannot_arriv
         row = env.row(tid)
         assert row["status"] == "failed" and row["admission_outcome"] == "never_admitted"
         assert row["reason_code"] == reason
+        # A writer's request had no folder yet: its refusal is final at once, not "running" until files are collected.
+        assert task_requires_workspace_capture({**row, "admission_outcome": ""})
+        assert load_effective_task_result(env.data, tid)["status"] == "failed"
     for tid in ("bus-live", "legacy-held", "queued-elsewhere"):
         assert env.row(tid)["status"] == STATUS_REQUESTED and "admission_outcome" not in env.row(tid)
     notices = [kw.get("progress_meta") or {} for _chat, _text, kw in sent]

@@ -68,7 +68,7 @@ def read_custody(drive_root: Any, *, strict: bool = True, every_drive: bool = Fa
         records = owned_records(drive_root, strict=True, only=set(), damaged=damaged, pid_versions=pid_versions)
     except Exception as exc:
         log.warning("ownership set of %s could not be read: %s", drive_root, exc)
-        blind = "the ownership set cannot be read: it may name more launches"
+        blind = "the ownership set cannot be read: state/owned_processes.json, or a copy waiting beside it, may name more launches, and a restart does not repair it"
         unknown.update(id(row) for row in rows if pc.custody_key(row)[0] == "launch")
     for record in records:
         if checkpoint is not None:

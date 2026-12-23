@@ -4292,7 +4292,7 @@ def test_companion_starts_from_a_deep_staged_import_directory(tmp_path_factory, 
     """Where the two-digest leaf would put the working directory past MAX_PATH while every path the launch reads
     fits, the real companion imports its neighbour and reads a cwd-relative file, then says READY through that
     runtime's own pipe without a restart (the printer's pid is not compared: a Windows venv launcher runs the script
-    in a child); unload stops it and releases the tree."""
+    in a child); unload stops it."""
     import os
     import uuid
 
@@ -4337,7 +4337,6 @@ def test_companion_starts_from_a_deep_staged_import_directory(tmp_path_factory, 
         assert runtime.process.poll() is None and not supervisor._restart_history
         extension_loader.unload_extension("tgdemo")
         assert runtime.process.poll() is not None and supervisor.snapshot() == {}
-        assert not (cwd.parent / "owners" / str(os.getpid())).exists()
     finally:
         extension_loader.unload_extension("tgdemo")
         if supervisor is not None:

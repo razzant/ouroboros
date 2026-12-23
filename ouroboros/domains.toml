@@ -549,6 +549,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/gateway/logs.py" = "D11"
 "ouroboros/gateway/marketplace.py" = "D11"
 "ouroboros/gateway/mcp.py" = "D11"
+"ouroboros/gateway/mcp_contracts.py" = "D11"
 "ouroboros/gateway/sign_in.py" = "D11"
 "ouroboros/gateway/sign_in_contracts.py" = "D11"
 "ouroboros/gateway/host_sign_in.py" = "D11"
@@ -805,7 +806,8 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/preflight_inventory.py" = "D06"  # a gate run's expected/executed test ids; compact durable records
 "ouroboros/preflight_case_facts.py" = "D06"  # side-effect-free facts about a pytest case, shared with CI
 "ouroboros/preflight_diagnosis.py" = "D06"  # formatting of hermetic gate blockers
-"ouroboros/preflight_reading.py" = "D06"  # serving-generation reader of local pre-commit evidence
+"ouroboros/preflight_lanes.py" = "D06"  # one gate run's sessions; its red tests asked again, then without the change
+"ouroboros/preflight_whose.py" = "D06"  # whose a red test is: this change's, or red before it
 "ouroboros/preflight_qualification.py" = "D06"  # exact-commit adoption evidence; publication stays full-only
 "ouroboros/preflight_receipts.py" = "D06"  # unsigned full/selected gate receipts and reviewer execution evidence
 "ouroboros/preflight_runner.py" = "D06"
@@ -1456,6 +1458,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 # Places, tool effects and the conversation lease (presence vision, 21.10).
 "ouroboros/conversation_lease.py" = "D20"
 "ouroboros/place_guard.py" = "D13"
+"ouroboros/place_words.py" = "D13"  # when my human's words for a place reach the author of a letter there
 "ouroboros/places.py" = "D20"
 "ouroboros/peer_letters.py" = "D20"
 "ouroboros/peer_link_store.py" = "D20"
@@ -1797,6 +1800,7 @@ lazy_only = [
   "D16->D07",
   "D16->D08",
   "D16->D09",
+  "D16->D10",
   "D16->D11",
   "D16->D14",
   "D16->D15",

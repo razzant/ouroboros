@@ -262,9 +262,7 @@ def write_workspace_patch_artifacts(
     file_outputs, retained_files, file_changes = _capture_file_results(
         root, base_ref, artifact_dir, file_baseline, file_output_paths, large_tracked, captured_inputs,
         excluded, tracked_excluded, errors, tracked=changed_tracked,
-        received_preimages=received_preimages, source_preimages=source_preimages,
-        base_paths=base_sizes, dispatch_preimages=workspace_copy.get("git_file_preimages"),
-    )
+        received_preimages=received_preimages, source_preimages=source_preimages)
     recovery = _recovery_patch_paths(root, tracked_names, included_untracked, excluded, tracked_excluded,
                                      errors, legacy=legacy_raw_projection)
     included_untracked = [rel for rel in included_untracked if rel not in recovery]

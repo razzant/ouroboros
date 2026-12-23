@@ -392,7 +392,7 @@ def test_unconfirmed_shutdown_is_reported_as_such_and_starts_no_second_server(tm
             replaced = call(registry, "bump", timeout=15)
             later = served(replaced)
             assert later["pid"] != first["pid"] and later["count"] == 1
-            assert restarted(replaced) == "a call did not answer in time"
+            assert restarted(replaced) == "a call did not finish in time"
     finally:
         release.set()
         reap(registry, log)

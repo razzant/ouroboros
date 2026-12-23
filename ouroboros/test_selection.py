@@ -88,7 +88,8 @@ _APPARATUS = frozenset({
     "uv.lock", "requirements.txt", "requirements-runtime.lock",
     "web/package.json", "web/package-lock.json", "site/pnpm-lock.yaml",
     "ouroboros/preflight_runner.py", "ouroboros/preflight_probe.py", "ouroboros/preflight_node.py",
-    "ouroboros/preflight_case_facts.py", "ouroboros/preflight_diagnosis.py", "ouroboros/preflight_reading.py",
+    "ouroboros/preflight_case_facts.py", "ouroboros/preflight_diagnosis.py", "ouroboros/preflight_lanes.py",
+    "ouroboros/preflight_whose.py",
     "ouroboros/test_bytecode.py", "ouroboros/preflight_packages.py",
     "ouroboros/preflight_receipts.py", "ouroboros/commit_admission.py",
     "ouroboros/test_selection.py", "ouroboros/preflight_inventory.py",
@@ -366,9 +367,10 @@ def node_scope(changed: Iterable[str], available: Iterable[str], *, whole: bool 
 
 
 def select_from_paths(repo: Path, paths: Iterable[str], *, base: str, extra_tests=(), full_tests=False,
-                      test_reason="", each_commit=False, whole_node=False) -> TestSelection:
+                      test_reason="", each_commit=False, whole_node=False, escalate=True) -> TestSelection:
     """Pure candidate scan seam, also used for historical shadow comparisons. ``whole_node`` asks for every web
-    test and changes nothing else (the CLI's --defer-full leg)."""
+    test and changes nothing else (the CLI's --defer-full leg). ``escalate=False``: what the paths select by themselves,
+    where a file that forces the whole suite is one more changed file (the CLI's --whose --defer-full)."""
     repo = Path(repo)
     extra = validate_widening(repo, extra_tests, full_tests, test_reason)
     missing = [path for path in FLOOR_TESTS if not (repo / path).is_file()]
@@ -386,13 +388,16 @@ def select_from_paths(repo: Path, paths: Iterable[str], *, base: str, extra_test
     full += [(p, "body cutover/recovery changed") for p in changed if p in _CUTOVER]
     if full_tests:
         full.append(("*", "author requested full: " + test_reason.strip()))
+    if not escalate:
+        full = []
     selected = set(FLOOR_TESTS)
     # A changed test module or helper is imported like product code; a helper's importers answer for it,
     # unless pytest configuration loads it for every test or nothing traced imports it (a child script).
     modules = {_module(p) for p in changed if p.endswith(".py")}
     helpers = {p: _reaching_helper(repo, p, sources) for p in changed
                if not full and is_test_helper(p) and (repo / p).is_file()}
-    full += [(p, apparatus) for p, reached in helpers.items() if any(apparatus_change(r) for r in reached)]
+    if escalate:
+        full += [(p, apparatus) for p, reached in helpers.items() if any(apparatus_change(r) for r in reached)]
     modules.update(_module(r) for reached in helpers.values() for r in reached)
     imported: set[str] = set()
     for path in files:
@@ -405,7 +410,7 @@ def select_from_paths(repo: Path, paths: Iterable[str], *, base: str, extra_test
                 selected.add(path)
                 imported.update(bound)
                 reasons.append((path, "direct import: " + ", ".join(bound)))
-    if not full:
+    if not full and escalate:
         full = [(p, apparatus) for p, reached in helpers.items() if not {_module(r) for r in reached} & imported]
     if not full and any(p.startswith("web/") and p.endswith(_INTERFACE_SOURCES) for p in changed):
         witnesses = [path for path in files if _STATIC_WITNESS.fullmatch(path)]
