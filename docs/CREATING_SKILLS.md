@@ -1517,10 +1517,10 @@ Use the connector's ordinary content-hash-bound skill token for:
   (history, the Safety occasion). Whom words address and whether they ask for work is the mind's reading: an order
   exists only where the mind cites it (`owner_words` of `start_task`, `schedule_followup`, `manage_schedules` update)
   and the host verifies the bytes inside a message of theirs that reached that run, or opens that message by its address.
-  An address opens no message changed or deleted since, nor one a program sent for their account: a change names its
-  message (the same `message_id`; without one, `previous_source_event_id` names the event that holds the words), a
-  deletion says `event_kind: "message_deleted"` (an empty text alone is a change of state), an app's post carries
-  `provider_facts.posted_via_app`.
+  An address opens no message changed or deleted since: a change names its message (the same `message_id`; without one,
+  `previous_source_event_id` names the event that holds the words), a deletion says `event_kind: "message_deleted"` (an
+  empty text alone is a change of state). An app's post for their account carries `provider_facts.posted_via_app`: by
+  its address Safety is shown it as an app's, and no order stands on it.
   An `actor` the connector marks `origin: "machine"` (a program it authenticated, such as a named A2A peer) is never
   my human's, even from an account they confirmed, at the turn and on every later read: the fact can only lower
   authority. The room and focus show the recorded program as such, and people counts and owner-account suggestions
@@ -1732,7 +1732,7 @@ conversation/thread, actor ID and text. Keep those facts stable on retry;
 returns HTTP 409 `presence_event_identity_conflict` with `disposition: rejected`,
 not another room's answer. Admitted attempts with an unknown outcome, lost local
 stack or cancellation return `disposition: retained`, `turn_ref` for the original,
-optional `work_ref` for a real admitted child, and `delivery_reporting_version`.
+optional `work_ref` for a real child, queued or admitted, and `delivery_reporting_version`.
 Persist the full receipt and source event, release the input FIFO, and observe
 both references independently through `/presence/work`; never resubmit the event
 as new work. A work view is `pending` (202) while its attempt can still change.

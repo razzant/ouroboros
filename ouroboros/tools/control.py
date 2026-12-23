@@ -133,8 +133,8 @@ _START_TASK_DESCRIPTION = (
         'work acting for a place, name where each new work belongs with destination; without one nothing '
         'starts. Elsewhere omit it. Set context_requires_development=true only when the task itself needs '
         'the whole development handbook in every mode, never for its subject; a route too small for it '
-        'refuses the task. A durable pending intent is recorded but not yet confirmed; inspect its recorded '
-        'outcome before explicitly retrying.'
+        'refuses the task. The start is saved and queued at once; a refusal comes back to you, so there is nothing to '
+        'check or repeat.'
     )
 )
 
@@ -308,8 +308,8 @@ def _finish_task_entry() -> ToolEntry:
             "browser, task-session connections, unkept services and their links; if work waits on your human, a live "
             "root calls escalate(wait_for_answer=true) first. Successful page, note, mark and addressed-message writes "
             "may ride with finish; read other results first. Where finish owes no words (wake, schedule-born root "
-            "without a place, turn answering its place or a program's note, letter's root, or root whose live message "
-            "answered its human), silent=true sends no message (any answer stays your internal note); a host notice may "
+            "without a place, turn answering its place, a program's note or a refused act, letter's root, or root whose live "
+            "message answered its human), silent=true sends no message (any answer stays your internal note); a host notice may "
             "still be owed. Silence is refused while your human awaits a reply and changes no result, review or control."
         ),
         "parameters": {"type": "object", "properties": {
@@ -322,7 +322,7 @@ def _finish_task_entry() -> ToolEntry:
             "swarm_comparison": {"type": "string", "description": "Optional solo-versus-swarm comparison in your own words, attributed to you separately from measured tree facts."},
             "silent": {"type": "boolean", "default": False, "description": "Send no message where allowed above (wake_silent); see tool description."},
             "summary": {"type": "string", "default": "", "description": "The gist, as this tool's description says; a held cause takes precedence. Its lead may title unnamed self-started runs, including schedule-born roots without Presence. Authored titles and ordinary task names stay. The gist appears on the schedule last-run or Consciousness row, reaches the next run/wake and other foci beside this room until a page seals its rows. Full answer stays as written. A child's sentence is dropped and disclosed (ignored: summary)."},
-            "about_work": {"type": "string", "description": "For a final confirming handoff to a task this owner turn successfully started or told, select its exact id so a Reply addresses it. Omit for prose not about that handoff."},
+            "about_work": {"type": "string", "description": "For a final about a task this owner turn started or told, select its exact id so a Reply addresses it. Omit for prose not about that handoff."},
             "fold_read": {"type": "boolean", "default": False, "description": "With summary, when this run read words here and owes nothing: my other conversations read the words this run was shown whole here as this gist with their address, until a page seals them. My human's words stay whole; nothing is sealed."},
         }, "required": ["action"]}}, _finish_task)
 
@@ -476,7 +476,7 @@ def get_tools() -> List[ToolEntry]:
                 "Its journal, knowledge tools and progress routing use the room immediately. "
                 "The current execution keeps its folder and writer lease until readmission "
                 "at the next execution boundary; knowledge is not automatically reloaded. "
-                "The result reports the recorded durable binding, refusal or unconfirmed outcome. "
+                "The result reports the recorded binding or refusal, else that the move is requested. "
                 "A task already bound to a room stays there; a requested name renames that room. "
             ),
             "parameters": {
@@ -493,7 +493,8 @@ def get_tools() -> List[ToolEntry]:
             "name": "tell_task",
             "description": "Send a note to another work, with optional exact owner quotes selected from "
                            "your held owner_quote_handles. The note is yours; quoted words remain the owner's. "
-                           "The work reads it at its next checkpoint. Paused work keeps the mail without resuming. "
+                           "It is queued at once; the work reads it at its next checkpoint, and paused work keeps the mail without "
+                           "resuming. No reply is owed. A refusal comes back to you. "
                            "The owner sees it in that work's room as a note card: your summary first, the note on request. "
                            "Use forward_to_worker for messages inside your task tree. "
                            "Presence can address work of its own binding only.",
@@ -559,7 +560,7 @@ def get_tools() -> List[ToolEntry]:
                 "text": {"type": "string", "description": "Message text"},
                 "reason": {"type": "string", "description": "Why you're reaching out (logged, not sent)"},
                 "request_id": {"type": "string", "description": "Presence Main contact retry key (at most 128 characters). Reuse the same key and words after uncertain delivery; a new key permits a distinct identical report. Omitted: identical words from this work rejoin."},
-                "about_work": {"type": "string", "description": "For a handoff acknowledgment in an owner conversation: exact task this turn confirmed starting or telling. Reply to this message addresses that work, not the speaker. Omit for unrelated prose."},
+                "about_work": {"type": "string", "description": "For a handoff acknowledgment in an owner conversation: exact task this turn started or told. Reply to this message addresses that work, not the speaker. Omit for unrelated prose."},
                 "reply_to_relay": {"type": "string", "description": "Reply to a drained relay in its source room; this work's Project shows the same answer. Empty selects the single open relay; omit for an ordinary room message."},
                 "destination": {"type": "string", "enum": ["current", "main"], "default": "current",
                                 "description": _MESSAGE_DESTINATION_DESCRIPTION},
@@ -658,8 +659,6 @@ from ouroboros.tools.control_events import (  # noqa: E402, F401 -- intentional 
     _emit_control_event,
     _promotion_pool_disabled_from_snapshot,
     _routing_status_root,
-    _wait_for_promotion_admission,
-    _wait_for_routing_annotation,
 )
 from ouroboros.tools.control_routing import (  # noqa: E402, F401 -- intentional public re-exports
     _attach_client_surface,

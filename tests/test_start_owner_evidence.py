@@ -549,7 +549,7 @@ def _admitted(door, tmp_path, monkeypatch, files):
                            enqueue_task=queues.enqueue_task, load_state=lambda: {"owner_chat_id": 1})
     main.current_chat_id, main.event_queue = 1, SimpleNamespace(put_nowait=lambda evt: _handle_promote_chat_to_task(evt, host))
     answer = _start_task(main, "Check it", title="Report", workspace="none", owner_words=cite)
-    assert answer.startswith("OK: task"), answer
+    assert answer.startswith("Queued to start: separate task"), answer
     return workers.PENDING[-1]
 
 

@@ -205,10 +205,24 @@ def test_a_cut_turn_comes_back_reads_what_came_since_and_answers_once(cut_turn, 
     assert (status, body["status"], body["text"]) == (200, "completed", fixture.FINAL)
 
 
-def test_an_update_that_failed_after_its_stop_hands_the_turn_back_in_the_same_process(cut_turn):
-    from supervisor import restart_retention
+@pytest.mark.parametrize("waited", [False, True], ids=["carried", "awaited-its-carrier"])
+def test_an_update_that_failed_after_its_stop_hands_the_turn_back_in_the_same_process(cut_turn, monkeypatch, waited):
+    """A turn that still awaited its carrier as the update took its list may be handed one before the stop: the failed
+    update knows that process too, else it could never open for work again."""
+    from supervisor import conversation_lane, restart_retention
 
     turn = cut_turn("sent_letter")
+    if waited:
+        capture, meta = restart_retention.capture_update_returns, turn.workers.RUNNING[turn.id]
+        slot = turn.workers.WORKERS[meta["worker_id"]]
+
+        def before_its_carrier(*args, **kwargs):
+            meta["worker_id"] = slot.busy_task_id = None
+            batch = capture(*args, **kwargs)
+            assert batch["rows"][turn.id]["proc"] is None and conversation_lane.hand_to_carrier(meta, slot)
+            return batch
+
+        monkeypatch.setattr(restart_retention, "capture_update_returns", before_its_carrier)
     _named, batch = turn.stop(captured=True)
     batch["quiesced"] = True
     assert restart_retention.recover_aborted_update(turn.root, turn.workers.RUNNING, turn.workers.PENDING)

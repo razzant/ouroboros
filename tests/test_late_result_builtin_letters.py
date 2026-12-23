@@ -132,11 +132,11 @@ class _Host:
 def test_the_shipped_send_row_is_reviewed_speech_with_its_words_and_address_and_alone_asks_for_answers():
     manifest = parse_skill_manifest_text((APP_SKILLS / SKILL / "SKILL.md").read_text(encoding="utf-8"))
     rows = {row["name"]: row for row in manifest.raw_extra["tools"]}
-    assert rows["desktop_agent_send"] == {"name": "desktop_agent_send", "effect": "message",
-                                          "target": ["program", "session_id"], "text": "message",
-                                          "late_result": True, "touches": [{
-                                              "conversation": "cursor_send_now_for", "effect": "write",
-                                              "match": "exact"}]}  # the running turn a letter sent now interrupts
+    # Its facts, exactly; what the row says of the tool in prose is pinned in tests/test_desktop_agents_skill.py.
+    assert {key: value for key, value in rows["desktop_agent_send"].items() if key != "description"} == {
+        "name": "desktop_agent_send", "effect": "message", "target": ["program", "session_id"], "text": "message",
+        "late_result": True, "touches": [{"conversation": "cursor_send_now_for", "effect": "write",
+                                          "match": "exact"}]}  # the running turn a letter sent now interrupts
     assert {name: row["effect"] for name, row in rows.items()} == {
         "desktop_agents_list": "read", "desktop_agent_read": "read", "desktop_agent_send": "message",
         "desktop_agent_connect": "write"}

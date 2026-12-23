@@ -924,7 +924,7 @@ def test_wake_affordances_describe_the_real_alarm_and_the_status_audience():
 
     schemas = {entry.name: entry.schema for entry in get_tools()}
     wake = schemas["set_next_wakeup"]["description"]
-    for phrase in ("after a wake-up ends", "OUROBOROS_BG_WAKEUP_MIN and, if set, MAX",
+    for phrase in ("seconds from a wake-up's end", "OUROBOROS_BG_WAKEUP_MIN and, if set, MAX",
                    "already pending keeps its time", "with consciousness off it is stored",
                    "failed wake-up doubles the interval (up to 4 h)", "retries after MIN",
                    "exhausted allowance waits for its reset or a changed daily limit",

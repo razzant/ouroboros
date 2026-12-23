@@ -135,44 +135,81 @@ def admitted_facts(root, task_id, identity):
     return tuple(facts) if isinstance(facts, list) else ()
 
 
-def later_version(root, row, seq):
-    """The address of the newest event stored after ``seq`` that rewrote or deleted the provider message of this place row;
-    "" while its words stand, and for a row of no place. Such an event names the message by its provider id, or the
-    earlier event it revises (``previous_source_event_id``); one without words counts only where the connector types it as
-    an edit or a deletion (``presence_message_facts.rewrites``): a gesture or a change of state leaves the words, and
-    after a copy of the same words what followed that copy decides. Slack files a deletion that lost its thread under the
-    message's own id or the chat's flow, so those rooms are read too. One pass over the bytes of those rooms' later
-    inbound rows; only a match is decoded."""
+def _marked_since(root, rooms, since, marks):
+    """``{coordinate: row}``: the inbound rows of ``rooms`` stored since ``since`` whose bytes hold one of ``marks``."""
+    with dialogue_store.transaction(root, write=False) as conn:
+        found = conn.execute("SELECT stream,seq,length,body FROM dialogue INDEXED BY dialogue_room_ts WHERE stream='chat' AND chat_id "
+                             "IN (SELECT value FROM json_each(?)) AND ts>=? AND direction='in' AND ("
+                             + ' OR '.join(['instr(body,?)'] * len(marks)) + ')', (json.dumps(sorted(rooms)), since, *marks)).fetchall()
+    return {record['seq']: dialogue_store.decode(dialogue_store.body_text(record)) for record in found}
+
+
+def thread_since(root, row, seq, authors=()):
+    """The thread of the place row at ``seq`` since its message was sent, as it stands now: ``(address, later)``.
+    ``address``: the event that rewrote or deleted that message, "" while its words stand (and for a row of no place).
+    ``later``: the rows of ``authors``' (sender ids) words written there after it, an earlier message rewritten since
+    included, oldest first, each message in its newest version, deleted ones left out; whose words they are is the
+    caller's to judge.
+
+    An event names its message by the provider's id, or by the earlier event it revises (``previous_source_event_id``).
+    One without words counts only where the connector types it as an edit or a deletion (``presence_message_facts
+    .rewrites``): a gesture or a change of state leaves the words. An older version that comes late replaces no newer one.
+    The thread is this row's room and the one its message itself names; a change that lost its thread is looked for in the
+    chat's flow and under its message's own id."""
     from ouroboros.held_note_sources import room_of
     from ouroboros.own_sends import message_identity
-    from ouroboros.presence_message_facts import exact_route, rewrites
+    from ouroboros.presence_message_facts import DELETED, REWRITES, exact_route, rewrites
 
     transport = row.get('transport') if isinstance(row.get('transport'), dict) else {}
-    route, event = exact_route(transport), str(row.get('client_message_id') or '')
-    named = message_identity(route[2], transport.get('message')) if route else None
-    if route is None or not (named or event):
-        return ''
-    rooms, marks = {int(row['chat_id']), room_of({**transport, 'thread_id': ''})}, []
-    if named:  # an id may be written as a number or as text
-        rooms.add(room_of({**transport, 'thread_id': named[1]}))
-        marks += [f'"message_id": {json.dumps(named[1], ensure_ascii=False)}', f'"message_id": {named[1]}']
-    if event:
-        marks.append(f'"previous_source_event_id": {json.dumps(event, ensure_ascii=False)}')
-    with dialogue_store.transaction(root, write=False) as conn:
-        found = conn.execute("SELECT stream,seq,length,body FROM dialogue INDEXED BY dialogue_inbound WHERE stream='chat' "
-                             "AND direction='in' AND chat_id IN (SELECT value FROM json_each(?)) AND seq>? "
-                             "AND EXISTS (SELECT 1 FROM json_each(?) WHERE instr(body,value)) ORDER BY seq DESC",
-                             (json.dumps(sorted(rooms)), int(seq), json.dumps(marks))).fetchall()
-    for record in found:
-        later = dialogue_store.decode(dialogue_store.body_text(record))
-        there = later.get('transport') if isinstance(later.get('transport'), dict) else {}
-        message, where = there.get('message') or {}, exact_route(there)
-        if where is None or where[:3] != route[:3] or not (str(later.get('text') or '').strip() or rewrites(message)):
+    if (route := exact_route(transport)) is None:
+        return '', []
+
+    def told(event):
+        """``(message, its id, every name of it)`` as an event of this conversation tells them; None for another's."""
+        sent = event.get('transport') if isinstance(event.get('transport'), dict) else {}
+        where, message = exact_route(sent), sent.get('message') or {}
+        if where is None or where[:3] != route[:3]:
+            return None
+        ident = message_identity(route[2], message)
+        return message, ident, [name for name in (ident, str(event.get('client_message_id') or '')) if name]
+
+    def threads(rows):
+        return {room_of({**transport, 'thread_id': found[1][1]}) for item in rows if (found := told(item)) and found[1]}
+
+    _, ident, names = told(row)
+    marks = [*(json.dumps(mark, ensure_ascii=False) for mark in (*sorted(REWRITES), *map(str, authors))),
+             '"previous_source_event_id": "',  # below, the message's own id: a connector may write it as a number
+             *((f'"message_id": {json.dumps(ident[1], ensure_ascii=False)}', f'"message_id": {ident[1]}') if ident else ())]
+    sent, here = reading_key(row, seq), {int(row['chat_id'])} | threads([row])
+    since, flow = min(sent[0], dialogue_store.facts(row)['ts']), {room_of({**transport, 'thread_id': ''})}
+    events = {**_marked_since(root, here | flow, since, marks), seq: row}
+    if apart := threads(item for item in events.values() if int(item['chat_id']) in here) - here - flow:
+        events.update(_marked_since(root, apart, since, marks))
+
+    stands, known, inside = {}, {}, set()  # a message goes by the coordinate of its first event here
+    for at, event in sorted(events.items()):
+        found = told(event)
+        if found is None or not (str(event.get('text') or '').strip() or rewrites(found[0])):
             continue
-        if named and message_identity(where[2], message) == named or event and message.get('previous_source_event_id') == event:
-            return (later_version(root, later, record['seq']) if later.get('text') == row.get('text')
-                    else chat_chain.format_address(chat_chain.row_address(later)))
-    return ''
+        message, _, called = found
+        revised, edited = str(message.get('previous_source_event_id') or ''), str(message.get('edited_at') or '')
+        of = next((known[name] for name in (*called, revised) if name in known), at)
+        known.update(dict.fromkeys(called, of))
+        if int(event['chat_id']) in here:
+            inside.add(of)
+        rank = 2 if DELETED in (message.get('subtype'), message.get('event_kind')) else int(bool(revised) or rewrites(message))
+        words = '' if rank == 2 else str(event.get('text') or '').strip()  # a deletion may repeat what it took away
+        if of in stands:
+            newest, then, _, _, held = stands[of]
+            if rank < newest or (edited and edited < then) or words == held:
+                continue  # an older version, or a copy of the same words
+        time, order, _ = reading_key(event, at)  # a change is as old as its edit, or as its arrival when that is not told
+        wrote = (max(time, edited or dialogue_store.facts(event)['ts']), float('inf')) if rank else (time, order)
+        stands[of] = rank, edited, (*wrote, at), at, words
+    mine = stands.pop(next((known[name] for name in names if name in known), seq), None)
+    later = sorted((wrote, at) for of, (_, _, wrote, at, words) in stands.items() if words and of in inside and wrote > sent)
+    return ('' if mine is None or mine[4] == str(row.get('text') or '').strip()
+            else chat_chain.format_address(chat_chain.row_address(events[mine[3]])), [events[at] for _, at in later])
 
 
 def heard_attention(root, seqs):

@@ -313,17 +313,17 @@ class TestOwnerReplyLink:
             from ouroboros.task_finalization import TERMINAL_ORIGIN_MODEL_FINAL, prepare_terminal_send_event
             from ouroboros.tools.control_runtime import completion_request
 
-            # Simulate a confirmed start receipt, not a pre-stamped dialogue row. Publish through the
+            # Simulate the act of a start this turn sent, not a pre-stamped dialogue row. Publish through the
             # terminal event, bus and canonical store used by the owner's actual launcher.
             launcher = _ctx(room.root, "launcher", 1)
             launcher.is_direct_chat = True
             launcher.task_metadata = {"origin_suppressed": True}
-            launcher._confirmed_reply_works = {target}
+            launcher.unconfirmed_routing_acts = [{"action": "promote_chat_to_task", "target": target, "about_work": target}]
             words = "I sent that to the work."
             args = {"action": "finish", "answer": words}
             plain, error = completion_request(launcher, args)
             assert not error and "about_work_task_id" not in plain
-            rejected, error = completion_request(launcher, {**args, "about_work": "not-a-confirmed-work"})
+            rejected, error = completion_request(launcher, {**args, "about_work": "not-a-work-it-sent"})
             assert error and rejected is None
             selected, error = completion_request(launcher, {**args, "about_work": target})
             assert not error

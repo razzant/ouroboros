@@ -50,6 +50,7 @@ from ouroboros.llm_attempt import (
     single_physical_send_active,
 )
 from ouroboros.deadline_utils import physical_dispatch_timeout
+from ouroboros.failure_classification import extract_retry_after_sec, raised_refusal_conflicts
 from ouroboros.pricing import openrouter_has_conditional_media
 from ouroboros.pricing_catalog import pin_tariff
 from ouroboros.llm_stream import ProviderStreamError, consume_stream, consume_stream_async
@@ -58,8 +59,9 @@ from ouroboros.openai_responses import responses_route
 from ouroboros.openai_responses_custody import EXCHANGE_TARGET_KEY, REPLAYED_TARGET_KEY, replay_exposure
 from ouroboros.qwencloud import mark_qwencloud_attempt
 from ouroboros.kimi_code import mark_attempt as mark_kimi_attempt
-from ouroboros.transport_custody import (ProviderNotDispatched, is_processing_refusal, returned_refusal_conflicts,
-                                         standard_retry_send, stream_answered)
+from ouroboros.transport_custody import (ProviderNotDispatched, http_response_on_chain, is_processing_refusal,
+                                         lost_answer_on_chain, returned_refusal_conflicts, standard_retry_send,
+                                         stream_answered)
 from ouroboros.reasoning_artifacts import (
     note_replay_omission, note_zai_replay_omission,
     pop_reasoning_pin_note,
@@ -105,6 +107,13 @@ def _retryable_body_error(client: Any, body: Any, response: Any) -> Optional[Dic
                       last_physical_attempt_capture(), body, error.get("code"))):
         return None
     return error
+
+
+def _body_repair_failure_takes_precedence(error: Exception) -> bool:
+    """Keep policy refusals, lost replies and a received HTTP delay for upstream pacing."""
+    return (_is_provider_policy_refusal(error) or is_processing_refusal(error)
+            or (http_response_on_chain(error) and (extract_retry_after_sec(error) or 0.0) > 0.0)
+            or (not isinstance(error, ProviderStreamError) and lost_answer_on_chain(error)))
 
 
 def _rediscovers_on_failure(driver: Any) -> Any:
@@ -292,7 +301,6 @@ class _RecoveryLadderMixin:
         if str(target.get("provider") or "") != "openrouter":
             return None
         from ouroboros._usage_response import provider_answer
-        from ouroboros.failure_classification import raised_refusal_conflicts
         from ouroboros.route_health import provider_content_refusal
 
         stream = isinstance(failure, ProviderStreamError)
@@ -760,8 +768,7 @@ class _RecoveryLadderMixin:
             except UsageAccountingError:
                 raise
             except Exception as exc:
-                if _is_provider_policy_refusal(exc) or is_processing_refusal(exc):
-                    # A refused call is not a provider answer to fall back FROM.
+                if _body_repair_failure_takes_precedence(exc):
                     self._pop_effort_clamp_disclosure()
                     raise
                 return resp
@@ -777,7 +784,7 @@ class _RecoveryLadderMixin:
             except UsageAccountingError:
                 raise
             except Exception as exc:
-                if _is_provider_policy_refusal(exc) or is_processing_refusal(exc):
+                if _body_repair_failure_takes_precedence(exc):
                     self._pop_effort_clamp_disclosure()
                     raise
                 return resp
@@ -964,9 +971,7 @@ class _RecoveryLadderMixin:
                 raise
             except Exception as exc:
                 return await _recover_existing(reask_kwargs, failure=exc)
-        # HTTP-200 success can still carry a transient provider body-error
-        # (OpenRouter passes 429/5xx through the body); reroute once to a healthy
-        # endpoint of the SAME model while request kwargs are still mutable.
+        # Match the sync driver's one-shot OpenRouter body repairs.
         reroute_kwargs = self._reroute_kwargs_for_body_error(resp, kwargs, target)
         if reroute_kwargs is not None:
             try:
@@ -974,15 +979,11 @@ class _RecoveryLadderMixin:
             except UsageAccountingError:
                 raise
             except Exception as exc:
-                if _is_provider_policy_refusal(exc) or is_processing_refusal(exc):
-                    # A refused call is not a provider answer to fall back FROM.
+                if _body_repair_failure_takes_precedence(exc):
                     self._pop_effort_clamp_disclosure()
                     raise
                 return resp
             kwargs = reroute_kwargs
-        # An encrypted-reasoning 400 delivered in the body (directly, or on the
-        # response of the reroute above) gets the same one-shot strip-and-retry
-        # as the exception path — never a permanent task-killing bad_request.
         strip_kwargs = self._strip_kwargs_for_encrypted_body_error(resp, kwargs, target)
         if strip_kwargs is not None:
             try:
@@ -991,7 +992,7 @@ class _RecoveryLadderMixin:
             except UsageAccountingError:
                 raise
             except Exception as exc:
-                if _is_provider_policy_refusal(exc) or is_processing_refusal(exc):
+                if _body_repair_failure_takes_precedence(exc):
                     self._pop_effort_clamp_disclosure()
                     raise
                 return resp

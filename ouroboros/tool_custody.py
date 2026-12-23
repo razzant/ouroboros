@@ -392,6 +392,8 @@ def claim_still_owns_effect(root: Any, claim: dict) -> bool:
     from ouroboros.routing_wait import wait_for_promotion_admission, wait_for_routing_annotation
 
     for receipt in claim.get("control_receipts") or []:
+        if claim.get("state") == "returned" and receipt.get("type") in {"promote_chat_to_task", "steer_task"}:
+            continue  # it answered "queued" and ended: the saved act answers for itself now (``control_events.send_act``)
         token = str(receipt.get("routing_token") or "")
         if not token:
             return True
@@ -404,7 +406,7 @@ def claim_still_owns_effect(root: Any, claim: dict) -> bool:
                                                    timeout_sec=0, source_chat_id=room if type(room) is int else None,
                                                    source_row_address=receipt.get("source_row_address", ""))
         # ``read`` follows the receiver's durable acknowledgement: delivered and acknowledged.
-        if observed.get("status") not in {"scheduled", "delivered", "read", "rejected", "needs_manual_target"}:
+        if observed.get("status") not in {"scheduled", "delivered", "read", "rejected", "needs_manual_target", "not_started"}:
             return True
     return False
 

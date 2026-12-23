@@ -174,14 +174,11 @@ def test_wait_argument_refusals_publish_their_adapter_code(tmp_path, label, tool
 # --- Table 2 / owner item A.21: routing refusals stop reporting ok ---
 
 
-def _routing_ctx(tmp_path: pathlib.Path, monkeypatch, receipt: dict, *, mode: str = "live"):
-    """One promote/route/steer invocation with the supervisor receipt it gets back."""
+def _routing_ctx(tmp_path: pathlib.Path, monkeypatch, receipt: dict):
+    """One start or tell invocation with the last proven fact the send gives it."""
     ctx = _ctx(tmp_path)
     monkeypatch.setattr(control_routing, "_promotion_pool_disabled_from_snapshot", lambda _ctx: "")
-    monkeypatch.setattr(
-        control_routing, "_emit_and_wait_for_routing",
-        lambda _ctx, _evt: (mode, dict(receipt)),
-    )
+    monkeypatch.setattr(control_routing, "send_act", lambda _ctx, _evt, **_kw: dict(receipt))
     return ctx
 
 
@@ -302,27 +299,23 @@ def test_a_refused_steer_is_seen_as_a_refusal_without_degrading_execution():
     assert LegacyTextResultAdapter.from_text("steer_task", delivered).code == "OK"
 
 
-@pytest.mark.parametrize("receipt,mode,first_line", [
-    ({"status": "rejected", "reason": "target_not_steerable"}, "live", "TELL_REJECTED: t-1: target_not_steerable."),
-    ({"status": "unconfirmed", "reason": "confirmation_timeout"}, "queue", "TELL_UNCONFIRMED: t-1: confirmation_timeout"),
-])
-def test_a_refused_or_unconfirmed_tell_is_published_as_a_refusal(tmp_path, monkeypatch, receipt, mode, first_line):
+def test_a_tell_that_was_never_sent_is_published_as_a_refusal_and_a_queued_one_is_no_error(tmp_path, monkeypatch):
     """Owner item I23 on the verb that replaced steer_task (one-bubble change).
 
     The STEER_* text producers are gone, so the identifier table no longer answers
     for them; tell_task publishes its refusal itself. The text alone reads as ok to
     the adapter, so the divergence is real: the agent SEES the refusal (is_error,
-    policy-denial bucket) and execution health is not degraded. A delivered tell
+    policy-denial bucket) and execution health is not degraded. A queued tell
     publishes nothing and stays ok.
     """
     from ouroboros._outcome_tool_errors import _classify_tool_errors
     from ouroboros.loop_tool_execution import _typed_execution_failure, _typed_result_metadata
     from ouroboros.tools import control_relay
 
-    ctx = _routing_ctx(tmp_path, monkeypatch, receipt, mode=mode)
+    ctx = _routing_ctx(tmp_path, monkeypatch, {"status": "rejected", "reason": "intent_persist_failed", "detail": "disk full"})
     published = _published(ctx, "tell_task", lambda: control_relay._tell_task(ctx, "t-1", "keep the PR small"),
                            owner_delta="A.I23")
-    assert published.text.startswith(first_line)
+    assert published.text == "TELL_REJECTED: t-1: intent_persist_failed. disk full. Nothing was delivered."
     assert (published.code, published.status) == ("TOOL_REPORTED_FAILURE", "error")
     is_error = _typed_execution_failure(True, published)
     status = _typed_result_metadata("tell_task", published.text, is_error, published)["status"]
@@ -330,7 +323,6 @@ def test_a_refused_or_unconfirmed_tell_is_published_as_a_refusal(tmp_path, monke
     buckets = _classify_tool_errors({"tool_calls": [
         {"tool": "tell_task", "status": status, "is_error": is_error, "result": published.text}]})
     assert [row["tool"] for row in buckets["policy_denials"]] == ["tell_task"] and buckets["unresolved"] == []
-    delivered_ctx = _routing_ctx(tmp_path, monkeypatch, {"status": "delivered"})
-    delivered = control_relay._tell_task(delivered_ctx, "t-1", "keep the PR small")
-    assert delivered.startswith("Message written to t-1")
-    assert LegacyTextResultAdapter.from_text("tell_task", delivered).code == "OK"
+    queued = control_relay._tell_task(_routing_ctx(tmp_path, monkeypatch, {"status": "queued"}), "t-1", "keep the PR small")
+    assert queued.startswith("Queued for delivery to t-1")
+    assert LegacyTextResultAdapter.from_text("tell_task", queued).code == "OK"

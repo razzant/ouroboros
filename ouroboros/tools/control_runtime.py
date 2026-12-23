@@ -14,6 +14,7 @@ from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, comple
 import inspect
 import logging
 
+from ouroboros.tools.control_events import _handed_to
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.utils import run_cmd, utc_now_iso
 
@@ -651,7 +652,7 @@ def _send_user_message(ctx: ToolContext, text: str, reason: str = "", destinatio
     reply_meta = {}
     work = str(about_work or "").strip()
     if work:
-        if reply_to_relay is not None or not _confirmed_handoff(ctx, work) or owner_contact_refusal(ctx, chat_id):
+        if reply_to_relay is not None or not _handed_to(ctx, work) or owner_contact_refusal(ctx, chat_id):
             return publish_no_effect(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=(
                 "WORK_REPLY_TARGET_UNVERIFIED: choose a task this owner turn just started or told. Nothing was sent.")))
         reply_meta["about_work_task_id"] = work
@@ -1385,13 +1386,6 @@ def _effort_switch(ctx: ToolContext, requested: str) -> tuple[str, str]:
                 "delegated — schedule_subagent(effort=…).")
 
 
-def _confirmed_handoff(ctx: ToolContext | None, work: str) -> bool:
-    from ouroboros.tools.control_routing import ISSUER_OWNER_TURN, _routing_issuer
-
-    return (work in getattr(ctx, "_confirmed_reply_works", ())
-            and _routing_issuer(ctx)["kind"] == ISSUER_OWNER_TURN)
-
-
 def _spoke_live_to_my_human(ctx: ToolContext | None) -> bool:
     """A root with no place binding whose live text message of this run reached a conversation its human reads:
     the reply mark (``owner_delivery._retain_dialogue``), set only for a live ``send_message`` frame that lands there
@@ -1471,14 +1465,16 @@ def completion_request(ctx: ToolContext | None, arguments: object) -> tuple[dict
     ignored = ([*(["summary"] if summary else []), *(["fold_read"] if fold_read else [])]
                if summary and not (self_started or resolve_ctx_lineage(ctx)["is_root_task"]) else [])
     from ouroboros.peer_letters import is_letter_root
+    from ouroboros.promotion_intent import ACT_REFUSED
 
     # A retained legacy binding resolves too; a letter's own root may keep its final from its sender (peer_letters).
     if silent and not (self_started or carrier_now(ctx, metadata) or getattr(ctx, "_admission_author", None)
+                       or bool(getattr(ctx, "is_direct_chat", False)) and metadata.get(ACT_REFUSED)
                        or is_letter_root(metadata, str(getattr(ctx, "task_id", "") or ""))):
         if not _spoke_live_to_my_human(ctx):
             return None, ("silent needs a finish that owes no one words: a self-started run (a consciousness wake's "
                           "own turn, or a schedule-born root without a Presence binding), a task answering its own place "
-                          "conversation, a program's note or the root of a letter from a linked Ouroboros, or a root "
+                          "conversation, a program's note, a refused act or the root of a letter from a linked Ouroboros, or a root "
                           "without a place binding after its live text message of this run reached a conversation its "
                           "human reads (send_user_message, accepted live, not queued; the hidden task record does not "
                           "count)")
@@ -1489,10 +1485,10 @@ def completion_request(ctx: ToolContext | None, arguments: object) -> tuple[dict
                           "answer or an answer protocol), so it finishes visibly: give the answer in finish_task")
     work = arguments.get("about_work")
     if work is not None and not isinstance(work, str):
-        return None, "about_work must name a confirmed task"
+        return None, "about_work must name one task by its id"
     work = (work or "").strip()
-    if work and (action != "finish" or silent or not _confirmed_handoff(ctx, work)):
-        return None, "about_work requires a visible finish and an exact task this owner turn confirmed starting or telling"
+    if work and (action != "finish" or silent or not _handed_to(ctx, work)):
+        return None, "about_work requires a visible finish and an exact task this owner turn started or told"
     if silent and answer is None and not selector:
         answer = ""  # silence needs no words; complete bytes given anyway stay an internal result
     return checked_completion_request(ctx, {

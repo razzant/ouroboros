@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import time
 from typing import Any
 from ouroboros.model_wait import quota_waited_seconds  # noqa: F401 -- historical supervisor import surface
 
@@ -14,6 +15,17 @@ def model_waiting(meta: dict) -> bool:
     return any(isinstance(row, dict) and row.get("state") == "waiting"
                and row.get("task_attempt") == attempt
                for row in (task.get("model_waits") or {}).values())
+
+
+def connection_wait(meta: dict, now: float | None = None) -> str:
+    """The kind of this attempt's live wait to reach its own model (``loop_transport``): ``connection_wait``
+    redials by itself, ``consent_wait`` needs the owner; "" for none."""
+    now = time.time() if now is None else now
+    attempt = int(meta.get("attempt") or (meta.get("task") or {}).get("_attempt") or 1)
+    leases = meta.get("active_operation_leases")
+    return next((row["kind"] for row in (list(leases.values()) if isinstance(leases, dict) else ())
+                 if isinstance(row, dict) and row.get("kind") in ("connection_wait", "consent_wait")
+                 and float(row.get("until_ts") or 0) > now and row.get("task_attempt") in (None, attempt)), "")
 
 
 def handle_task_model_wait(event: dict, ctx: Any) -> None:
