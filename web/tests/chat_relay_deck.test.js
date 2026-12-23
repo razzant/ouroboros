@@ -1056,9 +1056,8 @@ test('one press folds a Main group and what else stands open; Escape takes the o
         await open(b);
         escape();
         assert.deepEqual([b.dataset.deck, folds.length], ['closed', 0], 'opened last');
-        await open(b);
-        f.act(b).focus();
         show(row);
+        await open(b);
         row.focus();
         escape();
         assert.deepEqual([b.dataset.deck, folds.splice(0).length], ['open', 1], 'the keyboard is in it');

@@ -931,7 +931,7 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
             && !event.target.closest?.(`.project-panel-backdrop, .nav-drawer-backdrop, .chat-find, .chat-quote--composer, .task-map, [data-team], ${JUMPS}`);
         const members = !folds ? [] : openGroups().filter((head) => !holds(head, event.target) && !head.__deckRun.some(protects))
             .flatMap((head) => head.__deckRun);
-        const row = folds && other && !other.row.contains(event.target) && !protects(other.row) ? other.row : null;
+        const row = folds && other && !other.row.contains(event.target) ? other.row : null;
         if (members.length || row || caught) press = { id: event.pointerId, x: event.clientX, y: event.clientY, members, beside: row, row: feedRow(event.target) };
     }
     const moved = (event, start) => Math.hypot(event.clientX - start.x, event.clientY - start.y) > 8;

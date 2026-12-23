@@ -180,8 +180,8 @@ test('a page let go takes back neither fact', (t) => {
     const room = desk(t);
     room.page(words('a', 5), words('b', 6), his(7));
     for (const at of [5, 6, 7]) { room.earlier.release(room.rows.get(at)); room.rows.get(at).remove(); }
-    room.page(words('b', 1), words('a', 2), words('c', 3));
-    assert.deepEqual(room.lines(), [1, 2], 'the older page finds its newer words and his message already known');
+    room.page(his(0), words('b', 1), words('a', 2), words('c', 3));
+    assert.deepEqual(room.lines(), [1, 2], 'the older page finds its newer words and his newest message already known');
     // A row let go while it waited is asked about no more.
     const seen = desk(t);
     seen.page(words('a', 1), his(2));
