@@ -133,8 +133,8 @@ _START_TASK_DESCRIPTION = (
         'work acting for a place, name where each new work belongs with destination; without one nothing '
         'starts. Elsewhere omit it. Set context_requires_development=true only when the task itself needs '
         'the whole development handbook in every mode, never for its subject; a route too small for it '
-        'refuses the task. The start is saved and queued at once; if it is refused, that comes back to you, so there is '
-        'nothing to check or repeat.'
+        'refuses the task. The start is saved and queued at once; a refusal comes back to you, so there is nothing to '
+        'check or repeat.'
     )
 )
 
@@ -494,7 +494,7 @@ def get_tools() -> List[ToolEntry]:
             "description": "Send a note to another work, with optional exact owner quotes selected from "
                            "your held owner_quote_handles. The note is yours; quoted words remain the owner's. "
                            "It is queued at once; the work reads it at its next checkpoint, and paused work keeps the mail without "
-                           "resuming. No reply is owed. If it is refused, that comes back to you. "
+                           "resuming. No reply is owed. A refusal comes back to you. "
                            "The owner sees it in that work's room as a note card: your summary first, the note on request. "
                            "Use forward_to_worker for messages inside your task tree. "
                            "Presence can address work of its own binding only.",

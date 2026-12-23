@@ -33,12 +33,12 @@ def _hand_arrival(ctx, target: str, selector) -> str:
 def _door_check(ctx, event: dict) -> tuple[str, str]:
     """``(the target's title, why it can take no note)``, each ``""`` when unknown, from the target's own record read once.
 
-    A settled record or a helper's refuses on the spot, and so does a queued work that is not a place's own (its
-    published row speaks for a record without a binding, as for a place's reads and cancels). An absent, unreadable or
-    open record refuses nothing here: the supervisor judges the live work when the note arrives."""
+    A settled record or a helper's refuses on the spot, and so does a work that its record, or for a record naming no
+    place its published queue row, shows is not the sending place's (as for a place's reads and cancels). An absent,
+    unreadable or open record refuses nothing here: the supervisor judges the live work when the note arrives."""
     from types import SimpleNamespace
 
-    from ouroboros.dialogue_provenance import is_presence_task, presence_queue_task
+    from ouroboros.dialogue_provenance import is_presence_task, presence_metadata_relation, presence_queue_task
     from ouroboros.projects_registry import task_presentation_name
     from ouroboros.task_results import load_task_result
     from ouroboros.task_status import SETTLED_STATUSES
@@ -52,11 +52,12 @@ def _door_check(ctx, event: dict) -> tuple[str, str]:
             return title, "target_finished"
         if record.get("delegation_role") == "subagent":
             return title, "subagent_target"
-        if ("presence_binding_id" in event and record and not is_presence_task(record)
-                and (row := presence_queue_task(root, target))):
+        if record and "presence_binding_id" in event and not is_presence_task(record):
             from supervisor.steering import _presence_target_refused  # the one reading of whose work this is
 
-            if _presence_target_refused(SimpleNamespace(DRIVE_ROOT=root), event, row):
+            names_place = presence_metadata_relation(record.get("metadata")) is not None
+            row = record if names_place else presence_queue_task(root, target)
+            if row and _presence_target_refused(SimpleNamespace(DRIVE_ROOT=root), event, row):
                 return title, "presence_work_not_related"
     except Exception:
         log.debug("tell_task: the record of %s was not read at the door", target, exc_info=True)
