@@ -893,16 +893,27 @@ def _runtime_facts(root: pathlib.Path) -> Tuple[str, str]:
 
 
 def _last_update(root: pathlib.Path) -> str:
-    """The retained managed update in one line: outcome and target, the first model call's waits before
+    """The retained managed update in one line: outcome and target; for one that did not land its reason, what
+    blocked it and the restart it still asks of this very server; the first model call's waits before
     and after (from acceptance where measured, and the handler's), RSS before and after (named peak when a
     side only knew its high-water mark), the duty overruns the newest side counted; "" without a retained attempt."""
+    from ouroboros.gateway.update_progress import STATE_KEY, _generation
     from ouroboros.update_generation_facts import first_call_words, projection
+    from ouroboros.utils import read_json_dict
 
-    facts = projection(drive_root=root)
+    state = read_json_dict(root / "state" / "state.json") or {}
+    facts = projection(state=state)
     if not isinstance(facts, dict):
         return ""
     sides = [(name, facts[name]) for name in ("before", "after") if isinstance(facts.get(name), dict)]
     text = f"{facts.get('outcome')} {str(facts.get('target_sha') or '')[:12]}"
+    if facts.get("outcome") != "applied":
+        record = state[STATE_KEY]
+        why = [str(item) for item in (record.get("reason") or record.get("error"), *(record.get("blockers") or ())) if item]
+        if record.get("restart_required") and record.get("generation") == _generation():
+            why.append("needs a restart")
+        if why:
+            text += f" ({'; '.join(why)})"
     if not sides:
         return text
     text += ": first model call " + " → ".join(

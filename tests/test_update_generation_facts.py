@@ -516,6 +516,26 @@ def test_record_reaches_panel_api_and_real_context_builder_without_chat(isolated
     assert state_file.read_bytes() == before  # passive readers never resample/write
 
 
+@pytest.mark.parametrize("held", [False, True])
+def test_the_last_update_says_why_it_did_not_land_and_asks_a_restart_of_its_own_server_only(
+        isolated_progress, tmp_path, monkeypatch, held):  # noqa: F811
+    """The mind that asked for the update may be the one its stop interrupted: its next start reads the refusal's
+    reason and what blocked it (#5710). The restart belongs to the server that still holds the work."""
+    from starlette.responses import JSONResponse
+
+    from ouroboros.context_runtime_facts import _last_update
+
+    blocker = "custody_service:4242 (service:web): still running"
+    progress.begin(base_sha="a" * 40, target_sha="b" * 40)
+    progress._finish(JSONResponse({"error": "Nothing was applied.", "reason": "update_writer_fence_blocked",
+                                   "blockers": [blocker], "restart_required": held}, status_code=409), None)
+    atomic_write_json(tmp_path / "state" / "state.json", isolated_progress.saved)
+    why = f"not_applied {'b' * 12} (update_writer_fence_blocked; {blocker}"
+    assert _last_update(tmp_path).startswith(why + ("; needs a restart): " if held else "): "))
+    _next_server(isolated_progress, monkeypatch)
+    assert _last_update(tmp_path).startswith(why + "): ")
+
+
 def test_unknown_rss_and_unobserved_dispatch_are_not_zero(monkeypatch):
     monkeypatch.setattr(facts, "_rss", lambda: (None, "unobserved"))
     monkeypatch.setattr(facts, "_duties", None)
