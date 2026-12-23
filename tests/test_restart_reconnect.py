@@ -228,8 +228,9 @@ def test_task_done_live_summary_distinguishes_typed_failure():
     assert "if (severity === 'error') return 'error';" in source
     assert "if (severity === 'warn') return 'warn';" in source
     assert source.count("taskTerminalPhase(evt)") >= 2
-    assert "const terminal = taskDoneIsTerminal(evt);" in source
-    assert "const presentation = taskPresentation(terminal || outcome === 'error' ? outcome : 'working'," in source
+    assert "const terminal = taskDoneIsTerminal(evt)" in source
+    # A Logs row says how work ended even before its record is terminal, whether its result was rejected or it was cut off.
+    assert "const presentation = taskPresentation(terminal || failed ? taskTerminalPhase(evt) : 'working'," in source
     assert "headline: presentation.headline" in source
 
 
