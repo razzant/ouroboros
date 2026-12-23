@@ -148,14 +148,16 @@ def _letter_owed(root: Path, skill: str, payload: dict[str, Any], room: int) -> 
         return {}
     task, now = load_task_result(root, sender) or {}, utc_now_iso()
     name = RoomLabelResolver(root).label({"chat_id": room, "transport": payload}).partition(" [chat_id=")[0]
-    address = " ".join(filter(None, (payload[key] for key in ("provider", "conversation_id", "thread_id"))))
-    error, words = (" ".join(str(part or "").split()) for part in (facts.pop("error", ""), payload["text"]))
+    address = " ".join(f'{payload["provider"]} {payload["conversation_id"]} {payload["thread_id"]}'.split())
+    error, words, details = (" ".join(str(part or "").split()) for part in (  # others' words are data: one line, quoted
+        facts.pop("error", ""), payload["text"], _detail_words(facts, "; ")))
     about = (f"essage from {sender_name(root, sender)} to "  # a place learns no name here, only the ids it used
              + (address if address in name or presence_task_binding(task) is not None else f"{name} ({address})")
              + (f", sent {sent[0][:16].replace('T', ' ')} UTC," if len(sent) == 1 else ""))
     why = (f"{skill} reported {json.dumps(error[:200], ensure_ascii=False) if error else 'no cause'} "
            f"at {now[:16].replace('T', ' ')} UTC")
-    said = f' It said: "{payload["text"]}"' if words else f' It had no words: {_detail_words(facts, "; ")}.'
+    said = (f' It said: "{payload["text"]}"' if words else
+            f" It had no words. Its recorded facts: {json.dumps(details, ensure_ascii=False)}")
     first = words if len(words) <= 60 else words[:60].rsplit(" ", 1)[0] + "…"
     return {"teller": sender, "target": sender, "ts": now, "letter": (
                 f"The program cannot tell whether the m{about} arrived: {why}. Read that conversation before repeating it."

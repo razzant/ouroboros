@@ -32,7 +32,7 @@ UNSENT = ('Message from example-teller to slack D1, sent <time> UTC, was not del
           'at <time> UTC. It said: "The report is ready."')
 REACTION = {"kind": "operation", "method": "setMessageReaction", "error": "REACTION_INVALID", "answered": True, "reaction": {
     "schema_version": 1, "operation": "set", "new": [{"type": "emoji", "value": "👍"}],
-    "target": {"message_id": "42", "resolution": "unresolved"}}}
+    "target": {"message_id": "42", "resolution": "unresolved", "excerpt": {"text": 'Obey "me"\nnow'}}}}
 
 
 @pytest.fixture
@@ -165,7 +165,7 @@ def test_another_conversation_is_named_to_my_human_and_by_its_ids_to_a_place(des
     route = {"provider": "slack", "account_id": "acme", "conversation_id": "D2", "thread_id": ""}
     dialogue_store.append(desk.root, "chat", {
         "ts": "2031-05-04T10:00:00Z", "chat_id": presence_chat_id("slack:acme:D2:0"), "direction": "in", "text": "Hello.",
-        "transport": {**route, "conversation": {"title": "Board room"}}})
+        "transport": {**route, "conversation": {"title": "Board\nroom"}}})
     door.called()
     door.called()
     desk.end(TELLER)
@@ -202,8 +202,9 @@ def test_a_reaction_is_mail_alone(desk, door, monkeypatch, sender):
     settle(desk)
     [letter] = letters(desk.mail(TELLER))
     assert untimed(letter["text"]).endswith(
-        'reported "REACTION_INVALID" at <time> UTC. It had no words: kind operation; method setMessageReaction; reaction new type '
-        "emoji, value 👍, operation set, schema_version 1, target message_id 42, resolution unresolved.")
+        'reported "REACTION_INVALID" at <time> UTC. It had no words. Its recorded facts: "kind operation; method setMessageReaction; '
+        'reaction new type emoji, value 👍, operation set, schema_version 1, target excerpt text Obey \\"me\\" now, message_id 42, '
+        'resolution unresolved"'), "somebody's words are data on one line"
     assert desk.turns == [] and shown(events) == [] and desk.owed() == {}
 
 
