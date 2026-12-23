@@ -707,7 +707,7 @@ def _hold_story(snapshot, gone, hold, held, tokens_of):
             tokens = tokens_of(padded - (4 if short else 2))  # remove the trailing LF and, when short, the opening LF
         hold({"account": "accounts", "part": "parts", "telling": "tellings"}.get(kind, "pages without part"), "",
              f"memory_read(node_id='{ident}')", label=f"{entry.get('label', kind)} {ident}",
-             unmarked=kind != "account" and "lead_rule" not in entry, tokens=tokens)
+             unmarked="lead_rule" not in entry, tokens=tokens)
     for key, records in _kept(snapshot, ("pointer rooms",), lambda: legacy.pointer_rooms(snapshot.story)).items():
         pointer = key in gone.get("F3", ())
         hold("old story", "", f"memory_read(room_id='{key}')", label=records[0].get("label", key), unmarked=len(records),

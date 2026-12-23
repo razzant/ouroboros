@@ -576,9 +576,10 @@ def test_a_childs_floor_fact_counts_the_lines_its_view_shows_beside_its_floor_no
     shown = start.projection(start.initial_mode).memory_facts
     floor, level = shown['floor'], mf.kept_level(child, shown)
     assert floor['forms'] == mf.form_counts(child, level) and floor['note_forms'] == mf.floor_forms(child, level)[1]
-    assert floor['forms']['emergency'] == {'story lists': {'lines': 1, 'sources': 11}}, floor['forms']
+    opening = {'story openings': {'lines': 2, 'sources': 1}}  # my account, which goes no lower than its opening
+    assert floor['forms']['emergency'] == {'story lists': {'lines': 1, 'sources': 11}, **opening}, floor['forms']
     assert floor['note_forms']['sent'] == {'story pointers': {'lines': 3, 'sources': 3}}, floor['note_forms']
-    assert floor['note_forms']['emergency'] == {'story lists': {'lines': 1, 'sources': 8}}, floor['note_forms']
+    assert floor['note_forms']['emergency'] == {'story lists': {'lines': 1, 'sources': 8}, **opening}, floor['note_forms']
 
 
 # ---- pieces of the view: each local form priced once, only the price stays, and a level costs what its text costs ------

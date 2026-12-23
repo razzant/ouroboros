@@ -8,7 +8,10 @@ texts for Main, a Project room, a delegated child and a storyless nanny; every f
 forms and the view at each stage of the ladder; the fits of Max, Low and Nano in a tight frame; the inventory; the
 ``memory_read`` listings (story, members, rooms, every record); the extensions' reader; what the Light fallback
 would consider. The digests were taken on the view as it stood before it learned to draw a telling: a change to
-any byte an old journal gets moves one of them, and the section's name says where.
+any byte an old journal gets moves one of them, and the section's name says where. Those that name an account's forms
+(the elements, the ladder from ``story_openings`` on, the tight fits, the capture that keeps its order and its own
+length, the reader's fingerprint of it, the periods' repr) were taken again when a selected account came to go to its
+first sentence on a tight window (owner, 22.12.2026); no whole view, room or reader page moved with them.
 """
 from __future__ import annotations
 
@@ -32,33 +35,33 @@ LIGHT = {"kind": "helper", "writer": "fallback_page", "route": {"model": "config
          "attribution": "helper draft, not lived"}
 # section name -> the first 20 hex of the sha256 of its canonical JSON, taken before the view knew a telling
 DAY0 = {
-    "main.snapshot": "a388a877138e230df90e", "main.story": "b883e480420a4fe14e02",
-    "main.room": "322396e1799e59cb6668", "alpha.snapshot": "12a24c5eadd911dd1dbc",
+    "main.snapshot": "6495a0da2e1d6453c555", "main.story": "b883e480420a4fe14e02",
+    "main.room": "322396e1799e59cb6668", "alpha.snapshot": "5658727b6c89c7c9eea5",
     "alpha.story": "b883e480420a4fe14e02", "alpha.room": "5211eefb0cc3e9644117",
-    "child.snapshot": "778829c53f73ef268885", "child.story": "b883e480420a4fe14e02",
+    "child.snapshot": "897a0913d2432492c390", "child.story": "b883e480420a4fe14e02",
     "child.room": "ae1b02f8233eb78f6198", "nanny.snapshot": "f57a4edb5d14eac7377c",
     "nanny.story": "12ae32cb1ec02d01eda3", "nanny.room": "db9bffcea6c7c1c718f5",
     "nanny.alpha.snapshot": "f58a1c186c23d61e71eb", "nanny.alpha.story": "12ae32cb1ec02d01eda3",
     "nanny.alpha.room": "5e9bec40f90871c2eb94", "child.sources": "5fb12005b5dc1afb156d",
-    "main.elements": "50f4e8b13bc80664e72f", "main.at.task_facts": "7c6f55b7df50f6c019c6",
+    "main.elements": "7a7bb274eef4e9d168a9", "main.at.task_facts": "7c6f55b7df50f6c019c6",
     "main.at.work_progress": "f649d5480dd887ca3a60", "main.at.story_ordinary": "62c06ee0384c7f70e613",
-    "main.at.story_openings": "a054f2e7e59c342a7dd6", "main.at.protected_replies": "c660b816ccd28d8b6a27",
-    "main.at.story_count": "23169a9df237cad1b2b4", "main.at.room_ranges": "855617f258a0470bc425",
-    "main.at.owner": "3e6688dffdf6a886a647", "main.fit.max.max": "bd1f6fc342710c15bfb6",
-    "main.fit.low.max": "e42d422bddf0af191e2d", "main.fit.low.low": "a40d97f9f5e269339ca5",
-    "main.fit.nano.nano": "05588943dbe6bb87f5ea", "alpha.elements": "4ec4efa71ddfd9421304",
+    "main.at.story_openings": "9f57e650da15fe3dd939", "main.at.protected_replies": "558e102cd05c8ad5b376",
+    "main.at.story_count": "14c8bdec67059efdb09b", "main.at.room_ranges": "976fe4425920d7a51390",
+    "main.at.owner": "0870256417d570d43c97", "main.fit.max.max": "1a0c5f14d76e94221f77",
+    "main.fit.low.max": "429c5fc7f3a1553fbd6a", "main.fit.low.low": "6a691f730da045578490",
+    "main.fit.nano.nano": "5c9009574f66d99feddb", "alpha.elements": "d0d59f0270f302fa23e6",
     "alpha.at.remote_told": "242010961b86880a1439", "alpha.at.remote_gists": "1587cfe054a74a5d60d4",
     "alpha.at.remote_all": "2cb4bc7233a30290dc72", "alpha.at.remote_last": "fc98fd3b1367278953fc",
-    "alpha.at.story_openings": "72ca300c6e3deadb55b1", "alpha.at.remote_count": "9315cc095490e1d1f470",
-    "alpha.at.story_count": "ff6c0d0b7f2684650737", "alpha.at.owner": "94e9cb0119392d68fdc5",
-    "alpha.fit.max.max": "b1370b2b61bbc12c9a87", "alpha.fit.low.max": "a67649c0806d3ac92770",
-    "alpha.fit.low.low": "00ffaccfabcce05f818f", "alpha.fit.nano.nano": "45c2efb22c1d97f904f7",
-    "child.elements": "3fb2ec740dff4239bd5c", "child.at.story_ordinary": "03c30bea90dd12d024ae",
-    "child.at.story_openings": "e0ba550042dbce9dcf27", "child.at.story_count": "d8c071b1617c2459ecf5",
-    "child.fit.max.max": "46229d4e76bc535ae9cb", "child.fit.low.max": "e79e695e476e18b6f9db",
-    "child.fit.low.low": "dba488f8b880ac84d8f6", "child.fit.nano.nano": "84f0cbbe0f672e820fe9",
-    "inventory": "4632f45f81ec07324cde", "read.story": "d6e6cd137a5bd5ad34e3", "read.rooms": "697888990b08f1ae6920",
-    "read.members": "6301e440c1c012a5a6b8", "read.nodes": "2bad9ee16a9a12588f77", "reader": "15dc8a801f28264fca1f",
+    "alpha.at.story_openings": "2aae4405f95fbc24d6af", "alpha.at.remote_count": "384b4c87af74a4a20107",
+    "alpha.at.story_count": "fb77539d93ddd2f37f9d", "alpha.at.owner": "5016c7bf290b5e9f6e25",
+    "alpha.fit.max.max": "ed6f106055723236f346", "alpha.fit.low.max": "0a0f5fd3140e40cee778",
+    "alpha.fit.low.low": "319ca8f06e4f4279fb9b", "alpha.fit.nano.nano": "ebe1cea31b037cc82078",
+    "child.elements": "b33c77be6e816d28e6f4", "child.at.story_ordinary": "03c30bea90dd12d024ae",
+    "child.at.story_openings": "a7dd8b634a81160fd80f", "child.at.story_count": "114285b23633c5896d5c",
+    "child.fit.max.max": "72477e9b8099430fdf72", "child.fit.low.max": "3aa84020dbb808634e68",
+    "child.fit.low.low": "b36cb92d16ecc949efc8", "child.fit.nano.nano": "55b1ab49089d18ddd24b",
+    "inventory": "c97f041845fb8ffc9c82", "read.story": "d6e6cd137a5bd5ad34e3", "read.rooms": "697888990b08f1ae6920",
+    "read.members": "6301e440c1c012a5a6b8", "read.nodes": "2bad9ee16a9a12588f77", "reader": "b6abfde6606ad12c4d12",
     "fallback": "acc607121f29c5c89ddc",
 }
 

@@ -381,10 +381,10 @@ def test_a_storyless_nanny_keeps_a_held_record_and_its_rooms_telling_on_its_page
     assert main.room["under_parts"] == [] and "The page a telling will hold." not in main_room
 
 
-# --- a tight window: a telling within one conversation steps down as a page does, one across stays whole ---------
+# --- a tight window: a telling within one conversation steps down as a page does, one across to its lead only ----
 
 LEFT_OUT = "A sentence that a lead leaves out. "
-KEPT = "Every sentence of it stays. "
+WIDE_REST = "What only its whole words say. "
 
 
 def two_scopes(root):
@@ -398,16 +398,24 @@ def two_scopes(root):
     read_rows(ctx, 1, rows[2], rows[5])
     read_rows(ctx, alpha, a[0], a[1], "ra")
     inside = tell(ctx, text="Inside one conversation. " + LEFT_OUT * 6, over=[span(rows[2], rows[3])])["node_id"]
-    wide = tell(ctx, text="Across two conversations. " + KEPT * 6, over=[span(rows[4], rows[5]), span(a[0], a[1], alpha)],
+    wide = tell(ctx, text="Across two conversations. " + WIDE_REST * 6, over=[span(rows[4], rows[5]), span(a[0], a[1], alpha)],
                 quotes=[{"address": _addr(rows[4]), "text": "word 4", "speaker": "human"}])["node_id"]
     return page, inside, wide
 
 
-def _addr_of(snapshot, ident):
-    return entry_of(snapshot, ident)["quotes"][0]["address"]
+def short_of(snapshot, ident):
+    """The first sentence, my human's quote and the address a telling across conversations never goes below."""
+    entry = entry_of(snapshot, ident)
+    lines = mv._page_short(entry, lead=True).split("\n")
+    assert lines[0].startswith(f"- {tellings.ACROSS_LABEL}; {entry['period']}; telling; memory_read(node_id='{ident}')")
+    assert lines[1].strip() == "Across two conversations."
+    assert lines[-1] == f"- quote (human, {entry['quotes'][0]['address']}): word 4"
+    return "\n".join(lines)
 
 
-def test_a_telling_within_one_conversation_takes_a_pages_forms_at_a_pages_stages_and_one_across_takes_none(tmp_path):
+def test_a_telling_within_one_conversation_takes_a_pages_forms_and_one_across_only_the_first_of_them(tmp_path):
+    """Owner, 22.12.2026: a text that long stood whole on every window goes to its first sentence with my human's
+    quotes and its address where the window presses, and no lower; it stands whole while it fits."""
     from ouroboros import memory_floor as mf, memory_forms
 
     page, inside, wide = two_scopes(tmp_path)
@@ -419,10 +427,11 @@ def test_a_telling_within_one_conversation_takes_a_pages_forms_at_a_pages_stages
     def of(ident):
         return {(step, stage) for (step, listed), stage in forms.items() if listed == ident}
 
-    # No rung of its own: the same steps at the same stages as the page beside it; across conversations, none.
-    assert of(inside) == of(page) == {("F5l", "story_openings"), ("F5", "story_openings")} and of(wide) == set()
-    quote = f"- quote (human, {_addr_of(snapshot, wide)}): word 4"
-    assert quote in block(whole, wide) and not any(ident.startswith(f"quote:{wide}:") for _step, ident in forms)
+    # No rung of its own: the same steps at the same stages as the page beside it; across conversations, the first.
+    assert of(inside) == of(page) == {("F5l", "story_openings"), ("F5", "story_openings")}
+    assert of(wide) == {("F5l", "story_openings")}
+    short = short_of(snapshot, wide)
+    assert short.split("\n")[-1] in block(whole, wide) and not any(ident.startswith(f"quote:{wide}:") for _step, ident in forms)
     # Its lead, then its address, by the forms a page takes.
     lead = mv.render_story(snapshot, mv.FloorLevel((("F5l", (inside, page)),)))
     assert "Inside one conversation." in lead and "A page beside them." in lead and LEFT_OUT.strip() not in lead
@@ -430,23 +439,24 @@ def test_a_telling_within_one_conversation_takes_a_pages_forms_at_a_pages_stages
     label = entry_of(snapshot, inside)["label"]
     assert f"- {label}; {entry_of(snapshot, inside)['period']}; telling; memory_read(node_id='{inside}')" in address.split("\n")
     assert "Inside one conversation." not in address and "A page beside them." not in address
-    # The ladder as a tightening window walks it: at every stage the telling across conversations is the same bytes.
+    # The ladder as a tightening window walks it: whole before its stage, its first sentence from there to the end.
     taken, texts = set(), {}
     for stage in memory_forms.STAGES:
         added = {(step, ident) for step, ident, *_ in table.listed if table.stages[step, ident] == stage}
         if added:
             taken |= added
             texts[stage] = mv.render_story(snapshot, table.level(memory_forms.normalized(taken)))
-            assert block(texts[stage], wide) == block(whole, wide), stage
-    before = [stage for stage in memory_forms.STAGES[:memory_forms.STAGES.index("story_openings")] if stage in texts]
-    assert before and all(block(texts[stage], inside) == block(whole, inside) for stage in before)  # whole until its stage
+    at = memory_forms.STAGES.index("story_openings")
+    before, after = ([stage for stage in stages if stage in texts] for stages in (memory_forms.STAGES[:at], memory_forms.STAGES[at:]))
+    assert before and all(block(texts[stage], ident) == block(whole, ident) for stage in before for ident in (inside, wide))
+    assert "owner" in after and all(short in texts[stage] and WIDE_REST.strip() not in texts[stage] for stage in after)
     assert "Inside one conversation." not in texts["story_openings"]
     count = texts["story_count"]
     assert "### My older pages, parts and tellings, by address" in count and f"telling {inside}" not in count
-    assert " older pages, parts and tellings by address, " in count and (KEPT * 6).strip() in count
+    assert " older pages, parts and tellings by address, " in count and count.count(f"memory_read(node_id='{wide}')") == 1
 
 
-def test_the_floor_of_a_tight_frame_addresses_the_one_conversation_telling_and_carries_the_other_whole(tmp_path):
+def test_the_floor_of_a_tight_frame_addresses_the_one_conversation_telling_and_keeps_the_others_first_sentence(tmp_path):
     from ouroboros import memory_floor as mf
 
     page, inside, wide = two_scopes(tmp_path)
@@ -458,27 +468,31 @@ def test_the_floor_of_a_tight_frame_addresses_the_one_conversation_telling_and_c
                                     output_reserve=10_000, ratio=1.0, non_memory_tokens=190_000 - 300)
     addressed = dict(tight.level.addressed)
     assert {inside, page} <= set(addressed.get("F5", ())) and wide not in addressed.get("F5", ())
-    assert block(tight.story, wide) == block(whole, wide) and LEFT_OUT.strip() not in tight.story
+    assert wide in addressed["F5l"] and short_of(snapshot, wide) in tight.story
+    assert not any(rest.strip() in tight.story for rest in (LEFT_OUT, WIDE_REST))
 
 
-def test_a_storyless_view_addresses_its_rooms_one_conversation_telling_and_never_the_one_across(tmp_path):
+def test_a_storyless_view_addresses_its_rooms_one_conversation_telling_and_keeps_the_first_sentence_of_the_one_across(tmp_path):
     from ouroboros import memory_floor as mf
     from tests.test_memory_view_day0 import _role
 
     page, inside, wide = two_scopes(tmp_path)
-    snapshot, _story, room = story_of(tmp_path, {"id": "nan9", "type": "task", "chat_id": 1}, **_role("nanny"))
+    snapshot, _story, _room = story_of(tmp_path, {"id": "nan9", "type": "task", "chat_id": 1}, **_role("nanny"))
     assert [item["id"] for item in snapshot.room["under_parts"]] == [page, inside, wide]
     table = mf._elements(snapshot)
-    assert {ident for step, ident, *_ in table.listed if step == "F4"} >= {page, inside}
-    assert wide not in {ident for _step, ident, *_ in table.listed}
-    short = mv.render_room(snapshot, table.level({("F4", page), ("F4", inside)}))  # every F4 form this view lists
-    assert "Inside one conversation." not in short and "Across two conversations. " + (KEPT * 6).strip() in short
+    listed = {ident for step, ident, *_ in table.listed if step == "F4"}
+    assert listed >= {page, inside, wide} and wide not in {ident for step, ident, *_ in table.listed if step != "F4"}
+    assert "Across two conversations. " + (WIDE_REST * 6).strip() in _room  # whole while it fits
+    short = mv.render_room(snapshot, table.level({("F4", ident) for ident in listed}))  # every F4 form this view lists
+    kept = next(item for item in snapshot.room["under_parts"] if item["id"] == wide)
+    assert "Inside one conversation." not in short and mv._page_short(kept, lead=True) in short
+    assert "Across two conversations." in short and "word 4" in short and WIDE_REST.strip() not in short
 
 
 def test_a_helpers_undecided_telling_across_conversations_steps_down_as_a_page_until_i_accept_it(tmp_path):
-    """"Across conversations stays whole" is the mind's own choice, as a selected account is: a telling still a
+    """"Never below its first sentence" is the mind's own choice, as a selected account is: a telling still a
     helper's draft, whatever its scope, takes a page's forms at a page's stages, its human quotes with it, in my
-    story and on a storyless room page. Accepted by me, the same telling has no shorter form."""
+    story and on a storyless room page. Accepted by me, the same telling keeps its first sentence and its quotes."""
     from ouroboros import memory_floor as mf
     from tests.test_chronicle_telling import CHILD
     from tests.test_memory_view_day0 import _role
@@ -516,13 +530,153 @@ def test_a_helpers_undecided_telling_across_conversations_steps_down_as_a_page_u
     nanny, _story, _page = story_of(tmp_path, {"id": "nan9", "type": "task", "chat_id": 1}, **_role("nanny"))
     assert ("F4", "room_retellings") in forms_of(nanny, wide) or any(
         step == "F4" and listed == wide for step, listed, *_ in mf._elements(nanny).listed)
-    # The other direction: accepted by me it is my choice, and across conversations it stays whole on every window.
+    # The other direction: accepted by me it is my choice, and across conversations it goes no lower than its lead.
     assert ChronicleStore(tmp_path).decide(wide, True, shared.MIND, "it reads true").ok
     snapshot, accepted, _room = story_of(tmp_path)
-    assert entry_of(snapshot, wide)["status"] == "accepted" and forms_of(snapshot, wide) == set() and quote_forms(snapshot) == []
+    assert entry_of(snapshot, wide)["status"] == "accepted" and quote_forms(snapshot) == []
+    assert forms_of(snapshot, wide) == {("F5l", "story_openings")}
     assert forms_of(snapshot, page) == {("F5l", "story_openings"), ("F5", "story_openings")}
     nanny, _story, _page = story_of(tmp_path, {"id": "nan9", "type": "task", "chat_id": 1}, **_role("nanny"))
-    assert wide not in {listed for _step, listed, *_ in mf._elements(nanny).listed}
+    short = next(short for step, listed, _whole, short in mf.floor_elements(nanny) if (step, listed) == ("F4", wide))
+    assert "A helper across two conversations." in short and "word 2" in short
+
+
+def _chosen_account(root, *, marked=False):
+    """``(account, its two sources)``: my account over Main's and a Project's page, shown in place of the first of them."""
+    from ouroboros import tool_call_log as calls
+    from tests.test_memory_reading_follows_delivery import read
+
+    rooms, _rows = _install(root)
+    rows = [say(root, 30, "count the crates"), say(root, 40, "alpha word", room=rooms["alpha"])]
+    pages = [mind_page(root, room, row, row, text) for room, row, text in (
+        (1, rows[0], "Main's own page."), (rooms["alpha"], rows[1], "Alpha's own page."))]
+    ctx = ctx_for(root, "acct0001")
+    for n, page in enumerate(pages):
+        read(ctx, call_id=f"n{n}", node_id=page)
+
+    def write(**args):
+        saved = json.loads(_chronicle_write(ctx, **args))
+        assert saved["ok"], saved
+        return saved["node_id"]
+
+    with calls.invocation_scope({"chronicle_lead_rule": 1} if marked else {}):
+        account = write(kind="account", text="What both rooms taught me. " + WIDE_REST * 6, sources=pages,
+                        quotes=[{"address": _addr(rows[0]), "text": "count the crates", "speaker": "human"}])
+    write(kind="selection", target_id=account, replaces=pages[:1], reason="told once")
+    return account, pages
+
+
+def test_a_selected_account_goes_to_its_first_sentence_with_what_stands_beside_it_and_no_lower(tmp_path):
+    """Owner, 22.12.2026, over the rule of 8.12 that kept it whole on every window: whole while it fits, then its first
+    sentence with my human's quote, what I changed since, what it tells in count and its address; never its address
+    alone, never a count. So shown it is not read, and what this view draws of its changes is still named."""
+    from ouroboros import memory_floor as mf, memory_forms, memory_reading as reading
+    from tests.test_memory_reading_follows_delivery import _ctx
+
+    account, (told, cited) = _chosen_account(tmp_path)
+    store = ChronicleStore(tmp_path)
+    assert store.correct(account, "Said better since.", shared.MIND).ok and store.correct(cited, "Alpha, changed later.", shared.MIND).ok
+    snapshot, whole, _room = story_of(tmp_path)
+    table = mf._elements(snapshot)
+    assert {step for step, ident in table.listed if account in ident} == {"F5l"}  # no address, no count, no quote of it
+    assert (WIDE_REST * 6).strip() in whole and "Said better since." in whole  # whole while it fits
+    taken = {pair for pair in table.listed}
+    for level in (mv.FloorLevel((("F5l", (account,)),)), table.level(memory_forms.normalized(taken))):  # alone, and at the very end
+        lead = mv.render_story(snapshot, level)
+        drawn = lead.split("### My account across rooms\n")[1].split("\n### ")[0].split("\nPages sealed by me")[0]
+        assert f"account; memory_read(node_id='{account}'); selection " in drawn and WIDE_REST.strip() not in lead
+        for beside in ("  What both rooms taught me.", "Said better since.", "Alpha, changed later.", "): count the crates",
+                       "- 1 story records told through this account"):
+            assert drawn.count(beside) == 1, beside
+        assert told not in lead and mv.story_chars(snapshot, level) == mv.json_chars(lead)  # priced as it is drawn
+    for addressed, credited in (((), True), ((("F5l", (account,)),), False)):  # only words shown whole are read
+        ctx = _ctx(snapshot, addressed)
+        reading.note_view(ctx)
+        assert (account in reading.record_of(ctx)["nodes"]) is credited
+    assert table.stages["F5l", account] == "story_openings"  # written without the lead instruction: an emergency's opening
+
+
+def test_an_account_written_with_the_lead_instruction_steps_down_where_a_marked_page_does(tmp_path):
+    from ouroboros import memory_floor as mf
+
+    account, _pages = _chosen_account(tmp_path, marked=True)
+    snapshot, _story, _room = story_of(tmp_path)
+    assert entry_of(snapshot, account)["lead_rule"] == 1
+    assert mf._elements(snapshot).stages["F5l", account] == "story_ordinary"
+    assert "(record opening, no lead)" not in mv.render_story(snapshot, mv.FloorLevel((("F5l", (account,)),)))
+
+
+def test_the_longest_untouched_steps_first_so_a_matter_i_carry_on_outlasts_one_closed_before_it(tmp_path):
+    """Owner, 22.12.2026: the pieces long untouched stand by their first sentence. A record stands over a matter from
+    its first row, so by where its period starts a telling I carried on today, or a part whose last page is new, was
+    the oldest of my story and stepped first; by its newest row it outlasts what closed before that. One order for a
+    telling within one conversation, one across them and a part beside a page."""
+    from ouroboros import memory_floor as mf
+    from tests.test_memory_reading_follows_delivery import read
+
+    rooms, _rows = _install(tmp_path)
+    alpha, store = rooms["alpha"], ChronicleStore(tmp_path)
+    m, a = [], []
+    for n in range(8):  # one stream: each Main row is followed by one of alpha's
+        m.append(say(tmp_path, 30 + 2 * n, f"word {n}"))
+        a.append(say(tmp_path, 31 + 2 * n, f"alpha {n}", room=alpha))
+    pages = [mind_page(tmp_path, room, row, row, text + LEFT_OUT * 6) for room, row, text in (
+        (1, m[0], "The long arc opens. "), (alpha, a[0], "A short arc of alpha. "), (1, m[1], "The long arc goes on. "))]
+    part = store.publish_part(room_id="1", text="The long arc, told once. " + LEFT_OUT * 6, member_ids=[pages[0], pages[2]],
+                              author=shared.MIND, expected_sequence=store.room_head("1")).record["id"]
+    ctx = ctx_for(tmp_path, "order001")
+    read_rows(ctx, 1, m[2], m[7])
+    read_rows(ctx, alpha, a[1], a[7], "ra")
+    pairs = {"part": (pages[1], part)}
+    for at, scope in ((2, "conversation"), (5, "across")):
+        def over(n):
+            return [span(m[at + n], m[at + n]), *([span(a[at + n], a[at + n], alpha)] if scope == "across" else [])]
+
+        begun = tell(ctx, text="The long matter, begun. " + LEFT_OUT * 6, over=over(0))["node_id"]
+        closed = tell(ctx, text="The short matter, closed. " + LEFT_OUT * 6, over=over(1))["node_id"]
+        read(ctx, call_id=f"t{at}", node_id=begun)
+        pairs[scope] = closed, tell(ctx, text="The long matter as it stands now. " + LEFT_OUT * 6, over=[begun, *over(2)])["node_id"]
+    snapshot, _story, _room = story_of(tmp_path)
+    order = [ident for step, ident in mf._elements(snapshot).listed if step == "F5l"]
+    for name, (untouched, carried) in pairs.items():
+        assert entry_of(snapshot, carried)["source_period"]["start"] < entry_of(snapshot, untouched)["source_period"]["start"], name
+        assert order.index(untouched) < order.index(carried), name
+
+
+def test_a_start_whose_wide_tellings_filled_a_third_of_the_window_gets_its_work_room_back():
+    """The shape of a root's start on 23.12.2026 (its fixed parts, marks and addresses in real tokens, 175K tokens of
+    tellings across rooms): it was promised two eighths of the window for the work and had 7K. The oldest go to their
+    first sentence with my human's quote and the address, as many as the room asks and no more; the newest stay whole,
+    and a start with the room for all of them shortens none."""
+    import dataclasses
+
+    from ouroboros import memory_floor as mf
+    from tests import _memory_view_synthetic as syn
+
+    quote = {"speaker": "human", "address": "row:1@q", "text": "Keep this decision of mine word for word."}
+    story = [{"kind": "telling", "id": f"wide-{n:02d}", "room_id": "1", "label": tellings.ACROSS_LABEL, "scope": "across",
+              "period": f"day {n}", "text": f"Matter {n} in one sentence. " + syn.prose(8_000), "status": "", "stamp": "",
+              "fixes": [], "holds": {"rows": 9, "notes": 0, "rooms": 2, "records": 1}, "quotes": [quote],
+              "lead_rule": 1, "floor_order": [1_000 + n, 100 + n]} for n in range(80)]
+    snapshot = syn.snapshot(story=story)
+    snapshot = dataclasses.replace(snapshot, spec=dataclasses.replace(snapshot.spec, work_room_levels=2))  # a root's
+
+    def start(window, ratio, others):  # ``others``: what the request carries beside these texts, in the window's tokens
+        view = mf.render_view_for_mode(snapshot, mode="low", owner_mode="max", window_tokens=window, known_window=True,
+                                       output_reserve=65_536, ratio=ratio, non_memory_tokens=int(others / ratio))
+        assert {step for step, _ids in view.level.addressed} <= {"F5l"}  # nothing went below a first sentence
+        used = others + (mf.tokens_of(view.story_chars) + mf.tokens_of(view.room_chars)) * ratio
+        return view, set(dict(view.level.addressed).get("F5l", ())), window - 65_536 - used
+
+    for window, ratio, others in ((1_000_000, 1.71, 584_000), (872_000, 1.21, 415_000)):
+        view, short, free = start(window, ratio, others)
+        assert free >= window / 4 > window - 65_536 - others - sum(map(mf.drawn_tokens, story)) * ratio
+        assert 0 < len(short) < 80 and short == {f"wide-{n:02d}" for n in range(len(short))}  # the longest untouched first
+        assert free < window / 4 + 2 * mf.drawn_tokens(story[0]) * ratio  # and not one more than the room asked
+        assert all(mv._page_short(entry, lead=True) in view.story for entry in story[:len(short)])
+        assert all(mv._indented(entry["text"]) in view.story for entry in story[len(short):])
+    view, short, free = start(1_000_000, 1.0, 400_000)
+    assert short == set() and free >= 250_000 and view.story == mv.render_story(snapshot)
 
 
 # --- changes below a telling show beside it, as beside an account -------------------------------------------------

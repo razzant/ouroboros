@@ -22,13 +22,13 @@ whole and as its lead; an address carries no change, as a part's address carries
 
 Where it stands is a fact its write recorded (``over.scope``, ``tools/chronicle_telling._scope``), read here and
 never guessed (``scope_of``): ``conversation`` when everything under it lies in one conversation, ``across``
-otherwise. Every doubt reads as ``across``, the scope whose telling keeps its words whole on every window.
+otherwise. Every doubt reads as ``across``, the scope whose telling never stands by its address alone.
 On a window too tight for the whole view (``memory_forms.list_elements``) a telling within one conversation takes
 the forms a page and a part take, by the same rungs and at the same stages: whole, then its lead, then its
-address, then the count; a telling across conversations has no shorter form, as a selected account has none,
-once it is the mind's own choice as that account is: one the mind wrote or accepted (``kept_whole``). A helper's
-telling still in draft steps down as a page does whatever its scope, so an undecided draft never holds a window
-that my own pages and my human's words must then yield. No rung, threshold or count is the telling's own.
+address, then the count. A telling across conversations that the mind wrote or accepted takes the first of those
+steps and no other, as a selected account does (``keeps_lead``): whole while it fits, then its first sentence with
+my human's quotes, its later changes and its address (owner, 22.12.2026). A helper's telling still in draft takes
+a page's every form whatever its scope. No rung, threshold or count is the telling's own.
 
 Only facts of the records. Nothing here reads a file, and nothing here imports ``memory_view``.
 """
@@ -68,11 +68,11 @@ def scope_of(record: Mapping[str, Any]) -> str:
     return "conversation" if alone else "across"
 
 
-def kept_whole(entry: Mapping[str, Any]) -> bool:
-    """Whether a story entry has no shorter form on any window: a telling across conversations that the mind
-    wrote or accepted. Its scope and its label stay the facts they are while it is a helper's undecided draft;
-    only its forms are a page's until I decide."""
-    return entry.get("scope") == "across" and entry.get("status") != "draft"
+def keeps_lead(entry: Mapping[str, Any]) -> bool:
+    """Whether a story entry goes no lower than its first sentence on any window, never to an address alone nor to a
+    count: a selected account, and a telling across conversations that the mind wrote or accepted. Its scope and its
+    label stay the facts they are while it is a helper's undecided draft; only its forms are a page's until I decide."""
+    return entry.get("kind") == "account" or entry.get("scope") == "across" and entry.get("status") != "draft"
 
 
 def facts(record: Mapping[str, Any], label: Callable[..., str], fixes: Mapping[str, List[Dict[str, Any]]],
@@ -179,8 +179,8 @@ def told_heading(told: Iterable[Mapping[str, Any]]) -> str:
 
 def counted(entries: Iterable[Mapping[str, Any]]) -> str:
     """What a count of story records standing by address counts: pages and parts, and tellings where one is among
-    them (one within a single conversation, or still a helper's draft: it steps down as a page does; mine or one I
-    accepted across conversations never does)."""
+    them (one within a single conversation, or still a helper's draft; mine or one I accepted across conversations
+    keeps its first sentence, ``keeps_lead``)."""
     return "pages, parts and tellings" if any(entry.get("kind") == "telling" for entry in entries) else "pages and parts"
 
 

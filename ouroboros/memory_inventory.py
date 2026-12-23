@@ -1100,6 +1100,7 @@ class Period(NamedTuple):
     first: int
     source: str
     bases: Tuple[str, ...] = ()
+    last: int = -1  # the stream position of its newest row; -1 unknown
 
     def note(self) -> str:
         """What a reader prints after the period: nothing for the room's own rows, else whose period it is."""
@@ -1189,9 +1190,9 @@ def _union_period(record: Mapping[str, Any], members: List[Period], *, missing: 
     span = source_time_span([span[key] for span in spans for key in ("start", "end") if span.get(key)],
                             incomplete=any(not period.span or period.span.get("incomplete") for period in members)
                             ) if spans else None
-    firsts = [period.first for period in members if period.first >= 0]
-    return Period(span, min(firsts) if firsts else -1, "mixed" if len(bases) > 1 else next(iter(bases), "rows"),
-                  tuple(sorted(bases)) if len(bases) > 1 else ())
+    first = min((period.first for period in members if period.first >= 0), default=-1)
+    return Period(span, first, "mixed" if len(bases) > 1 else next(iter(bases), "rows"), tuple(sorted(bases))
+                  if len(bases) > 1 else (), max((period.last for period in members), default=-1))
 
 
 def _own_period(record: Mapping[str, Any], units: Mapping[str, LegacyUnit]) -> Period:
@@ -1207,15 +1208,15 @@ def _own_period(record: Mapping[str, Any], units: Mapping[str, LegacyUnit]) -> P
             return Period(dict(span) if span.get("start") or span.get("end") else None, -1, "stated")
         raw = covers.get("raw_range") if isinstance(covers.get("raw_range"), Mapping) else {}
         span, pos = (raw.get("ts_span"), raw.get("pos")) if raw.get("status") == "exact" else (None, None)
-        return Period(dict(span) if isinstance(span, Mapping) and (span.get("start") or span.get("end")) else None,
-                      pos[0] if isinstance(pos, list) and pos and type(pos[0]) is int else -1, "block")
+        return _rows_period(span, pos)._replace(source="block")
     return _rows_period(covers.get("ts_span"), covers.get("stream_span"))
 
 
 def _rows_period(span: Any, stream: Any) -> Period:
     """The period of rows by the time and stream spans their record keeps."""
+    bounds = [at for at in stream if type(at) is int] if isinstance(stream, list) else []
     return Period(dict(span) if isinstance(span, Mapping) and (span.get("start") or span.get("end")) else None,
-                  stream[0] if isinstance(stream, list) and stream and type(stream[0]) is int else -1, "rows")
+                  bounds[0] if bounds else -1, "rows", last=bounds[-1] if bounds else -1)
 
 
 def _member(get: Callable[[str], Any], units: Mapping[str, LegacyUnit], member_id: str) -> Any:

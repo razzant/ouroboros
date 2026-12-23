@@ -308,7 +308,7 @@ def _resident_text(snapshot, level):
             if entry.get("told_by"):
                 told.setdefault(entry["told_by"], []).append(entry)
         accounts = [entry for entry in snapshot.story if entry.get("kind") == "account" and not entry.get("told_by")]
-        chars = sum(mv.json_chars("\n".join(mv._page_lines(entry) + mv._told_lines(entry["id"], told))) for entry in accounts)
+        chars = sum(mv.json_chars("\n".join(mv.account_run(entry, mv.story_record_form(entry, (), gone.get("F5l", ())), told))) for entry in accounts)
         sizes.append(f"my selected accounts {floor.tokens_of(chars):,} ({len(accounts)})" if accounts else "my selected accounts none")
     room = snapshot.room if spec.room_page or spec.room_lanes or spec.origin_words else None
     if room:

@@ -54,7 +54,7 @@ _SHOWN += (("F7a", "{} aggregate row ranges"), ("F5a", "{} aggregate story lists
 _SHOWN += (("F8", "{} unsealed notes by label"), ("F8a", "{} aggregate note lists"))
 # The forms a floor fact names (``view_facts``): a change to what a step's elements are or how they are listed raises
 # it, so a fact of other forms is read anew (``kept_level``). A fact without one names the forms before it, version 1.
-FORMS_VERSION = 3
+FORMS_VERSION = 4
 
 
 def program_history_head(snapshot):
@@ -752,7 +752,7 @@ PARENT_LEVEL = "the level my parent sent my story at"  # what a child's floor no
 
 def _story_places(snapshot: mv.MemoryViewSnapshot) -> Dict[Tuple[str, str], List[int]]:
     """Each story form's place in its step's order (``memory_forms.list_elements``), from what its record keeps in every
-    capture of the same chronicle: its stage, its ``floor_order`` (covered-period start, then sequence) and, for a
+    capture of the same chronicle: its stage, its ``floor_order`` (its newest row, then sequence) and, for a
     carried human quote (F7), its index on the page. A form whose record keeps no order has no place."""
     table = _elements(snapshot)
     previous, places = snapshot.__dict__.get("_story_places", (None, None))
