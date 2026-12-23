@@ -689,11 +689,12 @@ test('a saved place at a card that left the feed is exact on the row that follow
     assert.equal(restoreVisibleTimelineAnchor(saved, { exact: true }), false, 'a card paged out may come back: its read decides');
 });
 
-test('the exact return to a message read whole opens it if it is a line since, and never a row that was a line', () => {
+for (const [name, identity] of [['of saved history', { historyId: 'chat:9' }], ['only a live frame drew', { rowAddress: 'row:chat:9' }]]) test(
+    `the return to a message read whole, ${name}, opens it if it is a line since, and never a row that was a line`, () => {
     let line = false;
-    const row = { isConnected: true, dataset: { historyId: 'chat:9', ts: '1' }, bounds: { top: -300, bottom: 200, width: 600, height: 500 },
+    const row = { isConnected: true, dataset: { ...identity, ts: '1' }, bounds: { top: -300, bottom: 200, width: 600, height: 500 },
         classList: { contains: (name) => name === 'is-folded' && line }, querySelectorAll: () => [], matches: () => false,
-        closest: (selector) => (selector === '[data-history-id]' ? row : null),
+        closest: (selector) => (selector === '[data-history-id]' && identity.historyId ? row : null),
         getBoundingClientRect() { return this.bounds; }, getClientRects() { return [this.bounds]; } };
     const messages = { scrollTop: 1000, offsetHeight: 400, children: [row], getBoundingClientRect: () => ({ top: 0, bottom: 400, height: 400 }),
         contains: (node) => node === row, querySelectorAll: () => [row] };
@@ -705,11 +706,16 @@ test('the exact return to a message read whole opens it if it is a line since, a
     const folded = anchors.serializeTimelineAnchor();
     row.bounds = { top: 500, bottom: 530, width: 600, height: 30 };
     assert.equal(anchors.restoreVisibleTimelineAnchor(folded, { exact: true }), true);
-    assert.equal(anchors.restoreVisibleTimelineAnchor(whole), true);
-    assert.deepEqual(opened, [], 'a line he was at stays a line; a write in place opens nothing');
-    messages.scrollTop = 1000;
-    assert.equal(anchors.restoreVisibleTimelineAnchor(whole, { exact: true }), true);
-    assert.deepEqual([opened, messages.scrollTop], [[row], 1800], 'opened first, then put where he read it');
+    assert.equal(anchors.restoreVisibleTimelineAnchor(folded), true);
+    assert.deepEqual(opened, [], 'a line he was at stays a line');
+    // `{}`: a write in place that drew his message anew, as a line.
+    for (const way of [{ exact: true }, {}]) {
+        Object.assign(messages, { scrollTop: 1000 });
+        opened.length = 0;
+        row.bounds = { top: 500, bottom: 530, width: 600, height: 30 };
+        assert.equal(anchors.restoreVisibleTimelineAnchor(whole, way), true);
+        assert.deepEqual([opened, messages.scrollTop], [[row], 1800], 'opened first, then put where he read it');
+    }
 });
 
 test('a restore that finds its node in place writes nothing to the feed', () => {
