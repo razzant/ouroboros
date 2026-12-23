@@ -37,12 +37,12 @@ const OWN_GLYPH = controlIcon('brain', 14);
 // Work running now: the house status mark's moving dots, in the surface's own ink.
 const dots = () => statusMarkHtml('consciousness-mark', { shape: 'moving', hue: 'ink' });
 
-// The wake range is refused before anything is sent when its shortest wait is above its longest: the server would take
-// it and wake at the shortest (runtime_limits.get_bg_wakeup_max_sec).
+// The wake range is refused before anything is sent when its shortest wait is above its longest, unless that is empty (no
+// limit): the server would take it and wake at the shortest (runtime_limits.get_bg_wakeup_max_sec).
 WRITERS.wakeRange = (row, value, options) => {
     const settings = settingsSnapshot();
     const range = options.only ? row.keys.map((key, i) => options.only.includes(key) ? value[i] : settings?.[key]) : value;
-    if (Number(range?.[0]) > Number(range?.[1])) {
+    if (range?.[1] !== '' && Number(range?.[0]) > Number(range?.[1])) {
         return { state: 'refused', effect: '', withheld: '', message: 'The shortest wait is above the longest.', code: 'invalid_value' };
     }
     // The untouched value participates in validation, not persistence. Its token still protects that comparison.
@@ -72,7 +72,8 @@ export function cardWords(settings, route = null) {
     const safety = safetyLevelOf(settings.OUROBOROS_CONSCIOUSNESS_SAFETY_MODE);
     return {
         OUROBOROS_CONSCIOUSNESS_AUTONOMY: { caption: autonomyOf(settings.OUROBOROS_CONSCIOUSNESS_AUTONOMY)?.note || '' },
-        OUROBOROS_BG_WAKEUP: { caption: !min || !max ? '' : min === max ? `It wakes every ${min}.` : `It picks a moment between ${min} and ${max}.` },
+        OUROBOROS_BG_WAKEUP: { caption: !min ? '' : settings.OUROBOROS_BG_WAKEUP_MAX === '' ? `It picks a moment at least ${min} ahead.`
+            : !max ? '' : min === max ? `It wakes every ${min}.` : `It picks a moment between ${min} and ${max}.` },
         // The row names the limit as Costs does (a rolling 24 hours, never a calendar day), so its value is the sum alone.
         'consciousness-allowance': { value: !Number.isFinite(allowance) ? '' : Number.isInteger(allowance) ? `$${allowance}` : usdText(allowance) },
         'consciousness-model': { value: modelRouteWords(route) },

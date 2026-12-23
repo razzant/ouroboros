@@ -240,7 +240,7 @@ BARE_WRAPPER_CALLS = {
 
 UPGRADE_PRODUCERS = {
     "optional_bounds_notice", "command_timeout_notice", "review_enforcement_notice",
-    "processing_preference_retired_notice", "model_cap_notice", "subagent_cap_notice",
+    "processing_preference_retired_notice", "model_cap_notice", "subagent_cap_notice", "wake_max_notice",
     "fileless_coverage_notice", "legacy_memory_notice", "light_local_notice", "subscription_roles_notice",
 }
 UPGRADE_PATH = "ouroboros/upgrade_notices.py"

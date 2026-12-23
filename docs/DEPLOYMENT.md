@@ -20,7 +20,11 @@ be examined), it exits 2 naming both choices: that data with the old
 `<APP_ROOT>/data/settings.json`, or `<APP_ROOT>/data` (ARCHITECTURE §7).
 
 `OUROBOROS_SERVER_PORT` defaults to 8765; fallback skips Host Service/local-model
-ports. Source CLI, desktop CLI, Settings, extensions and launcher use the published
+ports. An `OUROBOROS_SERVER_HOST` that does not open here moves to no other port or
+address: the log says the system's answer at once, the server retries for about ten
+seconds only while the address may still come up (a boot before the network), then
+exits 2 naming where the value is written.
+Source CLI, desktop CLI, Settings, extensions and launcher use the published
 port of the roots they resolve. Desktop `run --start` accepts a running server only when
 that data root's service binding names it (`--url` names one outright); otherwise it opens
 the app, on macOS through `open -n --env` with its resolved paths, including defaults. Keep containers'

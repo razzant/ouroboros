@@ -240,3 +240,47 @@ def test_provider_unavailable_result_emits_notice_on_multi_round_salvage_and_ski
     })
     assert fields["completion_notice"]["connection_refusal"]["connection_id"] == "openrouter@or-anth"
     assert fields["completion_notice"]["connection_refusal"]["org_fixed"] is False
+
+
+def test_a_waiting_works_refusal_is_said_whole_and_names_the_card_that_says_it_too(isolated_root, monkeypatch):
+    """A key without money (owner 22.12.2026): the provider's sentence keeps the link that helps, a nameless work is not
+    «seen in Task», and the line of a refusal that a work waits on names that work, whose card says it too."""
+    enqueued: list[dict] = []
+    monkeypatch.setattr("supervisor.terminal_delivery.enqueue_terminal_delivery_outcome",
+                        lambda root, payload, event_queue=None: enqueued.append(dict(payload)))
+    monkeypatch.setattr("supervisor.schedule_notes.owner_chat_id", lambda root: 1)
+    words = ("This request requires more credits, or fewer max_tokens. You requested up to 65536 tokens, but can only afford 1204. "
+             "To increase, visit https://openrouter.ai/settings/credits and upgrade to a paid account")
+    failure = {"status_code": 402, "failure_code": "quota_exhausted", "provider_code": "api_key_billing", "connection_revision": "",
+               "provider_display": {"_last_llm_provider_message": words}}
+    for waits in (True, False):
+        assert llm_substitution.announce_api_connection_refusal(
+            isolated_root, model="google/gemini-4-hydrogen", task_id="first-work", task={"id": "first-work"}, failure=failure, waits=waits)
+        assert f"(HTTP 402: {words})." in enqueued[-1]["text"] and "First seen" not in enqueued[-1]["text"]
+        row = enqueued[-1]  # Main's own System line for every reader (Telegram, a terminal); only a page may fold it into the card
+        assert row["task_id"] == "" and "card_row" not in row["progress_meta"]
+        assert row["progress_meta"].get("about_work_task_id") == ("first-work" if waits else None)
+
+
+def test_an_address_the_bound_would_cut_short_is_left_out_whole():
+    """The words are a link on the card and in the notice: half an address opens another page."""
+    link = "https://example.org/settings/credits"
+    assert route_health.extract_provider_words(payload={"error": {"message": f"{'x' * 214} {link}"}}) == "x" * 214 + "…"
+    assert route_health.extract_provider_words(payload={"error": {"message": f"Top up at {link}"}}) == f"Top up at {link}"
+
+
+def test_a_reloaded_page_still_knows_the_work_a_refusal_is_about(tmp_path, monkeypatch):
+    """The stored line stays Main's own and names that work, so a reload folds it into the work's card as the live line did."""
+    from supervisor import message_bus
+    from tests._dialogue import confirm_first_use
+    from tests.test_history_read_cost import request
+
+    confirm_first_use(tmp_path)
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(message_bus, "load_state", lambda: {"session_id": "notice"})
+    kind = "model_capability_notice"
+    message_bus.log_chat("system", 1, 1, "OpenRouter is refusing requests.", record_type=kind, require_write=True,
+                         message_meta={"role": "system", "system_type": kind, "about_work_task_id": "held"})
+    status, page = request(tmp_path)
+    [row] = [row for row in page["messages"] if row.get("system_type") == kind]
+    assert status == 200 and (row["task_id"], row["about_work_task_id"]) == ("", "held")

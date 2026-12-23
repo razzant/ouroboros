@@ -622,7 +622,7 @@ def _dispatch_extension_tool_untagged(
 
     handler = ext_tool["handler"]
     try:
-        from ouroboros.extension_process_runner import disclose_inprocess_extension_dispatch
+        from ouroboros.extension_process_runner import answer_text, disclose_inprocess_extension_dispatch
 
         disclose_inprocess_extension_dispatch(
             ext_tool,
@@ -691,8 +691,7 @@ def _dispatch_extension_tool_untagged(
                     raise
                 value = await await_stop_bound_call(result, ctx, handoff)
                 if not receipt.done():
-                    text = str.__str__(value) if isinstance(value, str) else str(value)
-                    receipt.set_result(text)
+                    receipt.set_result(answer_text(value))
             except BaseException as exc:
                 failed(exc)
 
@@ -752,8 +751,7 @@ def _dispatch_extension_tool_untagged(
         return _keep_override(_refused_failure(ctx, handoff, _extension_result("error", "EXTENSION_ERROR",
             f"⚠️ TOOL_ERROR ({name}): extension async runner ended without a result", dispatched=True)))
 
-    result_str = result if isinstance(result, str) else str(result)
-    return _extension_completion(result_str, _ext_safety_msg, handoff=handoff, ctx=ctx)
+    return _extension_completion(answer_text(result), _ext_safety_msg, handoff=handoff, ctx=ctx)
 
 
 def dispatch_extension_tool(

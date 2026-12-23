@@ -61,6 +61,7 @@ REVIEW_ENFORCEMENT_NOTICE_KEY = "review_enforcement_notified"
 LIGHT_LOCAL_NOTICE_KEY = "light_local_box_notified"
 MODEL_CAP_NOTICE_KEY = "model_cap_notified"
 SUBAGENT_CAP_NOTICE_KEY = "subagent_cap_notified"
+WAKE_MAX_NOTICE_KEY = "wake_max_notified"
 SUBSCRIPTION_ROLES_NOTICE_KEY = "subscription_roles_notified"
 PROCESSING_PREFERENCE_RETIRED_NOTICE_KEY = "processing_preference_retired_notified"
 PROCESSING_PREFERENCE_RETIRED_HEADLESS_LOGGED_KEY = "processing_preference_retired_headless_logged"
@@ -68,7 +69,7 @@ FILELESS_COVERAGE_NOTICE_KEY = "fileless_coverage_notified"
 BORN_SETTLED_NOTICE_KEYS = (COMMAND_TIMEOUT_NOTICE_KEY, LIGHT_LOCAL_NOTICE_KEY, SUBSCRIPTION_ROLES_NOTICE_KEY,
                             FILELESS_COVERAGE_NOTICE_KEY)
 JUDGED_BY_FACTS_NOTICE_KEYS = (OPTIONAL_BOUNDS_NOTICE_KEY, REVIEW_ENFORCEMENT_NOTICE_KEY, MODEL_CAP_NOTICE_KEY,
-                               SUBAGENT_CAP_NOTICE_KEY, LEGACY_MEMORY_NOTICE_KEY,
+                               SUBAGENT_CAP_NOTICE_KEY, WAKE_MAX_NOTICE_KEY, LEGACY_MEMORY_NOTICE_KEY,
                                PROCESSING_PREFERENCE_RETIRED_NOTICE_KEY)
 _CALL_CEILING_KEY = "OUROBOROS_PER_CALL_TIMEOUT_CEILING_SEC"
 _REVIEW_ENFORCEMENT_KEY = "OUROBOROS_REVIEW_ENFORCEMENT"
@@ -446,17 +447,32 @@ def model_cap_notice(document: Optional[Mapping[str, Any]], settings: Mapping[st
             "Models → More.", said=said)
 
 
-def subagent_cap_notice(document: Optional[Mapping[str, Any]], settings: Mapping[str, Any], *, said: bool = False) -> _Words:
-    """The owner-facing sentence that a saved 6 in "At once, for one task" reads as no number (owner 21.11.2026).
+def _number_lifted(key: str, document: Optional[Mapping[str, Any]], settings: Mapping[str, Any]) -> bool:
+    """The rule of ``model_cap_notice`` for an owner's number: the document still shows the one the read seam blanks
+    (``settings_scales.unchosen_saved_document``) and the startup view reads none; a blank shows no number."""
+    from ouroboros.settings_scales import optional_bound_value, unchosen_saved_document
 
-    The rule of ``model_cap_notice``: owed while the document still shows the 6 the read seam blanks
-    (``settings_scales.unchosen_saved_document``) and the startup view reads no number; a blank shows no 6."""
-    from ouroboros.settings_scales import SUBAGENT_CAP_KEY, optional_bound_value, unchosen_saved_document
+    return (isinstance(document, Mapping) and document.get(key) not in (None, "")
+            and unchosen_saved_document(document).get(key) == "" and optional_bound_value(key, settings.get(key)) is None)
 
-    if not isinstance(document, Mapping) or document.get(SUBAGENT_CAP_KEY) in (None, ""):
+
+def wake_max_notice(document: Optional[Mapping[str, Any]], settings: Mapping[str, Any], *, said: bool = False) -> _Words:
+    """The owner-facing sentence that a saved four hours of longest wait reads as no number (owner 22.12.2026)."""
+    from ouroboros.settings_scales import WAKE_MAX_KEY
+
+    if not _number_lifted(WAKE_MAX_KEY, document, settings):
         return ""
-    if (unchosen_saved_document(document).get(SUBAGENT_CAP_KEY) != ""
-            or optional_bound_value(SUBAGENT_CAP_KEY, settings.get(SUBAGENT_CAP_KEY)) is not None):
+    return _line("wake_max_notice", "⚙️",
+            "The longest wait between wake-ups held 4 hours on this install, the number earlier versions saved by "
+            "themselves. It is lifted: Ouroboros now decides how long to sleep, and your messages and schedules reach it "
+            "as before. To set a longest wait again, enter it in Dashboard › Consciousness › Wakes every.", said=said)
+
+
+def subagent_cap_notice(document: Optional[Mapping[str, Any]], settings: Mapping[str, Any], *, said: bool = False) -> _Words:
+    """The owner-facing sentence that a saved 6 in "At once, for one task" reads as no number (owner 21.11.2026)."""
+    from ouroboros.settings_scales import SUBAGENT_CAP_KEY
+
+    if not _number_lifted(SUBAGENT_CAP_KEY, document, settings):
         return ""
     return _line("subagent_cap_notice", "⚙️",
             '"At once, for one task" held 6 on this install, the number earlier versions saved by themselves. '
@@ -596,6 +612,10 @@ def startup_upgrade_notices(settings: Mapping[str, Any]) -> None:
             text = subagent_cap_notice(_raw_settings_document(), settings or {}, said=True)
             if text:
                 owed.append((SUBAGENT_CAP_NOTICE_KEY, text, "subagent_cap_notice"))
+        if not state.get(WAKE_MAX_NOTICE_KEY):
+            text = wake_max_notice(_raw_settings_document(), settings or {}, said=True)
+            if text:
+                owed.append((WAKE_MAX_NOTICE_KEY, text, "wake_max_notice"))
         if not state.get(FILELESS_COVERAGE_NOTICE_KEY):
             text = fileless_coverage_notice(_raw_settings_document(), os.environ, said=True)
             if text:
