@@ -1023,7 +1023,7 @@ def test_gemini_stream_details_reach_serialized_continuation(isolated, monkeypat
     import httpx
 
     from ouroboros.llm import LLMClient
-    from tests._openrouter_wire import _keepalive_wire, chunk, completion, sse
+    from tests._openrouter_wire import _socket_wire, chunk, completion, sse
 
     canary = next(row for row in provider_canary_matrix() if row.canary_id == "openrouter_gemini")
     nonce = "gemini-replay"
@@ -1058,7 +1058,7 @@ def test_gemini_stream_details_reach_serialized_continuation(isolated, monkeypat
             return httpx.Response(200, content=frames, headers={"content-type": "text/event-stream"})
         return httpx.Response(200, json=final)
 
-    _keepalive_wire(monkeypatch, respond)
+    _socket_wire(monkeypatch, respond)
     message, _, _, _ = run_provider_contract_canary(
         LLMClient(api_key="fixture"), canary=canary, tools=full_registry_canary_tools(), nonce=nonce,
     )
