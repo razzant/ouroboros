@@ -877,10 +877,12 @@ def start_answer(root: pathlib.Path, task_id: str, row: dict, drafter: str) -> O
             if physical not in (None, "") and (not isinstance(history_row, dict)
                                                 or physical != owner_row_identity(history_row)["row_sha256"]):
                 return None
-    card, reply = answered_card(block, words), answered_card_reply(block, asker)
+    card, reply, told = answered_card(block, words), answered_card_reply(block, asker), row.get("reply_to")
+    if isinstance(told, dict) and told.get("address") == msg_id:  # cited by its row (``owner_citation``), it names that row
+        told = {**told, "address": reply.get("address")}
     if (not card or not asker or not quiz_id or row.get("source_task_id", asker) != asker
             or row.get("quiz_id", quiz_id) != quiz_id
-            or "reply_to" in row and not same_answered_card_reply(row["reply_to"], reply, asker)):
+            or "reply_to" in row and not same_answered_card_reply(told, reply, asker)):
         return None
     if (source := start_answer_source(card, row)) is None:
         return None

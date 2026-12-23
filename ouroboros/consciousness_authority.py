@@ -178,14 +178,15 @@ def consciousness_origin_metadata(parent_metadata: Any, *, started_root: bool = 
 
     Children keep the root's kind/cause; independent roots use ``started``. A root a consciousness
     focus starts is its own work unless ``owner_basis`` is the host-verified cite of my human's words
-    (``owner_words.cited_owner_basis``): no host flag and no argument mint owner kind. The focus
-    itself remains consciousness.
+    (``owner_words.cited_owner_basis``): no host flag and no argument mint owner kind. Such a root names the wake or
+    own work it began in (``origin_wake_task_id``), so the Off notice can list it. The focus itself remains consciousness.
     """
     from copy import deepcopy
 
     source = parent_metadata if isinstance(parent_metadata, Mapping) else {}
     kind = work_kind(source)
-    if started_root and is_consciousness_origin(source) and isinstance(owner_basis, Mapping) and owner_basis.get("basis") == "cited":
+    cited = started_root and is_consciousness_origin(source) and isinstance(owner_basis, Mapping) and owner_basis.get("basis") == "cited"
+    if cited:
         kind = WORK_KIND_OWNER
     inherited = {"work_kind": kind}
     # Work a letter began keeps its link and agent author in all it starts (``peer_letters.CARRIED``).
@@ -201,7 +202,7 @@ def consciousness_origin_metadata(parent_metadata: Any, *, started_root: bool = 
         inherited[FOCUS_TRANSPORT_KEY] = deepcopy(transport)
     if "focus" in inherited:
         inherited["focus"] = focus_evidence(focus)
-    if wake_cause(source):
+    if wake_cause(source) or cited and not inherited.get("origin_wake_task_id"):
         inherited["origin_wake_task_id"] = str(source.get("task_id") or source.get("origin_wake_task_id") or "")
     if kind == WORK_KIND_OWNER:
         return inherited
