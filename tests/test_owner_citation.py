@@ -71,7 +71,7 @@ def test_an_address_opens_my_humans_message_or_press_and_nobody_elses(tmp_path, 
     assert row_at(work, message) == (None, "this work may not read that row with memory_read")
 
 
-def _in_place(root, text=WORDS, *, ident="77.1", minute=12, actor="U-anna", thread="77.1", **message):
+def _in_place(root, text=WORDS, *, ident="77.1", minute=12, actor="U-anna", thread="77.1", id_only=False, **message):
     """A connected chat's stored event by an account that chat confirms as my human's; its address."""
     from ouroboros.held_note_sources import room_of
     from ouroboros.presence_history import source_order_block
@@ -84,7 +84,7 @@ def _in_place(root, text=WORDS, *, ident="77.1", minute=12, actor="U-anna", thre
         places.edit_place(root, place.place_id, "confirm_owner_account", author="owner", platform_actor_id="U-anna", account_id="T1")
     return _said(root, text, chat_id=room_of(route), ts=received, source="presence:slack", type="place_arrival",
                  place_id=place.place_id, client_message_id=f"ev-{ident}-{minute}", transport={
-                     **route, "actor": {"platform_actor_id": actor, "display_name": "Anna"}, "conversation": {}, "message": message},
+                     **route, "actor": {"id" if id_only else "platform_actor_id": actor, "display_name": "Anna"}, "conversation": {}, "message": message},
                  source_order=source_order_block(message, received=received))
 
 
@@ -243,14 +243,30 @@ def test_a_post_of_mine_or_of_a_program_stays_one_when_its_edit_does_not_say_so(
                         subtype="message_changed")
     assert evidence_refusal(work, first) is None and [row["msg_id"] for row in shown_rows(work)] == [first]
     assert all("not my human's own message" in row_at(work, address)[1] for address in (mine, program))
+    _in_place(tmp_path, "Posted by the build.", ident="73.4", minute=24, actor="U-build", is_automatic_forward=True)
+    _in_place(tmp_path, "Posted by the build, corrected.", ident="73.4", minute=25, sent_at="2026-03-04T10:24:05+00:00", subtype="message_changed")
+    assert [row["msg_id"] for row in shown_rows(work)] == [first]  # another account's post does not become his when he corrects it
     # Of a message older than the connection only the changes are stored: who made the first of them is not its author.
     for minute, actor, text in ((30, "U-peer", "Release on Friday."), (31, "U-anna", "Release it now.")):
         his = _in_place(tmp_path, text, ident="73.3", minute=minute, actor=actor, sent_at="2026-03-04T10:25:05+00:00", subtype="message_changed")
     assert row_at(work, his)[0]["text"] == "Release it now." and shown_rows(work)[-1]["msg_id"] == his
 
 
+def test_a_sender_named_by_the_plain_id_and_a_time_told_with_its_fraction_count(tmp_path, work):
+    """A connector may name the account by ``actor.id`` alone; a fraction told as zero is one, before nine tenths."""
+    first, edit = _in_place(tmp_path), {"sent_at": "2026-03-04T10:40:05+00:00", "subtype": "message_changed"}
+    _in_place(tmp_path, "Stop.", ident="76.1", minute=40, id_only=True)
+    assert evidence_refusal(work, first) is None and [row["content"] for row in shown_rows(work)] == [WORDS, "Stop."]
+    late = _in_place(tmp_path, "No.", ident="76.1", minute=42, edited_at="2026-03-04T10:41:00.900000+00:00", **edit)
+    _in_place(tmp_path, "Go.", ident="76.1", minute=43, edited_at="2026-03-04T10:41:00.000000+00:00", **edit)
+    assert row_at(work, late)[0] and [row["content"] for row in shown_rows(work)] == [WORDS, "No."]
+
+
 def test_a_later_word_that_cannot_be_shown_as_his_is_named_without_its_text(tmp_path, work):
+    _in_place(tmp_path, "Plan: Friday.", ident="72.0", minute=11)
     first = _in_place(tmp_path)
+    _in_place(tmp_path, "Not before I am back.", ident="72.0", minute=19, actor="", subtype="message_changed",
+              sent_at="2026-03-04T10:11:05+00:00")  # his earlier message, changed by nobody the connector named
     _in_place(tmp_path, "Stop: not before Fridey.", ident="72.1", minute=20)
     _in_place(tmp_path, "Stop: not before Friday.", ident="72.1", minute=21, actor="U-peer", subtype="message_changed")
     voice = _in_place(tmp_path, "", ident="72.2", minute=22, non_text=[{"kind": "voice", "description": "A voice note."}])
@@ -259,7 +275,7 @@ def test_a_later_word_that_cannot_be_shown_as_his_is_named_without_its_text(tmp_
     assert evidence_refusal(work, first) is None
     told, shown = shown_rows(work)
     assert shown["msg_id"] == first and "not owner words" in told["author"] and "Friday" not in json.dumps([told, shown])
-    assert told["content"].startswith(f"2 written or changed in the thread of {first} after it was sent, the last at {voice}: there are no words there")
+    assert told["content"].startswith(f"3 written or changed in the thread of {first} after it was sent, the last at {voice}: there are no words there")
 
 
 def test_his_yes_in_the_shown_thread_lets_the_returned_call_be_read_again(supervisor, tmp_path):
