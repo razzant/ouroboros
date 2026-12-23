@@ -9,7 +9,7 @@ import { createChatInstance } from '../modules/chat.js';
 import { applyPayload, createTranslator, setMissTransport } from '../modules/i18n.js';
 import { summarizeChatLiveEvent } from '../modules/log_events.js';
 import { syncReviewGateItem } from '../modules/review_gate_card.js';
-import { noteOrigin, paintOrigin, placeOriginParts, resayOrigin } from '../modules/task_origin.js';
+import { createQuietCards, noteOrigin, paintOrigin, placeOriginParts, resayOrigin } from '../modules/task_origin.js';
 import { ElementStub, installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
 import { installCardDom } from './helpers/card_dom.js';
 
@@ -498,11 +498,13 @@ test('a nested child\'s origin is its parent\'s: it shows no line and no rows of
 });
 
 
-test('isCardConvertible fails closed until the server says otherwise, and a new attempt starts without the last one\'s facts', async () => {
-    const { isCardConvertible, noteOrigin } = await import('../modules/task_origin.js');
-    const { cardMetaKeys } = await import('../modules/chat_activity.js');
+test('isCardConvertible fails closed; leavesMain names only work no conversation started, that told nobody anything and ended clean', async () => {
+    const { isCardConvertible, leavesMain, noteOrigin } = await import('../modules/task_origin.js');
+    const { syncReviewGateItem } = await import('../modules/review_gate_card.js');
+    const { syncHistoryRetentionItem } = await import('../modules/history_retention.js');
+    const { cardMetaKeys, syncCandidateRemainderItem } = await import('../modules/chat_activity.js');
     const { historicalTerminalFacts, selectCardAttempt } = await import('../modules/settled_card.js');
-    const { summarizeChatLiveEvent } = await import('../modules/log_events.js');
+    const { summarizeChatLiveEvent, taskTerminalSummary } = await import('../modules/log_events.js');
 
     const makeRec = (overrides = {}) => {
         const phase = { classes: new Set(['chat-live-phase', 'done']), contains(c) { return this.classes.has(c); } };
@@ -577,9 +579,249 @@ test('isCardConvertible fails closed until the server says otherwise, and a new 
     assert.equal(histFacts.main_message_sent, true);
     assert.equal(histFacts.schedule_report_only, true);
 
-    const retried = makeRec({ cardAttempt: 0, mainMessageSent: true, materialCauseHeld: true, historicalTerminal: { quiet_effective: true } });
+    // Ouroboros's own wake, a turn a place called and a schedule's run that ended clean without telling anyone anything
+    // keep no card in Main, a legacy row that states the silence only in its ending included.
+    const quiet = { quietEffective: true };
+    for (const gone of [
+        makeRec({ ...quiet, placeOrigin: { placeId: 'tg:1' } }),
+        makeRec({ ...quiet, initiator: 'consciousness' }),
+        makeRec({ ...quiet, scheduleName: 'Morning check' }),
+        makeRec({ ...quiet, scheduleReportOnly: true }),
+        makeRec({ initiator: 'consciousness', historicalTerminal: { quiet_effective: true } }),
+    ]) assert.equal(leavesMain(gone), true);
+    // One of them that spoke stays, and so does silent work that names none of these starts (a program's letter), work
+    // still running, any helper's card, a portal and an earlier attempt's shell.
+    for (const kept of [
+        makeRec({ quietEffective: false, placeOrigin: { placeId: 'tg:1' } }),
+        makeRec({ quietEffective: false, initiator: 'consciousness', mainMessageSent: true }),
+        makeRec({ scheduleName: 'Morning check' }),
+        makeRec({ ...quiet }),
+        makeRec({ ...quiet, convertibleToProject: false }),
+        makeRec({ historicalTerminal: { quiet_effective: true } }),
+        makeRec({ ...quiet, initiator: 'consciousness', finished: false, root: { dataset: { finished: '0' }, querySelector: () => null } }),
+        makeRec({ ...quiet, initiator: 'consciousness', isSubagent: true }),
+        makeRec({ ...quiet, initiator: 'consciousness', root: { dataset: { finished: '1', portal: '1' }, querySelector: () => null } }),
+        makeRec({ ...quiet, initiator: 'consciousness', root: { hidden: true, dataset: { finished: '1' }, querySelector: () => null } }),
+        null,
+    ]) assert.equal(leavesMain(kept), false);
+
+    // A detail-only warning (receipt_absent, verification_red_unreconciled, children_undecided) and
+    // previous_revision_accepted keep the line of an ordinary card, yet are no material cause: they hold no silent one.
+    for (const warning of ['receipt_absent', 'verification_red_unreconciled', 'children_undecided']) {
+        const sum = taskTerminalSummary({
+            task_id: 'presence-detail', status: 'completed', outcome_phase: 'done', outcome_final: true,
+            outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok' }, objective: { status: 'solved', warnings: [warning] } },
+        });
+        assert.ok(sum.activityPreview, `ordinary collapsed cause preserved for ${warning}`);
+        assert.equal(sum.materialCause, false, `detail-only ${warning} holds no card`);
+        const bg = makeRec({ ...quiet, placeOrigin: { placeId: 'tg:1' }, causeHeld: true });
+        assert.equal(leavesMain(bg), false, 'a held cause of unknown weight keeps the card');
+        noteOrigin(bg, sum);
+        assert.equal(leavesMain(bg), true, `${warning} on a green Done`);
+    }
+    const prevRevSum = taskTerminalSummary({
+        task_id: 'presence-prev-rev', status: 'completed', outcome_phase: 'done', outcome_final: true,
+        outcome_axes: {
+            lifecycle: { status: 'completed' }, execution: { status: 'ok' }, objective: { status: 'solved' },
+            review: { acceptance_decision: { status: 'accepted', reason: 'previous_revision_accepted' } },
+        },
+    });
+    assert.equal(prevRevSum.materialCause, false);
+
+    // Real material caveats (open_obligations, artifacts_unavailable, partial_result, plan_review_awaiting) keep it.
+    for (const evt of [
+        { outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok' }, objective: { status: 'solved' }, review: { acceptance_decision: { status: 'accepted', open_obligations: ['fix test'] } } } },
+        { outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok' }, objective: { status: 'solved' }, artifacts: { status: 'missing' } } },
+        { outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok' }, objective: { status: 'best_effort' } } },
+        { outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok', plan_review: 'awaiting' }, objective: { status: 'solved' } } },
+    ]) {
+        const sum = taskTerminalSummary({ task_id: 'presence-mat', status: 'completed', outcome_phase: 'done', outcome_final: true, ...evt });
+        assert.equal(sum.materialCause, true);
+        const held = makeRec({ ...quiet, placeOrigin: { placeId: 'tg:1' }, causeHeld: true });
+        noteOrigin(held, sum);
+        assert.equal(leavesMain(held), false);
+    }
+
+    // Attempt reset clears mainMessageSent & materialCauseHeld; explicit quietEffective=false overrides stale historicalTerminal.
+    const retried = makeRec({ cardAttempt: 0, initiator: 'consciousness', mainMessageSent: true, materialCauseHeld: true,
+        historicalTerminal: { quiet_effective: true } });
     selectCardAttempt(retried, 1);
     assert.equal(retried.mainMessageSent, false);
     assert.equal(retried.materialCauseHeld, undefined);
     assert.equal(retried.quietEffective, false);
+    assert.equal(leavesMain(retried), false, 'explicit quietEffective=false beats stale historical quiet_effective');
+
+    // The real writers of a late fact keep or bring back the card; the fact gone, it leaves again.
+    const silent = { ...quiet, placeOrigin: { placeId: 'tg:1' } };
+    const reviewWarn = makeRec(silent);
+    assert.equal(leavesMain(reviewWarn), true);
+    assert.equal(syncReviewGateItem(reviewWarn, {
+        review_overrides: { count: 1, latest: { at: '2026-12-06T10:00:00Z', reason: 'fail', text: 'Missing test' } },
+    }), true);
+    assert.equal(leavesMain(reviewWarn), false);
+
+    const storageWarn = makeRec(silent);
+    assert.equal(syncHistoryRetentionItem(storageWarn, {
+        history_retention: { status: 'problem', problem_reasons: [{ reason: 'disk full', count: 1 }] },
+    }), true);
+    assert.equal(leavesMain(storageWarn), false);
+
+    const remainderWarn = makeRec(silent);
+    assert.equal(syncCandidateRemainderItem(remainderWarn, {
+        outcome_axes: { execution: { mutation_attribution: { uncommitted_remainder: { state: 'known', count: 2, paths: ['a.py', 'b.py'] } } } },
+    }), true);
+    assert.equal(leavesMain(remainderWarn), false);
+
+    const phased = (...names) => ({ classList: { contains: (name) => names.includes(name) } });
+    const asking = (part) => ({ dataset: { finished: '1' }, querySelector: (selector) => (selector.includes(part) ? {} : null) });
+    for (const [why, fact] of Object.entries({
+        'a helper still runs': { root: asking('.subagent[data-finished="0"]') },
+        'a fallback model answered': { root: asking('.model-fallback') },
+        'its receipt is not proven': { root: { dataset: { finished: '1', receipt: 'origin_unproven' }, querySelector: () => null } },
+        'its outcome is unconfirmed': { historicalUnconfirmed: true },
+        'its result cannot be read': { historicalUnavailable: true },
+        'it ended with warnings': { phaseEl: phased('done', 'warn') },
+        'it failed': { phaseEl: phased('error') },
+        'it was stopped': { phaseEl: phased('cancelled') },
+        'the owner can stop what it left running': { cancelRunBtn: {} },
+        'the owner can resume it': { resumeRunBtn: {} },
+        'the owner can close it': { closeRunBtn: {} },
+        'the owner can turn it into a Project': { convertibleToProject: true },
+    })) assert.equal(leavesMain(makeRec({ ...silent, ...fact })), false, why);
+
+    // A legacy sparse replay with only completion_notice.review_gate (no structured review_overrides) keeps the card too.
+    const legacyOverride = makeRec({ initiator: 'consciousness', quietEffective: true });
+    assert.equal(syncReviewGateItem(legacyOverride, { completion_notice: { review_gate: 'Review: FAIL or no verdict 1× (latest: critical findings)' } }), true);
+    assert.equal(legacyOverride.reviewGateLine, 'Review: FAIL or no verdict 1× (latest: critical findings)');
+    assert.equal(leavesMain(legacyOverride), false);
+});
+
+/** Main's feed and its reading owner, just enough for the cards that leave it: a row is in the feed or not, in sight or
+ *  not, and a rest or a frame comes when the test says so. */
+function quietRoom(t, { isMain = true } = {}) {
+    const doc = { activeElement: null, getSelection: () => doc.selection || null }, rows = new Set(), rests = new Set(), frames = [], kept = [];
+    const prior = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = (run) => frames.push(run);
+    t.after(() => { globalThis.requestAnimationFrame = prior; });
+    const feed = { attributes: new Set(), hasAttribute: (name) => feed.attributes.has(name),
+        setAttribute: (name) => feed.attributes.add(name), focus: () => { doc.activeElement = feed; } };
+    const place = (record) => {
+        cards.settle(record);
+        if (cards.stands(record)) rows.add(record.root); else rows.delete(record.root);
+    };
+    const reading = { whenResting: (task) => rests.add(task), unseen: (root) => !root.inSight,
+        mutate: (write, { excludeAnchorNode }) => { kept.push(excludeAnchorNode); write(); } };
+    const cards = createQuietCards({ isMain, feed, reading, place });
+    return {
+        doc, feed, kept, place, cards, stands: (record) => rows.has(record.root),
+        paint() { for (const run of frames.splice(0)) run(); },
+        rest() { for (const task of [...rests]) { rests.delete(task); if (task() === false) rests.add(task); } },
+        get waits() { return rests.size; },
+        card(facts = {}) {
+            const phase = new Set(['working']);
+            const root = { dataset: { finished: '0' }, ownerDocument: doc, inSight: true, querySelector: () => null,
+                contains: (node) => node === root || node?.inside === root,
+                get isConnected() { return rows.has(root); }, get parentNode() { return rows.has(root) ? feed : null; } };
+            const record = { groupId: 'wake', items: [], root, phaseEl: { classList: phase }, initiator: 'consciousness', ...facts };
+            phase.contains = (name) => phase.has(name);
+            return Object.assign(record, { end() {
+                Object.assign(record, { finished: true, quietEffective: true });
+                phase.clear(); phase.add('done'); root.dataset.finished = '1';
+                place(record);
+                return record;
+            } });
+        },
+    };
+}
+
+test('a silent card a reader saw end stands until it is out of sight at rest; a late fact brings it back by itself', (t) => {
+    const room = quietRoom(t), wake = room.card();
+    room.place(wake);
+    room.paint();
+    wake.end();
+    assert.equal(room.stands(wake), true, 'nothing leaves before the reader\'s eyes');
+    room.rest();
+    assert.equal(room.stands(wake), true, 'nor at a rest while any of it shows');
+    wake.root.inSight = false;
+    assert.equal(room.stands(wake), true, 'nor while the feed moves');
+    room.rest();
+    assert.equal(room.stands(wake), false);
+    assert.deepEqual(room.kept, [wake.root], 'the line read is kept, whatever row the card was');
+    assert.equal(room.waits, 0, 'nothing waits for a rest any more');
+    room.place(wake);
+    room.paint();
+    room.place(wake);
+    assert.equal(room.stands(wake), false, 'the next read of the same page leaves it out');
+    wake.historyRetentionProblem = 'disk full';
+    room.place(wake);
+    assert.equal(room.stands(wake), true, 'a warning that came later is seen');
+    room.paint();
+    room.rest();
+    assert.equal(room.stands(wake), true);
+});
+
+test('a silent card nobody has seen never stands: a page of history, or a start and an end within one frame', (t) => {
+    const room = quietRoom(t), wake = room.card();
+    room.place(wake);
+    wake.end();
+    assert.equal(room.stands(wake), false);
+    const shown = quietRoom(t, { isMain: false }), other = shown.card();
+    shown.place(other);
+    other.end();
+    shown.rest();
+    shown.cards.back();
+    assert.equal(shown.stands(other), true, 'a Project or a place keeps every card');
+});
+
+test('a menu or a selection keeps a silent card; a focus left on it or in it goes to the feed', (t) => {
+    const room = quietRoom(t), wake = room.card();
+    room.place(wake);
+    room.paint();
+    wake.end();
+    wake.root.inSight = false;
+    for (const [hold, release] of [
+        [() => { wake.root.dataset.rowMenuOpen = '1'; }, () => { delete wake.root.dataset.rowMenuOpen; }],
+        [() => { room.doc.selection = { isCollapsed: false, rangeCount: 1, anchorNode: { inside: wake.root }, focusNode: { inside: wake.root },
+            containsNode: (node) => node === wake.root, getRangeAt: () => ({ intersectsNode: (node) => node === wake.root }) }; },
+        () => { room.doc.selection = null; }],
+    ]) {
+        hold();
+        room.rest();
+        assert.equal(room.stands(wake), true);
+        release();
+    }
+    for (const focused of [wake.root, { inside: wake.root }]) {
+        room.cards.show(wake);
+        room.doc.activeElement = focused;
+        room.rest();
+        assert.equal(room.stands(wake), false);
+        assert.equal(room.doc.activeElement, room.feed, 'the keyboard goes on from there, not from a page without focus');
+    }
+});
+
+test('someone who comes to a silent card finds it, and it leaves again the same way', (t) => {
+    const room = quietRoom(t), wake = room.card();
+    wake.end();
+    assert.equal(room.stands(wake), false);
+    room.cards.show(wake);
+    assert.equal(room.stands(wake), true);
+    room.paint();
+    room.rest();
+    assert.equal(room.stands(wake), true, 'he reads it');
+    wake.root.inSight = false;
+    room.rest();
+    assert.equal(room.stands(wake), false);
+    const answered = room.card({ quietEffective: false });
+    room.cards.show(answered);
+    assert.equal(room.waits, 0, 'any other card is nobody\'s to stand up');
+});
+
+test('back in Main none of them waits, in sight or not, but the one he holds', (t) => {
+    const room = quietRoom(t), read = room.card(), held = room.card(), running = room.card();
+    for (const record of [read, held, running]) room.place(record);
+    room.paint();
+    for (const record of [read, held]) record.end();
+    held.root.dataset.rowMenuOpen = '1';
+    room.cards.back();
+    assert.deepEqual([read, held, running].map(room.stands), [false, true, true]);
 });

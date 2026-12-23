@@ -3,12 +3,14 @@
 // was, as the admitted focus recorded them and as the works that focus starts inherit them. Nothing here infers an
 // origin, and an absent fact adds no word. A root card and a Main portal say it in one meta line under their name,
 // without the place while the name already is it; a nested child's origin is its parent's. Details keep it whole.
+// The same facts decide two things of a card in Main: whether it offers a Project, and whether it stays once it ended.
 import { tr } from './i18n.js';
 import { escapeHtmlText as escapeHtml } from './utils.js';
 import { META_PART_SEPARATOR } from './harness_presentation.js';
 import { placeLabelOnce } from './chat_media.js';
 import { writeTextInPlace } from './selection_lifecycle.js';
 import { capitalized, heardFactWord, listWords, sameWords, wakeFactWord } from './consciousness_words.js';
+import { historyNodeIsHeld } from './chat_history_replay.js';
 
 /** @typedef {import('./place_contract_types.js').PlaceOrigin} PlaceOrigin */
 
@@ -153,13 +155,90 @@ export function noteOrigin(record, detail, place = detail?.place_origin) {
     return named || initChanged || convChanged || sentChanged || repChanged || quietChanged || matChanged || placed || painted;
 }
 
+// Work no conversation started: Ouroboros's own wake, a turn a place called, a schedule's run.
+const startedAlone = (record) => Boolean(record.placeOrigin || record.initiator === 'consciousness'
+    || record.scheduleName || record.scheduleReportOnly);
+const endedSilent = (record) => (typeof record.quietEffective === 'boolean'
+    ? record.quietEffective : record.historicalTerminal?.quiet_effective === true);
+
 /** Single UI consumer of the server's ``convertible_to_project`` truth (pure predicate with pre-census fallback). */
 export function isCardConvertible(record, work = null) {
     if (!record || record.isSubagent) return false;
     if (typeof work?.convertible_to_project === 'boolean') return work.convertible_to_project;
     if (typeof record.convertibleToProject === 'boolean') return record.convertibleToProject;
-    const quiet = typeof record.quietEffective === 'boolean'
-        ? record.quietEffective : record.historicalTerminal?.quiet_effective === true;
-    return !record.placeOrigin && record.initiator !== 'consciousness'
-        && !record.scheduleReportOnly && !record.scheduleName && !quiet;
+    return !startedAlone(record) && !endedSilent(record);
+}
+
+const UNCLEAN_SELECTOR = '.model-fallback, .chat-live-card.subagent[data-finished="0"]';
+
+/** Whether Main keeps no card of this root work: no conversation started it, it told nobody anything and it ended clean.
+ *  A pure reading of the record as it stands: a late warning, a hold or an open review makes it false again. */
+export function leavesMain(record) {
+    const root = record?.root;  // hidden: the shell of an attempt folded into its work's card (task_episodes.js)
+    if (!root || root.hidden || record.isSubagent || !startedAlone(record) || !endedSilent(record)) return false;
+    const phase = record.phaseEl?.classList;
+    const remainderKey = `candidate-remainder|${record.groupId}`;
+    const hasRemainder = Array.isArray(record.items) && record.items.some((item) => item?.dedupeKey === remainderKey);
+    const blockedByCause = typeof record.materialCauseHeld === 'boolean' ? record.materialCauseHeld : Boolean(record.causeHeld);
+    return Boolean(root.dataset.portal !== '1' && record.finished && root.dataset.finished === '1'
+        && phase?.contains('done') && !phase.contains('warn') && !phase.contains('error') && !phase.contains('cancelled')
+        && !blockedByCause && !record.cancelRunBtn && !record.resumeRunBtn && !record.closeRunBtn
+        && !isCardConvertible(record)
+        && !record.reviewGateTotal && !record.reviewGateLine
+        && !record.historyRetentionProblem && !hasRemainder
+        && !record.historicalUnavailable && !record.historicalUnconfirmed && !root.dataset.receipt
+        && !root.querySelector?.(UNCLEAN_SELECTOR));
+}
+
+/**
+ * The cards of `leavesMain` that still stand in Main's feed, each for its reader. One he has on the screen as it ends, or
+ * came to by a door, a quote or a link, stands until it is out of sight and the feed rests, as a settled question's copy
+ * does (chat_reading_position.js `whenResting`, `unseen`); one no frame has painted yet (a page of history) never comes.
+ * `place(record)` is the room's one placement of a card, which asks `settle`, then `stands`; `reading` owns the viewport.
+ */
+export function createQuietCards({ isMain, feed, reading, place }) {
+    const standing = new Set(), unpainted = new Set();
+    function noteUnpainted(record) {
+        if (!unpainted.size) requestAnimationFrame(() => unpainted.clear());
+        unpainted.add(record);
+    }
+    const leave = () => {
+        for (const record of [...standing]) if (reading.unseen(record.root)) go(record);
+        return !standing.size;
+    };
+    function stay(record) {
+        standing.add(record);
+        reading.whenResting(leave);
+    }
+    function go(record) {
+        const { root } = record;
+        if (!root.isConnected) return void standing.delete(record);
+        // A focus left on the card (a jump's own) or in it holds nothing out of sight: the feed takes the keyboard on.
+        if (root.contains(root.ownerDocument.activeElement)) {
+            if (!feed.hasAttribute('tabindex')) feed.setAttribute('tabindex', '-1');
+            feed.focus({ preventScroll: true });
+        }
+        if (historyNodeIsHeld(root)) return;
+        standing.delete(record);
+        noteUnpainted(record);
+        reading.mutate(() => { place(record); return true; }, { excludeAnchorNode: root });
+    }
+    return {
+        stands: (record) => !isMain || !leavesMain(record) || standing.has(record),
+        settle(record) {
+            if (!isMain || record.isSubagent) return;
+            const drawn = record.root.parentNode === feed;
+            if (!drawn) noteUnpainted(record);
+            if (!leavesMain(record)) standing.delete(record);
+            else if (drawn && !unpainted.has(record)) stay(record);
+        },
+        /** Someone came to this card: it stands at its place again. */
+        show(record) {
+            if (!isMain || !leavesMain(record)) return;
+            stay(record);
+            place(record);
+        },
+        /** The reader is back in Main: none of them waits for him there. */
+        back() { for (const record of [...standing]) go(record); },
+    };
 }

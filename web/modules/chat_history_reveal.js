@@ -160,10 +160,11 @@ export function protectedHistoryRows(feed, records, stamps = historyStamps(feed)
  *   expandLine?: (record: Object, key: string) => void | Promise<void>, // the same owner as a reader's opening
  *   readReview?: (id: string, missing: boolean) => ?Promise<unknown>, // join the owner read, requesting one only if needed
  *   reviewReady?: (id: string) => boolean,
+ *   show?: (record: Object) => void, // a card Main keeps no more stands again (task_origin.js createQuietCards)
  * }} owners
  */
 export function createHistoryReveal({ pager, reading, feed, records, present, expand = () => {}, hydrate = () => {},
-    expandLine = () => {}, readReview = () => null, reviewReady = () => true, pin = () => {}, surface = (node) => node }) {
+    expandLine = () => {}, readReview = () => null, reviewReady = () => true, pin = () => {}, surface = (node) => node, show = () => {} }) {
     // One history read for a navigation (the pager lets a window read in flight finish first): null once
     // the reader has moved on.
     async function read(isCurrent, load, claim = true) {
@@ -185,6 +186,14 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
         const card = record?.root?.hidden ? episodeCard(record.root) : record?.root;
         return card?.dataset?.portal !== '1' && !elsewhere(card);
     };
+    // The cards around a record, its own first. Someone comes to it: the outermost stands in the feed.
+    function stand(record) {
+        const chain = [];
+        for (let owner = record; owner && !chain.includes(owner); owner = records.get(owner.parentGroupId)) chain.push(owner);
+        const top = chain.at(-1), card = top?.root?.hidden ? records.get(top.root.dataset.episodeOf) : top;
+        if (card) show(card);
+        return chain;
+    }
 
     // A team's map shows the member that holds a target itself (task_map.js surface): a card holding it only through that
     // map, an ancestor on its way up or the map's root, stays as its reader left it.
@@ -202,7 +211,7 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
     // After a history read: the card, else its own row, else the row the read named. Only task references may
     // substitute a visible work card for a hidden episode; an exact row reference still has to show its own row.
     function landing(taskId, anchor) {
-        const root = records.get(taskId)?.root;
+        const root = stand(records.get(taskId))[0]?.root;
         const card = root?.hidden ? episodeCard(root) : root;
         if (card?.isConnected) return reveal(card);
         const own = [...feed.querySelectorAll('[data-task-id]')]
@@ -249,7 +258,7 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
 
     // A task quote lands on that card; an exact row must instead land on the line itself.
     function exact(address, id = '') {
-        if (address.startsWith('task:')) return reveal(cardOf(address));
+        if (address.startsWith('task:')) { stand(records.get(address.slice(5))); return reveal(cardOf(address)); }
         // A row is drawn under its address's first 12 hex. A longer digest names it only through the host's read, which
         // matches all of it (chat_chain.resolve_row) and brings back that row's id (`id`, from its caller's anchor):
         // before that read nothing here answers to it.
@@ -274,8 +283,7 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
             const record = [...records.values()].find(record => shownHere(record) && record.items?.some(names));
             // Before anything opens: a line held by a card this room does not show as its own, at any depth, lands
             // nowhere here; the read decides.
-            const chain = [];
-            for (let owner = record; owner && !chain.includes(owner); owner = records.get(owner.parentGroupId)) chain.push(owner);
+            const chain = stand(record);
             if (!chain.every((owner) => shownHere(owner))) return null;
             const holder = memberOf(record?.root);
             for (const owner of chain) {
@@ -296,7 +304,7 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
         // so nothing opens, hydrates or is picked on a map before the reveal itself lands. A task's card as exact() picks
         // it, else its drawn row; by the rule every landing here keeps (`elsewhere`), and none kept hidden.
         draws(address) {
-            const lands = (node) => node?.isConnected && !elsewhere(node) && !node.closest?.('[hidden]');
+            const lands = (node) => node && !elsewhere(node) && !node.closest?.('[hidden]');
             return Boolean(address.startsWith('task:') ? lands(cardOf(address))
                 : [...feed.querySelectorAll('[data-row-address]')].some((node) => node.dataset.rowAddress === address && lands(node)));
         },
@@ -374,7 +382,7 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
         async prepareReturn({ anchor, review, notes, full }, current) {
             const wanted = () => current() && present();
             if (!wanted()) return null;
-            const owner = anchorTaskId(anchor), record = records.get(owner);
+            const owner = anchorTaskId(anchor), record = stand(records.get(owner))[0];
             const body = (anchor.lineKey ? record?.timelineEl : anchor.reviewKey ? record?.reviewsHostEl : null) || record?.root;
             if (!body?.isConnected || body.closest?.('[data-origin-projected="1"]') || !historyNodeInRoom(body)) {
                 return !anchor.lineKey && !anchor.reviewKey;

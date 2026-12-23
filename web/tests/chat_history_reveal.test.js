@@ -592,6 +592,43 @@ test('an earlier attempt and its helper land without a read: the look moves noth
     } finally { env.restore(); }
 });
 
+// Main keeps no card of silent work (task_origin.js createQuietCards), only its record: whoever comes to the card, to a
+// line or a helper in it, to its earlier attempt or back to where he read it finds it standing; a look asks for nothing.
+test('a card out of the feed stands again for every landing in it, asked of the outermost one, and for no look', async () => {
+    const env = installDomDouble();
+    try {
+        const feed = env.el('div');
+        env.doc.body.append(feed);
+        const line = 'row:7@then#bbbbbbbbbbbb';
+        const helper = env.el('div', { className: 'chat-live-card subagent', dataset: { taskId: 'h' } });
+        const wake = env.el('div', { className: 'chat-live-card', dataset: { taskId: 'w', rowAddress: 'task:w' } }, helper);
+        const before = env.el('div', { className: 'chat-live-card', dataset: { taskId: 'e', rowAddress: 'task:e', episodeOf: 'w' } });
+        before.hidden = true;
+        const records = new Map([[wake, ''], [helper, 'w'], [before, '']].map(([root, parentGroupId]) => [root.dataset.taskId,
+            { groupId: root.dataset.taskId, root, parentGroupId, isSubagent: root === helper, items: [] }]));
+        records.get('h').items = [{ replyAddress: line }];
+        const asked = [];
+        const reveal = createHistoryReveal({ feed, records, present: () => true, reading: { claim: () => () => true },
+            pager: { around: async () => ({ status: 'applied', anchor: {} }) },
+            expand: (record) => { if (record.groupId === 'h') helper.dataset.rowAddress = line; },
+            show: (record) => { asked.push(record.groupId); feed.append(record.root); } });
+        const lands = async (landing, target) => {
+            wake.remove();
+            assert.equal(await landing(), target);
+            assert.deepEqual(asked.splice(0).filter((id) => id !== 'w'), [], 'the outermost card alone');
+            assert.equal(wake.isConnected, true);
+        };
+        assert.equal(reveal.draws('task:w'), true, 'its landing needs no read');
+        assert.deepEqual([asked, wake.isConnected], [[], false]);
+        await lands(() => reveal.exact('task:w'), wake);
+        await lands(() => reveal.exact('task:h'), helper);
+        await lands(() => reveal.exact('task:e'), wake);
+        await lands(() => reveal.exact(line), helper);
+        await lands(async () => (await reveal.task('w', () => true)).target, wake);
+        await lands(() => reveal.prepareReturn({ anchor: { cardChain: [{ taskId: 'w' }] } }, () => true), true);
+    } finally { env.restore(); }
+});
+
 // The same work once its current attempt moved to a Project: Main draws it as a portal (work_portal.js), the earlier
 // attempt folded into it, and that attempt's team and lines live in the room. Only the portal's quote and the earlier
 // attempt's own land on the portal; for anything it holds the read decides, before anything opens, reads or is picked,
