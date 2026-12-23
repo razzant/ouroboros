@@ -1524,8 +1524,8 @@ def _published_ledger_summary(task_id: str, rows: List[Dict[str, Any]],
 
 
 def _copy_stable_memory(parent: pathlib.Path, child: pathlib.Path, *, project_id: str = "") -> None:
-    parent_memory = parent / "memory"
-    child_memory = child / "memory"
+    from ouroboros.artifact_storage import clone_or_copy2  # tens of MB for each helper, shared where the disk can
+    parent_memory, child_memory = parent / "memory", child / "memory"
     project = bool(str(project_id or "").strip())
     # A project child inherits none of the global knowledge topics or index.
     paths = ["identity.md", "WORLD.md", "registry.md"]
@@ -1534,11 +1534,11 @@ def _copy_stable_memory(parent: pathlib.Path, child: pathlib.Path, *, project_id
         if src.is_file():
             dst = child_memory / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
+            clone_or_copy2(src, dst)
     src_knowledge = parent_memory / "knowledge"
     dst_knowledge = child_memory / "knowledge"
     if not project and src_knowledge.is_dir():
-        shutil.copytree(src_knowledge, dst_knowledge, dirs_exist_ok=True)
+        shutil.copytree(src_knowledge, dst_knowledge, dirs_exist_ok=True, copy_function=clone_or_copy2)
 
 
 def _artifact_state(row):
