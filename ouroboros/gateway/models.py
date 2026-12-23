@@ -1064,9 +1064,9 @@ async def api_openai_compatible_models(request: Request) -> JSONResponse:
             models = await _fetch_openai_compatible_model_catalog(
                 client, "openai-compatible", "OpenAI-compatible", api_key, base_url, **({"target": target} if target else {})
             )
-        listed = {parse_model_route(m["value"]).model: m.get("context_window") for m in models if m.get("value")}
-        windows = {name: window for name, window in listed.items() if window}
-        return JSONResponse({"models": list(listed), **({"windows": windows} if windows else {})})
+        named = [(parse_model_route(m["value"]).model, m.get("context_window")) for m in models if m.get("value")]
+        windows = {name: window for name, window in reversed(named) if window}  # of a name listed twice, the first (``server_window``)
+        return JSONResponse({"models": [name for name, _ in named], **({"windows": windows} if windows else {})})
     except httpx.HTTPStatusError as e:
         return JSONResponse({"error": f"HTTP {e.response.status_code}"}, status_code=502)
     except Exception as e:

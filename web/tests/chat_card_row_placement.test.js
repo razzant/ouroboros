@@ -100,6 +100,25 @@ test('a placement-stamped row whose task has no card keeps its standalone System
     } finally { instance?.destroy(); restoreDom(prior); }
 });
 
+// A key without money (owner 22.12.2026) comes as one card: the notice is Main's own System line, about a work it does not
+// belong to, and only the room that shows that work's card keeps it there.
+test('a refusal a work waits on is a line of that work\'s card where the card is, and an ordinary System row anywhere else', () => {
+    const { prior, instance, handlers, working, messages } = openCardChat();
+    try {
+        working('t1');
+        const notice = (about, id) => ({ chat_id: 2, role: 'system', system_type: 'model_capability_notice', task_id: '', about_work_task_id: about,
+            delivery_id: id, row_address: `chat:${id}`, content: 'OpenRouter is refusing requests (HTTP 402).', ts: '2026-12-22T00:05:00Z' });
+        const card = walkCard(messages(), 't1'), lines = timelineLines(card).length;
+        handlers.get('chat')(notice('t1', 'api-connection:a'));
+        assert.deepEqual([systemBubbles(messages()).length, timelineLines(card).length], [0, lines + 1]);
+        handlers.get('chat')(notice('t9', 'api-connection:b'));
+        assert.equal(systemBubbles(messages()).length, 1, 'the work is not in this room: the line stands');
+        assert.equal(walkCard(messages(), 't9'), null, 'and it minted no card');
+        handlers.get('chat')({ ...notice('', 'api-connection:c'), about_work_task_id: undefined });
+        assert.equal(systemBubbles(messages()).length, 2, 'nothing waits on it: the line is all there is to read');
+    } finally { instance?.destroy(); restoreDom(prior); }
+});
+
 test('the first placed System warning stays one row through history before its save receipt', async () => {
     const warning = { chat_id: 2, task_id: 't1', role: 'system', is_progress: true, narration: false,
         system_type: 'host_progress', card_row: 'timeline', card_row_id: 't1:model_substitution:requested',

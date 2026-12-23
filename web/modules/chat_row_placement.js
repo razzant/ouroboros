@@ -16,6 +16,10 @@ const taskKey = value => String(value || '').trim();
 const CARD_ROW_PHASES = new Map([['timeline', 'warn'], ['reviews', 'result']]);
 
 export function placedCardRow(msg) {
+    // A refusal a work waits on (model_wait.js) is said whole by that work's card: where this room has the card, the
+    // notice is a line of it; anywhere else it stays the ordinary System line it is.
+    const waiting = msg?.system_type === 'model_capability_notice' && taskKey(msg.about_work_task_id);
+    if (waiting) return { placement: 'timeline', phase: CARD_ROW_PHASES.get('timeline'), taskId: waiting, opensCard: false };
     const taskId = taskKey(msg?.task_id);
     if (!taskId) return null;
     const system = msg.role === 'system' && msg.narration !== true && !msg.lifecycle && !msg.lifecycle_virtual

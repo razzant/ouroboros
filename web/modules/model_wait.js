@@ -429,7 +429,8 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
         if (ref.words) {
             const words = getDoc().createElement('div');
             words.className = 'model-wait-meta settings-key-refusal';
-            words.textContent = String(ref.words);
+            words.toggleAttribute('data-i18n-skip', true);
+            words.innerHTML = linkify(String(ref.words));  // the provider's sentence, as the wait's card says it
             row.append(words);
         }
         if (ref.org_fixed === true) {
@@ -796,7 +797,7 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
                     onChange: () => onDomWrite(() => paint(taskId)) });
                 view.editor.load(pickerDocument(settings, view.row),
                 { providerProfiles:settings?._meta?.setup_contract?.providerProfiles || {}, modelSlots: [
-                    { slot: 'main', settingKey: 'model', inputId: `${id}-model`, settingsToggleId: `${id}-local`, label: modelWaitRoleLabel(view.row.role) },
+                    { slot: 'main', role: view.row.role, settingKey: 'model', inputId: `${id}-model`, settingsToggleId: `${id}-local`, label: modelWaitRoleLabel(view.row.role) },
                 ] });
                 view.editor.mount();
                 panel.querySelector('[data-model-role-model]')?.focus();

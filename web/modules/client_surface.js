@@ -15,7 +15,8 @@ export function clientSurfaceField() {
 /** What the press of Start tells of its page: a message's own snapshot, and the language to greet in, which no message
  *  has carried yet: the one chosen on that page, else the page's, else the device's. */
 export function startSurface(chosen = '') {
-    const language = String(chosen || currentLanguage() || globalThis.navigator?.language || '').trim();
+    const language = [chosen, currentLanguage(), globalThis.navigator?.language].map((value) => String(value || '').trim())
+        .find((value) => /^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*$/.test(value));  // a language still in words is named after Start
     return { ...clientSurfaceSnapshot(), ...(language ? { language } : {}) };
 }
 

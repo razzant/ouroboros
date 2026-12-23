@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import pathlib
+import re
 import threading
 import uuid
 from typing import Any, Dict, List, Mapping, Optional
@@ -330,7 +331,9 @@ def extract_provider_words(
     folded = " ".join(text.split()).strip()
     if not folded:
         return ""
-    return folded if len(folded) <= limit else folded[: max(1, limit - 1)].rstrip() + "…"
+    if len(folded) <= limit:
+        return folded
+    return re.sub(r"\S+://\S*$", "", folded[: max(1, limit - 1)]).rstrip() + "…"  # an address cut short leads elsewhere
 
 
 def extract_openrouter_attempts(

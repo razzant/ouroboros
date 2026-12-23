@@ -152,7 +152,8 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     # X3: a repair receipt whose managed task id the router mints only at promotion (typed truth, no invented id).
     task_id_pending: NotRequired[bool]
     # The confirmed work this final answer replies about (finish_task about_work): a direct turn's
-    # terminal frame addresses exactly the task this owner turn started or told, never a fresher id.
+    # terminal frame addresses exactly the task this owner turn started or told, never a fresher id. On a
+    # model_capability_notice: the work that waits on that refusal, whose card says it too.
     about_work_task_id: NotRequired[str]
     # "finalizing": early answer during synthesis, NOT terminal; task_done settles the card/turn.
     task_phase: NotRequired[str]

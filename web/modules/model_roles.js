@@ -564,12 +564,14 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const previewAccount = row.windowPreview?.window_route?.options?.account_fingerprint;
             const catalogWindow = accountRead === undefined || (previewAccount && previewAccount === listed?.account_fingerprint)
                 ? listed?.max_context_window || listed?.context_window : 0;
-            const size = !hold && (local || (routed && !(subscription && unlisted))) ? windowWords(row.windowPreview?.window?.tokens
+            const sizable = local || (routed && !(subscription && unlisted));
+            const size = !hold && sizable ? windowWords(row.windowPreview?.window?.tokens
                 || catalogWindow) : '';
             // Before Start, not after: a window stated for Main under what it needs. An unsaved server or file holds the
             // host's own reading; what its list or its Context Length says of this very model still stands.
-            const known = Number((!hold && row.windowPreview?.window?.tokens) || catalogWindow) || 0;
-            const small = row.slot.slot === 'main' && known > 0 && known < MAIN_WINDOW.works ? fmt('Its window is {window}. Ouroboros needs about {starts} to start and {works} to work.',
+            // An accepted size (`accepted`) proves the listing too low and names no limit: nothing to warn of.
+            const measured = hold ? null : row.windowPreview?.window, known = Number(measured?.tokens || catalogWindow) || 0;
+            const small = (row.slot.role || row.slot.slot) === 'main' && sizable && measured?.source !== 'accepted' && known > 0 && known < MAIN_WINDOW.works ? fmt('Its window is {window}. Ouroboros needs about {starts} to start and {works} to work.',
                 { window: windowWords(known), starts: windowWords(MAIN_WINDOW.starts), works: windowWords(MAIN_WINDOW.works) }) : '';
             const sized = size && !small && fmt('{window} window', { window: size });
             const sameLaneInherit = !row.model && row.source === 'inherit' && !roleBreaksFollow(row, mainRow(), localSlot);
@@ -590,7 +592,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const modelFacts = !sized ? plain : routed && !subscription ? `${price || translateString(PRICE_UNKNOWN)} · ${sized}`
                 : `${translateString(plain)}${local && inheritFacts.length ? ' · ' : ' '}${sized}.`;
             if (small) Object.assign(status.dataset, { tone: 'warn' }), status.classList.add('ui-status');
-            status.textContent = [translateString(sourceIssue.trim()), small ? modelFacts.replace(/[.]?$/, '.') : modelFacts, small].filter(Boolean).join(' ').trim();
+            status.textContent = [translateString(sourceIssue.trim()), small ? translateString(modelFacts).replace(/[.]?$/, '.') : modelFacts, small].filter(Boolean).join(' ').trim();
             // A price or a window is composed through the translation seam: the overlay leaves such a line alone.
             if (price || sized || small || inheritFacts.length) status.dataset.i18nFmt = 'model price'; else delete status.dataset.i18nFmt;
             const errors = validationAttempted ? rowErrors(row) : [];

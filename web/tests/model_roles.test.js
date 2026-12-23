@@ -1723,7 +1723,8 @@ test('Main with a stated window under what Ouroboros needs says so in the warnin
             { only: false, slots: [slot], responseHold: () => 'This connection is not saved yet.', answer: () => row(window) });
         const status = page.host.querySelector('[data-model-role-status]');
         assert.equal(status.dataset.tone, warned ? 'warn' : undefined, `${slot} ${window}`);
-        assert.equal(page.status().includes(`Its window is ${warned || 'x'}. Ouroboros needs about 45K to start and 80K to work.`), Boolean(warned), page.status());
+        if (warned) assert.ok(page.status().endsWith(`Its window is ${warned}. Ouroboros needs about 45K to start and 80K to work.`), page.status());
+        else assert.ok(!page.status().includes('Ouroboros needs'), page.status());
         page.close();
     }
 });

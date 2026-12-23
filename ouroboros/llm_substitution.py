@@ -837,20 +837,21 @@ class CapabilityRetry:
 
 def _enqueue_owner_route_notice(*, root: Any, delivery_id: str, text: str,
                                 event_queue: Any = None, notice_fields: dict | None = None,
-                                label: str = "", card_of: str = "") -> None:
-    """Single durable-outbox producer for ``model_capability_notice`` (engine and API connection episodes). ``card_of``:
-    the work whose card already says it whole; a room that shows that card keeps the line inside it."""
+                                label: str = "", about: str = "") -> None:
+    """Single durable-outbox producer for ``model_capability_notice`` (engine and API connection episodes). ``about``:
+    the work that waits on it. Its card says the same whole, so a page that shows that card keeps the line inside it
+    (``web/modules/chat_row_placement.js``); every other reader has Main's ordinary System line."""
     from supervisor.schedule_notes import owner_chat_id
     from supervisor.terminal_delivery import enqueue_terminal_delivery_outcome
 
     body = text + (f"\nFirst seen in {label}." if label else "")
     payload = {
-        "type": "send_message", "chat_id": owner_chat_id(root), "task_id": card_of,
+        "type": "send_message", "chat_id": owner_chat_id(root), "task_id": "",
         "text": body, "role": "system",
         "system_type": "model_capability_notice", "delivery_id": delivery_id,
     }
     if notice_fields:
-        payload["progress_meta"] = {**notice_fields, **({"card_row": "timeline", "card_row_id": delivery_id} if card_of else {})}
+        payload["progress_meta"] = {**notice_fields, **({"about_work_task_id": about} if about else {})}
     enqueue_terminal_delivery_outcome(root, payload, event_queue=event_queue)
 
 
@@ -983,7 +984,7 @@ def announce_api_connection_refusal(
     try:
         _enqueue_owner_route_notice(
             root=drive_root, delivery_id=delivery_id, text=text,
-            event_queue=event_queue, notice_fields=notice_fields, label="", card_of=str(task_id) if waits else "",
+            event_queue=event_queue, notice_fields=notice_fields, label="", about=str(task_id) if waits else "",
         )
         return True
     except Exception:
