@@ -532,6 +532,8 @@ class ConversationHost:
         """Use the ordinary typed drain; checkpoint before acknowledging content."""
         from ouroboros.live_context_view import take_room_mail
         from ouroboros.loop_round_limits import _drain_incoming_messages
+        from ouroboros.routing_wait import append_sent_acts
+        from ouroboros.tools.control_events import _routing_status_root
 
         if self.incoming is None:
             return []
@@ -547,6 +549,8 @@ class ConversationHost:
                 if controls.get("finalize_now") or controls.get("owner_stop"):
                     # The joined drain owns this control even if its connection waiter is cancelled.
                     self._end_reason = ("owner_stop", "ordinary owner control ended the call")
+                if rows and append_sent_acts(_routing_status_root(self.ctx), landed := [], self.ctx):
+                    rows[:0] = landed  # what my own queued acts became: beside mail only, since a row alone asks for speech
                 rows[:] = take_room_mail(self, rows)  # behind what my held notes owe by now; one answer for both
                 if rows:
                     # Call-owned before the cancellable connection worker gets

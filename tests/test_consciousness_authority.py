@@ -336,14 +336,14 @@ def test_tell_from_a_wake_carries_context_without_owner_authority(tmp_path, monk
     from ouroboros.tools import control_relay, control_routing
 
     sent = []
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
-                        lambda ctx, event: (sent.append(event) or "confirmed", {"status": "delivered"}))
+    monkeypatch.setattr(control_routing, "send_act",
+                        lambda ctx, event, **_kw: sent.append(event) or {"status": "queued"})
     ctx = types.SimpleNamespace(
         pending_events=[], event_queue=None, current_chat_id=1, drive_root=tmp_path,
         task_id="wake-1", is_direct_chat=True, last_owner_delivery=None,
         task_metadata=dict(_wake_task("act")["metadata"]),
     )
-    assert "Message written" in control_relay._tell_task(ctx, task_id="r-1", note="please also check X")
+    assert "Queued for" in control_relay._tell_task(ctx, task_id="r-1", note="please also check X")
     assert sent[0]["issuer"] == {"kind": "task", "task_id": "wake-1", "root_task_id": "wake-1"}
     assert sent[0]["message"] == "please also check X" and sent[0]["quotes"] == []
     assert sent[0]["type"] == "steer_task"
@@ -396,7 +396,7 @@ def test_promote_from_a_wake_mints_a_consciousness_root_through_the_real_admissi
             put_nowait=lambda event: (captured.update(event), _handle_promote_chat_to_task(event, supervisor))),
     )
     out = _start_task(ctx, "audit the logs", title="Log audit", workspace="none")
-    assert out.startswith("OK: task"), out
+    assert out.startswith("Queued to start: separate task"), out
     # The event carries the origin by value and nothing the wake asked for is stripped.
     assert captured["initiator"] == "consciousness" and captured["consciousness_autonomy"] == "act"
     assert captured["usage_category"] == "consciousness_task" and captured["workspace"] == "none"

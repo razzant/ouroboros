@@ -498,11 +498,11 @@ def test_a_selected_late_quiz_comment_keeps_only_proven_mail_kind(tmp_path, monk
                                      "quiz_id": quiz, "source_task_id": asker, "reply_to": ow.answered_card_reply(card, asker)}]
 
     emitted = []
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
-                        lambda _ctx, event, **_kw: (emitted.append(event) or "test", {"status": "scheduled"}))
+    monkeypatch.setattr(control_routing, "send_act",
+                        lambda _ctx, event, **_kw: emitted.append(event) or {"status": "queued"})
     monkeypatch.setattr(control_routing, "_promotion_pool_disabled_from_snapshot", lambda _ctx: "")
     assert control_routing._start_task(teller, "Check the chart legend", title="Legend", workspace="none",
-                                       owner_source=owner_row_address(row)).startswith("OK: task")
+                                       owner_source=owner_row_address(row)).startswith("Queued to start: separate task")
     [event] = emitted
     assert event["source_ref"] == ref
     receiver = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id=event["task_id"], current_task_type="task",
@@ -564,7 +564,7 @@ def test_a_selected_late_quiz_comment_keeps_only_proven_mail_kind(tmp_path, monk
         if carrier in {"verified-answer", "rival-binding", "rival-detail", "missing-kind"}:
             ctx.current_chat_id = 1
             emitted.clear()
-            assert control_routing._start_task(ctx, "Check the printed legend", title="Print", workspace="none").startswith("OK: task")
+            assert control_routing._start_task(ctx, "Check the printed legend", title="Print", workspace="none").startswith("Queued to start: separate task")
             [inherited] = emitted
             assert inherited["source_ref"] == ref
             first = inherited["owner_corpus"][0]

@@ -375,7 +375,8 @@ def _periodic_supervisor_maintenance(
     once it closes. History-sized work is the maintenance child's (``ouroboros/maintenance.py``):
     a process's first tick, or a job scheduled since (``owed``), reserves its slot here. Last, the
     display projections the loop's event context ``ctx`` marked, and the stall rows this tick queued,
-    go to their duty (``dispatch_display_projections``)."""
+    go to their duty (``dispatch_display_projections``), after the letters refused acts still owe
+    their senders (``steering.return_letters``)."""
     if _stop_requested(stop_event):
         return
     now = time.time()
@@ -476,6 +477,12 @@ def _periodic_supervisor_maintenance(
                 _start_maintenance_thread(duty.latch, duty.name, duty.run, (stop_event, duty.latch))
             else:
                 _duty_busy(duty.latch, stalled)
+    if ctx is not None:  # a refused note or start goes back to its sender; with nothing owed this reads no store
+        try:
+            from supervisor.steering import return_letters
+            return_letters(ctx)
+        except Exception:
+            logging.getLogger(__name__).warning("Refused notes and starts were not returned this tick", exc_info=True)
     dispatch_display_projections(ctx)
 
 

@@ -1,6 +1,6 @@
 ---
 name: ui_design
-version: 2.0.12
+version: 2.0.13
 type: instruction
 os: any
 permissions: []
@@ -55,7 +55,7 @@ A surface looks designed when every choice on it is explained by what the viewer
 
 - A quick yes to a picture is a direction, not acceptance of what you build. Build from the chosen variant's code and data, then put the chosen picture and the built screen side by side at the same scene and size yourself. Fix what differs without a reason, send both with one line on what still differs and why, and go on: the merge does not wait for another yes.
 - The person's remark about one place is a rule for every place the candidate touches: check it against all of them before the next showing, and open that showing with the remarks and what became of each.
-- Record the reaction (§7) and close the loop item by item: what changed, what deliberately did not and why, what happens next.
+- Close the loop item by item: what changed, what deliberately did not and why, what happens next.
 
 ## 6. Delegating the drawing
 
@@ -64,7 +64,7 @@ A delegated session may not see this skill: give it this file's absolute path an
 ## 7. The owner's taste
 
 - Craft is general; taste is personal and changes. Before designing for a known owner, `knowledge_list(scope="global")`, then `knowledge_read(topic, scope="global")` for the topic holding their design reactions, if any.
-- After a reaction, `knowledge_write(scope="global", mode="append")` (`mode="edit"` when revising): the date, what was shown, their words verbatim, where it applies and where not, told, observed or inferred. Revise in place; a reaction to what was shown stays with it, and how they want to see and choose holds until they revise it.
+- Revise in place; a reaction to what was shown stays with it, and how they want to see and choose holds until they revise it.
 - Delegates return observations; only the mind writes memory. A taste note never becomes product law or part of this skill.
 
 ## Done means
