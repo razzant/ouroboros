@@ -450,34 +450,22 @@ def test_the_rooms_row_goes_where_the_ended_turn_answered(desk, monkeypatch, act
     assert desk.turns == [] and desk.owed() == {}
 
 
-@pytest.mark.parametrize("who", ["a_turn_a_letter_opened", "a_places_turn"])
-def test_a_quote_of_my_humans_words_is_told_under_them_and_by_no_second_row(desk, monkeypatch, who):
-    """On their phone too: the receipt answers their own message, whichever turn passed it on."""
-    from ouroboros.dialogue_provenance import PRESENCE_BINDING_RELATION_KEY
-
-    events = published(desk, monkeypatch)
+def test_a_quote_of_my_humans_words_is_told_under_them_and_by_no_second_row(desk):
     row = {"chat_id": 1, "direction": "in", "ts": "2031-05-04T10:00:00Z", "text": "Move the moths.", "source": "web",
            "client_message_id": "owner-words"}
     dialogue_store.append(desk.root, "chat", row)
-    if who == "a_places_turn":  # it may tell only work of its own place
-        ctx, _place = a_places_turn(desk)
-        related = {PRESENCE_BINDING_RELATION_KEY: {"binding_id": ctx.task_metadata["presence"]["binding_id"]}}
-    else:
-        desk.work(TELLER, metadata=AGAIN)
-        ctx, related = desk.teller(**AGAIN), {}
-    desk.work(TARGET, title="Moths", metadata={"work_kind": "owner", **related})
+    desk.work(TARGET, title="Moths")
+    desk.work(TELLER, metadata=AGAIN)
+    ctx = desk.teller(**AGAIN)
     retain_owner_message(ctx, row)
     assert _tell_task(ctx, TARGET, "", quote=[format_address(row_address(row))]).startswith("Queued")
     desk.end(TARGET)
     desk.end(TELLER)
     desk.catch_up()
     desk.tick()
-    said = "Not delivered: that task is no longer running"
-    assert [(event["client_message_id"], event["cause"]) for event in events if event.get("annotation_type") == "routing_ack"] == [
-        ("owner-words", said)]
-    assert phoned(desk, monkeypatch, events) == [f"Moths · {said}"]
-    assert not [event for event in events if event.get("role") == "system"]
-    assert desk.turns == [] and desk.owed() == {} and len(letters(desk.mail(TELLER))) == 1
+    assert [(ack["client_message_id"], ack["cause"]) for ack in desk.ctx.bridge.acks if ack.get("cause")] == [
+        ("owner-words", "Not delivered: that task is no longer running")]
+    assert desk.notices == [] and desk.turns == [] and desk.owed() == {} and len(letters(desk.mail(TELLER))) == 1
 
 
 def a_places_turn(desk, **facts):
@@ -499,11 +487,22 @@ def a_places_turn(desk, **facts):
     return desk.teller(chat=task["chat_id"], **metadata), task["chat_id"]
 
 
+def hang_up(desk):
+    """A call's ordinary end in its own words: the host's last word, never a model final."""
+    from ouroboros.realtime_setup import call_ending
+
+    words, usage = call_ending("finished", "ok", opened=True)
+    assert usage["terminal_origin"] != "model_final"
+    desk.running.pop(TELLER)
+    write_task_result(desk.root, TELLER, "completed", result=words, terminal_origin=usage["terminal_origin"],
+                      outcome_axes={"execution": {"status": usage["execution_status"]}})
+
+
 @pytest.mark.parametrize("who", ["the_turn", "its_helper", "a_call", "the_turn_before_a_restart"])
 def test_my_human_hears_once_what_a_places_ended_turn_could_not_start(desk, monkeypatch, who):
-    """A person there may have been promised it, and nobody else would know. One System row in Main, the one line on the
-    phone too, names the place, the person, the work and the cause. Their conversation gets no word: in the app their
-    message keeps its receipt. No turn opens or hears it, the letter stays mail."""
+    """A person there may have been promised it, and nobody else would know. One System row in Main names the place, the
+    person, the work and the cause, and so does the phone's one line: the start's own receipt, or that row where there was
+    none. Their conversation gets no word. No turn opens or hears it, the letter stays mail."""
     from ouroboros.dialogue_provenance import presence_binding_authority_metadata
     from ouroboros.room_membership import row_rooms
     from ouroboros.task_carrier import LANE_CONVERSATION
@@ -519,7 +518,7 @@ def test_my_human_hears_once_what_a_places_ended_turn_could_not_start(desk, monk
                           outcome_axes={"execution": {"status": "ok"}})
         ctx = desk.teller("helper", chat=place, parent_task_id=TELLER, root_task_id=TELLER, **inherited)
     assert _start_task(ctx, "Write the report.", title="Weekly report", destination="place").startswith("Queued")
-    desk.end(TELLER)
+    hang_up(desk) if who == "a_call" else desk.end(TELLER)
     desk.work("talking", metadata={"work_kind": "owner", "origin_message_ref": {"chat_id": 1, "client_message_id": "w"}})
     desk.running["talking"].update(lane=LANE_CONVERSATION)
     cause = "Not started: the working folder can't be used"
@@ -586,12 +585,13 @@ def test_my_humans_private_work_that_a_place_started_is_named_alone_and_told_onc
     ("Slack · Example person", {"display_name": "Example person"}, "Slack · Example person"),
     ("Slack", {"platform_actor_id": "U1"}, "Slack · U1"), ("", {}, "A place")])
 def test_main_names_a_place_and_its_person_once(label, person, named):
-    assert steering._place_name({"focus": {"place_id": "p", "actor": person}, "presence": {"place": {"label": label}}}) == named
+    assert steering.place_name({"presence": {"place": {"label": label}, "event": {"actor": person}}}) == named
 
 
-@pytest.mark.parametrize("case", ["a_note", "still_reading", "stopped", "after_a_panic"])
-def test_no_other_refusal_of_a_place_reaches_my_human(desk, monkeypatch, case):
-    """``still_reading``: the turn itself hears it and can tell the person."""
+@pytest.mark.parametrize("case", ["a_note", "still_reading", "stopped", "failed", "after_a_panic"])
+def test_no_other_refusal_of_a_place_makes_a_row(desk, monkeypatch, case):
+    """``still_reading``: the turn itself hears it and can tell the person. The phone hears of a refused start at once,
+    whatever became of the turn that sent it; one that a restart cut off has no receipt."""
     from ouroboros import installation_stop
     from ouroboros.task_custody import capture_unread_mail
     from supervisor import worker_promotion
@@ -604,7 +604,7 @@ def test_no_other_refusal_of_a_place_reaches_my_human(desk, monkeypatch, case):
         assert _start_task(ctx, "Write the report.", title="Weekly report", destination="place").startswith("Queued")
     monkeypatch.setattr(worker_promotion, "_promote_duplicate_reason", lambda *a, **k: "workspace_unusable")
     if case != "still_reading":
-        desk.end(TELLER, "cancelled" if case == "stopped" else "completed")
+        desk.end(TELLER, {"stopped": "cancelled", "failed": "failed"}.get(case, "completed"))
     if case == "after_a_panic":
         reconcile_promotion_intents(desk.root, protected=set())
         restarted(desk)
@@ -612,9 +612,49 @@ def test_no_other_refusal_of_a_place_reaches_my_human(desk, monkeypatch, case):
     desk.catch_up()
     desk.tick()
     desk.tick()
-    assert phoned(desk, monkeypatch, events) == []
+    said = "Slack · Example person: Weekly report · Not started: the working folder can't be used"
+    assert phoned(desk, monkeypatch, events) == ([] if case in {"a_note", "after_a_panic"} else [said])
+    assert phoned(desk, monkeypatch, events, "telegram_only") == []
     assert [entry.row["type"] for entry in dialogue_store.iter_rows(desk.root, "chat")] == ["place_arrival"]
     assert desk.turns == [] and desk.owed() == {} and capture_unread_mail(desk.root, TELLER)["rows"]
+
+
+@pytest.mark.parametrize("act", ["a_places_start", "a_note"])
+def test_a_row_waits_for_a_busy_history_and_a_restart_in_between_loses_nothing(desk, monkeypatch, act):
+    """What owes the row stays until the row is written, and nothing is shown before that."""
+    from supervisor import message_bus, worker_promotion
+
+    events = published(desk, monkeypatch)
+    if act == "a_places_start":
+        ctx, _place = a_places_turn(desk)
+        assert _start_task(ctx, "Write the report.", title="Weekly report", destination="place").startswith("Queued")
+        monkeypatch.setattr(worker_promotion, "_promote_duplicate_reason", lambda *a, **k: "workspace_unusable")
+    else:
+        desk.work(TARGET, title="Moths")
+        desk.work(TELLER, metadata=AGAIN)
+        assert _tell_task(desk.teller(**AGAIN), TARGET, "The east case is ready.").startswith("Queued")
+        desk.end(TARGET)
+    desk.end(TELLER)
+    desk.catch_up()
+
+    def busy(*_args, **_facts):
+        raise store.StoreBusy("held by another writer", reason="contention")
+
+    def shown():
+        return ([event["text"] for event in events if event.get("role") == "system"],
+                [entry.row["text"] for entry in dialogue_store.iter_rows(desk.root, "chat") if entry.row["chat_id"] == 1])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(message_bus, "log_chat", busy)
+        desk.tick()
+        desk.tick()
+    assert shown() == ([], []) and len(desk.owed()) == 1
+    if act == "a_places_start":  # a note of the last process keeps its letter alone
+        restarted(desk)
+    desk.tick()
+    desk.tick()
+    live, kept = shown()
+    assert len(live) == 1 and live == kept and desk.owed() == {} and len(letters(desk.mail(TELLER))) == 1
 
 
 @pytest.mark.parametrize("talk", ["my_human", "returned", "an_agents_note", "a_place", "a_wake", "another_room"])

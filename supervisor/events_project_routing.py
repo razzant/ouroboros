@@ -12,7 +12,8 @@ import logging
 import threading
 from typing import Any, Dict, Optional
 
-from ouroboros.dialogue_provenance import presence_metadata_binding, presence_root_carrier
+from ouroboros.dialogue_provenance import presence_root_carrier
+from ouroboros.store import StoreBusy
 from ouroboros.task_results import STATUS_FAILED, STATUS_SCHEDULED, write_task_result
 from ouroboros.utils import utc_now_iso
 
@@ -136,8 +137,6 @@ def _routing_notice_ack_fields(ctx: Any, evt: Dict[str, Any], fields: Dict[str, 
     An ACK whose id names none annotates no chat row, so it is never the carrier: it names ``system``, the System
     row its act's path writes where the host owns the notice (a host-issued act, a steer of my human's words) and
     every client shows; a tool act tied to no owner message writes none, and the model narrates its tool result.
-    A place's refused start is such an act, since its id is its provider's event (its note's names my human's words it
-    quotes, and keeps their ACK): the turn hears of it and, once that has ended, Main (``steering._refusal_line``).
     An ACK answering an owner-bot Reply whose room the host decided also names that Reply's own ``transport``.
     No field is a row field, and none proves that a transport delivered anything."""
     if not _routing_notice_carried(fields["status"], str(fields.get("cause") or ""), fields.get("options"),
@@ -145,8 +144,8 @@ def _routing_notice_ack_fields(ctx: Any, evt: Dict[str, Any], fields: Dict[str, 
         return {}
     message = _owner_message_receipt(evt.get("client_message_id"))
     unplaced = _receipt_unplaced(fields)
-    if not message or fields.get("cause") and (not evt.get("quotes") and presence_metadata_binding(evt) is not None or (
-            (unplaced or message.startswith("quiz_answer:")) and _system_row_follows(evt, fields))):
+    if not message or ((unplaced or message.startswith("quiz_answer:")) and fields.get("cause")
+                       and _system_row_follows(evt, fields)):
         # No chat bubble wears an unplaced receipt or an answered quiz's hidden answer row: where the act's own path
         # writes the System row its receipt selects, that row carries the notice, never a second standalone one.
         return {"routing_notice_carrier": "system"}
@@ -364,12 +363,11 @@ def _publish_routing_ack(ctx: Any, evt: Dict[str, Any], fields: Dict[str, Any]) 
     """Publish a live non-bubble acknowledgement after durable authority exists:
     the fields its row was written from (``_routing_receipt_fields``), never a second read.
 
-    An ACK carrying the act's owner notice also names the carrier its receipt selects:
-    itself and the owner message it answers, or the System row when it answers no chat
-    row (``_routing_notice_ack_fields``, #966). The return is that carrier once the bus
-    took the ACK without raising ("" for a quiet ACK or none sent). The ACK of work a ``program_turn``
-    starts annotates the program's message, so it reaches the app alone, as the rest of that turn.
-    """
+    An ACK carrying the act's owner notice also names the carrier its receipt selects: itself and the owner message it
+    answers, or the System row when it answers no chat row (``_routing_notice_ack_fields``, #966). A place's refused start
+    names there the person who may have been promised it. The return is that carrier once the bus took the ACK without
+    raising ("" for a quiet ACK or none sent). The ACK of work a ``program_turn`` starts annotates the program's message,
+    so it reaches the app alone, as the rest of that turn."""
     try:
         from ouroboros.chat_references import program_turn
 
@@ -377,6 +375,9 @@ def _publish_routing_ack(ctx: Any, evt: Dict[str, Any], fields: Dict[str, Any]) 
         ack = getattr(getattr(ctx, "bridge", None), "send_routing_ack", None)
         if callable(ack):
             notice = _routing_notice_ack_fields(ctx, evt, fields, notice_transport=_promotion_notice_transport(ctx, evt))
+            if fields.get("cause") and evt.get("presence"):
+                from supervisor.steering import place_name
+                fields = {**fields, "target_label": f'{place_name(evt)}: {fields.get("target_label") or "Task"}'}
             starter = str((evt.get("objective_author") or {}).get("task_id") or "")
             ack(chat_id, client_message_id=str(evt.get("client_message_id") or "").strip(), **fields, **notice,
                 **({"local_only": True} if starter and program_turn(ctx.DRIVE_ROOT, starter) else {}))
@@ -880,19 +881,16 @@ def routing_refusal_notice(action: str, status: str, reason: str, title: str) ->
     return phrase("routing_refusal", "{title} · " + cause, title=title, **values)
 
 
-def _notify_host_initiated_refusal(ctx: Any, evt: Dict[str, Any], outcome: Any, carrier: str = "") -> None:
-    """The ONE place a HOST-issued promote (skill card, Swarm, picker click)
-    tells the owner it did not start (Q2=A). No model turn narrates such a
-    refusal, so exactly one typed System row lands in the chat the OWNER wrote
-    in — never ``task["chat_id"]``, which project admission may have rewritten
-    to a new room — bound to the task that never started. A tool-issued promote is
-    told by a letter to the work that sent it (``steering.owe_start``), and here only where
-    that opens no turn (``steering._refusal_line``); preparing, scheduled and replayed outcomes send nothing.
-    The row names the carrier its act's receipt selected: ``routing_ack`` when the
-    ACK on the owner's message already carried the notice (a transport showing ACKs
-    skips this copy), otherwise ``system``. It replies to the owner's message, never
-    to the unstarted task's own origin.
-    """
+def _notify_host_initiated_refusal(ctx: Any, evt: Dict[str, Any], outcome: Any, carrier: str = "", *,
+                                   owed: bool = False) -> None:
+    """The ONE place a HOST-issued promote (skill card, Swarm, picker click) tells the owner it did not start (Q2=A). No
+    model turn narrates such a refusal, so exactly one typed System row lands in the chat the OWNER wrote in — never
+    ``task["chat_id"]``, which project admission may have rewritten to a new room — bound to the task that never started.
+    A tool-issued promote is told by a letter to the work that sent it (``steering.owe_start``), and here only where that
+    opens no turn (``steering._refusal_line``: ``owed``, so a busy history raises and that caller tries again); preparing, scheduled
+    and replayed outcomes send nothing. The row names the carrier its act's receipt selected: ``routing_ack`` when the
+    ACK on the owner's message already carried the notice (a transport showing ACKs skips this copy), otherwise
+    ``system``. It replies to the owner's message, never to the unstarted task's own origin."""
     if not evt.get("host_initiated") or not isinstance(outcome, dict) or outcome.get("replayed"):
         return
     status = str(outcome.get("status") or "")
@@ -923,9 +921,11 @@ def _notify_host_initiated_refusal(ctx: Any, evt: Dict[str, Any], outcome: Any, 
             chat, text, role="system",
             system_type="task_start_unconfirmed" if status == "unconfirmed" else "task_not_started",
             task_id=str(outcome.get("task_id") or evt.get("task_id") or ""),
-            progress_meta=progress_meta,
+            progress_meta=progress_meta, **({"require_write": True} if owed else {}),
         )
-    except Exception:
+    except Exception as exc:
+        if owed and isinstance(exc, StoreBusy):
+            raise
         log.warning("host-initiated refusal row failed for %s", evt.get("task_id"), exc_info=True)
 
 
