@@ -18,9 +18,11 @@ from ouroboros import budget_pause
 from ouroboros import task_pacing
 from ouroboros.context_timing import measured_sections, section_spans, timed
 from ouroboros.loop_transport import TransportWaitEpisode, park_transport_wait
+from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE, set_terminal_host_notice
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.tools.service_stop import service_identity_projection as _service_identity_projection
 from ouroboros.context_fit import messages_carry_native_images
+from ouroboros.transport_custody import RESTORED_UNKNOWN_ROUND_KEY, restored_loss_words, round_lost_answers
 from ouroboros.usage_accounting import BillingAuthorityUnavailable, BudgetExceeded, ControlAuthorityUnavailable
 from ouroboros.utils import json_dumps_utf8
 
@@ -121,7 +123,6 @@ def _check_budget_limits(
         accumulated_usage["execution_status"] = "cancelled" if own_stop else "failed"
         accumulated_usage["reason_code"] = "budget_exhausted"
         if own_stop:
-            from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE
             accumulated_usage["terminal_origin"] = TERMINAL_ORIGIN_HOST_NOTICE
         if ctx.round_idx <= 1 and not accumulated_usage.get("rounds"):
             accumulated_usage["host_notice_row"] = {"text": phrase, "record": finish_reason, **fields(
@@ -510,6 +511,26 @@ class _LoopExitContext:
             log.debug("Loop exception evidence could not be attached", exc_info=True)
 
 
+def lost_in_round(limit_ctx: Any) -> bool:
+    """Whether this round lost an answer that nothing has replaced: a Wrap up or a deadline buys no recap over it. A
+    saved legacy round keeps its own rails and its own fuller hint."""
+    usage = getattr(limit_ctx, "accumulated_usage", None) or {}
+    return RESTORED_UNKNOWN_ROUND_KEY not in usage and bool(round_lost_answers(usage, getattr(limit_ctx, "round_idx", None)))
+
+
+def no_call_answer(limit_ctx: _RoundLimitContext, llm_trace: Dict[str, Any], text: str, reason_code: str,
+                   **facts: Any) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
+    """An ending that asks no model again. This round's lost answers and their unknown cost go beside its answer as a
+    host notice: retained bytes and the host's own record stay exact."""
+    usage = limit_ctx.accumulated_usage
+    lost = restored_loss_words(usage, limit_ctx.round_idx) if lost_in_round(limit_ctx) else ""
+    result = _loop()._forced_fallback_result(limit_ctx, llm_trace, text, reason_code, provider_notice=lost, **facts)
+    notice = str(usage.get("terminal_host_notice") or "")
+    if lost.strip() not in f"{result[0]}\n{notice}":  # a stale answer's own notice replaced the one given here
+        set_terminal_host_notice(usage, notice, lost)
+    return result
+
+
 def _handle_budget_exceeded(
     exc: BudgetExceeded,
     ctx: _LoopExitContext,
@@ -555,11 +576,12 @@ def _handle_budget_exceeded(
     }
     from ouroboros.consciousness_hold import own_clock_spending_stop
     own_stop = own_clock_spending_stop(ctx.tools._ctx, budget_pause.RAIL_DISPATCH_REFUSED, scope)
-    with park_transport_wait(episode, limit_ctx, ctx.drive_logs, ctx.task_id):
+    if limit_ctx is not None:
+        limit_ctx.tools, limit_ctx.llm_trace = ctx.tools, ctx.llm_trace
+    with park_transport_wait(episode, limit_ctx, ctx.drive_logs, ctx.task_id, parks=not own_stop):
         if replay_safe and not own_stop:
             raise exc
         if limit_ctx is not None and not own_stop:
-            limit_ctx.tools, limit_ctx.llm_trace = ctx.tools, ctx.llm_trace
             budget_pause.request_pause(
                 limit_ctx, rail=budget_pause.RAIL_DISPATCH_REFUSED, scope=scope,
                 reason_text=str(exc), root_task_id=resource_limit["root_task_id"])
@@ -592,8 +614,6 @@ def _handle_budget_exceeded(
     # pre-teardown answer is published on stale service/output evidence. The
     # outer cleanup repeats this helper only as an idempotent safety net.
     if limit_ctx is not None:
-        limit_ctx.tools = ctx.tools
-        limit_ctx.llm_trace = ctx.llm_trace
         _loop()._finalize_forced_services(limit_ctx, ctx.llm_trace)
     else:
         _loop()._finalize_task_services(ctx)
@@ -602,20 +622,12 @@ def _handle_budget_exceeded(
         # The exception can arrive after a substantive answer entered a service
         # re-loop. Re-read the live evidence now; the round-start snapshot alone
         # cannot prove that candidate is still current.
-        limit_ctx.tools = ctx.tools
-        limit_ctx.llm_trace = ctx.llm_trace
         candidate_seen = _loop()._live_delivery_candidate(limit_ctx)
         current_candidate = _loop()._current_delivery_candidate(limit_ctx, ctx.llm_trace)
         if current_candidate is not None:
-            return _loop()._forced_fallback_result(
-                limit_ctx,
-                ctx.llm_trace,
-                current_candidate.full_text,
-                "budget_exhausted",
-                source="budget_host_fallback",
-                retained_source="budget_preserve",
-                retained_control="budget_preserve",
-            )
+            return no_call_answer(limit_ctx, ctx.llm_trace, current_candidate.full_text, "budget_exhausted",
+                                  source="budget_host_fallback", retained_source="budget_preserve",
+                                  retained_control="budget_preserve")
         if candidate_seen is not None:
             candidate_seen.degraded = True
             candidate_seen.degraded_reason = "budget_exhausted"
@@ -630,22 +642,11 @@ def _handle_budget_exceeded(
     if latched_is_current:
         ctx.accumulated_usage["_best_effort_extracted"] = True
         if limit_ctx is not None:
-            return _loop()._forced_fallback_result(
-                limit_ctx,
-                ctx.llm_trace,
-                latched,
-                "budget_exhausted",
-                source="budget_latched_fallback",
-            )
+            return no_call_answer(limit_ctx, ctx.llm_trace, latched, "budget_exhausted", source="budget_latched_fallback")
         return latched, ctx.accumulated_usage, ctx.llm_trace
     if candidate_seen is not None and limit_ctx is not None:
-        return _loop()._forced_fallback_result(
-            limit_ctx,
-            ctx.llm_trace,
-            candidate_seen.full_text,
-            "budget_exhausted",
-            source="budget_stale_candidate_preserved",
-        )
+        return no_call_answer(limit_ctx, ctx.llm_trace, candidate_seen.full_text, "budget_exhausted",
+                              source="budget_stale_candidate_preserved")
     message = (
         "🚫 Model budget exhausted before another model dispatch. Increase or reset "
         "the global/root budget, then retry or resume the request. Starting a new run "
@@ -658,16 +659,9 @@ def _handle_budget_exceeded(
         )
     )
     if limit_ctx is not None:
-        return _loop()._forced_fallback_result(
-            limit_ctx,
-            ctx.llm_trace,
-            message,
-            "budget_exhausted",
-            source="budget_host_fallback",
-            **({"host_words": True} if own_stop else {}),
-        )
+        return no_call_answer(limit_ctx, ctx.llm_trace, message, "budget_exhausted", source="budget_host_fallback",
+                              **({"host_words": True} if own_stop else {}))
     if own_stop:
-        from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE
         ctx.accumulated_usage["terminal_origin"] = TERMINAL_ORIGIN_HOST_NOTICE
     return message, ctx.accumulated_usage, ctx.llm_trace
 
@@ -694,9 +688,10 @@ def _handle_authority_unavailable(
     billing = isinstance(exc, BillingAuthorityUnavailable)
     subject = "billing authority" if billing else "dispatch-fence authority"
     code = f"billing_authority_{exc.kind}" if billing else authority_code(exc.cause)  # a Safety record's own
-    with park_transport_wait(episode, limit_ctx, ctx.drive_logs, ctx.task_id, detail=code):
+    if limit_ctx is not None:
+        limit_ctx.tools, limit_ctx.llm_trace = ctx.tools, ctx.llm_trace
+    with park_transport_wait(episode, limit_ctx, ctx.drive_logs, ctx.task_id, detail=code, parks=exc.kind == "unreadable"):
         if exc.kind == "unreadable" and limit_ctx is not None:
-            limit_ctx.tools, limit_ctx.llm_trace = ctx.tools, ctx.llm_trace
             # The failed authority may name a billing group; the saved member keeps its own root lineage.
             budget_pause.request_pause(
                 limit_ctx, rail=budget_pause.RAIL_BILLING_AUTHORITY if billing else budget_pause.RAIL_CONTROL_AUTHORITY,
@@ -714,10 +709,8 @@ def _handle_authority_unavailable(
     if limit_ctx is None:
         _loop()._finalize_task_services(ctx)
         return message, usage, ctx.llm_trace
-    limit_ctx.tools, limit_ctx.llm_trace = ctx.tools, ctx.llm_trace
     _loop()._finalize_forced_services(limit_ctx, ctx.llm_trace)
-    return _loop()._forced_fallback_result(limit_ctx, ctx.llm_trace, message, code,
-                                           source="authority_host_notice")
+    return no_call_answer(limit_ctx, ctx.llm_trace, message, code, source="authority_host_notice")
 
 
 def _cleanup_loop_resources(

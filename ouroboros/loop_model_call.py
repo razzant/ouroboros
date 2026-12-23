@@ -840,7 +840,7 @@ def _dispatch_round_model(
 ) -> Tuple[Any, float]:
     from ouroboros.model_wait import current_model_wait, deferred_owner_wait_allowed
     from ouroboros.loop_messages import _pending_owner_input_kinds, append_context_facts, seal_refused_retry
-    from ouroboros.failure_classification import continuation_send_options, declared_wait_reason
+    from ouroboros.failure_classification import continuation_send_options, declared_wait_reason, unheld_letter
     from ouroboros.loop_transport import emit_model_substitution, emit_route_notice
     from ouroboros.route_choice import primary_wait_holds
     from ouroboros.send_clock import main_clock_policy
@@ -864,7 +864,7 @@ def _dispatch_round_model(
         "task_metadata": getattr(ctx.tools._ctx, "task_metadata", {})},
         context_fit_plan=plan, overrides=waiter.overrides if waiter else None)
     restricted = bool(getattr(ctx.tools._ctx, "_late_report_ref", ""))
-    letter = take_letter_send(ctx, role=role, account=account) if restricted or carry_letter else None
+    letter = unheld_letter(ctx, role, take_letter_send(ctx, role=role, account=account)) if restricted or carry_letter else None
     defer_wait = getattr(ctx, "defer_resource_wait", None)
     round_entry = defer_wait is None
     if round_entry:

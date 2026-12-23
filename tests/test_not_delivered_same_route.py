@@ -436,8 +436,20 @@ def test_continuation_cannot_borrow_a_non_delivery_from_another_binding(setup, d
     assert not retry.matches(error)
 
 
-def test_pin_change_releases_only_the_displaced_providers_retry_after(setup, monkeypatch, loop_env):
+def _overload(route=ROUTE, **delay):
+    """This account's typed 503, with no other clean account to take the request."""
+    row = result(outcome="failed", route=route, problem={"code": "provider_failed", "message": "Server overloaded", "retryable": True,
+        "context": {"httpStatus": 503, "failure": {"cause": "overload", "otherCleanAccountsAvailable": False, **delay}}})
+    return {**row, "message": None, "usage": None, "cost": None}
+
+
+def _account_moves_during_retry_after(setup, monkeypatch, chosen, *replies):
+    """Account A loses its answer at t=0 and at t=4 asks for 120 s, so it is held to t=124; at t=79 Settings name ``chosen``.
+
+    ``replies`` answer what is sent after that. ``case.in_wait`` runs in every later wait; ``case.run()`` drives the real
+    loop, engine adapter and saved Settings, and returns its text and the accounts asked."""
     from datetime import datetime, timezone
+    from types import SimpleNamespace
 
     from ouroboros import llm_claudexor
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
@@ -446,47 +458,139 @@ def test_pin_change_releases_only_the_displaced_providers_retry_after(setup, mon
     from tests.test_unknown_fallback_first import _redial_clock
 
     root, gateway, llm = setup
-    saved_settings(monkeypatch, root, OUROBOROS_MODEL_FALLBACKS="", OUROBOROS_MODEL=MODEL,
-                   USE_LOCAL_MAIN=False, **{MODEL_ACCOUNTS_KEY: {"main": "account-a"}})
+    case = SimpleNamespace(moved=[], sent_at=[], notes=[], in_wait=lambda: None)
+    case.save = lambda pin: saved_settings(monkeypatch, root, OUROBOROS_MODEL_FALLBACKS="", OUROBOROS_MODEL=MODEL,
+                                           USE_LOCAL_MAIN=False, **{MODEL_ACCOUNTS_KEY: {"main": pin}})
+    case.save("account-a")
     old = result(outcome="unknown", problem={"code": "transport_unknown", "message": "Lost provider outcome."})
-    busy = result(outcome="failed", problem={"code": "provider_failed", "message": "Server overloaded", "retryable": True,
-        "context": {"httpStatus": 503, "failure": {"cause": "overload", "retryAfterMs": 120_000,
-                                                   "otherCleanAccountsAvailable": False}}})
-    gateway.results = [dict(row, message=None, usage=None, cost=None) for row in (old, busy)]
-    gateway.results.append(_reply(ROUTE_B, {"role": "assistant", "content": "new pin answered"}))
-    gateway.dispatch = ["unknown", "response_received", "response_received"]
-    _bounded_creates(monkeypatch, gateway, 3)
+    gateway.results = [{**old, "message": None, "usage": None, "cost": None}, _overload(retryAfterMs=120_000), *replies]
+    gateway.dispatch = ["unknown"] + ["response_received"] * (1 + len(replies))
+    _bounded_creates(monkeypatch, gateway, len(gateway.results))
 
     def catalog(source, account, **_kwargs):
-        binding = {"account-a": ROUTE, "account-b": ROUTE_B}[account]
+        binding = ROUTE_B if account == "account-b" else ROUTE
         return {**binding, "observedAt": datetime.fromtimestamp(loop_transport.time.time(), timezone.utc).isoformat(),
                 "provenance": "provider_http", "models": [{"id": ROUTE["model"]}]}
 
     monkeypatch.setattr(llm_claudexor, "model_catalog", catalog)
-    moved = []
 
     def during_sleep(now, seconds):
-        if not moved and now <= 79 <= now + seconds:
-            saved_settings(monkeypatch, root, **{MODEL_ACCOUNTS_KEY: {"main": "account-b"}})
-            moved.append(79)
+        if case.moved:
+            case.in_wait()
+        elif now <= 79 <= now + seconds:
+            case.save(chosen)
+            case.moved.append(79)
             return 79 - now
         return None
 
     _redial_clock(monkeypatch, llm, during_sleep=during_sleep)
-    sent_at, create = [], gateway.create_model_operation
+    create = gateway.create_model_operation
 
     def physical_create(ref, **kw):
-        sent_at.append(loop_transport.time.monotonic())
+        case.sent_at.append(loop_transport.time.monotonic())
         return create(ref, **kw)
 
     monkeypatch.setattr(gateway, "create_model_operation", physical_create)
-    tools, notes = ToolRegistry(repo_dir=root, drive_root=root), []
-    kwargs = _loop_kwargs(root / "logs", tools, notes, llm=llm) | {"drive_root": root, "task_id": "task-one"}
-    text, _, _ = run_llm_loop(**kwargs)
 
-    assert moved == [79] and sent_at == [0, 4, 79]
-    assert [payload["account"].get("profileId") for payload, _key in gateway.uploads] == ["account-a", "account-a", "account-b"]
-    assert text == "new pin answered" and any("1 lost answer" in line for line in notes)
+    def run():
+        kwargs = _loop_kwargs(root / "logs", ToolRegistry(repo_dir=root, drive_root=root), case.notes, llm=llm)
+        text, _, _ = run_llm_loop(**(kwargs | {"drive_root": root, "task_id": "task-one"}))
+        return text, [(payload["account"]["mode"], payload["account"].get("profileId", "")) for payload, _key in gateway.uploads]
+
+    case.run = run
+    return case
+
+
+@pytest.mark.parametrize("chosen, back, sent_at, accounts", [
+    pytest.param("account-b", None, [0, 4, 79], ["account-a", "account-a", "account-b"], id="new-pin-goes-at-once"),
+    pytest.param("account-b", "while-preparing", [0, 4, 79], ["account-a", "account-a", "account-b"], id="old-pin-back-while-preparing"),
+    pytest.param("", "while-preparing", [0, 4, 79], ["account-a", "account-a", ""], id="auto-kept-while-preparing"),
+    pytest.param("account-b", "before-the-check", [0, 4, 124], ["account-a", "account-a", "account-a"], id="old-pin-back-before-the-send"),
+    pytest.param("account-b", "between-repeats", [0, 4, 79, 124], ["account-a", "account-a", "account-b", "account-a"],
+                 id="old-pin-back-between-inline-repeats"),
+])
+def test_pin_change_releases_only_the_displaced_providers_retry_after(setup, monkeypatch, loop_env, chosen, back, sent_at, accounts):
+    """The new account is asked at once, by value: a pin put back while its request is prepared belongs to a later one.
+    Put back before the account is settled, or between two of the call's own repeats, it still waits out account A."""
+    from ouroboros import loop_llm_call, loop_model_call
+    from tests._native_model_testing import ROUTE_B
+
+    answer = _reply(ROUTE_B if accounts[-1] == "account-b" else ROUTE, {"role": "assistant", "content": "answered"})
+    refused = [_overload(ROUTE_B)] if back == "between-repeats" else []  # no delay of its own: the call repeats it inline
+    case = _account_moves_during_retry_after(setup, monkeypatch, chosen, *refused, answer)
+    returned = []
+
+    def put_back():
+        if case.moved and not returned:
+            case.save("account-a")
+            returned.append(loop_transport.time.monotonic())
+
+    prepare, take = loop_llm_call._prepare_main_messages, loop_model_call.take_letter_send
+
+    def preparing(*args, **kwargs):
+        if back == "while-preparing" and "fresh_attempt" in kwargs:  # the send's own preparation, after its account check
+            put_back()
+        return prepare(*args, **kwargs)
+
+    def dispatching(*args, **kwargs):  # the round's top let the new account through; its call has not started
+        if back == "before-the-check":
+            put_back()
+        return take(*args, **kwargs)
+
+    if back == "between-repeats":
+        case.in_wait = lambda: put_back() if len(case.sent_at) == 3 else None
+    monkeypatch.setattr(loop_llm_call, "_prepare_main_messages", preparing)
+    monkeypatch.setattr(loop_model_call, "take_letter_send", dispatching)
+    monkeypatch.setattr(loop_llm_call, "_retry_backoff_sec", lambda *_a: 4.0)
+    text, asked = case.run()
+
+    assert case.moved == [79] and returned == ([79] if back else [])
+    assert case.sent_at == pytest.approx(sent_at)
+    assert asked == [("pin" if pin else "auto", pin) for pin in accounts]
+    assert text == "answered" and any("1 lost answer" in line for line in case.notes)
+
+
+@pytest.mark.parametrize("chosen, pin, back, sent_at, accounts", [
+    pytest.param("account-b", "account-b", False, [0, 4, 79], ["account-a", "account-a", "account-b"], id="replacement-goes-at-once"),
+    pytest.param("account-b", "account-b", True, [0, 4, 124], ["account-a"] * 3, id="old-pin-back-before-the-replacement"),
+    pytest.param("", "account-a", False, [0, 4, 79], ["account-a", "account-a", ""], id="letter-of-the-held-account-waits"),
+])
+def test_an_addressed_letter_never_asks_the_held_account_early(setup, monkeypatch, loop_env, chosen, pin, back, sent_at, accounts):
+    """A letter goes on the account its call was served by, and the plain request that replaces a refused one on the
+    round's. Neither reaches account A before t=124, and the ordinary request waits for neither."""
+    from ouroboros import loop_model_call
+    from ouroboros.extension_late_result import VERSION, LetterSend, _binding_path
+    from tests._native_model_testing import ROUTE_B
+
+    root = setup[0]
+    ref = "late-result-" + "a" * 64
+    binding = _binding_path(root, ref)
+    binding.parent.mkdir(parents=True, exist_ok=True)
+    binding.write_text(json.dumps({"version": VERSION, "deadline_at": ""}), encoding="utf-8")
+    answer = _reply(ROUTE_B if accounts[-1] == "account-b" else ROUTE, {"role": "assistant", "content": "answered"})
+    case = _account_moves_during_retry_after(setup, monkeypatch, chosen, answer)
+    offered, admitted = [], []
+
+    class Letter(LetterSend):
+        def admit(self, *send):  # its captured route names no provider: its own admission refuses it before any upload
+            admitted.append(loop_transport.time.monotonic())
+            if back:
+                case.save("account-a")
+            return super().admit(*send)
+
+    def take(ctx, *, role, account):
+        if not case.moved or offered:
+            return None
+        offered.append(Letter(ctx, root, ref, {"credential_profile_id": pin}, live_entry={"text": "A late answer."}, frame="A late answer."))
+        return offered[0]
+
+    monkeypatch.setattr(loop_model_call, "take_letter_send", take)
+    text, asked = case.run()
+
+    assert len(offered) == 1 and admitted == ([] if pin == "account-a" else [79])
+    assert case.sent_at == pytest.approx(sent_at)
+    assert asked == [("pin" if account else "auto", account) for account in accounts]
+    assert text == "answered" and any("1 lost answer" in line for line in case.notes)
 
 
 def test_continuation_retry_respects_the_live_wait_bound_and_control(monkeypatch):

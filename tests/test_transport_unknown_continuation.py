@@ -208,6 +208,58 @@ def test_long_wait_logs_one_slice_but_shows_the_whole_time_to_retry(tmp_path, mo
     assert f"Next retry in {format_wait_duration(120)}." in notes[0] and episode.redial_at == 1120.0
 
 
+@pytest.mark.parametrize("mixed", [False, True], ids=["released", "mixed"])
+def test_a_wait_note_says_when_the_latest_request_never_left(tmp_path, monkeypatch, mixed):
+    """A repeat that never left after a loss stays visible beside the count, without a price. One whose earlier wire
+    variant did leave gets no such words."""
+    loss = {"round_id": "e:round:1", "failure_code": "provider_outcome_unknown", "physical_attempt_id": "lost"}
+    latest = {"round_id": "e:round:1", "failure_code": "transport_unavailable", "attempt_custody_state": "released",
+              "recovery_call_has_unreleased_attempt": mixed}
+    ctx = SimpleNamespace(task_id="t", active_model="m", active_use_local=True, task_metadata={},
+                          _accumulated_usage={"execution_id": "e", "llm_call_refs": [loss, latest]})
+    monkeypatch.setattr(transport, "time", SimpleNamespace(monotonic=lambda: 1000.0, time=time.time))
+    monkeypatch.setattr(transport, "interruptible_wait_sleep", lambda _seconds, _wake: True)
+    notes = []
+    episode = transport.TransportWaitEpisode(wait_cause="provider_outcome_unknown", redial_at=1120.0)
+    assert transport.transport_wait_step(episode, tools=SimpleNamespace(_ctx=ctx), error_kind="transport_unavailable",
+        drive_root=None, drive_logs=tmp_path, task_id="t", model="m", emit_progress=lambda text, **_kw: notes.append(text),
+        incoming_messages=None, owner_msg_seen=None, round_idx=1)
+    assert notes == ["1 lost answer; unreported cost remains unknown. Next retry in 2.0 min."
+                     + ("" if mixed else " The latest request did not reach the provider.")]
+
+
+@pytest.mark.parametrize("ending", ["current", "stale", "refused-authority"])
+def test_an_ending_without_a_pause_names_the_lost_answer_beside_exact_bytes(tmp_path, monkeypatch, ending):
+    """Money, or an authority that refuses, ends a round that lost an answer and cannot park. The count and its unknown
+    cost join the host notice once; the retained answer and the authority's own record keep their bytes."""
+    from ouroboros import usage_accounting as ua
+    from ouroboros.tools import services
+    from tests.test_delivery_forced_finalization import _forced_test_context
+
+    loss = {"round_id": "e:round:2", "round": 2, "llm_call_id": "one", "failure_code": "provider_outcome_unknown",
+            "physical_attempt_id": "lost", "attempt_custody_state": "unresolved"}
+    _, registry, limit, trace = _forced_test_context(tmp_path, usage={"execution_id": "e", "llm_call_refs": [loss]})
+    leaving = loop_mod._LoopExitContext(tools=registry, drive_root=tmp_path, task_id="parent1", event_queue=None,
+                                        drive_logs=tmp_path / "logs", accumulated_usage=limit.accumulated_usage, llm_trace=trace)
+    if ending == "refused-authority":
+        refusal = ua.BillingAuthorityUnavailable("fixture", kind="refused", cause="root_lineage_missing")
+        text, usage, _ = loop_mod._handle_authority_unavailable(refusal, leaving, limit_ctx=limit)
+        assert text == usage["host_notice_row"]["record"]
+    else:
+        loop_mod._replace_delivery_candidate(registry, limit, trace, "Exact retained answer.", control="replace")
+        monkeypatch.setattr(ua, "usage_breakdown", lambda *_a, **_kw: {"physical_calls": 1, "integrity_degraded": False})
+        if ending == "stale":  # a service this ending stops lost its output after the answer
+            monkeypatch.setattr(services, "stop_task_services", lambda _ctx: [{
+                "service_id": "preview", "name": "preview", "lifecycle": "stopped", "artifact_output_failed": True,
+                "artifact_outputs": "report.html is missing"}])
+        text, usage, _ = loop_mod._handle_budget_exceeded(ua.BudgetExceeded("fixture"), leaving, limit_ctx=limit)
+        assert text == "Exact retained answer."
+    notice = usage["terminal_host_notice"]
+    assert notice.count("1 lost answer; unreported cost remains unknown.") == 1 and "lost answer" not in text
+    assert ("STALE-EVIDENCE NOTICE" in notice) is (ending == "stale")
+    assert usage["_pending_transport_outcome"]["physical_attempt_id"] == "lost"
+
+
 @pytest.mark.parametrize("presence", [{}, {"current_task_type": "presence"},
                                      {"task_metadata": {"presence": {"binding": "b"}}}])
 def test_unknown_policy_admits_direct_turns_but_not_a_readable_operation(tmp_path, presence):

@@ -1299,7 +1299,7 @@ def call_llm_with_retry(
     physical_fit_predicate: Optional[Callable[[Any], Any]] = None,  # every send; candidate_predicate is first-attempt-only
     local_consideration: bool = False, letter_send: Any = None,
     processing_connection: tuple[str, str] | None = None, work_role: str = "", first_attempt: int = 0,
-    tools_optional: Callable = bool, continuation_retry=None, round_entry: bool = False,
+    tools_optional: Callable = bool, continuation_retry=None, round_entry: bool = False, acting_account: Optional[Callable] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[float]]:
     """Call one model with bounded retries and deadline-aware transport.
 
@@ -1345,6 +1345,9 @@ def call_llm_with_retry(
                 deadline_ts, accumulated_usage, drive_logs, task_id=task_id, model=model, round_idx=round_idx,
                 round_id=round_id, reserve_sec=transport_reserve_sec)):
             return None, None
+        settle_account = continuation_retry.attempt_account if continuation_retry is not None else acting_account
+        if settle_account is not None:  # before the attempt exists: a control raised here keeps its letter staged
+            account = settle_account(model, use_local, model_role, account)
         llm_call_id = new_call_id("llm")
         call_identity = (task_id, activity_attempt, llm_call_id, execution_id, round_id, attempt + 1)
         prior = getattr(last_physical_attempt_capture(), "attempt_id", None)  # never this call's context
@@ -1357,9 +1360,6 @@ def call_llm_with_retry(
         try:
             timed("event_put", emit_cognitive_operation_event, event_queue, task_id=task_id, operation_id=llm_call_id,
                   phase="started", kind="llm", task_attempt=task_attempt, execution_id=execution_id, round_id=round_id)
-            if continuation_retry is not None:
-                account = (continuation_retry.checked_account if attempt == first_attempt
-                           else continuation_retry.repeat_account(model, use_local, model_role, account))
             withheld = attempt > first_attempt and revalidate_acting(getattr(owner, "tool_context", None), messages, send_messages)
             if send_messages is None or TIMEOUT_REPEAT_KEY not in accumulated_usage or (letter_send and attempt == 1):
                 withheld, send_messages = False, initial_messages if attempt == 0 and initial_messages is not None else _prepare_main_messages(

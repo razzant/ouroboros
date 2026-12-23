@@ -932,7 +932,9 @@ def _wait_to_park(ctx: _RoundLimitContext, error: Any, episode: Any) -> Any:
     return episode
 
 
-def _wait_for_round_redial(ctx: _RoundLimitContext, episode: Any) -> bool:
+def _wait_for_round_redial(ctx: _RoundLimitContext, episode: Any, *, mailbox_read_failed: bool = False) -> bool:
+    if mailbox_read_failed and episode.mailbox_peek.rearm_after_failed_drain():
+        return True  # retry delivery once before the clock can dispatch, leaving both retry timers intact
     return _transport_wait_step(episode, tools=ctx.tools, drive_root=ctx.drive_root, drive_logs=ctx.drive_logs,
                                 task_id=ctx.task_id, model=ctx.active_model, emit_progress=ctx.emit_progress,
                                 incoming_messages=ctx.incoming_messages, owner_msg_seen=ctx.owner_msg_seen,
@@ -1080,7 +1082,7 @@ def run_llm_loop(
                 continue
             if isinstance(_held, tuple):  # the unknown no-resend terminal: zero provider calls
                 return _held
-            # A letter can cut a wait: only my human's own ask or a moved route then ends its lap early, never a Retry-After.
+            # An ask, Hurry, waking place or moved route can end the lap, never the same binding's Retry-After.
             transport_wait = interrupted_retry_after(limit_ctx, transport_wait, _controls)
             _early_final = _maybe_early_finalize(
                 limit_ctx, tools, _controls, transport_episode=transport_wait, cost_ceiling=cost_ceiling)
@@ -1110,7 +1112,7 @@ def run_llm_loop(
             if (refused := refused_door_end(tools, limit_ctx)) is not None:
                 return refused
             if transport_wait is not None and transport_wait.redial_at is not None:
-                if not _wait_for_round_redial(limit_ctx, transport_wait):
+                if not _wait_for_round_redial(limit_ctx, transport_wait, mailbox_read_failed=_controls.get("mailbox_read_failed", False)):
                     return _end_round_with_provider_failure(limit_ctx, transport_wait)
                 if transport_wait.redial_at is not None:
                     free_redial = True  # another pending owner signal; drain again before dispatch

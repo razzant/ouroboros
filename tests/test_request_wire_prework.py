@@ -90,7 +90,8 @@ def test_transient_200_body_only_reroutes_before_work(isolated, usage):
     pytest.param(400, "Invalid encrypted content", {"attempt": 0, "attempts": []}, ("settled", 0, True),
                  id="strip-before-upstream"),
 ])
-@pytest.mark.parametrize("retry_end", ["lost", "http-refused", "unsent", "sse-refused"])
+@pytest.mark.parametrize("retry_end", ["lost", "http-refused", "http-delayed", "http-zero", "http-invalid",
+                                      "unsent", "sse-refused"])
 def test_openrouter_body_repair_preserves_each_attempt_outcome(
         isolated, asynchronous, code, message, receipt, first_bill, retry_end):
     from ouroboros.llm_stream import ProviderStreamError
@@ -107,21 +108,26 @@ def test_openrouter_body_repair_preserves_each_attempt_outcome(
                                    {"type": "reasoning.encrypted", "data": "fixture"}]},
                                {"role": "user", "content": "Continue."}])
     sdk_request = httpx.Request("POST", "https://provider.invalid/v1/chat/completions")
+    retry_after = {"http-delayed": "120", "http-zero": "0", "http-invalid": "invalid"}.get(retry_end)
     calls = []
 
     def create(**kwargs):
         calls.append(copy.deepcopy(kwargs))
         if len(calls) == 1:
             return first
-        if retry_end == "http-refused":
-            raise http_error(503, {"error": {"code": 503, "message": "Second endpoint unavailable"}})
+        if retry_end.startswith("http-"):
+            error = http_error(503, {"error": {"code": 503, "message": "Second endpoint unavailable"}})
+            if retry_after is not None:
+                error.response.headers["Retry-After"] = retry_after
+            raise error
         if retry_end == "sse-refused":
             raise ProviderStreamError({"error": {"type": "overloaded_error", "message": "Second endpoint unavailable"}})
         cause = httpx.ConnectError if retry_end == "unsent" else httpx.RemoteProtocolError
         raise openai.APIConnectionError(request=sdk_request) from cause("Fixture wire failure", request=sdk_request)
 
-    if retry_end == "lost":
-        with pytest.raises(openai.APIConnectionError) as failed, capture_attempt_ids():
+    propagated = {"lost": openai.APIConnectionError, "http-delayed": openai.APIStatusError}.get(retry_end)
+    if propagated:
+        with pytest.raises(propagated) as failed, capture_attempt_ids():
             run_driver(create, request, target(), asynchronous=asynchronous)
     else:
         assert run_driver(create, request, target(), asynchronous=asynchronous) is first
@@ -133,18 +139,25 @@ def test_openrouter_body_repair_preserves_each_attempt_outcome(
     assert refused["attempt_id"] != retry["attempt_id"]
     assert read_blob_ref(isolated, refused["physical_failure"]["evidence_ref"])["body"] == body
     assert (refused["state"], refused.get("cost_usd"), bool(refused.get("cost_final"))) == first_bill
-    if retry_end == "lost":
+    if propagated:
         fields = attempt_custody_event_fields(failed.value)
         assert failed.value.ledger_attempt_ids == [refused["attempt_id"], retry["attempt_id"]]
         assert fields["physical_attempt_id"] == retry["attempt_id"]
-        assert fields["attempt_end_known"] is False and fields["transport_cause_type"] == "RemoteProtocolError"
-        assert classify_llm_exception(failed.value).kind == "provider_outcome_unknown"
+        classification = classify_llm_exception(failed.value)
+        if retry_end == "lost":
+            assert fields["attempt_end_known"] is False and fields["transport_cause_type"] == "RemoteProtocolError"
+            assert classification.kind == "provider_outcome_unknown"
+        else:
+            assert fields["attempt_end_known"] is True
+            assert (classification.kind, classification.status_code, classification.retry_after_sec) == (
+                "provider_transient", 503, 120.0)
     assert retry["state"] == ("released" if retry_end == "unsent" else "unresolved")
     assert retry.get("cost_usd") is None and not retry.get("cost_final")
     failure = retry["physical_failure"]
+    failure_case = "http-refused" if retry_end.startswith("http-") else retry_end
     assert (failure.get("transport_cause_type"), failure.get("provider_status_code"), bool(failure.get("stream_rejected"))) == {
         "lost": ("RemoteProtocolError", None, False), "http-refused": (None, 503, False),
-        "unsent": ("ConnectError", None, False), "sse-refused": (None, 200, True)}[retry_end]
+        "unsent": ("ConnectError", None, False), "sse-refused": (None, 200, True)}[failure_case]
 
 
 def _wire(monkeypatch, status, refusal):

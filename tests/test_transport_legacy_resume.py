@@ -16,7 +16,7 @@ from ouroboros import (budget_pause, cancel_intents, loop, loop_llm_call, loop_t
 from ouroboros import usage_accounting as ua
 from ouroboros.artifacts import read_actor_source_bytes
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
-from ouroboros.llm_attempt import _execute_candidate
+from ouroboros.llm_attempt import PhysicalDispatchInterrupted, _execute_candidate
 from ouroboros.llm_claudexor import ClaudexorModelError
 from ouroboros.loop import run_llm_loop
 from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
@@ -341,20 +341,29 @@ def test_cold_owner_pause_keeps_the_unfinished_round_wait(tmp_path, monkeypatch,
         assert losses in notice and "cost" in notice and "unknown" in notice
 
 
-@pytest.mark.parametrize("fault, rail, exit_detail", [
-    pytest.param(ua.BudgetExceeded, budget_pause.RAIL_DISPATCH_REFUSED, "budget_exhausted", id="budget"),
-    pytest.param(ua.BillingAuthorityUnavailable, budget_pause.RAIL_BILLING_AUTHORITY, "billing_authority_unreadable", id="billing-read"),
-    pytest.param(ua.ControlAuthorityUnavailable, budget_pause.RAIL_CONTROL_AUTHORITY, "control_authority_unreadable", id="control-read"),
+@pytest.mark.parametrize("fault, rail, exit_detail, losses", [
+    pytest.param(lambda: ua.BudgetExceeded("fixture", root_task_id=WORK), budget_pause.RAIL_DISPATCH_REFUSED,
+                 "budget_exhausted", 1, id="budget"),
+    pytest.param(lambda: ua.BudgetExceeded("fixture", root_task_id=WORK), budget_pause.RAIL_DISPATCH_REFUSED,
+                 "budget_exhausted", 2, id="budget-after-second-loss"),
+    pytest.param(lambda: ua.BillingAuthorityUnavailable("fixture", cause="tree_accounting_unavailable"),
+                 budget_pause.RAIL_BILLING_AUTHORITY, "billing_authority_unreadable", 1, id="billing-read"),
+    pytest.param(lambda: ua.ControlAuthorityUnavailable("fixture", cause="dispatch_fence_unreadable"),
+                 budget_pause.RAIL_CONTROL_AUTHORITY, "control_authority_unreadable", 1, id="control-read"),
+    pytest.param(lambda: PhysicalDispatchInterrupted("owner_pause_authority_unreadable"),
+                 budget_pause.RAIL_CONTROL_AUTHORITY, "owner_pause_authority_unreadable", 1, id="pause-fence-read"),
 ])
-def test_refusal_before_spare_dispatch_parks_a_fresh_probe_on_resume(tmp_path, monkeypatch, fault, rail, exit_detail):
-    """A lost primary answer and missed probe precede an admission fault on the spare, which reaches no wire."""
+def test_refusal_before_spare_dispatch_parks_a_fresh_probe_on_resume(tmp_path, monkeypatch, fault, rail, exit_detail, losses):
+    """An admission fault on the spare, which reaches no wire, follows a lost primary answer and a missed probe, or the
+    second answer lost to a repeat. The lap that repeat still owes starts before the park, so the paused time counts."""
     from supervisor.events_budget import install_exact_budget_pause
     from tests.test_budget_pause_lineage import _sup
     from tests.test_unknown_fallback_first import REACHED, _dispatch_deadline, _redial_clock
 
     spare = "vendor/spare"
     queue, workers = _isolated_queue(tmp_path, monkeypatch, fallback=spare)
-    llm = _wire(tmp_path, monkeypatch, Wire(chunk({"content": "uncommitted"})), ok_wire("Recovered after a fresh probe."))
+    llm = _wire(tmp_path, monkeypatch, *(Wire(chunk({"content": "uncommitted"})) for _ in range(losses)),
+                ok_wire("Recovered after a fresh probe."))
     _redial_clock(monkeypatch, llm)
     clock, primary = loop_transport.time, llm.default_model()
     deadline = _dispatch_deadline(monkeypatch, 150)
@@ -366,16 +375,14 @@ def test_refusal_before_spare_dispatch_parks_a_fresh_probe_on_resume(tmp_path, m
 
     def probe(_llm, model, **_kw):
         probes.append((clock.monotonic(), model, len(llm.sent)))
-        return REACHED if len(probes) > 1 else {}
+        return REACHED if len(probes) + losses > 2 else {}  # the first probe succeeds only where a second loss follows
 
     reserve = ua.reserve_attempt
 
     def reserve_spare(request):
         if request.model == spare and not refused:
             refused.append(request.model)
-            fields = {"root_task_id": WORK} if fault is ua.BudgetExceeded else {"cause": (
-                "dispatch_fence_unreadable" if fault is ua.ControlAuthorityUnavailable else "tree_accounting_unavailable")}
-            raise fault("fixture fault before the spare's reservation", **fields)
+            raise fault()
         return reserve(request)
 
     create = llm._endpoint.chat.completions.create
@@ -393,38 +400,43 @@ def test_refusal_before_spare_dispatch_parks_a_fresh_probe_on_resume(tmp_path, m
             _run_parkable_wire(tmp_path, llm, clock, task)
     budget_pause.end_dispatch_fence(WORK)
     paused = caught.value.pause
-    assert paused["rail"] == rail and refused == [spare] and before_wire == [(0, primary, 0)]
-    assert probes == [(4, primary, 1)]
+    assert paused["rail"] == rail and refused == [spare] and probes == [(4, primary, 1)]
+    assert before_wire == [(0, primary, 0), (4, primary, 1)][:losses]
     saved = json.loads(read_actor_source_bytes(tmp_path, WORK, paused["source_ref"]))
     carried = saved["usage"]["_round_wait"]
     assert carried["wait_cause"] == "provider_outcome_unknown" and carried["route"] == [primary, False]
-    prior, = _ledger(tmp_path)
-    assert prior["state"] == "unresolved" and prior.get("cost_usd") is None
-    assert carried["outcome_custody"]["physical_attempt_id"] == prior["attempt_id"]
+    assert carried["noted_losses"] == losses
+    assert carried["redial_at"] == (clock.time() + 8 if losses == 2 else None)  # no call since the missed probe: none owed
+    before = _ledger(tmp_path)
+    assert len(before) == losses and all(row["state"] == "unresolved" and row.get("cost_usd") is None for row in before)
+    assert carried["outcome_custody"]["physical_attempt_id"] == before[-1]["attempt_id"]
     assert [(event["phase"], event["detail"]) for event in _events(tmp_path, "network_wait")
             if event["phase"] == "ended"] == [("ended", exit_detail)]
 
     install_exact_budget_pause(_sup(tmp_path, queue, workers), WORK, budget_pause.exact_pause_marker(paused)["checkpoint"])
-    clock.sleep(2)
-    # The admission fault is gone when the supervisor parks. The two technical
+    clock.sleep(2 if losses == 1 else 20)  # the second loss's 8-second lap ends while the work is parked
+    at = clock.monotonic()
+    # The admission fault is gone when the supervisor parks. The technical
     # rails therefore wake at confirmation; only the money rail needs Resume.
-    if fault is ua.BudgetExceeded:
+    money = rail == budget_pause.RAIL_DISPATCH_REFUSED
+    if money:
         grant = queue.resume_budget_paused_task(WORK)
         assert grant["ok"], grant
     resumed, = workers.PENDING
     handoff = resumed["_budget_pause_resume"]
-    assert handoff["authority"] == ("explicit_resume" if fault is ua.BudgetExceeded else "authority_readable")
+    assert handoff["authority"] == ("explicit_resume" if money else "authority_readable")
     assert handoff["pause_id"] == paused["pause_id"] and handoff["source_ref"] == paused["source_ref"]
     assert resumed["metadata"]["deadline_at"] == deadline
     text, usage, trace = _run_parkable_wire(tmp_path, llm, clock, resumed)
-    assert probes == [(4, primary, 1), (6, primary, 1)]  # fresh primary probe before any new paid call
-    assert before_wire == [(0, primary, 0), (6, primary, 2)]
+    assert probes == [(4, primary, 1), (at, primary, losses)]  # fresh primary probe before any new paid call
+    assert before_wire[losses:] == [(at, primary, 2)]
     assert text == "Recovered after a fresh probe." and "forced_finalization" not in trace
     assert budget_pause.budget_pause_row(tmp_path, WORK)["state"] == budget_pause.STATE_RESUMED
     assert usage["budget_pause_resume"]["grant_id"] == resumed["_budget_pause_resume"]["grant_id"]
     assert _events(tmp_path, "llm_round")[-1]["round_id"] == carried["round_id"]
-    old, accepted = _ledger(tmp_path)
-    assert old == prior and accepted["state"] == "settled" and accepted["attempt_id"] != prior["attempt_id"]
+    *old, accepted = _ledger(tmp_path)
+    assert old == before and accepted["state"] == "settled"
+    assert accepted["attempt_id"] not in {row["attempt_id"] for row in before}
 
 
 def _wrap_up(root):

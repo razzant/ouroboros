@@ -20,6 +20,7 @@ from ouroboros.context import build_incoming_user_content
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND, QUOTE_HANDLES_KIND, WHOLE_CATEGORY
 from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.llm import LLMClient
+from ouroboros.loop_budget import lost_in_round, no_call_answer
 from ouroboros.loop_llm_call import REFUSED_CANDIDATE_KEY, RESTORED_UNKNOWN_ROUND_KEY
 from ouroboros.reply_source import addressed_target, append_reply_source
 from ouroboros.loop_tool_execution import prune_reclaim_trace_refs, reclaim_trace_refs
@@ -290,7 +291,11 @@ def _drain_incoming_messages(
         if owner_ctx:
             owner_ctx._loop_mailbox_seen_ids = _owner_msg_seen
         attempt = getattr(owner_ctx, "task_attempt", None) or (1 if owner_ctx is not None else None)
-        for entry in drain_owner_entries(drive_root, task_id, _owner_msg_seen, attempt):
+        status = {}
+        entries = drain_owner_entries(drive_root, task_id, _owner_msg_seen, attempt, _read_status=status)
+        if place_live_runs and status.get("read_failed"):
+            controls["mailbox_read_failed"] = True
+        for entry in entries:
             kind = entry.get("kind") or KIND_OWNER_TEXT
             if asks_this_work(entry):
                 controls["owner_words"] = True  # the typed ask that ends a retry's own pause (``interrupted_retry_after``)
@@ -311,14 +316,11 @@ def _drain_incoming_messages(
                 handle_finalize_now_entry(entry, owner_ctx, drive_root, task_id, controls)
                 continue
             if kind == KIND_OWNER_PAUSE:
-                # ACK receipt of this wake signal, not settlement of the Pause.
-                # The launch boundary still reads the durable root fence.
+                # ACK the wake only. The launch boundary still reads the durable Pause fence.
                 acknowledge_transcript_entry(drive_root, task_id, entry, wake_id="owner_pause_wake")
                 continue
             if kind == KIND_HURRY:
-                # HQ1 no-chat contract (§19.7.2 item 6): a typed hurry control routes structurally — never via
-                # _record_owner_directive, _owner_marked_content or owner_message_injected. Arming the latch gives
-                # the running work one typed row of the owner's act (``HURRY_WORDS``), never a directive.
+                # HQ1 (§19.7.2 item 6): one typed act, never recorded or injected as a directive.
                 from ouroboros.owner_hurry import HURRY_WORDS, apply_latch
 
                 if apply_latch(owner_ctx, entry, event_queue=event_queue):
@@ -1110,21 +1112,28 @@ def _handle_model_wait_control(
             save_before_effects(ctx, "post_batch")
         enter_owner_pause(ctx)
         return None
+
+    def end_wait(detail: str) -> None:  # once, by whichever control or authority park ends this worker's round
+        if transport_episode is not None:
+            end_episode_budget(transport_episode, ctx.drive_logs, ctx.task_id, ctx.active_model, detail=detail)
+
     if reason not in {"cancelled", "finalize_requested", "deadline", "execution_deadline", "absolute_ceiling", "accounting_wait_expired"}:
         if pause_control_kind(error) == "authority":
             # An unreadable owner-Pause fence or launch lock is neither a Stop nor money. Save the
             # same work on the technical rail if it can be captured; otherwise keep this typed cause.
             from ouroboros.budget_pause import RAIL_CONTROL_AUTHORITY, request_pause
 
-            request_pause(ctx, rail=RAIL_CONTROL_AUTHORITY, scope="task", reason_text=f"control authority unreadable: {reason}", cause=reason)
+            try:
+                request_pause(ctx, rail=RAIL_CONTROL_AUTHORITY, scope="task", reason_text=f"control authority unreadable: {reason}", cause=reason)
+            finally:  # that save carries the round's wait (``loop._wait_to_park``, or the round top); this worker's own ends
+                end_wait(reason)
         raise error
     owner = current_model_wait()
     root = ctx.status_drive_root or ctx.drive_root
     intent = active_intent(root, ctx.task_id) if root is not None else None
     hard_stop = isinstance(intent, dict) and stop_policy(intent) == STOP_POLICY_IMMEDIATE
-    end_wait = functools.partial(end_episode_budget, transport_episode, ctx.drive_logs, ctx.task_id, ctx.active_model)
     if hard_stop or reason != "finalize_requested":  # a Pause never comes here: every ending control closes the open wait
-        end_wait(detail=reason)
+        end_wait(reason)
     from supervisor.owner_stop import runner_reads_stop  # a carried Presence author ends on its own Stop rail (#2012)
     if hard_stop and owner is not None and owner.worker_slot_held and not runner_reads_stop(owner):
         final = ModelWaitInterrupted("cancelled", role=error.model_role, cause=error)
@@ -1146,7 +1155,7 @@ def _handle_model_wait_control(
     revoked = reason == "finalize_requested" and not control_text and not hard_stop
     if revoked and not unknown:
         return None  # a revoked control cannot stop a still-unstarted call, nor the round's open wait
-    end_wait(detail="finalize_now")
+    end_wait("finalize_now")
     if hard_stop or first_line == REASON_OWNER_STOPPED_DIRECT_TURN:
         return _handle_direct_turn_hard_stop(ctx)
     if reason == "cancelled":
@@ -1182,11 +1191,8 @@ def _handle_model_wait_control(
         if reason == "accounting_wait_expired" else
         "⚠️ The model wait ended on the task's stop or deadline; no further model call was made."
     )
-    result = _loop()._forced_fallback_result(
-        ctx, trace, fallback, reason_code, source="model_wait_control",
-        retained_source="model_wait_retained_candidate",  # a saved legacy round keeps its own fuller hint
-        provider_notice="" if RESTORED_UNKNOWN_ROUND_KEY in ctx.accumulated_usage else restored_loss_words(ctx.accumulated_usage, ctx.round_idx),
-    )
+    result = no_call_answer(ctx, trace, fallback, reason_code, source="model_wait_control",
+                            retained_source="model_wait_retained_candidate")
     result[2].setdefault("forced_finalization", {}).update(
         control_reason=reason, operation_id=str(getattr(error, "operation_id", "") or ""),
         physical_attempt_state=str(getattr(capture, "state", "") or ""),
@@ -1232,7 +1238,7 @@ def _maybe_deadline_local_finalize(
     if remaining <= 0.0 and ends_before_revision(tools._ctx, _loop()._live_delivery_candidate(ctx), "deadline_local"):
         from ouroboros.model_wait import ModelWaitInterrupted
         return _handle_model_wait_control(ctx, ModelWaitInterrupted("deadline"))
-    if RESTORED_UNKNOWN_ROUND_KEY not in ctx.accumulated_usage and round_lost_answers(ctx.accumulated_usage, ctx.round_idx):
+    if lost_in_round(ctx):
         return None  # a round that lost an answer buys no summary; its next request meets the deadline's own admission
     prompt = (f"[DEADLINE] The task's remaining time is ~{max(0.0, remaining)/60:.1f} min "
               f"and the run will stop at it. {_best_effort_tail(urgent=True)}")
@@ -1250,8 +1256,8 @@ def _maybe_early_finalize(
         # The owner's "Stop now" on a direct turn costs no call, so it is
         # honest whatever the transport is doing — never reported to the owner
         # as a provider-outage terminal.
-        control_text = str(controls["finalize_now"])
-        if control_text.strip() and control_text.splitlines()[0].strip() == REASON_OWNER_STOPPED_DIRECT_TURN:
+        control = (str(controls["finalize_now"]).splitlines() or [""])[0].strip()
+        if control == REASON_OWNER_STOPPED_DIRECT_TURN:
             end_episode_budget(transport_episode, limit_ctx.drive_logs, limit_ctx.task_id, limit_ctx.active_model, detail="finalize_now")
             return _handle_direct_turn_hard_stop(limit_ctx)
         if transport_episode is not None:
@@ -1260,10 +1266,12 @@ def _maybe_early_finalize(
             # bookkeeping was done by the drain, terminalization is prompt.
             return _finalize_now_transport_terminal(
                 transport_episode, drive_logs=limit_ctx.drive_logs,
-                task_id=limit_ctx.task_id, model=limit_ctx.active_model,
-                control_reason=control_text.splitlines()[0].strip(),
+                task_id=limit_ctx.task_id, model=limit_ctx.active_model, control_reason=control,
                 handle_provider_unavailable=functools.partial(_handle_provider_unavailable, limit_ctx),
             )
+        if lost_in_round(limit_ctx):
+            # Its wait can be closed already (a granted repeat's route moved before this drain): still no paid recap.
+            return _handle_provider_unavailable(limit_ctx, error_kind="provider_outcome_unknown", control_reason=control)
         if controls.get("finalize_deadline_ts") is not None:
             _narrow_round_deadline(limit_ctx, controls["finalize_deadline_ts"])
         return _loop()._handle_forced_finalization(limit_ctx, str(controls["finalize_now"]))

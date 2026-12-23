@@ -13,6 +13,7 @@ import contextlib
 import contextvars
 import datetime as _dt
 import functools
+import itertools
 from email.utils import parsedate_to_datetime
 import math
 import random
@@ -362,11 +363,17 @@ def continuation_send_options(call, role, account, *, ordinary):
     its probe observed is checked once, and that account goes to the send by value (empty Auto included): in the retry
     object where one follows, whose repeats read the call's own choice again, else in the options themselves. An API send
     reads its saved connection again after its preparation, so that check goes with the send, a letter's copy included
-    (``unobserved_connection``)."""
+    (``unobserved_connection``). While a Retry-After of the round runs, every other send of the acting route, the plain
+    request that replaces a letter too, settles its account as it starts (``acting_account``)."""
+    from ouroboros.transport_custody import round_call_tail
+
     episode, call.transport_continuation = getattr(call, "transport_continuation", None), None
-    if getattr(call, "defer_resource_wait", None) is not None:  # a walk's route or a kept refusal's retry, never the grant's
-        account = replacement_account(call, role, account)
     options = {"model_account_override": account}
+    if getattr(call, "defer_resource_wait", None) is not None:  # a walk's route or a kept refusal's retry, never the grant's
+        options["model_account_override"] = account = replacement_account(call, role, account)
+    elif (not getattr(call.tools._ctx, "_late_report_ref", "")  # a returned report has the one route it was asked on
+            and any(map(retry_after_remaining, round_call_tail(call.accumulated_usage, call.round_idx)))):
+        options["acting_account"] = functools.partial(acting_account, call)
     if episode is None:
         return options
     call.observed_send = (episode, role)
@@ -418,21 +425,44 @@ def unobserved_connection(call: Any, request: Any) -> Optional[Exception]:
 
 
 def unheld_account(slot: Any, role: str, route: tuple, account: Optional[str], recovery: Any) -> Optional[str]:
-    """The account, by value ("" is Auto), of a send that takes another's place: the one given, else ``route``'s pin in
-    Settings now.
+    """The account, by value ("" is Auto), of the next send: the one given, else ``route``'s pin in Settings now.
 
-    A destination whose own Retry-After still runs is not asked. The round takes it as its acting route and waits out the
-    rest at its top (``interrupted_retry_after``), where words, Stop and Pause reach it; any other goes at once."""
+    A destination whose own Retry-After still runs is not asked. The round takes it as its acting route (``slot``; None:
+    it already is) and waits out the rest at its top (``interrupted_retry_after``), where words, Stop and Pause reach it;
+    any other goes at once."""
     from ouroboros.model_slots import kept_route_binding
     from ouroboros.model_wait import ModelWaitInterrupted
     from ouroboros.route_choice import ROUTE_MOVED_WAKE
 
     binding = kept_route_binding(*route, role, overrides={role: {"model_account_override": account}})
     if recovery.holds(binding)[0]:
-        (slot.active_model_override, slot.active_use_local_override), slot._switch_role = binding[:2], role
-        slot._pending_handover_reason = "model_wait"
+        if slot is not None:
+            (slot.active_model_override, slot.active_use_local_override), slot._switch_role = binding[:2], role
+            slot._pending_handover_reason = "model_wait"
         raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
     return binding[2] if binding and account is None else account
+
+
+def acting_account(call: Any, model: str, use_local: bool, role: str, account: Optional[str]) -> Optional[str]:
+    """``unheld_account`` of the acting route's own send, asked as each attempt starts: Settings may have moved since the
+    round's top let it through. A wait inside this call reads that pin again; an API send names no account."""
+    pin = unheld_account(None, role, (model, use_local), account, RecoveryRoutes(call.accumulated_usage, call.round_idx))
+    if _continuation_binding(model, bool(use_local), pin) is None:
+        return account
+    if account is None:
+        call.checked_account = pin
+    return pin
+
+
+def unheld_letter(call: Any, role: str, letter: Any) -> Any:
+    """The addressed letter this round may carry. One that goes on a pin of its own, which the round's top did not check,
+    stays staged while that account's Retry-After runs, and the ordinary request goes without it."""
+    from ouroboros.model_slots import kept_route_binding
+
+    pin = letter.route.get("credential_profile_id") if getattr(letter, "live_entry", None) is not None else ""
+    held = pin and RecoveryRoutes(call.accumulated_usage, call.round_idx).holds(kept_route_binding(
+        call.active_model, call.active_use_local, role, overrides={role: {"model_account_override": pin}}))[0]
+    return None if held else letter
 
 
 def replacement_account(call: Any, role: str, account: Optional[str], route: tuple = ()) -> Optional[str]:
@@ -473,8 +503,12 @@ class PrimaryContinuationRetry:
         error.released_continuation_episode = self.episode
         return error
 
-    def repeat_account(self, model, local, role, account):
-        """Check the live binding once, then carry its pin (including empty Auto) by value to dispatch."""
+    def attempt_account(self, model, local, role, account):
+        """The first send goes to the account its probe observed. A repeat checks the live binding once, then carries its
+        pin (including empty Auto) by value to dispatch."""
+        checked, self.checked_account = self.checked_account, None
+        if checked is not None:
+            return checked
         from ouroboros.model_slots import route_binding
         from ouroboros.model_wait import current_model_wait
         from ouroboros.route_choice import following_moved, live_route_scope
@@ -887,6 +921,24 @@ def save_round_wait(limit: Any, episode: Any) -> None:
         usage["_round_wait"] = {"round_id": _round_scope(limit), "noted_losses": lost}
 
 
+def _binding_end(usage: dict, round_idx: int | None, live: tuple, *, after: str = "") -> str:
+    """How this binding's newest request of the round ended, read back to the call ``after`` where one is named."""
+    from ouroboros.transport_custody import round_call_tail
+
+    rows = itertools.takewhile(lambda row: row.get("llm_call_id") != after, round_call_tail(usage, round_idx))
+    return next((row.get("failure_code") or "" for row in rows if same_retry_binding(attempt_retry_binding(row), live)), "")
+
+
+def _settle_answered_grant(episode: Any, usage: dict, round_idx: int | None, live: tuple) -> None:
+    """A refusal received since the lap was armed answered its granted request: the wait goes on under that cause and
+    owes no second probe. An older one says nothing of the loss after it, whose probe is owed again once its grant is gone."""
+    from ouroboros.loop_transport import PRIMARY_REFUSAL_KINDS
+
+    if (episode.wait_cause == "provider_outcome_unknown" and not usage.get("_pending_transport_outcome")
+            and (code := _binding_end(usage, round_idx, live, after=episode.after_call)) in PRIMARY_REFUSAL_KINDS):
+        episode.wait_cause, episode.continuation_granted = code, False
+
+
 def pace_round_loss(limit: Any, episode: Any) -> Any:
     """Give a lost answer its pause where a control cut the round before any timer could: a Pause during the walk, maybe
     before the round had a wait at all. The wait opens here, or its lap starts where a later call spent the last one, so
@@ -914,6 +966,8 @@ def pace_round_loss(limit: Any, episode: Any) -> Any:
         restore_round_loss(usage, round_idx)
         episode.wait_cause, episode.inline, episode.continuation_granted = "provider_outcome_unknown", False, False
         episode.started_at, episode.outcome_custody = time.time(), dict(usage["_pending_transport_outcome"])
+    else:  # before the new lap moves ``after_call`` past the request that spent the last one
+        _settle_answered_grant(episode, usage, round_idx, live_retry_binding(waits._acting_binding(ctx, limit.active_model)))
     remaining, _ = waits._episode_remaining_window(waits.task_deadline_epoch(limit.tools), episode)
     waits._arm_redial(episode, usage, round_idx, (limit.active_model, bool(limit.active_use_local)), remaining, now=now)
     return episode
@@ -946,12 +1000,17 @@ def carry_round_wait(limit: Any, episode: Any, pause: Mapping[str, Any]) -> Any:
     return episode
 
 
+# The drain's typed evidence that asks for the next request now: an ask of this very work (``asks_this_work``), my human's
+# addressed reply, a place arrival that wakes it (a context-only one sets no key) and Hurry up. Other mail only drains.
+_LAP_ENDING_CONTROLS = ("owner_words", "owner_carried_addressed", "place_event", "hurry")
+
+
 def interrupted_retry_after(limit: Any, episode: Any, controls: Mapping[str, Any]) -> Any:
     """Honor the acting binding's Retry-After when a letter or a Resume cut its wait, whatever other route failed last.
 
-    Read before any rail can end the round: a deadline near this wait buys no summary over it, and a Pause parks it. The
-    drain's typed evidence (my human's own ask of this work) or a moved acting route ends the lap's own pause, never that
-    clock. A denial round reopens no wait."""
+    Read before any rail can end the round: a deadline near this wait buys no summary over it, and a Pause parks it. One
+    of ``_LAP_ENDING_CONTROLS`` or a moved acting route ends the lap's own pause, never that clock. A denial round
+    reopens no wait."""
     from ouroboros import loop_routes, loop_transport as waits
     from ouroboros.transport_custody import last_call_id, round_call_tail, round_lost_answers
 
@@ -960,24 +1019,22 @@ def interrupted_retry_after(limit: Any, episode: Any, controls: Mapping[str, Any
         return None  # an ordinary round's first entry has no wait to restore
     live, route = live_retry_binding(waits._acting_binding(ctx, model)), (model, bool(limit.active_use_local))
     delay, now, opened = binding_retry_after(usage, round_idx, live), waits.time.monotonic(), episode is None
-    fresh = next((row.get("failure_code") for row in round_call_tail(usage, round_idx)
-                  if same_retry_binding(attempt_retry_binding(row), live)), None)
     if opened:
         if not delay:
             return None
         episode = waits.open_episode(ctx, "", now, last_note_monotonic=now, inline=True,
                                      noted_losses=len(round_lost_answers(usage, round_idx)))
-    elif (episode.wait_cause == "provider_outcome_unknown" and fresh in waits.PRIMARY_REFUSAL_KINDS
-            and not usage.get("_pending_transport_outcome")):
-        episode.wait_cause, episode.continuation_granted = fresh, False  # its granted request was answered: no second probe
+    else:
+        _settle_answered_grant(episode, usage, round_idx, live)
     sync_vendor_timer(episode, live, delay, now)
     if episode.redial_at is None and delay:
         if episode.wait_cause != "provider_outcome_unknown":  # a lost answer still owes its probe
-            episode.wait_cause = fresh if fresh in waits.PRIMARY_REFUSAL_KINDS else "provider_transient"
+            code = _binding_end(usage, round_idx, live)
+            episode.wait_cause = code if code in waits.PRIMARY_REFUSAL_KINDS else "provider_transient"
         episode.vendor_paced = usage["_transport_wait_vendor_paced"] = not waits.primary_refusal_wait(ctx, episode.wait_cause)
         episode.wait_iterations = max(episode.wait_iterations, 1)
         episode.pace(now, route, last_call_id(usage, round_idx))
-    elif episode.redial_at is not None and (controls.get("owner_words") or controls.get("owner_carried_addressed")
+    elif episode.redial_at is not None and (any(map(controls.get, _LAP_ENDING_CONTROLS))
                                             or episode.route and retry_key(episode.route) != retry_key(route)):
         episode.pace(now, route, episode.after_call)
     if opened:

@@ -1191,6 +1191,7 @@ def drain_owner_entries(
     lookup after transcript delivery; it writes no acknowledgement or mailbox row.
     ``_read_status`` distinguishes complete history, a framed read sufficient for model controls,
     and a successful scan (even with a torn tail) for memoizing this exact projection.
+    ``read_failed`` marks an aborted scan, not a completed scan that skipped malformed rows.
 
     A selective reader claims only its own kinds. The ordinary conversation
     drain excludes model-wait controls, whose consumer is the still-live call.
@@ -1199,6 +1200,7 @@ def drain_owner_entries(
     """
     def read_status(complete, *, framed_read=False, scanned=False):
         if _read_status is not None:
+            _read_status.pop("read_failed", None)
             _read_status["complete"] = complete
             if kinds is not None:
                 _read_status.update(framed_read=framed_read, scanned=scanned)
@@ -1323,6 +1325,8 @@ def drain_owner_entries(
         read_status(complete, framed_read=framed_read, scanned=scanned)
         return entries
     except Exception:
+        if _read_status is not None:
+            _read_status["read_failed"] = True
         log.debug("Failed to read mailbox for task %s", task_id, exc_info=True)
         return []
 
@@ -1333,12 +1337,17 @@ class OwnerMailboxPeek:
     ``waking_only`` (an ordinary wait's peek) does not count a ``False`` place arrival
     (``place_arrival_wake``): it stays unread for the next drain. No peek counts a ``tier_only`` act.
     ``once`` (a wait that drains at each wake and sleeps on) answers one unread state once: a row that
-    drain leaves unread cannot spin it."""
+    drain leaves unread cannot spin it. An aborted drain can rearm a reported wake."""
 
     def __init__(self, *, waking_only: bool = False, once: bool = False) -> None:
         self._empty_key: Any = None
         self._told_key: Any = None
         self._waking_only, self._once = waking_only, once
+
+    def rearm_after_failed_drain(self) -> bool:
+        """Forget one reported wake and say whether it warrants re-entering delivery."""
+        told, self._told_key = self._told_key, None
+        return told is not None
 
     @staticmethod
     def _fingerprint(root: pathlib.Path, task_id: str, attempt: Any, seen: set) -> tuple:

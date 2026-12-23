@@ -30,8 +30,8 @@ window closed first. Interactive progress notes omit cancellation promises;
 direct-turn Stop uses its existing typed control and wakes the same sleep.
 An acting primary gets its observed continuation before configured alternatives.
 Each lap lengthens the pause to a minute and each unique lost answer to 30 minutes;
-a probe, a slice and a letter are no lap. The owner's own ask of this work or a moved
-route ends that pause early, never a binding's Retry-After, which survives mail and
+a probe, a slice and a letter are no lap. Owner input, Hurry, a waking place or a route
+move can end it early, never a binding's Retry-After, which survives mail and
 fallback trials and goes only with its pin or connection revision. Every episode note is
 the host speaking about the turn: it passes ``incident=None`` and keeps the
 default voice, so an ``emit_progress`` callable handed to ``run_llm_loop`` must
@@ -70,8 +70,9 @@ from ouroboros.model_concurrency import capacity_refusal
 from ouroboros.physical_attempt_context import LinkedRowsWithheld
 from ouroboros.model_slots import local_lane_label
 from ouroboros.owner_mailbox import OwnerMailboxPeek
-from ouroboros.transport_custody import (_unsent_call, ended_provider_failure, last_call_id, lost_answer_words, mixed_call,
-                                         received_terminal_failure, round_lost_answers, sent_in_round)
+from ouroboros.transport_custody import (_unsent_call, ended_provider_failure, last_call_id, legacy_transport_round,
+                                         lost_answer_words, mixed_call, received_terminal_failure, round_lost_answers,
+                                         round_provider_outcome_unknown, sent_in_round)
 from ouroboros.utils import append_jsonl, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -721,8 +722,11 @@ def transport_wait_step(
 
     def _condition() -> str:  # beside the loss count: what the latest request met when that is no further loss
         left = (episode.vendor_retry_after_until or 0.0) - time.monotonic()
+        latest = usage["llm_call_refs"][-1]  # a counted loss has its round's rows
+        released = latest.get("failure_code") == "transport_unavailable" and _unsent_call(latest) and not mixed_call(latest)
         return (f" The latest request was not sent, still waiting for {waiting_for}." if unsent else
                 f" The provider asked to wait another {format_wait_duration(left)}." if left > 0 else
+                " The latest request did not reach the provider." if released else
                 " The provider refused the latest request." if episode.wait_cause in PRIMARY_REFUSAL_KINDS else "")
 
     def _ended(detail: str) -> bool:
@@ -835,12 +839,16 @@ def end_episode_budget(
 
 @contextmanager
 def park_transport_wait(episode: Optional[TransportWaitEpisode], limit: Any, drive_logs: pathlib.Path,
-                        task_id: str, *, detail: str = "budget_exhausted"):
-    """Give the exact pause the live wait before closing this worker's episode."""
-    from ouroboros.failure_classification import save_round_wait
+                        task_id: str, *, detail: str = "budget_exhausted", parks: bool = True):
+    """Save the wait an exact Pause may park, then close this worker's own once. As in ``loop._wait_to_park``, a lap a
+    lost answer still owes is armed first, so the Resume neither sends early nor starts that pause over; a denial round
+    owes none. ``parks=False``: this exit asks for no Pause, so it opens, arms and saves nothing."""
+    from ouroboros.failure_classification import pace_round_loss, save_round_wait
 
     try:
-        if limit is not None and episode is not None and not episode.ended_detail:
+        if parks and limit is not None:
+            if not loop_routes.declined_in_round(limit.accumulated_usage, limit.round_idx):
+                episode = pace_round_loss(limit, episode)
             save_round_wait(limit, episode)
         yield
     finally:
@@ -882,14 +890,9 @@ UNKNOWN_ATTEMPT_COST_NOTE = (
 
 
 def _unknown_wait_note(unknown: bool, waited_sec: float, interactive: bool) -> str:
-    """The REAL wait this unknown terminal spent, on the rails that never said it.
-
-    The transport-wait branch below states its own wait in the sentence. The
-    no-call rails (``provider_no_call_source`` -> ``provider_outcome_unknown_no_resend``)
-    reach the generic terminal instead, which named neither the wait nor the
-    fence, so an owner whose turn had waited minutes read a bare "no usable
-    response". Zero stays silent rather than claiming a wait that never ran.
-    """
+    """The real wait an unknown outcome spent: the transport-wait terminal says it, and so does the generic one the
+    no-call rails reach (``provider_no_call_source`` -> ``provider_outcome_unknown_no_resend``), which alone would read
+    as a bare "no usable response" after minutes of waiting. Zero stays silent rather than claiming a wait that never ran."""
     if not unknown or waited_sec <= 0:
         return ""
     subject = "This turn" if interactive else "The task"
@@ -919,8 +922,6 @@ def provider_terminal_fallback_text(accumulated_usage: Dict[str, Any], *, round_
 
 
 def display_outcome_unknown(usage: dict, failure: dict) -> bool:
-    from ouroboros.transport_custody import round_provider_outcome_unknown
-
     return round_provider_outcome_unknown(usage) or failure.get("failure_code") == "provider_outcome_unknown"
 
 
@@ -942,7 +943,6 @@ def _provider_terminal_text(
     """
     from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, refusal_frame_facts, request_window_fact
     from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
-    from ouroboros.transport_custody import legacy_transport_round
     from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN
 
     saved_unknown_round = legacy_transport_round(accumulated_usage) is not None
@@ -1298,8 +1298,7 @@ def fallback_trial_evidence(usage, before_size, first_ref, before_capture, captu
 
 def server_refusal_cause(failure: dict) -> str:
     """The server's own refusal, or its typed timeout frame without a known end."""
-    from ouroboros.failure_classification import OVERLOAD_WIRE_CODES
-    from ouroboros.loop_llm_call import RECEIVED_SERVER_CODES
+    from ouroboros.failure_classification import OVERLOAD_WIRE_CODES, RECEIVED_SERVER_CODES
 
     if failure.get("reported_stream_timeout") is True:
         return "server_timeout"

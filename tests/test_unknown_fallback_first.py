@@ -337,6 +337,26 @@ def _dispatch_deadline(monkeypatch, seconds):
     return datetime.fromtimestamp(clock.time() + get_finalization_grace_sec() + seconds, timezone.utc).isoformat()
 
 
+def _write_mail(root, kind, text):
+    """One arrival for the running work, as its own writer leaves it in the mailbox; returns the words the model reads."""
+    if kind == "hurry":
+        from ouroboros.owner_hurry import HURRY_WORDS
+
+        assert owner_mailbox.write_owner_message(root, "owner_hurry", "t-1a", msg_id="hurry-attempt:1:press",
+                                                 kind=owner_mailbox.KIND_HURRY)
+        return HURRY_WORDS
+    if kind == "owner":
+        assert owner_mailbox.write_owner_message(root, text, "t-1a", msg_id="owner-words")
+    elif kind == "peer":
+        assert owner_mailbox.write_task_message(root, text, "t-1a", source_task_id="peer-1", provenance="peer_task",
+                                                msg_id="peer-note")
+    else:  # a place's event: one that wakes this work, or context for its next request
+        assert owner_mailbox.write_task_message(
+            root, text, "t-1a", source_task_id=f"arrival-{kind}", provenance="place_event", msg_id=f"place-event:{kind}",
+            place_arrival={"source_event_id": kind, "message": {}, "wake": {"waking_place": True, "context_place": False}[kind]})
+    return text
+
+
 def test_free_probe_misses_keep_the_episode_backoff_after_a_lost_answer(data_root, tmp_path, monkeypatch):
     saved_settings(monkeypatch, data_root, OUROBOROS_MODEL_FALLBACKS="")
     llm = _RouteLLM(data_root, **{PRIMARY: [_death]})
@@ -514,6 +534,7 @@ def test_new_transport_episode_does_not_forget_a_lost_answer(data_root, tmp_path
 
 @pytest.mark.parametrize("lost_on", ["primary", "fallback"])
 def test_retry_after_survives_a_loss_and_mail_during_the_wait(data_root, tmp_path, monkeypatch, lost_on):
+    """No arrival shortens the server's own minimum: neither a peer's note nor what ends a lost answer's own pause."""
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one")
     monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: REACHED)
     busy = _http_refusal(503)
@@ -521,20 +542,17 @@ def test_retry_after_survives_a_loss_and_mail_during_the_wait(data_root, tmp_pat
     initial_loss = lost_on == "primary"
     llm = _RouteLLM(data_root, **{PRIMARY: [_death] * initial_loss + [lambda: busy],
                                   "fb/one": [lambda: _http_refusal(400)] if initial_loss else [_death]})
-    mail = ("The peer kept the source files.", "Keep the saved notes in your report.")
-    arrivals = []
+    kinds = ("peer", "owner", "waking_place", "hurry")
+    mail, arrivals = [], []
 
     def during_sleep(now, seconds):
-        if len(arrivals) == len(mail) or len(llm.sent) < 2 + initial_loss:
+        if len(arrivals) == len(kinds) or len(llm.sent) < 2 + initial_loss:
             return None
         arrives_at = sent_at[int(initial_loss)] + 5 * (len(arrivals) + 1)
         if now + seconds < arrives_at:
             return None
-        if not arrivals:
-            assert owner_mailbox.write_task_message(tmp_path, mail[0], "t-1a", source_task_id="peer-1",
-                                                     provenance="peer_task", msg_id="peer-note")
-        else:
-            assert owner_mailbox.write_owner_message(tmp_path, mail[1], "t-1a", msg_id="owner-note")
+        kind = kinds[len(arrivals)]
+        mail.append(_write_mail(tmp_path, kind, f"Keep the saved notes in your report ({kind})."))
         arrivals.append(arrives_at)
         return max(0.0, arrives_at - now)
 
@@ -543,7 +561,7 @@ def test_retry_after_survives_a_loss_and_mail_during_the_wait(data_root, tmp_pat
     assert [model for model, _ in llm.sent] == [PRIMARY] * (1 + initial_loss) + ["fb/one", PRIMARY]
     assert text == f"answer from {PRIMARY}" and not usage.get("reason_code")
     busy_at = sent_at[int(initial_loss)]
-    assert arrivals == [busy_at + 5, busy_at + 10] and sent_at[-1] >= busy_at + 120
+    assert arrivals == [busy_at + 5 * n for n in (1, 2, 3, 4)] and sent_at[-1] >= busy_at + 120
     assert all(letter in json.dumps(llm.sent[-1][1]) for letter in mail)
     errors = _api_errors(tmp_path)
     lost, = (row for row in errors if row[1] == "provider_outcome_unknown")
@@ -758,16 +776,19 @@ def test_execution_deadline_closes_lost_answer_wait_and_preserves_saved_words(da
     assert "1 lost answer" in notice and "cost" in notice and "unknown" in notice
 
 
-@pytest.mark.parametrize("signal", ["peer", "owner", "reply", "stop"],
-                         ids=["peer-mail-keeps-delay", "owner-mail-sends-sooner", "owner-reply-sends-sooner",
+@pytest.mark.parametrize("signal", ["peer", "context_place", "owner", "reply", "waking_place", "hurry", "stop"],
+                         ids=["peer-mail-keeps-delay", "context-only-place-keeps-delay", "owner-mail-sends-sooner",
+                              "owner-reply-sends-sooner", "waking-place-sends-sooner", "hurry-up-sends-sooner",
                               "stop-during-delay"])
 def test_lost_answer_backoff_only_yields_early_to_owner_words_or_stop(data_root, tmp_path, monkeypatch, signal):
+    """Three lost answers owe a 16 s pause from t=12. What asks for the next request at t=14, my human's Hurry up and an
+    event that wakes this work included, gets it then. Other mail waits for the pause and rides the request after it."""
     saved_settings(monkeypatch, data_root, OUROBOROS_MODEL_FALLBACKS="")
     monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: REACHED)
     # A received refusal ends the Reply scenario without buying another round to answer the open Reply.
     llm = _RouteLLM(data_root, **{PRIMARY: [_death] * 3 + ([lambda: _http_refusal(400)] if signal == "reply" else [])})
     letter = "Use the saved intermediate draft."
-    mail_at = []
+    mail_at, shown = [], []
     stop = signal == "stop"
 
     def during_sleep(now, seconds):
@@ -776,9 +797,7 @@ def test_lost_answer_backoff_only_yields_early_to_owner_words_or_stop(data_root,
         at = sent_at[2] + 2 * (len(mail_at) + 1)
         if now + seconds < at:
             return None
-        if signal == "owner":
-            assert owner_mailbox.write_owner_message(tmp_path, letter, "t-1a", msg_id="owner-words")
-        elif signal == "reply":
+        if signal == "reply":
             from ouroboros.owner_relay import owner_quote, write_relay
             from tests.test_owner_relay import _replies
 
@@ -787,9 +806,9 @@ def test_lost_answer_backoff_only_yields_early_to_owner_words_or_stop(data_root,
                                    teller_task_id="", work_reply=True, canonical_root=tmp_path,
                                    quotes=[owner_quote(tmp_path, row, address=address)])
             assert fresh
+            shown.append(letter)
         elif not mail_at:
-            assert owner_mailbox.write_task_message(tmp_path, letter, "t-1a", source_task_id="peer-1",
-                                                     provenance="peer_task", msg_id="peer-note")
+            shown.append(_write_mail(tmp_path, "peer" if stop else signal, letter))
         else:
             assert owner_mailbox.write_owner_message(tmp_path, REASON_OWNER_STOPPED_DIRECT_TURN, "t-1a",
                                                       msg_id="direct-stop", kind=owner_mailbox.KIND_FINALIZE_NOW)
@@ -798,18 +817,87 @@ def test_lost_answer_backoff_only_yields_early_to_owner_words_or_stop(data_root,
 
     sent_at, _waits = _redial_clock(monkeypatch, llm, during_sleep=during_sleep)
     text, usage, trace, registry = _run(tmp_path, llm, direct=True)
-    assert sent_at == pytest.approx([0, 4, 12] + {"peer": [28], "owner": [14], "reply": [14], "stop": []}[signal])
+    assert sent_at == pytest.approx([0, 4, 12] + {"peer": [28], "context_place": [28], "stop": []}.get(signal, [14]))
     assert mail_at == ([14, 16] if stop else [14])
     rows = _ledger(data_root)
     assert len(rows) == len(sent_at) and [row["state"] for row in rows[:3]] == ["unresolved"] * 3
     if stop:
         _assert_direct_stop(text, usage, trace, registry, lost=3)
     else:
-        assert letter in json.dumps(llm.sent[-1][1])
+        assert len(shown) == 1 and shown[0] in json.dumps(llm.sent[-1][1])
         if signal == "reply":
             assert _api_errors(tmp_path)[-1] == (PRIMARY, "bad_request")
         else:
             assert text == f"answer from {PRIMARY}"
+
+
+@pytest.mark.parametrize("refused", ["before-the-loss", "by-the-granted-request"])
+def test_a_resumed_wait_probes_again_unless_its_granted_request_was_refused(tmp_path, monkeypatch, refused):
+    """Money ends the round after its probe succeeded. A 503 older than the loss says nothing of it, so the exact Resume
+    probes again before a paid request. A 503 of the granted request itself answered it: the next one is only paced."""
+    from ouroboros import budget_pause, loop_llm_call
+    from ouroboros.artifacts import read_actor_source_bytes
+    from supervisor.events_budget import install_exact_budget_pause
+    from tests._budget_pause_exact_helpers import _running_row
+    from tests.test_budget_pause_lineage import _sup
+    from tests.test_stream_timeout_repeat import Wire, chunk, ok_wire
+    from tests.test_transport_legacy_resume import WORK, _isolated_queue, _run_parkable_wire, _wire
+
+    stale, spare, lost = refused == "before-the-loss", "vendor/spare", Wire(chunk({"content": "uncommitted"}))
+    steps = [_http_refusal(503, retry_after=120), lost] if stale else [lost, *(_http_refusal(503) for _ in range(3))]
+    queue, workers = _isolated_queue(tmp_path, monkeypatch, fallback=spare)
+    monkeypatch.setenv("OUROBOROS_TRANSIENT_RETRY_MAX", "3")  # the primary's own bounded repeats of a plain 503
+    monkeypatch.setattr(loop_llm_call, "_retry_backoff_sec", lambda attempt, _transient: 4.0 * 2 ** attempt)
+    llm = _wire(tmp_path, monkeypatch, *steps, ok_wire("Recovered after the pause."))
+    _redial_clock(monkeypatch, llm)
+    clock, primary = loop_transport.time, llm.default_model()
+    task = {"id": WORK, "type": "task", "chat_id": 0, "root_task_id": WORK, "_attempt": 1,
+            "metadata": {"root_task_id": WORK, "deadline_at": _dispatch_deadline(monkeypatch, 300)}}
+    _running_row(tmp_path, WORK)
+    workers.RUNNING[WORK] = {"task": task, "worker_id": 0, "attempt": 1}
+    probes, sends, stopped = [], [], []
+    create, reserve = llm._endpoint.chat.completions.create, ua.reserve_attempt
+
+    def probe(_llm, model, **_kw):
+        probes.append((round(clock.monotonic(), 3), model, len(llm.sent)))
+        return REACHED
+
+    def physical_send(**kwargs):
+        sends.append((round(clock.monotonic(), 3), kwargs["model"]))
+        return create(**kwargs)
+
+    def reserve_until_the_money_ends(request):
+        if len(llm.sent) == len(steps):  # the next request gets no reservation, so no call of it is recorded
+            stopped.append(request.model)
+            raise ua.BudgetExceeded("fixture fault before the reservation", root_task_id=WORK)
+        return reserve(request)
+
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", probe)
+    monkeypatch.setattr(llm._endpoint.chat.completions, "create", physical_send)
+    monkeypatch.setattr(budget_pause, "_publish_hold", lambda _ctx, row: pytest.fail(f"exact park/Resume held: {row}"))
+    with monkeypatch.context() as no_money:
+        no_money.setattr(ua, "reserve_attempt", reserve_until_the_money_ends)
+        with pytest.raises(budget_pause.BudgetPauseRequested) as caught:
+            _run_parkable_wire(tmp_path, llm, clock, task)
+    budget_pause.end_dispatch_fence(WORK)
+    paused = caught.value.pause
+    before, first_probe = list(sends), (120, primary, 2) if stale else (4, primary, 1)
+    assert before == ([(0, primary), (0, spare)] if stale else [(at, primary) for at in (0, 4, 8, 16)])
+    assert stopped == [primary if stale else spare] and probes == [first_probe]
+    if stale:  # the loss stays owed its probe in the saved round
+        saved = json.loads(read_actor_source_bytes(tmp_path, WORK, paused["source_ref"]))["usage"]["_round_wait"]
+        assert saved["wait_cause"] == "provider_outcome_unknown"
+
+    install_exact_budget_pause(_sup(tmp_path, queue, workers), WORK, budget_pause.exact_pause_marker(paused)["checkpoint"])
+    clock.sleep(2)
+    grant = queue.resume_budget_paused_task(WORK)
+    assert grant["ok"], grant
+    resumed, = workers.PENDING
+    text, _usage, trace = _run_parkable_wire(tmp_path, llm, clock, resumed)
+    (at, model), = sends[len(before):]
+    assert model == primary and (at == 122 if stale else at >= 24)
+    assert probes == [first_probe, *([(122, primary, 2)] if stale else [])]
+    assert text == "Recovered after the pause." and "forced_finalization" not in trace
 
 
 @pytest.mark.parametrize("change", ["work", "main"], ids=["work-model-choice", "follows-main"])

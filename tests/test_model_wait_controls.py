@@ -435,6 +435,61 @@ def test_wrap_up_between_fallback_sends_keeps_the_rounds_lost_answer(main_call, 
     assert "1 lost answer; unreported cost remains unknown." in run.usage["terminal_host_notice"]
 
 
+@pytest.mark.parametrize("lost", [True, False], ids=["lost", "none-lost"])
+def test_wrap_up_at_round_entry_buys_no_recap_over_a_lost_answer(tmp_path, monkeypatch, lost):
+    """A granted repeat never left and its pin moved, so the round's wait is closed before the drain reads the Wrap up.
+    The loss still forbids a paid summary; the same released request without a loss keeps the ordinary final turn."""
+    from ouroboros import loop_round_limits
+    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
+    from tests.test_delivery_forced_finalization import _forced_test_context
+
+    call = {"round_id": "e:round:2", "round": 2}
+    loss = {**call, "llm_call_id": "one", "failure_code": "provider_outcome_unknown", "physical_attempt_id": "lost",
+            "attempt_custody_state": "unresolved"}
+    released = {**call, "llm_call_id": "two", "failure_code": "transport_unavailable", "attempt_custody_state": "released"}
+    _, registry, limit, trace = _forced_test_context(
+        tmp_path, usage={"execution_id": "e", "llm_call_refs": [loss, released] if lost else [released]})
+    summary, asked = ("paid summary", limit.accumulated_usage, trace), []
+    monkeypatch.setattr(loop, "_handle_forced_finalization", lambda _limit, text: asked.append(text) or summary)
+
+    ended = loop_round_limits._maybe_early_finalize(limit, registry, {"finalize_now": REASON_OWNER_REQUESTED_FINALIZATION})
+    if not lost:
+        assert ended is summary and asked == [REASON_OWNER_REQUESTED_FINALIZATION]
+        return
+    text, usage, trace = ended
+    assert not asked and "owner requested Wrap up" in text
+    assert text.count("1 lost answer; unreported cost remains unknown.") == 1
+    forced = trace["forced_finalization"]
+    assert (forced["source"], forced["control_reason"]) == ("provider_outcome_unknown_no_resend", REASON_OWNER_REQUESTED_FINALIZATION)
+    assert usage["_pending_transport_outcome"]["physical_attempt_id"] == "lost"
+
+
+def test_own_clock_budget_stop_names_the_lost_answer_beside_its_ending(main_call, monkeypatch):
+    """An own-clock wake never parks on money. The primary refused, the first spare lost its answer and the global budget
+    refuses the second one's reservation: the wake ends there, opens no wait and names the loss beside its own words."""
+    from tests._native_model_testing import A, B, C, SIBLING, THIRD, _BAD, _LOST, _says, _scripted_round
+    from tests.test_transport_death_retry import _events
+
+    ctx, gateway, *_ = main_call
+    reserve, refused = ua.reserve_attempt, []
+
+    def out_of_money(request):
+        if request.model.endswith(C):
+            refused.append(request.model)
+            raise ua.BudgetExceeded("global model budget exhausted")
+        return reserve(request)
+
+    monkeypatch.setattr(ua, "reserve_attempt", out_of_money)
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD], {A: [_BAD], B: [_LOST], C: [_says("not sent")]},
+                          metadata={"initiator": "consciousness", "wake_cause": "own_clock"})
+    assert len(refused) == 1 and run.models == [A, B] and len(gateway.creates) == 2
+    assert not run.waits and not _events(ctx.drive_logs, "network_wait")
+    assert (run.usage["reason_code"], run.source, run.usage["terminal_origin"]) == (
+        "budget_exhausted", "budget_host_fallback", "host_notice")
+    assert "lost answer" not in run.text
+    assert run.usage["terminal_host_notice"].count("1 lost answer; unreported cost remains unknown.") == 1
+
+
 @pytest.mark.parametrize("interactive", [False, True])
 def test_outage_wrap_keeps_older_wire_death_custody_without_summary(tmp_path, monkeypatch, interactive):
     import httpx

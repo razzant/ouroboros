@@ -49,6 +49,7 @@ from ouroboros.llm_attempt import (
     single_physical_send_active,
 )
 from ouroboros.deadline_utils import physical_dispatch_timeout
+from ouroboros.failure_classification import extract_retry_after_sec
 from ouroboros.pricing import openrouter_has_conditional_media
 from ouroboros.pricing_catalog import pin_tariff
 from ouroboros.llm_stream import ProviderStreamError, consume_stream, consume_stream_async
@@ -101,8 +102,10 @@ def _retryable_body_error(client: Any, body: Any, response: Any) -> Optional[Dic
 
 
 def _body_repair_failure_takes_precedence(error: Exception) -> bool:
-    """Keep policy refusals and lost replies; an unpriced HTTP or SSE verdict still answered the repair."""
+    """Keep policy refusals, lost replies and a received HTTP delay for upstream pacing."""
     if _is_provider_policy_refusal(error) or is_processing_refusal(error):
+        return True
+    if http_response_on_chain(error) and (extract_retry_after_sec(error) or 0.0) > 0.0:
         return True
     capture = _capture_on_chain(error)
     return (getattr(capture, "state", None) in OBSERVED
@@ -966,9 +969,7 @@ class _RecoveryLadderMixin:
                 raise
             except Exception as exc:
                 return await _recover_existing(reask_kwargs, failure=exc)
-        # HTTP-200 success can still carry a transient provider body-error
-        # (OpenRouter passes 429/5xx through the body); reroute once to a healthy
-        # endpoint of the SAME model while request kwargs are still mutable.
+        # Match the sync driver's one-shot OpenRouter body repairs.
         reroute_kwargs = self._reroute_kwargs_for_body_error(resp, kwargs, target)
         if reroute_kwargs is not None:
             try:
@@ -981,9 +982,6 @@ class _RecoveryLadderMixin:
                     raise
                 return resp
             kwargs = reroute_kwargs
-        # An encrypted-reasoning 400 delivered in the body (directly, or on the
-        # response of the reroute above) gets the same one-shot strip-and-retry
-        # as the exception path — never a permanent task-killing bad_request.
         strip_kwargs = self._strip_kwargs_for_encrypted_body_error(resp, kwargs, target)
         if strip_kwargs is not None:
             try:
