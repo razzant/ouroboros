@@ -33,7 +33,7 @@ import zipfile
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple, Union
 
 from ouroboros.tools.registry import ToolContext, ToolEntry
-from ouroboros.tools.tool_result import ToolResult, append_published_text, completed_local_read
+from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, append_published_text, completed_local_read
 from ouroboros.tool_access_paths import entry_path
 from ouroboros.task_results import cancellation_blocks_child_result, load_task_result
 from ouroboros.task_status import effective_task_result
@@ -828,7 +828,6 @@ def _handle_external_workspace_integration(
             ctx, child_task_id, outcome=outcome, reason=reason or detail, files=files, manifest=manifest,
             applied=False, conflicts=list(conflicts) or [detail], protected=[], target=str(target or ""),
             lineage=lineage, child_result_sha256=result_sha, cancelled=cancelled)
-        from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
         text = (f"⚠️ {code}: {detail}. Verdict: {verdict or '(unwritten)'}. "
                 "Captured result retained; nothing was transferred or marked integrated.")
         return _publish_tool_result(ctx, ToolResult(
@@ -1148,7 +1147,9 @@ def _integrate_subagent_patch(
             if excluded or status == "ready" or not manifest.get("manifest_verified"):
                 return f"⚠️ INTEGRATE_NO_CHANGES: child {child_task_id} has no changes; nothing to apply.{excluded}"
             verdict_path, recorded = decided("no_changes", "integrated", "the child result has no changes to apply")
-            return f"OK: child {child_task_id} has no changes to apply. Verdict: {verdict_path}.{recorded}{note}"
+            return _publish_tool_result(ctx, ToolResult(  # no file effect: the checks this task already ran still stand
+                "ok", "OK", f"OK: child {child_task_id} has no changes to apply. Verdict: {verdict_path}.{recorded}{note}",
+                {"target_files_changed": False}))
         prefix = {"INTEGRATE_FILE_OUTPUTS_UNAVAILABLE": "⚠️ INTEGRATE_FILE_OUTPUTS_UNAVAILABLE",
                   "INTEGRATE_PATCH_CORRUPT": "⚠️ INTEGRATE_PATCH_CORRUPT"}.get(
                       manifest.get("capture_error_code"), "⚠️ INTEGRATE_CAPTURE_FAILED")
