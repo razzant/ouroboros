@@ -85,25 +85,28 @@ def _in_place(root, text=WORDS, *, ident="77.1", minute=12, actor="U-anna", thre
                      "message": {"message_id": ident, "sent_at": f"2026-03-04T10:{minute}:05+00:00", **message}})
 
 
-@pytest.mark.parametrize("change", ["edited", "deleted", "deleted without its thread", "revised under a new id"])
+GONE, ASSIGNED = {"subtype": "message_deleted"}, {"non_text": [{"kind": "state_change", "description": "Assigned Boris."}]}
+
+
+@pytest.mark.parametrize("change", ["edited", "deleted", "deleted without its thread", "its number as a number", "revised under a new id"])
 def test_a_message_changed_or_deleted_later_opens_only_as_it_stands(tmp_path, work, change):
     """A connected chat stores a change as a row of its own; the row it changed stays, and stops being his word."""
-    first = _in_place(tmp_path)
+    ident = "77.3" if "without" in change else "77" if "number" in change else "77.1"
+    first = _in_place(tmp_path, ident=ident)
     assert row_at(work, first)[0]["text"] == WORDS and evidence_refusal(work, first) is None
-    _in_place(tmp_path, "Thanks!", ident="77.2", minute=13)  # his next message changes nothing, nor does the same text again
-    _in_place(tmp_path, minute=14, subtype="message_changed")
-    _in_place(tmp_path, "", minute=15, actor="U-peer", reaction={"schema_version": 1, "change": "add"})
+    _in_place(tmp_path, "Thanks!", ident="77.2", minute=13)  # his next message changes nothing, nor does the same text again,
+    _in_place(tmp_path, ident=ident, minute=14, subtype="message_changed")
+    _in_place(tmp_path, "", ident=ident, minute=15, actor="U-peer", reaction={"schema_version": 1, "change": "add"})  # a gesture,
+    _in_place(tmp_path, "", ident=ident, minute=16, actor="U-peer", previous_source_event_id=f"ev-{ident}-12", **ASSIGNED)  # a state
     assert row_at(work, first)[0]
-    later = {"edited": lambda: _in_place(tmp_path, "Do not roll it out.", minute=16),
-             "deleted": lambda: _in_place(tmp_path, "", minute=16, actor="U-moderator"),
-             "deleted without its thread": lambda: _in_place(tmp_path, "", ident="77.3", minute=16, thread="77.3"),
-             "revised under a new id": lambda: _in_place(tmp_path, "Not yet.", ident="77.9", minute=16, previous_source_event_id="ev-77.1-12")}
-    if "without" in change:
-        first = _in_place(tmp_path, "Roll out stand five too.", ident="77.3", minute=15)
-        assert row_at(work, first)[0]
-    now = later[change]()
+    now = {"edited": lambda: _in_place(tmp_path, "Do not roll it out.", minute=17),
+           "deleted": lambda: _in_place(tmp_path, "", minute=17, actor="U-moderator", **GONE),
+           "deleted without its thread": lambda: _in_place(tmp_path, "", ident=ident, minute=17, thread="", **GONE),
+           "its number as a number": lambda: _in_place(tmp_path, "Hold on.", ident=77, minute=17),
+           "revised under a new id": lambda: _in_place(tmp_path, "Not yet.", ident="", minute=17, previous_source_event_id="ev-77.1-12")}[change]()
+    _in_place(tmp_path, "", ident=ident, minute=18, actor="U-peer", **ASSIGNED)  # a state after the change hides neither
     assert row_at(work, first) == (None, f"that message was changed or deleted later, by {now}")
-    assert cited_owner_basis(work, first)[0] is None and not any(row.get("content") == WORDS for row in shown_rows(work) if "without" not in change)
+    assert cited_owner_basis(work, first)[0] is None and WORDS not in json.dumps(shown_rows(work), ensure_ascii=False)
     assert bool(row_at(work, now)[0]) is ("deleted" not in change)  # its current version is citable itself
 
 

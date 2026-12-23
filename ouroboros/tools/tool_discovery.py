@@ -921,7 +921,7 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "enable_tools",
                 "description": (
-                    'Inspect or load call schemas for named tools this task may already call (comma-separated); '
+                    'Inspect or load call schemas for named tools this task may already call; '
                     '"mcp_<server>" selects the whole server, a skill\'s name every tool of that skill. In text '
                     "tasks with call_tool, returns complete parameter schemas in text without changing the "
                     "request's tools array (standing tools included). Reports policy-hidden and unknown names; "
@@ -965,7 +965,7 @@ def get_tools() -> List[ToolEntry]:
                         },
                         "owner_evidence": {"type": "string", "description": (
                             "Row address of your human's message or press, from any room, that bears on this call. "
-                            "Safety reads it here and in your later checks; it grants nothing.")},
+                            "Safety's checks of it and of your later calls read it; it grants nothing.")},
                     },
                     "required": ["name"],
                 },

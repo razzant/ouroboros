@@ -601,7 +601,7 @@ def _start_task(
     owner_basis = model_basis if model_basis and model_basis["source"] != "live_call" else None
     if cite_error:  # the same typed argument refusal the schedule doors publish: nothing was started
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
-                                                 text=f"⚠️ OWNER_WORDS_UNVERIFIED (start_task): {cite_error}"))
+                                                 text=f"⚠️ OWNER_WORDS_UNVERIFIED (start_task): {cite_error} Without owner_words the work is your own."))
     if owner_basis and destination == "owner":  # a private owner start names its held answer (#2795), not a place cite
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
             "⚠️ TOOL_ARG_ERROR (start_task): owner_words cites your human's words for this place's work "

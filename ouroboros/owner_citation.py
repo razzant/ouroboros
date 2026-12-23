@@ -206,8 +206,8 @@ def cited_owner_basis(ctx: Any, owner_words: Any, *, call_speech: bool = False,
             return {"source": "live_call", "cited": wanted,
                     **({"msg_id": item["msg_id"]} if item.get("msg_id") else {})}, ""
     return None, ("owner_words were not found verbatim in any message of your human that reached this run (their "
-                  "confirmed account, not forwarded). Copy their exact words or the complete label they pressed, cite "
-                  "their message or press by its row address, or leave owner_words out: then the act is your own.")
+                  "confirmed account, not forwarded). Copy their exact words or the complete label they pressed, or "
+                  "cite their message or press by its row address.")
 
 
 def _said_in(ctx: Any, address: str) -> str:

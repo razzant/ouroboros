@@ -116,9 +116,9 @@ GIST_RULE = (
 # wake is my own.
 _OWNER_WORDS_PARAM = (
     "Optional: your human's order for this work. Their exact words from one message that reached this run, the complete "
-    "label they pressed, or the row address of either, from any room. The host verifies they are theirs. A verified order "
-    "starts their work; show a mere permission with call_tool's owner_evidence instead. Uncited, work from a place turn "
-    "or wake is your own; in Main it is already your human's.")
+    "label they pressed, or the row address of either, from any room. The host verifies they are theirs (in a place: their "
+    "confirmed account). A verified order starts their work; show a mere permission with call_tool's owner_evidence. "
+    "Uncited, work from a place turn or wake is your own; in Main it is already your human's.")
 _START_TASK_DESCRIPTION = (
     (
         'Start separate independent work with its own task id, card, short title and objective. This '
