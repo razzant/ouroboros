@@ -495,6 +495,52 @@ def test_the_result_review_reads_the_marks_in_force_with_author_and_date_and_nam
     assert "objective: Deliver the thing" in broken and OWNER in broken
 
 
+def test_a_place_works_result_review_reads_the_marks_of_its_own_conversation(harness):
+    """Outside every Project a result ask reads the room the work's own memory view reads: a place turn's own
+    conversation with that conversation's late reviews, connected or not any more, never Main's or another person's; bound to a Project, the Project's; work from a transport chat that is no place turn, Main."""
+    from ouroboros.artifacts import store_actor_source_bytes
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.late_review_marks import publish_late_review
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+    from ouroboros.review_evidence_sections import readings_lines, readings_words_material
+
+    store = ChronicleStore(harness.drive)
+    assert store.ensure_activated()["kind"] == "activation"
+    project = create_project(harness.drive, "quotas", name="Quotas")["chat_id"]
+    mind = {"kind": "mind", "task_id": "t9", "focus": {"role": "root", "task_id": "t9"}}
+    texts, late = {}, {}
+    for room in (1, 555, 777, project):
+        texts[room] = f"A reading of room {room}."
+        assert store.mark({"kind": "task", "task_id": "x"}, texts[room], mind, room_id=str(room)).ok
+        ref = store_actor_source_bytes(harness.drive, f"done-{room}", category="context_checkpoints",
+                                       source_id=f"late-{room}", data=b'{"review": "late"}', extension="json")
+        published = publish_late_review(harness.drive, {
+            "surface": "result", "task_id": f"done-{room}", "publication_id": f"late:{room}", "room_id": str(room),
+            "settled_at": "2026-10-14T05:00:00+00:00", "subject": {}, "source_ref": ref, "lines": ["A gap, said late."]})
+        assert published.status == "saved", published
+        late[room] = published.mark_id
+    assert store.mark({"kind": "task", "task_id": "x"}, "A reading for every room.", mind, room_id="777", scope="global").ok
+
+    place = {"presence": {"place_id": "gone"}, "wake_cause": "focus", "focus": {"place_id": "gone", "room_chat_id": 555}}
+    works = {
+        "place-turn": (555, place, 555, "conversation 555"),
+        "place-in-project": (555, place, project, f"Project room {project}"),
+        "transport-work": (777, {}, 1, "Main"),
+    }
+    bind_task_to_project(harness.drive, "place-in-project", "quotas", project, origin={"absent": "system"})
+    for task_id, (chat, metadata, room, name) in works.items():
+        ctx = _plan_ctx(harness, "root", task_id=task_id)
+        ctx.current_chat_id, ctx.task_metadata = chat, {**ctx.task_metadata, **metadata}
+        lines = readings_lines(ctx, task_id)
+        asked = "\n".join(lines)
+        assert [other for other in texts if texts[other] in asked] == [room], (task_id, asked)
+        assert [other for other in late if late[other] in asked] == [room], (task_id, asked)
+        assert "A reading for every room." in asked, task_id
+        heads = [line for line in lines if not line.startswith("- ")]
+        assert len(heads) == 2 and all(name in head for head in heads), (task_id, heads)
+        assert all(head.replace(str(room), "⟨room⟩") in readings_words_material() for head in heads if room != 1), heads
+
+
 # --- the mind's own reader of the same section ----------------------------------------------------------------
 
 def test_the_mind_reads_the_section_its_reviewers_get_whole_and_nothing_beside_it(harness):
