@@ -80,6 +80,29 @@ test('an owner echo stays under its open menu; only its matching saved echo enab
     assert.ok(open().querySelector('[data-row-action="synthetic-action"]'));
 });
 
+test('a send\'s own bubble says it waits until the host has it, and that it was not delivered once the queue let it go', (t) => {
+    const { el, restore } = installDomDouble();
+    t.after(restore);
+    let writes = 0;
+    const sends = createOwnerSendReceipts({ feed: el('div'), chatId: 1, replies: { adopt() {} }, sessionId: 'owner-tab',
+        composer: () => null, unconfirmed: { settle() {} }, write: (apply) => { writes += 1; return apply(); } });
+    const send = (id) => {
+        const bubble = el('div', { className: 'chat-bubble user pending' }, el('div', { className: 'msg-pending', text: 'Queued until reconnect' }));
+        sends.sent(id, bubble);
+        return bubble;
+    };
+    const says = (bubble) => [bubble.classList.contains('pending'), bubble.querySelector('.msg-pending')?.textContent];
+    const [echoed, delivered, dropped, waiting] = ['echoed', 'delivered', 'dropped', 'waiting'].map(send);
+    sends.outcome({ type: 'chat', role: 'user', chat_id: 1, client_message_id: 'echoed', sender_session_id: 'owner-tab', row_address: 'row:1' });
+    sends.outcome({ type: 'chat', role: 'user', chat_id: 1, client_message_id: 'waiting', sender_session_id: 'another-tab', row_address: 'row:2' });
+    sends.delivered('delivered');
+    sends.dropped('dropped');
+    assert.deepEqual([echoed, delivered, dropped, waiting].map(says),
+        [[false, undefined], [false, undefined], [true, 'Not delivered — send again'], [true, 'Queued until reconnect']]);
+    assert.equal(writes, 3, 'each settles once, inside the reading write');
+    assert.deepEqual([sends.delivered('dropped'), sends.delivered('unknown'), sends.delivered('')], [false, false, false]);
+});
+
 test('only owner echoes waiting for a save reserve the menu’s busy Reply', (t) => {
     const { doc, el, restore } = installDomDouble();
     doc.parseHtml = true;
