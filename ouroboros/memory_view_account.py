@@ -153,7 +153,7 @@ def story_quote_rows(snapshot):
     """Already-carried human words, individually addressable on the owner's stage of the floor, each at its own ``place``:
     when its row was said (``said_at``, unknown first), its record's sequence, its index there; never the age of the record
     that carries it. A rule that must outlast has its own places (a mark, a selected account, a telling across
-    conversations), and only the row's own time guarantees that his later word never goes before his earlier one."""
+    conversations), and only the row's own time guarantees that among them his later word never goes before his earlier one."""
     if "_story_quotes" not in snapshot.__dict__:
         from ouroboros.memory_view_telling import keeps_lead  # that module reads this one's source lines
 
