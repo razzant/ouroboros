@@ -3,7 +3,7 @@
 Three autonomy levels (owner decision В10', PLAN 5.4): ``observe`` researches,
 keeps internal notes and may read or stop/restore existing schedules while remaining
 resource-narrowed, ``act`` (the default) starts and steers work but may not evolve,
-restart, change settings (including Main/room models) or touch its own alarm.
+restart, change settings (including Main/room models) or switch its own alarm.
 ``full`` is an owner turn in everything the install's runtime mode allows. A wake carries the level it
 started under as ``metadata.consciousness_autonomy`` beside its origin label
 ``metadata.initiator = "consciousness"``; both are inherited by everything the
@@ -38,7 +38,7 @@ LEVELS = CONSCIOUSNESS_AUTONOMY_LEVELS
 LEVEL_OBSERVE, LEVEL_ACT, LEVEL_FULL = LEVELS
 
 # Act withholds the runtime's own posture: evolution, restart, the one
-# settings writer and its own alarm clock. Place configuration is withheld on
+# settings writer and its own alarm's switch. Place configuration is withheld on
 # the ARGUMENTS instead (``PLACE_READ_ACTIONS``): its reads are reads.
 ACT_DISABLED: tuple[str, ...] = (
     "toggle_evolution", "request_restart", "set_tool_timeout",

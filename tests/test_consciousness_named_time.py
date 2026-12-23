@@ -144,8 +144,13 @@ def test_a_sooner_time_leaves_a_named_one_further_ahead_and_a_rhythm_chosen_whil
     assert alarm.next_wake_at == friday
     said = _call_clock_tool(monkeypatch, now=start + 86400, at=wednesday, alarm=alarm)
     assert f"The named time {_iso(friday)} still stands" in said and alarm.next_wake_at == wednesday
+    said = _call_clock_tool(monkeypatch, now=start + 86400 + 60, at=wednesday, alarm=alarm)  # the same request again
+    assert "does not move the wake-up" in said and f"The named time {_iso(friday)} still stands" in said
     _wake(clock, monkeypatch, "wake0002", start=wednesday, end=wednesday + 60)
     assert alarm.next_wake_at == friday and clock.store[WAKE_TARGET_STATE_KEY]["at"] == _iso(friday)
+    # One record holds one time: a call that takes the place of another still ahead says which it was.
+    said = _call_clock_tool(monkeypatch, now=wednesday + 90, at=friday + 600, alarm=alarm)
+    assert f"It replaces the named time {_iso(friday)}, still ahead." in said and alarm.next_wake_at == friday
     alarm.stop(source=clock_module.OWNER_STOP)
     _call_clock_tool(monkeypatch, now=wednesday + 3600, seconds=1800, alarm=alarm)
     alarm.start()

@@ -876,8 +876,8 @@ class BackgroundConsciousness:
 
             def schedule(st):
                 nonlocal due
-                # Start keeps the attempt Off left, or comes sooner by the rhythm (one chosen while off, a MAX lowered) or
-                # an earlier named time, bounded by the last wake/boot/skip.
+                # Start keeps the attempt Off left, or comes sooner: a sleep by the rhythm counted from now (one chosen
+                # while off, a MAX lowered, a failure's back-off) or by a named time, bounded by the last wake/boot/skip.
                 now = time.time()
                 rhythm, named = now + self._interval(st), target_ts(st.get(WAKE_TARGET_STATE_KEY))
                 due = rhythm if self._sleeps_past(rhythm) else max(self._next_wake_at, now)
