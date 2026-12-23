@@ -1,0 +1,314 @@
+"""My human's word by its address: opened, proved theirs, cited, filed in a place's note, shown to Safety (BIBLE P0, P5).
+
+That a message or a press is theirs is a fact of its one stored row, never of its delivery to this work. So a door that
+needs their word takes it in one of three forms (``cited_owner_basis``): their exact words that reached this run, the
+complete label they pressed, or the address of any message or press of theirs this focus may read (``row_at``). Safety
+reads, beside the rows this work holds, the rows its own calls name to it (``shown_rows``). An address proves who said
+it, where and when; what it covers is the judgment of the citing mind and of Safety, so it grants nothing.
+"""
+from __future__ import annotations
+
+import json
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+from ouroboros.store import StoreError
+
+OWNER_EVIDENCE = "owner_evidence"  # ``call_tool``'s own key, beside the target's arguments
+SHOWN = "shown_owner_row"  # a source of Safety's bundle outside ``owner_words.OWNER_SOURCES``: it answers no card
+_SHOWN_CHARS = 64 * 1024  # what the shown rows may take of one check's request
+
+
+def _mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def is_address(value: Any) -> bool:
+    from ouroboros.chat_chain import parse_address
+
+    try:
+        return bool(isinstance(value, str) and parse_address(value))
+    except ValueError:
+        return False
+
+
+def _accounts(ctx: Any) -> Mapping[str, Any]:
+    """Whose place rows are my human's now: one snapshot for one pass over rows."""
+    from ouroboros.owner_words import owner_place_accounts
+    from ouroboros.tool_access import canonical_data_root
+
+    return owner_place_accounts(canonical_data_root(ctx))
+
+
+def _opened(ctx: Any, address: str, accounts: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
+    """``(row, "")`` for the words my human wrote or pressed at ``address``, as they stand; else ``(None, why)``. Read now,
+    every time: this focus's own right to that exact ``memory_read``, the row, whose it is (``quotable_owner_row``: a place
+    row by the account its place confirms now, never a program's, a forward or a secret's outcome) and what the chat stored
+    of that message since (``message_now``). Speech heard in a call is a recognition, not their written word."""
+    from ouroboros.chat_chain import format_address, parse_address, resolve_row, row_address
+    from ouroboros.held_notes import tool_restriction
+    from ouroboros.owner_relay import owner_text, quotable_owner_row
+    from ouroboros.place_arrivals import message_now
+    from ouroboros.places import owner_confirmed_row
+    from ouroboros.presence_message_facts import sent_by_program
+    from ouroboros.tool_access import canonical_data_root
+
+    address, root = str(address or "").strip(), canonical_data_root(ctx)
+    try:
+        room = str(parse_address(address)["chat_id"])
+    except ValueError as exc:
+        return None, f"{exc}, as memory_read shows it"
+    read = {"room_id": room, "rows": True, "from": address, "to": address}
+    if tool_restriction(ctx, "memory_read", read) != (read, ""):
+        return None, "this work may not read that row with memory_read"
+    try:
+        row, found = resolve_row(root, address)
+        told = message_now(root, row, found["seq"]) if row else None
+    except (StoreError, OSError) as exc:
+        return None, f"that room's history cannot be read now ({type(exc).__name__}); try again"
+    if row is None:
+        return None, f"no stored row has that address ({found['status']})"
+
+    def by_them(event: Mapping[str, Any]) -> bool:
+        return owner_confirmed_row({**event, "historical_import": None}, accounts) and not sent_by_program(event)
+
+    now, words, original = told or (row, str(row.get("text") or "").strip(), None)
+    # The original tells whose a message is, also when a later edit forgets to say so.
+    if (row.get("source") == "live_call" or not quotable_owner_row(row, root, accounts=accounts) or sent_by_program(row)
+            or told and not by_them(original or now)):
+        return None, ("that row is not my human's own message or answer (another author's, a program's, a forward, "
+                      "speech heard in a call, or an account its place does not confirm as theirs)")
+    if words != str(row.get("text") or "").strip() or told and not by_them(now):  # nor when another hand put their old words back
+        return None, f"that message was changed or deleted later, by {format_address(row_address(now))}"
+    if not owner_text(row).strip():
+        return None, "that message holds no words of theirs, only a file"
+    return row, ""
+
+
+def row_at(ctx: Any, address: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    """``(row, "")`` for a word of my human's an act may stand on (``_opened``), else ``(None, why)``. A post an app made for
+    their account is none: Safety may be shown it and told so, an order has nobody to weigh that."""
+    from ouroboros.presence_message_facts import posted_via_app
+
+    row, refusal = _opened(ctx, address, _accounts(ctx))
+    if row is not None and posted_via_app(row):
+        return None, ("an app posted that message for their account, and nothing stored proves that they wrote it; "
+                      "call_tool's owner_evidence can still show it to Safety")
+    return row, refusal
+
+
+def evidence_refusal(ctx: Any, address: Any) -> Any:
+    """``None`` when a call may run with this ``owner_evidence``: the address opens a row of my human's, and this work
+    keeps it for its Safety checks (``shown_rows``; saved with the work's state, ``owner_wait.continuation_state``).
+    Else the result of a call that did not run, with the reason."""
+    from ouroboros.tools.tool_result import ToolResult
+
+    if address in (None, ""):
+        return None
+    named, accounts = str(address).strip(), _accounts(ctx)
+    row, refusal = _opened(ctx, named, accounts)
+    if row and _shown_view(ctx, named, row, accounts)[1] > _SHOWN_CHARS:
+        row, refusal = None, "that message is too long for a check to read beside the call; point at a shorter one"
+    if row is None:
+        return ToolResult(status="blocked", code="ACCESS_BLOCKED", meta={"operation_outcome": "completed_no_effect"},
+                          text=f"⚠️ TOOL_ACCESS_BLOCKED: nothing was executed. owner_evidence: {refusal}.")
+    # The newest last: this call's own is never the one left out for room.
+    ctx._owner_evidence = [*(kept for kept in getattr(ctx, "_owner_evidence", None) or () if kept != named), named]
+    return None
+
+
+def _corpus_item(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any = None) -> Dict[str, Any]:
+    """The row as a work's corpus holds one of theirs: its source, whole words, address, time and what it answers. A
+    card is named here by this row, not as an answer this work received: a link lets no call through unread
+    (``safety_records.owner_card_matches``)."""
+    from ouroboros.answer_facts import answered_card_source, is_answered_card
+    from ouroboros.dialogue_provenance import row_provenance
+    from ouroboros.presence_message_facts import place_row_facts
+    from ouroboros.safety_evidence import held_owner_source
+    from ouroboros.tool_access import canonical_data_root
+
+    root = canonical_data_root(ctx)
+    item = held_owner_source(address, row, root, {}, carried={"carried": True}, accounts=accounts)
+    if row_provenance(row) == "place":
+        sent = _mapping(row.get("transport"))
+        facts = place_row_facts(sent.get("conversation_id"), sent.get("message"), {"received": row.get("ts")})
+        told = {"ts": facts["origin"].get("ts"), "reply_to": facts["reply_to"]}  # when it was sent and what it answers
+        item.update(source="place_owner", **{key: value for key, value in told.items() if value})
+    if is_answered_card(item.get("reply_to")):
+        item["reply_to"] = {**item["reply_to"], "address": address}
+    card, asker = answered_card_source(row, root)
+    return {**item, **({"source_task_id": asker, "quiz_id": card["quiz_id"]} if card and card.get("quiz_id") else {})}
+
+
+def pressed_label(item: Mapping[str, Any]) -> str:
+    """The complete label of a press without words; a quiz bubble shows it behind its one-based number. "" for the rest."""
+    from ouroboros.answer_facts import OWNER_PRESS, entry_unrecorded, is_answered_card
+
+    content, card = item.get("content"), _mapping(item.get("reply_to"))
+    if item.get("source") != OWNER_PRESS or not isinstance(content, str) or entry_unrecorded(OWNER_PRESS, card):
+        return ""
+    if not (item.get("quiz_id") or is_answered_card(card)):
+        label = card.get("pressed_label")  # a living action's label is already whole
+        return label if isinstance(label, str) else ""
+    number, cut, label = content.partition(". ")
+    return label if cut and number.isascii() and number.isdecimal() and not number.startswith("0") else ""
+
+
+def _my_post(ctx: Any, item: Mapping[str, Any]) -> bool:
+    """A confirmed place row whose provider identity my send receipts now name: my own echo, never my human's."""
+    identity = (str(item.get("conversation_id") or ""), str(item.get("message_id") or ""))
+    if not all(identity) or not getattr(ctx, "drive_root", None):
+        return False
+    from ouroboros.own_sends import sent_identities
+    from ouroboros.tool_access import canonical_data_root
+
+    return identity in sent_identities(canonical_data_root(ctx))
+
+
+def cited_owner_basis(ctx: Any, owner_words: Any, *, call_speech: bool = False,
+                      select_press: Any = None, press_only: bool = False) -> Tuple[Dict[str, Any] | None, str]:
+    """``(basis, error)`` for my human's word a call stands on: the order for the work it starts, the choice it carries.
+
+    Provenance alone is verified. Exact words (``quote_in``, emphasis aside) inside one message of theirs that reached
+    THIS run: an owner door's (``OWNER_WORD_SOURCES``) or a confirmed place account's (``place_owner``; never forwarded,
+    unauthenticated or my own echo per ``_my_post``). The complete label they pressed, bare or with its bubble's number.
+    Or the address of any message or press of theirs this focus may read (``row_at``), wherever they said it. The basis
+    keeps the message whole with its source, ``basis: cited`` and the cited span, or the label with its card, never as
+    their words; later limits stay. The citing mind judges what it covers. Nothing cited: ``(None, "")``, my own work.
+    No match: the refusal says why, and nothing starts. ``select_press`` resolves matching presses to ``(match, error)``;
+    ``press_only`` excludes prose. ``call_speech`` (a model choice alone, the owner's decision of 11 November 2026) also
+    admits their speech in this call: the ``live_call`` span rides on the lead, never in the new work's owner corpus."""
+    from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_PRESS, accepted_answer_stamp, with_answer_limits, word_spans
+    from ouroboros.chronicle_quotes import quote_in
+    from ouroboros.delegated_owner_projection import copy_facts
+    from ouroboros.owner_held_state import post_answer_context
+    from ouroboros.owner_words import CITED, OWNER_WORD_SOURCES, PLACE_CONFIRMED, _dated_directives, directive_owner_rows, row_ref
+
+    wanted = str(owner_words or "").strip()
+    if not wanted:
+        return None, ""
+    presses: List[tuple] = []
+    if is_address(wanted):
+        row, refusal = row_at(ctx, wanted)
+        if row is None:
+            return None, f"owner_words names no message of your human: {refusal}."
+        item = _corpus_item(ctx, wanted, row)
+        if item["source"] not in (OWNER_PRESS, OWNER_CARD_INPUT) and not press_only:
+            return with_answer_limits({**item, "cited": item["content"], "basis": CITED}, post_answer_context(ctx)), ""
+        if not (label := pressed_label(item)):
+            return None, "owner_words names a row that is not a press of one complete label."
+        presses, wanted = [(item, label)], label
+    for row in () if press_only or presses else directive_owner_rows(ctx):  # owner-door rows here (never a reply target's words)
+        fact = _mapping(row.get("answer_input"))
+        if row["source"] in OWNER_WORD_SOURCES and quote_in(wanted, word_spans(row["text"], fact)):
+            if row["source"] == "owner_quiz_answer" or fact.get("quiz_id") or fact.get("card_id"):
+                for item, _, ref, _ in _dated_directives(ctx):
+                    if (item["source"] == row["source"] and item.get("content") == row["text"]
+                            and (ref or row_ref(item)) == row["ref"] and item.get("row_sha256") == row.get("row_sha256")
+                            and all(not fact.get(key) or fact[key] == item.get(key) for key in ("quiz_id", "source_task_id"))):
+                        return with_answer_limits({**accepted_answer_stamp(row, retained=True), **item, "cited": wanted,
+                                                   "basis": CITED, "carried": True}, post_answer_context(ctx)), ""
+            return {"source": row["source"], "content": row["text"], "cited": wanted, "basis": CITED, "carried": True,
+                    **({"msg_id": row["ref"]} if row.get("ref") else {}), **copy_facts(row, cited=True)}, ""
+    for item, _, _, _ in () if presses else _dated_directives(ctx):
+        if (label := pressed_label(item)) and wanted in (label.strip(), str(item["content"]).strip()):
+            presses.append((item, label))
+            if not select_press:
+                break
+    match, error = select_press(presses) if select_press else (presses[0] if presses else None, "")
+    if error or (press_only and not match):
+        return None, error or "owner_choice has no held press of the complete label in owner_words."
+    if match:
+        item, label = match
+        return with_answer_limits({**item, "cited": label, "basis": CITED, "carried": True}, post_answer_context(ctx)), ""
+    for item in getattr(ctx, "_owner_directives", None) or []:  # confirmed place events, with what they replied to
+        if (isinstance(item, dict) and item.get("source") == PLACE_CONFIRMED
+                and quote_in(wanted, str(item.get("content") or "")) and not _my_post(ctx, item)):
+            return {"source": "place_owner", "content": str(item.get("content") or ""), "cited": wanted, "basis": CITED,
+                    "carried": True, **{key: item[key] for key in ("msg_id", "reply_to") if item.get(key)}}, ""
+    # Only the own-call owner-caption branch records live_call directives; heard speech and
+    # Presence calls do not. A model choice may cite it without granting authority to the work.
+    for item in (getattr(ctx, "_owner_directives", None) or []) if call_speech else ():
+        if (isinstance(item, dict) and item.get("source") == "live_call"
+                and quote_in(wanted, str(item.get("content") or ""))):
+            return {"source": "live_call", "cited": wanted,
+                    **({"msg_id": item["msg_id"]} if item.get("msg_id") else {})}, ""
+    return None, ("owner_words were not found verbatim in any message of your human that reached this run (their "
+                  "confirmed account, not forwarded). Copy their exact words or the complete label they pressed, or "
+                  "cite their message or press by its row address.")
+
+
+def _said_in(ctx: Any, address: str) -> str:
+    """The room an address names, as every reader of a room calls it."""
+    from ouroboros.chat_chain import parse_address
+    from ouroboros.dialogue_provenance import RoomLabelResolver
+    from ouroboros.tool_access import canonical_data_root
+
+    return RoomLabelResolver(canonical_data_root(ctx)).label({"chat_id": parse_address(address)["chat_id"]})
+
+
+def note_text(ctx: Any, basis: Mapping[str, Any]) -> str:
+    """A cited message or press as a place's note keeps it, whole and by value: where and when they said it, its address
+    and that I filed it here; their words, or the label they pressed; then what it answers, under its own author. Never a
+    span: it would sign as theirs what the rest of the message may forbid."""
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, OWNER_PRESS
+
+    address = str(basis.get("msg_id") or "")
+    when = str(basis.get("ts") or basis.get(ANSWER_ACCEPTED_AT) or "")
+    where = ", ".join(filter(None, (_said_in(ctx, address) if is_address(address) else "", when, address)))
+    said = f"(pressed «{basis['cited']}» and wrote no words)" if basis["source"] == OWNER_PRESS else str(basis["content"])
+    answered = _mapping(basis.get("reply_to"))
+    about = (f"\n\nIt answers this, written by {answered.get('author') or 'an unrecorded author'}:\n{answered['text']}"
+             if str(answered.get("text") or "").strip() else "")
+    return f"[Said in {where or 'a message that reached this work'}; filed here by Ouroboros]\n{said}{about}"
+
+
+def _shown_view(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any) -> Tuple[Dict[str, Any], int]:
+    """One shown row as Safety reads it, and what it takes of the request."""
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, OWNER_PRESS
+    from ouroboros.presence_message_facts import posted_via_app
+
+    item, message = _corpus_item(ctx, address, row, accounts), _mapping(_mapping(row.get("transport")).get("message"))
+    said = {OWNER_PRESS: "their press of an offered option on the card in reply_to, with no words of their own (the label "
+                         "belongs to the card)", "owner_quiz_answer": "their answer to the card in reply_to; the card is not "
+                         "their wording", "place_owner": "a message from their confirmed account"}.get(item["source"], "their message")
+    unproven = ("Their account sent it; no stored fact proves that they typed it, and not a program or someone else on that "
+                "account. " if item["source"] == "place_owner" else "")
+    view = {"source": SHOWN, "said_as": item["source"],
+            "author": f"the owner, shown by this work: {said}{', posted by an app for it' * posted_via_app(row)}, "
+                      f"said in {_said_in(ctx, address)}",
+            "host_note": "Not addressed to this work or call: judge from the words, their time and room whether they cover "
+                         f"this act. {unproven}Later words of theirs in that room were not searched.",
+            **({"edited_at": message["edited_at"]} if message.get("edited_at") else {}),
+            **{key: item[key] for key in ("content", "msg_id", "ts", ANSWER_ACCEPTED_AT, "reply_to", "row_sha256") if item.get(key)}}
+    return view, len(json.dumps(view, ensure_ascii=False, default=str))
+
+
+def shown_rows(ctx: Any, arguments: Any = None) -> List[Dict[str, Any]]:
+    """My human's rows this work showed Safety, each opened again now, in the order they were shown: every address its
+    ``call_tool`` calls gave as ``owner_evidence`` (``evidence_refusal`` proved and kept it), then the one the checked call's
+    own ``owner_words`` names. Nothing is searched for: no prose, no tool result, no other work, no later message of theirs,
+    and each row says so. So one showing serves this work's later checks, and an edit or a deletion of that message or a
+    withdrawn account counts at the next one. A message this work itself received stands among its own rows, never twice.
+    They take at most ``_SHOWN_CHARS`` of a check together, the newest showings first; the rest, and a row that no longer
+    opens, are named without their words."""
+    from ouroboros.owner_words import _chat_ref, safety_owner_ids
+
+    named = [*(getattr(ctx, "_owner_evidence", None) or ()), _mapping(arguments).get("owner_words")]
+    if not (named := list(dict.fromkeys(value.strip() for value in reversed(named) if is_address(value)))):
+        return []
+    accounts, shown, left, room, held = _accounts(ctx), [], [], _SHOWN_CHARS, set().union(*safety_owner_ids(ctx))
+    for address in named:  # the newest showing first
+        row, refusal = _opened(ctx, address, accounts)
+        if row is None:
+            left.append(f"{address} does not open now: {refusal}")
+            continue
+        view, size = _shown_view(ctx, address, row, accounts)
+        if held & {f"row-sha256:{view['row_sha256']}", *([_chat_ref(row)] if row.get("client_message_id") else [])}:
+            continue
+        if size > room:
+            left.append(f"{address} is not repeated: newer showings take the room for it")
+            continue
+        room -= size
+        shown.insert(0, view)
+    return [*([{"source": SHOWN, "author": "host observation about rows this work showed; not owner words",
+                "content": "; ".join(reversed(left))}] if left else []), *shown]

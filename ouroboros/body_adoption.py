@@ -221,7 +221,7 @@ def tests_text(tests: Dict[str, Any]) -> str:
     if tests.get("missing"):
         return f"It is adopted without qualifying tests, as Cyber Pro allows: {tests['missing']}."
     said = summary(tests.get("not_this_change"))
-    return f"None of its red tests is this change's: {said}." if said else ""
+    return f"None of its red tests is known to be this change's: {said}." if said else ""
 
 
 def authorize_row(data_dir: pathlib.Path, row: Dict[str, Any], commit: str, *, reason: str,

@@ -153,6 +153,9 @@ test('the words of a fact follow its basis; a follower says nothing beside its m
     assert.equal(words('owner_words'), 'you asked for it');
     assert.equal(words('owner_press'), 'you pressed this option');
     assert.equal(words('mind'), 'Ouroboros switched to it');
+    // Its own model for the work, by its decision in Cyber Pro, is no passing switch; the card's face says it too.
+    assert.equal(words('mind', { own: true }), 'Ouroboros chose it in Cyber Pro');
+    assert.equal(leadView(lead(GLM, 'mind', { own: true })).faceWhy, 'Ouroboros chose it in Cyber Pro');
     assert.equal(words('light'), 'follows Light', 'any other basis is the role the work follows');
     assert.equal(words('circle'), 'its circle\'s model');
     assert.equal(basisWords('main'), 'follows Main', 'the popover and the sheet say it in words');
@@ -281,6 +284,12 @@ test('the popover quotes authored words intact, reuses Show all, and labels a pu
 
     c.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'owner_words', { cited: { ...cited, clipped: false } }) }) });
     assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Left gpt-6-astra · you asked for it');
+    // Its own choice for the work stays named as its own while a fallback answers; an inherited primary needs no name.
+    c.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'mind', { own: true }) }) });
+    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Left gpt-6-astra · Ouroboros chose it in Cyber Pro');
+    c.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'room') }) });
+    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Left gpt-6-astra');
+    c.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'owner_words', { cited: { ...cited, clipped: false } }) }) });
     assert.equal(c.popup().querySelector('.card-model-cited').textContent, cited.text);
     assert.equal(c.popup().querySelector('.card-model-cited-note'), null, 'a whole published span has no excerpt label');
     assert.equal(c.acts().length, 3);
