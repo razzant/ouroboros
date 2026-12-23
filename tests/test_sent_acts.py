@@ -590,12 +590,15 @@ def test_my_humans_private_work_that_a_place_started_is_named_alone_and_told_onc
     ("Telegram", {"actor": {"username": "", "first_name": "Example", "last_name": "person", "platform_actor_id": "42"},
                   "facts": ["direct_message"]}, "Telegram · Example person"),
     ("", {"provider": "slack", "actor": {"platform_actor_id": "U1"}, "facts": ["direct_message"]}, "slack · U1"),
-    ("Telegram", {"actor": {"display_name": "Example person"}, "facts": ["mention"], "conversation": {"title": "Moth club"}},
-     "Telegram · Moth club, opened by Example person"),
-    ("Slack", {"actor": {"display_name": "Example person"}}, "Slack · opened by Example person"),
+    ("Telegram", {"actor": {"display_name": "Example\nperson"}, "facts": ["mention"], "conversation": {"title": "Moth\nclub"}},
+     "Telegram · Moth club, after a message from Example person"),
+    ("Moth club (7)", {"actor": {"username": "moth_keeper"}, "conversation": {"title": "Moth club"}},
+     "Moth club (7) · after a message from moth_keeper"),
+    ("Telegram", {"conversation": {"title": 7}}, "Telegram · 7"),
+    ("Slack", {"actor": {"display_name": "Example person"}}, "Slack · after a message from Example person"),
     ("", {}, "A place")])
 def test_main_names_a_place_and_only_the_person_it_knows(label, event, named):
-    """In a group another person may have asked for the work: who opened the turn is all the program knows."""
+    """In a group another person may have asked for the work: whose message opened the turn is all the program knows."""
     assert steering.place_name({"presence": {"place": {"label": label}, "event": event}}) == named
 
 
@@ -647,7 +650,10 @@ def test_a_row_waits_for_a_busy_history_and_a_restart_in_between_loses_nothing(d
         desk.end(TARGET)
     desk.end(TELLER)
 
+    waits = []
+
     def busy(*_args, **_facts):
+        waits.append(store_access.bounded_wait(30))
         raise store.StoreBusy("held by another writer", reason="contention")
 
     def shown():
@@ -659,6 +665,7 @@ def test_a_row_waits_for_a_busy_history_and_a_restart_in_between_loses_nothing(d
         desk.catch_up()  # the refusal's own handler tries first
         desk.tick()
     assert shown() == ([], []) and len(desk.owed()) == 1
+    assert waits and not any(waits), "the supervisor's loop never stands before a busy store"
     if act == "a_places_start":  # a note of the last process keeps its letter alone
         restarted(desk)
     desk.tick()
