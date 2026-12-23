@@ -45,8 +45,13 @@ def drains_mail(task) -> bool:
 
 def is_reading(root, task_id: str, task: dict, *, running: bool, fences=None, drain_ended=None, canonical=None) -> bool:
     """``drain_ended``: the caller's own read of the actor's settlement, else read here. ``root`` is the actor's
-    drive (its mailbox, its settlement); ``canonical`` the data root whose owner Pause governs it, when they differ."""
-    if not running or dispatch_held(task):
+    drive (its mailbox, its settlement); ``canonical`` the data root whose owner Pause governs it, when they differ.
+    Of queued work only my human's saved opening reads (``conversation_lane.saved_opening``): with its first call."""
+    if not running:
+        from supervisor.conversation_lane import saved_opening
+        if not saved_opening(task):
+            return False
+    if dispatch_held(task):
         return False
     from ouroboros.owner_mailbox import mailbox_drain_ended
     from ouroboros.owner_pause import fence_closed, read_fence

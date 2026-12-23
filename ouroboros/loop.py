@@ -839,7 +839,7 @@ def _resume_continuation(tools: Any, carriers: tuple, messages: list, trace: dic
                 from ouroboros.loop_messages import restore_acknowledged_task_mail
                 restore_acknowledged_task_mail(tools._ctx, retry_mail_root, messages, seen)
         if carried is not None:
-            carried.reentered(tools._ctx, messages)
+            carried.reentered(tools._ctx, messages, answer_ready=bool(saved_working) and boundary == "candidate")
         revalidate_restored(tools._ctx, messages)  # before any send: held-note source rows no accepted request carried
         if saved or saved_pause or saved_working:  # a transcript saved before its opening's Reply source rode in it
             append_opening_reply(messages, tools._ctx)

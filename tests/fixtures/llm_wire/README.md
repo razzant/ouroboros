@@ -2,7 +2,7 @@
 
 Real SSE streams and non-stream JSON bodies, recorded from live provider routes on
 2026-09-13 with synthetic prompts (an etymology question that must call one `lookup`
-tool once or twice), and one structure-only export of a real task's stream (below). They are the offline evidence behind `tests/test_llm_wire_corpus.py`:
+tool once or twice), and structure-only exports of real task streams (below). They are the offline evidence behind `tests/test_llm_wire_corpus.py`:
 the stream assembler (`ouroboros/llm_stream.py`) must consume every `.sse` here without an
 exception and produce the same normalized shape as the `.json` sibling of the same request.
 
@@ -31,6 +31,11 @@ One exception: `claude-opus-5.5/twoblock_stream.sse` comes from a real task's re
 `physical_stream` (2026-10-20), because no synthetic prompt drew two thinking blocks. There
 every text and tool-argument value is filler of the same length (keys kept) and ids are
 fixture ids; frames, indices, signature prefixes and usage are as recorded.
+
+`zai/glm-5.4/tool_stream.sse` is a reduced structure-only export (direct Chat, 2026-12-20).
+It keeps two of the repeated reasoning frames, the tool call, final usage and `[DONE]`.
+Model, keys, indices, roles and terminal labels are as recorded; IDs, times, text, function,
+arguments and counts are synthetic. `test_zai_provider.py` replays it through the SDK.
 
 `openai-responses` was recorded on 2026-11-17 through the OpenAI SDK by the candidate's own client
 (`store: false`, no `include`): the stream's raw SSE bytes, and each non-stream reply and the next

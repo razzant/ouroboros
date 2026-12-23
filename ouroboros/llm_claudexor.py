@@ -29,7 +29,7 @@ from ouroboros.claudexor_model_recovery import (
 from ouroboros.credit_admission_evidence import FIELD as CREDIT_ADMISSIONS, from_dispatch
 from ouroboros.deadline_utils import llm_transport_timeout_sec
 from ouroboros.failure_classification import claudexor_no_model_work
-from ouroboros.kimi_code import ECHO_OWNER_KEY
+from ouroboros.reasoning_artifacts import ECHO_OWNER_KEY
 from ouroboros.gateways.claudexor import ClaudexorUnavailable, engine_at_least, _READ_TIMEOUT_SEC
 from ouroboros.gateways.claudexor_metadata import current_engine, model_gateway, remembered_engine
 from ouroboros.llm_attempt import (
@@ -1153,7 +1153,7 @@ class _ModelInvocation:
             # ordinary call admission reads this (``loop_output_exhaustion``). The finish stays unstated, as before.
             usage["claudexor"]["stateless_completed"] = True
         message = copy.deepcopy(message)
-        message.pop(ECHO_OWNER_KEY, None)  # only Kimi's own reply carries the host's echo stamp (kimi_code), never a body
+        message.pop(ECHO_OWNER_KEY, None)  # an engine reply cannot supply the host's Chat echo stamp
         bind_continuation_engine(message, turn_engine_identity(self.gateway))
         return message, usage
     async def offload(self, function, *args):

@@ -225,18 +225,18 @@ ouroboros/ — agent core and shared runtime (§6)
   local_role_order.py — strict local templates: one alternating-role resend on refusal, 10-min route record; dated route and server-declared tools in Settings › Models (§6 Prompt caching)
   server_window.py, size_refusal.py, window_learning.py — limits, refusals, retry schemas (§6)
   llm_stream.py, zai_chat.py — SSE assembly, Z.ai rejection (§6.2)
-  send_clock.py — Main prep clocks, candidate binding
-  transport_custody.py — attempt/loss facts, one-send scope, write-ahead timeout-repeat/exact unresolved-round Resume claims (§6.2)
+  send_clock.py — Main clocks, candidate binding, accepted echo adoption
+  transport_custody.py — attempt/loss facts, one-send scope, timeout-repeat/Resume claims (§6.2)
   openrouter_attribution.py — endpoint and app identity (§7)
   llm_observability.py — public call/round events and private wire custody
-  llm_probe.py — Provider Test can bill a short generation (§3); metadata reachability sends none (§6.2)
+  llm_probe.py — billable Provider Test (§3), reachability without generation (§6.2)
   net_transport.py — shared httpx transport: TCP keepalive, `OUROBOROS_EXTRA_CA_BUNDLE` (§7)
   model_wait.py — task/phase-bound quota/auth waits (§6 Quota and auth waits)
   owner_model.py, lead_fact.py — durable work-local primary/processing, text-free wake, acting `work_lead` (§6)
   openai_chat_custom.py, openai_chat_dispatch.py — direct OpenAI Chat codec/dispatch: custom first, exact-dialect fallback, task-local `none` last
-  request_wire_contract.py, request_wire_resolution.py, request_wire_receipts.py, request_wire_attempt.py, request_wire_custom_validation.py, request_wire_prework.py, request_wire_recovery.py, request_wire_refusal.py, request_wire_google.py, request_wire_temperature.py, effort_evidence.py — exact-route adaptation: refusal, pre-work evidence and effort (§10.13)
+  request_wire_contract.py, request_wire_resolution.py, request_wire_receipts.py, request_wire_attempt.py, request_wire_custom_validation.py, request_wire_prework.py, request_wire_recovery.py, request_wire_refusal.py, request_wire_google.py, request_wire_temperature.py, effort_evidence.py — route adaptation: refusals (Z.ai 1214, docs 2026-12-22), pre-work evidence, effort (§10.13)
   anthropic_native_custody.py, openai_responses_custody.py — same-route replay custody: whole Anthropic reasoning blocks and Responses turns
-  reasoning_artifacts.py — fail-closed sealed/portable reasoning (`SIGNED_PORTABLE` decays until re-probed)
+  reasoning_artifacts.py — key-bound Chat echo; sealed/portable reasoning (`SIGNED_PORTABLE`, re-probe)
   merge_receipts.py — task-owned PR merge intent, readback, receipt (§6)
   upgrade_notices.py, notice_receipts.py — once-only owner notices with chat receipts (§7)
   local_model.py, local_model_autostart.py, local_model_launch.py, local_model_probe.py — built-in llama-cpp server (§3)

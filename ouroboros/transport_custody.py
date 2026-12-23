@@ -389,6 +389,18 @@ def attempt_end_known(capture: Any, error: BaseException | None) -> bool:
     return capture.state == "settled" or (type(status) is int and status >= 400)
 
 
+def lost_answer_on_chain(error: BaseException) -> bool:
+    """A sent attempt with a cut stream or no known reply. A price alone cannot close a cut stream.
+
+    Callers handle typed provider errors first: a numeric error frame can also mark a stream incomplete.
+    """
+    capture = _capture_on_chain(error)
+    return (getattr(capture, "state", None) in {"dispatched", "settled", "unresolved"}
+            and not stream_rejected_on_chain(error) and outcome_unknown_on_chain(error)
+            and (stream_incomplete_on_chain(error)
+                 or not (attempt_end_known(capture, error) or http_response_on_chain(error))))
+
+
 _REFUSAL_STREAM_BINDING_CONFLICTS = ("generation_conflict", "generation_binding_error")
 
 
