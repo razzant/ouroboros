@@ -36,7 +36,7 @@ from .lib.telegram_api import (
 from .lib.telegram_state import (
     _state_file, _load_settings, _is_silent_mode_enabled,
     _silent_progress, _set_silent_msg, _clear_silent_msg, _subagent_cards_enabled,
-    _mirror_progress_enabled, _render_subagent_card, _data_dir,
+    _mirror_progress_enabled, _render_subagent_card, _reply_wait_here, _data_dir,
     _load_runtime_state, _child_row_held_for_root, _child_final_report,
     _mirror_options, _owner_message_seen, _owner_ingress_fields, _confirmed_edit,
     _quiet_progress, _reply_target, _reply_ingress_transport, _carried_here, _bridged,
@@ -1062,9 +1062,11 @@ def _make_outbound(api, cue: TypingCue | None = None):
 
             # Progress telemetry and a root's own card rows → dropped by default (a child's row waits above,
             # then goes as before); the typing indicator already signals "working". Opt in via the toggle.
-            # A row the host types as a terminal receipt (Wrap up's saved work) is no progress: it goes.
+            # A row the host types as a terminal receipt (Wrap up's saved work) is no progress: it goes; so do the two
+            # lines of a reply that waits for its model.
             if (event.get("is_progress") or (event.get("card_row") and event.get("delegation_role") != "subagent"
-                                             and event.get("terminal_receipt") != "retained_work")) and not _mirror_progress_enabled(local_settings):
+                                             and event.get("terminal_receipt") != "retained_work")) and not (
+                                                 _reply_wait_here(event) or _mirror_progress_enabled(local_settings)):
                 return
 
             # A routing receipt is a typed annotation (suppress_bubble, no text): its owner notice is ONE message
