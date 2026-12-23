@@ -34,7 +34,7 @@ def _result(**overrides):
 @pytest.mark.parametrize("phase", ["done", "error", "cancelled"])
 def test_model_final_answer_is_mirrored_whole_for_every_terminal_phase(phase):
     # The mind's own words ride the row uncut, whatever word the host folded:
-    # a Failed task that explains itself is still Ouroboros speaking.
+    # a Failed or cut-off task that explains itself is still Ouroboros speaking.
     assert mirrored_answer(_result(), phase) == {"completion_answer": ANSWER.strip()}
 
 
@@ -394,13 +394,102 @@ def test_a_no_answer_ending_carries_its_web_facts_beside_its_unchanged_text(tmp_
     canonical = f"{TASK_CAUSE_PHRASES[reason]}." if known else f"{reason}."
     salvage = ("Preserved intermediate output (not a final answer): Two update scenarios remain unchecked."
                if salvaged else "")
-    assert event["text"] == "Launch › Ship release · Failed\n" + " ".join(p for p in (canonical, salvage) if p)
+    assert event["text"] == "Launch › Ship release · Stopped\n" + " ".join(p for p in (canonical, salvage) if p)
     assert (meta["task_name"], meta["project_name"]) == ("Ship release", "Launch")
     assert "completion_answer" not in meta and meta["completion_reason"] == canonical
     notice = meta["completion_notice"]
-    assert (notice["phase"], notice["detail"], notice["salvage"]) == ("error", canonical, salvage)
+    assert (notice["phase"], notice["detail"], notice["salvage"]) == ("cancelled", canonical, salvage)
     assert notice["cause"] == (canonical if known else TASK_CAUSE_PHRASES["reason_undescribed"])
     assert notice["undescribed"] == ([] if known else [reason])
+
+
+def _main_ending(root):
+    """Main's saved ending row as a page reads it now."""
+    from ouroboros.gateway.history import make_chat_history_endpoint
+
+    response = asyncio.run(make_chat_history_endpoint(root)(SimpleNamespace(query_params={"chat_id": "1"})))
+    return next(row for row in json.loads(response.body.decode("utf-8"))["messages"]
+                if row.get("system_type") == "project_completion_summary")
+
+
+def _cut_off(**overrides):
+    from ouroboros import outcomes
+
+    reason = "provider_unavailable"
+    return {"status": "failed", "reason_code": reason, "result": "", "task_attempt": 0, **overrides,
+            "outcome_axes": outcomes.terminal_outcome_axes(lifecycle="failed", execution=outcomes.EXECUTION_INFRA_FAILED,
+                                                           reason_code=reason, review_trigger="worker_terminal")}
+
+
+def test_a_cut_off_works_row_carries_its_cards_offer_live_and_afresh_on_every_read(tmp_path, monkeypatch):
+    """The person who reads a cut-off work's ending in Main continues it from there (DESIGN "Project completion
+    mirror"): the row is sent with the offer its card has, and a later read states what became of it, from the work's
+    own record, never from the row's saved copy. A row whose words are the work's answer offers nothing."""
+    from ouroboros.owner_continue import continuation_offer
+    from ouroboros.task_results import load_task_result, write_task_result
+
+    dialogue_test.confirm_first_use(tmp_path)
+    event = _enqueue_row(tmp_path, monkeypatch, _cut_off())
+    write_task_result(tmp_path, "root-project", "failed", project_id="launch", chat_id=2, title="Ship release",
+                      **{key: value for key, value in _cut_off().items() if key != "status"})
+    sent = event["progress_meta"]["continuation_offer"]
+    assert (sent["eligible"], sent["cause"]) == (True, "provider_unavailable")
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(message_bus, "load_state", lambda: {"session_id": "s", "owner_id": 7})
+    monkeypatch.setattr(message_bus, "publish_event", lambda *_a, **_k: None)
+    bridge, frames = message_bus.LocalChatBridge({}), []
+    bridge._broadcast_fn = frames.append
+    monkeypatch.setattr(message_bus, "get_bridge", lambda: bridge)
+    message_bus.send_with_budget(1, event["text"], task_id="root-project", role="system",
+                                 system_type="project_completion_summary", progress_meta=event["progress_meta"])
+    live = next(frame for frame in frames if frame.get("type") == "chat")
+    row = _main_ending(tmp_path)
+    stored = load_task_result(tmp_path, "root-project")
+    assert live["continuation_offer"] == sent
+    assert row["continuation_offer"] == continuation_offer(stored, "root-project") and row["continuation_offer"]["eligible"]
+
+    write_task_result(tmp_path, "root-project", "failed",
+                      continued_by={"successor_task_id": "root-project-c1", "action_nonce": "n1", "state": "admitted"})
+    went_on = _main_ending(tmp_path)
+    assert went_on["continuation_offer"] == {"eligible": False, "refusal": "already_continued",
+                                             "successor_task_id": "root-project-c1", "state": "admitted"}
+    assert [went_on[key] for key in ("text", "completion_notice", "terminal_time")] == \
+        [row[key] for key in ("text", "completion_notice", "terminal_time")], "the attempt keeps its word, cause and time"
+
+
+def test_an_authored_ending_offers_nothing_in_main_and_a_refused_one_no_button(tmp_path, monkeypatch):
+    from ouroboros.owner_continue import continuation_offer
+
+    answered = _enqueue_row(tmp_path / "a", monkeypatch, _result())["progress_meta"]
+    refused = _cut_off(deadline_at="2020-01-01T00:00:00+00:00")
+    assert continuation_offer(refused, "root-project")["refusal"] == "hard_limit_reached"
+    ended = _enqueue_row(tmp_path / "b", monkeypatch, refused)["progress_meta"]
+    assert "continuation_offer" not in answered and "continuation_offer" not in ended
+
+
+@pytest.mark.parametrize("facts, phase", [
+    (_cut_off(), "cancelled"),
+    ({"status": "completed", "outcome_axes": {"execution": {"status": "ok"}, "artifacts": {"status": "missing"}}}, "warn"),
+    ({"status": "completed", "outcome_axes": {"execution": {"status": "ok"}, "review": {"status": "fail"}}}, "error"),
+    ({}, "error"),  # its facts cannot say: the published word stays
+])
+def test_a_red_ending_row_saved_before_reads_by_todays_rule_everywhere_it_is_drawn(tmp_path, facts, phase):
+    """Before, ``error`` also named cut-off work and a delivered answer whose files were lost. The feed and the search
+    results read such a row by the one rule of today, from the row's own facts; its published text is never rewritten."""
+    from ouroboros.gateway.chat_search import _candidate
+
+    dialogue_test.confirm_first_use(tmp_path)
+    saved = {"ts": "2026-12-16T00:00:03Z", "direction": "system", "chat_id": 1, "type": "project_completion_summary",
+             "task_id": "root-project", "project_id": "launch", "project_name": "Launch", "task_name": "Ship release",
+             "text": "Launch › Ship release · Failed", **facts,
+             "completion_notice": {"neutral": False, "detail": "", "phase": "error", "cause": "What happened."}}
+    logs = tmp_path / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    (logs / "chat.jsonl").write_text(json.dumps(saved) + "\n", encoding="utf-8")
+    row = _main_ending(tmp_path)
+    assert (row["completion_notice"]["phase"], row["completion_notice"]["cause"]) == (phase, "What happened.")
+    assert row["text"] == saved["text"]
+    assert _candidate(saved, tmp_path)["completion_notice"] == row["completion_notice"]
 
 
 def _deliver(root, monkeypatch, chat_id, text, *, ts, task_id="root-project", delivery_id=""):

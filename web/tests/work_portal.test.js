@@ -3251,3 +3251,111 @@ for (const scenario of ['worker mints retry', 'older history after retry ends', 
         } finally { f.close(); }
     });
 }
+
+// The System row of a Project work that ended before its result (ending_continue.js; DESIGN "Project completion mirror"):
+// it offers the Continue its card offers and, once the work went on, says so with the continuation's present state, live
+// and after a reload alike, while its own outcome, cause and time stay what they were.
+const PROVIDER = 'The task could not get a usable model answer, so it could not finish.';
+const cutRow = (id = 'w-1', offer = { eligible: true, cause: 'provider_unavailable', refusal: '' }, extra = {}) => ({
+    role: 'system', system_type: 'project_completion_summary', task_id: id, project_id: 'p-1', project_name: 'Audit',
+    task_name: 'Compare notes', delivery_id: `project-completion:${id}`, status: 'failed', ts: '2026-10-10T12:00:20Z',
+    content: `Audit › Compare notes · Stopped\n${PROVIDER}`, text: `Audit › Compare notes · Stopped\n${PROVIDER}`,
+    outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed', reason_code: 'provider_unavailable' } },
+    completion_notice: { neutral: false, detail: PROVIDER, phase: 'cancelled', cause: PROVIDER, undescribed: [], salvage: '' },
+    ...(offer ? { continuation_offer: offer } : {}), ...extra });
+const endedRow = (id, phase, extra = {}) => cutRow(id, null, { completion_notice: { neutral: false, detail: '', phase, cause: '', undescribed: [], salvage: '' }, ...extra });
+const goesOn = { eligible: false, refusal: 'already_continued', successor_task_id: 'w-1-c1', state: 'admitted' };
+const rowFor = (f, id = 'w-1') => messages(f).find((node) => node.dataset.deliveryId === `project-completion:${id}`);
+// What the row says at its end: its Continue control, or `Continued` and the chip beside it.
+const rowEnd = (f, id) => (rowFor(f, id)?.querySelector('.project-ending-next')?.children || []).map((node) => node.textContent);
+const rowHead = (f, id) => rowFor(f, id).querySelector('.project-ending-head').children.map((node) => node.textContent).join('');
+const HEAD = `Compare notes Stopped · ${PROVIDER}`;
+const admitted = (before = 'w-1', next = 'w-1-c1') => ({ data: { type: 'owner_continue_admitted', task_id: next, predecessor_task_id: before } });
+const liveSuccessor = (extra = {}, id = 'w-1-c1') => partial([work({ ...audit, activity_id: id }, extra)]);
+
+test('a cut-off work\'s ending row offers Continue only while the server does; card and row send one request', async () => {
+    const details = { 'w-1': failedDetail({ continuation_offer: { eligible: true, cause: 'provider_unavailable' } }) };
+    const sent = [];
+    const continues = new Proxy({}, { get: (_all, id) => { sent.push(id);
+        return { ok: true, task_id: id, successor_task_id: 'w-1-c1', state: 'admitted' }; } });
+    const f = fixture({ details, continues });
+    try {
+        f.frame(startedAudit);
+        f.state({});
+        f.frame(cutRow());
+        await settle();
+        assert.equal(rowHead(f), HEAD, 'the word and the cause on one line');
+        assert.equal(rowFor(f).querySelector('.ui-status').dataset.tone, 'neutral', 'calm, never the failure\'s red');
+        assert.deepEqual(rowEnd(f), ['Continue']);
+        assert.deepEqual(controls(f, 'w-1'), ['Continue'], 'the card offers the same');
+        for (const [id, offer] of [['w-2', { eligible: false, cause: 'deadline', refusal: 'hard_limit_reached' }], ['w-3', null]]) {
+            f.frame(cutRow(id, offer));
+            assert.deepEqual(rowEnd(f, id), [], 'no offer, no button');
+        }
+        details['w-1'] = failedDetail({ continuation_offer: goesOn, continued_by: { successor_task_id: 'w-1-c1', state: 'admitted' } });
+        const press = (button) => button.onclick({ stopPropagation() {} });
+        const [row, card] = [rowFor(f).querySelector('[data-continue-task]'), f.card('w-1').querySelector('[data-continue-task]')];
+        await Promise.all([press(row), press(card)]);
+        await settle();
+        assert.deepEqual(sent, ['w-1'], 'one request, wherever it was pressed');
+        assert.deepEqual(rowEnd(f), ['Continued'], 'an admission, never a claim that the continuation started');
+        assert.deepEqual(controls(f, 'w-1'), ['Continued'], 'the card follows the row\'s press');
+        assert.equal(rowHead(f), HEAD, 'the attempt keeps its outcome and cause');
+    } finally { f.close(); }
+});
+
+test('a Continue from another tab turns the row live; a reload says the same from the page\'s own facts', async () => {
+    const f = fixture();
+    try {
+        f.frame(cutRow());
+        const row = rowFor(f), reference = row.querySelector('[data-intent="open-project"]');
+        assert.deepEqual(rowEnd(f), ['Continue']);
+        f.emit('log', admitted());
+        assert.deepEqual(rowEnd(f), ['Continued'], 'the socket\'s word needs no card and no request');
+        assert.deepEqual([f.posts, f.reads], [[], []]);
+        f.state(liveSuccessor());
+        assert.deepEqual(rowEnd(f), ['Continued', 'Working'], 'the census says what the continuation does now');
+        f.state(liveSuccessor({ activity: 'paused' }));
+        assert.deepEqual(rowEnd(f), ['Continued', 'Paused']);
+        f.state(liveSuccessor({ confirmed: false, activity: 'unknown' }));
+        assert.deepEqual(rowEnd(f), ['Continued'], 'an unconfirmed state is not told');
+        f.state(partial([]));
+        assert.deepEqual(rowEnd(f), ['Continued'], 'nor is one the census dropped');
+        f.frame(endedRow('w-1-c1', 'done', { completion_answer: 'The audit is complete.' }));
+        assert.deepEqual(rowEnd(f), ['Continued', 'Done'], 'its own ending in this feed is');
+        assert.ok(rowFor(f) === row && row.querySelector('[data-intent="open-project"]') === reference, 'the row and its reference stay mounted');
+        assert.equal(rowHead(f), HEAD);
+    } finally { f.close(); }
+    const saved = (row, n) => ({ ...row, history_id: `chat:${n}`, history_position: { source: 'chat', offset: n } });
+    for (const [rows, state, expected] of [
+        [[cutRow('w-1', goesOn)], partial([]), ['Continued']],
+        [[cutRow('w-1', goesOn)], liveSuccessor(), ['Continued', 'Working']],
+        [[cutRow('w-1', goesOn), endedRow('w-1-c1', 'done', { completion_answer: 'The audit is complete.' })], partial([]), ['Continued', 'Done']],
+        // Cancelled before it started: the row still says it went on, and what became of that.
+        [[cutRow('w-1', goesOn), endedRow('w-1-c1', 'cancelled')], partial([]), ['Continued', 'Stopped']],
+        // The continuation was cut off and went on in its turn: the last one admitted is the present.
+        [[cutRow('w-1', goesOn), cutRow('w-1-c1', { ...goesOn, successor_task_id: 'w-1-c2' })],
+            partial([work({ ...audit, activity_id: 'w-1-c2' })]), ['Continued', 'Working']],
+    ]) {
+        const g = fixture({ history: rows.map((row, n) => saved(row, n + 1)) });
+        try {
+            await g.instance.refreshHistory({ revision: 1 });
+            g.state(state);
+            assert.deepEqual(rowEnd(g), expected, JSON.stringify([rows.length, expected]));
+            assert.equal(rowHead(g), HEAD, 'a reload changes neither the word nor the cause');
+        } finally { g.close(); }
+    }
+});
+
+test('a Continue heard while the window is hidden reaches the ending row on return, without a card', async () => {
+    const f = fixture({ held: true });
+    try {
+        f.frame(cutRow());
+        assert.deepEqual(rowEnd(f), ['Continue']);
+        f.visible(false);
+        f.emit('log', admitted());
+        f.visible(true);
+        await settle();
+        assert.deepEqual(rowEnd(f), ['Continued']);
+    } finally { f.close(); }
+});

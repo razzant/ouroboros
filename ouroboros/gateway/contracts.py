@@ -325,8 +325,7 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     client_message_id: NotRequired[str]
     subagents_mode: NotRequired[Literal["swarm"]]  # Accepted owner message, never a client claim.
     transport: NotRequired[TransportMetadata]
-    # Typed message kind; role alone selects authorship (DESIGN: Chat authorship and System rows).
-    system_type: NotRequired[str]
+    system_type: NotRequired[str]  # Typed message kind; role alone selects authorship (DESIGN: Chat authorship and System rows).
     # Live frame only: a routing refusal's System row names the carrier its receipt selected (routing_ack = the ACK).
     routing_notice_carrier: NotRequired[Literal["routing_ack", "system"]]
     # Host placement of a task's System row: timeline or Reviews; absent = ordinary. card_row_id is stable.
@@ -346,6 +345,7 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     project_row_address: NotRequired[str]  # that mirror's answer row in its Project, by delivery identity (DESIGN)
     completion_reason: NotRequired[str]  # one recorded nonclean-outcome fact beside the answer
     completion_notice: NotRequired[Dict[str, Any]]  # terminal view incl. typed provider_incident; Main adds cause and undescribed codes
+    continuation_offer: NotRequired[Dict[str, Any]]  # ContinuationOffer of that ending when it was sent; a history read restates it
     delivery_id: NotRequired[str]  # stable logical publication identity across transport retries
     set_at: NotRequired[str]  # a `reminder` row's provenance, live frame only (its text carries the signature): when written
     scheduled_for: NotRequired[str]  # a `reminder` row: the due point it was written for
