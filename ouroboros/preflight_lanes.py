@@ -22,8 +22,13 @@ def record_lane(evidence, lane, result, **facts) -> None:
     evidence.setdefault("containment_tokens", []).append(fact("containment_token", ""))
 
 
-class Leaked(Exception):
-    """A session asked again left processes alive: the gate refuses as it does for a pass that did."""
+class Stopped(Exception):
+    """A repeat ended the run, as it does for a first pass: it left processes alive (``cause``: ``containment``), or with
+    the change it is red itself (``pytest_exit``)."""
+
+    def __init__(self, message: str, cause: str):
+        super().__init__(message)
+        self.cause = cause
 
 
 class Lanes:
@@ -88,12 +93,17 @@ class Lanes:
             code, leaked, journal = result.get("returncode"), result.get("reap_error"), result.get("journal")
         else:
             label = f"again-{self.asked}"
-            code, _said, leaked = self.pytest(repeat_pass(spec, ids, label, alone=alone, temp_root=self.temp_root,
-                                                          inventory_dir=self.evidence["path"], here=here))[:3]
+            code, said, leaked = self.pytest(repeat_pass(spec, ids, label, alone=alone, temp_root=self.temp_root,
+                                                         inventory_dir=self.evidence["path"], here=here))[:3]
             journal = self.evidence["path"] / f"inventory-{label}.jsonl"
         if leaked:
-            raise Leaked(_containment_failed(f"again-{self.asked}", leaked, self.max_output))
-        return whose.read_session(journal, code)._replace(missing=missing) if journal else whose.Session(missing=missing)
+            raise Stopped(_containment_failed(f"again-{self.asked}", leaked, self.max_output), "containment")
+        session = whose.read_session(journal, code) if journal else whose.Session()
+        if session.itself and here:
+            raise Stopped(_diagnosis("⚠️ PRE_PUSH_TEST_ERROR: a repeat of the red tests failed as a session", "A check of the whole "
+                                     "session made it red, which no test answers for. Its words are in the output.", said, self.max_output),
+                          "pytest_exit")
+        return session._replace(missing=missing)
 
     def with_change(self, red) -> list:
         """``[(spec, tries, unanswered)]`` of the red lanes, ``red`` as ``[(spec, session)]``."""
@@ -127,12 +137,14 @@ class Lanes:
     def _forget_built(self) -> str:
         """Remove what this run's sessions built for each other (``tests/_worlds.py``: copies of the source, installed
         bodies): laid out by the changed code, it would answer for a starting commit."""
-        from ouroboros.test_environment import SCRATCH_MARKER
+        from ouroboros.test_environment import SCRATCH_MARKER, SHARED_BY_THE_RUN, retention_markers
         from ouroboros.test_evidence import remove_scratch_tree
 
         try:
             for marker in list(Path(self.shared).glob(f"*/{SCRATCH_MARKER}")):
-                if "shared test " in marker.read_text(encoding="utf-8"):
+                if SHARED_BY_THE_RUN in marker.read_text(encoding="utf-8"):
+                    if held := retention_markers(marker.parent):
+                        return f"what the change's tests built is kept for you: {held[0].parent.name}"
                     remove_scratch_tree(marker.parent)
         except (OSError, RuntimeError, ValueError) as exc:
             return f"what the change's tests built is still there: {exc}"

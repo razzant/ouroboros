@@ -8,13 +8,14 @@ change, then on each commit the change started from. Four answers follow.
 - ``before``: red the same way on a starting commit. It says something about the computer or that commit.
 - ``flaky``: a failure seen once and not again when the test was asked alone. A break that shows only beside other
   tests reads so too, as in CI's own retry: the author and the seats are told what it said.
-- ``unsettled``: one of those questions got no answer. Never called broken, never counted as passed.
+- ``unsettled``: one of those questions got no answer, or a worker died under the test and nothing says why, which the
+  test alone cannot answer for. Never called broken, never counted as passed.
 
-Only ``broken`` and ``unsettled`` stop a change (``stops``). A failure is the same when each one the test alone shows
-with the change was seen without it: the same phase, exception type and source statements (``preflight_inventory.SOURCE``
-``_cause``), no line numbers and no values. Where the change edited a statement on the way, the functions it went
-through and its words tell it; one whose cause could not be read is the same as none. A text that held still in both attempts and
-reads otherwise on the starting commit decides nothing and is shown: one more name in an already red list looks like
+Only ``broken`` and ``unsettled`` stop a change (``stops``). A test fails the same way when each failure it shows alone
+with the change was seen without it: the same case and phase, exception types and source statements
+(``preflight_inventory.SOURCE`` ``_cause``), no line numbers and no values. A statement the change edited is the same
+one while the words are; one whose cause could not be read is the same as none. A text that held still in both attempts
+and reads otherwise on the starting commit decides nothing and is shown: one more name in an already red list looks like
 that. A session that did not come to its own end answers only with its reds (``whole``).
 
 The commit gate (``preflight_runner``) and the local runner (``scripts/run_tests.py --whose``) own trees, processes and
@@ -37,10 +38,11 @@ class Session(NamedTuple):
     expected: frozenset = frozenset()  # collected to run
     finished: frozenset = frozenset()
     skipped: frozenset = frozenset()
-    failures: dict = {}  # id or module -> [[phase, cause, text], ...]
+    failures: dict = {}  # id or module -> [(phase, cause, text, the function each step of the cause stands in), ...]
     collected: bool = False  # a collection was recorded, so an id it lacks does not exist in that tree
     missing: frozenset = frozenset()  # modules asked for that this tree does not hold
     whole: bool = False  # it ended by itself, and the reds it names are why it ended as it did
+    itself: bool = False  # a check of the whole session made it red, which no test can answer for
 
     def unrun(self) -> list:
         """Tests this session was to run and has no answer for: a dead worker leaves its queue behind."""
@@ -75,17 +77,17 @@ def read_session(path, returncode) -> Session:
             if row["event"] in ("report", "collector") and row["outcome"] == "failed":
                 phase = "collect" if row["event"] == "collector" else LOST if row["when"] == "???" else row["when"]
                 phase += f" of {row['case']}" if row.get("case") else ""  # a subtest is a failure by itself
-                found, seen = failures.setdefault(row["nodeid"], []), [phase, row["cause"], row["text"]]
+                found, seen = failures.setdefault(row["nodeid"], []), (phase, row["cause"], row["text"], row.get("within", []))
                 if seen not in found:  # every xdist worker reports a module that does not collect
                     found.append(seen)
-        reports = [row for row in rows if row["event"] == "report"]
+        ended = [row["nodeid"] for row in rows if row["event"] == "report" and row["when"] == "teardown"]
         return Session(
-            expected=frozenset(node for ids in collected for node in ids),
-            finished=frozenset(row["nodeid"] for row in reports if row["when"] == "teardown"),
-            skipped=frozenset(row["nodeid"] for row in reports if row["outcome"] == "skipped"),
-            failures=failures, collected=bool(collected),
+            expected=frozenset(node for ids in collected for node in ids), finished=frozenset(ended),
+            skipped=frozenset(row["nodeid"] for row in rows if row["event"] in ("report", "collector") and row["outcome"] == "skipped"),
+            failures=failures, collected=bool(collected), itself="session_red" in end,
             whole=returncode in (0, 1, 5) and "exitcode" in end and end["exitcode"] in (None, returncode)
-            and "session_red" not in end and (returncode == 1) is bool(failures) and all(ids == collected[0] for ids in collected))
+            and "session_red" not in end and (returncode == 1) is bool(failures) and len(ended) == len(set(ended))
+            and bool(collected) and all(ids == collected[0] for ids in collected))
     except (OSError, ValueError, KeyError, TypeError):
         return Session()
 
@@ -140,24 +142,40 @@ def attempts(first: Session, run_unrun, run_alone) -> tuple:
     return tries, unanswered
 
 
+def _killed(failures: list) -> bool:
+    return any(phase == LOST and len(cause) == 1 for phase, cause, *_words in failures)  # no time limit ended it
+
+
 def _readable(failures: list) -> bool:
-    return all(cause for _phase, cause, _text in failures)
+    return all(cause for _phase, cause, *_words in failures)
+
+
+def _edited(step: str, step0: str, body: str, body0: str) -> bool:
+    """Whether the change rewrote a statement: neither version stands in the other's function. One that still does is
+    another step of it."""
+    (place, _, now), (place0, _, was) = step.partition(": "), step0.partition(": ")
+    return bool(body and body0) and place == place0 and was not in body and now not in body0
+
+
+def _alike(here, there) -> bool:
+    (phase, cause, text, *within), (phase0, cause0, text0, *within0) = here, there
+    if not cause or (phase, cause) == (phase0, cause0):
+        return bool(cause)
+    return bool(within and within0) and (phase, len(cause), text) == (phase0, len(cause0), text0) and all(
+        step == step0 or _edited(step, step0, body, body0) for step, step0, body, body0 in zip(cause, cause0, within[0], within0[0]))
 
 
 def same_failure(here: list, there: list) -> bool:
-    def told(phase, cause, text) -> set:
-        return {(phase, *cause), (phase, *(step.partition(": ")[0] for step in cause), text)} if cause else set()
-
-    known = set().union(*(told(*failure) for failure in there))
-    return all(told(*failure) & known for failure in here)
+    return all(any(_alike(failure, known) for known in there) for failure in here)
 
 
 def _texts(failures: list) -> list:
-    return [text for _phase, _cause, text in failures]
+    return [failure[2] for failure in failures]
 
 
-def _steady(failures: list) -> list:
-    return [re.sub("0x[0-9a-fA-F]+", "0x", text) for text in _texts(failures)]
+def _shown(failures: list, known: Iterable = ()) -> list:
+    """Failures as a record keeps them, first those that ``known`` ones do not tell."""
+    return [list(failure[:3]) for failure in sorted(failures, key=lambda failure: same_failure([failure], list(known)))]
 
 
 def judge(tries: dict, unanswered: Iterable[str], starts: list) -> dict:
@@ -168,7 +186,11 @@ def judge(tries: dict, unanswered: Iterable[str], starts: list) -> dict:
         reds = [failures for kind, failures in seen if kind == "red"]
         if not reds:
             continue
-        row = {"id": node, "failures": reds[-1]}
+        row = {"id": node, "failures": _shown(reds[-1])}
+        if _killed(reds[0]) and len(seen) > 1 and not (seen[-1][0] == "red" and _killed(reds[-1])):
+            record["unsettled"].append({"id": node, "failures": _shown(reds[0]),
+                                        "why": "its worker died and nothing says why; alone it did not"})
+            continue
         if seen[-1][0] == "passed":
             record["flaky"].append(row)
             continue
@@ -179,17 +201,20 @@ def judge(tries: dict, unanswered: Iterable[str], starts: list) -> dict:
         there = [(commit, *answers.get(node, ("none", []))) for commit, answers in starts]
         if known := next(((commit, failures) for commit, kind, failures in there
                           if kind == "red" and same_failure(here, failures)), None):
-            differs = _steady(reds[0]) == _steady(reds[-1]) != _steady(known[1])
+            differs = _texts(reds[0]) == _texts(here) != _texts(known[1])
             record["before"].append({**row, "start": known[0], **({"text_before": _texts(known[1])} if differs else {})})
             if not same_failure(reds[0], here + known[1]):
-                record["flaky"].append({"id": node, "failures": reds[0]})
+                record["flaky"].append({"id": node, "failures": _shown(reds[0], here + known[1])})
         elif not there or any(kind == "none" for _commit, kind, _failures in there):
             record["unsettled"].append({**row, "why": "it did not run without the change"})
         elif any(kind == "red" and not (_readable(here) and _readable(failures)) for _commit, kind, failures in there):
             record["unsettled"].append({**row, "why": "red without the change too, and why it failed could not be read"})
         else:
-            record["broken"].append({**row, "without": {commit: _WITHOUT[kind] for commit, kind, _failures in there},
-                **({"failures_without": others} if (others := next((f for _c, kind, f in there if kind == "red"), None)) else {})})
+            others = next((failures for _commit, kind, failures in there if kind == "red"), [])
+            new = _shown(here, others)
+            of_it = [failure for failure in _shown(others) if failure[0] == new[0][0]]  # what this very case said there
+            record["broken"].append({"id": node, "failures": new, "without": {commit: _WITHOUT[kind] for commit, kind, _failures in there},
+                                     **({"failures_without": of_it} if of_it else {})})
     return record
 
 
@@ -218,8 +243,15 @@ def stops(record: dict) -> bool:
 
 def _once(row: dict) -> str:
     """What a test said the one time it was red."""
-    (phase, _cause, _text), said = row["failures"][0], _said(_texts(row["failures"]))
-    return "its worker died" if phase == LOST else said if len(said) <= 160 else said[:160] + "…"
+    phase, cause, _text = row["failures"][0]
+    return ", ".join(cause) if phase == LOST else _said(_texts(row["failures"]))
+
+
+def _unknown(row: dict) -> str:
+    """A failure that was red before and tells nothing of its reason, so nobody knows whether it is the same one."""
+    phase, cause, _text = row["failures"][0]
+    return " (its worker died on both; nothing more is known)" if phase == LOST else (
+        " (out of time on both; nothing more is known)" if cause == ["Timeout"] else "")
 
 
 def _moved(row: dict) -> tuple:
@@ -231,8 +263,7 @@ def _moved(row: dict) -> tuple:
 def excused(record: Optional[dict]) -> dict:
     """What every later reader is owed of an accepted run that was not all green (``{}`` when it was): the red tests by
     why none is this change's, the commits they were red on, and those whose text the change altered."""
-    kept = {key: [row["id"] + (f" ({_once(row)})" if key == "flaky" else " (out of time on both; nothing more is known)"
-                               if row["failures"][0][1] == ["Timeout"] else "") for row in record[key]]
+    kept = {key: [row["id"] + (f" ({_once(row)})" if key == "flaky" else _unknown(row)) for row in record[key]]
             for key in ("before", "flaky") if record[key]} if record else {}
     before = (record or {}).get("before", ())
     otherwise = [dict(zip(("id", "now", "without"), (row["id"], *_moved(row)))) for row in before if row.get("text_before")]
@@ -277,12 +308,12 @@ def _entries(record: dict) -> list:
             + (f"\n    without the change it says: {_said(_texts(row['failures_without']))}" if row.get("failures_without") else "")
             for row in rows]))
     if rows := record["unsettled"]:
-        why = "".join(f"; {commit[:12]} could not be asked ({_said([problem])})" for commit, problem in record.get("unasked", {}).items())
-        found.append((f"NOT ESTABLISHED WHOSE ({len(rows)}): ask again by repeating the call{why}", [
+        why = "; ".join(f"{commit[:12]} could not be asked ({_said([problem])})" for commit, problem in record.get("unasked", {}).items())
+        found.append((f"NOT ESTABLISHED WHOSE ({len(rows)}): {why or 'ask again by repeating the call'}", [
             f"{label(row['id'])} {_failed(row) + ' ' if row.get('failures') else ''}: {row['why']}" for row in rows]))
     if rows := record["before"]:
         found.append((f"RED WITHOUT THIS CHANGE TOO ({len(rows)}), so it does not count against it", [
-            f"{label(row['id'])} {_failed(row)}"
+            f"{label(row['id'])} {_failed(row)}{_unknown(row)}"
             + ("\n    reads otherwise now: {}\n    without the change: {}".format(*_moved(row)) if row.get("text_before") else "")
             for row in rows]))
     if rows := record["flaky"]:
@@ -340,27 +371,32 @@ function statement(place, line, name) {  // `place`: a path or a file URL, as No
 }
 
 const FRAME = /^\s*at (?:(.*?) \()?((?:file:\/\/|\/|[A-Za-z]:\\).*?):(\d+):\d+\)?$/;
+const clean = (text) => String(text ?? '').replaceAll(root + sep, '');
 const chain = (stack) => String(stack ?? '').split('\n').map((line) => line.match(FRAME)).filter(Boolean)
   .flatMap(([, name, place, line]) => statement(place, line, name)).reverse();  // what raised it last, as Python has it
 
-const told = (error) => [error?.name ?? typeof error, ...chain(error?.stack), ...(error?.cause ? told(error.cause) : [])];
+// An error whose stack holds no line of the tree (a module that is not there, a syntax error) is told by its words.
+const told = (error) => {
+  const frames = chain(error?.stack);
+  return [error?.name ?? typeof error, ...(frames.length ? frames : [clean(error?.message ?? error)]), ...(error?.cause ? told(error.cause) : [])];
+};
 
-// What ended a file: Node names the place, quotes its line, then prints the error and its stack. An error whose stack
-// holds no line of the tree (a module that is not there, a syntax error) is told by its words.
+// What ended a file: Node names the place, quotes its line, then prints the error and its stack.
 function uncaught(printed) {
   const lines = printed.split('\n').map((line) => line.trimEnd());
   const at = lines.findLastIndex((line) => /^(?:file:\/\/|node:|\/|[A-Za-z]:\\).*:\d+$/.test(line));
   if (at < 0) return [];
   const [, place, line] = lines[at].match(/^(.*):(\d+)$/), rest = lines.slice(at + 1), frames = chain(rest.join('\n'));
   const [, type, words] = rest.map((text) => text.match(/^(?:Uncaught )?(\w*Error)\b(.*)$/)).find(Boolean) ?? ['', 'thrown', rest.join(' ')];
-  return [type, ...(frames.length ? frames : [words.replaceAll(root, '')]), ...(place.startsWith('node:') ? [] : statement(place, line))];
+  return [type, ...(frames.length ? frames : [clean(words)]), ...(place.startsWith('node:') ? [] : statement(place, line))];
 }
 
 export default async function* gate(source) {
-  const ids = [], said = new Map(), open = new Map();
+  const ids = [], said = new Map(), noted = new Map(), open = new Map();
   for await (const { type, data } of source) {
     const place = real(data?.file ?? '');  // relative to web/ where a file's output is reported, absolute elsewhere
     if (type === 'test:stderr') { said.set(place, (said.get(place) ?? '') + data.message); continue; }
+    if (type === 'test:diagnostic') { noted.set(place, data.message); continue; }  // a promise nobody took is told here
     if (type === 'test:start') { open.set(place, [...(open.get(place) ?? []).slice(0, data.nesting), data.name]); continue; }
     if (type !== 'test:pass' && type !== 'test:fail') continue;
     const file = inTree(place), whole = data.nesting === 0 && inTree(real(data.name)) === file && file;
@@ -374,9 +410,10 @@ export default async function* gate(source) {
       yield row('report', { nodeid: id, when: 'teardown', outcome: excused ? 'skipped' : 'passed' });
       continue;
     }
-    const text = whole ? said.get(place) ?? '' : String(cause?.message ?? cause);
-    const why = error?.failureType === 'testTimeoutFailure' ? ['Timeout'] : !whole ? told(cause)
-      : text.trim() ? uncaught(text) : [`ended with ${error?.signal ?? error?.exitCode} and said nothing`];
+    const printed = said.get(place) ?? '', thrown = uncaught(printed);
+    const text = clean(whole ? printed.trim() || noted.get(place) : cause?.message ?? cause);
+    const why = error?.failureType === 'testTimeoutFailure' ? ['Timeout'] : !whole ? told(cause) : thrown.length ? thrown
+      : noted.has(place) ? ['noticed', clean(noted.get(place))] : text ? [] : [`ended with ${error?.signal ?? error?.exitCode} and said nothing`];
     yield row(whole ? 'collector' : 'report', { nodeid: id, when: 'call', outcome: 'failed', cause: why, text });
   }
   yield row('collection', { ids });

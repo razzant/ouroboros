@@ -11,6 +11,7 @@ import pathlib
 import pytest
 
 from ouroboros import body_candidate, preflight_receipts as receipts, preflight_runner as pr, preflight_whose as whose
+from ouroboros.test_environment import SHARED_BY_THE_RUN
 from tests._preflight_gate import (  # noqa: F401 -- the gate's shared fixtures
     _ctx, _git, _receipt_files, _tiny_repo, _usable_node, gate_env, receipt_python,
 )
@@ -72,7 +73,7 @@ import pathlib
 
 import pytest
 
-from product import alone, answer, read, start
+from product import alone, answer, read, ready, start
 
 
 def test_the_answer():
@@ -92,6 +93,15 @@ def test_the_service_starts():
     assert start()
 
 
+def wait(step):
+    assert ready(step), "condition not reached"
+
+
+def test_waits_twice_through_one_helper():
+    wait("first")
+    wait("second")
+
+
 def test_every_kind_is_read(subtests):
     for kind in ("device", "picture"):
         with subtests.test(kind=kind):
@@ -102,10 +112,11 @@ def test_a_copy_laid_out_once_per_run():  # as tests/_worlds.py lays one
     shared = pathlib.Path(os.environ["OUROBOROS_TEST_TEMP_ROOT"], "worlds")
     if not shared.is_dir():
         shared.mkdir()
-        (shared / "OUROBOROS_TEST_SCRATCH.txt").write_text("process-temp\\nshared test worlds of this run\\n")
+        (shared / "OUROBOROS_TEST_SCRATCH.txt").write_text("process-temp\\nSHARED_BY_THE_RUNworlds of this run\\n")
         (shared / "copy").write_text(pathlib.Path(__file__).parents[1].joinpath("product.py").read_text())
     assert "def answer():\\n    return 42" in (shared / "copy").read_text()
 '''
+SOUND = SOUND.replace("SHARED_BY_THE_RUN", SHARED_BY_THE_RUN)
 PRODUCT = """import os
 
 
@@ -119,6 +130,10 @@ def alone():
 
 def read(kind):
     return None if kind == "device" else kind
+
+
+def ready(step):
+    return step == "first"
 
 
 def start(port="port"):
@@ -177,11 +192,14 @@ def _ids(rows) -> set:
 
 
 HERE = {"test_this_computer_lacks_a_file", "test_a_worker_dies", "test_alone_and_red", "test_red_after_it_passed",
-        "test_red_here_too", "test_every_kind_is_read", "test_the_service_starts", "tests/test_unimportable.py"}
+        "test_red_here_too", "test_every_kind_is_read", "test_the_service_starts", "test_waits_twice_through_one_helper",
+        "tests/test_unimportable.py"}
 
 
-def test_a_sound_change_on_a_red_computer_is_accepted_and_every_red_is_named(repo, gate, tmp_path):
+def test_a_sound_change_on_a_red_computer_is_accepted_and_every_red_is_named(repo, gate, tmp_path, monkeypatch):
     (repo / "b.missing").write_text("", encoding="utf-8")  # one more name in a list that was red already
+    # An argument gets a better name on the way to a failure that was there before.
+    (repo / "product.py").write_text(PRODUCT.replace("start(port=", "start(name=").replace("[port]", "[name]"), encoding="utf-8")
     (repo / "tests" / "test_new.py").write_text("def test_new():\n    assert True\n", encoding="utf-8")
     verdict, ctx = gate()
     assert verdict is None, verdict
@@ -195,14 +213,16 @@ def test_a_sound_change_on_a_red_computer_is_accepted_and_every_red_is_named(rep
     # Nobody downstream reads "passed": the durable record, the seats' exhibit and the author's answer say what is red.
     (path,) = _receipt_files(tmp_path / "canonical")
     document = json.loads(path.read_text(encoding="utf-8"))
-    assert document["result"] == receipts.NO_NEW_RED and set(document["not_this_change"]["before"]) == {
+    kept = document["not_this_change"]
+    assert document["result"] == receipts.NO_NEW_RED and {said.partition(" (its")[0] for said in kept["before"]} == {
         row["id"] for row in record["before"]}
+    assert "tests/test_host.py::test_a_worker_dies (its worker died on both; nothing more is known)" in kept["before"]
     exhibit = receipts.execution_exhibit(ctx)
     assert exhibit["status"] == receipts.NO_NEW_RED and "gate passed" not in receipts.execution_section(exhibit)
     tested = ctx._preflight_test_proof.head
     assert f"({len(record['before'])} red without this change too: " in receipts.reds_note(ctx, tested)
     assert receipts.reds_note(ctx, "a later commit, whose tests were skipped") == ""
-    unnamed = {**document, "not_this_change": {**document["not_this_change"], "starts": []}}
+    unnamed = {**document, "not_this_change": {**kept, "starts": []}}
     assert receipts._record_problem(unnamed, document["identity"], ()) == "the accepted red tests are not named"
     (moved,) = document["not_this_change"]["reads_otherwise"]
     assert "b.missing" in moved["now"] and "b.missing" not in moved["without"]
@@ -211,13 +231,19 @@ def test_a_sound_change_on_a_red_computer_is_accepted_and_every_red_is_named(rep
     _none, again = gate()
     assert _none is None and again._preflight_test_disclosure["receipt"]["status"] == "reused"
     assert receipts.accepted_reds(again) == receipts.accepted_reds(ctx)
+    # A proof whose reds were red on another commit is no proof here, so nothing of it is taken over, its packages neither.
+    for starts, reused in ((record["starts"], True), (["another commit"], False)):
+        monkeypatch.setattr(pr, "_starting_commits", lambda *_args, starts=starts: starts)
+        monkeypatch.setattr(pr.preflight_packages, "RunPackages", lambda *args: pytest.fail(f"taken over: {args[-2] is not None}"))
+        with pytest.raises(pytest.fail.Exception, match=f"taken over: {reused}"):
+            pr.run_hermetic_pytest(repo, ctx=ctx, phase=pr.PRE_COMMIT_PHASE)
 
 
 def test_what_the_change_broke_stops_it_beside_the_reds_that_were_there(repo, gate, tmp_path):
     for name, text in {
             "product.py": PRODUCT.replace("    return 42\n", "    raise KeyError('gone')\n", 1).replace(
                 "return 42", "return 42 if 'PYTEST_XDIST_WORKER' in os.environ else 41").replace("else kind", "else None").replace(
-                '="port"', '="prt"'),
+                '="port"', '="prt"').replace('step == "first"', "step is None"),
             "tests/test_new.py": "def test_new():\n    assert not 'red from birth'\n",
             "tests/test_unimportable.py": "import the_module_this_change_forgot\n" + UNIMPORTABLE,
             **({UNLOADED: "throw new RangeError('this change');\n" + UNLOADABLE} if _usable_node() else {})}.items():
@@ -231,6 +257,7 @@ def test_what_the_change_broke_stops_it_beside_the_reds_that_were_there(repo, ga
         "test_in_the_one_process_pass": ["passes"],  # asked again on an xdist worker it would pass
         "test_every_kind_is_read": ["fails another way"],  # one of its cases was red already, not this one
         "test_the_service_starts": ["fails another way"],  # the same words over another first error
+        "test_waits_twice_through_one_helper": ["fails another way"],  # the same words of its other step
         "test_a_copy_laid_out_once_per_run": ["passes"],  # the copy the changed code laid out answers for no commit before it
         "tests/test_unimportable.py": ["fails another way"], **({UNLOADED: ["fails another way"]} if _usable_node() else {})}
     assert _ids(record["before"]) == HERE - set(without) | ({"this computer lacks a font"} if _usable_node() else set())
@@ -299,11 +326,13 @@ def test_a_candidate_starts_at_the_serving_head_not_at_its_own_last_commit(repo,
     monkeypatch.setattr(body_candidate, "is_bound", lambda ctx: True)
     monkeypatch.setattr(body_candidate, "adoption_base", lambda ctx: serving)
     assert pr._starting_commits(repo, pr.PRE_COMMIT_PHASE, None, ctx) == [serving]
+    monkeypatch.setattr(body_candidate, "adoption_base", lambda ctx: "")
+    assert pr._starting_commits(repo, pr.PRE_COMMIT_PHASE, None, ctx) == []  # unknown, never its own last commit
 
 
 def test_a_checkout_the_owner_keeps_is_never_set_to_a_starting_commit(tmp_path):
     from ouroboros import preflight_lanes
-    from ouroboros.test_environment import retain_tree
+    from ouroboros.test_environment import declare_scratch, retain_tree
     from tests._shared import retire_synthetic_retention
 
     lanes = preflight_lanes.Lanes({"path": tmp_path}, tmp_path / "repo", tmp_path, None, 8000,
@@ -311,6 +340,16 @@ def test_a_checkout_the_owner_keeps_is_never_set_to_a_starting_commit(tmp_path):
     assert retain_tree(tmp_path, "explicit preflight debug retention")
     assert "kept for you" in lanes._set_to("a starting commit")
     retire_synthetic_retention(tmp_path, "explicit preflight debug retention")
+    # What sessions built for each other goes, unless a folder in it is held too.
+    for name in ("worlds", "stands"):
+        (tmp_path / name / "trace").mkdir(parents=True)
+        declare_scratch(tmp_path / name, "process-temp", owner=f"{SHARED_BY_THE_RUN}{name} of this run")
+    assert lanes._forget_built() == "" and not (tmp_path / "worlds").exists() and not (tmp_path / "stands").exists()
+    (tmp_path / "worlds" / "trace").mkdir(parents=True)
+    declare_scratch(tmp_path / "worlds", "process-temp", owner=f"{SHARED_BY_THE_RUN}worlds of this run")
+    assert retain_tree(tmp_path / "worlds" / "trace", "an explicit diagnostic destination")
+    assert "kept for you: trace" in lanes._forget_built() and (tmp_path / "worlds" / "trace").exists()
+    retire_synthetic_retention(tmp_path / "worlds" / "trace", "an explicit diagnostic destination")
 
 
 # --- the comparison's own rules -------------------------------------------------------------------------------------
@@ -319,11 +358,24 @@ BUG = ["call", ["AssertionError", "tests/t.py::test: assert found == []"], "asse
 MORE = ["call", BUG[1], "assert ['a', 'b'] == []"]
 OTHER = ["call", ["KeyError", "tests/t.py::test: assert found == []", "product.py::found: raise KeyError()"], "KeyError"]
 UNREAD = ["call", [], "its failure could not be read (AssertionError)"]
-# The same raise, reached through a statement the change edited; and one with the same words from another place.
-DEVICE, EDITED, ELSEWHERE = (["call", ["OSError", "tests/t.py::test: start(1)", *way], "no such device"] for way in (
-    ["product.py::start: return device(port)", "product.py::device: raise OSError(WHY)"],
-    ["product.py::start: return device(number)", "product.py::device: raise OSError(WHY)"],
-    ["product.py::start: return device(port)", "product.py::other: raise OSError(WHY)"]))
+DIED, ENDED = ["crash", ["worker lost"], ""], ["crash", ["worker lost", "at the test's time limit"], ""]
+
+
+def _raised(*steps, words="no such device"):
+    """A failure whose steps are ``(function, the statement it stood at, what else the function holds)``."""
+    return ["call", ["OSError", *(f"{name}: {at}" for name, at, *_rest in steps)], words,
+            ["", *(" ".join((*rest, at)) for _name, at, *rest in steps)]]
+
+
+DEVICE = ("product.py::device", "raise OSError(WHY)")
+HERE_BEFORE = _raised(("product.py::start", "return device(port)"), DEVICE)
+EDITED = _raised(("product.py::start", "return device(number)"), DEVICE)  # a clearer name on the way
+OTHER_WORDS = _raised(("product.py::start", "return device(number)"), DEVICE, words="no such port")
+OTHER_PLACE = _raised(("product.py::begin", "return device(number)"), DEVICE)
+# Two steps of one function, or of one test through one helper, that give up with the same words.
+SECOND = _raised(("t.py::test", "wait(second)", "wait(first)"), ("help.py::wait", "raise OSError(WHY)"))
+FIRST = _raised(("t.py::test", "wait(first)", "wait(second)"), ("help.py::wait", "raise OSError(WHY)"))
+KEY, NEW_KEY = _raised(("product.py::card", "host = device['id']")), _raised(("product.py::card", "user = profile['id']", "host = device['id']"))
 
 
 def _judge(seen, *starts, unanswered=()):
@@ -336,6 +388,13 @@ def _judge(seen, *starts, unanswered=()):
 def test_a_failure_seen_once_beside_a_known_one_is_named():
     _answer, record = _judge([("red", OTHER), ("red", BUG)], ("red", BUG))
     assert _ids(record["before"]) == _ids(record["flaky"]) == {"t"} and record["flaky"][0]["failures"] == [OTHER]
+
+
+def test_a_refusal_shows_the_case_that_broke_not_the_one_that_was_red_already():
+    device, picture = (["call of kind=" + kind, BUG[1], f"assert None == '{kind}'"] for kind in ("device", "picture"))
+    record = whose.judge({"t": [("red", [device, picture])] * 2}, [], [("start", {"t": ("red", [device])})])
+    text = whose.render({**record, "starts": ["start"]}, 2000)
+    assert "call of kind=picture" in text and "assert None == 'picture'" in text and "device" not in text
 
 
 @pytest.mark.parametrize("seen,starts,answer", [
@@ -357,8 +416,17 @@ def test_a_failure_seen_once_beside_a_known_one_is_named():
     ([("red", UNREAD), ("red", UNREAD)], [("red", UNREAD)], "unsettled"),  # two unread failures are no known one
     ([("red", BUG), ("red", BUG)], [("red", UNREAD)], "unsettled"),
     ([("red", UNREAD), ("red", UNREAD)], [("passed", None)], "broken"),
-    ([("red", EDITED), ("red", EDITED)], [("red", DEVICE)], "before"),
-    ([("red", ELSEWHERE), ("red", ELSEWHERE)], [("red", DEVICE)], "broken"),
+    ([("red", EDITED), ("red", EDITED)], [("red", HERE_BEFORE)], "before"),
+    ([("red", OTHER_WORDS), ("red", OTHER_WORDS)], [("red", HERE_BEFORE)], "broken"),
+    ([("red", OTHER_PLACE), ("red", OTHER_PLACE)], [("red", HERE_BEFORE)], "broken"),
+    ([("red", FIRST), ("red", FIRST)], [("red", SECOND)], "broken"),
+    ([("red", NEW_KEY), ("red", NEW_KEY)], [("red", KEY)], "broken"),  # a new step before the one that was red
+    ([("red", KEY), ("red", KEY)], [("red", NEW_KEY)], "broken"),  # and a step that passed before, once that one is gone
+    ([("red", DIED), ("passed", None)], [], "unsettled"),  # another test may have killed it (CHECKLISTS, Pre-Commit 18)
+    ([("red", DIED), ("red", BUG)], [("red", BUG)], "unsettled"),
+    ([("red", DIED), ("red", DIED)], [("red", DIED)], "before"),
+    ([("red", DIED), ("red", DIED)], [("passed", None)], "broken"),
+    ([("red", ENDED), ("passed", None)], [], "flaky"),  # its time limit did, as it fails the test elsewhere
     ([("passed", None)], [], ""),
 ])
 def test_the_answer_to_whose_a_red_is(seen, starts, answer):
@@ -397,6 +465,15 @@ def test_an_interpreter_kept_inside_the_checkout_is_no_part_of_a_failure(tmp_pat
     skipped = SimpleNamespace(failed=True, when="setup", longrepr="UI_BROWSER_SKIPPED: no Caddy here")
     assert plugin["_failure"](skipped)["cause"] == ["no exception", skipped.longrepr]
 
+    # An error no statement of the tree led to is told by its words, a group by each of its errors, and words by what
+    # stays the same in a copy of the tree elsewhere.
+    class Group(Exception):
+        exceptions = (OSError("left open"), KeyError("name"))
+    monkeypatch.setenv("OUROBOROS_TEST_TEMP_ROOT", str(tmp_path / "run"))
+    cause, within, words = plugin["_cause"](Group(f"<f at 0x7f1a> of {root / 'tests/test_a.py'} in {tmp_path / 'run/w/gw3/out.txt'}"))
+    assert words.endswith("Group: <f at 0x> of tests/test_a.py in out.txt; over OSError: left open; over KeyError: 'name'")
+    assert cause[2:] == ["OSError", "OSError: left open", "KeyError", "KeyError: 'name'"] and len(within) == len(cause)
+
 
 ROWS = [{"event": "collection", "ids": ["t.py::red", "t.py::green"]},
         {"event": "report", "nodeid": "t.py::red", "when": "call", "outcome": "failed", "cause": BUG[1], "text": "\u2028"},
@@ -415,6 +492,9 @@ END = {"event": "finish", "exitcode": 1}
     ([*ROWS[:1], {"event": "collection", "ids": ["t.py::red"]}, *ROWS[1:], END], 1, ("red", "none", "none")),
     ([ROWS[0], *ROWS[3:], END], 1, ("none", "none", "none")),  # red for nothing it names
     ([ROWS[0], *ROWS[3:], {**END, "exitcode": 0}], 0, ("none", "passed", "absent")),
+    ([*ROWS, ROWS[-1], END], 1, ("red", "none", "none")),  # a test reported twice, and a session without its collection
+    ([*ROWS[1:], END], 1, ("red", "none", "none")),
+    ([*ROWS, {**ROWS[-1], "event": "collector", "nodeid": "t.py::gone", "outcome": "skipped"}, END], 1, ("red", "passed", "skipped")),
 ])
 def test_only_a_session_that_came_to_its_own_end_says_a_test_passed_or_is_not_there(tmp_path, rows, returncode, answers):
     journal = tmp_path / "inventory.jsonl"

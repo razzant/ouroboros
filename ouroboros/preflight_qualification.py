@@ -74,8 +74,8 @@ def full_proof_error(ctx, repo, commit="") -> str:
     kept = accepted_reds(ctx)
     unpublished = [start for start in kept.get("starts", ())
                    if not _git(repo, "for-each-ref", "--count=1", "--contains", start, "refs/remotes").stdout.strip()]
-    return (f"{len(kept['before'])} of its tests were already red on {unpublished[0][:12]}, which is not published: "
-            "the push would carry what broke them") if unpublished else ""
+    return (f"{len(kept['before'])} of its tests were already red on {unpublished[0][:12]}, which is not published, so "
+            "nothing says they were red on what is") if unpublished else ""
 
 
 def _start_gap(kept, onto) -> str:

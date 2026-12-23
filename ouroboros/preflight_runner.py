@@ -15,7 +15,7 @@ import time
 from typing import NamedTuple, Optional, Sequence
 
 from ouroboros import preflight_packages, preflight_whose as whose
-from ouroboros.preflight_lanes import Lanes, Leaked, record_lane, settled_block
+from ouroboros.preflight_lanes import Lanes, Stopped, record_lane, settled_block
 from ouroboros.preflight_diagnosis import (
     _PYTEST_EXIT_NO_TESTS as _PYTEST_EXIT_NO_TESTS,
     _TIMEOUT_CALLBACK_LINE, _WORKER_CRASH_PATTERNS, _classify_pass_result as _render_pass_result,
@@ -1142,9 +1142,8 @@ def _starting_commits(repo: pathlib.Path, phase: str, base: Optional[str], ctx) 
 
     names = ["HEAD", "MERGE_HEAD"] if phase == PRE_COMMIT_PHASE else ["HEAD^1", "HEAD^2"]
     if ctx is None or not _authorized_managed_update_resolver(ctx):
-        fork = body_candidate.adoption_base(ctx) if ctx is not None and body_candidate.is_bound(ctx) else ""
-        names = [base or fork or names[0]]
-    found = (_run_git(repo, ["rev-parse", "--verify", "--quiet", f"{name}^{{commit}}"]) for name in names)
+        names = [base or (body_candidate.adoption_base(ctx) if ctx is not None and body_candidate.is_bound(ctx) else names[0])]
+    found = (_run_git(repo, ["rev-parse", "--verify", "--quiet", f"{name}^{{commit}}"]) for name in names if name)
     return list(dict.fromkeys(proc.stdout.strip() for proc in found if proc.returncode == 0))
 
 
@@ -1262,8 +1261,10 @@ def _run_hermetic_pytest(
         # disk, let alone imported, unless a process proof that tested packages defers them (``RunPackages``).
         baseline = base or ("HEAD" if phase == PRE_COMMIT_PHASE else "HEAD~1")
         request = {"base": baseline, "extra_tests": extra_tests, "full_tests": full_tests, "test_reason": test_reason}
-        from ouroboros.commit_admission import PreflightTestProof
-        proof = previous_proof if isinstance(previous_proof, PreflightTestProof) else None
+        from ouroboros.commit_admission import PreflightTestProof, preflight_proof_disclosure
+        starts = _starting_commits(repo, phase, base, ctx)
+        proof = previous_proof if isinstance(previous_proof, PreflightTestProof) and whose.still_holds(
+            preflight_proof_disclosure(ctx, previous_proof, previous=True).get("not_this_change"), starts) else None
         packages = preflight_packages.RunPackages(functools.partial(_ready_interpreter, max_output=max_output),
                                                   agent_python, temp_root, ctx, evidence, repo, baseline, proof,
                                                   max_output)
@@ -1307,8 +1308,7 @@ def _run_hermetic_pytest(
                 "error in the body below. This is not a test failure.",
                 str(exc), max_output,
             )
-        from ouroboros.commit_admission import (
-            capture_preflight_test_subject, log_preflight_test_proof, preflight_proof_disclosure)
+        from ouroboros.commit_admission import capture_preflight_test_subject, log_preflight_test_proof
         from ouroboros.preflight_receipts import GateReceipt
         from ouroboros.preflight_inventory import launching, selection_passes, read_inventory, inventory_problem
         if selected:
@@ -1330,9 +1330,6 @@ def _run_hermetic_pytest(
         subject, can_reuse, blocked = packages.settle(passes, subject, describe, worktree)
         if blocked:
             return blocked
-        starts = _starting_commits(repo, phase, base, ctx)
-        can_reuse = can_reuse and whose.still_holds(
-            preflight_proof_disclosure(ctx, previous_proof, previous=True).get("not_this_change"), starts)
         receipt = None if can_reuse else GateReceipt.prepare(ctx, subject, passes, probe_module, agent_python, temp_root, worktree)
         reused = can_reuse or receipt.covered(starts)
         if reused and (blocked := packages.drift("since the run read them")):  # its packages, read where accepted
@@ -1453,8 +1450,8 @@ def _run_hermetic_pytest(
     except subprocess.TimeoutExpired as exc:  # a command of the gate's own; the lanes report their budget themselves
         evidence["block_cause"] = "gate_command_timeout"
         failure = gate_command_timeout(exc)
-    except Leaked as leaked:
-        evidence["block_cause"], failure = "containment", str(leaked)
+    except Stopped as stopped:
+        evidence["block_cause"], failure = stopped.cause, str(stopped)
     except FileNotFoundError:
         evidence["block_cause"] = "unavailable_file"
         failure = f"⚠️ PRE_PUSH_TEST_ERROR: pytest not available via interpreter: {agent_python}"

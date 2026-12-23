@@ -33,6 +33,7 @@ _path = Path(__RESULT_PATH__)
 _scope = __SCOPE__
 _only = __ONLY__  # None, or the exact tests, tests with every parameter and whole modules this session owes
 _root = ""
+_roots = ()
 _installed = ()
 _worker = False
 _selected = None
@@ -67,8 +68,9 @@ def pytest_ignore_collect(collection_path, config):
     return True
 
 def pytest_configure(config):
-    global _worker, _root, _installed
+    global _worker, _root, _roots, _installed
     _worker, _root = hasattr(config, "workerinput"), os.path.realpath(config.invocation_params.dir)
+    _roots = (_root, str(config.invocation_params.dir))
     # An interpreter kept inside the checkout (.venv, python-standalone) is no part of the tree: a copy beside it has none.
     _installed = tuple(prefix + os.sep for prefix in map(os.path.realpath, (sys.prefix, sys.base_prefix))
                        if prefix.startswith(_root + os.sep))
@@ -78,8 +80,9 @@ def pytest_configure(config):
 def pytest_collection_modifyitems(config, items):
     # The modules of a repeat are collected whole and only what it owes is kept: a test this tree lacks stops no other.
     if _only is not None:
-        items[:] = [item for item in items if not _only.isdisjoint(
-            (_plain(item.nodeid), item.nodeid.split("[", 1)[0], item.nodeid.split("::", 1)[0]))]
+        names = {item: _plain(item.nodeid) for item in items}  # a name owes its test, its class, its module or one parameter
+        items[:] = [item for item in items if any(names[item] == name or names[item].startswith((name + "::", name + "["))
+                                                  for name in _only)]
 
 def _source_of(path):
     # A frame of no file (`<frozen importlib._bootstrap>`, in every failed import; `<string>`) has no source to name.
@@ -87,36 +90,57 @@ def _source_of(path):
     own = path.startswith(_root + os.sep) and not path.startswith(_installed) and os.path.isfile(path)
     return os.path.relpath(path, _root).replace(os.sep, "/") if own else ""
 
+def _words(text):
+    """``text`` without what differs between two runs of one tree: addresses, this checkout's folder, temporary ones."""
+    temporary = [place for place in (os.environ.get("OUROBOROS_TEST_TEMP_ROOT"), tempfile.gettempdir()) if place]
+    folders = [re.escape(place + os.sep) for place in _roots] + [
+        re.escape(place) + r"""[^\\s'"]*[/\\\\]""" for place in (*temporary, *map(os.path.realpath, temporary))]
+    return re.sub("0x[0-9a-fA-F]+", "0x", re.sub("|".join(folders), "", str(text)))
+
+def _function(entry):
+    try:
+        return "" if entry.name == "<module>" else " ".join(str(entry.frame.code.source()).split())
+    except Exception:
+        return ""
+
 def _cause(error):
-    """What failed, as source: the exception's type and the statements of this tree that led to it, then the same of
-    the error it was raised over, down to the first.
+    """``(cause, within, words)``: the exception's type and the statements of this tree that led to it, then the same of
+    each error of a group and of the one it was raised over; beside each statement, the function it stands in.
 
     No line number (an edit above moves it) and no value (it varies): preflight_whose.py compares these. A module
-    that does not import is the exception behind pytest's CollectError; a syntax error is also its own line. A test
-    pytest-timeout ended was interrupted wherever it happened to wait, so its place says nothing.
+    that does not import is the exception behind pytest's CollectError; a syntax error is also its own line, and an
+    error no statement of the tree led to is told by its words. A test pytest-timeout ended was interrupted wherever it
+    happened to wait, so its place says nothing.
     """
     if type(error).__name__ == "CollectError" and error.__cause__ is not None:
         error = error.__cause__
     info = pytest.ExceptionInfo.from_exc_info((type(error), error, error.__traceback__))
-    if any(Path(str(entry.path)).name == "pytest_timeout.py" for entry in info.traceback):
-        return ["Timeout"], info.exconly(tryshort=True)
-    chain = [f"{source}::{entry.name}: " + " ".join(str(entry.statement).split())
-             for entry in info.traceback if (source := _source_of(entry.path))]
+    words = _words(info.exconly(tryshort=True))
+    entries = info.traceback if error.__traceback__ else ()  # a member of a group may never have been raised
+    if any(Path(str(entry.path)).name == "pytest_timeout.py" for entry in entries):
+        return ["Timeout"], [""], words
+    steps = [(f"{source}::{entry.name}: " + " ".join(str(entry.statement).split()), _function(entry))
+             for entry in entries if (source := _source_of(entry.path))]
     if isinstance(error, SyntaxError):
-        chain.append(f"{_source_of(error.filename) or error.filename}: {(error.text or '').strip()}")
-    said, under = info.exconly(tryshort=True), error.__cause__ or (None if error.__suppress_context__ else error.__context__)
-    first, words = _cause(under) if under is not None else ([], "")
-    return [type(error).__name__, *chain, *first], said + (f"; over {words}" if words else "")
+        steps.append((f"{_source_of(error.filename) or error.filename}: {(error.text or '').strip()}", ""))
+    cause, within = map(list, zip((type(error).__name__, ""), *(steps or [(words, "")])))
+    members = getattr(error, "exceptions", ())
+    for inner in (*(members if isinstance(members, (tuple, list)) else ()),
+                  error.__cause__ or (None if error.__suppress_context__ else error.__context__)):
+        if isinstance(inner, BaseException):
+            more = _cause(inner)
+            cause, within, words = cause + more[0], within + more[1], f"{words}; over {more[2]}"
+    return cause, within, words
 
 def _explain(report, call):
     try:
         if call is not None and call.excinfo:
             found = _cause(call.excinfo.value)
         else:  # a strict xfail that passed, a skip the lane forbids: its words are all there is
-            found = (["no exception", str(report.longrepr)], str(report.longrepr))
+            found = ["no exception", _words(report.longrepr)], ["", ""], _words(report.longrepr)
     except Exception as failure:  # stays a failure, with no cause: the comparison settles nothing by it
-        found = ([], f"its failure could not be read ({type(failure).__name__})")
-    report.gate_cause, report.gate_text = found
+        found = [], [], f"its failure could not be read ({type(failure).__name__})"
+    report.gate_cause, report.gate_within, report.gate_text = found
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
@@ -131,25 +155,20 @@ def pytest_make_collect_report(collector):
         _explain(report, getattr(report, "call", None))
 
 def _case(report):
-    # Which case of a test this is (`subtests.test(kind="page")`): one of them red already excuses no other. An address
-    # and a folder of this run are no part of its name.
+    # Which case of a test this is (`subtests.test(kind="page")`): one of them red already excuses no other.
     context = getattr(report, "context", None)
-    if context is None:
-        return {}
-    said = ", ".join([context.msg or "", *(f"{name}={value}" for name, value in sorted(context.kwargs.items()))])
-    places = [os.environ.get("OUROBOROS_TEST_TEMP_ROOT") or _root, tempfile.gettempdir()]
-    places += [os.path.realpath(place) for place in places]
-    return dict(case=re.sub("|".join(["0x[0-9a-fA-F]+", *(re.escape(place) + r"""[^\\s'"]*[/\\\\]""" for place in places)]), "", said))
+    said = [context.msg, *(f"{name}={value}" for name, value in sorted(context.kwargs.items()))] if context else []
+    return dict(case=_words(", ".join(filter(None, said)))) if any(said) else {}
 
 def _failure(report):
     if not report.failed:
         return {}
     if report.when == "???":  # a dead worker says nothing; tests/ci_evidence.py found whether pytest-timeout had ended it
-        return dict(cause=["worker lost", *(["at the test's time limit"] if getattr(report, "ci_timeout_callback", None) else [])],
-                    text="")
+        ended = ["at the test's time limit"] if getattr(report, "ci_timeout_callback", None) else []
+        return dict(cause=["worker lost", *ended], within=[], text="")
     if not hasattr(report, "gate_cause"):  # made a failure after its report was (tests/browser_lane.py: no screen may skip)
         _explain(report, None)
-    return dict(cause=report.gate_cause, text=report.gate_text)
+    return dict(cause=report.gate_cause, within=report.gate_within, text=report.gate_text)
 
 def pytest_sessionstart(session):
     identity = getattr(session.config, "_ci_evidence_session", None)
