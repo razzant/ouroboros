@@ -848,7 +848,8 @@ Status, owner action, and urgent notification are separate product concepts:
   met. `Failed` is only a result that was checked and not accepted. Work that ended before a result reads
   `Stopped`, whether a person, its author or a cause outside it ended it (a provider, an internal error, a limit,
   an empty answer, a helper that never started); the cause beside the word tells them apart, and only a person's
-  direct Stop may stand without one. Files lost beside a delivered answer read `Done with warnings`.
+  direct Stop may stand without one. Short lists (recent wakes, a linked place's work, a team's count) say the word
+  alone: its cause is on the card they open. Files lost beside a delivered answer read `Done with warnings`.
   A model's final answer delivered before a stop cut its task's finalization
   is not a failure of the work (owner 15.11, A): its status is `Done` unless another
   fact of the record fails or warns, with no warning mark; the cause sentence, on the
@@ -937,7 +938,8 @@ always reads `Done with warnings`, its reason in the cause sentence (owner,
 8 Nov 2026); an accepted revision of a version they passed reads `Done`. A real
 outcome keeps its word: no reviewer quorum, a failed, refused or unresolved
 slot, a collected blocking finding, a reviewer verdict nobody closed, a rail or
-a blocking exit still read `Done with warnings` or `Failed`.
+a blocking exit still read `Done with warnings` or `Failed`; a limit that left no
+answer reads `Stopped`.
 
 A reviewer panel that settles after its task already ended adds one System row
 naming the reviewed version (delivered, different, or delivery unknown) before
@@ -1036,7 +1038,7 @@ author finish may complete the subject while its original review remains
 FAIL or DEGRADED; the old critic alone must not paint that completion Failed.
 Execution, artifact, verification or publication failures still apply.
 Corrections the retired Blocking held without fresh approval and an explicit unfinished stop
-remain unaccepted; live `task_completion` / `author_stop` reads `Stopped` absent independent failure, keeping its reason and work, never inventing PASS.
+remain unaccepted; live `task_completion` / `author_stop` reads `Stopped` unless reviewers rejected the result, keeping its reason and work, never inventing PASS.
 An older task-acceptance fail that was only an explicit Advisory host declining a
 second panel over an unchanged answer, its verdict short of FAIL, reads `Done with
 warnings` with that sentence; the stored fail stays beside it, a published Main row
