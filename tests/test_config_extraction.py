@@ -101,6 +101,9 @@ _ADDED_OWNERS = {
     "SUBAGENT_CAP_LEGACY": settings_scales,
     "SUBAGENT_CAP_FORMAT_KEY": settings_scales,
     "OWNER_NUMBERS": settings_scales,
+    "WAKE_MAX_KEY": settings_scales,
+    "WAKE_MAX_LEGACY": settings_scales,
+    "WAKE_MAX_FORMAT_KEY": settings_scales,
     # The owner's optional limit on requests per model, and the one read seam that takes a shipped value saved
     # before either number became optional as not chosen (owner cap 09.11, model limit 13.11).
     "MODEL_CAP_LOCAL": settings_scales,
@@ -239,6 +242,7 @@ _ADDED_OWNERS = {
     # Consciousness settings scaffolding: the alarm's SSOT default interval, the closed
     # autonomy enum and the readers for the three consciousness keys.
     "WAKE_DEFAULT_SEC": runtime_limits,
+    "WAKE_RETRY_MAX_SEC": runtime_limits,
     "CONSCIOUSNESS_AUTONOMY_LEVELS": runtime_limits,
     "get_consciousness_autonomy": runtime_limits,
     "get_consciousness_daily_usd": runtime_limits,

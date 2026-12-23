@@ -220,10 +220,11 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "OUROBOROS_SUPERVISOR_LIVENESS_DEADLINE_SEC": SUPERVISOR_LIVENESS_DEADLINE_DEFAULT_SEC,
     "OUROBOROS_TOOL_TIMEOUT_SEC": 600,
     "OUROBOROS_VISION_CAPTION_TIMEOUT_SEC": 90,
-    # Consciousness: MIN/MAX bound the wake-up interval the MODEL picks (set_next_wakeup); autonomy is what a
-    # wake may do; DAILY_USD is its rolling-24h spend ceiling (0 = may not spend), MAX_TASKS its concurrent roots (0 = none).
+    # Consciousness: MIN/MAX bound the wake-up interval the MODEL picks (set_next_wakeup), MAX only when the owner gave
+    # one (settings_scales.WAKE_MAX_KEY); autonomy is what a wake may do; DAILY_USD is its rolling-24h spend ceiling
+    # (0 = may not spend), MAX_TASKS its concurrent roots (0 = none).
     "OUROBOROS_BG_WAKEUP_MIN": 900,
-    "OUROBOROS_BG_WAKEUP_MAX": 14400,
+    "OUROBOROS_BG_WAKEUP_MAX": "",
     "OUROBOROS_CONSCIOUSNESS_AUTONOMY": "act",
     "OUROBOROS_CONSCIOUSNESS_DAILY_USD": 15.0,
     "OUROBOROS_CONSCIOUSNESS_MAX_TASKS": 2,
@@ -667,7 +668,7 @@ def store_explicit_blanks(document: dict, choices: set[str]) -> None:
 # carries every key the read produced, so it must not author an absent key with the value the environment
 # or the default gave it: one unrelated Settings save would otherwise freeze the operator's choice on disk.
 SAVED_CHOICE_SETTINGS = frozenset({"GITHUB_REPO", "OUROBOROS_UI_DIR", "OUROBOROS_MAX_WORKERS", "OUROBOROS_MODEL_MAX_CONCURRENCY",
-                                   "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT"})
+                                   "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT", "OUROBOROS_BG_WAKEUP_MAX"})
 
 
 def legacy_github_blank(document: dict) -> bool:

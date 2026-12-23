@@ -17,7 +17,7 @@ import pytest
 
 from ouroboros import consciousness_wake as wake
 from tests import test_consciousness as clock_tests
-from tests._wake_summary_shared import seed_wake
+from tests._wake_summary_shared import UNPRICED, seed_wake
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 T0 = 1_800_000_000.0
@@ -95,7 +95,7 @@ def _wake_after(clock, monkeypatch, restart=False, **attempt):
 @pytest.mark.parametrize("restart", [False, True])
 def test_a_host_only_failed_wake_keeps_its_outcome_beside_the_last_authored_note(clock, monkeypatch, restart):
     previous = _wake_after(clock, monkeypatch, restart=restart, **HOST)
-    assert previous.startswith(f"wake0002, Failed at an unknown time; its line: no line; the host's notice, not a note of mine: «{HOST_WORDS}»")
+    assert previous.startswith(f"wake0002, Failed at an unknown time{UNPRICED}; its line: no line; the host's notice, not a note of mine: «{HOST_WORDS}»")
     assert "its note" not in previous.split("My last note before it:")[0]  # the host's words never read as the mind's
     assert "My last note before it: wake0001, Done " in previous and "its line: «A's line.»; its note: «A's whole note.»" in previous
     assert previous.endswith("— dated, what I understood then")
@@ -135,7 +135,7 @@ def test_an_authored_end_stands_alone_however_it_ended_and_however_empty_its_not
 @pytest.mark.parametrize("status,word", [("failed", "Failed"), ("cancelled", "Stopped"), ("interrupted", "Interrupted")])
 def test_unknown_authorship_is_no_proof_of_silence_and_names_what_it_may_have_changed(clock, monkeypatch, status, word):
     previous = _wake_after(clock, monkeypatch, status=status, result="words of nobody recorded")
-    assert previous.startswith(f"wake0002, {word} at an unknown time; its line: no line; its note, author not recorded: «words of nobody recorded»")
+    assert previous.startswith(f"wake0002, {word} at an unknown time{UNPRICED}; its line: no line; its note, author not recorded: «words of nobody recorded»")
     assert "My last known note before it: wake0001, " in previous and "its note: «A's whole note.»" in previous
     assert previous.endswith("what I understood then; the attempt above may have changed it")
 
@@ -144,8 +144,8 @@ def test_unknown_authorship_is_no_proof_of_silence_and_names_what_it_may_have_ch
 def test_an_unattributed_attempt_stays_in_doubt_through_later_host_failures(clock, monkeypatch, restart, host_runs):
     previous = _chain(clock, monkeypatch, UNATTRIBUTED, *[HOST] * host_runs, restart=restart)
     latest = f"wake{host_runs + 2:04d}"
-    assert previous.startswith(f"{latest}, Failed at an unknown time; its line: no line; the host's notice, not a note of mine: «{HOST_WORDS}»")
-    assert (". Before it: wake0002, Failed at an unknown time; its line: no line; "
+    assert previous.startswith(f"{latest}, Failed at an unknown time{UNPRICED}; its line: no line; the host's notice, not a note of mine: «{HOST_WORDS}»")
+    assert (f". Before it: wake0002, Failed at an unknown time{UNPRICED}; its line: no line; "
             "its note, author not recorded: «words of nobody recorded»") in previous
     assert "My last known note before it: wake0001, " in previous and "its note: «A's whole note.»" in previous
     assert previous.endswith("— dated, what I understood then; wake0002 may have changed it")
@@ -155,7 +155,7 @@ def test_an_unattributed_attempt_stays_in_doubt_through_later_host_failures(cloc
 def test_an_authored_end_settles_the_doubt_and_a_cleared_note_stays_cleared(clock, monkeypatch):
     previous = _chain(clock, monkeypatch, UNATTRIBUTED, UNATTRIBUTED, CLEARED, HOST)
     assert previous.startswith("wake0005, Failed ") and previous.endswith(
-        "My last note before it: wake0004, Done at an unknown time; its line: no line; its note: «» — dated, what I understood then")
+        f"My last note before it: wake0004, Done at an unknown time{UNPRICED}; its line: no line; its note: «» — dated, what I understood then")
     assert "wake0002" not in previous and "A's whole note." not in previous and "last known note" not in previous
 
 
@@ -192,7 +192,7 @@ def test_a_settlement_that_could_not_read_or_record_never_brings_an_older_note_b
     """B ends its plans deliberately while its settlement fails; C reads B; C's host-only end must not revive A."""
     previous = _chain(clock, monkeypatch, {**CLEARED, "settle": failure}, HOST)
     assert previous.startswith("wake0003, Failed ") and previous.endswith(
-        "My last note before it: wake0002, Done at an unknown time; its line: no line; its note: «» — dated, what I understood then")
+        f"My last note before it: wake0002, Done at an unknown time{UNPRICED}; its line: no line; its note: «» — dated, what I understood then")
     assert "A's whole note." not in previous
 
 
@@ -411,7 +411,7 @@ def test_a_gap_in_the_last_note_is_named_and_never_hides_the_newest_outcome(cloc
     seed_wake(clock.root, task_id="host1", status="failed", result=HOST_WORDS, terminal_origin="host_notice",
               wake_summary=None, outcome_axes={}, terminal_time=None)
     record = wake.previous_wake_text(clock.root, "host1", now=T0, last_authored="host1")  # the clock's note is this row
-    assert record.startswith(f"host1, Failed at an unknown time; its line: no line; the host's notice, not a note of mine: «{HOST_WORDS}»")
+    assert record.startswith(f"host1, Failed at an unknown time{UNPRICED}; its line: no line; the host's notice, not a note of mine: «{HOST_WORDS}»")
     assert wake.previous_wake_text(clock.root, "host1", now=T0) == record + ". No earlier note of mine is known"
     assert wake.previous_wake_text(clock.root, "host1", now=T0, last_authored="gone") == (
         record + ". My last note before it, gone, is unreadable")
