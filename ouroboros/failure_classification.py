@@ -534,7 +534,7 @@ class PrimaryContinuationRetry:
                                                route.get("credential_profile_id") or "") == self.binding)))
 
     def sleep(self, delay, deadline, wake, sleeper):
-        from ouroboros.loop_transport import _episode_remaining_window, transport_repeat_stop_requested
+        from ouroboros.loop_transport import dispatch_window, transport_repeat_stop_requested
         from ouroboros.model_wait import ModelWaitInterrupted, OWNER_WORDS_WAITING, current_model_wait
         from ouroboros.route_choice import ROUTE_MOVED_WAKE, following_moved
 
@@ -546,13 +546,13 @@ class PrimaryContinuationRetry:
 
         if reason := control():
             raise self._route_moved() if reason == ROUTE_MOVED_WAKE else ModelWaitInterrupted(reason, role=self.role)
-        left, _ = _episode_remaining_window(deadline, self.episode)
+        left = dispatch_window(deadline)
         if self.episode.final_redial_done or (left is not None and left <= delay):
             return False
         slept = sleeper(delay, deadline, wake_check=lambda: bool(control()) or bool(wake and wake()))
         if reason := control():
             raise self._route_moved() if reason == ROUTE_MOVED_WAKE else ModelWaitInterrupted(reason, role=self.role)
-        left, _ = _episode_remaining_window(deadline, self.episode)
+        left = dispatch_window(deadline)
         return slept and (left is None or left > 0)
 
 
@@ -869,7 +869,7 @@ def wait_until_vendor_retry_after(
     episode: Any,
     *,
     note_interval: float,
-    remaining_fn: Callable[[], Tuple[Optional[float], bool]],
+    remaining_fn: Callable[[], Optional[float]],
     sleep_fn: Callable[[float], bool],
     on_slice: Callable[[float, Optional[float]], None],
     on_end: Callable[[str], bool],
@@ -885,9 +885,9 @@ def wait_until_vendor_retry_after(
     clock = monotonic or time.monotonic
     now = clock() if now is None else now
     while True:
-        remaining, bound_binds = remaining_fn()
+        remaining = remaining_fn()
         if remaining is not None and remaining <= 0:
-            return on_end("interactive_wait_window_exhausted" if bound_binds else "deadline_exhausted")
+            return on_end("deadline_exhausted")
         left = target - now
         if left <= 0:
             episode.redial_at = None
@@ -936,7 +936,7 @@ def _settle_answered_grant(episode: Any, usage: dict, round_idx: int | None, liv
 
     if (episode.wait_cause == "provider_outcome_unknown" and not usage.get("_pending_transport_outcome")
             and (code := _binding_end(usage, round_idx, live, after=episode.after_call)) in PRIMARY_REFUSAL_KINDS):
-        episode.wait_cause, episode.continuation_granted = code, False
+        episode.wait_cause, episode.continuation_granted, episode.note_due = code, False, True
 
 
 def pace_round_loss(limit: Any, episode: Any) -> Any:
@@ -959,7 +959,7 @@ def pace_round_loss(limit: Any, episode: Any) -> Any:
         return episode
     now = waits.time.monotonic()
     if episode is None:
-        episode = waits.open_episode(ctx, "", now)
+        episode = waits.TransportWaitEpisode(wait_cause="", started_monotonic=now)
         waits.emit_network_wait_event(limit.drive_logs, task_id=limit.task_id, phase="entered", elapsed_sec=0.0, redials=0,
                                       model=limit.active_model)
     if lost > known:
@@ -968,7 +968,7 @@ def pace_round_loss(limit: Any, episode: Any) -> Any:
         episode.started_at, episode.outcome_custody = time.time(), dict(usage["_pending_transport_outcome"])
     else:  # before the new lap moves ``after_call`` past the request that spent the last one
         _settle_answered_grant(episode, usage, round_idx, live_retry_binding(waits._acting_binding(ctx, limit.active_model)))
-    remaining, _ = waits._episode_remaining_window(waits.task_deadline_epoch(limit.tools), episode)
+    remaining = waits.dispatch_window(waits.task_deadline_epoch(limit.tools))
     waits._arm_redial(episode, usage, round_idx, (limit.active_model, bool(limit.active_use_local)), remaining, now=now)
     return episode
 
@@ -990,7 +990,8 @@ def carry_round_wait(limit: Any, episode: Any, pause: Mapping[str, Any]) -> Any:
             and not loop_routes.declined_in_round(usage, round_idx)):
         saved = usage.get("_round_wait") or {}
         if resumed := saved.get("round_id") == _round_scope(limit) and "wait_cause" in saved:
-            episode = waits.TransportWaitEpisode.resumed(saved, waits.time.monotonic(), time.time())
+            episode = waits.TransportWaitEpisode.resumed(saved, waits.time.monotonic(), time.time(),
+                                                         waits.dispatch_window(waits.task_deadline_epoch(limit.tools)))
         episode = pace_round_loss(limit, episode)
         if resumed:
             waits.emit_network_wait_event(limit.drive_logs, task_id=limit.task_id, phase="continued", elapsed_sec=episode.waited_sec,
@@ -1022,8 +1023,9 @@ def interrupted_retry_after(limit: Any, episode: Any, controls: Mapping[str, Any
     if opened:
         if not delay:
             return None
-        episode = waits.open_episode(ctx, "", now, last_note_monotonic=now, inline=True,
-                                     noted_losses=len(round_lost_answers(usage, round_idx)))
+        episode = waits.TransportWaitEpisode(wait_cause="", started_monotonic=now, inline=True,
+                                             noted_losses=len(round_lost_answers(usage, round_idx)),
+                                             note_due=delay > waits._TRANSIENT_BACKOFF_CAP_SEC)  # longer than any lap: said
     else:
         _settle_answered_grant(episode, usage, round_idx, live)
     sync_vendor_timer(episode, live, delay, now)

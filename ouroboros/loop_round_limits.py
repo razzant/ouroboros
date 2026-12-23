@@ -966,7 +966,7 @@ def _handle_owner_stop_finalization(
 
 def _handle_provider_unavailable(
     ctx: _RoundLimitContext, *, error_kind: str = "provider_unavailable",
-    wait_cause: str = "", waited_sec: float = 0.0, interactive: bool = False,
+    wait_cause: str = "", waited_sec: float = 0.0,
     control_reason: Optional[str] = None,
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """Provider-death rail wrapper: every arm carries terminal provenance, decided by
@@ -982,7 +982,7 @@ def _handle_provider_unavailable(
         ctx.accumulated_usage["cancel_origin"] = host  # the host's teardown ended the wait; its notice says so
     result = _loop()._provider_unavailable_result(
         ctx, error_kind=error_kind, wait_cause=wait_cause, waited_sec=waited_sec,
-        interactive=interactive, control_reason=control_reason,
+        control_reason=control_reason,
     )
     if host:
         result[1].setdefault("cancel_origin", host)
@@ -1117,7 +1117,7 @@ def _handle_model_wait_control(
         if transport_episode is not None:
             end_episode_budget(transport_episode, ctx.drive_logs, ctx.task_id, ctx.active_model, detail=detail)
 
-    if reason not in {"cancelled", "finalize_requested", "deadline", "execution_deadline", "absolute_ceiling", "accounting_wait_expired"}:
+    if reason not in {"cancelled", "finalize_requested", "deadline", "execution_deadline", "absolute_ceiling"}:
         if pause_control_kind(error) == "authority":
             # An unreadable owner-Pause fence or launch lock is neither a Stop nor money. Save the
             # same work on the technical rail if it can be captured; otherwise keep this typed cause.
@@ -1180,15 +1180,11 @@ def _handle_model_wait_control(
             return _maybe_early_finalize(ctx, ctx.tools, controls, transport_episode=transport_episode)
     reason_code = (REASON_OWNER_REQUESTED_FINALIZATION
                    if first_line == REASON_OWNER_REQUESTED_FINALIZATION else
-                   "accounting_wait_expired" if reason == "accounting_wait_expired" else
                    "deadline_local" if reason == "deadline" else "finalization_grace")
     trace = ctx.llm_trace if isinstance(ctx.llm_trace, dict) else {}
     _loop()._finalize_forced_services(ctx, trace)
-    ctx.accumulated_usage.update(execution_status=("infra_failed" if reason == "accounting_wait_expired" else "failed"),
-                                 reason_code=reason_code)
+    ctx.accumulated_usage.update(execution_status="failed", reason_code=reason_code)
     fallback = _loop()._last_assistant_text(ctx.messages) or (
-        "⚠️ Accounting access did not recover within this turn’s wait window; no further model call was made."
-        if reason == "accounting_wait_expired" else
         "⚠️ The model wait ended on the task's stop or deadline; no further model call was made."
     )
     result = no_call_answer(ctx, trace, fallback, reason_code, source="model_wait_control",

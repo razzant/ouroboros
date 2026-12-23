@@ -696,7 +696,8 @@ def test_owner_mail_does_not_bypass_a_short_retry_after_inside_the_primary_call(
         return None
 
     sent_at, _waits = _redial_clock(monkeypatch, llm, during_sleep=during_sleep)
-    text, usage, _, _ = _run(tmp_path, llm, direct=True)
+    text, usage, _, registry = _run(tmp_path, llm, direct=True)
+    assert not registry._ctx._in_slot_waits, "the wait is over: what the reply starts next is work, not waiting"
     assert written == [True] and len(sent_at) == len(_ledger(data_root)) == 2 + after_loss
     assert sent_at[-1] - sent_at[-2] >= 20 and letter in json.dumps(llm.sent[-1][1])
     assert sum(row.get("failure_code") == "provider_outcome_unknown" for row in usage["llm_call_refs"]) == after_loss
@@ -1064,7 +1065,6 @@ def test_without_a_configured_route_a_direct_turn_waits_and_continues_inside_its
     assert len(_notices(llm.sent[-1][1])) == 1
     rows = _events(tmp_path, "network_wait")
     assert rows[0]["phase"] == "entered" and rows[-1]["detail"] == "new_attempt_after_unknown_outcome"
-    assert all("Stop cancels" not in note for note in notes)  # an interactive episode's wording
     assert usage["transport_recovery"]["old_outcome"] == "unknown"
 
 

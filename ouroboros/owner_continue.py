@@ -81,8 +81,8 @@ TECHNICAL_REASON_CODES = frozenset({
     # Unreadable billing or dispatch-fence authority, or an unrecorded Safety objection, without an exact pause.
     "billing_authority_unreadable", "control_authority_unreadable", SAFETY_RECORD_UNWRITABLE,
     "output_recovery_exhausted",
-    # A running direct turn's accounting wait outlived its idle window (``_usage_wait``): storage, not
-    # the work, ended it; Continue is its manual path, never an automatic retry.
+    # Records of turns that ended while a chat turn's accounting wait still had a window of its own: storage, not
+    # the work, ended them; Continue is their manual path, never an automatic retry.
     "accounting_wait_expired",
     # A pooled start its own context capture refused: a known window that cannot hold it, or a handbook the task
     # itself requires that could not be read (the producer's own cause; other authority refusals keep theirs). The

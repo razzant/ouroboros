@@ -195,11 +195,10 @@ def test_long_wait_logs_one_slice_but_shows_the_whole_time_to_retry(tmp_path, mo
     ctx = SimpleNamespace(task_id="t", active_model="m", active_use_local=True, task_metadata={},
                           _accumulated_usage={"execution_id": "e", "llm_call_refs": [loss]})
     monkeypatch.setattr(transport, "time", SimpleNamespace(monotonic=lambda: 1000.0, time=time.time))
-    monkeypatch.setattr(transport, "get_task_idle_timeout_sec", lambda: 300)
     monkeypatch.setattr(transport, "NETWORK_WAIT_NOTE_INTERVAL_SEC", 15)
     sleeps, notes = [], []
     monkeypatch.setattr(transport, "interruptible_wait_sleep", lambda seconds, _wake: sleeps.append(seconds) or True)
-    episode = transport.TransportWaitEpisode(wait_cause="provider_outcome_unknown", redial_at=1120.0)
+    episode = transport.TransportWaitEpisode(wait_cause="provider_outcome_unknown", redial_at=1120.0, note_due=True)
     assert transport.transport_wait_step(episode, tools=SimpleNamespace(_ctx=ctx), error_kind="provider_outcome_unknown",
         drive_root=None, drive_logs=tmp_path, task_id="t", model="m", emit_progress=lambda text, **_kw: notes.append(text),
         incoming_messages=None, owner_msg_seen=None, round_idx=1)
@@ -220,7 +219,7 @@ def test_a_wait_note_says_when_the_latest_request_never_left(tmp_path, monkeypat
     monkeypatch.setattr(transport, "time", SimpleNamespace(monotonic=lambda: 1000.0, time=time.time))
     monkeypatch.setattr(transport, "interruptible_wait_sleep", lambda _seconds, _wake: True)
     notes = []
-    episode = transport.TransportWaitEpisode(wait_cause="provider_outcome_unknown", redial_at=1120.0)
+    episode = transport.TransportWaitEpisode(wait_cause="provider_outcome_unknown", redial_at=1120.0, note_due=True)
     assert transport.transport_wait_step(episode, tools=SimpleNamespace(_ctx=ctx), error_kind="transport_unavailable",
         drive_root=None, drive_logs=tmp_path, task_id="t", model="m", emit_progress=lambda text, **_kw: notes.append(text),
         incoming_messages=None, owner_msg_seen=None, round_idx=1)
@@ -263,14 +262,14 @@ def test_an_ending_without_a_pause_names_the_lost_answer_beside_exact_bytes(tmp_
 @pytest.mark.parametrize("presence", [{}, {"current_task_type": "presence"},
                                      {"task_metadata": {"presence": {"binding": "b"}}}])
 def test_unknown_policy_admits_direct_turns_but_not_a_readable_operation(tmp_path, presence):
-    """Direct turns, including Presence, share bounded recovery; accepted operations only rejoin."""
+    """Direct turns, including Presence, recover as any work does; accepted operations only rejoin."""
     notes = []
     direct = SimpleNamespace(task_id="t", is_direct_chat=True, _accumulated_usage={}, **presence)
     episode = transport.reconcile_transport_wait(None, direct, msg_present=False,
         error_kind="provider_outcome_unknown", drive_logs=tmp_path, task_id="t", model="m",
         emit_progress=lambda text, **_kw: notes.append(text))
-    assert episode is not None and episode.interactive and episode.wait_cause == "provider_outcome_unknown"
-    assert episode.wait_bound_sec is not None and notes and "Stop cancels" not in notes[0]
+    assert episode is not None and episode.wait_cause == "provider_outcome_unknown"
+    assert notes and notes[0].endswith("Stop cancels.")
     readable = {"_pending_transport_outcome": {"physical_attempt_id": "a", "same_operation_recoverable": True}}
     direct._accumulated_usage = readable
     assert transport.reconcile_transport_wait(None, direct, msg_present=False,
@@ -512,7 +511,6 @@ def test_unknown_policy_admits_configured_session_model_to_managed_continuation(
         error_kind="provider_outcome_unknown", drive_logs=tmp_path, task_id="t", model="m",
         emit_progress=lambda *a, **kw: None)
     assert episode is not None and episode.wait_cause == "provider_outcome_unknown"
-    assert not episode.interactive
 
 
 def _selected_recovery(monkeypatch, tmp_path, model, remote_target, respond, *, use_local, notes=None):

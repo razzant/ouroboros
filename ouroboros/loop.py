@@ -88,7 +88,7 @@ from ouroboros.loop_transport import (
     provider_terminal_fallback_text as _provider_terminal_fallback_text,
     reconcile_transport_wait as _reconcile_transport_wait,  # noqa: F401 -- resolved by loop_model_call._recover_failed_round at call time
     task_deadline_epoch as _task_deadline_epoch,  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
-    transport_wait_step as _transport_wait_step,
+    settle_wait_mark, transport_wait_step as _transport_wait_step,
 )
 from ouroboros.pricing import estimate_cost_optional  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 from ouroboros.budget_pause import load_budget_pause, resume_paused_loop
@@ -400,13 +400,13 @@ def _setup_dynamic_tools(tools_registry, tool_schemas, messages, context_mode="m
 
 def _provider_unavailable_result(
     ctx: _RoundLimitContext, *, error_kind: str = "provider_unavailable",
-    wait_cause: str = "", waited_sec: float = 0.0, interactive: bool = False,
+    wait_cause: str = "", waited_sec: float = 0.0,
     control_reason: str = "",
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """Salvage provider failure without an unsafe retry. ``wait_cause`` is the
     transport-wait episode's latched cause (survives later overwrites of the
-    mutable ``_last_llm_error_kind``); ``waited_sec``/``interactive`` keep the
-    terminal text honest for zero-wait and such turns."""
+    mutable ``_last_llm_error_kind``); ``waited_sec`` keeps the terminal text
+    honest for a zero wait."""
     from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, size_refusal_cause
     from ouroboros.transport_custody import restore_round_loss
 
@@ -440,8 +440,8 @@ def _provider_unavailable_result(
         if str(usage.get("reason_code") or "") not in {"", "deadline_local"}:
             usage["terminal_provider_notice"] = notice = _provider_terminal_fallback_text(
                 usage, round_idx=ctx.round_idx, is_context_overflow=show_overflow, is_transport_wait=is_transport_wait,
-                waited_sec=waited_sec, interactive=interactive,
-                is_deadline_exhausted=is_deadline_exhausted, control_reason=control_reason, wait_cause=wait_cause,
+                waited_sec=waited_sec, is_deadline_exhausted=is_deadline_exhausted,
+                control_reason=control_reason, wait_cause=wait_cause,
             )
             usage.pop("terminal_provider_cause", None)
             cause = terminal_display_cause(usage, ctx.round_idx)
@@ -530,7 +530,7 @@ def _provider_unavailable_result(
         fallback = _provider_terminal_fallback_text(
             ctx.accumulated_usage, round_idx=ctx.round_idx, is_context_overflow=show_overflow,
             is_transport_wait=is_transport_wait, waited_sec=waited_sec,
-            interactive=interactive, is_deadline_exhausted=is_deadline_exhausted,
+            is_deadline_exhausted=is_deadline_exhausted,
             control_reason=control_reason, wait_cause=wait_cause,
         )
     if is_context_overflow:
@@ -942,12 +942,16 @@ def _wait_for_round_redial(ctx: _RoundLimitContext, episode: Any, *, mailbox_rea
                                 llm=ctx.llm)
 
 
-def _end_round_with_provider_failure(ctx: _RoundLimitContext, episode: Any) -> tuple:
-    text, usage, forced_trace = _handle_provider_unavailable(
-        ctx, error_kind=str(ctx.accumulated_usage.get("_last_llm_error_kind") or "provider_unavailable"),
-        wait_cause=episode.wait_cause if episode else "", waited_sec=episode.waited_sec if episode else 0.0,
-        interactive=bool(episode and episode.interactive))
+def _forced_end(ctx: _RoundLimitContext, terminal: tuple) -> tuple:
+    """A rail's own terminal as the loop returns it: its trace beside everything the loop traced."""
+    text, usage, forced_trace = terminal
     return text, usage, _merge_finalization_trace(ctx.llm_trace, forced_trace)
+
+
+def _end_round_with_provider_failure(ctx: _RoundLimitContext, episode: Any) -> tuple:
+    return _forced_end(ctx, _handle_provider_unavailable(
+        ctx, error_kind=str(ctx.accumulated_usage.get("_last_llm_error_kind") or "provider_unavailable"),
+        wait_cause=episode.wait_cause if episode else "", waited_sec=episode.waited_sec if episode else 0.0))
 
 
 def _seal_decision_input(limit: _RoundLimitContext, messages: list, *, opening: bool) -> None:
@@ -1055,17 +1059,14 @@ def run_llm_loop(
             restored = settle_repair(tools, limit_ctx, restored)
             if lost := _presence_conversation_lost(ctx):
                 # A Presence author stopped while it had yielded its conversation (#1536).
-                text, accumulated_usage, forced_trace = _presence_lost_terminal(limit_ctx, lost)
-                return text, accumulated_usage, _merge_finalization_trace(llm_trace, forced_trace)
+                return _forced_end(limit_ctx, _presence_lost_terminal(limit_ctx, lost))
             if MAX_ROUNDS is not None and round_idx > MAX_ROUNDS:
                 # Live hold: a paid [ROUND_LIMIT] dial would be a resend (no wake receipt) — no-call unknown terminal.
                 if _delegate_hold_close(tools, drive_logs=drive_logs, task_id=task_id,
                     detail="round_limit") == "active":
                     accumulated_usage["_last_llm_error_kind"] = "provider_outcome_unknown"
-                    text, accumulated_usage, forced_trace = _handle_provider_unavailable(limit_ctx, error_kind="provider_outcome_unknown")
-                else:
-                    text, accumulated_usage, forced_trace = _handle_round_limit(limit_ctx)
-                return text, accumulated_usage, _merge_finalization_trace(llm_trace, forced_trace)
+                    return _forced_end(limit_ctx, _handle_provider_unavailable(limit_ctx, error_kind="provider_outcome_unknown"))
+                return _forced_end(limit_ctx, _handle_round_limit(limit_ctx))
 
             transport_wait, saved_pause = carry_round_wait(limit_ctx, transport_wait, saved_pause), {}  # before a rail can park
             # Tuple, not a sum: an APPENDED short owner message must also read as new input (final-pair fable F1).
@@ -1087,8 +1088,7 @@ def run_llm_loop(
             _early_final = _maybe_early_finalize(
                 limit_ctx, tools, _controls, transport_episode=transport_wait, cost_ceiling=cost_ceiling)
             if _early_final is not None:
-                text, accumulated_usage, forced_trace = _early_final
-                return text, accumulated_usage, _merge_finalization_trace(llm_trace, forced_trace)
+                return _forced_end(limit_ctx, _early_final)
             cost_ceiling = _resolve_task_cost_ceiling(ctx, budget_remaining_usd)  # a warm Resume may lift it (#2566)
 
             if pending_candidate or pending_tool_budget:
@@ -1119,6 +1119,7 @@ def run_llm_loop(
                     continue
                 if transport_wait.inline:
                     transport_wait = None  # the ordinary round goes on
+                    settle_wait_mark(ctx, transport_wait)
             model_call = None  # this round's call, once it starts: a yield before it keeps the loop's own state
             try:
                 if timeout_repeat_blocked(accumulated_usage) or legacy_resume_held(accumulated_usage, task_id, round_idx):
@@ -1179,13 +1180,14 @@ def run_llm_loop(
                 transport_wait = _wait_to_park(limit_ctx, error, transport_wait)
                 controlled = _handle_model_wait_control(limit_ctx, error, transport_episode=transport_wait)
                 if controlled is not None:
-                    text, accumulated_usage, forced_trace = controlled
-                    return text, accumulated_usage, _merge_finalization_trace(llm_trace, forced_trace)
+                    return _forced_end(limit_ctx, controlled)
                 if model_call is not None:  # the redial starts from what the yielded call applied (wait card, view, low)
                     active_model, active_use_local = model_call.active_model, model_call.active_use_local
                     context_fit_plan, active_context_mode = model_call.context_fit_plan, model_call.active_context_mode
                 transport_wait, free_redial = _transport_wait_after_yield(transport_wait, error, limit_ctx), True
                 continue
+            finally:  # an answer, a leaf's hold, a moved route: whatever closed the wait, its mark goes with it
+                settle_wait_mark(ctx, transport_wait)
             # A wait-card switch can change the route within this very call.
             # Delivery/finalization in the same round must use that applied route.
             limit_ctx.active_model = ctx.active_model = active_model
@@ -1265,6 +1267,7 @@ def run_llm_loop(
         with timed_phase("cleanup"), defer_loop_exit_audit(accumulated_usage):
             working_checkpoint.save_terminal(limit_ctx)  # a returned result's drained mail: saved, then ACKed
             _delegate_hold_close(tools, drive_logs=drive_logs, task_id=task_id, detail="loop_exit")
+            settle_wait_mark(tools._ctx, None, leaving=True)
             _cleanup_loop_resources(stateful_executor, exit_ctx)
 
 # Cohesive leaves own the implementations below. Keep the full re-export

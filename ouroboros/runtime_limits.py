@@ -82,7 +82,7 @@ SERVER_SWITCH_INTERVAL_SEC = 0.001
 # ``server_entrypoint``). The older generations keep CPython's thresholds. No setting.
 SERVER_GC_THRESHOLD0 = 20_000
 NESTED_SETTLEMENT_MARGIN_SEC = 30  # Structural ordering margin, not a cognition timeout.
-# Owner-note cadence while a task waits out a provider-connection outage; the effective interval is min(this, idle_timeout/2) so the notes also keep the idle rail alive.
+# The longest slice of a transport wait: between two of its durable rows and two renewals of its lease (``loop_transport``).
 NETWORK_WAIT_NOTE_INTERVAL_SEC = 300
 # First free-redial pause of a transport-wait episode; doubles per wait iteration up to the existing 60s transient backoff cap (Q10: an existing bound, not a new knob).
 NETWORK_WAIT_BACKOFF_START_SEC = 4.0
@@ -187,8 +187,8 @@ def get_max_workers() -> Optional[int]:
 def get_task_idle_timeout_sec() -> int:
     """Silence window: a managed task with no REAL progress (its own last_progress_at)
     AND no progressing subtree for this long gets dated attention, never a stop (#1376).
-    It also bounds a direct-chat turn's outage and accounting waits. The periodic 30s
-    process heartbeat is liveness, NOT progress."""
+    A call's unopened replacement connection also waits for accounting no longer than this.
+    The periodic 30s process heartbeat is liveness, NOT progress."""
     return _clamped_number_setting("OUROBOROS_TASK_IDLE_TIMEOUT_SEC", low=60, cast=int)
 
 

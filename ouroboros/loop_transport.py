@@ -11,23 +11,15 @@ round waits on its model (``fallback_chain_allowed``): no free slot in the insta
 own queue (``model_concurrency``), and its own Claudexor daemon unanswered before
 create, which every Claudexor route shares (``engine_unanswered``). A wait is durable
 ``network_wait`` events + owner progress notes, an interruptible backoff sleep,
-then a free redial of the SAME round (the round budget is not consumed). A managed
-task waits as long as its existing rails allow — owner deadline minus the
-dispatch-admission reserve, budget, Stop, and the supervisor's absolute ceiling.
-Every turn stamped direct-chat (owner chat and Presence turns) — the
-``interactive`` class — waits the same way but carries no queue rails and
-ordinarily no owner deadline, so its episode is bounded by the raw configured
-task idle timeout (``get_task_idle_timeout_sec``): the bound limits idle WAITING,
-measured from each outage episode's entry (a flapping egress starts a new
-episode); a granted redial runs to its own connect timeout and a dispatched
-response is always accepted — the bound never cancels in-flight work. When an
-explicit deadline window also exists, the shorter window binds. When the binding
-window runs out, ``_handle_provider_unavailable`` takes a deterministic no-resend
-terminal keyed on the episode's ``wait_cause`` (no forced-final provider call);
-the durable ``ended`` detail names the rail that expired — the bound's own
-``interactive_wait_window_exhausted``, or the deadline's detail when the owner
-window closed first. Interactive progress notes omit cancellation promises;
-direct-turn Stop uses its existing typed control and wakes the same sleep.
+then a free redial of the SAME round (the round budget is not consumed). Where a
+work came from decides nothing here: an owner's chat turn, a correspondent's, a
+wake and queued work wait alike, as long as their own rails allow — owner deadline
+minus the dispatch-admission reserve, budget, Stop, Pause and, for queued work, the
+supervisor's absolute ceiling. A granted redial runs to its own connect timeout and
+a dispatched response is always accepted. When the deadline's window runs out,
+``_handle_provider_unavailable`` takes a deterministic no-resend terminal keyed on
+the episode's ``wait_cause`` (no forced-final provider call), and the durable
+``ended`` detail names that rail.
 An acting primary gets its observed continuation before configured alternatives.
 Each lap lengthens the pause to a minute and each unique lost answer to 30 minutes;
 a probe, a slice and a letter are no lap. Owner input, Hurry, a waking place or a route
@@ -55,7 +47,6 @@ from ouroboros.config import (
     NETWORK_WAIT_BACKOFF_START_SEC,
     NETWORK_WAIT_NOTE_INTERVAL_SEC,
     get_finalization_grace_sec,
-    get_task_idle_timeout_sec,
 )
 from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.loop_llm_call import HOST_DISPATCH_WITHHELD, RESTORED_UNKNOWN_ROUND_KEY, _TRANSIENT_BACKOFF_CAP_SEC
@@ -83,9 +74,10 @@ log = logging.getLogger(__name__)
 # the admission gate then refuses is a wasted grant.
 _FINAL_REDIAL_MARGIN_SEC = 3.0
 _LOST_ANSWER_BACKOFF_SEC = (4, 8, 16, 32, 60, 120, 240, 480, 960, 1800)
+MODEL_WAIT_MARK = "model:"  # the in-slot mark of a wait for the work's own model (``model_sleep.declare_in_slot_wait``)
 _WAIT_CLOCKS = ("redial_at", "vendor_retry_after_until")  # monotonic here, wall time in a saved copy
 # Facts of the running wait alone: a wait resumed from its saved copy starts them anew.
-_LIVE_WAIT_FACTS = frozenset({"started_monotonic", "last_note_monotonic", "continuation_granted", "probe_binding",
+_LIVE_WAIT_FACTS = frozenset({"started_monotonic", "note_due", "continuation_granted", "probe_binding",
                               "mailbox_peek", "ended_detail", "saved"})
 
 
@@ -94,18 +86,15 @@ class TransportWaitEpisode:
     """One outage or chosen wait for a temporary primary refusal.
 
     The latched cause survives later fallback/admission errors overwriting usage;
-    exhaustion stays deterministic, without forced-final resend. Direct-chat turns
-    are ``interactive``; their local ``wait_bound_sec`` replaces absent queue rails.
+    exhaustion stays deterministic, without forced-final resend.
     """
 
     wait_cause: str = "transport_unavailable"
     started_monotonic: float = 0.0
     started_at: float = field(default_factory=time.time)
-    interactive: bool = False
-    wait_bound_sec: Optional[float] = None
     redials: int = 0
     wait_iterations: int = 0
-    last_note_monotonic: float = 0.0
+    note_due: bool = False  # what it waits for changed since the last note: said once, never repeated on a clock
     final_redial_done: bool = False
     outcome_custody: Dict[str, Any] = field(default_factory=dict)
     continuation_granted: bool = False
@@ -141,27 +130,20 @@ class TransportWaitEpisode:
         return {**facts, "waited_sec": now - self.started_monotonic}
 
     @classmethod
-    def resumed(cls, saved: Dict[str, Any], now: float, wall: float) -> "TransportWaitEpisode":
-        """The same wait after that Pause: the paused time counts toward its timers."""
+    def resumed(cls, saved: Dict[str, Any], now: float, wall: float, window: Optional[float] = None) -> "TransportWaitEpisode":
+        """The same wait after that Pause: the paused time counts toward its timers. ``window``: ``dispatch_window`` now."""
         facts = {key: saved[key] for key in cls.__dataclass_fields__ if key in saved and key not in _LIVE_WAIT_FACTS}
         facts.update({key: now + max(0.0, facts[key] - wall) for key in _WAIT_CLOCKS if facts.get(key) is not None})
         facts.update({key: tuple(facts.get(key) or ()) for key in ("route", "vendor_binding")})  # JSON keeps lists
-        return cls(started_monotonic=now - (saved.get("waited_sec") or 0.0), last_note_monotonic=float("-inf"), **facts)
+        if saved.get("wait_bound_sec") is not None and (window is None or window > _FINAL_REDIAL_MARGIN_SEC):
+            facts.update(last_redial=False, final_redial_done=False)  # a chat turn's old bound took its last lap, no deadline
+        return cls(started_monotonic=now - (saved.get("waited_sec") or 0.0), note_due=True, **facts)
 
     @property
     def waited_sec(self) -> float:
         """Wall time spent waiting and redialing; 0.0 before the first wait
         iteration, so a zero-wait terminal never claims it waited."""
         return time.monotonic() - self.started_monotonic if self.wait_iterations else 0.0
-
-
-def open_episode(ctx: Any, cause: str, now: float, **facts: Any) -> TransportWaitEpisode:
-    """A wait that starts now; a conversation's own turn bounds it by the idle limit."""
-    from ouroboros.task_carrier import conversation_origin
-
-    interactive = conversation_origin(ctx)
-    return TransportWaitEpisode(wait_cause=cause, started_monotonic=now, interactive=interactive,
-                                wait_bound_sec=float(get_task_idle_timeout_sec()) if interactive else None, **facts)
 
 
 def emit_network_wait_event(
@@ -180,7 +162,7 @@ def emit_network_wait_event(
     """Durable episode evidence in events.jsonl (typed rows; no keyword scans).
 
     ``window_remaining_sec`` is the binding wait window left on a ``waiting``
-    row (deadline or interactive bound); absent when no window bounds the wait.
+    row (the owner deadline's); absent when no deadline bounds the wait.
     Closing rows describe cooperative worker exits. After external termination,
     correlate a confirmed task terminal; missing rows alone prove no outcome.
     """
@@ -483,15 +465,9 @@ def reconcile_transport_wait(
         if episode:
             end_episode_budget(episode, drive_logs, task_id, model, detail=HOST_DISPATCH_WITHHELD if error_kind == HOST_DISPATCH_WITHHELD
                                else "vendor_retry_after_failed" if episode.vendor_paced else f"error_kind_changed:{error_kind}")
-            if episode.interactive and not episode.outcome_custody and error_kind != HOST_DISPATCH_WITHHELD:
-                elapsed = (now - episode.started_monotonic) / 60.0
-                emit_progress((f"🌐 Retry after vendor Retry-After wait ({elapsed:.1f} min) failed as {error_kind}; "
-                               "ordinary failure policy resumes." if episode.vendor_paced else
-                               f"🌐 Provider connection restored after {elapsed:.1f} min — the redial got past the connect phase "
-                               f"and failed as {error_kind}; ordinary failure policy resumes."), incident=None)
         return None
     if episode is None:
-        episode = open_episode(ctx, cause, now)
+        episode = TransportWaitEpisode(wait_cause=cause, started_monotonic=now)
         emit_network_wait_event(drive_logs, task_id=task_id, phase="entered", elapsed_sec=0.0, redials=0, model=model,
                                 detail=cause if declared or vendor is not None else "")
         if not count:
@@ -511,12 +487,11 @@ def reconcile_transport_wait(
                            _paid_words(CONSENT_WAIT_WORDS, mixed) if episode.consent_unconfirmed else
                            _paid_words("🌐 The request did not reach the provider — waiting and redialing automatically (failed "
                                        "attempts are $0).", mixed or sent_in_round(usage, round_idx)))
-                          + ("" if episode.interactive else " Stop cancels."), incident=None)
-            episode.last_note_monotonic = now
+                          + " Stop cancels.", incident=None)
     was_unconfirmed = episode.consent_unconfirmed
     old_cause, granted = episode.wait_cause, episode.continuation_granted
     if old_cause != cause and not {old_cause, cause} <= PRIMARY_REFUSAL_KINDS:
-        episode.last_note_monotonic = float("-inf")  # unless told below, the next wait names its actual current condition
+        episode.note_due = True  # unless told below, the next wait names its actual current condition
     episode.wait_cause, episode.vendor_paced = cause, vendor is not None and not declared
     usage["_transport_wait_vendor_paced"] = episode.vendor_paced
     sync_vendor_timer(episode, live, vendor or 0.0, time.monotonic())
@@ -528,7 +503,7 @@ def reconcile_transport_wait(
                                     redials=episode.redials, model=model, outcome_custody=pending,
                                     detail="continuation_outcome_unknown" if granted else "redial_outcome_unknown")
         if not count and old_cause != cause and unknown:
-            episode.last_note_monotonic = now
+            episode.note_due = False
             emit_progress("🌐 Provider connection was lost after dispatch. The outcome and any unreported cost remain unknown. "
                           "Waiting for connectivity before another attempt; another charge is possible.", incident=None)
     elif granted and cause == "transport_unavailable":
@@ -536,15 +511,24 @@ def reconcile_transport_wait(
                                 redials=episode.redials, model=model, detail="continuation_transport_unavailable",
                                 outcome_custody=episode.outcome_custody)
         if not count or episode.consent_unconfirmed:
-            episode.last_note_monotonic = now
+            episode.note_due = False
             emit_progress(_paid_words(CONSENT_WAIT_WORDS if episode.consent_unconfirmed else
                                       "🌐 The new attempt could not reach the provider — waiting and redialing "
                                       "automatically (that attempt was $0).", mixed), incident=None)
     elif episode.consent_unconfirmed and not was_unconfirmed:  # said once where the wait meets it: only the owner can end it
-        episode.last_note_monotonic = now
+        episode.note_due = False
         emit_progress(_paid_words(CONSENT_WAIT_WORDS, mixed), incident=None)
     episode.continuation_granted = bool(granted and unknown and not pending)
     return episode
+
+
+def settle_wait_mark(ctx: Any, episode: Optional[TransportWaitEpisode], *, leaving: bool = False) -> None:
+    """A work with no open wait for its model carries no mark of one (``transport_wait_step`` declares it).
+    ``leaving``: its loop ends here, so nothing resumes that a chat should hear of."""
+    if episode is None and MODEL_WAIT_MARK in (getattr(ctx, "_in_slot_waits", None) or {}):
+        from ouroboros.model_sleep import end_in_slot_wait
+
+        end_in_slot_wait(ctx, MODEL_WAIT_MARK, announce=not leaving)
 
 
 def interruptible_wait_sleep(seconds: float, wake_check: Callable[[], bool]) -> bool:
@@ -638,13 +622,9 @@ def _owner_signal_pending(
         return False
 
 
-def _episode_remaining_window(deadline_ts: Optional[float], episode: TransportWaitEpisode) -> tuple[Optional[float], bool]:
-    el = time.monotonic() - episode.started_monotonic
-    ds = None if deadline_ts is None else deadline_ts - max(0.0, float(get_finalization_grace_sec())) - time.time()
-    bs = None if episode.wait_bound_sec is None else episode.wait_bound_sec - el
-    bb = bs is not None and (ds is None or bs < ds)
-    rem = bs if bb else ds
-    return (max(0.0, rem) if rem is not None else None), bb
+def dispatch_window(deadline_ts: Optional[float]) -> Optional[float]:
+    """Seconds a wait may still spend before the owner deadline, less the dispatch reserve; None: nothing bounds it."""
+    return None if deadline_ts is None else max(0.0, deadline_ts - max(0.0, float(get_finalization_grace_sec())) - time.time())
 
 
 def _last_recorded_round(usage: dict) -> Optional[int]:
@@ -664,7 +644,7 @@ def _acting_binding(ctx: Any, model: str, *, use_local: Optional[bool] = None) -
 
 
 def _arm_redial(episode: TransportWaitEpisode, usage: dict, round_idx: Optional[int], route: tuple,
-                remaining: Optional[float], *, now: float, note_interval: float = _TRANSIENT_BACKOFF_CAP_SEC) -> None:
+                remaining: Optional[float], *, now: float) -> None:
     """Start one lap's timer: the longer of the lap's pause and the round's unique lost answers' own. The last one a
     window leaves room for is shortened to fit, a lost answer's only when its whole pause would miss the window."""
     lost = len(round_lost_answers(usage, round_idx))
@@ -672,14 +652,14 @@ def _arm_redial(episode: TransportWaitEpisode, usage: dict, round_idx: Optional[
     if lost:
         delay = max(delay, float(_LOST_ANSWER_BACKOFF_SEC[min(lost, len(_LOST_ANSWER_BACKOFF_SEC)) - 1]))
     else:
-        delay = 0.0 if episode.vendor_retry_after_until is not None else min(delay, note_interval)
+        delay = 0.0 if episode.vendor_retry_after_until is not None else delay
     slack = None if remaining is None else remaining - delay
     last = slack is not None and (slack <= 0 if lost else slack < _FINAL_REDIAL_MARGIN_SEC)
     if last:
         delay = max(0.0, remaining - _FINAL_REDIAL_MARGIN_SEC)
     episode.pace(now + delay, route, last_call_id(usage, round_idx), last=last)
     if lost > episode.noted_losses:
-        episode.noted_losses, episode.last_note_monotonic = lost, float("-inf")
+        episode.noted_losses, episode.note_due = lost, True
     episode.wait_iterations += 1
 
 
@@ -699,13 +679,14 @@ def transport_wait_step(
 ) -> bool:
     """Return True to re-enter this round (drain if the timer remains), False to end without a resend.
 
-    The earlier of the owner's deadline less dispatch reserve and an interactive episode's wait bound wins;
-    the closing event names it. The review percentage reserve is not a wait ceiling; the supervisor owns lifetime.
+    Only the owner's deadline, less the dispatch reserve, bounds the wait itself; the closing event names it.
+    The review percentage reserve is not a wait ceiling; the supervisor owns lifetime.
     """
     deadline_ts = task_deadline_epoch(tools)
-    remaining, bound_binds = _episode_remaining_window(deadline_ts, episode)
+    remaining = dispatch_window(deadline_ts)
     from ouroboros.failure_classification import (binding_retry_after, displaced_timer, format_wait_duration, live_retry_binding,
                                                   sync_vendor_timer, wait_until_vendor_retry_after)
+    from ouroboros.model_sleep import declare_in_slot_wait
     from ouroboros.model_wait import current_model_wait
     from ouroboros.route_choice import following_moved, following_route, follows
 
@@ -734,25 +715,20 @@ def transport_wait_step(
         if lost:
             waited = f" after {format_wait_duration(episode.waited_sec)} of waiting" if episode.waited_sec >= 1 else ""
             emit_progress(f"{lost_answer_words(lost)} Model retries stopped{waited}.{_condition()}", incident=None)
-        elif episode.interactive:
-            emit_progress(f"🌐 Stopped waiting for {waiting_for} after {(time.monotonic() - episode.started_monotonic) / 60.0:.1f} min — " + (
-                "its last request was not sent, and this turn ends without an answer." if unsent
-                else "this turn ends as an outage."), incident=None)
         return False
 
     if error_kind == "deadline_exhausted":
-        # The redial was refused before dispatch: the owner window is spent. One
-        # attribution rule everywhere — a bound that expired earlier keeps its
-        # own detail; the refusal stays visible in the llm_not_dispatched row.
-        return _ended("interactive_wait_window_exhausted" if bound_binds else "deadline_refused_dispatch")
+        # The redial was refused before dispatch: the owner window is spent. The
+        # refusal stays visible in the llm_not_dispatched row.
+        return _ended("deadline_refused_dispatch")
     if episode.final_redial_done:  # a Pause during the final walk may have parked a timer, never another grant
-        return _ended("interactive_wait_window_exhausted" if bound_binds else "deadline_after_final_redial")
+        return _ended("deadline_after_final_redial")
     if remaining is not None and remaining <= 0:
-        return _ended("interactive_wait_window_exhausted" if bound_binds else "deadline_exhausted")
+        return _ended("deadline_exhausted")
     if lost or episode.vendor_retry_after_until is not None:
         live = live_retry_binding(_acting_binding(ctx, model))
         sync_vendor_timer(episode, live, binding_retry_after(usage, round_idx, live), time.monotonic())
-    note_interval = max(1.0, min(float(NETWORK_WAIT_NOTE_INTERVAL_SEC), get_task_idle_timeout_sec() / 2.0))
+    beat = float(NETWORK_WAIT_NOTE_INTERVAL_SEC)  # the longest slice between two durable rows and lease renewals
     waiter, now = current_model_wait(), time.monotonic()
     followed = follows(getattr(ctx, "route_choice", None)) if lost or episode.vendor_binding else ""
 
@@ -766,8 +742,12 @@ def transport_wait_step(
 
     def _emit_wait_slice(sec: float, rem: Optional[float]) -> None:
         now_el = time.monotonic() - episode.started_monotonic
-        if time.monotonic() - episode.last_note_monotonic >= note_interval:
-            episode.last_note_monotonic = time.monotonic()
+        # The lease says that this work only waits for its model: no typing cue, no silence attention, and still its
+        # own place among the acting. It outlives its slice by one redial's allowance and nothing by itself.
+        declare_in_slot_wait(ctx, MODEL_WAIT_MARK, time.time() + min(sec, beat) + _TRANSIENT_BACKOFF_CAP_SEC,
+                             kind="consent_wait" if episode.consent_unconfirmed else "connection_wait")
+        if episode.note_due:
+            episode.note_due = False
             if lost:
                 wait_end = (f"Wait ends in {format_wait_duration(sec)}." if rem is not None and sec >= rem else
                             f"Next retry in {format_wait_duration(sec)}.")
@@ -778,16 +758,15 @@ def transport_wait_step(
                 + ("; the work keeps its model" if episode.engine_unanswered or episode.consent_unconfirmed else "")
                 + "; will resume automatically.", incident=None)
         emit_network_wait_event(drive_logs, task_id=task_id, phase="waiting", elapsed_sec=now_el,
-                                redials=episode.redials, model=model, next_sleep_sec=min(sec, note_interval), window_remaining_sec=rem)
+                                redials=episode.redials, model=model, next_sleep_sec=min(sec, beat), window_remaining_sec=rem)
     if episode.redial_at is None:
-        _arm_redial(episode, usage, round_idx, (model, bool(getattr(ctx, "active_use_local", False))), remaining,
-                    now=now, note_interval=note_interval)
+        _arm_redial(episode, usage, round_idx, (model, bool(getattr(ctx, "active_use_local", False))), remaining, now=now)
     continued = wait_until_vendor_retry_after(
-        episode, note_interval=note_interval, remaining_fn=lambda: _episode_remaining_window(deadline_ts, episode),
+        episode, note_interval=beat, remaining_fn=lambda: dispatch_window(deadline_ts),
         sleep_fn=lambda s: interruptible_wait_sleep(s, wake_fn), on_slice=_emit_wait_slice, on_end=_ended,
         redial_at=episode.redial_at, monotonic=time.monotonic, now=now)
     if continued and episode.redial_at is None:
-        left, _ = _episode_remaining_window(deadline_ts, episode)
+        left = dispatch_window(deadline_ts)
         episode.final_redial_done = episode.last_redial or (left is not None and left <= _FINAL_REDIAL_MARGIN_SEC)
         if episode.inline:
             end_episode_budget(episode, drive_logs, task_id, model, detail="retry_after_elapsed")
@@ -816,7 +795,6 @@ def finalize_now_transport_terminal(
         error_kind=episode.wait_cause,
         wait_cause=episode.wait_cause,
         waited_sec=episode.waited_sec,
-        interactive=episode.interactive,
         control_reason=control_reason,
     )
 
@@ -889,14 +867,13 @@ UNKNOWN_ATTEMPT_COST_NOTE = (
 )
 
 
-def _unknown_wait_note(unknown: bool, waited_sec: float, interactive: bool) -> str:
+def _unknown_wait_note(unknown: bool, waited_sec: float) -> str:
     """The real wait an unknown outcome spent: the transport-wait terminal says it, and so does the generic one the
     no-call rails reach (``provider_no_call_source`` -> ``provider_outcome_unknown_no_resend``), which alone would read
     as a bare "no usable response" after minutes of waiting. Zero stays silent rather than claiming a wait that never ran."""
     if not unknown or waited_sec <= 0:
         return ""
-    subject = "This turn" if interactive else "The task"
-    return f" {subject} spent {waited_sec / 60.0:.1f} min in the provider wait; that wait did not confirm the attempt's outcome."
+    return f" The work spent {waited_sec / 60.0:.1f} min in the provider wait; that wait did not confirm the attempt's outcome."
 
 
 def provider_terminal_fallback_text(accumulated_usage: Dict[str, Any], *, round_idx: Any = None, **facts: Any) -> str:
@@ -931,14 +908,13 @@ def _provider_terminal_text(
     is_context_overflow: bool,
     is_transport_wait: bool,
     waited_sec: float,
-    interactive: bool = False,
     is_deadline_exhausted: bool,
     control_reason: str = "", wait_cause: str = "", round_idx: Any = None,
 ) -> str:
     """Render the caller's resolved verdict and the selected attempt's evidence.
 
     The caller decides precedence and passes at most one of the size and transport flags. A zero wait spent
-    no wait iteration; ``interactive`` names this turn, not a managed task. Never say INTERRUPTED: the
+    no wait iteration. Never say INTERRUPTED: the
     supervisor uses it for pre-requeue, not a terminal. ``round_idx`` scopes the size facts and their quote.
     """
     from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, refusal_frame_facts, request_window_fact
@@ -994,7 +970,7 @@ def _provider_terminal_text(
             return (
                 ("⚠️ The saved round has no confirmed provider outcome." if saved_unknown_round
                  else "⚠️ The dispatched attempt has no confirmed provider outcome.")
-                + f"{_unknown_wait_note(True, waited_sec, interactive)}"
+                + f"{_unknown_wait_note(True, waited_sec)}"
                 " Inspect the preserved facts before starting another run."
                 f"{provider_recovery_hint(accumulated_usage, kind='provider_outcome_unknown')}{UNKNOWN_ATTEMPT_COST_NOTE}"
                 + request_window_fact(accumulated_usage, round_idx=round_idx, earlier_only=True)
@@ -1003,26 +979,24 @@ def _provider_terminal_text(
         # connect, an incomplete upload or an engine refusal before dispatch, never a provider reply.
         stamp = accumulated_usage.get("_last_llm_provider_code") if unscoped else failure.get("provider_code")
         code = "403" if recorded_stream_403(failure) else stamp
-        subject = "this turn" if interactive else "the task"
-        kept = "" if interactive else " Any files written so far are preserved in the workspace."
         waited = f" after {waited_sec / 60.0:.1f} min of waiting" if waited_sec > 0 else ""
         if capacity_refusal(accumulated_usage):  # admission failed before the send
             text = ("⚠️ The queue under Requests at once per model could not start "
-                    f"the last request, so it was not sent, and {subject} ended{waited} without completing.")
+                    f"the last request, so it was not sent, and the work ended{waited} without completing.")
         elif engine_unanswered(accumulated_usage):  # the own daemon stayed silent before create: the model did not fail
             # The last request's facts only: an earlier round may have walked, or adopted another route, before.
             text = ("⚠️ The local Claudexor engine did not answer: the last request was not sent ($0 for it), and "
-                    f"{subject} ended{waited} without completing.")
+                    f"the work ended{waited} without completing.")
         elif consent_unconfirmed(accumulated_usage):  # its server engine unconfirmed, or unreadable, where it runs now
             text = ("⚠️ Sending to this work's server engine was not confirmed where the work runs now, or could not be "
-                    f"checked: the last request was not sent ($0 for it), and {subject} ended{waited} without completing.")
+                    f"checked: the last request was not sent ($0 for it), and the work ended{waited} without completing.")
         elif waited_sec > 0:
-            text = (f"⚠️ The request did not reach the provider; {subject} waited and redialed for {waited_sec / 60.0:.1f} "
-                    f"min{'' if interactive else ' until its own limits ran out'} and ended as an outage, not completed.")
+            text = (f"⚠️ The request did not reach the provider; the work waited and redialed for {waited_sec / 60.0:.1f} "
+                    "min until its own limits ran out and ended as an outage, not completed.")
         else:
-            text = ("⚠️ The request did not reach the provider, and " + ("no wait window was left" if interactive else
-                    "the owner deadline left no time to wait") + f"; {subject} ended as an outage, not completed.")
-        return (_paid_words(text, mixed_call(failure)) + kept + (f" Last reported code: {code}." if code else "")
+            text = ("⚠️ The request did not reach the provider, and the owner deadline left no time to wait; "
+                    "the work ended as an outage, not completed.")
+        return (_paid_words(text, mixed_call(failure)) + " Any files written so far are preserved." + (f" Last reported code: {code}." if code else "")
                 + request_window_fact(accumulated_usage, round_idx=round_idx, earlier_only=True))
     if is_deadline_exhausted:
         text = "⚠️ The owner deadline ended primary model work; any files written so far are preserved."
@@ -1078,7 +1052,7 @@ def _provider_terminal_text(
         (_paid_words(f"⚠️ The {'last ' if mixed else ''}model request did not start generation.", mixed) if released else
          "⚠️ The model request ended without a usable response." if (not failure and not unscoped) or unknown else
          loop_routes.refusal_intro(failure))
-        + f"{_unknown_wait_note(unknown, waited_sec, interactive)}"
+        + f"{_unknown_wait_note(unknown, waited_sec)}"
         f"{hint}{recovery}"
         f"{UNKNOWN_ATTEMPT_COST_NOTE if unknown else ''} "
         "Any files written so far are preserved in the workspace."
