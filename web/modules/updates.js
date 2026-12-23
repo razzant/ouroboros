@@ -77,6 +77,10 @@ export function applyFailureText(err) {
     return parts.join(' · ');
 }
 
+// The restart a failed Restore or Replace asks for, unless the server's sentence shown before it already does.
+export const restartSuffix = (body) => (body?.restart_required && body.reason !== 'update_writer_fence_blocked'
+    ? ' Runtime shutdown was incomplete; restart Ouroboros before retrying.' : '');
+
 const waitsForUpdate = (v) => !v.managed && ['available', 'available_unsafe'].includes(v.state);
 const shortUpdate = (v) => v.managed ? v.headline : ({ unchecked: 'Not checked', check_failed: 'Could not check', unmanaged: 'Managed updates unavailable' })[v.state]
     || String((waitsForUpdate(v) ? v.target : v.headline) || '').replace(/\.$/, '');
@@ -1178,10 +1182,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                 restartNeeded = true;
                 setPhase('restart_needed');
             } else {
-                const suffix = data.restart_required
-                    ? ' Runtime shutdown was incomplete; restart Ouroboros before retrying.'
-                    : '';
-                showToast(`Rollback failed: ${data.error || 'unknown error'}${suffix}`, 'error');
+                showToast(`Rollback failed: ${data.error || 'unknown error'}${restartSuffix(data)}`, 'error');
                 if (data.restart_required) { restartNeeded = true; setPhase('restart_needed'); }
             }
         } catch (err) {
@@ -1281,10 +1282,8 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                 enterRestarting();
             }
         } catch (err) {
-            const restartRequired = Boolean(err?.body?.restart_required);
-            const suffix = restartRequired ? ' Runtime shutdown was incomplete; restart Ouroboros before retrying.' : '';
-            showToast(`Recovery failed: ${failureWords(err)}${suffix}`, 'error');
-            if (restartRequired) restartNeeded = true;
+            showToast(`Recovery failed: ${failureWords(err)}${restartSuffix(err?.body)}`, 'error');
+            if (err?.body?.restart_required) restartNeeded = true;
             // Fail-closed: ANY replace failure (the tx-active 409 included)
             // re-reads durable state, and render() alone owns the Replace
             // gate — the catch never re-enables it over stale/unknown state.

@@ -7,6 +7,7 @@ import { bindUpdateRefreshEvents, heldStatusOutranks, updateAttemptView, updateP
 import {
     applyFailureText,
     initUpdates,
+    restartSuffix,
     updateVerdict,
     restartStatusCanSettle,
     statusReadFailed,
@@ -139,12 +140,17 @@ test('detailed Updates UI makes destructive replacement an explicit recovery act
     assert.match(source, /if \(!resp\.ok\) throw new Error/);
     assert.match(source, /Rollback \$\{data\.switch_deferred \? 'recorded' : 'completed'\}:.*Restart Ouroboros to finish/s);
     assert.match(source, /Rollback \$\{data\.switch_deferred \? 'requested' : 'successful'\}:.*Server is restarting/s);
-    assert.match(source, /Rollback failed:.*Runtime shutdown was incomplete/s);
 
     const pillSource = readFileSync(new URL('../modules/update_status.js', import.meta.url), 'utf8');
     assert.match(pillSource, /update_status_ready/);
 });
 
+
+test('a failed Restore or Replace asks for a restart once', () => {
+    assert.match(restartSuffix({ restart_required: true }), /restart Ouroboros before retrying/);
+    assert.equal(restartSuffix({ restart_required: true, reason: 'update_writer_fence_blocked' }), '', 'its own sentence said it');
+    for (const body of [{ restart_required: false }, undefined]) assert.equal(restartSuffix(body), '');
+});
 
 test('the main pill says "Update", the word alone; the commit identity is its title (owner Q6=A, 21.11)', () => {
     const qa = { current_version: '6.87.6', latest_version: '6.87.6', current_sha: 'aaaaaaaa00000000', latest_sha: 'bbbbbbbb11111111' };

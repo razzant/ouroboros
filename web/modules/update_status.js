@@ -391,8 +391,10 @@ function attemptText(progress, recovery = false) {
     } else if (!recovery) {
         parts.push(progress.error);
     }
-    if (progress.work_stop === 'invoked') parts.push('Running work may have been interrupted.');
-    if (progress.restart_required && progress.current_generation !== false) {
+    // A refused stop's own sentence, once shown, already says what became of the work and whether to restart.
+    const told = progress.reason === 'update_writer_fence_blocked' && progress.error && parts.includes(progress.error);
+    if (progress.work_stop === 'invoked' && !told) parts.push('Running work may have been interrupted.');
+    if (progress.restart_required && progress.current_generation !== false && !told) {
         parts.push('Ouroboros needs a restart before updates can continue.');
     }
     if (progress.keep_branch) parts.push(`Your local commits are kept on branch ${progress.keep_branch}.`);
