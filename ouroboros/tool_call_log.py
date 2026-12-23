@@ -30,7 +30,6 @@ disclosed on the later rows. Nothing here vetoes execution.
 
 from __future__ import annotations
 
-import os
 import pathlib
 import threading
 import time
@@ -137,10 +136,10 @@ def dispatch_times(root: pathlib.Path, task_id: str, tool_prefix: str) -> Iterat
     from ouroboros.observability import call_manifest_directory, read_call_manifest
 
     folder = call_manifest_directory(root, task_id)
-    for name in os.listdir(folder) if folder.exists() else ():
-        if name.startswith("tool_dispatch_"):
+    for path in folder.iterdir() if folder.exists() else ():
+        if path.name.startswith("tool_dispatch_"):
             with suppress(ValueError):  # broken, or of another work whose id gives the same folder
-                record, _ref = read_call_manifest(root, task_id=task_id, call_id=name.removesuffix(".json"))
+                record, _ref = read_call_manifest(root, task_id=task_id, call_id=path.stem)
                 if record.get("call_type") == "tool_dispatch" and str(record.get("tool")).startswith(tool_prefix):
                     yield str(record.get("created_at"))
 

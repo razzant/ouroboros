@@ -6,7 +6,6 @@ between them is a list and the conversation lane's door a recorder, so no model 
 from __future__ import annotations
 
 import json
-import os
 import re
 from types import SimpleNamespace
 
@@ -244,20 +243,14 @@ def test_only_a_bad_end_after_the_answer_of_this_works_own_call_comes_back(desk,
     assert desk.lane == [] and desk.owed() == {}
 
 
-def test_a_record_that_cannot_be_read_now_is_asked_again_and_a_broken_one_is_passed_over(desk, door, monkeypatch):
+def test_records_that_cannot_be_read_now_are_asked_again_and_a_broken_one_is_passed_over(desk, door):
     desk.work(TELLER)
     door.called()
-    (call_manifest_directory(desk.root, TELLER) / f"tool_dispatch_{'0' * 32}.json").write_text("{torn", encoding="utf-8")
-    listed = os.listdir
-
-    def unreadable(path="."):
-        if str(path).endswith(TELLER):
-            raise PermissionError(13, "not now")
-        return listed(path)
-
-    with monkeypatch.context() as now:
-        now.setattr(os, "listdir", unreadable)
-        refused = door.report()
+    records = call_manifest_directory(desk.root, TELLER)
+    (records / f"tool_dispatch_{'0' * 32}.json").write_text("{torn", encoding="utf-8")
+    aside = records.rename(records.with_name("aside"))
+    records.write_text("", encoding="utf-8")  # it stands there, and nobody can list it
+    refused = door.report()
     assert (refused.status_code, refused.json()["disposition"]) == (503, "retry")
     assert history(desk) == [] and desk.owed() == {} and desk.lane == []
     assert door.report().json()["duplicate"] is False
@@ -271,6 +264,8 @@ def test_a_record_that_cannot_be_read_now_is_asked_again_and_a_broken_one_is_pas
 @pytest.mark.parametrize("sender", ["my_humans", "a_places"])
 def test_a_repeated_report_is_told_again_only_while_its_letter_waits(desk, door, monkeypatch, sender):
     events = published(desk, monkeypatch)
+    records.unlink()
+    aside.rename(records)
     desk.work(TELLER, metadata=OWNERS) if sender == "my_humans" else a_places_turn(desk)
     door.called()
     desk.end(TELLER)
