@@ -197,7 +197,6 @@ def _governance_prefix(
     ) if usable_window is not None else GovernanceContext()
     stable = review._REVIEW_PROMPT_TEMPLATE_STABLE.format(
         preamble=review.review_preamble("body"),
-        critical_calibration=review.CRITICAL_FINDING_CALIBRATION,
         json_contract=review.REVIEW_JSON_ARRAY_CONTRACT,
         anti_pattern_lock_guard=review.anti_pattern_lock_guard("body"),
         checklist_section=checklist,

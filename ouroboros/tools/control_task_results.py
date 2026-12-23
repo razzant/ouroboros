@@ -244,10 +244,12 @@ def _publish_whole_child(ctx: ToolContext, text: str, task_id: str, result_sha25
 
 
 def get_task_result_entry() -> ToolEntry:
-    """The result/source reader schema lives beside its scoped handler."""
+    """The result/source reader schema lives beside its scoped handler. A source an older focus kept still opens by the
+    recipe its row shows, outside the schema."""
+    _get_task_result._hidden_legacy_params = ("include_focus_source", "focus_source_sha256")  # ``tool_resolution``
     return ToolEntry("get_task_result", {
         "name": "get_task_result",
-        "description": "Read a task's selected answer, current outcome and evidence (view=answer/summary/evidence/full), or its exact authority/source ranges. Omitted/full returns the complete response; short views do not count as reading authority or sources.",
+        "description": "Read a task's selected answer, current outcome and evidence (view=answer/summary/evidence/full), or its exact authority/source ranges. Omitted/full returns the complete response; short views do not count as reading authority or sources, except for the fields that authority_fields names.",
         "parameters": {"type": "object", "required": ["task_id"], "properties": {
             "task_id": {"type": "string", "description": "Task ID returned by scheduling or exposed by the host routing manifest."},
             "call_id": {"type": "string", "description": "With manifest_sha256: read one retained redacted tool call or script dispatch of this task. Uses the source range and presence scope parameters."},
@@ -255,19 +257,17 @@ def get_task_result_entry() -> ToolEntry:
             "known_result_sha256": {"type": "string", "description": "Conditional child_result_sha256 identity in every view; summary/evidence still refresh dynamic facts."},
             "view": {"type": "string", "enum": ["answer", "summary", "evidence", "full"], "description": "Omitted/full preserves the legacy response exactly. Short views retain answer identity, terminal origin, outcome, host notice, and capability facts; summary adds current cost/custody/retry; evidence adds only authorized current-projection recipes."},
             "include_authority": {"type": "boolean", "default": False, "description": "Return the exact selected result with its task_contract, origin fields, artifact references and current plan_review_state; authority_fields=[] lists this record's exact field names."},
-            "authority_fields": {"type": ["array", "null"], "items": {"type": "string"}, "description": "Select exact current-authority top-level keys. [] gives the full field index; absent_fields names missing keys. Selected values are whole. Omitted names, sizes and sha256 share one omitted_fields_source reread for the same task, digest and presence scope. Where present: governing_owner_words (human's words for this tree), held_owner_messages (later arrivals), work_order_room_words (session work-order room rows). Even with include_authority this is a selection. Omit for legacy behavior."},
+            "authority_fields": {"type": ["array", "null"], "items": {"type": "string"}, "description": "Select exact current-authority top-level keys. With view=answer/summary/evidence one call returns both: that view and this selection under authority_selection. [] gives the full field index; absent_fields names missing keys. Selected values are whole. Omitted names, sizes and sha256 share one omitted_fields_source reread for the same task, digest and presence scope. Where present: governing_owner_words (human's words for this tree), held_owner_messages (later arrivals), work_order_room_words (session work-order room rows). Even with include_authority this is a selection. Omit for legacy behavior."},
             "source_only": {"type": "boolean", "default": False, "description": "Explicitly omit the authority body from a source read. With authority_fields (or include_authority), return selection metadata, then use source_start_char/source_end_char over that selection's exact JSON. Existing source calls without this flag keep their legacy combined response."},
             "authority_projection_sha256": {"type": "string", "default": "", "description": "Expected current authority-projection digest from this reader's explicit fields/source-only response, NOT the continuation envelope's authority_sha256 or child_result_sha256. Drift returns authority_identity_mismatch without values/text; rereads are immutable=false."},
             "include_work_order_source": {"type": "boolean", "default": False, "description": "Return the canonical work-order source projection."},
             "include_completion_source": {"type": "boolean", "default": False,
                                           "description": "Read the full stored completion observations for this task, including returns omitted from the summary."},
-            "include_focus_source": {"type": "boolean", "default": False, "description": "Read the exact bytes this task's focus source_ref answered when the focus was authored (the retained_source of an [INDEPENDENT_ROOTS] row)."},
-            "focus_source_sha256": {"type": "string", "default": "", "description": "With include_focus_source: select the retained source by the sha256 the roster row quoted, so a later focus of the same author cannot substitute its evidence."},
             "review_source_sha256": {"type": "string", "default": "", "description": "Root turns: read only the exact acceptance-review source named by a late-evidence digest, pinned to the physical task_id even after a retry. Works across forked/empty drives. Does not include authority."},
             "delegated_output_sha256": {"type": "string", "default": "", "description": "Read a retained full delegated output that this PHYSICAL task_id's own receipts publish, pinned even after a retry: call exactly the source_read of a staged_output/other_staged_outputs or terminal_observation/other_terminal_observations ref (unordered; each says complete; an observation is the exact engine read-back, not proof of full output) named in public summary delegated_custody.terminal_runs or predecessor_terminal_runs (it names the publishing task; the ref's task_id is only the staging store). Works across forked/empty drives and after drive cleanup. Never marks the run's result as read; does not include authority."},
             "presence_reentry_sha256": {"type": "string", "default": "", "description": "Read the exact Presence reentry observation checkpoint named in a resumed-conversation note. Includes full observed messages and transport facts plus coverage gaps. Uses the existing task scope."},
             "presence_reentry_offset": {"type": "integer", "description": "With presence_reentry_sha256, page that conversation's frozen canonical interval beyond its initial scan. Follow history_start then next_offset until interval_exhausted. Small pages keep whole rows and explicit gaps. Oversized pages return complete_chars/hash. Reconstruct their exact JSON at the same offset with source_start_char/source_end_char before advancing."},
-            "source_start_char": {"type": "integer", "description": "Inclusive character offset for the requested canonical source range. With neither bound, a retained call, work-order, completion, focus, review, delegated-output or Presence reentry checkpoint source returns only complete_chars/hash; with both, that exact text."},
+            "source_start_char": {"type": "integer", "description": "Inclusive character offset for the requested canonical source range. With neither bound, a retained call, work-order, completion, review, delegated-output or Presence reentry checkpoint source returns only complete_chars/hash; with both, that exact text."},
             "source_end_char": {"type": "integer", "description": 'Exclusive character offset (receipt sizes are bytes). Past end reads to end. Report requested and delivered ranges. Start at/past end or end <= start returns an argument error with no text, complete_chars and requested range.'},
             "presence_scope": {"type": "string", "enum": ["own_binding"], "description": "Presence tasks only: read just independent work started from this Presence binding (any of its conversations), the owner's work begun by answering one of its questions, or this task's own tree."},
             "view_head_chars": {"type": "integer", "minimum": 0, "description": 'First-view head chars if the complete answer will not fit. Pair with view_tail_chars. Exact answer remains readable and source_start_char/source_end_char selection is independent.'},
@@ -357,10 +357,13 @@ def _get_task_result(
     notice = promotion_intent_notice(task_id, data)
     if notice and authority_fields is None:  # exact fields asked for by name are read as they stand (a letter names them)
         return _publish_tool_result(ctx, ToolResult(status="unavailable", code="LEGACY_UNAVAILABLE", text=notice))
+    selection = None
     if authority_fields is not None or source_only and include_authority and not other_source:
         from ouroboros.tools.task_result_views import authority_selection_response
 
-        return authority_selection_response(ctx, data, status_drive_root, locals())
+        text, selection = authority_selection_response(ctx, data, status_drive_root, locals())
+        if selection is None or selected_view in {"", "full"}:
+            return text
     if call_id:
         from ouroboros.evidence_packs import EvidenceUnavailable
         from ouroboros.tools.task_result_views import retained_call_source
@@ -416,7 +419,7 @@ def _get_task_result(
         if source.get("reason") == "source_range_invalid":
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=text))
         return text
-    if bool(include_authority) or bool(include_work_order_source) or bool(include_completion_source) or bool(include_focus_source):
+    if selection is None and (include_authority or include_work_order_source or include_completion_source or include_focus_source):
         from ouroboros.agent_startup_checks import task_result_authority_projection
 
         authority = {} if source_only else task_result_authority_projection(data, drive_root=status_drive_root)
@@ -521,7 +524,7 @@ def _get_task_result(
             outcome_summary=outcome_summary,
             capability_delta=disclosable_capability_delta(data),
             effort=disclosable_effort_fact(data), presence_scope=str(presence_scope or ""),
-            holds=holds_for_reader(data, reader, reader_dispatch=dispatch),
+            holds=holds_for_reader(data, reader, reader_dispatch=dispatch), selection=selection,
         )
         if physical_child and selected_view == "answer":
             return _publish_whole_child(ctx, text, physical_child, child_result_sha256)

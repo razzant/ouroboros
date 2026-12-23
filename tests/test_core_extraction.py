@@ -205,8 +205,10 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # The key deduplicates root cards. Check delivery before resending mail to a parent.
     # Rolled for an MCP server's card as a send_links place: only send_links's description changed, naming
     # `mcp-server/<server>` and its neutral label without a sign-in fact (bf875031... before).
+    # Rolled for search_code's description alone: it promised context that it never returned, and repeated what its
+    # max_results parameter says (74eb86a3... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "74eb86a34d42c2f9b558eef981a5f0da7ff5634e6a52061322fa4612e5cd8363"
+        "5ea89fc7be1e546ccc90c1733eb0412903c41645563c36de50bfdbda777f8a34"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

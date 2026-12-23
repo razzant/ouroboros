@@ -584,7 +584,7 @@ def test_a_store_is_collected_past_a_pack_whose_removal_was_killed(world):
     git(world.body, "multi-pack-index", "write")
     gone((pack / goes).with_suffix(".idx"))
     refused = git(world.body, "-c", "gc.autoDetach=false", "gc", "--auto", "--quiet", check=False)
-    assert "failed to run repack" in refused.stderr and len(world.packs()) > body_git_store.PACKS
+    assert refused.returncode and len(world.packs()) > body_git_store.PACKS, "Git alone gives up here, in words of its version"
 
     assert world.pass_() == "done" and len(world.packs()) <= 3 and not world.due() and not world.row()["errors"]
 

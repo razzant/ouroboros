@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 from ouroboros import peer_roster
 from ouroboros.context_sections import runtime_host_section
-from ouroboros.live_works import WORKS_LINES_HEADING, live_works_present, work_line
+from ouroboros.live_works import WORKS_LINES_HEADING, live_works_present, work_line, works_lines
 from ouroboros.memory_floor import view_tokens
 from tests import _live_works_fixture as fixture
 
@@ -92,14 +92,16 @@ def test_every_fact_of_a_row_comes_back_from_its_line(tmp_path):
 
 def test_the_retained_focus_source_is_read_back_from_what_its_line_names(tmp_path):
     """The one fact the line leaves to a reader: the digest it states selects the retained bytes."""
+    from ouroboros.artifacts import store_actor_source_bytes
     from ouroboros.task_finalization import focus_source_projection
     from ouroboros.task_results import load_task_result, write_task_result
-    from ouroboros.tools.project_journal import _retain_focus_source
     from ouroboros.utils import utc_now_iso
     from tests._shared import write_queue_document
 
     source = {"reader": "get_task_result", "task_id": "w00foc"}
-    handle = _retain_focus_source(tmp_path, "w00foc", source, "RETAINED_ANSWER of the reader")
+    ref = store_actor_source_bytes(tmp_path, "w00foc", category="context_checkpoints", source_id="focus_source_get_task_result",
+                                   data=b"RETAINED_ANSWER of the reader", extension="md")
+    handle = {key: ref[key] for key in ("kind", "root", "path", "size", "sha256")}
     focus = {"text": "Reading the release notes", "author_task_id": "w00foc", "authored_at": "2026-11-26T10:00:00Z",
              "source_ref": source, "source_handle": handle}
     write_task_result(tmp_path, "w00foc", "running", title="Release", chat_id=1, focus=focus)
@@ -111,6 +113,10 @@ def test_the_retained_focus_source_is_read_back_from_what_its_line_names(tmp_pat
                                    sha256=named["sha256"])
     assert "RETAINED_ANSWER of the reader" in json.dumps(read, ensure_ascii=False)
     assert (named["size"], named["sha256"]) == (handle["size"], handle["sha256"])
+    # Only an earlier version's line has such facts, and only beside one does the legend explain them.
+    bare = {**work, "focus": {key: focus[key] for key in ("text", "author_task_id", "authored_at")}}
+    assert "focus_source_sha256" in works_lines([bare, work]) and "focus_source" not in works_lines([bare])
+    assert _rebuild(work_line(bare)) == bare
 
 
 def test_a_route_that_holds_the_rows_keeps_their_bytes_and_a_tight_one_reads_one_line_per_work(tmp_path):

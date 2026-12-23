@@ -554,11 +554,6 @@ GOVERNANCE_OMISSION = {"unloadable": "[⚠️ OMISSION: {rel_path} could not be 
 # File-classification constants shared by legacy pack helpers and generated atlases.
 
 
-# ---------------------------------------------------------------------------
-# Shared reviewer calibration text (DRY — injected into triad, scope, advisory prompts)
-# ---------------------------------------------------------------------------
-
-
 _COMMIT_SUBJECT_MAX_CHARS = 120
 
 
@@ -825,14 +820,11 @@ def _run_review_preflight_tests(ctx: "Any", timeout: Optional[int] = None, *, fo
 # v7next F2.3a (D06): moved spans live in their owner leaves; re-exported
 # here so this facade stays the single import surface for callers and tests.
 from ouroboros.tools.review_prompt_text import (  # noqa: E402, F401 -- intentional public re-exports
-    CRITICAL_FINDING_CALIBRATION,
     REPO_ANTI_PATTERN_LOCK_GUARD,
     REPO_ANTI_PATTERN_LOCK_GUARD_CORE,
     REVIEW_PREAMBLE,
     REVIEW_PREAMBLE_CORE,
     REVIEW_REPAIR_JUDGMENT,
-    REVIEW_SEVERITY_THRESHOLDS,
-    REVIEW_THOROUGHNESS_BLOCK,
     _ANTI_THRASHING_RULE_VERDICT,
     _HISTORY_VERIFICATION_ONLY_RULE,
     _OBLIGATION_SUFFIX_RE,
