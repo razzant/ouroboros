@@ -781,6 +781,7 @@ def _refused_stop(reason: str) -> JSONResponse | None:
     log.warning("The repository writers did not all stop (%s): %s", reason, "; ".join(blockers))
     batch = returns._update_returns
     ended = batch is not earlier and batch["quiesced"]
+    update_progress.refuse("update_writer_fence_blocked", blockers)  # the returned work may read it at once
     return _fence_failure(blockers, returned=_respawn_workers_after_failed_update() if ended else None)
 
 

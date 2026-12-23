@@ -909,7 +909,10 @@ def _last_update(root: pathlib.Path) -> str:
     text = f"{facts.get('outcome')} {str(facts.get('target_sha') or '')[:12]}"
     if facts.get("outcome") != "applied":
         record = state[STATE_KEY]
-        why = [str(item) for item in (record.get("reason") or record.get("error"), *(record.get("blockers") or ())) if item]
+        blockers = record.get("blockers") or []  # the first five, as the panel's own notice shows them
+        why = [" ".join(str(item).split()) for item in (record.get("reason") or record.get("error"), *blockers[:5]) if item]
+        if len(blockers) > 5:
+            why.append(f"{len(blockers) - 5} more")
         if record.get("restart_required") and record.get("generation") == _generation():
             why.append("needs a restart")
         if why:

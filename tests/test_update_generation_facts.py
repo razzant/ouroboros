@@ -534,6 +534,12 @@ def test_the_last_update_says_why_it_did_not_land_and_asks_a_restart_of_its_own_
     assert _last_update(tmp_path).startswith(why + ("; needs a restart): " if held else "): "))
     _next_server(isolated_progress, monkeypatch)
     assert _last_update(tmp_path).startswith(why + "): ")
+    # One line of the runtime facts, whatever an error said and however many processes were left.
+    record = isolated_progress.saved[progress.STATE_KEY]
+    record.update(reason="", error="Git refused:\n  index.lock", blockers=[f"worker:{n}\n" for n in range(7)])
+    atomic_write_json(tmp_path / "state" / "state.json", isolated_progress.saved)
+    assert _last_update(tmp_path).startswith(
+        f"not_applied {'b' * 12} (Git refused: index.lock; worker:0; worker:1; worker:2; worker:3; worker:4; 2 more): ")
 
 
 def test_unknown_rss_and_unobserved_dispatch_are_not_zero(monkeypatch):

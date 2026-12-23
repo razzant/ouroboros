@@ -282,13 +282,21 @@ def test_a_service_that_did_not_end_forbids_the_checkout_and_returns_the_work_on
     next press meets a free door, not an unresolved handoff, and buys no second successor. A server that dies right
     after the return sends nothing by itself: no exit was proven."""
     from ouroboros import delegate_recovery
+    from ouroboros.context_runtime_facts import _last_update
 
     system = _system(tmp_path, monkeypatch)
+    system.state.save_state({})  # before any history: the attempt is kept in it
     system.saved()
     _a_service_survives(monkeypatch)
     press = _open_door(system, monkeypatch, door)
+    give_back, told = system.control._respawn_workers_after_failed_update, []
+    monkeypatch.setattr(system.control, "_respawn_workers_after_failed_update",
+                        lambda *a: (told.append(_last_update(tmp_path)), give_back(*a))[1])
     status, body = press()
 
+    # What the returned work reads the moment it runs again (#5710); a Restore keeps no attempt.
+    why = f"not_applied {'b' * 12} (update_writer_fence_blocked; {_ALIVE})"
+    assert len(told) == 1 and (told[0].startswith(why) if door in ("smart", "replace") else not told[0]), told
     assert (status, body["reason"], body["blockers"]) == (409, "update_writer_fence_blocked", [_ALIVE])
     assert body["restart_required"] is False and "Work goes on" in body["error"], body
     assert not system.workers.repo_writer_gate_held() and system.workers.WORKERS
