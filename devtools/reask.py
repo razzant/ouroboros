@@ -214,7 +214,8 @@ def version(request: dict, edits: list) -> dict:
     for edit in edits:
         before, draft = changed, copy.deepcopy(changed)
         try:
-            changed = {**draft, **(edit(draft) or {})}
+            given = edit(draft)  # it may write into the lists it got or put other ones in their place
+            changed = {**draft, **(given or {})}
         except LeftOut:
             raise
         except Exception as exc:  # an edit written for one shape of request meets another

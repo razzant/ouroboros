@@ -140,8 +140,8 @@ def test_until_a_sum_is_named_it_only_says_what_would_be_asked(install):
 
 def test_the_recorded_words_go_out_as_recorded_beside_the_ones_that_differ(install, tmp_path):
     (tmp_path / "order.py").write_text(
-        "import json\n\ndef edit(request):\n    packet = json.loads(request['messages'][1]['content'])\n"
-        "    request['messages'][1]['content'] = json.dumps(dict(reversed(packet.items())), indent=2)\n", encoding="utf-8")
+        "import json\n\ndef edit(request):\n    first, last = request['messages']\n    packet = json.loads(last['content'])\n"
+        "    request['messages'] = [first, {**last, 'content': json.dumps(dict(reversed(packet.items())), indent=2)}]\n", encoding="utf-8")
     done = reask(install, call(install, "safe"), call(install, "t1"), "--with", str(tmp_path / "order.py"),
                  "--replace", "SAFE", "FINE", "--times", "1", "--up-to", "20")
     assert "its edit does not fit it (JSONDecodeError" in done.stderr, done.stderr  # Main's "Next?" is no packet: left out
