@@ -43,7 +43,8 @@ SHARED_HEAD_KEY = "_shared_head"
 # The same declaration on the changing block: its ``chars`` leading characters are its head, a blank line joining the
 # rest (``section_floor._system_blocks``): the overview with its revision line, the knowledge index, in a project's room
 # its journal tail and workpad, the DESIGN map. It changes when one of them is written, never with a turn's room, clock
-# or counters. Read by the local-server projection (``split_local_system_prefix``); host-only, like the count.
+# or counters. Read by the local-server projection (``split_local_system_prefix``) and Gemini's
+# (``close_declared_system_prefix``); host-only, like the count.
 STABLE_HEAD_KEY = "_stable_head"
 # The opening of that head every work of the same kind repeats word for word: its ``chars`` leading characters, the blank
 # line after them included, are my overview and the global knowledge navigation. A send cached by explicit breakpoints
@@ -326,7 +327,7 @@ def local_notice_head(end: str = LOCAL_NOTICE_END) -> str:
 
 
 def local_notice(body: str, end: str = LOCAL_NOTICE_END) -> str:
-    """The host context a local server's send puts before the task (``split_local_system_prefix``), bounded on
+    """The host context a local server's send (``split_local_system_prefix``) and Gemini's put before the task, bounded on
     both sides: ``local_notice_head`` naming ``end``, ``body``, then ``end``."""
     return f"{local_notice_head(end)}{body}\n{end}"
 

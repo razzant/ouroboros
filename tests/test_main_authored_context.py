@@ -225,7 +225,7 @@ def test_a_childs_owner_words_are_attested_in_a_paged_local_send(main_loop, tmp_
     assert digest not in helper_owner_rows_in_system(f.ctx, tampered, None, fact)
     assert digest not in helper_owner_rows_in_system(f.ctx, paged, None, one_fact)
     closed, _moved, closed_fact = close_declared_system_prefix([composed, opened])
-    marked = [closed[0], {**closed[1], "content": [{"type": "text", "text": closed[1]["content"]}]}, *closed[2:]]
+    marked = [row if row["role"] != "user" else {**row, "content": [{"type": "text", "text": row["content"]}]} for row in closed]
     assert digest in helper_owner_rows_in_system(f.ctx, closed, None, closed_fact)
     assert digest in helper_owner_rows_in_system(f.ctx, marked, None, closed_fact)
     for place in (1, 2, 3):  # the host's line, its dot, the notice after them
