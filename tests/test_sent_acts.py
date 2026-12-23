@@ -580,12 +580,23 @@ def test_my_humans_private_work_that_a_place_started_is_named_alone_and_told_onc
     assert desk.turns == [] and desk.owed() == {}
 
 
-@pytest.mark.parametrize("label, person, named", [
-    ("Slack", {"display_name": "Example person", "platform_actor_id": "U1"}, "Slack · Example person"),
-    ("Slack · Example person", {"display_name": "Example person"}, "Slack · Example person"),
-    ("Slack", {"platform_actor_id": "U1"}, "Slack · U1"), ("", {}, "A place")])
-def test_main_names_a_place_and_its_person_once(label, person, named):
-    assert steering.place_name({"presence": {"place": {"label": label}, "event": {"actor": person}}}) == named
+@pytest.mark.parametrize("label, event, named", [
+    ("Slack", {"actor": {"display_name": "Example person", "platform_actor_id": "U1"}, "facts": ["direct_message"]},
+     "Slack · Example person"),
+    ("Slack · Example person", {"actor": {"display_name": "Example person"}, "facts": ["direct_message"]},
+     "Slack · Example person"),
+    ("Telegram", {"actor": {"username": "moth_keeper", "platform_actor_id": "42"}, "facts": ["any_message", "direct_message"]},
+     "Telegram · moth_keeper"),
+    ("Telegram", {"actor": {"username": "", "first_name": "Example", "last_name": "person", "platform_actor_id": "42"},
+                  "facts": ["direct_message"]}, "Telegram · Example person"),
+    ("", {"provider": "slack", "actor": {"platform_actor_id": "U1"}, "facts": ["direct_message"]}, "slack · U1"),
+    ("Telegram", {"actor": {"display_name": "Example person"}, "facts": ["mention"], "conversation": {"title": "Moth club"}},
+     "Telegram · Moth club, opened by Example person"),
+    ("Slack", {"actor": {"display_name": "Example person"}}, "Slack · opened by Example person"),
+    ("", {}, "A place")])
+def test_main_names_a_place_and_only_the_person_it_knows(label, event, named):
+    """In a group another person may have asked for the work: who opened the turn is all the program knows."""
+    assert steering.place_name({"presence": {"place": {"label": label}, "event": event}}) == named
 
 
 @pytest.mark.parametrize("case", ["a_note", "still_reading", "stopped", "failed", "after_a_panic"])
@@ -635,7 +646,6 @@ def test_a_row_waits_for_a_busy_history_and_a_restart_in_between_loses_nothing(d
         assert _tell_task(desk.teller(**AGAIN), TARGET, "The east case is ready.").startswith("Queued")
         desk.end(TARGET)
     desk.end(TELLER)
-    desk.catch_up()
 
     def busy(*_args, **_facts):
         raise store.StoreBusy("held by another writer", reason="contention")
@@ -646,7 +656,7 @@ def test_a_row_waits_for_a_busy_history_and_a_restart_in_between_loses_nothing(d
 
     with monkeypatch.context() as patch:
         patch.setattr(dialogue_store, "append", busy)  # the store itself: its writer renames what it raises
-        desk.tick()
+        desk.catch_up()  # the refusal's own handler tries first
         desk.tick()
     assert shown() == ([], []) and len(desk.owed()) == 1
     if act == "a_places_start":  # a note of the last process keeps its letter alone
