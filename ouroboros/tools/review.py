@@ -57,6 +57,7 @@ from ouroboros.tools.review_helpers import (
     REVIEW_PROMPT_TOKEN_BUDGET,  # noqa: F401 — patchable seam (see note above)
     cyber_review_authority,
     review_subject_pulse,
+    subject_lines,
     single_line as _single_line,
 )
 
@@ -780,10 +781,9 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     frames = review_frames.prepared_frames(ctx, row_routes, target_repo)  # the author's frames, frozen at intake
     task_evidence_compact = False
     owner_words, execution = owner_words_text(ctx), dict(getattr(ctx, "_preflight_execution", None) or {})
-    # The same subject lines on every seat's brief: its growth, then the selected composition's attribution gap.
-    from ouroboros.mutation_attribution import selection_disclosure
-    pulse = "\n\n".join(line for line in (review_subject_pulse(target_repo, layer, subject, frozen) if pulse_available else "",
-                                          selection_disclosure(getattr(ctx, "_commit_attribution", None))) if line)
+    from ouroboros.tools.plan_delivery import plan_of_work_section, without_plan
+    plan = plan_of_work_section(ctx)
+    pulse = subject_lines(ctx, plan, review_subject_pulse(target_repo, layer, subject, frozen) if pulse_available else "")
     goals = goal_forms(goal, scope, commit_message, owner_words, execution, pulse)  # whole, and the exhibit counted
     scope_section = build_scope_section(scope)
 
@@ -802,8 +802,8 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     def _compact_task_evidence():
         nonlocal task_evidence_compact, words_section
         task_evidence_compact = True
-        words_section = words.omission()
-    if task_evidence or words_section:
+        words_section, goals.text = words.omission(), without_plan(goals.text, plan)
+    if task_evidence or words_section or plan:
         _assemble_prompt.compact_optional_evidence = _compact_task_evidence
     _assemble_prompt.compact_tests_exhibit = goals.shorten  # the ladder's first step, before anything is cut
 

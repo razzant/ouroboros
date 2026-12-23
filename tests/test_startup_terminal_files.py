@@ -546,9 +546,10 @@ def test_periodic_bulk_work_does_not_block_drain_or_duplicate_sweep(roots, monke
     monkeypatch.setattr(maintenance, "_run_drive_custody_pass", bulk)
     monkeypatch.setattr(maintenance, "_tick_maintenance_child", lambda: calls.append("dispatch"))
     marker = [0.0]
+    group = [duty.name for duty in maintenance.TWENTY_SECOND_DUTIES]
 
     def cancel_sweeps():
-        return [thread for thread in threads if thread.name in ["cancel_intent_sweep", "terminal_delivery_replay", "question_delivery_replay", "pause_notice_replay", "abandoned_usage_reconciliation", "post_task_synthesis_recovery", "wal_checkpoint_look"]]
+        return [thread for thread in threads if thread.name in group]
 
     maintenance._periodic_supervisor_maintenance([clock[0]], marker)  # both cadences due
     assert entered.wait(2)
@@ -562,7 +563,7 @@ def test_periodic_bulk_work_does_not_block_drain_or_duplicate_sweep(roots, monke
         maintenance._periodic_supervisor_maintenance([clock[0]], marker)
         for thread in cancel_sweeps():
             thread.join(3)
-        assert [t.name for t in threads if t.name != "cold-custody"] == ["cancel_intent_sweep", "terminal_delivery_replay", "question_delivery_replay", "pause_notice_replay", "abandoned_usage_reconciliation", "post_task_synthesis_recovery", "wal_checkpoint_look"] + ["reconcile-maintenance"] + ["cancel_intent_sweep", "terminal_delivery_replay", "question_delivery_replay", "pause_notice_replay", "abandoned_usage_reconciliation", "post_task_synthesis_recovery", "wal_checkpoint_look"]
+        assert [t.name for t in threads if t.name != "cold-custody"] == [*group, "reconcile-maintenance", *group]
         assert calls.count("cancel") == 2 and calls.count("drives") == 1, "cancel cadence held; no duplicate walk"
         assert marker[0] == 0.0 and reconcile_lock.locked(), "stamped only when the walk ENDS"
     finally:

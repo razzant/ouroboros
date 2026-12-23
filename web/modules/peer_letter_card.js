@@ -224,10 +224,7 @@ function answeredHere(feed, fact) {
     return Boolean(asked && feed && partOf(feed, String(fact.letter_id), `answered:${asked}`));
 }
 
-function paint(card, fact, at, feed) {
-    const task = card.dataset.letterTask || '';
-    const ended = Boolean(task) && globalThis.document?.querySelector?.(`.chat-live-card[data-task-id="${CSS.escape(task)}"]`)
-        ?.dataset.finished === '1';
+function paint(card, fact, at, feed, ended = false) {
     const options = { ended, answered: answeredHere(feed, fact) };
     const html = letterStatusHtml(fact, options), host = card.querySelector('.peer-letter-state');
     if (!host || (at && card.dataset.letterAt && at < card.dataset.letterAt)) return false;
@@ -244,16 +241,17 @@ function paint(card, fact, at, feed) {
 export function endLetters(feed, taskId) {
     if (!feed || !taskId) return;
     for (const card of feed.querySelectorAll('.peer-letter-card[data-letter-part="letter"]')) {
-        if (card.dataset.letterTask === String(taskId) && card.letterFact) paint(card, card.letterFact, '', feed);
+        if (card.dataset.letterTask === String(taskId) && card.letterFact) paint(card, card.letterFact, '', feed, true);
     }
 }
 
 /**
  * One row of a room as a letter's, live or replayed: `row.peer_letter_card` is the fact; `add` is the room's own
  * `addMessage(text, role, markdown, ts, isProgress, opts)`, so a part takes its place, identity and reading anchors as
- * any message does. Returns whether the row was a letter's (the room then draws nothing else for it).
+ * any message does; `works` are the room's task records, whose end the letter says. Returns whether the row was a
+ * letter's (the room then draws nothing else for it).
  */
-export function letterRow(row, feed, add) {
+export function letterRow(row, feed, add, works = null) {
     // A card fact always states its state; anything else under this name is no card and is drawn as its row.
     const fact = row?.peer_letter_card;
     if (!fact || typeof fact !== 'object' || Array.isArray(fact) || typeof fact.state !== 'string') return false;
@@ -275,7 +273,7 @@ export function letterRow(row, feed, add) {
         return retain(bubble);
     };
     const card = retain(partOf(feed, id, 'letter')) || mount('letter', fact.text, fact.at);
-    if (card) paint(card, fact, String(row.ts || ''), feed);
+    if (card) paint(card, fact, String(row.ts || ''), feed, works?.get(card.dataset.letterTask)?.root.dataset.finished === '1');
     for (const said of ['question', 'answered']) {  // a question and its answer: a note each, once
         const words = fact[said], part = words?.question_id ? `${said}:${words.question_id}` : '';
         if (!part) continue;

@@ -56,6 +56,9 @@ _SPAWN_ALLOWLIST = {
     # A capture's first-clone helper (Linux FICLONE): one stdlib-only child per capture, killed at its answer bound,
     # on a failure or at the capture's end, and reaped before the capture removes anything it may write into.
     "ouroboros/artifact_storage.py",
+    # The GNOME session's own request helper, one at a time: it ends when this process closes its pipe or ends, by
+    # itself after its term, and is killed if it does not (``stay_awake._ask``).
+    "ouroboros/stay_awake.py",
     # One raw-blob fast-import per staging call: reaped before the call returns,
     # killed on any early exit (stage_raw_payload_inventory).
     "ouroboros/subagent_worktrees.py",
@@ -244,9 +247,11 @@ _PROCESS_KINDS = {
     "ouroboros/cli.py::_start_local_server": "outside the server",
     "ouroboros/colab_bootstrap.py::_run_colab_git_network": "outside the server",
     "ouroboros/launcher_windows_runtime.py::rehome_legacy_handoff": "outside the server",
+    "ouroboros/stay_awake.py::_ask": "stay-awake request",
     "ouroboros/packaged_cli.py::_launch_desktop_app": "outside the server",
 }
 _STOPPERS = {
+    "stay-awake request": ("lifeline: the session's helper reads this process's pipe and ends with it",),
     "engine": {
         "quit": ("quit engine: OwnedClaudexorDaemon().stop_outcome",
                  "survives: a close that keeps running, a crash, launcher EOF or a direct server's signal keep it"),

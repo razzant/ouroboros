@@ -1242,10 +1242,10 @@ export function createRoomWork({
         close({ restoreFocus: false });
         // The task that asked (a Continue or a helper), never the work's first root.
         const shown = await revealQuestion?.(row.question.taskId || row.id, row.question.quizId, { focus: 'question' });
-        // Its Back returns to the passage, or to the present the reader followed; it never reads a let-go page
-        // again (DESIGN "Room work status"): only a work's own Back revisits one.
+        // Its Back returns to the passage (a card that left the feed stands again), or to the present the reader followed;
+        // it never reads a let-go page again (DESIGN "Room work status"): only a work's own Back has a page to revisit.
         if (shown && !destroyed && intent === navigationIntent && !page.hidden && page.isConnected) {
-            showBack(place.anchor, place.present ? { present: true } : null);
+            showBack(place.anchor, place.present ? { present: true } : { anchor: place.anchor });
         }
     }
 
