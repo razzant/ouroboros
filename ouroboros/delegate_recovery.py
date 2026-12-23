@@ -1424,7 +1424,7 @@ def _adoption_problem(drive: Any, row: dict, task: Mapping[str, Any]) -> str:
     if not tx_id:
         return "restart_transaction_missing"
     tx = look.read(tx_id)
-    if _preparing_here(tx):
+    if _preparing_here(tx) and not owner_restart_in_progress(drive):
         return ""  # this server's own door was refused and gave the attempt back: there is no exit to prove
     source = restart_handoff_source(drive, tx, look=look)
     if tx.get("transaction_id") != tx_id or not source or source.get("door") == "owner_restart":
