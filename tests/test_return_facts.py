@@ -97,6 +97,29 @@ def test_activity_elsewhere_gives_facts_and_this_rooms_own_rows_are_not_told(tmp
         "a place was heard: configure_presence(action='list')"), "only this room moved: what stays unknown is the place"
 
 
+@pytest.mark.parametrize(("task_id", "stored", "said"), [
+    ("cut", {"status": "failed", "reason_code": "provider_unavailable", "outcome_axes": {"execution": {
+        "status": "infra_failed", "reason_code": "provider_unavailable"}}},
+     "Stopped (cut off, nobody stopped it) {when} (The task could not get a usable model answer, so it could not finish.)"),
+    ("human", {"status": "cancelled", "reason_code": "cancelled",
+               "cancel_origin": {"source": "http_single", "stop_policy": "immediate"}},
+     "Stopped (by my human) {when} (Stopped from the app (Stop now))"),
+    ("agent", {"status": "cancelled", "reason_code": "cancelled",
+               "cancel_origin": {"source": "agent_tool", "reason": "not needed"}},
+     "Stopped (cancelled by agent_tool) {when} (Stopped by Ouroboros · not needed.)"),
+    ("finished", {"status": "completed"}, "Done {when}"),
+])
+def test_an_ended_work_says_who_or_what_ended_it_beside_my_humans_word(tmp_path, place, task_id, stored, said):
+    """A cut-off, my human's Stop and an agent's cancel share one word: the block says which it was, and why, so the
+    word alone is never read as my human's wish to leave the work."""
+    from ouroboros.terminal_projection import _project_row
+
+    ended = {**_project_row(task_id, {"task_id": task_id, "result": "", **stored}, {}, {"chat_id": 1}), "ts": _iso(T0 + 90)}
+    _rows(tmp_path, _owner("Before.", T0, cmid="a"), ended, _owner("And now?", T0 + 36000, cmid="b"))
+    full = rf.render(rf.facts(tmp_path, _word(tmp_path, "b"), rf.Own(room=2)))[0]
+    assert f"· {task_id}: {said.format(when=rf._when(ended['ts']))}; get_task_result(" in full
+
+
 def test_the_boundary_is_my_humans_word_to_me_never_their_words_in_a_place(tmp_path, place):
     accounts = places.place_owner_accounts(tmp_path)
     _rows(tmp_path, _owner("First words ever.", T0, cmid="a"))

@@ -47,6 +47,7 @@ from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
 from ouroboros.deadline_utils import ago_text
 from ouroboros.dialogue_provenance import RoomLabelResolver, owner_speech, recorded_person, row_author, row_provenance
 from ouroboros.knowledge_versions import JOURNAL_NAME, is_claim_commit
+from ouroboros.outcome_ending import told_outcome
 from ouroboros.text_sentences import first_sentence
 
 SECTION_ID = "return_facts"  # = ``context_budget.RETURN_FACTS_KIND``, the running row's kind
@@ -474,7 +475,8 @@ def _structure(found: Mapping[str, Any]) -> str:
         places.append(f"- {key[0]} · {place.label}{named}, {_when(place.first)}–{_when(place.last)}: " + "; ".join(parts))
     lines += ["Places since then:", *places] if places else []
     works = [f"- ended: {labels.label(e.row)} · {e.row.get('target_label') or e.row.get('suggested_name') or e.row.get('task_id')}: "
-             f"{e.row.get('outcome') or e.row.get('status')} {_when(e.row.get('ts'))}"
+             f"{told_outcome(e.row)} {_when(e.row.get('ts'))}"
+             + (f" ({e.row['reason_detail']})" if e.row.get("reason_detail") else "")
              + (f" «{first_sentence(_words(e.row['wake_summary']))}»" if e.row.get("wake_summary") else "")
              + f"; get_task_result(task_id='{e.row.get('task_id')}')" for e in found["ended"]]
     works += [f"- started: {_title(e.row.get('text'))} {_when(e.row.get('ts'))}; {_reader(e, e)}" for e in found["started"]]
