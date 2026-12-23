@@ -617,7 +617,7 @@ def test_a_receipt_for_another_subject_cannot_finish_the_recovered_answer(tmp_pa
     assert stored["finalization_recovery"]["delivery_bound"] is False
     assert "chat_id" not in stored["finalization_recovery"]
     assert current_answer_delivery(tmp_path, stored).get("state") != "delivered"
-    assert outcome_phase(stored, {}) == "error"
+    assert outcome_phase(stored, {}) == "cancelled"
 
 
 @pytest.mark.parametrize(("attempt_fields", "expected_attempt"), [
@@ -766,7 +766,7 @@ def test_a_late_exact_receipt_binds_an_answer_adopted_after_its_send_was_given_u
     write_task_result(tmp_path, tid, "running", chat_id=1, task_attempt=2)
     event = _register(tmp_path, tid, "exhausted", attempt=2)
     stored = adopt_registered_answer(tmp_path, _task(tid), tid, attempt=2, cause="app_stop")
-    assert (stored["finalization_recovery"]["answer"], outcome_phase(stored, {})) == ("exhausted", "error")
+    assert (stored["finalization_recovery"]["answer"], outcome_phase(stored, {})) == ("exhausted", "cancelled")
     assert td.register_delivery(tmp_path, event["delivery_id"], emitted={**event, "resolved_chat_id": 1})
     assert td.terminal_answer_receipts(tmp_path, tid)["state"] == "delivered"
     with (_publication_lock(tmp_path, tid) if projection_lock == "held" else nullcontext(True)) as held:
@@ -1113,7 +1113,7 @@ def test_dispatched_recovered_card_closes_finalizing_once(tmp_path, monkeypatch,
         assert "terminal_delivery" not in current and td.terminal_answer_receipts(root, tid)["state"] == "delivered"
         assert [f["content"] for f in replies] == [event["text"]] and not incidents
     else:
-        assert current["outcome_phase"] == "error" and current["finalization_recovery"]["delivery_bound"] is False
+        assert current["outcome_phase"] == "cancelled" and current["finalization_recovery"]["delivery_bound"] is False
         delivery = current["terminal_delivery"]
         assert delivery == card["terminal_delivery"] and delivery["state"] == "exhausted"
         assert (delivery["delivery_id"], delivery["chat_id"]) == (did, 1)
@@ -1182,7 +1182,7 @@ def test_late_sender_binding_survives_a_retired_projection_and_receipt_eviction(
         else:
             assert adopted["result"] == adopted["terminal_host_notice"] and not adopted.get("terminal_origin")
         (published,) = [r for r in chat_rows(tmp_path) if r.get("summary_id") == f"task-terminal:{tid}"]
-        assert published["outcome_phase"] == "error" and not projection.terminal_projection_owed(tid, load_task_result(tmp_path, tid))
+        assert published["outcome_phase"] == "cancelled" and not projection.terminal_projection_owed(tid, load_task_result(tmp_path, tid))
         assert "source_pending" not in published["finalization_recovery"] and "_recovered_answer_source" not in published
         assert not td.pending_deliveries(tmp_path) and did in terminal_outbox._read_registry(tmp_path)["answer_bindings"]
         monkeypatch.setattr(terminal_outbox, "_REGISTRY_CAP", 1)
@@ -1199,7 +1199,7 @@ def test_late_sender_binding_survives_a_retired_projection_and_receipt_eviction(
     changed = fault in {"store-busy", "source-unavailable"}
     assert td.replay_pending_deliveries(tmp_path, event_queue=queue) == []
     stored = load_task_result(tmp_path, tid)
-    assert outcome_phase(stored, {}) == ("done" if changed else "error")
+    assert outcome_phase(stored, {}) == ("done" if changed else "cancelled")
     assert stored["result"] == (event["text"] if changed else stored["terminal_host_notice"])
     assert len(frames) - len(before) == int(changed)
     if changed:
@@ -1324,7 +1324,7 @@ def test_legacy_receipt_does_not_confirm_the_recovered_final(tmp_path):
     _register(tmp_path, tid, "delivered", attempt=None)  # original send lacks a producing attempt
     stored = adopt_registered_answer(tmp_path, _task(tid), tid, attempt=2, cause="app_stop")
     recovery = stored["finalization_recovery"]
-    assert (recovery["answer"], recovery["delivery_bound"], outcome_phase(stored, {})) == ("delivered", False, "error")
+    assert (recovery["answer"], recovery["delivery_bound"], outcome_phase(stored, {})) == ("delivered", False, "cancelled")
     assert stored["result"] == stored["terminal_host_notice"] and not stored.get("terminal_origin")
     receipt = current_answer_delivery(tmp_path, stored)
     assert receipt == {"state": "unknown"}
@@ -1358,5 +1358,5 @@ def test_a_hidden_partition_receipt_proves_the_send_but_claims_no_delivery_to_a_
     assert (recovery["answer"], recovery["delivery_bound"], recovery["chat_id"]) == ("delivered", False, 0)
     assert current_answer_delivery(tmp_path, stored) == {"state": "delivered"}
     assert _answer_delivery(tmp_path, stored, 0) == "unknown"
-    assert delivered_answer_cause(stored) == "" and outcome_phase(stored, {}) == "error"
+    assert delivered_answer_cause(stored) == "" and outcome_phase(stored, {}) == "cancelled"
     assert continuation_eligibility(stored, tid)["refusal"] == "finalization_delivery_unconfirmed"

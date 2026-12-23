@@ -36,7 +36,7 @@ def test_the_label_says_no_message_only_when_nobody_was_told(tmp_path, told):
         assert (facts["quiet_effective"], facts.get("spoke_elsewhere", False)) == (True, told)
     assert (published["text"] == "Done · no message") is not told
     assert published["text"].startswith("Done")
-    wake, = recent_wakes(tmp_path, [])
+    wake, = recent_wakes(tmp_path, [], ids=[row["task_id"]])
     assert (wake["quiet"], wake.get("spoke_elsewhere", False)) == (True, told)
     ran = {"last_task_id": row["task_id"], "last_status": "completed"}
     assert project_last_outcome(ran, row)["quiet"] is not told
