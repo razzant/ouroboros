@@ -168,7 +168,7 @@ def test_started_task_result_reaches_live_call_but_other_room_does_not(choice, r
         receipt = await invoke('start_task', {'objective': 'Find the synthetic answer while we talk.',
                                             'title': 'Call research', 'workspace': 'none'})
         receipt = receipt[0]['content']
-        assert receipt.startswith('Queued: separate task') and 'its whole assignment is saved' in receipt
+        assert receipt.startswith('Queued to start: separate task') and 'its whole assignment is saved' in receipt
         # A call reads the result without parking: its receipt names get_task_result, never wait_task.
         [task] = started
         assert 'wait_task' not in receipt and f"get_task_result(task_id={task['id']!r})" in receipt

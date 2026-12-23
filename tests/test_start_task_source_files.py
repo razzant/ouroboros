@@ -370,7 +370,7 @@ def test_a_start_answers_with_pending_files_and_its_landing_names_each_one_left_
     from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
 
     out, ctx = _start(tmp_path, _uploads(tmp_path))
-    assert out.startswith("Queued: separate task"), out
+    assert out.startswith("Queued to start: separate task"), out
     assert ("Its source's files: table.csv (pending with its admission); "
             "report staged at start.txt (pending with its admission).") in out, out
     [event] = ctx.pending_events

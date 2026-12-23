@@ -154,7 +154,7 @@ def promote(world, *, objective="Check the three services", event=None, source="
     tool_ctx = SimpleNamespace(pending_events=[], event_queue=None, current_chat_id=focus["chat_id"], drive_root=world.data,
                                task_metadata=dict(focus["metadata"]), task_contract=focus["task_contract"])
     assert _start_task(tool_ctx, objective, title=objective, expected_output="A report",
-                       destination="place").startswith("Queued: separate task")
+                       destination="place").startswith("Queued to start: separate task")
     def enqueued(task):  # the supervisor's admission lane stands here: what it pops, then the row it queues
         for internal in ("_admission_token", "_require_unique_task_id", "_require_worker_pool"):
             task.pop(internal, None)

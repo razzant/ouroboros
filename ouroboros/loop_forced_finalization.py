@@ -607,7 +607,7 @@ def _presence_forced_contract(ctx: _RoundLimitContext, tools_ctx: Any) -> str:
     except Exception:
         sent = "unknown (receipts unreadable)"
     handoff = getattr(tools_ctx, "_swarm_handoff_attempt", None) if _handoff_ref(tools_ctx) else {}
-    started = {"scheduled": " (it was)", "queued": " (it is queued)"}.get(str(handoff.get("status") or ""), " (none was)")
+    started = {"scheduled": " (it is scheduled)", "queued": " (it is queued)"}.get(str(handoff.get("status") or ""), " (none)")
     return (
         "\n\n[PRESENCE_DELIVERY]\n"
         + ("This task answers a Presence conversation. Your answer is its internal record for the "
@@ -627,7 +627,7 @@ def _presence_forced_contract(ctx: _RoundLimitContext, tools_ctx: Any) -> str:
            if _loop()._live_delivery_candidate(ctx) is not None else "")
         + ". Outcomes: message = new useful speech on their subject, an honest partial included; "
         "silent = nothing new needs saying; tool_delivered = the substantive result already reached "
-        "them through a transport tool; deferred = acknowledge work that was actually scheduled"
+        "them through a transport tool; deferred = acknowledge separate work you started"
         + started + ". Keep internal facts in answer; "
         "the host never forwards that record automatically. You decide what, if anything, to say "
         "in presence_finish.message, including relevant limitations. "
@@ -670,7 +670,7 @@ def _read_presence_declaration(tools_ctx: Any, extracted: str) -> None:
         elif outcome == "silent" and message:
             reason = "silent carries no text"
         elif outcome == "deferred" and not _handoff_ref(tools_ctx):
-            reason = "deferred needs work that was actually scheduled"
+            reason = "deferred needs separate work you started, queued or scheduled"
     if reason:
         tools_ctx._presence_forced_declaration = {"status": "invalid", "reason": reason}
     else:

@@ -107,8 +107,8 @@ def test_a_queued_start_names_what_was_requested_as_a_request(tmp_path, monkeypa
 
     out = _start_task(ctx, "Audit the issue", title="Issue audit", **arguments)
 
-    assert out.startswith("Queued: separate task")
-    assert f'"Issue audit" for {asked}, not started yet; its whole assignment is saved.' in out
+    assert out.startswith("Queued to start: separate task")
+    assert f'"Issue audit" for {asked}; its whole assignment is saved.' in out
     assert [event["type"] for event in ctx.pending_events] == ["promote_chat_to_task"]
 
 

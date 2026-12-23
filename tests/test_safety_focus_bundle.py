@@ -961,7 +961,7 @@ def test_an_exact_work_card_reply_keeps_its_preview_when_selected_or_drained(tmp
                             lambda _ctx, event, **_kw: emitted.append(event) or {"status": "queued"})
         if door == "start":
             assert control_routing._start_task(teller, "Compare versions", title="Diagram audit", workspace="none",
-                                               owner_source=handle).startswith("Queued: separate task")
+                                               owner_source=handle).startswith("Queued to start: separate task")
             [event] = emitted
             ctx.task_id = event["task_id"]
             ctx.task_metadata = {"origin_message_ref": event["source_ref"], "origin_message_text": event["source_text"],
@@ -1064,7 +1064,7 @@ def test_a_room_head_work_card_reply_reaches_safety_and_a_plain_start(tmp_path, 
     emitted = []
     monkeypatch.setattr(control_routing, "send_act",
                         lambda _ctx, event, **_kw: emitted.append(event) or {"status": "queued"})
-    assert control_routing._start_task(ctx, "Check the display", title="Diagram check", workspace="none").startswith("Queued: separate task")
+    assert control_routing._start_task(ctx, "Check the display", title="Diagram check", workspace="none").startswith("Queued to start: separate task")
     [event] = emitted
     child = SimpleNamespace(task_id=event["task_id"], drive_root=tmp_path,
                             task_metadata={"origin_message_ref": event["source_ref"], "owner_corpus": event["owner_corpus"],

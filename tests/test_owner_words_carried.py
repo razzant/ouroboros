@@ -515,7 +515,7 @@ def test_a_model_start_carries_spoken_words_only_on_the_lead_and_keeps_typed_own
 
     ctx, events, spoken = cited_door
     text = _start_task(ctx, "Prepare the work", title="Report", model="vendor/example", owner_words="Do NOT ship on Friday.")
-    assert text.startswith("Queued: separate task")
+    assert text.startswith("Queued to start: separate task")
     event = events[-1]
     assert event["metadata"]["lead"]["cited"] == "Do NOT ship on Friday."
     assert event["objective_author"]["kind"] == "task"

@@ -161,7 +161,7 @@ def test_an_old_late_answer_root_resumes_as_the_owners_work_and_its_place_still_
     with monkeypatch.context() as scoped:
         scoped.setattr("ouroboros.tools.control_routing.send_act",
                        lambda _ctx, evt, **_kw: started.append(evt) or {"status": "queued"})
-        assert _start_task(ctx, "Follow the lead", title="Lead").startswith("Queued: separate task")
+        assert _start_task(ctx, "Follow the lead", title="Lead").startswith("Queued to start: separate task")
     assert started[0]["presence_binding_relation"] == {"binding_id": BINDING}
     assert not {"presence", "presence_binding_authority", "task_contract"} & set(started[0])
 
@@ -311,7 +311,7 @@ def test_a_pending_late_answer_start_is_readable_by_its_place_and_its_record_out
                                                "answer_snapshot": {"task_id": "source", "quiz": block}}})
 
     started = _start_task(owner, "Investigate the source", title="Source research")
-    assert started.startswith("Queued: separate task"), started
+    assert started.startswith("Queued to start: separate task"), started
     [event] = emitted
     assert event["presence_binding_relation"] == {"binding_id": BINDING} and "task_contract" not in event
     stub = load_task_result(tmp_path, event["task_id"])

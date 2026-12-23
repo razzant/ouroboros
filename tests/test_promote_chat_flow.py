@@ -45,7 +45,7 @@ def test_first_main_conversation_promotion_keeps_its_original_message_annotation
                 put_nowait=lambda event: _handle_promote_chat_to_task(event, host.ctx)),
         )
         result = _start_task(ctx, text, title="Owner request", workspace="none")
-        assert result.startswith("Queued: separate task"), result
+        assert result.startswith("Queued to start: separate task"), result
 
     host.ctx.handle_chat_direct = direct
     server._route_owner_message(host.bridge, host.ctx, case.incoming)
@@ -70,8 +70,8 @@ def test_promote_tool_emits_event_with_chat_and_project(tmp_path):
     )
     out = _start_task(ctx, "Build the racer prototype", title="Racer prototype",
                                 project_id="racer")
-    assert out.startswith("Queued: separate task")
-    assert "for project 'racer', not started yet; its whole assignment is saved." in out
+    assert out.startswith("Queued to start: separate task")
+    assert "for project 'racer'; its whole assignment is saved." in out
     # A text turn may wait for the work; only a live call's receipt drops wait_task.
     assert "Use wait_task/get_task_result if its result is needed in this conversation." in out
     assert len(events) == 1
@@ -99,7 +99,7 @@ def test_c13_explicit_project_promotion_carries_the_turn_surface_not_the_room_bi
                                 event_queue=types.SimpleNamespace(put_nowait=lambda event: _handle_promote_chat_to_task(
                                     event, host.ctx)))
     answer = _start_task(ctx, "Check the attachment", title="Reply work", workspace="none", project_id=pid)
-    assert answer.startswith("Queued: separate task"), answer
+    assert answer.startswith("Queued to start: separate task"), answer
     [task] = host.pending
     assert task["project_id"] == pid and task["metadata"][TURN_ADDRESS] == surface
     assert reply_transport_from_metadata(host.root, task["metadata"], anchor=False) == bare
@@ -164,8 +164,8 @@ def test_presence_promotion_preserves_ceiling_and_cannot_choose_new_scope(tmp_pa
         destination="place",
 
     )
-    assert out.startswith("Queued: separate task")
-    assert "for this place, not started yet" in out  # the room it was sent with, never the Project it may not choose
+    assert out.startswith("Queued to start: separate task")
+    assert "for this place; its whole assignment is saved" in out  # the room it was sent with, never the Project it may not choose
     event = ctx.pending_events[0]
     assert event["presence"] == {"binding_id": "b" * 32}
     assert event["task_contract"] == contract
@@ -228,7 +228,7 @@ def test_real_presence_promotion_rebases_root_and_materializes_all_attachments(
         destination="place",
 
     )
-    assert result.startswith("Queued: separate task")
+    assert result.startswith("Queued to start: separate task")
     event = tool_ctx.pending_events[0]
 
     monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
@@ -309,7 +309,7 @@ def test_real_presence_promotion_rejection_cleans_promoted_attachment_copy(
         },
         task_contract=presence_task["task_contract"],
     )
-    assert _start_task(tool_ctx, "Long work", title="Long work", destination="place").startswith("Queued: separate task")
+    assert _start_task(tool_ctx, "Long work", title="Long work", destination="place").startswith("Queued to start: separate task")
     event = tool_ctx.pending_events[0]
 
     monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
@@ -361,8 +361,8 @@ def test_managed_swarm_can_choose_a_named_project_for_later_work(tmp_path):
 
     )
 
-    assert out.startswith("Queued: separate task")
-    assert "for new project 'Slime Lab Escape', not started yet" in out
+    assert out.startswith("Queued to start: separate task")
+    assert "for new project 'Slime Lab Escape'; its whole assignment is saved" in out
     evt = ctx.pending_events[0]
     assert evt["project_name"] == "Slime Lab Escape"
     assert evt["project_id"] == project_id_from_display_name("Slime Lab Escape")
@@ -383,8 +383,8 @@ def test_managed_swarm_can_choose_an_existing_project_for_later_work(tmp_path):
     out = _start_task(ctx, "Continue the racer build", title="Racer build continuation",
                                 project_id="racer")
 
-    assert out.startswith("Queued: separate task")
-    assert "for project 'racer', not started yet" in out
+    assert out.startswith("Queued to start: separate task")
+    assert "for project 'racer'; its whole assignment is saved" in out
     assert "ignored" not in out
     evt = ctx.pending_events[0]
     assert evt["project_id"] == "racer"
@@ -395,7 +395,7 @@ def test_managed_swarm_promotes_in_current_project_without_explicit_target(tmp_p
 
     ctx = _managed_swarm_ctx(tmp_path, project_id="alpha", task_id="swarm-root")
     out = _start_task(ctx, "Audit the issue", title="Issue audit")
-    assert out.startswith("Queued: separate task")
+    assert out.startswith("Queued to start: separate task")
     assert ctx.pending_events[0]["project_id"] == "alpha"
     assert "force_plan_transferred_from" not in ctx.pending_events[0]
     assert not hasattr(ctx, "_swarm_handoff_attempt")
@@ -579,7 +579,7 @@ def test_a_places_queued_start_is_recorded_as_its_handoff(tmp_path):
 
     ctx = _managed_swarm_ctx(tmp_path, task_metadata={"presence": {"binding_id": "presence-binding"}})
     out = _start_task(ctx, "Audit and fix the issue", title="Issue audit and fix", destination="place")
-    assert out.startswith("Queued: separate task")
+    assert out.startswith("Queued to start: separate task")
     assert len(ctx.pending_events) == 1
     assert ctx._swarm_handoff_attempt["task_id"] == ctx.pending_events[0]["task_id"]
     assert ctx._swarm_handoff_attempt["status"] == "queued"
@@ -606,7 +606,7 @@ def test_managed_swarm_can_steer_through_the_ordinary_receipt_path(tmp_path):
     out = _tell_task(ctx, "existing-root", "do this there")
     # A Swarm root speaks for itself: its words are WRITTEN as a task message
     # (never the owner's), on the same receipt rail (wave 2 issuer fact).
-    assert out.startswith("Queued for existing-root")
+    assert out.startswith("Queued for delivery to existing-root")
     assert ctx.pending_events[0]["type"] == "steer_task"
     assert ctx.pending_events[0]["target_task_id"] == "existing-root"
     assert ctx.pending_events[0]["issuer"] == {
@@ -640,8 +640,8 @@ def test_promote_tool_project_name_creates_named_project_event(tmp_path):
         project_name="Airi Research", title="Airi Research",
 
     )
-    assert out.startswith("Queued: separate task")
-    assert "for new project 'Airi Research', not started yet" in out   # the ask: admission settles the room
+    assert out.startswith("Queued to start: separate task")
+    assert "for new project 'Airi Research'; its whole assignment is saved" in out   # the ask: admission settles the room
     evt = events[0]
     assert evt["project_name"] == "Airi Research"
     assert evt["project_id"] == "airi-research"   # derived, filesystem-clean
@@ -672,7 +672,7 @@ def test_promote_tool_cyrillic_project_name_still_creates(tmp_path):
     )
     out = _start_task(ctx, "исследуй динозавров", project_name="динозавры", title="динозавры")
     assert "TOOL_ARG_ERROR" not in out
-    assert out.startswith("Queued: separate task")
+    assert out.startswith("Queued to start: separate task")
     evt = events[0]
     assert evt["project_name"] == "динозавры"
     assert evt["project_id"] == project_id_from_display_name("динозавры")
@@ -1832,7 +1832,7 @@ def test_steer_task_tool_emits_event_with_target_and_client_id(tmp_path):
                        "origin_message_ref": {"chat_id": 1, "client_message_id": "cm-42"}},
     )
     out = _tell_task(ctx, "abc12345", "also add the benchmarks slide")
-    assert out.startswith("Queued for abc12345, not delivered yet; relay_id=")
+    assert out.startswith("Queued for delivery to abc12345; relay_id=")
     assert len(events) == 1
     evt = events[0]
     assert evt["type"] == "steer_task"
@@ -2428,7 +2428,7 @@ def test_promote_emission_row_carries_the_owner_message_id(tmp_path):
 
     assert _start_task(
         ctx, "Build the racer prototype", title="Racer prototype", project_id="racer",
-    ).startswith("Queued: separate task")
+    ).startswith("Queued to start: separate task")
 
     rows = [
         json.loads(line)
@@ -2523,8 +2523,8 @@ def test_a_tell_refused_because_its_target_ended_names_what_is_recorded_about_it
         'TELL_REJECTED: t1: target_finished. Nothing was delivered. Recorded about it: "Coordinator" in Main; '
         "no continuation is recorded (no Continue or retry).")
     assert not ctx.pending_events
-    assert control_relay._tell_task(ctx, "t2", "go").startswith('Queued for "Still going" (t2), not delivered yet;')
-    assert control_relay._tell_task(ctx, "t9", "go").startswith("Queued for t9, not delivered yet;")
+    assert control_relay._tell_task(ctx, "t2", "go").startswith('Queued for delivery to "Still going" (t2);')
+    assert control_relay._tell_task(ctx, "t9", "go").startswith("Queued for delivery to t9;")
     assert [event["target_task_id"] for event in ctx.pending_events] == ["t2", "t9"]
 
 
@@ -2771,9 +2771,9 @@ def test_promote_maps_the_exact_repo_root_onto_no_workspace(tmp_path):
 
     )
 
-    assert out.startswith("Queued: separate task")
+    assert out.startswith("Queued to start: separate task")
     assert (
-        "(workspace_root named the Ouroboros repository itself; started as an ordinary task "
+        "(workspace_root named the Ouroboros repository itself; an ordinary task "
         "over it — no separate workspace)"
     ) in out
     [evt] = events
@@ -2797,7 +2797,7 @@ def test_promote_passes_a_repo_subfolder_through_to_admission_unchanged(tmp_path
     out = _start_task(ctx, "Audit the GitHub tool", title="GitHub tool audit",
                                 workspace_root=str(sub))
 
-    assert out.startswith("Queued: separate task") and "named the Ouroboros repository itself" not in out
+    assert out.startswith("Queued to start: separate task") and "named the Ouroboros repository itself" not in out
     [evt] = events
     assert evt["workspace_root"] == str(sub) and evt["workspace"] == ""
 

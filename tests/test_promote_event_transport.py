@@ -348,7 +348,7 @@ def test_real_event_queue_reaches_dispatch_and_records_durable_admission(
         outcome = _handle_promote_chat_to_task(event, handler_ctx)
         task_id = event["task_id"]
         assert outcome == {"status": "scheduled", "task_id": task_id}
-        assert result_text.startswith(f"Queued: separate task {task_id}")
+        assert result_text.startswith(f"Queued to start: separate task {task_id}")
         assert "its whole assignment is saved" in result_text
         assert any(task["id"] == task_id for task in pending)
         snapshot = json.loads((tmp_path / "state" / "queue_snapshot.json").read_text())
@@ -402,7 +402,7 @@ def test_steer_tool_claims_no_delivery_before_the_mailbox_holds_it(
     try:
         text = control._tell_task(tool_ctx, "target01", "Use the new data")
         event = queue.get(timeout=10)
-        assert text.startswith("Queued for target01, not delivered yet; relay_id=")
+        assert text.startswith("Queued for delivery to target01; relay_id=")
         assert not drain_owner_entries(tmp_path, "target01")
         _handle_steer_task(event, handler_ctx)
         assert [e["text"] for e in drain_owner_entries(tmp_path, "target01")] == ["Use the new data"]
@@ -427,8 +427,8 @@ def test_stale_live_transport_claims_only_that_the_start_is_queued(tmp_path):
         out = control._start_task(ctx, "Never drained", title="Undrained promote")
         event = stale_queue.get(timeout=10)
         assert event["type"] == "promote_chat_to_task"
-        assert out.startswith("Queued: separate task")
-        assert "not started yet; its whole assignment is saved" in out
+        assert out.startswith("Queued to start: separate task")
+        assert "; its whole assignment is saved" in out
         # #1160: the id is durably PENDING, never scheduled - the emitted stub is
         # exactly the reconciliation read the refusal names, and it grants nothing.
         stored = load_task_result(tmp_path, event["task_id"])

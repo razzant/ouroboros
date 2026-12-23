@@ -61,7 +61,7 @@ def _promote(root, monkeypatch, turn_task, registry):
     ctx.event_queue = types.SimpleNamespace(
         put_nowait=lambda event: emitted.append(event) or _handle_promote_chat_to_task(event, handler))
     out = _start_task(ctx, "Compile the requested report", title="Report", destination="place")
-    assert out.startswith("Queued: separate task"), out
+    assert out.startswith("Queued to start: separate task"), out
     [evt], [promoted] = emitted, pending
     assert evt["presence"]["event"] == turn_task["metadata"]["presence"]["event"]  # the speaker's carrier
     assert promoted["metadata"]["presence"]["event"] == turn_task["metadata"]["presence"]["event"]

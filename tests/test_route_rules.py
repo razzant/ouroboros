@@ -1520,7 +1520,7 @@ def test_a_start_from_ruled_work_hands_its_rules_to_that_work_alone(ruled, monke
                                          REVISION: revision})
     named = {"project_name": "Orchard Plans"} if where == "new room" else {}
     text = _start_task(ctx, "Sort the seeds", title="Seeds", workspace="none", **named)
-    assert text.startswith("Queued: separate task"), text
+    assert text.startswith("Queued to start: separate task"), text
     assert ("routing rules choose that work's model" in text) is (where != "its own ruled room")
     [event] = events
     host = SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=lambda **kw: True,
@@ -1575,13 +1575,13 @@ def test_a_rooms_rules_bind_a_start_as_its_own_model_does(ruled, monkeypatch):
     text, events = start("studio")  # an uncited model does not displace my human's rules there
     assert "binds" in text and not events, (text, projects_registry.get_project(root, "studio"), events)
     text, events = start("studio", cited=True)
-    assert text.startswith("Queued: separate task"), text
+    assert text.startswith("Queued to start: separate task"), text
     assert events[0]["metadata"][LEAD] == {"source": "owner_words", "cited": "Use the other route", "model": OPUS,
                                            "use_local": False}
     # Rules chosen in a room between a start and its admission bind it too.
     projects_registry.create_project(root, "beta", origin="owner_ui")
     text, events = start("beta")
-    assert text.startswith("Queued: separate task"), text
+    assert text.startswith("Queued to start: separate task"), text
     _choose(ruled.client, {"kind": "rules", "project_id": "beta", "routing_revision": ruled.settings})
     assert queue.reserve_task_admission(events[0]["task_id"], events[0]["routing_token"],
                                         drive_root=root)["status"] == "reserved"
@@ -1608,7 +1608,7 @@ def test_a_start_declared_own_never_inherits_routing_rules(ruled, monkeypatch, s
                           project_id="studio", task_id="ruled-turn", task_metadata=meta)
     room = {"project_id": "studio"} if scheduled else {"project_name": "Own Orchard"}
     text = control_routing._start_task(ctx, "Sort the seeds", title="Seeds", workspace="none", mine=True, **room)
-    assert text.startswith("Queued: separate task") and "routing rules choose" not in text, text
+    assert text.startswith("Queued to start: separate task") and "routing rules choose" not in text, text
     [event] = events
     assert is_declared_own(event) and INTENT not in event.get("metadata", {})
     if not scheduled:  # the previous producer could carry the policy into an already-emitted own start

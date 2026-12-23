@@ -396,7 +396,7 @@ def test_promote_from_a_wake_mints_a_consciousness_root_through_the_real_admissi
             put_nowait=lambda event: (captured.update(event), _handle_promote_chat_to_task(event, supervisor))),
     )
     out = _start_task(ctx, "audit the logs", title="Log audit", workspace="none")
-    assert out.startswith("Queued: separate task"), out
+    assert out.startswith("Queued to start: separate task"), out
     # The event carries the origin by value and nothing the wake asked for is stripped.
     assert captured["initiator"] == "consciousness" and captured["consciousness_autonomy"] == "act"
     assert captured["usage_category"] == "consciousness_task" and captured["workspace"] == "none"

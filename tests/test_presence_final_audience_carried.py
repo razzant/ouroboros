@@ -44,7 +44,7 @@ def test_a_root_promoted_from_a_carried_turn_names_its_conversation_and_keeps_it
     registry._ctx.event_queue = task_event_queue(types.SimpleNamespace(put=supervisor_side, put_nowait=supervisor_side),
                                                  carried)
     out = _start_task(registry._ctx, "Compile the requested report", title="Report", destination="place")
-    assert out.startswith("Queued: separate task"), out
+    assert out.startswith("Queued to start: separate task"), out
     [promoted] = pending
     assert promoted["metadata"]["presence"]["event"] == turn["metadata"]["presence"]["event"]
     assert not promoted.get("_presence_turn") and reply_carrier(promoted["metadata"])

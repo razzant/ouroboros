@@ -134,7 +134,7 @@ def test_a_presence_childs_promote_and_follow_up_stay_its_bindings_work_under_th
 
     authority = {"binding_id": BINDING}
     [evt], [root] = emitted, pending
-    assert out.startswith("Queued: separate task") and "Widened" not in out, out
+    assert out.startswith("Queued to start: separate task") and "Widened" not in out, out
     assert evt["presence_binding_authority"] == authority and "presence" not in evt  # binding, never speaker
     assert [evt[key] for key in ("project_id", "project_name", "workspace_root", "source")] == ["", "", "", ""]
     assert evt["task_contract"]["capability_ceiling"] == ceiling

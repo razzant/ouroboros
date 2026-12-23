@@ -705,7 +705,7 @@ def test_a_separately_started_root_reads_its_destination_on_its_own_admission(ro
     ctx = types.SimpleNamespace(pending_events=events, event_queue=None, current_chat_id=1, drive_root=root,
                                 project_id="alpha", task_id="owner-turn",
                                 task_metadata={"origin_suppressed": True, "lead": {"source": "main"}})
-    assert _start_task(ctx, "Do the long part", title="Long part", workspace="none").startswith("Queued: separate task")
+    assert _start_task(ctx, "Do the long part", title="Long part", workspace="none").startswith("Queued to start: separate task")
     assert "lead" not in events[0]
     client.post("/api/owner/chat-model", json={"kind": "model", "model": OPUS, "project_id": "alpha"})
     host = types.SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=lambda **_kwargs: True,
@@ -1005,7 +1005,7 @@ def test_promotion_keeps_the_primary_and_only_owner_choices_enter_recents(room, 
         _owner_directives=[{'source': source or 'initial_user', 'content': 'Keep the report whole. Use the other route.'}])
     text = _start_task(ctx, 'Do the work', title='Report', workspace='none', model=OPUS,
                        owner_words='Use the other route' if cited else '')
-    assert text.startswith('Queued: separate task')
+    assert text.startswith('Queued to start: separate task')
     event = events[0]
     host = types.SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=lambda **kw: True,
                                  load_state=lambda: {'owner_chat_id': 1})
@@ -1064,7 +1064,7 @@ def starts(room, monkeypatch):
             _owner_directives=[{"source": "initial_user", "content": "Keep the report whole. Use the other route."}])
         text = _start_task(ctx, "Do the work", title="Report", model=model,
                            owner_words="Use the other route" if cited else "", **arguments)
-        assert text.startswith("Queued: separate task"), text
+        assert text.startswith("Queued to start: separate task"), text
         [event] = events
         assert queue.reserve_task_admission(event["task_id"], event["routing_token"], drive_root=root)["status"] == "reserved"
         return event

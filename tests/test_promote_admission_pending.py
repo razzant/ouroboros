@@ -48,7 +48,7 @@ def test_a_queued_start_reads_as_queued_and_not_started(tmp_path, _own_data):
 
     ctx = _promote_ctx(tmp_path, _DeadQueue())
     out = _start_task(ctx, "Continue the racer", title="Racer continuation", workspace="none")
-    assert out.startswith("Queued: separate task")
+    assert out.startswith("Queued to start: separate task")
     task_id = ctx.event_queue.events[0]["task_id"]
     assert "Nothing to check" not in out and f"task {task_id} " in out
 
@@ -125,7 +125,7 @@ def test_a_fast_admission_leaves_no_emitted_stub_behind(tmp_path, _own_data):
 
     ctx = _promote_ctx(tmp_path, _FastSupervisor())
     out = _start_task(ctx, "Build the racer", title="Racer build", workspace="none")
-    assert out.startswith("Queued: separate task")
+    assert out.startswith("Queued to start: separate task")
 
     stored = load_task_result(tmp_path, ctx.event_queue.events[0]["task_id"])
     assert stored["status"] == "scheduled"
@@ -255,7 +255,7 @@ def _emit_into(root):
 
     ctx = _promote_ctx(root, _DeadQueue())
     out = _start_task(ctx, "Build the racer", title="Racer build", workspace="none")
-    assert out.startswith("Queued: separate task"), out
+    assert out.startswith("Queued to start: separate task"), out
     return ctx, ctx.event_queue.events[0]
 
 

@@ -494,7 +494,7 @@ def _exercise_late_owner(r, task, monkeypatch):
         enqueue_task=lambda child: pending.append(child) or child, load_state=lambda: {"owner_chat_id": 1})
     ctx.event_queue = SimpleNamespace(put_nowait=lambda event: _handle_promote_chat_to_task(event, host))
     assert _start_task(ctx, "Investigate the source", title="Source research",
-                       context_requires_self_body_docs=True).startswith("Queued: separate task")
+                       context_requires_self_body_docs=True).startswith("Queued to start: separate task")
     [child] = pending
     assert presence_related_work(r.admission.binding_id, child)
     assert "presence" not in child["metadata"]
@@ -602,7 +602,7 @@ def _exercise_related_root(r, owner, root, host, monkeypatch, source_task):
     assert presence_binding_authority_metadata(ctx.task_metadata, task_contract=ctx.task_contract) == {}
     host.PENDING.clear()
     ctx.event_queue = SimpleNamespace(put_nowait=lambda event: _handle_promote_chat_to_task(event, host))
-    assert _start_task(ctx, "Follow the lead", title="Lead").startswith("Queued: separate task")
+    assert _start_task(ctx, "Follow the lead", title="Lead").startswith("Queued to start: separate task")
     [started] = host.PENDING
     assert presence_related_work(binding, started) and "presence_binding_authority" not in started["metadata"]
 

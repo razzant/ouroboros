@@ -92,7 +92,7 @@ def test_promotion_preserves_requested_scope_unless_legacy_ceiling(focus, monkey
     requested = "" if no_folder else str(root / "requested")
     assert routing._start_task(ctx, "Build a report", title="Report", project_id="report-project", workspace_root=requested,
                                workspace="none" if no_folder else "", destination="place",
-                               source="https://example.invalid/report.git").startswith("Queued: separate task")
+                               source="https://example.invalid/report.git").startswith("Queued to start: separate task")
     evt = events[0]
     assert (evt["project_id"], evt["workspace_root"], evt["source"]) == (
         ("", "", "") if legacy else ("report-project", requested, "https://example.invalid/report.git"))
@@ -167,7 +167,7 @@ def test_legacy_presence_promotion_keeps_its_host_scope_and_records_handoff(tmp_
         workspace_root="/tmp/foreign", workspace="none",
         source="https://example.invalid/repo.git", destination="place",
     )
-    assert out.startswith("Queued: separate task")
+    assert out.startswith("Queued to start: separate task")
     evt = ctx.pending_events[0]
     assert evt["presence"] == presence
     assert evt["project_id"] == evt["project_name"] == evt["workspace_root"] == evt["workspace"] == evt["source"] == ""

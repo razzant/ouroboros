@@ -113,7 +113,7 @@ def test_start_task_receives_its_public_source(tmp_path, probe, monkeypatch):
                                                   "source": GIT_URL})
 
     assert "got multiple values" not in result.text, result.text
-    assert result.text.startswith("Queued: separate task"), result.text
+    assert result.text.startswith("Queued to start: separate task"), result.text
     assert [evt["source"] for evt in events] == [GIT_URL]
 
 

@@ -324,5 +324,5 @@ def test_a_tell_that_was_never_sent_is_published_as_a_refusal_and_a_queued_one_i
         {"tool": "tell_task", "status": status, "is_error": is_error, "result": published.text}]})
     assert [row["tool"] for row in buckets["policy_denials"]] == ["tell_task"] and buckets["unresolved"] == []
     queued = control_relay._tell_task(_routing_ctx(tmp_path, monkeypatch, {"status": "queued"}), "t-1", "keep the PR small")
-    assert queued.startswith("Queued for t-1")
+    assert queued.startswith("Queued for delivery to t-1")
     assert LegacyTextResultAdapter.from_text("tell_task", queued).code == "OK"

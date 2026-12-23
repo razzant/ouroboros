@@ -356,7 +356,7 @@ def test_tell_task_distinguishes_refusal_and_lost_mailbox_confirmation(tmp_path,
     assert attempts == [f"relay:{token}:t-target"] and not publications
     saved = owner_mailbox.drain_owner_entries(tmp_path, "t-target", include_acknowledged=True)
     assert len(saved) == int(fault in {"full", "readback-error"})
-    assert text.startswith("Queued for t-target") and token in text and ctx._active_builtin_tool_result is None
+    assert text.startswith("Queued for delivery to t-target") and token in text and ctx._active_builtin_tool_result is None
     steering.return_letters(supervisor)  # the tick, for a letter whose own mailbox could not be read either
     [returned] = [row["text"] for row in owner_mailbox.drain_owner_entries(tmp_path, ctx.task_id)]
     if fault in {"prewrite", "torn"}:

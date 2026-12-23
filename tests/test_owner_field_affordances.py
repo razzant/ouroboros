@@ -120,7 +120,7 @@ def test_a_named_promote_is_admitted_under_its_name_and_a_queued_untitled_event_
 
     ctx = SimpleNamespace(pending_events=[], event_queue=None, current_chat_id=1, drive_root=tmp_path)
     objective = "Work order: audit chat rows.\nRead every producer first."
-    assert _start_task(ctx, objective, title="Chat row audit", workspace="none").startswith("Queued: separate task")
+    assert _start_task(ctx, objective, title="Chat row audit", workspace="none").startswith("Queued to start: separate task")
     [event] = ctx.pending_events
     assert event["title"] == "Chat row audit" and event["objective"] == objective
 

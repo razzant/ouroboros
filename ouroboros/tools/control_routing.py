@@ -643,7 +643,7 @@ def _start_task(
             requested_root, workspace_sentinel = "", WORKSPACE_NONE
             intent_system_repo = True  # the CHOICE survives the sentinel (#1315)
             repo_root_note = (
-                " (workspace_root named the Ouroboros repository itself; started as an "
+                " (workspace_root named the Ouroboros repository itself; an "
                 "ordinary task over it — no separate workspace)"
             )
     tid = new_task_id()
@@ -755,7 +755,7 @@ def _start_task(
     scope = _requested_scope_label(evt["project_name"], room_id if evt["source"] else evt["project_id"],  # as it was sent
                                    place=bool(presence_carrier) and not private)
     response = (
-        f'Queued: separate task {tid} "{card_title}" for {scope}, not started yet; its whole assignment is saved'
+        f'Queued to start: separate task {tid} "{card_title}" for {scope}; its whole assignment is saved'
         f"{repo_root_note}.{kind_note}{_files_note(evt, files)} {RETURN_PROMISE} " + _result_path_note(metadata, tid)
         + (" It is the owner's private work: nothing it does reaches this conversation by itself, "
            "and it is not this turn's deferred work." if private else "")

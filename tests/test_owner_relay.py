@@ -2663,7 +2663,7 @@ def test_file_only_quiz_answer_opens_start_task_by_owner_source_with_empty_owner
         ctx, "Audit the seed counts", title="Seed counts audit",
         project_id=project["id"], workspace="none", owner_source=handle,
     )
-    assert out.startswith("Queued: separate task"), out
+    assert out.startswith("Queued to start: separate task"), out
     assert "(no words of theirs)" in out and "counts.csv (pending with its admission)" in out
     assert "(file attached)" not in out and "Host frame" not in out and "unavailable" not in out
 
@@ -2833,7 +2833,7 @@ def test_retained_card_input_projects_verified_attachments_for_captioned_and_fil
 
     out = _start_task(ctx, "Audit east counts", title="East counts audit",
                       project_id=project["id"], workspace="none", owner_source=handle)
-    assert out.startswith("Queued: separate task") and "east-counts.csv (pending with its admission)" in out, out
+    assert out.startswith("Queued to start: separate task") and "east-counts.csv (pending with its admission)" in out, out
     assert "Check east counts" in out and "(no words of theirs)" not in out
 
     [task] = task_queue.PENDING

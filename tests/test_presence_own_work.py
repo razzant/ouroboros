@@ -605,7 +605,7 @@ def test_a_queued_presence_start_is_readable_as_queued_by_its_own_binding(tmp_pa
 
     out = _start_task(ctx, "Compile the figures", title="Figure compilation", destination="place")
 
-    assert out.startswith("Queued: separate task")
+    assert out.startswith("Queued to start: separate task")
     task_id = emitted[0]["task_id"]
     stub = load_task_result(tmp_path, task_id)
     # Emitted, not scheduled: the supervisor alone grants that; the provenance is the event's own.

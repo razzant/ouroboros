@@ -138,7 +138,7 @@ def test_teller_note_is_context_in_every_lane(tmp_path, target_lane, drained_own
     if drained_owner is not None:
         _drain_owner_followup(tmp_path, ctx, client_message_id=drained_owner)
     out = _tell_task(ctx, "t-target", "My review is ready")
-    assert out.startswith("Queued for t-target")
+    assert out.startswith("Queued for delivery to t-target")
     assert emitted[0]["message"] == "My review is ready" and emitted[0]["quotes"] == []
     assert emitted[0]["issuer"]["task_id"] == "swarm-root"
     [row] = drain_owner_entries(tmp_path, "t-target")
@@ -182,7 +182,7 @@ def test_tell_cancellation_refuses_in_every_sender_room(tmp_path, monkeypatch, c
     supervisor = _supervisor(tmp_path, running={"t-target": {"task": {"id": "t-target", "chat_id": 42}}},
                              acks=acks, notices=notices)
     ctx = _wire(_pooled_root_ctx(tmp_path, chat_id=chat), supervisor, emitted)
-    assert _tell_task(ctx, "t-target", "context").startswith("Queued for t-target")
+    assert _tell_task(ctx, "t-target", "context").startswith("Queued for delivery to t-target")
     [letter] = drain_owner_entries(tmp_path, "swarm-root")  # its sender has no live row here: the refusal stays its mail
     assert letter["provenance"] == "system" and "was not delivered: that task is being stopped." in letter["text"]
     assert not drain_owner_entries(tmp_path, "t-target") and acks == notices == []
@@ -435,11 +435,11 @@ def test_a_bind_that_lands_after_a_lost_ack_is_discoverable_from_the_durable_bin
 
     out = _move_to_project(ctx, project_name="Cyber Racing")
 
-    assert out.startswith("Queued: the move of this work") and "has not landed yet" in out
+    assert out.startswith("Move of this work to project ") and "until it lands this work stays in its present room" in out
     assert ctx.project_id == ""  # Execution scope stays unchanged; memory reads the binding.
     assert project_id_for_task(tmp_path, "t-root") == pid  # the bind did land
     again = _move_to_project(_ensure_live(tmp_path, supervisor), project_name="Cyber Racing")
-    assert again.startswith("Queued: the move") and project_id_for_task(tmp_path, "t-root") == pid
+    assert again.startswith("Move of this work") and project_id_for_task(tmp_path, "t-root") == pid
 
 
 def _promote_supervisor(tmp_path, running, enqueued):
@@ -477,7 +477,7 @@ def test_separate_work_keeps_the_callers_unmet_swarm_obligation(_projects_root, 
 
     out = _start_task(ctx, "Implement the plan in a new root", title="Plan implementation")
 
-    assert out.startswith("Queued: separate task")
+    assert out.startswith("Queued to start: separate task")
     [new_root] = enqueued
     assert not new_root["metadata"].get("force_plan")
     assert running["swarm-root"]["task"]["metadata"]["force_plan"] is True
@@ -512,7 +512,7 @@ def test_separate_work_reports_its_own_destination(_projects_root):
     out = _start_task(ctx, "Do it elsewhere", title="Work elsewhere",
                                 project_id="second-room")
 
-    assert "for project 'second-room', not started yet" in out
+    assert "for project 'second-room'; its whole assignment is saved" in out
     assert "first-room" not in out and "second project" not in out
 
 

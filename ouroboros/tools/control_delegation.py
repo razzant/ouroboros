@@ -923,5 +923,4 @@ def _move_to_project(ctx: ToolContext, project_name: str = "", project_id: str =
     if status in {"rejected", "needs_manual_target"}:
         return (f"⚠️ SCOPE_REJECTED ({receipt.get('reason') or 'no reason recorded'}): "
                 f"{receipt.get('detail') or 'placement did not complete'}.")
-    return (f"Queued: the move of this work ({tid}) to project '{pid}' has not landed yet; until it does the work stays "
-            "in its present room. A [SENT_ACTS] row says once what became of it.")
+    return f"Move of this work to project '{pid}' requested; until it lands this work stays in its present room."

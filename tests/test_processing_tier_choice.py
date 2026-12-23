@@ -1947,7 +1947,7 @@ def test_a_promoted_root_reads_its_rooms_tier_anew(room, carried):
     ctx = types.SimpleNamespace(pending_events=events, event_queue=None, current_chat_id=1, drive_root=root,
                                 project_id="alpha", task_id="owner-turn", task_metadata={"origin_suppressed": True},
                                 _owner_directives=[{"source": "initial_user", "content": "Do the work."}])
-    assert _start_task(ctx, "Do the work", title="Report", workspace="none").startswith("Queued: separate task")
+    assert _start_task(ctx, "Do the work", title="Report", workspace="none").startswith("Queued to start: separate task")
     event = events[0]
     assert "processing" not in (event.get("metadata") or {}), "the start's promote event carries no tier"
     if carried is not None:
