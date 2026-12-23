@@ -134,14 +134,15 @@ def _refuse_steering_while_cancelling(
 
 
 def _refusal_row(ctx: Any, evt: Dict[str, Any], target: str, target_label: str, status: str, reason: str,
-                 transport: Optional[Dict[str, Any]] = None, *, owed: bool = False) -> None:
+                 transport: Optional[Dict[str, Any]] = None, *, owed: bool = False, words: str = "") -> None:
     """Publish an owner act's host cause as the System row its receipt selected as the notice's
     carrier (``_notice_row_owed``): every client shows it, the phone included.
 
     It replies to the act's own owner message, never to the target task's origin. ``transport``: where it goes, for an
     act that answers no such message (the send seam would lend it the target's address). ``owed``: a row left
-    unwritten raises, and the caller tries again.
+    unwritten raises, and the caller tries again. ``words``: the row's own template, for what the cause table has no words.
     """
+    from ouroboros.host_notice import phrase
     from supervisor.events_project_routing import _routing_notice_reply, routing_refusal_notice
     from supervisor.message_bus import MessageTransportError, notification_chat_route
 
@@ -156,7 +157,8 @@ def _refusal_row(ctx: Any, evt: Dict[str, Any], target: str, target_label: str, 
                 reply = {}
         else:
             reply = _routing_notice_reply(ctx, evt, chat)
-        text, said = routing_refusal_notice("steer_task", status, reason, target_label or "Task")
+        text, said = (phrase("routing_refusal", words, title=target_label, reason=reason) if words else
+                      routing_refusal_notice("steer_task", status, reason, target_label or "Task"))
         progress_meta = {"routing_notice_carrier": "system", "reply_to": reply, "notice": said["notice"]}
         if transport is not None:
             progress_meta["transport"] = transport
@@ -518,6 +520,16 @@ def _handle_steer_task(evt: Dict[str, Any], ctx: Any) -> None:
         _pay(ctx, str(evt["relay_id"]))
 
 
+def _handle_message_undelivered(evt: Dict[str, Any], ctx: Any) -> None:
+    """A skill's message did not arrive, or nobody can tell: its letter, saved before this event, finds who sent it. A
+    repeated report finds a settled row gone, or its removal still owed (``_drop_row``)."""
+    from ouroboros import custody_owed
+
+    if evt["token"] not in custody_owed.labels():
+        _owed(ctx).setdefault(evt["token"], evt["debt"])
+        _pay(ctx, evt["token"])
+
+
 # --- letters: a refused or unknown act comes back to whoever sent it ----------------------------------------------
 
 _ROOM_HEADING = "[From the program that runs me, not from my human]"  # the first line of a turn a letter opens
@@ -676,6 +688,12 @@ def _refusal_line(ctx: Any, room: Dict[str, Any], token: str, debt: Dict[str, An
     from supervisor.events_project_routing import _notify_host_initiated_refusal, _owner_message_receipt
 
     root, target, evt, reason = ctx.DRIVE_ROOT, debt["target"], debt.get("event"), debt.get("reason")
+    if line := debt.get("line"):  # a skill's message: no act, receipt or quote stands behind it
+        whose = (line["whom"] or room.get("place") or "A place") + line["said"]
+        return _refusal_row(ctx, {"chat_id": room["chat"]}, target, whose, "", line["reason"], owed=True,
+                            transport=room["address"] or ctx.bridge.chat_transport(room["chat"]),
+                            words="{title} · Not confirmed: the message may not have arrived" if line["unknown"] else
+                            "{title} · Not delivered: {reason}")
     start, unknown = debt.get("start"), debt.get("outcome") == "unknown"
     record = load_task_result(root, target) or {}
     admission = record.get("promotion_admission") or {}
@@ -769,8 +787,8 @@ def _pay(ctx: Any, token: str) -> None:
                         del _owed(ctx)[token]
                         return
                     debt["letter"] = (row or {}).get("letter") or debt["letter"]  # the one written with that verdict
-                    txn.put_row(SENT_NOTES, token, {key: debt[key] for key in ("teller", "target", "letter", "ts", "quiet")
-                                                    if key in debt})
+                    txn.put_row(SENT_NOTES, token, {key: debt[key] for key in (
+                        "teller", "target", "letter", "ts", "quiet", "line") if key in debt})
                 debt["kept"] = True
         if not debt["teller"] or _hand_over(ctx, token, debt):  # an act without a sender has nobody to tell
             del _owed(ctx)[token]

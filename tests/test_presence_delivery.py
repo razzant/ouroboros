@@ -108,6 +108,7 @@ def test_http_records_exact_facts_with_nonterminal_history_type(tmp_path, state,
     {"schema_version": True}, {"state": "queued"},
     {"part_id": 0}, {"part_id": "part-0"}, {"account_id": ""}, {"origin": {"kind": "tool", "authority": "owner"}}, {"message": []},
     {"sends_as": {"id": "forged", "label": "Forged", "kind": "user"}},
+    {"message": {"answered": 1}}, {"message": {"answered": "true"}}, {"message": {"answered": None}},
 ])
 def test_invalid_wire_is_400_without_chat_mutation(tmp_path, change):
     response = _post(_client(tmp_path), _payload(**change))

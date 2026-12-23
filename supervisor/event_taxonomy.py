@@ -188,6 +188,8 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
     "steer_task": _handled(
         "supervisor.steering", "ouroboros/tools/control_relay.py",
         "ouroboros/gateway/routing_decision.py"),
+    "message_undelivered": _handled(
+        "supervisor.steering", "ouroboros/presence_delivery.py", note="its letter is saved before it"),
     "task_dispatch_resolved": _handled(
         "supervisor.events_worker_reports", "ouroboros/agent_dispatch.py"),
     "task_focus_updated": _handled(
