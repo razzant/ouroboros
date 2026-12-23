@@ -112,6 +112,8 @@ test('a helper\'s ending in Logs says its card\'s word: cut off or never started
     const failed = { subagent_event: 'failed', status: 'failed' };
     assert.equal(helper({ ...failed, reason_code: 'subagent_executor_unavailable' }), 'reader — stopped');
     assert.equal(helper({ ...failed, outcome_axes: { objective: { status: 'fail', source: 'task_acceptance_review' } } }), 'reader — failed');
+    assert.equal(helper({ subagent_event: 'completed', status: 'completed', outcome_axes: { review: { status: 'fail' } } }), 'reader — failed');
+    assert.equal(helper({ subagent_event: 'cancelled', status: 'cancelled' }), 'reader — stopped');
     assert.equal(helper({ subagent_event: 'completed', status: 'completed' }), 'reader — completed');
 });
 

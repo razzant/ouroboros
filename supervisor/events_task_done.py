@@ -108,8 +108,9 @@ def _completed_lifecycle_display(
     #1087: the card and Telegram fold the axes into one phase; the chat line
     must speak the same word. A completed lifecycle can still end `error` (a
     failed review or objective), and a failed one mostly was cut off, which
-    reads Stopped; `_finished_with_warnings` deliberately answers False for
-    both phases. Returns None where the lifecycle's own word stands.
+    reads Stopped, or had delivered its answer before the cut, which reads
+    Done; `_finished_with_warnings` deliberately answers False for all three.
+    Returns None where the lifecycle's own word stands.
     Lifecycle-keyed fields (`subagent_event`, progress_meta `status`) are never
     touched: only what the human line SAYS follows the phase.
     """
@@ -123,7 +124,7 @@ def _completed_lifecycle_display(
         return "stopped"
     if _finished_with_warnings(task_done_event, record):
         return "finished with warnings"
-    return None
+    return "completed" if (record.get("status") or task_done_event.get("status")) == STATUS_FAILED else None
 
 
 def _terminal_cost_lineage(task_id: str, task: dict, result: dict, evt: dict) -> dict:

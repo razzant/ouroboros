@@ -743,7 +743,7 @@ export function summarizeLogEvent(evt) {
             const event = String(evt.subagent_event || 'update').toLowerCase();
             const role = String(evt.subagent_role || '').trim();
             return view(event === 'completed' ? 'done' : event === 'failed' || event === 'rejected' ? 'warn' : 'progress',
-                subagentHeadline(role, childOutcome(evt) === 'cut' ? 'stopped' : event, evt.model, { full: true }), { ...words, body: narration.preview,
+                subagentHeadline(role, { cut: 'stopped', cancelled: 'stopped', error: 'failed' }[childOutcome(evt)] || event, evt.model, { full: true }), { ...words, body: narration.preview,
                     meta: [evt.write_surface ? `write surface ${evt.write_surface}` : ''] });  // its role and model: its name
         }
         return view('progress', '', words);
