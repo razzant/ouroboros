@@ -173,6 +173,7 @@ Reviewed skills, transport bridges, tools, and widgets are available through [Ou
 - **Continue across restarts.** Self-authored identity and knowledge, retained memory and dialogue, earlier reflections kept as dated history, and version history form one ongoing biography.
 - **Think between requests.** Background consciousness supports reflection, initiative, and preparation outside the immediate request-response loop.
 - **Coordinate a live swarm.** Specialist agents can investigate or act in parallel, share task-tree findings, and return work for integration.
+- **Work through the night.** While work is unfinished, Ouroboros asks a Mac, a Windows PC or a GNOME desktop not to fall asleep: on battery too while something runs, only on mains power while it waits for an hour you named or for its model. It decides for each recurring schedule whether the hour itself matters. The screen still goes dark. A closed lid still puts the computer to sleep, other Linux desktops are not asked, and some Windows laptops sleep on battery anyway.
 - **Work on external projects.** A separate Git workspace can receive the full task loop while Ouroboros keeps its own repository and governance boundary distinct.
 - **Operate through desktop or CLI.** The native app and gateway-backed command line expose the same managed tasks, progress, artifacts, logs, and schedules.
 - **Organize long-running work.** Project rooms keep working folders, journals, knowledge, task history, and conversations connected to the same identity.

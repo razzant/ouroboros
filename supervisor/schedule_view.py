@@ -10,7 +10,7 @@ from ouroboros.schedule_contract import (CORPUS_TEXT, SHARED_SOURCE, SOURCE_RECI
                                          assignment_history_addresses, assignment_source_in_scope,
                                          without_schedule_facts, words_came_with_text)
 from ouroboros.utils import strip_markdown
-from supervisor.schedule_time import parse_schedule_time, timezone_for_schedule
+from supervisor.schedule_time import keeps_awake, parse_schedule_time, timezone_for_schedule
 from supervisor.schedule_watch import public as without_watch_read, status as watch_status
 
 _LEGACY_NAME = re.compile(r"^(Follow-up|Reminder) of task \S+$")
@@ -117,6 +117,7 @@ def decorate(row: dict[str, Any], now: datetime.datetime) -> dict[str, Any]:
     # clamps it, and a slice would cut a word and repeat itself under the title.
     first_line = next((line.strip() for line in strip_markdown(objective).splitlines() if line.strip()), "")
     from ouroboros.consciousness_authority import schedule_author
+    from ouroboros.stay_awake import supported
 
     out.update(display_name=name if authored_name(row) else first_line or name,
                kind="note" if note else "task", timezone=str(row.get("timezone") or ""),
@@ -127,6 +128,9 @@ def decorate(row: dict[str, Any], now: datetime.datetime) -> dict[str, Any]:
     out.pop("time_passed_on", None)
     if str(trigger.get("type") or "cron") == "cron" and (cadence := cadence_words(trigger.get("expr"))):
         out["cadence"] = cadence
+    out.pop("keeps_awake", None)
+    if keeps_awake(row) and supported():
+        out["keeps_awake"] = True
     # A switched-off one-shot whose moment has passed: it fires again only if someone turns it back on.
     if str(trigger.get("type") or "") == "once" and not row.get("enabled", True) and not row.get("completed_at"):
         at = parse_schedule_time(trigger.get("run_at"), timezone_for_schedule(row))

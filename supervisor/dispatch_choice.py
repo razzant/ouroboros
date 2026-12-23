@@ -542,6 +542,21 @@ def lane_waits() -> Dict[str, Dict[str, Any]]:
         return {}
 
 
+def startable(rows: List[Dict[str, Any]]) -> bool:
+    """Under Q: whether the chooser's memory gates would take one of these queued rows now, had it a place and memory
+    for it. A claimed row counts, its worker is starting."""
+    from ouroboros.project_lease import lane_holders
+    from supervisor import queue
+
+    if not rows:
+        return False
+    wa = _assignment()
+    started = wa._started_projection()
+    holders = lane_holders(started, _pool().PENDING)
+    return any(not wa._candidate_ineligible(queue, row, float("inf"), started, holders=holders, stat=False,
+                                            own_claim=(row.get(wa._LAUNCH_CLAIM) or {}).get("token") or "") for row in rows)
+
+
 def _decide(queue: Any, rows: List[Dict[str, Any]], undecided: List[Dict[str, Any]], screened: Dict[str, Any],
             remaining: float, invalid_ids: set, carried: Any = (), *, lane: str = LANE_PROJECT) -> List[Dict[str, Any]]:
     """Under Q: C2 for every undecided row, from step 2's read (an admission kept, a superseded selection repaired

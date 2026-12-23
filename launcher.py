@@ -94,6 +94,7 @@ from ouroboros.desktop_media import attach_media_permissions, display_ready as _
 from ouroboros.desktop_renderer import RendererWatch
 from ouroboros.git_selection import GitUnverified, select_git
 from ouroboros.runtime_venv import PREPARATION_DEPS_TIMEOUT_SEC, RuntimeVenvRefused, mark_ready, prepare_runtime_venv
+from ouroboros.stay_awake import hold as hold_computer_awake
 from ouroboros.launcher_onboarding import (
     prepare_first_run_settings as _prepare_first_run_settings,
     present_first_run_onboarding as _present_first_run_onboarding,
@@ -756,6 +757,8 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] 
         first = carried is None  # a later or handed start checks Panic before its cleanup, on every retry too
         if not first and (standing := standing_panic(DATA_DIR, carried, log, stopping)):
             _panic_exit(standing == "panic")  # as after the last generation: this launcher's own Panic latched first
+        if not first and not stopping():  # a restart, a handed one too: the server asks for itself once it serves
+            hold_computer_awake()
         unresolved = _pre_generation_cleanup()
         if unresolved:
             # Starting now could put a second generation on the same data directory: a known
@@ -804,6 +807,8 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] 
             _retire_agent(proc, "agent_exit", standing == "panic")
             log.info("Panic stop (exit code %d, input %s) — shutting down completely.", exit_code, standing)
             _panic_exit(standing == "panic")  # the server already exited: orphans, the pid lock, the whole process
+        if not stopping():  # its request ended with it: an idle computer must not fall asleep before the next one asks
+            hold_computer_awake()
         if proved and renderer is not None:
             renderer.endpoint_changed()
         if not proved and exit_code not in (RESTART_EXIT_CODE, PANIC_EXIT_CODE) and not _agent_restart_requested.is_set():
@@ -820,12 +825,7 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] 
                 log.warning("Could not acknowledge delegated restart transaction", exc_info=True)
         _retire_agent(proc, "agent_exit")
 
-        if _shutdown_event.is_set():
-            break
-
-        time.sleep(2)
-
-        if _shutdown_event.is_set():
+        if _shutdown_event.wait(2):
             break
 
         if _agent_restart_requested.is_set():
