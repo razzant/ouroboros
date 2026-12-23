@@ -63,6 +63,30 @@ def test_returning_from_global_unread_count_does_not_measure_every_conversation(
     assert measured <= 32, f"{groups} conversations needed {measured} complete measurements"
 
 
+@pytest.mark.parametrize("pages", [100, 1000])
+def test_pages_come_back_from_their_count_by_their_first_sentence_without_a_measure_a_page(pages):
+    """A story long enough to stand as one count while the window still has room: that room brings the newest pages back
+    to their first sentence. The count hid their addresses, so a page costs more than its own saving says and the first
+    batch never fits; a whole measure for each page of it made such a start's cost grow with my whole life story."""
+    snapshot, calls = syn.snapshot(story=syn.placed_pages(pages, 900)), []
+
+    def price(level):
+        calls.append(level)
+        return mf.tokens_of(mv.story_chars(snapshot, level)) + mf.tokens_of(mv.room_chars(snapshot, level))
+
+    ids = tuple(page["id"] for page in snapshot.story)
+    led, counted = price(mv.FloorLevel((("F5l", ids),))), price(mv.FloorLevel((("F5", ids), ("F5a", ("story",)))))
+    bound = (led + counted) // 2
+    calls.clear()
+    level = mf.fit_memory_view(snapshot, {"margin": bound, "physical": 10**9}, measure=price)
+    measured, shown = len(calls), dict(level.addressed)
+    back = len(shown["F5l"])
+    assert shown["F5a"] == ("story",) and pages // 4 < back < pages and (*shown["F5"], *shown["F5l"]) == ids  # the newest came back
+    more = mv.FloorLevel((("F5l", ids[-back - 1:]), ("F5", ids[:-back - 1]), ("F5a", ("story",))))
+    assert price(level) <= bound < price(more)  # and not one more page fits
+    assert measured <= 10 + pages.bit_length(), f"{pages} pages took {measured} complete measurements"
+
+
 @pytest.mark.parametrize("rows", [100, 1000])
 def test_the_window_takes_my_humans_oldest_open_rows_without_a_measure_a_row(rows):
     """A long-lived Main whose every other form is already taken: this room's range stands and the window still needs

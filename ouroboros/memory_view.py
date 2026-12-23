@@ -1265,7 +1265,7 @@ def _story_runs(snapshot, gone, put):
         if teller := entry.get("told_by"):
             told.setdefault(teller, []).append(entry)
         else:
-            kind = entry.get("kind")
+            kind = entry["kind"]
             (pointers if kind == "legacy" else accounts if kind == "account" else pages).append(entry)
     status = snapshot.legacy_blocks
     put(("story heading",), lambda: ["## My story", "", _STORY_INTRO, *tellings.order_lines(status)])
@@ -1280,23 +1280,17 @@ def _story_runs(snapshot, gone, put):
     aggregate = [entry for entry in pages if entry['id'] in shown] if gone.get('F5a') else []
     # A selected form changes this entry alone, without regrouping unrelated entries or changing their headers.
     for entry in pages:
-        ident, form = entry["id"], story_record_form(entry, shown, leads)
-        grouped = bool(aggregate and form == "address")
+        form = story_record_form(entry, shown, leads)
         if aggregate and entry is aggregate[0]:
             name = tellings.counted(aggregate)
             put(("older", len(aggregate), id(entry), id(aggregate[-1]), name),
                 lambda: ["", f"### My older {name}, by address", _story_line(aggregate)], "story_records", aggregate, "count")
-        if grouped:
-            put(("story quotes", id(entry)), lambda omit=quotes: page_quote_lines(entry, omit, short=True),
-                "story_quotes", [entry], "counted_record_quotes", quotes=quotes)
-        else:
+        if not aggregate or form != "address":
             put(("story record", id(entry), form), lambda omit=quotes, quote_sink=None: story_record_lines(
                 entry, form, omit, _page_lines, _page_short, quote_sink=quote_sink), "story_record", [entry], form, quotes=quotes)
-        has_told = entry["kind"] != "telling" and ident in told  # a telling's own line counts
-        if grouped and has_told:
-            put(("teller", id(entry)), lambda: [f"Account {ident}; memory_read(node_id='{ident}')"], "teller", [entry], "address")
-        put(("told records", id(entry) if has_told else None), lambda: told_lines(ident, told) if has_told else [],
-            "told_records", [entry], "count")
+        elif entry.get("quotes"):  # the count above names it; my human's words on it stay
+            put(("story quotes", id(entry)), lambda omit=quotes: page_quote_lines(entry, omit, short=True),
+                "story_quotes", [entry], "counted_record_quotes", quotes=quotes)
     put(("page status",), lambda: ["", _pages_line(status)], "story_status")
     if status.get("accounts"):
         put(("account status",), lambda: [accounts_line(status)], "account_status")

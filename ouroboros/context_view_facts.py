@@ -799,7 +799,7 @@ def window_fact(plan, reserve, *, record=None):
 
 # --- the gate's shortest telling by kind ---------------------------------------------------------
 
-_STORY = {"account": "accounts", "teller": "accounts", "told_records": "accounts", "story_status": "story headings",
+_STORY = {"account": "accounts", "story_status": "story headings",
           "account_status": "story headings", "framing": "story headings", "unavailable": "story headings"}
 _ROOM = {"work": "finished works standing as lines", "task_gist": "task gist lines", "task_facts": "task fact lines",
          "project_words": "my human's words in this room", "origin": "my human's words that started this work",

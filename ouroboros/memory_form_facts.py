@@ -690,7 +690,7 @@ def _hold_story(snapshot, gone, hold, held, tokens_of):
         name = mv.tellings.counted(aggregated)
         key = ("holding story list", len(aggregated), id(aggregated[0]), id(aggregated[-1]), name)
         padded = prices.lines(key, lambda: [mv._story_line(aggregated)])
-        padded += sum(prices.quotes(e, quotes, short=True) for e in aggregated)
+        padded += sum(prices.quotes(e, quotes, short=True) for e in aggregated if e.get("quotes"))
         hold("story lists", "", "memory_read(story=true, start=0)", label="older " + name,
              unmarked=sum("lead_rule" not in e for e in aggregated), tokens=tokens_of(padded - 2))
     for entry in pages:

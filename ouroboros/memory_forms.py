@@ -328,14 +328,13 @@ def _unread_return_prices(snapshot, price):
 
 
 def _return_counted_prefix(batch, taken, current, target, failed, level, measure):
-    """Locate the fitting nearest prefix after a failed batch, without replaying every conversation.
+    """Locate the fitting nearest prefix after a failed batch, without replaying every one of its forms.
 
-    The full batch has already failed. Its measured cost supplies the first
-    estimate; subsequent probes bisect the remaining prefix lengths. Every
+    The full batch has already failed. The measured costs of both ends place one
+    probe and halves the next, so forms of like size take a few and no mix takes more than two per half. Every
     accepted view is measured, and the immediately older prefix is known not to fit.
     """
-    low, high, shown = 0, len(batch), 0
-    probe = max(1, min(high - 1, int(high * (target - current) / (failed - current))))
+    low, high, shown, halve = 0, len(batch), 0, False
     def move(count):
         nonlocal shown
         if count > shown:
@@ -346,13 +345,14 @@ def _return_counted_prefix(batch, taken, current, target, failed, level, measure
                 taken.add(pair)
         shown = count
     while high - low > 1:
+        part = 0.5 if halve else (target - current) / (failed - current)
+        probe, halve = low + max(1, min(high - low - 1, int((high - low) * part))), not halve
         move(probe)
         actual = measure(level(taken))
         if actual <= target:
             low, current = probe, actual
         else:
-            high = probe
-        probe = (low + high) // 2
+            high, failed = probe, actual
     move(low)
     return current
 
@@ -372,11 +372,11 @@ def take_shortest_prefix(pairs, taken, current, target, level, measure):
 
 
 def restore(snapshot, table, taken, added, target, current, level, measure, price):
-    """Probe a stage's affordable prefix together; unread count batches search prefix lengths on failure.
+    """Probe a stage's affordable prefix together; a failed batch searches its prefix lengths (``_return_counted_prefix``).
 
     Return order and blocking stay local to a stage. The accumulated price is
-    only an estimate: every accepted batch has its complete price checked, and
-    a failed batch restores its original choices before trying a shorter prefix.
+    only an estimate (a record that returns from a count costs its whole line, not its line less an address): every
+    accepted batch has its complete price checked, and a failed one restores its choices before a shorter prefix.
     """
     if target is None:
         return current
@@ -416,18 +416,8 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
                 continue
             for pair, _delta in reversed(batch):
                 taken.add(pair)
-            if len(batch) > 1 and _stage == "remote_count" and ("F6a", "unread") in taken and current <= target:
+            if len(batch) > 1:
                 current = _return_counted_prefix(batch, taken, current, target, actual, level, measure)
-            elif len(batch) > 1:
-                for pair, delta in batch:
-                    if current + delta > target:
-                        break
-                    taken.discard(pair)
-                    actual = measure(level(taken))
-                    if actual > target:
-                        taken.add(pair)
-                        break
-                    current = actual
             break
     return current
 
