@@ -91,8 +91,8 @@ def _opened(ctx: Any, address: str, accounts: Mapping[str, Any]) -> Tuple[Option
         return None, f"that message was changed or deleted later, by {format_address(row_address(mine.now))}", []
     if not owner_text(row).strip():
         return None, "that message holds no words of theirs, only a file", []
-    return row, "", [(said, said.sent < mine.sent, theirs(said.now) and bool(owner_text(said.now).strip()))
-                     for said in others if by_them(said)]
+    return row, "", [(said, said.sent < mine.sent, by_them(said) and theirs(said.now) and bool(owner_text(said.now).strip()))
+                     for said in others if by_them(said) or from_them(said.now)]
 
 
 def row_at(ctx: Any, address: str) -> Tuple[Optional[Dict[str, Any]], str]:

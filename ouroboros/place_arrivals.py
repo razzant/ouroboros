@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from ouroboros import chat_chain, dialogue_store, store
-from ouroboros.dialogue_provenance import MACHINE_ORIGIN, reaction_fact
+from ouroboros.dialogue_provenance import MACHINE_ORIGIN, reaction_fact, row_provenance
 
 _PLACE = "json_extract(body, '$.place_id')"
 _ARRIVAL = "stream='chat' AND kind='place_arrival'"
@@ -179,7 +179,7 @@ def thread_since(root, row, seq, authors=()):
 
     def told(event):
         """``(conversation, thread, message, its id)`` as an event tells them; no conversation for a row of no place."""
-        sent = event.get('transport') if isinstance(event.get('transport'), dict) else {}
+        sent = event.get('transport') if row_provenance(event) == 'place' and isinstance(event.get('transport'), dict) else {}
         *where, thread = exact_route(sent) or ('',)
         message = sent.get('message') or {}
         return where, thread, message, str(message.get('message_id') or '').strip()
@@ -226,7 +226,8 @@ def thread_since(root, row, seq, authors=()):
         rank, edited = 2 if deletes(message) else int(changes(message)), instant(message.get('edited_at'))
         time, order, _ = reading_key(event, at)
         sent = moment(time), order, at
-        written = (edited or moment(dialogue_store.facts(event)['ts']), float('inf'), at) if rank else sent
+        # A change is never older than its message, whatever its clock says.
+        written = (max(edited or moment(dialogue_store.facts(event)['ts']), sent[0]), float('inf'), at) if rank else sent
         versions.setdefault(of, []).append((rank, written, None if rank == 2 else words, sent, event, rank != 1 or bool(edited)))
 
     def stands(held):

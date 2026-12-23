@@ -241,11 +241,14 @@ def test_a_post_of_mine_or_of_a_program_stays_one_when_its_edit_does_not_say_so(
     _in_place(tmp_path, "Posted by a channel.", ident="73.2", minute=22, is_automatic_forward=True)
     program = _in_place(tmp_path, "Posted by a channel, corrected.", ident="73.2", minute=23, sent_at="2026-03-04T10:22:05+00:00",
                         subtype="message_changed")
-    assert evidence_refusal(work, first) is None and [row["msg_id"] for row in shown_rows(work)] == [first]
+    assert evidence_refusal(work, first) is None
+    told, *rows = shown_rows(work)  # changed from his account, so named; whose words they are is not his to answer for
+    assert [row["msg_id"] for row in rows] == [first] and told["content"].startswith("2 written or changed") and "Posted" not in told["content"]
     assert all("not my human's own message" in row_at(work, address)[1] for address in (mine, program))
     _in_place(tmp_path, "Posted by the build.", ident="73.4", minute=24, actor="U-build", is_automatic_forward=True)
     _in_place(tmp_path, "Posted by the build, corrected.", ident="73.4", minute=25, sent_at="2026-03-04T10:24:05+00:00", subtype="message_changed")
-    assert [row["msg_id"] for row in shown_rows(work)] == [first]  # another account's post does not become his when he corrects it
+    told, *rows = shown_rows(work)  # another account's post does not become his when he corrects it
+    assert [row["msg_id"] for row in rows] == [first] and told["content"].startswith("3 written or changed")
     # Of a message older than the connection only the changes are stored: who made the first of them is not its author.
     for minute, actor, text in ((30, "U-peer", "Release on Friday."), (31, "U-anna", "Release it now.")):
         his = _in_place(tmp_path, text, ident="73.3", minute=minute, actor=actor, sent_at="2026-03-04T10:25:05+00:00", subtype="message_changed")
@@ -620,3 +623,24 @@ def test_an_unreadable_store_names_itself_and_shows_nothing(tmp_path, work, monk
     monkeypatch.setattr("ouroboros.chat_chain.resolve_row", lambda *a, **k: (_ for _ in ()).throw(StoreError("busy")))
     assert "cannot be read now" in row_at(work, address)[1] and WORDS not in str(shown_rows(work))
     assert "cannot be read now" in evidence_refusal(work, address).text
+
+
+def test_a_short_row_id_opens_the_same_row_at_every_door(tmp_path, work):
+    """#5907 prints a row by a short id and expands it through a table of arguments. Once both are in, the id my memory view shows
+    must open my human's word here too: this fails until that table names these arguments and ``owner_evidence`` expands it."""
+    from ouroboros import chat_chain
+
+    if not hasattr(chat_chain, "short_address"):
+        pytest.skip("a row has one form of address until #5907")
+    from ouroboros.tools.arg_feedback import full_row_arguments
+
+    address = _said(tmp_path)
+    short = chat_chain.short_address(address, chat_chain.resolve_row(tmp_path, address)[1]["seq"])
+    assert short != address and evidence_refusal(work, short) is None and work._owner_evidence == [address]
+    takes = {(name, key) for name, entry in ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)._entries.items()
+             for key, node in (entry.schema["parameters"].get("properties") or {}).items()
+             if key in ("owner_words", "persistent") and node.get("type") == "string"}
+    assert len(takes) > 5, takes
+    for name, key in takes:
+        given = {key: short}
+        assert full_row_arguments(work, name, given) is None and given == {key: address}, name
