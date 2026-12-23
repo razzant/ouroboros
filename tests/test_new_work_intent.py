@@ -6,7 +6,7 @@ import pytest
 
 from ouroboros.promotion_intent import prepare_promotion_intent, claim_promotion_intent, reconcile_promotion_intents
 from ouroboros.task_results import load_task_result, write_task_result
-from ouroboros.tools.control_events import _emit_and_wait_for_routing
+from ouroboros.tools.control_events import send_act
 from tests.test_startup_terminal_files import roots  # noqa: F401
 
 
@@ -28,8 +28,7 @@ def test_complete_intent_precedes_emit(tmp_path, monkeypatch):
         return "deferred"
     monkeypatch.setattr("ouroboros.tools.control_events._emit_control_event", emit)
     ctx = SimpleNamespace(drive_root=tmp_path, unconfirmed_routing_acts=[])
-    mode, receipt = _emit_and_wait_for_routing(ctx, evt)
-    assert mode == "deferred" and receipt["status"] == "unconfirmed"
+    assert send_act(ctx, evt) == {"status": "queued"}
     assert emitted == [evt] and ctx.unconfirmed_routing_acts[0]["target"] == "new"
 
 
@@ -37,8 +36,8 @@ def test_failed_write_prevents_emission(tmp_path, monkeypatch):
     monkeypatch.setattr("ouroboros.promotion_intent.write_task_result",
                         lambda *a, **kw: (_ for _ in ()).throw(OSError("disk full")))
     ctx = SimpleNamespace(drive_root=tmp_path, pending_events=[])
-    mode, receipt = _emit_and_wait_for_routing(ctx, event())
-    assert mode == "intent_persist_failed" and receipt["status"] == "rejected"
+    receipt = send_act(ctx, event())
+    assert (receipt["status"], receipt["reason"]) == ("rejected", "intent_persist_failed") and "disk full" in receipt["detail"]
     assert ctx.pending_events == []
 
 

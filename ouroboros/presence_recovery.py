@@ -387,6 +387,7 @@ def retained_work_view(stored: Mapping[str, Any], reference: str,
     metadata = stored.get("metadata") if isinstance(stored.get("metadata"), Mapping) else {}
     presence = metadata.get("presence") if isinstance(metadata.get("presence"), Mapping) else {}
     from ouroboros.presence_continuation import work_view
+    from ouroboros.promotion_intent import start_held
 
     status = str(stored.get("status") or "")
     from ouroboros.presence_runner import _terminal_refusal, presence_result_from_stored
@@ -401,7 +402,7 @@ def retained_work_view(stored: Mapping[str, Any], reference: str,
                      "work_ref": reference, "task_id": result.task_id, "output_ref": result.output_ref,
                      "child_work_ref": result.work_ref,
                      "delivery_reporting_version": result.delivery_reporting_version}
-    if not attempt_ended(stored, drive_root):
+    if not start_held(stored) and not attempt_ended(stored, drive_root):  # a held start has no producer left to wait for
         if continued is None:
             return 202, {"ok": True, "status": "pending", "work_ref": reference, "task_id": reference,
                          "delivery_reporting_version": presence.get("delivery_reporting_version", 0)}

@@ -15,7 +15,7 @@ def context(root, **kw):
 def test_deferred_move_keeps_scope_until_durable_binding(tmp_path):
     ctx = context(tmp_path)
     result = _move_to_project(ctx, project_name="Room")
-    assert result.startswith("SCOPE_UNCONFIRMED")
+    assert result == "Move of this work to project 'room' requested; until it lands this work stays in its present room."
     assert ctx.project_id == "old"
     [event] = ctx.pending_events
     assert event["type"] == "ensure_project_scope" and event["task_id"] == "one"
@@ -58,7 +58,7 @@ def test_unreadable_binding_is_unknown_not_permission_to_move(tmp_path, monkeypa
         patch.setattr(store, "open_store", busy)
         assert "SCOPE_REJECTED" in _move_to_project(ctx, project_name="Room")
     assert not ctx.pending_events and ctx.project_id == "old"
-    assert _move_to_project(ctx, project_name="Room").startswith("SCOPE_UNCONFIRMED")
+    assert _move_to_project(ctx, project_name="Room").startswith("Move of this work to project 'room' requested;")
     assert [event["type"] for event in ctx.pending_events] == ["ensure_project_scope"] and ctx.project_id == "old"
 
 

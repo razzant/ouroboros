@@ -229,7 +229,7 @@ def _promote_second_request(data, mp, scratch, *, gap=False):
     assert _promotion_pool_disabled_from_snapshot(turn) == ""
     receipt = _start_task(turn, "Count the seeds", title="Seed count", project_name="Seed inventory",
                           workspace="none", owner_source=b)
-    assert receipt.startswith("OK: task"), receipt
+    assert receipt.startswith("Queued to start: separate task"), receipt
     if gap:
         # Ordinary neutral chatter between B and the completion (its ts lands after B's 13:45 and long
         # before the terminal delivery's now): the quote's target is no longer the row directly above.

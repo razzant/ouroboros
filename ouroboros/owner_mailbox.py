@@ -151,9 +151,9 @@ def _append_mail(drive_root: pathlib.Path, task_id: str, path: pathlib.Path, ent
     A visible row does not replace the missing write confirmation."""
     from ouroboros.task_custody import task_mail_lock
     attention = (entry.get("work_attention") or {}).get("kind")
-    once = once or attention in {"deadline_expired", "child_resume_refused"}
-    # A late Resume notice retries independently of the admission job whose outcome it describes.
-    lock_options = {"timeout_sec": 0} if attention == "child_resume_refused" else {}
+    once = once or attention in {"deadline_expired", "child_resume_refused", "act_refused"}
+    # A late Resume notice, or a refused act's letter, is written on the supervisor's loop and retried by its own debt.
+    lock_options = {"timeout_sec": 0} if attention in {"child_resume_refused", "act_refused"} else {}
     with task_mail_lock(drive_root, task_id, **lock_options) as locked:
         if not locked:
             return False
@@ -1285,7 +1285,7 @@ def drain_owner_entries(
                 for relay_field in ("relay", "owner_rows", "source_task_id", "source_row", "quiz_delivery", "card_delivery",
                                     "card_press", "relay_canonical_root", "sender_origin", "reply_reference", "host_carried",
                                     "origin_message_ref", "origin_message_row", "origin_suppressed", "work_reply",
-                                    "work_reply_fallback"):
+                                    "work_reply_fallback", "sent_at"):
                     if relay_field in entry:
                         drained[relay_field] = entry[relay_field]
                 if isinstance(entry.get("late_answer"), dict):
