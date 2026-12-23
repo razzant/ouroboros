@@ -412,9 +412,9 @@ def test_this_system_takes_and_forgets_the_request_by_name(monkeypatch):
     monkeypatch.setattr(stay_awake, "supported", SUPPORTED)
     assert stay_awake.on_mains() in (True, False, None)
 
-    def listed():
-        return stay_awake.NAME in subprocess.run(["pmset", "-g", "assertions"], capture_output=True, text=True,
-                                                 encoding="utf-8", timeout=30).stdout
+    def listed():  # this process's own: an Ouroboros at work on this Mac holds one of the same name
+        said = subprocess.run(["pmset", "-g", "assertions"], capture_output=True, text=True, encoding="utf-8", timeout=30).stdout
+        return any(f"pid {os.getpid()}(" in line and stay_awake.NAME in line for line in said.splitlines())
 
     stay_awake.hold()
     assert stay_awake._held is not None
