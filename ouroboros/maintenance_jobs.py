@@ -186,8 +186,8 @@ class Holds:
     list kept sorted by class, so a report that holds it at its start carries every later note (a pass that
     returns early still reports what it had judged)."""
 
-    def __init__(self) -> None:
-        self._rows: List[Dict[str, Any]] = []
+    def __init__(self, rows: Iterable[Dict[str, Any]] = ()) -> None:  # ROWS: what the lap's passes before it kept
+        self._rows: List[Dict[str, Any]] = [dict(row) for row in rows]
 
     def note(self, hold_class: Any, example: Any = "") -> None:
         key = str(hold_class or "other")

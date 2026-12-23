@@ -983,16 +983,17 @@ _PROCESS_STARTED = time.time()
 def _prune_review_checkouts(*, stop_event: Any = None) -> None:
     """Review checking copies live only as long as their review (owner 1A, 2026-10-12).
     Live ownership is asked again for every thread seat; when it cannot be read, nothing is
-    removed. The views pass stays owed to later passes until one completes."""
+    removed. The views pass stays owed to later passes until one completes. A pass judges copies for half its cadence:
+    its last copy and the lap's end take the rest."""
     try:
         from functools import partial
 
-        from ouroboros.review_checking_prune import prune_review_checkouts
+        from ouroboros.review_checking_prune import prune_in_turns
 
         live = partial(_startup_live_task_ids, DATA_DIR, include_pending=True)
         live()
-        report = prune_review_checkouts(
-            DATA_DIR, live, views_since=_PROCESS_STARTED if _REVIEW_VIEWS_OWED[0] else None,
+        report = prune_in_turns(
+            DATA_DIR, live, CUSTODY_SWEEP_SEC / 2, views_since=_PROCESS_STARTED if _REVIEW_VIEWS_OWED[0] else None,
             stop=lambda: _stop_requested(stop_event))
         if report.get("views_done"):
             _REVIEW_VIEWS_OWED[0] = False
