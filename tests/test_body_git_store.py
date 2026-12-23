@@ -264,11 +264,20 @@ def test_the_row_of_a_long_pass_waits_while_others_write_the_store(world, monkey
 @pytest.mark.parametrize("text, says", [
     ("[gc]\n\tpruneExpire = never\n", "never"), ("[gc] pruneexpire=2.weeks.ago", "2.weeks.ago"),
     ('[gc]\r\n\tPRUNEEXPIRE = "Never" # kept\r\n', "never"), ("[gc]\n\tpruneExpire = now\n\tpruneExpire = never\n", "never"),
-    ("[gc]\n\tworktreePruneExpire = never\n", ""), ("[gc]\n\t# pruneExpire = never\n", ""), (None, "")])
+    ("[core]\n\tbare = false\n[gc]\n\tauto = 1\n\tpruneExpire = 1.year.ago\n[alias]\n\tx = y\n", "1.year.ago"),
+    ("[gc]\n\tworktreePruneExpire = never\n[alias]\n\tpruneExpire = config gc.pruneExpire\n", ""),
+    ("[gc]\n\t# pruneExpire = never\n", ""), (None, "")])
 def test_the_term_a_repositorys_own_configuration_names(tmp_path, text, says):
     if text is not None:
         (tmp_path / "config").write_bytes(text.encode("utf-8"))
     assert body_git_store.term(tmp_path) == says
+
+
+def test_a_term_the_look_could_not_read_is_not_replaced_and_wakes_one_pass(world, monkeypatch):
+    git(world.body, "config", "gc.pruneExpire", "1.year.ago")
+    monkeypatch.setattr(body_git_store, "term", lambda _git_dir: "")
+    assert world.due() and world.pass_() == "done" and not world.due()
+    assert git(world.body, "config", "--local", "gc.pruneExpire").stdout == "1.year.ago\n"
 
 
 def test_completing_a_store_changes_no_ref_whatever_the_persons_fetch_settings_say(world):

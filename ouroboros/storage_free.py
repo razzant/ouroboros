@@ -1037,7 +1037,7 @@ class FreeSpace:
         cmd = ["git", "rev-list", "--disk-usage", "--objects", *refs, "--not", *(f"--exclude={ref}" for ref in refs), "--all"]
         where, env = str(row.get("git_dir") or row.get("target_root") or "."), subagent_worktrees.isolated_git_env()
         try:
-            done = None if body_git_store.term(where) == "never" else self._read_git(  # the app's own checkout drops nothing
+            done = None if body_git_store.term(row.get("git_dir") or os.path.join(where, ".git")) == "never" else self._read_git(
                 root, cmd, purpose="storage_free_pins", cwd=where, env={**env, "GIT_OPTIONAL_LOCKS": "0"},
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=120)
             size = 0 if not done else int(done.stdout) if done.returncode == 0 and (done.stdout or "").strip().isdigit() else None

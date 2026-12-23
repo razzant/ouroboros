@@ -60,7 +60,8 @@ NAME = "body_git"
 # Git's own thresholds for ``gc --auto`` (gc.autoPackLimit; gc.auto spread over the 256 fan-out folders). They say when
 # this job looks closer; Git then decides by the repository's configuration.
 PACKS, LOOSE_IN_ONE_FOLDER = 50, 27
-_TERM = re.compile(r"^\s*(?:\[gc\]\s*)?pruneexpire\s*=([^#;\r\n]+)", re.IGNORECASE | re.MULTILINE)  # not ``worktreePruneExpire``
+_GC = re.compile(r"^\s*\[gc\](.*?)(?=^\s*\[|\Z)", re.IGNORECASE | re.MULTILINE | re.DOTALL)  # a section of the configuration
+_TERM = re.compile(r"^\s*pruneexpire\s*=([^#;\r\n]+)", re.IGNORECASE | re.MULTILINE)  # not ``worktreePruneExpire``
 _ABANDONED_SEC = 3600.0  # nobody writes it any more (a physical bound, as for the product's other leftovers)
 _ROW_SEC = 600.0  # hours of work: its row waits this long while others write the store
 _INDEX_ROW = 40  # bytes an object takes in a pack's index, reverse index and list of ages
@@ -100,14 +101,14 @@ def _pressing() -> Dict[str, Any]:
     return seen if seen and (seen["marked"] or seen["expires"] or seen["abandoned"] or _crowded(seen)) else {}
 
 
-def term(repo: Any) -> str:
-    """How long Git keeps an object no name holds, as the own configuration of REPO (its folder or its ``.git``) says;
-    "" where it does not."""
-    for config in (pathlib.Path(repo) / ".git" / "config", pathlib.Path(repo) / "config"):
-        with contextlib.suppress(OSError):  # none, or one Git cannot read either: it says so when the term is written
-            found = _TERM.findall(config.read_text(encoding="utf-8", errors="replace"))
-            return found[-1].strip(' \t"').lower() if found else ""
-    return ""
+def term(git_dir: Any) -> str:
+    """How long Git keeps an object no name holds, as this repository's own configuration says; "" where it does not."""
+    try:
+        text = (pathlib.Path(git_dir) / "config").read_text(encoding="utf-8", errors="replace")
+    except OSError:  # Git looks once more before the term is written, and says why when it cannot
+        return ""
+    found = [value for section in _GC.findall(text) for value in _TERM.findall(section)]
+    return found[-1].strip(' \t"').lower() if found else ""
 
 
 def _crowded(seen: Dict[str, Any]) -> bool:
@@ -138,7 +139,7 @@ def _seen(repo: pathlib.Path) -> Dict[str, Any]:
         loose = 0
     return {"packs": len(packs), "which": hashlib.sha256("".join(packs).encode("utf-8")).hexdigest()[:16], "loose": loose,
             "marked": any(name.startswith("pack-") and name.endswith(".promisor") for name in names),
-            "expires": not term(repo),
+            "expires": not term(repo / ".git"),
             "abandoned": sorted(name for name in names if name.startswith("tmp_") and untouched(name))}
 
 
@@ -155,14 +156,14 @@ def due(root: pathlib.Path, row: Dict[str, Any], facts: Dict[str, Any], child: b
 
 
 def _owed(seen: Dict[str, Any], row: Dict[str, Any]) -> bool:
-    """A mark, Git's clock, or more than Git's thresholds since what the last pass left. After a pass that failed on them
-    the first two wait for other packs (a store that gains none is not growing, and neither the walk nor the repack is
-    free), never for a time; a collection that had no room waits for the room."""
+    """A mark, Git's clock, or more than Git's thresholds since what the last pass left. A mark after a failed pass, and a
+    clock the last pass could not stop, wait for other packs (a store that gains none is not growing, and neither the
+    walk nor the repack is free), never for a time; a collection that had no room waits for the room."""
     left = row.get("left") or {}
     if left.get("needs") and shutil.disk_usage(_managed()[0]).free > left["needs"]:
         return True
-    waits = row.get("state") == "failed" and seen["which"] == left.get("which")
-    if seen["marked"] and not waits or seen["expires"] and not (waits and left.get("expires")):
+    others = seen["which"] != left.get("which")
+    if seen["marked"] and (others or row.get("state") != "failed") or seen["expires"] and (others or not left.get("expires")):
         return True
 
     def came(what: str) -> int:  # fewer than the pass left: someone collected since, so all of them are new
@@ -211,7 +212,7 @@ def run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[str, Any]:
 
 def _stop_clock(repo: pathlib.Path) -> str:
     """Write the term where the repository's own configuration names none; "" once none runs, else why one still does."""
-    if not _seen(repo)["expires"]:
+    if not _seen(repo)["expires"] or not _git(repo, "config", "--local", "--get", "gc.pruneExpire")[0]:
         return ""
     code, _, said = _git(repo, "config", "--local", "gc.pruneExpire", "never")
     return f"old history can still go by Git's clock: {said}" if code else ""
