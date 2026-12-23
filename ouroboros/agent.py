@@ -1475,7 +1475,7 @@ class OuroborosAgent:
         try:
             self._event_queue.put({
                 "type": "task_heartbeat", "task_id": task_id,
-                "phase": phase, "ts": utc_now_iso(),
+                "phase": phase, "ts": time.time(),  # the start's own clock: ISO of the same tick can precede it
                 **self._subagent_progress_meta(phase),
             })
         except Exception:
