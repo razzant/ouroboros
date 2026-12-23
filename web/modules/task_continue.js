@@ -125,8 +125,7 @@ export function continueControl(taskId) {
     return button;
 }
 
-/** Say the offer `view` on a Continue control and wire its press. Wherever a task's Continue is pressed it has one
- *  request in flight; a confirmed press calls `accepted(successorId)`, then says it on the page (`ouro:task-continued`). */
+/** Say the offer `view` on a Continue control and wire its press: one request per task, wherever it is pressed. */
 export function paintContinue(button, view, accepted) {
     const id = button.dataset.continueTask;
     button.textContent = view.kind === 'retry' ? tr('task.continue.retry', 'Retry Continue') : tr('task.continue.label', 'Continue');
@@ -140,11 +139,9 @@ export function paintContinue(button, view, accepted) {
         button.disabled = true;
         const successor = await continueTaskAction(id, { actionNonce: view.actionNonce || '' });
         if (!successor) { button.disabled = false; return; }
-        const place = button.parentNode;  // the control may leave its row once the work went on
-        accepted(successor);
-        // The chat reads the predecessor's record now, so its successor joins the card and the row (work_portal.js).
-        (button.isConnected ? button : place)?.dispatchEvent?.(new CustomEvent('ouro:task-continued', { bubbles: true,
-            detail: { taskId: id, successorId: successor } }));
+        accepted?.(successor);
+        // The chat reads the predecessor's record now, so the successor joins its card and its row (work_portal.js).
+        button.dispatchEvent?.(new CustomEvent('ouro:task-continued', { bubbles: true, detail: { taskId: id, successorId: successor } }));
     };
 }
 

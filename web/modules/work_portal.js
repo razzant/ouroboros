@@ -167,8 +167,7 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
     // `predecessor|root` pairs whose record already said whether that root is its Continue.
     const asked = new Set();
     // Main's System rows of ended Project works: what each offers, and its continuation's present state.
-    const endings = isMain ? createEndingRows({ feed, onDomWrite }) : null;
-    const isEnding = (msg) => isMain && msg.system_type === 'project_completion_summary';
+    const endings = isMain ? createEndingRows(onDomWrite) : null;
 
     // Keep the last positively matched address, not activity, across missing bindings. A queue row with no Project
     // can still have the work's original pre-move address. The registry and known Project both outrank that row.
@@ -544,6 +543,7 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
     // The owner's own press on a card here (task_continue.js) names its successor at once: read the record now, so
     // the successor joins the same card when its first frame lands, not at the next census.
     feed?.addEventListener?.('ouro:task-continued', (event) => {
+        endings?.continued(event?.detail?.taskId, event?.detail?.successorId);
         const record = records.get(key(event?.detail?.taskId));
         if (record?.root?.isConnected) ask(record, [key(event.detail.successorId)], true);
     });
@@ -573,7 +573,7 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
         return anchor || seen?.continues?.has(before) || holdsReadingEpisode(before) ? { before, next, anchor } : null;
     }
     function keepsContinue(event, seen) {
-        const edge = continueEdge(event, seen) || (endings?.shows(event.predecessor_task_id) && { next: key(event.task_id) });
+        const edge = continueEdge(event, seen);
         if (!edge) return false;
         (seen.continues ||= new Set()).add(edge.next);
         return true;
@@ -831,7 +831,7 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
             return bindRow(msg);
         }
         const added = append(msg, text, { ...opts, reply: msg });
-        if (isEnding(msg)) {
+        if (isMain && msg.system_type === 'project_completion_summary') {
             settle(msg);
             endings.note(msg, added);
         }
@@ -839,6 +839,6 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
     }
 
     return { activity, workOf, acceptsDetail, observeDetail, summary, bind, bindRow, continued, keepsContinue, follow, observedRoomAttempt, present, refresh, reflectRecoveredOutcome,
-        rememberHeldBinding: (msg, seen) => { if (bindsPortal(msg) || isEnding(msg)) (seen.continues ||= new Set()).add(key(msg.task_id)); },
+        rememberHeldBinding: (msg, seen) => { if (bindsPortal(msg)) (seen.continues ||= new Set()).add(key(msg.task_id)); },
         relabel, retire, row, settle, sync, syncConvert, turnIntoProject };
 }

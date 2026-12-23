@@ -14,103 +14,72 @@ import { outcomeTone, paintTaskPhase } from './task_phase_chip.js';
 import { workRowView } from './work_status.js';
 
 const key = (value) => String(value || '').trim();
+const span = (className, words = '') => Object.assign(document.createElement('span'), { className, textContent: words });
 
 /** One feed's ending rows. `onDomWrite` is its stable-viewport seam. */
-export function createEndingRows({ feed, onDomWrite = (write) => write() }) {
-    const rows = new Map();  // task → its System ending row here
-    const offers = new Map();  // task → the offer its newest row states
-    const successors = new Map();  // task → the work admitted to continue it
-    const endings = new Map();  // task → the phase its own ending row says
+export function createEndingRows(onDomWrite) {
+    const ended = new Map();  // task → how it ended here: its System `row`, its `phase`, its `offer`, the `next` work admitted
     let works = null;  // the census's works by their latest episode; null while nothing current is known
+    const ending = (id) => ended.get(id) || ended.set(id, {}).get(id);
 
-    // A continuation can itself have ended and gone on: the last one admitted is the present.
-    function latest(id) {
-        const seen = new Set([id]);
-        let next = successors.get(id);
-        while (next && !seen.has(next)) {
-            seen.add(next);
-            if (!successors.has(next)) return next;
-            next = successors.get(next);
-        }
-        return '';
-    }
-    function presentOf(id) {
-        const next = latest(id), work = works?.get(next);
+    // What the continuation does now: the census's word, else its own ending's in this feed. A continuation that ended
+    // and went on in its turn is followed to the last one admitted.
+    function present(next) {
+        for (const seen = new Set(); ended.get(next)?.next && !seen.has(next); next = ended.get(next).next) seen.add(next);
+        const work = works?.get(next), phase = ended.get(next)?.phase;
         if (work?.episode?.live && work.confirmed !== false) {
-            const view = workRowView(work);
-            return { phase: view.outcome || 'working', text: view.word, mark: view.mark, owner: view.owner, outcome: view.outcome,
-                tone: outcomeTone(view.outcome) || (view.owner ? 'owner' : view.tone === 'live' ? 'live' : 'neutral') };
+            const { word: text, mark, owner, outcome, tone } = workRowView(work);
+            return { phase: outcome || 'working', text, mark, owner, outcome,
+                tone: outcomeTone(outcome) || (owner ? 'owner' : tone === 'live' ? 'live' : 'neutral') };
         }
-        const phase = endings.get(next);
-        return phase ? { phase, text: taskPresentation(phase).headline, outcome: phase, tone: outcomeTone(phase) } : null;
+        return phase && { phase, text: taskPresentation(phase).headline, outcome: phase, tone: outcomeTone(phase) };
     }
 
-    function slot(row) {
-        const actions = row.querySelector('.system-message-actions');
-        const own = actions?.querySelector('.project-ending-next');
-        if (own || !actions) return own || null;
-        const node = document.createElement('span');
-        node.className = 'project-ending-next';
-        return actions.appendChild(node);
-    }
     function paint(id) {
-        const row = rows.get(id);
-        if (!row?.isConnected) return rows.delete(id) && false;
-        const went = successors.has(id), view = went ? { kind: 'successor' } : continueOfferView({ continuation_offer: offers.get(id) });
-        const shown = ['offer', 'retry', 'successor'].includes(view.kind);
-        const next = shown ? slot(row) : row.querySelector('.project-ending-next');
-        if (!next) return false;
-        if (!shown) return void next.remove() || true;
-        let word = next.querySelector('.project-ending-continued');
-        if (!went) {
-            const button = next.querySelector('[data-continue-task]') || continueControl(id);
-            paintContinue(button, view, (successorId) => continued(id, successorId));
-            if (button.parentNode !== next) next.replaceChildren(button);
-            return true;
+        const { row, offer, next } = ended.get(id), actions = row?.querySelector('.system-message-actions');
+        if (!actions) return;
+        const view = continueOfferView({ continuation_offer: offer });
+        let end = actions.querySelector('.project-ending-next');
+        if (!next && view.kind !== 'offer' && view.kind !== 'retry') { end?.remove(); return; }
+        end ||= actions.appendChild(span('project-ending-next'));
+        if (!next) {
+            paintContinue(end.firstElementChild || end.appendChild(continueControl(id)), view);
+            return;
         }
-        if (!word) {
-            word = document.createElement('span');
-            word.className = 'project-ending-continued';
-            next.replaceChildren(word);
+        if (!end.querySelector('.project-ending-continued')) {
+            end.replaceChildren(span('project-ending-continued', tr('task.continue.continued', 'Continued')));
         }
-        const said = tr('task.continue.continued', 'Continued');
-        if (word.textContent !== said) word.textContent = said;
-        const present = presentOf(id), chip = next.querySelector('.chat-live-phase');
-        if (present) paintTaskPhase(chip || next.appendChild(document.createElement('span')), present);
+        const now = present(next), chip = end.querySelector('.chat-live-phase');
+        if (now) paintTaskPhase(chip || end.appendChild(span('')), now);
         else chip?.remove();
-        return true;
     }
-    const repaint = (ids) => ids.length > 0 && onDomWrite(() => ids.map(paint).some(Boolean));
-
-    /** The host's word that `next` continues `before` (a press here, the socket, a row's own offer). */
-    function continued(before, next) {
-        const id = key(before), successor = key(next);
-        if (!id || !successor || id === successor || successors.get(id) === successor) return;
-        successors.set(id, successor);
-        repaint([...rows.keys()].filter((task) => task === id || successors.has(task)));
-    }
-    feed?.addEventListener?.('ouro:task-continued', (event) => continued(event?.detail?.taskId, event?.detail?.successorId));
-
-    /** One completion row of this feed, live or replayed: how that work ended, and what its attempt offers now. */
-    function note(msg, drawn) {
-        const id = key(msg?.task_id);
-        if (!id) return;
-        const phase = key(msg.completion_notice?.phase), offer = msg.continuation_offer;
-        if (phase) endings.set(id, phase);
-        if (offer) offers.set(id, offer);
-        const row = drawn?.classList ? drawn : rows.get(id)?.isConnected ? rows.get(id) : msg.delivery_id
-            && [...feed.querySelectorAll('.chat-bubble.system')].find((node) => node.dataset.deliveryId === msg.delivery_id);
-        if (row?.classList?.contains('system')) rows.set(id, row);
-        const admitted = continueOfferView({ continuation_offer: offer });
-        if (admitted.kind === 'successor') successors.set(id, admitted.successorId);
-        repaint([...rows.keys()].filter((task) => task === id || successors.has(task)));
+    // The row of `id` and every row that says what a continuation does now.
+    function repaint(id = '') {
+        const ids = [...ended.keys()].filter((task) => ended.get(task).row && (task === id || ended.get(task).next));
+        if (ids.length) onDomWrite(() => ids.forEach(paint));
     }
 
-    /** The census now (`episodes`, null while it says nothing current): the present state beside `Continued`. */
-    function census(episodes) {
-        works = episodes;
-        repaint([...rows.keys()].filter((task) => successors.has(task)));
-    }
-
-    return { census, continued, note, shows: (id) => rows.get(key(id))?.isConnected === true };
+    return {
+        /** The host's word that `next` continues `before` (a press here, or the socket). */
+        continued(before, next) {
+            const id = key(before);
+            if (!id || !key(next)) return;
+            ending(id).next = key(next);
+            repaint(id);
+        },
+        /** One completion row of this feed, live or replayed; `drawn`: the bubble it made, if it made one. */
+        note(msg, drawn) {
+            const id = key(msg.task_id), view = continueOfferView(msg), end = ending(id);
+            end.phase = msg.completion_notice?.phase || end.phase;
+            end.offer = msg.continuation_offer || end.offer;
+            if (view.kind === 'successor') end.next = view.successorId;
+            if (drawn?.classList?.contains('system')) end.row = drawn;
+            repaint(id);
+        },
+        /** The census now (`episodes`; null while it says nothing current). */
+        census(episodes) {
+            works = episodes;
+            repaint();
+        },
+    };
 }

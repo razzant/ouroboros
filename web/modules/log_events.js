@@ -172,12 +172,12 @@ const childEvent = evt => String(evt.subagent_event || '').toLowerCase();
 // A `failed` frame ends by its own word, which a missing or contrary status never overrides.
 const statedEnding = evt => childEvent(evt) === 'failed' && !['completed', 'failed'].includes(evt.status) ? { ...evt, status: 'failed' } : evt;
 
-// A helper's ending by the fold every card reads, '' for a frame that ends nothing; its own word stands where its facts say less.
+// A helper's ending by the fold every card reads, '' for a frame that ends nothing.
 function childOutcome(evt) {
     const event = childEvent(evt);
     if (!['completed', 'completed_warn', 'failed'].includes(event)) return event === 'cancelled' ? event : '';
     const outcome = taskOutcome(statedEnding(evt));
-    return outcome !== 'done' ? outcome : { completed_warn: 'warn', failed: 'error' }[event] || outcome;
+    return outcome === 'done' && event === 'completed_warn' ? 'warn' : outcome;
 }
 
 export function childLineCause(frame) {

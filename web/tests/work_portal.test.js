@@ -3347,15 +3347,17 @@ test('a Continue from another tab turns the row live; a reload says the same fro
     }
 });
 
-test('a Continue heard while the window is hidden reaches the ending row on return, without a card', async () => {
-    const f = fixture({ held: true });
+test('a mounted ending row takes what a later history read says of it: the return of a hidden window reads one', async () => {
+    const saved = (offer) => ({ ...cutRow('w-1', offer), history_id: 'chat:1', history_position: { source: 'chat', offset: 1 } });
+    const history = [saved()];
+    const f = fixture({ history });
     try {
-        f.frame(cutRow());
+        await f.instance.refreshHistory({ revision: 1 });
+        const row = rowFor(f);
         assert.deepEqual(rowEnd(f), ['Continue']);
-        f.visible(false);
-        f.emit('log', admitted());
-        f.visible(true);
-        await settle();
+        history[0] = saved(goesOn);
+        await f.instance.refreshHistory({ revision: 2 });
+        assert.ok(rowFor(f) === row, 'the same mounted row');
         assert.deepEqual(rowEnd(f), ['Continued']);
     } finally { f.close(); }
 });
