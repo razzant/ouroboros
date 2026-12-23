@@ -48,7 +48,7 @@ def test_real_selected_run_records_inventory_and_cannot_qualify_managed_update(c
     assert not admission.preflight_test_workload_unchanged(proof, ctx.repo_dir, timeout=None, pytest_args=None)
     assert full_proof_error(ctx, ctx.repo_dir)
     monkeypatch.setattr(git, "_authorized_managed_update_resolver", lambda c: True)
-    assert git._managed_candidate_needs_proof(ctx)
+    assert git._managed_candidate_needs_proof(ctx)  # it was not measured from the official version
     row = ctx._preflight_test_disclosure
     assert row["tier"] == "selected" and row["candidate"] == proof.tree
     assert row["base"] == proof.head and row["policy"] == proof.selection.policy

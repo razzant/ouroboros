@@ -1131,20 +1131,22 @@ def _pass_block(spec, result, elapsed, remaining, timeout, inventory_error, in_f
     return None, None
 
 
-def _starting_commits(repo: pathlib.Path, phase: str, base: Optional[str], ctx) -> list:
-    """The commits the tested change started from, where its red tests are asked again: where a candidate left the
-    serving line (``base`` once it is committed; what an earlier commit of its own broke is its change), else its own
-    parent. An official update being resolved has two, the person's HEAD and the official version: a test red in either
-    on this computer is not the resolution's. Whatever else a merge brings in is its change. What Git cannot name is
-    left out, and a red with no starting commit stays unsettled."""
+def _starting_commits(repo: pathlib.Path, phase: str, base: Optional[str], ctx) -> tuple:
+    """``(starts, official)``. STARTS: the commits the tested change started from, where its red tests are asked again:
+    where a candidate left the serving line (``base`` once it is committed; what an earlier commit of its own broke is
+    its change), else its own parent. An official update being resolved has two, the person's HEAD and the official
+    version: a test red in either on this computer is not the resolution's. Whatever else a merge brings in is its
+    change. What Git cannot name is left out, and a red with no starting commit stays unsettled. OFFICIAL: that second
+    commit, from which the resolution's own tests are chosen; "" when Git cannot name it, None for any other run."""
     from ouroboros import body_candidate
     from ouroboros.tools.registry_guards import _authorized_managed_update_resolver
 
     names = ["HEAD", "MERGE_HEAD"] if phase == PRE_COMMIT_PHASE else ["HEAD^1", "HEAD^2"]
-    if ctx is None or not _authorized_managed_update_resolver(ctx):
+    if ordinary := ctx is None or not _authorized_managed_update_resolver(ctx):
         names = [base or (body_candidate.adoption_base(ctx) if ctx is not None and body_candidate.is_bound(ctx) else names[0])]
-    found = (_run_git(repo, ["rev-parse", "--verify", "--quiet", f"{name}^{{commit}}"]) for name in names if name)
-    return list(dict.fromkeys(proc.stdout.strip() for proc in found if proc.returncode == 0))
+    found = [_run_git(repo, ["rev-parse", "--verify", "--quiet", f"{name}^{{commit}}"]) for name in names if name]
+    starts = [proc.stdout.strip() if proc.returncode == 0 else "" for proc in found]
+    return list(dict.fromkeys(filter(None, starts))), None if ordinary else starts[1]
 
 
 def _accept_reused(ctx, evidence, phase, receipt, proof, inventory) -> None:
@@ -1186,7 +1188,8 @@ def _run_hermetic_pytest(
     """Run Node and both pytest lanes in one disposable candidate checkout.
 
     A full run is the default; reviewed ordinary commits request ``selected`` against
-    ``base`` (default HEAD before commit, HEAD~1 after) plus authored widening. Green
+    ``base`` (default HEAD before commit, HEAD~1 after) plus authored widening, an official
+    update's resolution against the version it merges, whatever ``base`` says. Green
     runs mint receipts: full ones as full, selected ones only of an exact commit.
     Skip/no suite returns None without proof; failures return bounded diagnostics.
     Node and the passes share one total budget (``_resolve_preflight_timeout``; the
@@ -1262,7 +1265,10 @@ def _run_hermetic_pytest(
         baseline = base or ("HEAD" if phase == PRE_COMMIT_PHASE else "HEAD~1")
         request = {"base": baseline, "extra_tests": extra_tests, "full_tests": full_tests, "test_reason": test_reason}
         from ouroboros.commit_admission import PreflightTestProof, preflight_proof_disclosure
-        starts = _starting_commits(repo, phase, base, ctx)
+        starts, official = _starting_commits(repo, phase, base, ctx)
+        if official is not None:  # what this installation has apart from the version it merges (``select_tests``)
+            request.update({"base": official, "official": True} if official else
+                           {"full_tests": True, "test_reason": "Git could not name the official version being merged"})
         proof = previous_proof if isinstance(previous_proof, PreflightTestProof) and whose.still_holds(
             preflight_proof_disclosure(ctx, previous_proof, previous=True).get("not_this_change"), starts) else None
         packages = preflight_packages.RunPackages(functools.partial(_ready_interpreter, max_output=max_output),

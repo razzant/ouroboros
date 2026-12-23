@@ -46,6 +46,9 @@ staged_body = _staged_body
 
 @pytest.fixture
 def physical_passes(monkeypatch):
+    from ouroboros import test_selection
+
+    monkeypatch.setattr(test_selection, "FLOOR_TESTS", {"tests/test_candidate.py": "the candidate's own suite"})
     execute, calls = pr._execute_pytest_pass, []
 
     def counted(*args):
@@ -92,9 +95,11 @@ def test_a_managed_receipt_serves_a_fresh_resolver_ctx_but_a_red_new_head_still_
     assert not git._managed_candidate_needs_proof(restarted)
     # The transaction's tests_evidence stays a forensic copy written from the proof.
     assert update_merge.read_update_tx()["tests_evidence"]["tree"] == restarted._preflight_test_proof.tree
-    # The reviewers' exhibit names the full staged tree S the suite ran on (the panel's
+    # The reviewers' exhibit names the full staged tree S the tests ran on (the panel's
     # diff is M0->S, the tests are not), reused from the receipt, with its origin.
     exhibit = receipts.execution_exhibit(restarted)
+    assert (exhibit["tier"], exhibit["base"]) == ("selected", tx["target_sha"])
+    assert "what this installation has apart from the official version" in receipts.execution_section(exhibit)
     assert exhibit["tested"]["index_tree"] == tx_git(repo, "write-tree").stdout.strip()
     assert (exhibit["evidence"], exhibit["receipt_origin"]["task_id"]) == ("receipt", "resolver")
 

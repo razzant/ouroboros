@@ -563,12 +563,68 @@ def test_a_bound_candidates_post_commit_and_forced_runs_stay_selected_with_its_q
     monkeypatch.setattr(body_candidate, "qualification_request", lambda c, r: dict(scoped))
     monkeypatch.setattr(body_candidate, "is_bound", lambda c: False)
     assert selection.commit_test_options(ctx, post_commit=True) == {"selected": True, **request}
-    assert selection.commit_test_options(ctx, force=True, post_commit=True) == {}  # serving evolution, managed
+    assert selection.commit_test_options(ctx, force=True, post_commit=True) == {}  # serving evolution
     monkeypatch.setattr(body_candidate, "is_bound", lambda c: True)
     assert selection.commit_test_options(ctx) == {"selected": True, **request}  # pre-commit: review admission
     assert selection.commit_test_options(ctx, post_commit=True) == {"selected": True, **scoped}
     assert selection.commit_test_options(ctx, force=True, post_commit=True) == {"selected": True, **scoped}
     assert selection.commit_test_options(SimpleNamespace(), force=True, post_commit=True) == {}  # never requested
+
+
+def test_an_official_updates_resolution_stays_selected_whoever_forces_its_tests(monkeypatch):
+    from types import SimpleNamespace
+    from ouroboros.tools import registry_guards
+
+    request = {"extra_tests": ("tests/test_indirect.py",), "full_tests": False, "test_reason": "runtime lookup"}
+    for resolving, forced in ((True, {"selected": True, **request}), (False, {})):
+        monkeypatch.setattr(registry_guards, "_authorized_managed_update_resolver", lambda ctx, answer=resolving: answer)
+        for post_commit in (False, True):
+            ctx = SimpleNamespace(_commit_test_request=dict(request))
+            assert selection.commit_test_options(ctx, force=True, post_commit=post_commit) == forced
+            assert selection.commit_test_options(SimpleNamespace(), force=True, post_commit=post_commit) == (
+                {"selected": True} if resolving else {})  # never requested: a run before any commit call
+
+
+def test_an_official_update_is_measured_from_the_version_it_merges_and_no_file_asks_for_the_whole_suite(repo):
+    """Owner's choice A, 23.12.2026: what this installation has apart from the official version, plus the floor. A file that
+    gives an ordinary change the whole suite is one more changed file there, and the record says so."""
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True).stdout.decode().strip()
+
+    for path in ("server.py", "official.py"):
+        write(repo, path, "value = 1\n")
+    write(repo, "tests/test_server.py", "import server\n")
+    write(repo, "tests/test_official.py", "import official\n")
+    git("init", "-q")
+    git("add", ".")
+    git("commit", "-qm", "the version both started from")
+    trunk = git("symbolic-ref", "--short", "HEAD")
+    git("checkout", "-qb", "official")
+    write(repo, "official.py", "value = 2\n")
+    git("commit", "-qam", "official")
+    official = git("rev-parse", "HEAD")
+    git("checkout", "-q", trunk)
+    for path in ("server.py", "ouroboros/leaf.py", "tests/conftest.py"):
+        write(repo, path, "value = 3\n")
+    git("add", ".")
+    git("commit", "-qm", "mine")
+    git("merge", "-q", "--no-commit", "official")
+
+    own = {"server.py", "ouroboros/leaf.py", "tests/conftest.py"}
+    chosen = selection.select_tests(repo, base=official, official=True)
+    assert (chosen.tier, set(chosen.changed)) == ("selected", own)
+    assert set(chosen.files) == {"tests/test_floor.py", "tests/test_server.py", "tests/test_direct.py", "tests/test_nested.py"}
+    spared = {path: reason for path, reason in chosen.reasons if reason.endswith("tested here as any other changed file")}
+    assert set(spared) == {"server.py", "tests/conftest.py"} and "cutover" in spared["server.py"]
+    assert chosen.record()["rule"] == selection.OFFICIAL_RULE + selection.SELECTION_RULE and chosen.record()["official"] is True
+    assert selection.refresh_selection(repo, chosen) == chosen
+    # The person's own line would run what the update brought instead, and an ordinary change of these files everything.
+    assert set(selection.select_tests(repo).changed) == {"official.py"}
+    ordinary = selection.select_tests(repo, base=official)
+    assert ordinary.tier == "full" and ordinary.record()["rule"] == selection.SELECTION_RULE and ordinary != chosen
+    # The resolver still widens to everything where it judges the impact broad.
+    asked = selection.select_tests(repo, base=official, official=True, full_tests=True, test_reason="both rewrote the loop")
+    assert asked.tier == "full" and ("*", "author requested full: both rewrote the loop") in asked.reasons
 
 
 def test_extra_tests_the_preflight_cannot_run_are_skipped_with_a_note_not_a_refusal(repo):

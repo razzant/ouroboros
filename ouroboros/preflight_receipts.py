@@ -19,7 +19,8 @@ tests and the commits they were asked on, for which alone it holds.
 
 A run of the full battery writes schema 1. A SELECTED run (owner choice A,
 21.10.2026: local adoption may rest on exact selected qualification) is durable
-only as an exact commit, the one subject adoption can name, as schema 2 with its
+only as an exact commit, the one subject adoption can name, or as an official update's
+resolution, which a restart may interrupt before its commit; as schema 2 with its
 selection scope (base, policy, changed paths, authored widening) in the identity:
 every full-only reader, of any version, accepts schema 1 alone and skips it.
 
@@ -317,8 +318,9 @@ class GateReceipt:
         if [spec.label for spec in passes] != ["parallel", "serial"] or probe_module not in passes[0].args:
             return cls(None, {}, "not the complete default recipe")
         selected = subject.tier != "full"
-        if selected and (subject.selection is None or not subject.tree == subject.index_tree == pr._run_git(
-                worktree, ["rev-parse", "--verify", f"{subject.head}^{{tree}}"]).stdout.strip()):
+        if selected and (subject.selection is None or not subject.selection.official and not (
+                subject.tree == subject.index_tree == pr._run_git(
+                    worktree, ["rev-parse", "--verify", f"{subject.head}^{{tree}}"]).stdout.strip())):
             return cls(None, {}, "a selected run is durable only as an exact commit")
         root = canonical_data_root(ctx)
         if root is None:

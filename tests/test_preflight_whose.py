@@ -238,7 +238,7 @@ def test_a_sound_change_on_a_red_computer_is_accepted_and_every_red_is_named(rep
     assert receipts.accepted_reds(again) == receipts.accepted_reds(ctx)
     # A proof whose reds were red on another commit is no proof here, so nothing of it is taken over, its packages neither.
     for starts, reused in ((record["starts"], True), (["another commit"], False)):
-        monkeypatch.setattr(pr, "_starting_commits", lambda *_args, starts=starts: starts)
+        monkeypatch.setattr(pr, "_starting_commits", lambda *_args, starts=starts: (starts, None))
         monkeypatch.setattr(pr.preflight_packages, "RunPackages", lambda *args: pytest.fail(f"taken over: {args[-2] is not None}"))
         with pytest.raises(pytest.fail.Exception, match=f"taken over: {reused}"):
             pr.run_hermetic_pytest(repo, ctx=ctx, phase=pr.PRE_COMMIT_PHASE)
@@ -332,9 +332,44 @@ def test_a_candidate_starts_at_the_serving_head_not_at_its_own_last_commit(repo,
     # Before its commit too: the seats must not hear "red before" of what the candidate itself broke.
     monkeypatch.setattr(body_candidate, "is_bound", lambda ctx: True)
     monkeypatch.setattr(body_candidate, "adoption_base", lambda ctx: serving)
-    assert pr._starting_commits(repo, pr.PRE_COMMIT_PHASE, None, ctx) == [serving]
+    assert pr._starting_commits(repo, pr.PRE_COMMIT_PHASE, None, ctx) == ([serving], None)
     monkeypatch.setattr(body_candidate, "adoption_base", lambda ctx: "")
-    assert pr._starting_commits(repo, pr.PRE_COMMIT_PHASE, None, ctx) == []  # unknown, never its own last commit
+    assert pr._starting_commits(repo, pr.PRE_COMMIT_PHASE, None, ctx) == ([], None)  # unknown, never its own last commit
+
+
+@pytest.mark.parametrize("phase", [pr.PRE_COMMIT_PHASE, "post_commit"])
+def test_an_official_updates_tests_are_chosen_from_the_version_it_merges(repo, gate, monkeypatch, phase):
+    """Before its commit and after it alike, whatever base the caller names; a version Git cannot name leaves everything."""
+    from ouroboros import test_selection
+    from ouroboros.tools import registry_guards
+
+    main = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    _git(repo, "checkout", "-qb", "official")
+    (repo / "theirs.md").write_text("theirs\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "official")
+    official = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", main)
+    (repo / "mine.md").write_text("mine\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "mine")
+    _git(repo, "merge", "-q", "--no-commit", "official")
+    if phase == "post_commit":
+        _git(repo, "commit", "-qm", "resolved")
+    monkeypatch.setattr(registry_guards, "_authorized_managed_update_resolver", lambda ctx: True)
+    asked = []
+
+    def scope(_tree, **request):
+        asked.append(request)
+        raise ValueError("enough was seen")
+
+    monkeypatch.setattr(test_selection, "select_tests", scope)
+    words = {"extra_tests": ("tests/test_sound.py",), "test_reason": "a reader no import shows"}
+    gate(phase=phase, selected=True, base="HEAD", **words)
+    assert asked.pop() == {"base": official, "official": True, "full_tests": False, **words}
+    _git(repo, "reset", "-q", "--hard", main if phase == pr.PRE_COMMIT_PHASE else "HEAD^1")  # no merge to name it from
+    gate(phase=phase, selected=True, **words)
+    assert asked[0]["full_tests"] is True and "could not name the official version" in asked[0]["test_reason"]
 
 
 def test_a_checkout_the_owner_keeps_is_never_set_to_a_starting_commit(tmp_path):

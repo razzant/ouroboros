@@ -725,7 +725,7 @@ def preflight_test_workload_unchanged(proof, repo, *, timeout, pytest_args, data
 
 
 def selected_workload_unchanged(proof, repo, *, timeout, selection, data_root=None, packages=None) -> bool:
-    """Selected proof reuse is separate from the full-only managed workload check."""
+    """Selected proof reuse is separate from the full workload check."""
     from ouroboros.test_selection import refresh_selection
 
     try:

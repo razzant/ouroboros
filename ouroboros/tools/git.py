@@ -364,8 +364,10 @@ def _tests_preflight_block_message(managed_needs_proof: bool, test_err: str) -> 
 
 def _managed_candidate_needs_proof(ctx: ToolContext) -> bool:
     """Managed single-run mandate (Q10): True when the authorized resolver's
-    CURRENT candidate workload carries no recorded green-suite proof (advisory ran
-    with skip_tests, or the tree changed since) — the compensating preflight
+    CURRENT candidate workload carries no recorded proof (advisory ran with
+    skip_tests, or the tree changed since), full or measured from the official
+    version (``test_selection.select_tests``); an ordinary selected run cannot
+    stand for one — the compensating preflight
     must then run PRE-commit, before paid review and before any commit exists,
     regardless of skip_tests (the only exemption the ordinary rule knows), so a
     red candidate is fixed in place instead of committed and rolled back.
@@ -384,7 +386,8 @@ def _managed_candidate_needs_proof(ctx: ToolContext) -> bool:
     try:
         from ouroboros.commit_admission import preflight_test_proof_matches
 
-        return not preflight_test_proof_matches(ctx, ctx.repo_dir)
+        selection = getattr(getattr(ctx, "_preflight_test_proof", None), "selection", None)
+        return not preflight_test_proof_matches(ctx, ctx.repo_dir, require_full=not getattr(selection, "official", False))
     except Exception:
         log.debug("managed proof check failed; running the preflight", exc_info=True)
         return True
@@ -480,7 +483,7 @@ def _preflight_and_tests_gate(
     before = (getattr(ctx, "_preflight_test_disclosure", None), getattr(ctx, "_preflight_test_evidence", None))
     if not message and (not skip_tests or _managed_needs_proof):
         ctx.emit_progress_fn(
-            "Managed candidate lacks a pre-commit test proof — running the mandatory hermetic suite before review..."
+            "Managed candidate lacks a pre-commit test proof — running its mandatory tests before review..."
             if _managed_needs_proof else "Running the tests preflight before the panel...")
         test_err = run_tests_preflight_with_proof(
             ctx, runner=lambda c, **kw: _run_review_preflight_tests(c, **kw))

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import preflight_runner as pr
+from ouroboros import preflight_runner as pr, test_selection
 from ouroboros.commit_admission import (
     capture_preflight_test_subject, preflight_test_proof_matches,
     run_tests_preflight_with_proof,
@@ -27,6 +27,7 @@ def proof_env(monkeypatch):
     monkeypatch.setenv("OURO_TEST_WORKER_BUDGET", "3")  # nested slots: the workers case compares two real workers with three
     monkeypatch.delenv("OUROBOROS_PREFLIGHT_TIMEOUT_SEC", raising=False)
     monkeypatch.delenv("OUROBOROS_PREFLIGHT_SERIAL", raising=False)
+    monkeypatch.setattr(test_selection, "FLOOR_TESTS", {"tests/test_candidate.py": "the candidate's own suite"})
 
 
 def _suite(repo):
