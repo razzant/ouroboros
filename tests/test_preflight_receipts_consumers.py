@@ -46,6 +46,9 @@ staged_body = _staged_body
 
 @pytest.fixture
 def physical_passes(monkeypatch):
+    from ouroboros import test_selection
+
+    monkeypatch.setattr(test_selection, "FLOOR_TESTS", {"tests/test_candidate.py": "the candidate's own suite"})
     execute, calls = pr._execute_pytest_pass, []
 
     def counted(*args):
@@ -92,9 +95,11 @@ def test_a_managed_receipt_serves_a_fresh_resolver_ctx_but_a_red_new_head_still_
     assert not git._managed_candidate_needs_proof(restarted)
     # The transaction's tests_evidence stays a forensic copy written from the proof.
     assert update_merge.read_update_tx()["tests_evidence"]["tree"] == restarted._preflight_test_proof.tree
-    # The reviewers' exhibit names the full staged tree S the suite ran on (the panel's
+    # The reviewers' exhibit names the full staged tree S the tests ran on (the panel's
     # diff is M0->S, the tests are not), reused from the receipt, with its origin.
     exhibit = receipts.execution_exhibit(restarted)
+    assert (exhibit["tier"], exhibit["base"]) == ("selected", tx["target_sha"])
+    assert "what this installation has apart from the official version" in receipts.execution_section(exhibit)
     assert exhibit["tested"]["index_tree"] == tx_git(repo, "write-tree").stdout.strip()
     assert (exhibit["evidence"], exhibit["receipt_origin"]["task_id"]) == ("receipt", "resolver")
 
@@ -136,6 +141,9 @@ def test_a_stable_managed_postcommit_run_serves_a_fresh_ctx(tmp_path, monkeypatc
                                 drive_root=ctx.drive_root, emit_progress_fn=ctx.emit_progress_fn)
     assert git._managed_post_commit_tests_gate(restarted, "managed candidate", 0, True, [""], tx) is None
     assert len(physical_passes) == 2 and restarted._preflight_test_disclosure["receipt"]["status"] == "reused"
+    # Its author hears how little of the suite that was, and that this small tree has no test that starts a server.
+    said = receipts.reds_note(restarted, managed_git(repo, "rev-parse", "HEAD").stdout.strip())
+    assert "1 of 1 test modules were chosen by what this installation has apart" in said and "NO proof that its server starts" in said
 
 
 # One process life of the authorized resolver: a fresh interpreter starts as a pool worker
@@ -163,6 +171,8 @@ from ouroboros import preflight_runner as pr
 from ouroboros.tools import git
 from ouroboros.tools.registry import ToolContext
 from supervisor import update_merge
+from ouroboros import test_selection
+test_selection.FLOOR_TESTS = {"tests/test_candidate.py": "the candidate's own suite"}
 lanes = []
 execute = pr._execute_pytest_pass
 
@@ -279,7 +289,7 @@ def _recording(inner, evidence: list):
     return run_review_request
 
 
-def test_a_managed_wave_shows_every_seat_the_full_tested_tree_while_it_reviews_the_m0_delta(tmp_path, monkeypatch):
+def test_a_managed_wave_shows_every_seat_the_full_tested_tree_while_it_reviews_the_m0_delta(tmp_path, monkeypatch, physical_passes):
     """The gate's own review-only cycle over an authorized managed resolution, with only the
     paid seam replaced: the seats review the M0->S resolution delta, and every one of them is
     shown the execution of the FULL staged tree S that the hermetic suite ran on."""
