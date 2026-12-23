@@ -1371,12 +1371,12 @@ def answer_owner_fields(task_id: Any, *, task_receiver: bool = True) -> dict:
 _AFTER_THE_REPLY = frozenset({"post_task", "consolidation"})  # the post-task worker's usage categories
 
 
-def owner_awaits_current_call() -> bool:
-    """Whether this call prepares the reply of a direct turn the owner awaits (Main, a project room, a call): the
-    model queue lets it ahead of background calls that have not started (``model_concurrency``). The same turn's
-    work after its answer (synthesis, memory drafts, scratchpad consolidation) queues as background."""
+def owner_awaits_current_call(*, any_root: bool = False) -> bool:
+    """Whether this call prepares the reply of a direct turn the owner awaits (Main, a project room, a call): the model
+    queue lets it ahead of waiting background calls (``model_concurrency``), that turn's own work after its answer among
+    them. ``any_root``: work it promoted, continued or retried counts too, as for Telegram's typing; a helper never."""
     task = getattr(_CURRENT.get(), "task", None)
-    if not isinstance(task, dict) or not task.get("_is_direct_chat"):
+    if not isinstance(task, dict) or not (task.get("_is_direct_chat") or any_root and not task.get("parent_task_id")):
         return False
     from supervisor.active_activity import reply_expected
 

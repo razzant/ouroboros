@@ -576,15 +576,15 @@ def test_only_the_accepted_exact_reply_gives_its_turn_a_physical_address(tmp_pat
     assert telegram_root_address(tmp_path, "exact-turn") == {**address, "host_address": "root"}
     write_task_result(tmp_path, "web-turn", "running", chat_id=project["chat_id"])
     assert telegram_root_address(tmp_path, "web-turn") == {}
-    # The line that a turn's reply waits for its model goes where it was asked, whether or not a restart forgot the room's
-    # binding; the turn's other progress keeps to the room.
+    # The line that a turn's reply waits for its model goes where it was asked and nowhere else, whatever the room is bound
+    # to by then; the turn's other progress keeps to the room.
     asked = build_owner_message_ref(chat_id=42, client_message_id="tg:123:42:51", ts=plain["ts"], text=plain["text"])
     write_task_result(tmp_path, "plain-turn", "running", chat_id=42, origin_message_ref=asked)
 
     def carried(turn, **meta):
         return live_transport(tmp_path, meta, dict, turn, role="system", system_type="host_progress", is_progress=True)
 
-    assert carried("plain-turn", reply_wait="entered") == {**address, "host_address": "root"}
+    assert carried("plain-turn", reply_wait="entered") == {**address, "host_address": "reply"}
     assert carried("plain-turn") == carried("web-turn", reply_wait="entered") == {}
     # A row accepted before the bridge sent its bot proves one only by its bot-qualified id, in exact agreement.
     before = {"kind": "telegram", "conversation_id": "42", "sender_label": "Telegram (Owner)"}

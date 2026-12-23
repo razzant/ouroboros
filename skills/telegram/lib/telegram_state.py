@@ -709,10 +709,11 @@ def _mirror_progress_enabled(settings: Dict[str, Any]) -> bool:
 def _reply_wait_here(event: Dict[str, Any]) -> bool:
     """The host's two lines about a reply asked for in Telegram whose model is out of reach (``reply_wait``): that it
     waits, and that the model answers again. The web shows the wait on a card; here typing has gone dark and nothing
-    else says why, so they come with progress hidden too. The host addresses them by the message that began the turn;
-    a chat last written to from the web has its card there."""
+    else says why, so they come with progress hidden too, under the address the host proved for the turn
+    (``chat_references.live_transport``). A reply asked for on the web has its card there."""
     transport = event.get("transport")
-    return bool(event.get("reply_wait")) and isinstance(transport, dict) and transport.get("kind") == "telegram"
+    return bool(event.get("reply_wait")) and isinstance(transport, dict) and transport.get("kind") == "telegram" \
+        and bool(transport.get("host_address"))
 
 
 def _child_row_held_for_root(api, event: Dict[str, Any]) -> bool:

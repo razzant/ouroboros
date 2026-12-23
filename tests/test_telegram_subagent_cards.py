@@ -144,23 +144,31 @@ def test_a_key_without_money_reaches_the_bot_with_progress_off(tmp_path, monkeyp
 def test_a_reply_that_waits_for_its_model_says_so_where_it_was_asked(tmp_path, monkeypatch):
     """Typing goes dark while the model is out of reach and progress is hidden here, so the host's two lines about it come
     through, on their way from the turn to the bot: that the reply waits, and that the model answers. The wait's other notes
-    stay on its card, and so does everything of a chat last written to from the web."""
+    stay on its card, and so does everything of a turn begun on the web. The chat's binding may be gone by then (a restart)."""
     import queue
 
     from ouroboros.agent import OuroborosAgent
+    from ouroboros.project_dialogue import build_owner_message_ref
+    from ouroboros.task_results import write_task_result
     from ouroboros.utils import append_jsonl
     from supervisor import events_chat_delivery as delivery, message_bus
+    from tests.test_chat_references import _bot_message
 
     plugin, api = _setup(tmp_path, monkeypatch, TELEGRAM_MIRROR_PROGRESS="off")
+    api.get_settings = lambda _keys: {"TELEGRAM_BOT_TOKEN": "123:token"}  # the bot that took the question
     handle = plugin._make_outbound(api)
     bridge = message_bus.LocalChatBridge({})
-    bridge._chat_transports[42] = {"kind": "telegram", "conversation_id": "42"}
     monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
     monkeypatch.setattr(message_bus, "get_bridge", lambda: bridge)
     monkeypatch.setattr(message_bus, "load_state", lambda: {"owner_id": 7})
     monkeypatch.setattr(message_bus, "publish_event", lambda _topic, event: asyncio.run(handle(dict(event))))
     host = types.SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, append_jsonl=append_jsonl,
                                  send_with_budget=message_bus.send_with_budget)
+    asked = _bot_message(bridge, tmp_path, "", mid=51, text="How is the shop page?")
+    write_task_result(tmp_path, "turn-42", "running", chat_id=42, origin_message_ref=build_owner_message_ref(
+        chat_id=42, client_message_id=asked["client_message_id"], ts=asked["ts"], text=asked["text"]))
+    write_task_result(tmp_path, "turn-1", "running", chat_id=1)
+    bridge._chat_transports.clear()
     events = queue.Queue()
     for chat in (42, 1):
         turn = types.SimpleNamespace(_last_progress_ts=None, _event_queue=events, _current_chat_id=chat, _current_task_id=f"turn-{chat}",
