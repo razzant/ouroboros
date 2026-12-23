@@ -796,7 +796,7 @@ def _run_review_preflight_tests(ctx: "Any", timeout: Optional[int] = None, *, fo
     """Run pytest before expensive review steps unless disabled or unavailable.
 
     The budget is owned by ``run_hermetic_pytest``: none, unless the owner set
-    ``OUROBOROS_PREFLIGHT_TIMEOUT_SEC`` for a selected run, so callers do not re-pin
+    ``OUROBOROS_PREFLIGHT_TIMEOUT_SEC`` for an ordinary selected run, so callers do not re-pin
     a stale literal; an explicit ``timeout`` still bounds any tier (tests use it)."""
     if not force and os.environ.get("OUROBOROS_PRE_PUSH_TESTS", "1") != "1":
         return None

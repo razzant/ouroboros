@@ -48,7 +48,7 @@ def test_real_selected_run_records_inventory_and_cannot_qualify_managed_update(c
     assert not admission.preflight_test_workload_unchanged(proof, ctx.repo_dir, timeout=None, pytest_args=None)
     assert full_proof_error(ctx, ctx.repo_dir)
     monkeypatch.setattr(git, "_authorized_managed_update_resolver", lambda c: True)
-    assert git._managed_candidate_needs_proof(ctx)
+    assert git._managed_candidate_needs_proof(ctx)  # it was not measured from the official version
     row = ctx._preflight_test_disclosure
     assert row["tier"] == "selected" and row["candidate"] == proof.tree
     assert row["base"] == proof.head and row["policy"] == proof.selection.policy
@@ -482,6 +482,8 @@ def test_a_selected_scope_qualifies_only_its_exact_base_policy_paths_and_declare
     assert _scope_gap(repo, sha, scope, local) == ""
     assert "not the serving HEAD" in _scope_gap(repo, sha, {**scope, "base": "older"}, local)
     assert "another selection policy" in _scope_gap(repo, sha, {**scope, "policy": "other"}, local)
+    update = selection.select_tests(repo, base="HEAD", official=True)  # the same paths, chosen by an update's own rule
+    assert "another selection policy" in _scope_gap(repo, sha, {**scope, "policy": update.scope()["policy"]}, local)
     assert "did not cover c.py" in _scope_gap(repo, sha, scope, {**local, "paths": ["a.py", "c.py"]})
     assert "declared broad impact" in _scope_gap(repo, sha, scope, {**local, "widening": {"full_tests": True}})
     assert "declared indirect consumers tests/test_kept.py" in _scope_gap(repo, sha, {**scope, "extra_tests": []}, local)

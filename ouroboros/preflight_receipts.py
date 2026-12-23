@@ -19,7 +19,8 @@ tests and the commits they were asked on, for which alone it holds.
 
 A run of the full battery writes schema 1. A SELECTED run (owner choice A,
 21.10.2026: local adoption may rest on exact selected qualification) is durable
-only as an exact commit, the one subject adoption can name, as schema 2 with its
+only as an exact commit, the one subject adoption can name, or as an official update's
+resolution, which a restart may interrupt before its commit; as schema 2 with its
 selection scope (base, policy, changed paths, authored widening) in the identity:
 every full-only reader, of any version, accepts schema 1 alone and skips it.
 
@@ -317,8 +318,9 @@ class GateReceipt:
         if [spec.label for spec in passes] != ["parallel", "serial"] or probe_module not in passes[0].args:
             return cls(None, {}, "not the complete default recipe")
         selected = subject.tier != "full"
-        if selected and (subject.selection is None or not subject.tree == subject.index_tree == pr._run_git(
-                worktree, ["rev-parse", "--verify", f"{subject.head}^{{tree}}"]).stdout.strip()):
+        if selected and (subject.selection is None or not subject.selection.official and not (
+                subject.tree == subject.index_tree == pr._run_git(
+                    worktree, ["rev-parse", "--verify", f"{subject.head}^{{tree}}"]).stdout.strip())):
             return cls(None, {}, "a selected run is durable only as an exact commit")
         root = canonical_data_root(ctx)
         if root is None:
@@ -484,13 +486,23 @@ def accepted_reds(ctx: Any) -> dict:
 
 
 def reds_note(ctx: Any, commit: str) -> str:
-    """What the author is told beside ``commit`` when the run that accepted it was not all green; ``""`` when it was, or
-    when the proof the task still holds is of another commit (``skip_tests``)."""
+    """What the author is told beside ``commit`` when the run that accepted it was not all green, and how much of the suite
+    an official update's resolution ran; ``""`` when neither, or when the proof the task still holds is of another commit
+    (``skip_tests``)."""
     from ouroboros.preflight_whose import summary
+    from ouroboros.test_selection import BOOT_WITNESS, NOT_CHOSEN
 
-    head = getattr(getattr(ctx, "_preflight_test_proof", None), "head", None)
-    said = summary(accepted_reds(ctx)) if commit and head == commit else ""
-    return f"\n\nTests: no red test is this change's ({said})." if said else ""
+    proof = getattr(ctx, "_preflight_test_proof", None)
+    if not commit or getattr(proof, "head", None) != commit:
+        return ""
+    said, selection = summary(accepted_reds(ctx)), getattr(proof, "selection", None)
+    lines = [f"no red test is known to be this change's ({said})."] if said else []
+    if getattr(selection, "official", False) and selection.tier != "full":
+        lines.append(f"{len(selection.files):,} of {selection.available:,} test modules were chosen by what this installation "
+                     f"has apart from the official version; {NOT_CHOSEN}.")
+    if getattr(selection, "unstarted", False):
+        lines.append(f"NO proof that its server starts: this tree lacks {BOOT_WITNESS}.")
+    return "\n\nTests: " + " ".join(lines) if lines else ""
 
 
 def _shown_reds(kept: dict) -> dict:
