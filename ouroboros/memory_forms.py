@@ -444,7 +444,9 @@ def list_elements(snapshot):
                 # replies it replaces, as below); every other reply of mine takes the plain reply forms.
                 covered |= {r["address"] for r in taken} if len(short) < len(whole) else set()
     mine = sorted((r for r in lane1 if r["kind"] == "ouroboros" and r["address"] not in covered), key=lambda r: r["pos"])
-    story = sorted(snapshot.story, key=lambda r: tuple(r.get("floor_order", (0, 0))))
+    # The longest untouched first, in my story and on a storyless view's room page alike; a record without a place before them.
+    story, room_records = (sorted(records, key=lambda r: tuple(r.get("floor_order", ()))) for records in (
+        snapshot.story, [*room.get("legacy", ()), *room.get("under_parts", ())]))
     whole_records = {}
 
     def whole_record(entry):
@@ -468,7 +470,7 @@ def list_elements(snapshot):
         "F3": [(rid, "\n".join(map(legacy.retold_record, group)), legacy.room_pointer(group))
                for rid, group in legacy.pointer_rooms(snapshot.story).items()],
         "F4": [(r["id"], mv._retold(r, r.get("standing", False)), mv._retold(r, True))
-               for r in [*room.get("legacy", ()), *room.get("under_parts", ())] if not mv.tellings.keeps_lead(r) or lead_form(r)],
+               for r in room_records if not mv.tellings.keeps_lead(r) or lead_form(r)],
         "F7p": [(prefix + r["address"], mv._row_opening(r, "words") if prefix else r["line"], render(r, "words"))
                  for prefix, render in (("", mv._row_opening), ("bare:", mv._row_pointer)) for r in lane1
                  if r["kind"] != "ouroboros" and not r.get("owner_side", r["kind"] == "human")],

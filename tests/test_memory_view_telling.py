@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from ouroboros import memory_view as mv, memory_view_telling as tellings
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.tools.chronicle import _chronicle_write
@@ -487,6 +489,32 @@ def test_a_storyless_view_addresses_its_rooms_one_conversation_telling_and_keeps
     kept = next(item for item in snapshot.room["under_parts"] if item["id"] == wide)
     assert "Inside one conversation." not in short and mv._page_short(kept, lead=True) in short
     assert "Across two conversations." in short and "word 4" in short and WIDE_REST.strip() not in short
+
+
+@pytest.mark.parametrize("written", [(0, 1), (1, 0)], ids=["older-first", "newer-first"])
+def test_a_storyless_room_page_too_shortens_the_longest_untouched_first(tmp_path, written):
+    """A nanny that must shorten one of its room's two tellings shortens the one over the older rows, whichever I wrote
+    first, as my story does. The page shows them in the order they were written."""
+    from ouroboros import memory_floor as mf
+    from tests.test_memory_view_day0 import _role
+    from tests.test_memory_view_floor import frame, tokens
+
+    alpha, ids = _install(tmp_path)[0]["alpha"], {}
+    here = [say(tmp_path, 30 + 2 * n, f"main word {n}") for n in range(2)]
+    there = [say(tmp_path, 31 + 2 * n, f"alpha word {n}", room=alpha) for n in range(2)]
+    ctx = ctx_for(tmp_path, "order001")
+    read_rows(ctx, 1, here[0], here[1])
+    read_rows(ctx, alpha, there[0], there[1], "ra")
+    for n in written:
+        ids[n] = tell(ctx, text=f"Matter {n}. " + WIDE_REST * 60, over=[span(here[n], here[n]), span(there[n], there[n], alpha)])["node_id"]
+    for role, step in (("child", "F5l"), ("nanny", "F4")):
+        snapshot, _story, _room = story_of(tmp_path, {"id": "kid9", "type": "task", "chat_id": 1}, **_role(role))
+        page = snapshot.story if role == "child" else snapshot.room["under_parts"]
+        assert [item["id"] for item in page if item["id"] in ids.values()] == [ids[n] for n in written]
+        level = mf.fit_memory_view(snapshot, frame(tokens(snapshot) - 100))
+        text = mv.render_story(snapshot, level) + mv.render_room(snapshot, level)
+        assert dict(level.addressed)[step] == (ids[0],)
+        assert [f"Matter {n}. {WIDE_REST}".strip() in text for n in (0, 1)] == [False, True]
 
 
 def test_a_storyless_room_page_says_of_a_first_sentence_what_it_says_of_one_in_my_story(tmp_path):
