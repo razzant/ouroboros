@@ -45,7 +45,7 @@ from ouroboros.gateway.owner_settings import (
     settings_document_mutation,
     unsaved_error,
 )
-from ouroboros.ui_language import LANGUAGE_NOT_CHOSEN, SETTING_KEY, is_english, normalize_language_tag
+from ouroboros.ui_language import LANGUAGE_NOT_CHOSEN, SETTING_KEY, is_english, normalize_language_tag, words_tag
 
 log = logging.getLogger(__name__)
 
@@ -128,15 +128,14 @@ def _readable(entries: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def memory_payload(drive_root: pathlib.Path, tag: str) -> Dict[str, Any]:
-    """The GET body for ``tag``: entries only for a non-English language, counts always."""
+    """The GET body for ``tag``: its entries (under English the owner's pins alone), counts always."""
     english = is_english(tag)
     doc: Optional[Dict[str, Any]] = None
     error = ""
-    if not english:
-        try:
-            doc = memory.load_memory(drive_root, tag)
-        except memory.MemoryFormatError as exc:
-            error = str(exc)
+    try:
+        doc = memory.load_memory(drive_root, words_tag(tag) or "en")
+    except memory.MemoryFormatError as exc:
+        error = str(exc)
     generator = _generator_status()
     # What waits for any window: a Telegram panel's own words wait for its next press, uncounted.
     pending = 0 if english else memory.pending_count(drive_root, tag, ordinary=True)
@@ -340,7 +339,7 @@ async def api_ui_i18n_export_get(request: Request) -> JSONResponse:
     requested = request.query_params.get("language")
     tag = normalize_language_tag(requested) if requested is not None else memory.current_language()
     if not tag or is_english(tag):
-        return json_error("no translation memory exists for English", 404, code="no_memory")
+        return json_error("English has no translation pack to export", 404, code="no_memory")
     try:
         doc = memory.load_memory(drive_root, tag)
     except memory.MemoryFormatError as exc:

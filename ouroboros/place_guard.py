@@ -406,9 +406,10 @@ def authored_notes(records: Any, place: Any) -> list[dict[str, Any]]:
     return entries
 
 
-def destination_line(label: str, entries: list[Mapping[str, Any]]) -> str:
-    """One destination as the mind reads it beside an act or a refusal: its label, my human's notes for it and its
-    circle's words, labelled with who wrote them and who placed the place there (``authored_notes``)."""
+def destination_line(label: str, entries: list[Mapping[str, Any]], tag: str = "[DESTINATION]") -> str:
+    """One place as the mind reads it beside an act or a refusal: its label, my human's notes for it and its circle's
+    words, labelled with who wrote them and who placed the place there (``authored_notes``). ``tag``: a destination
+    of the call, or only a place it met."""
 
     def who(author: str) -> str:
         return "your human" if author in places.OWNER_VOICE else "you"
@@ -425,43 +426,7 @@ def destination_line(label: str, entries: list[Mapping[str, Any]]) -> str:
     circles = [f"; its circle {json.dumps(entry['circle'], ensure_ascii=False)}'s words, by {who(entry['author'])}, "
                f"placed there by {who(entry['placed_by'])}" + standing(entry)
                + f": {json.dumps(entry['text'], ensure_ascii=False)}" for entry in entries if "circle" in entry]
-    return f"[DESTINATION] {label}: your human's notes for this place: " + ("; ".join(notes) or "none") + "".join(circles)
-
-
-def with_destination_facts(ctx: Any, name: str, args: Mapping[str, Any], result: Any, *, ext_tool: Any = None) -> Any:
-    """A send into a place other than this turn's focus carries that place's label, my human's notes and its circle's
-    words beside its result, in every mode (my human's own work with Safety off included): the facts sit next to the
-    act, after it, never as guidance the act had before it ran. ``result``
-    is a ``ToolResult``; the note trails its text as a host annotation, the producer's text kept apart. A blocked
-    refusal before dispatch names its own destination. A host-refused further step can finish a dispatched call;
-    its destination line describes the target, not whether an earlier part was delivered. ``ext_tool`` is
-    the descriptor the call was dispatched with, so a publication that replaced it meanwhile never redescribes the
-    act. Every place the send changes counts, a group's write beside the words included; a group's read does not."""
-    try:
-        status = getattr(result, "status", "")
-        meta = getattr(result, "meta", None)
-        started_refusal = (status == "blocked" and isinstance(meta, Mapping)
-                           and meta.get("refused_step") is True and meta.get("physical_dispatch") is True)
-        if (not isinstance(args, Mapping) or (status == "blocked" and not started_refusal)
-                or effect_of(name, ext_tool=ext_tool, ctx=ctx, args=args).effect != EFFECT_MESSAGE):
-            return result
-        call = _call_destinations(ctx, name, args, ext_tool, False)
-        focus = (_metadata(ctx).get("focus") or {}).get("place_id")
-        others = dict.fromkeys(reach.place.place_id for reach in call.reaches.values()
-                               if reach.effects - {EFFECT_READ} and reach.place.place_id != focus)
-        records = places.place_records(_drive_root(ctx)) if others else None
-    except Exception:  # the call already ran: a missing note never turns its result into a failure
-        import logging
-        logging.getLogger(__name__).warning("destination facts for %s unavailable", name, exc_info=True)
-        return result
-    # Each destination's notes and circle words from one read of the store, the label it has now.
-    note = "\n".join(destination_line(place.label or place.place_id, authored_notes(records, place))
-                     for place in (records.places.get(key) for key in others) if place is not None)
-    if not note:
-        return result
-    from dataclasses import replace
-    return replace(result, text=f"{result.text}\n\n{note}", host_annotations=(*result.host_annotations, note),
-                   producer_text=(result.producer_text if result.host_annotations or result.producer_text is not None else result.text))
+    return f"{tag} {label}: your human's notes for this place: " + ("; ".join(notes) or "none") + "".join(circles)
 
 
 def _note_response_call(ctx: Any, name: str, args: Mapping[str, Any], keys: list[str], effect: ToolEffect) -> None:

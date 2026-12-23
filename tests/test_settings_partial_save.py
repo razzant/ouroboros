@@ -180,13 +180,14 @@ def test_an_explicit_choice_equal_to_the_value_in_force_lands_and_outranks_a_lat
 
 
 def test_a_chosen_cap_equal_to_its_former_shipped_value_lands_with_its_format_marker(document, monkeypatch):
-    """#5044: a saved 10, 3 or 6 without its format marker reads as the value an older form saved on every save, never
+    """#5044: a saved 10, 3, 6 or 14400 without its format marker reads as the value an older form saved on every save, never
     as a choice (``settings_scales.unchosen_saved_document``); a Save of exactly those numbers lands each with its
     marker, so each reads back as chosen."""
     from ouroboros import settings_scales as scales
 
-    caps = {scales.OWNER_CAP_KEY: 10, scales.MODEL_CAP_KEY: 3, scales.SUBAGENT_CAP_KEY: 6}
-    markers = dict.fromkeys((scales.OWNER_CAP_FORMAT_KEY, scales.MODEL_CAP_FORMAT_KEY, scales.SUBAGENT_CAP_FORMAT_KEY), 1)
+    caps = {scales.OWNER_CAP_KEY: 10, scales.MODEL_CAP_KEY: 3, scales.SUBAGENT_CAP_KEY: 6, scales.WAKE_MAX_KEY: 14400}
+    markers = dict.fromkeys((scales.OWNER_CAP_FORMAT_KEY, scales.MODEL_CAP_FORMAT_KEY, scales.SUBAGENT_CAP_FORMAT_KEY,
+                             scales.WAKE_MAX_FORMAT_KEY), 1)
     document.write_text(json.dumps({"TOTAL_BUDGET": 10}), encoding="utf-8")
     response = _save(_client(monkeypatch, document), caps)
     assert response.status_code == 200, response.text

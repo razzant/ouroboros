@@ -296,6 +296,11 @@ NANO_MIN_HEADROOM_TOKENS = 8_192
 # window holds the difference (``memory_floor.optional_excerpt_fits``).
 NANO_MEMORY_RESERVE_TOKENS = 20_000
 NANO_WORK_RESERVE_MIN_TOKENS = 15_000
+# The window Main is promised to work in (owner, 29.11.2026; measured by scripts/nano_reference_capacity.py), and the least
+# it starts in: the same without the memory and the work it keeps room for. Setup and Settings say both of a smaller one
+# (web/modules/model_roles.js), and forbid nothing.
+MAIN_WINDOW_PROMISED = 80_000
+MAIN_WINDOW_STARTS = MAIN_WINDOW_PROMISED - NANO_MEMORY_RESERVE_TOKENS - NANO_WORK_RESERVE_MIN_TOKENS  # 45 000
 
 
 def nano_work_reserve_tokens(window_tokens: Optional[int]) -> int:

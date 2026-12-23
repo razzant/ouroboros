@@ -255,7 +255,7 @@ def test_model_listing_binds_the_kept_kimi_key(stub, monkeypatch, address, keep_
 
     response = asyncio.run(listing())
     if address.strip() == BASE_URL:
-        assert response.status_code == 200 and response.json() == {'models': [MODEL]}
+        assert response.status_code == 200 and response.json() == {'models': [MODEL], 'windows': {MODEL: 300000}}
         [(request, _)] = server.requests
         assert_identity(request)
         assert request.method == 'GET' and str(request.url) == f'{BASE_URL}/models'
@@ -358,7 +358,7 @@ def test_a_draft_reusing_a_deleted_membership_name_is_an_ordinary_key(stub, monk
         async with async_client(transport=httpx.ASGITransport(app=app), base_url='http://testserver') as client:
             return await client.post(path, json={'baseUrl': draft['base_url'], 'apiKey': draft['api_key'], 'connection': NAME})
 
-    assert asyncio.run(listing()).json() == {'models': [MODEL]}
+    assert asyncio.run(listing()).json() == {'models': [MODEL], 'windows': {MODEL: 300000}}
 
 
 @pytest.mark.parametrize('answer, message', [

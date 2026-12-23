@@ -59,6 +59,7 @@ from ouroboros.ui_language import (
     SETTING_KEY,
     is_english,
     normalize_language_tag,
+    words_tag,
 )
 from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso
 
@@ -736,11 +737,11 @@ def tr(key: str, lang: Optional[str] = None, default: Optional[str] = None, *,
        drive_root: Optional[pathlib.Path] = None) -> Optional[str]:
     """The translation of ``key`` in the install language, else ``default``.
 
-    English (chosen or not chosen) returns ``default`` without touching the disk. A
+    Under English only an owner's pin answers. A
     missing or malformed memory also returns ``default``; the miss is the generator's
     business, not the renderer's."""
-    tag = normalize_language_tag(lang) if lang is not None else current_language()
-    if not tag or is_english(tag):
+    tag = words_tag(lang if lang is not None else current_language())
+    if not tag:
         return default
     doc = cached_memory(_drive_root(drive_root), tag)
     if not doc:
@@ -760,9 +761,9 @@ def fmt(key: str, params: Optional[Dict[str, Any]] = None, lang: Optional[str] =
     """Render a composed string: the translated template (plural form chosen by ``params['n']``)
     or ``default_template``, with ``{name}`` placeholders filled from ``params``."""
     params = dict(params or {})
-    tag = normalize_language_tag(lang) if lang is not None else current_language()
+    tag = words_tag(lang if lang is not None else current_language())
     template = default_template if default_template is not None else key
-    if tag and not is_english(tag):
+    if tag:
         doc = cached_memory(_drive_root(drive_root), tag)
         if doc:
             lookup = key if is_code_key(key) else key_text(key)
@@ -970,7 +971,7 @@ def list_languages(drive_root: pathlib.Path) -> List[Dict[str, Any]]:
         if path.name.endswith(".pending.json"):
             continue
         tag = normalize_language_tag(path.stem)
-        if not tag:
+        if not tag or is_english(tag):
             continue
         doc = cached_memory(drive_root, tag)
         out.append({

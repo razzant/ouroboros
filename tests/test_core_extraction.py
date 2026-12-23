@@ -203,8 +203,10 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # do, wait_for_answer the wait mechanics and late answers; 0 structure drift (22e79504... before).
     # Rolled for #5761: only the escalate.request_id description changed (aa39f275... before).
     # The key deduplicates root cards. Check delivery before resending mail to a parent.
+    # Rolled for an MCP server's card as a send_links place: only send_links's description changed, naming
+    # `mcp-server/<server>` and its neutral label without a sign-in fact (bf875031... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "bf875031961eace537161b3f3620b24d90268defd94658c04db4936ac5284c69"
+        "74eb86a34d42c2f9b558eef981a5f0da7ff5634e6a52061322fa4612e5cd8363"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

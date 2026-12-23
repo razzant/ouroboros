@@ -32,6 +32,9 @@ test('the status line states the source, or the language with its counts and a d
     assert.equal(describeStatus(null), '');
     assert.equal(describeStatus({ english: true, chosen: false }), 'English, the source text; no language chosen yet.');
     assert.equal(describeStatus({ english: true, chosen: true }), 'English, the source text.');
+    assert.equal(describeStatus({ english: true, chosen: true, entries: { Send: { text: 'Go' } } }), 'English, the source text. Your own words: 1.');
+    assert.equal(describeStatus({ english: true, chosen: true, entries: {}, memory_error: 'bad json' }),
+        'English, the source text. The file of your own words cannot be read.');
     assert.equal(describeStatus({ english: false, language: 'ru', profile: { label: 'Русский' }, stats: { entries: 1200, pending: 3, stale: 2 } }),
         'Русский: 1200 translated · 3 pending · 2 stale');
     assert.equal(describeStatus({ english: false, language: 'qya', stats: { entries: 0 }, memory_error: 'bad json' }),
