@@ -178,7 +178,7 @@ _UNDECIDED_OFFERS = frozenset({"execution_budget_unknown", "deadline_unknown", "
 
 
 def still_continuable(drive: Any, entry: Any, live_task_ids=None, *, recoverable_handles=(),
-                      every_offer: bool = False, ownership: Any = None) -> bool:
+                      every_offer: bool = False, ownership: Any = None, review_reads=None) -> bool:
     """Retain a registration until its owner line and every root's Continue offer end.
 
     Each root of the recorded Continue chain (the original root and every
@@ -196,9 +196,12 @@ def still_continuable(drive: Any, entry: Any, live_task_ids=None, *, recoverable
     reads validate retry and Continue edges; missing/changed evidence keeps the
     registration. A caller rechecking under the queue lock passes the signed
     reads its unlocked check prepared, not the earlier verdict. This observation
-    grants no continuation or execution authority.
+    grants no continuation or execution authority. A panel cannot be continued here: the
+    same lifetime protects access to its unread terminal, including after a cold rejoin.
     """
-    if entry.review_owned or not entry.run_id:
+    from ouroboros.delegate_registration_policy import review_read_pending
+
+    if not entry.run_id or (entry.review_owned and not review_read_pending(entry)):
         return False
     if ((entry.task_id, entry.run_id, entry.invocation_id) in recoverable_handles
             or (entry.task_id, entry.run_id, "") in recoverable_handles):
@@ -241,6 +244,14 @@ def still_continuable(drive: Any, entry: Any, live_task_ids=None, *, recoverable
             if task_id in live:
                 return True
             current = reads.load(task_id)
+            if entry.review_owned:
+                from ouroboros.obligations import review_collection_pending
+                from ouroboros.review_checking_prune import _PSEUDO_SEAT_OWNERS
+
+                if review_collection_pending(current):
+                    return True  # the operation can outlive its author
+                if task_id in _PSEUDO_SEAT_OWNERS:
+                    continue  # no task line; only the panel and its deferred reads below
             if not resolved(current):
                 return True
             if local_queue and queue.task_has_live_ownership(task_id, ownership=reads):
@@ -271,6 +282,11 @@ def still_continuable(drive: Any, entry: Any, live_task_ids=None, *, recoverable
                     return True
                 if every_offer and offer.get('refusal') in _UNDECIDED_OFFERS:
                     return True
+        if entry.review_owned:
+            from ouroboros.review_state_custody import detached_session_reader
+
+            if detached_session_reader(drive, entry, review_reads):
+                return True
         return not reads.unchanged(reads.rows)
     except Exception:
         log.debug('Registration continuation authority unavailable for %s', entry.run_id, exc_info=True)

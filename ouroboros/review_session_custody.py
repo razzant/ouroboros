@@ -1176,6 +1176,32 @@ def _refuse_past(end: Optional[float]) -> None:
                                  "never re-posted", code="continuation_window_ended")
 
 
+def collect_session_output(root, gateway, entry, detail, settlement, preparation, *, binding, timeout_sec):
+    """The last live read, not terminal accounting, ends use of the engine's run routes. A transient
+    gap leaves those routes to the existing rejoin, attach-only or stopped-output reader."""
+    from ouroboros.delegate_custody_usage import summary_of
+    from ouroboros.delegate_registration_policy import finish_review_read
+
+    summary = summary_of(detail)
+    text, earlier, failure = "", {}, None
+    if summary.get("state") == "succeeded":
+        try:
+            text, earlier = full_session_answer(gateway, entry.run_id, detail, checkpoint=(root, entry, binding),
+                                                timeout_sec=timeout_sec)
+        except RuntimeError as exc:
+            if getattr(exc, "final_retry", None) != "changed_input":
+                raise
+            failure = exc  # a permanent refusal ends the read and its retry token, never a verdict
+        retry = earlier.get("retry")
+    else:
+        failure = stopped_review_failure(gateway, entry.run_id, detail, summary)
+        retry = getattr(failure, "review_partial_output_retry", "")
+    preparation.close()
+    if retry != "transient":
+        finish_review_read(root, gateway, entry, settlement)
+    return text, earlier, failure
+
+
 def full_session_text(gateway: Any, run_id: str, detail: Dict[str, Any], *, checkpoint: Optional[tuple] = None) -> str:
     return full_session_answer(gateway, run_id, detail, checkpoint=checkpoint)[0]
 
@@ -1215,7 +1241,7 @@ def full_session_answer(gateway: Any, run_id: str, detail: Dict[str, Any], *, ch
     answer = complete_session_primary_text(primary)
     paired = pairs_with_final(earlier)
     final_retry = str((disclosure or {}).get("retry") or "changed_input") if not full_ok else ""
-    if earlier and (not full_ok or (paired and not answer)):
+    if not full_ok or (paired and not answer):
         earlier = {**earlier, "official_final_unavailable": ((disclosure or {}).get("reason") or "artifact_unavailable")
                    if not full_ok else "malformed_primary_output", "official_final_retry": final_retry or "changed_input"}
     if checkpoint is None and full_ok and answer and earlier.get("retry") == "transient":
@@ -1232,6 +1258,7 @@ def full_session_answer(gateway: Any, run_id: str, detail: Dict[str, Any], *, ch
             "verdict is never read from a preview"
         )
         refusal.final_retry = final_retry
+        refusal.final_gap = earlier
         raise refusal
     if paired and (not full_ok or not answer):
         return "", earlier
@@ -1285,6 +1312,8 @@ def collected_session_answer(root, gateway, request, slot, operation_id, run_id,
     except RuntimeError as exc:
         if getattr(exc, "final_retry", "") == "transient":  # beside the checkpoint's whole earlier answer
             owe_session_read(wait, "final", digest, run_id, invocation)
+        elif getattr(exc, "final_retry", "") == "changed_input":
+            return "", exc.final_gap, False, digest  # a permanent gap, not an endlessly pending collection
         raise
     if not digest and checkpoint_owed and text and earlier.get("retry") == "transient":
         try:

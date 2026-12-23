@@ -1,4 +1,4 @@
-"""Bind a contributor's session seat to its observed run and durable start/capture."""
+"""Finish one-shot review registrations and bind session evidence to the observed run and durable start/capture."""
 
 from __future__ import annotations
 
@@ -12,6 +12,41 @@ _WINDOW_REQUEST = re.compile(r"(?P<base>[^\s\[\]]+)\[1m\]")
 
 def _object(value) -> dict:
     return value if isinstance(value, dict) else {}
+
+
+def retire_review_registrations(drive, record):
+    """The wrapper has no periodic duty. Retry only its settled panel's completed uses before
+    taking receipts. No live-task census: every unread sharer still holds, even on a reused drive."""
+    from contextlib import closing
+    import logging
+
+    from ouroboros import delegate_custody as custody
+    from ouroboros.claudexor_daemon import read_owned_gateway
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.execution_domain import run_gateway
+    from ouroboros.tools.review_multi_model import review_request_task_id
+
+    if not record or record.get("state") != "settled" or record.get("task_id"):
+        return
+    for seat in record.get("rows") or []:
+        try:
+            run_id = ((seat.get("outcome") or {}).get("usage_ref") or {}).get("delegated_run_id")
+            if not run_id or seat.get("operation_state") not in ("settled", "late_settled"):
+                continue
+            row = run(drive, run_id)
+            if not (row and row.review_owned and row.settled and row.project_owned and row.project_id
+                    and row.task_id == review_request_task_id(None) and row.invocation_id
+                    and seat.get("operation_id") and seat["operation_id"] == row.request_event.get("operation_id")
+                    and seat.get("seat_id") and seat["seat_id"] == row.request_event.get("slot_id")):
+                continue
+            if row.collection_attempt.get("review_read_finished") != row.invocation_id:
+                # Even a settled failure can still owe its stopped output. This command has no duty runner.
+                logging.getLogger(__name__).warning("Review %s: no completed read; registration kept", run_id)
+                continue
+            with closing(run_gateway(row, read_owned_gateway)) as gateway:
+                custody.retire_project(drive, gateway, row)
+        except Exception:
+            logging.getLogger(__name__).warning("Review registration cleanup deferred", exc_info=True)
 
 
 def read_session_runs(drive_root: pathlib.Path) -> dict | None:

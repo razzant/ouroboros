@@ -1269,10 +1269,8 @@ def settle_run(drive_root: Any, gateway: Any, custody: RunCustody, detail: Dict[
     """Compatibility settlement for the panel/control owners; collection separates cleanup."""
     from ouroboros.delegate_collection import observe_run, record_terminal_money
 
-    # Cancellation already paid for this exact read-back. Preserve it before
-    # money/retirement, including a repeated settlement: the body can collect
-    # it after the engine disappears. Never fetch output or wait for capture on
-    # the stop path; an unavailable source is a gap, not a reason to delay Stop.
+    # Keep even a repeated cancel read-back before billing. Stop never fetches
+    # output or waits for capture. A bound reviewer releases after reading it.
     try:
         observe_run(drive_root, custody, detail)
     except Exception:
@@ -1282,7 +1280,8 @@ def settle_run(drive_root: Any, gateway: Any, custody: RunCustody, detail: Dict[
     result = record_terminal_money(drive_root, custody, detail)
     if result.get("deferred") == "custody_owner_mismatch":
         return result
-    if not already_settled and (custody.review_owned or custody.project_persistent):
+    retire = not custody.invocation_id if custody.review_owned else custody.project_persistent
+    if not already_settled and custody.project_id and retire:
         retire_project(drive_root, gateway, custody)
     if not already_settled and custody.settled:
         resolve_containment_fault(drive_root, custody, "settled_terminal")

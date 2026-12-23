@@ -204,7 +204,7 @@ def reconcile_task_runs(drive_root: Any, task_id: str, *,
     held = [c for c in view["runs"].values() if not c.settled]
     named = [_retain_panel_invocation(drive_root, record) for record in view["pending"]
              if _custody().review_owned_source(record.get("source"))]
-    # Also the task's OWN registrations no later run may continue (a review's), once settled: a one-shot process may
+    # Also the task's OWN registrations no reader still needs (a finished review's): a one-shot process may
     # never see the ``registration-retirement`` duty's tick. Every other one is that duty's (#5845).
     # A registration with ANY other unsettled run on its engine is live; unsettled runs are held rows.
     owned = {(registration_engine(r), r.project_id) for r in view["runs"].values() if r.project_owned and r.project_id
@@ -514,10 +514,12 @@ def retire_registrations(drive_root: Any, look: Callable[[], Optional[Tuple[Any,
     owned = {(registration_engine(row), row.project_id) for row in snapshot if row.project_owned and row.project_id}
     owned |= {(registration_engine(row), str(row.get("project_id") or "")) for row in owed_rows}
     in_use: set = set()  # asked before any history: one unsettled or continuable row keeps the whole project
+    review_reads = {}  # one lazy preselection; each release checks its own sharers afresh under the project lock
     for row in snapshot:
         key = (registration_engine(row), row.project_id)
         if (key in owned and key not in in_use and row.run_id
-                and (not row.settled or still_continuable(drive_root, row, facts[0], recoverable_handles=facts[1]))):
+                and (not row.settled or still_continuable(drive_root, row, facts[0], recoverable_handles=facts[1],
+                                                          review_reads=review_reads))):
             in_use.add(key)
     due = [*(row for row in snapshot if row.project_owned and row.project_id
              and (registration_engine(row), row.project_id) not in in_use),

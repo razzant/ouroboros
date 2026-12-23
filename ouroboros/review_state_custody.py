@@ -109,6 +109,30 @@ def _attempt_has_active_review_custody(item: "CommitAttemptRecord") -> bool:
     )
 
 
+def detached_session_reader(root, entry, snapshot=None) -> bool:
+    """A settled run without a read receipt can still have a collector after its task ends (or no
+    task at all for a manual skill review). Read active attempts *before* the late duties they hand
+    their rosters to, including the stop-read handoff. Share one lazy look among an already observed
+    group of runs, never across release decisions. No ledger replay or engine read."""
+    from ouroboros import store
+    from ouroboros.late_review_marks import OWED_SET
+    from ouroboros.review_pause import _left_task_id
+
+    if snapshot is None:
+        snapshot = {}
+    if not snapshot:
+        attempts = _rs()._load_state_unlocked(pathlib.Path(root), strict_attempt_authority=True).get_active_attempts()
+        pending = {(item.task_id, row.get("operation_id") or "") for item in attempts
+                   for row in _attempt_review_roster_rows(item) or [{}]}
+        with store.open_store(root, write=False) as txn:
+            owed = {_left_task_id(left) for row in txn.set_rows(OWED_SET).values() if (left := row.get("left_review"))}
+        snapshot.update(pending=pending, buyers={item.task_id for item in attempts}, owed=owed)
+    task = entry.task_id
+    operation = entry.request_event.get("operation_id")
+    return task in snapshot["owed"] or (task in snapshot["buyers"] and (
+        not operation or (task, "") in snapshot["pending"] or (task, operation) in snapshot["pending"]))
+
+
 def _stop_read_hold(item: "CommitAttemptRecord") -> bool:
     """A whole wave held only because its stopped seat still owes its run's words (#3813)."""
     from ouroboros.review_pause import _owes_stop_read

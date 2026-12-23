@@ -61,10 +61,10 @@ from ouroboros.deadline_utils import (
 from ouroboros.config import get_finalization_grace_sec
 from ouroboros.review_session_custody import (
     REVIEW_START_LOOKUP_ONLY, bind_review_session_run, checkpoint_pending_invocation, failed_start_seat_evidence,
-    fresh_unsent_close_error, full_session_answer, join_recorded_review_continuation, pin_credit_review_launch,
+    fresh_unsent_close_error, collect_session_output, join_recorded_review_continuation, pin_credit_review_launch,
     continuation_send_source, recorded_review_shape, recover_review_start, refuse_budget_pausing_send,
     rejoin_recorded_review, review_prepaid_start, review_recovery_facts, review_start_after_refusal, review_start_failure,
-    review_start_submission, send_review_start, settle_unbound_review_start, stopped_review_failure,
+    review_start_submission, send_review_start, settle_unbound_review_start,
     retire_orphaned_review_registration as _retire_orphaned_review_registration,
 )
 from ouroboros.review_session_preparation import (
@@ -863,7 +863,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                     unrequested = False
                     invoke_review_paid_stamp(invocation.dispatch_stamp)
                     raise
-                registry_preparation.close()  # START_REQUESTED takes over the preparation's hold.
+                # Keep the process-held use through the read, including for manual seats without a task.
                 fresh_credit = bool(requested and unrequested and "creditApproval" in run_request)
                 unrequested = False  # an inconsistent write may still have left a pending record
                 if not fresh_credit:
@@ -945,16 +945,16 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             checking["evidence"] = checking.get("legacy_capture_gap") or terminal_seat_evidence(custody_drive, task_id,  # a gap: never an old receipt
                 str(invocation.operation_id or ""), detail, hold=run_state != "succeeded" and bool(summary.get("resumable") or detail.get("resumable")))
         settlement = custody.settle_run(custody_drive, gateway, entry, detail)
-        if run_state == "succeeded":
-            text, earlier = full_session_answer(gateway, run_id, detail, checkpoint=(custody_drive, entry, invocation.answer_binding if custody_durable else None), timeout_sec=poll_deadline - time.monotonic())
-            thread_receipt: Dict[str, Any] = {}
-            if use_thread:
-                thread_receipt, thread_id, turn_id = _session_thread_receipt(gateway, thread_id, run_id, turn_id, route, observed,
-                    continued=bool(continuations), run_names=custody.held_run_names(detail, run_id))
+        text, earlier, refusal = collect_session_output(custody_drive, gateway, entry, detail, settlement, registry_preparation,
+            binding=invocation.answer_binding if custody_durable else None, timeout_sec=poll_deadline - time.monotonic())
+        thread_receipt: Dict[str, Any] = {}
+        if refusal is None and use_thread:
+            thread_receipt, thread_id, turn_id = _session_thread_receipt(gateway, thread_id, run_id, turn_id, route, observed,
+                continued=bool(continuations), run_names=custody.held_run_names(detail, run_id))
         for key in ("pending_invocation_id", "delegated_run_id", "service_gap"):  # the gap leaves with its token
             state.pop(key, None)
-        if run_state != "succeeded":
-            raise stopped_review_failure(gateway, run_id, detail, summary)
+        if refusal is not None:
+            raise refusal
         usage = session_usage_chain(run_id, requested_route=str(entry.route_id), observed_attempt=observed,
             summary=summary, attempt_execution=attempt_execution, previous=session_usages, ledger_recorded=entry.ledger_recorded)
         return {
@@ -1496,11 +1496,13 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
         usage = {**self._session_usage, **({"extraction": extraction_usage} if extraction_usage else {})}
         deltas = list(self._deltas) + landed
         usage["verdict_method"] = method
-        if (not canonical and method == "paired_verdict_unavailable"
-                and self._earlier_assistant_output.get("retry") == "transient"
-                and self._answer_read_invocation_id):
-            # The physical run ended; only reading its already-paid answer is owed.
-            usage.update(pending_invocation_id=self._answer_read_invocation_id, earlier_answer_read_pending=True)
+        if self._earlier_assistant_output.get("retry") == "transient" and self._answer_read_invocation_id:
+            if not canonical and method == "paired_verdict_unavailable":
+                usage.update(pending_invocation_id=self._answer_read_invocation_id, earlier_answer_read_pending=True)
+            else:  # The final stands alone. No reader will return for the optional look.
+                from ouroboros.delegate_registration_policy import record_review_read
+
+                record_review_read(self._custody_drive(), request.task_id, self._run_id, self._answer_read_invocation_id)
         # P1: the cognitive artifact is the SESSION's own output, and canonicalization
         # legitimately destroys it — a schema-conformant `{"findings": []}` becomes `[]`
         # and light extraction replaces the narrative wholesale. Keeping the transcript

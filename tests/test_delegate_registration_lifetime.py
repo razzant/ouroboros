@@ -383,10 +383,106 @@ def test_the_registration_duty_ends_between_two_duties_and_a_later_pass_finishes
     assert gateway.removed == ['project-0', 'project-1', 'project-2']
 
 
-def test_review_settlement_keeps_immediate_retirement(tmp_path):
+def test_legacy_review_without_an_invocation_keeps_immediate_retirement(tmp_path):
     gateway = Gateway()
     row = seed(tmp_path, source='review_substrate')
     settle(tmp_path, gateway, row)
+    assert gateway.removed == ['project']
+
+
+def test_settled_review_sharers_keep_the_creator_until_their_reads_end(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from ouroboros import review_state
+    from ouroboros.delegate_registration_policy import finish_review_read
+
+    gateway = Gateway()
+    owner = seed(tmp_path, source='review_substrate', invocation_id='first')
+    readers = [custody.RunCustody(run_id=task, invocation_id=f'{task}-seat', task_id=task, route_id='route',
+                                  source='review_substrate', project_id=owner.project_id, daemon_store_id=STORE,
+                                  ledger_root=str(tmp_path)) for task in ('b', 'c', 'd')]
+    for reader in readers:
+        assert custody.record_started(tmp_path, reader)
+        settle(tmp_path, gateway, reader)
+        result(tmp_path, reader.task_id)
+    settle(tmp_path, gateway, owner)
+    finish_review_read(tmp_path, gateway, owner, {'settled': True})
+    assert not gateway.removed
+    # The last adopter's panel still collects after its author's end. Even a
+    # stale completion on this run cannot give up another invocation's right.
+    result(tmp_path, 'd', review_operations={'panel': {'state': 'dispatched'}})
+    finish_review_read(tmp_path, gateway, replace(readers[-1], invocation_id='first'), {'settled': True})
+    calls = _counting_full_reads(monkeypatch)
+    loads, load = [], review_state._load_state_unlocked
+
+    def counted(*a, **kw):
+        loads.append(1)
+        return load(*a, **kw)
+
+    monkeypatch.setattr(review_state, '_load_state_unlocked', counted)
+    sweep(tmp_path, gateway, set())
+    assert not gateway.removed and len(calls) == 1 and len(loads) <= 1
+    result(tmp_path, 'd', review_operations={})  # no reader returned after Stop
+    sweep(tmp_path, gateway, set())
+    sweep(tmp_path, gateway, set())
+    assert gateway.removed == ['project'] and len(loads) <= 2
+
+
+def test_last_reader_missed_the_lock_after_the_first_saw_it_pending(tmp_path, monkeypatch):
+    from ouroboros import delegate_registration_policy as policy
+    from ouroboros.tools.review_multi_model import review_request_task_id
+    from scripts.contributor_session_evidence import retire_review_registrations
+
+    task, gateway = review_request_task_id(None), Gateway()
+    monkeypatch.setattr('ouroboros.claudexor_daemon.read_owned_gateway', lambda: gateway)
+    readers, seats = [], []
+    for token in ('first', 'second'):
+        op = 'op-' + token
+        assert custody.record_start_requested(tmp_path, task_id=task, project_id='project', invocation_id=token,
+            daemon_store_id=STORE, operation_id=op, slot_id=token, source='review_substrate', request={'prompt': 'Read'})
+        row = custody.RunCustody(task_id=task, run_id=token, invocation_id=token, project_id='project', source='review_substrate',
+                                route_id='route', project_owned=not readers, ledger_root=str(tmp_path), **owner_facts())
+        assert custody.record_started(tmp_path, row)
+        settle(tmp_path, gateway, row)
+        readers.append(row)
+        seats.append({'status': 'responded', 'operation_state': 'settled', 'operation_id': op, 'seat_id': token,
+                      'outcome': {'usage_ref': {'delegated_run_id': token}}})
+    observe = policy.registration_use
+
+    def competing_read(*args, **kwargs):
+        use = observe(*args, **kwargs)
+        monkeypatch.setattr(policy, 'registration_use', observe)
+        assert use.in_use
+        policy.finish_review_read(tmp_path, gateway, readers[1], {'settled': True})
+        return use
+
+    monkeypatch.setattr(policy, 'registration_use', competing_read)
+    policy.finish_review_read(tmp_path, gateway, readers[0], {'settled': True})
+    assert not gateway.removed and all(r.collection_attempt['review_read_finished'] == r.invocation_id
+                                       for r in custody.replay(tmp_path).values())
+    retire_review_registrations(tmp_path, {'task_id': '', 'state': 'settled', 'rows': seats})
+    assert gateway.removed == ['project']
+
+
+@pytest.mark.parametrize('task', ['api_skill_review', 'marketplace_install'])
+def test_manual_stop_read_outlives_the_buyer_not_its_duty(tmp_path, task):
+    from ouroboros import review_state
+
+    gateway = Gateway()
+    row = seed(tmp_path, task_id=task, source='review_substrate', invocation_id='seat')
+    settle(tmp_path, gateway, row)
+    assert not gateway.removed
+    # The stop's run is settled, and the obligation writer has not yet pinned the roster.
+    attempt = review_state.CommitAttemptRecord(ts='2026-01-02T03:04:05Z', commit_message='', status='blocked',
+        task_id=task, paid=True, review_retry_key='wave', late_result_pending=True,
+        triad_raw_results=[{'operation_id': 'op', 'operation_state': 'settled',
+                            'usage': {'partial_output': {'retry': 'transient'}}}])
+    state = review_state.AdvisoryReviewState(attempts=[attempt])
+    review_state.save_state(tmp_path, state)
+    retire_registrations(tmp_path, lambda: (set(), ()), gateway_factory=lambda: pytest.fail('attached while held'))
+    attempt.late_result_pending = False
+    review_state.save_state(tmp_path, state)
+    sweep(tmp_path, gateway, set())
     assert gateway.removed == ['project']
 
 

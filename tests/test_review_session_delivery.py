@@ -215,6 +215,280 @@ def test_truncated_primary_output_is_resolved_from_the_full_artifact(tmp_path, f
     assert empty_array_is_verified_clean(actor["raw_text"])
 
 
+@pytest.fixture
+def registered_review(fake_route, monkeypatch):
+    """A release archives this project's runs, including their detail and artifact routes."""
+    from tests._bound_registration import StartRegistry, enable_start_registry
+    from tests._terminal_answer_pair import ANNOUNCED, B_PATH, LABEL, meta, opted, permanent
+
+    enable_start_registry(monkeypatch, fake_route)
+    fake_route.project_unregistered = True
+    engine = fake_route()
+    monkeypatch.setattr("ouroboros.claudexor_daemon.ensure_owned_gateway", lambda: engine)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda **kw: engine)
+    engine.operations = lambda **kw: [*StartRegistry.operations(engine), *ANNOUNCED]
+    start = engine.start_run
+    engine.start_run = lambda *a, **kw: {**start(*a, **kw), "storeId": engine.store_identity}
+    engine.final = json.dumps([LABEL])
+    fake_route.detail = _terminal_detail(engine.final)
+    fake_route.detail["summary"]["id"] = "run-1"
+    fake_route.detail["primaryOutput"] = meta(B_PATH, engine.final)
+    engine.earlier, engine.reads, engine.errors = None, [], {}
+    ordinary = engine.get_run
+
+    def read(what, run_id):
+        engine.reads.append(what)
+        if engine.removals:
+            raise permanent("archived run")
+        if what in engine.errors:
+            raise engine.errors[what]
+        if what == "earlier":
+            return opted(ordinary(run_id), engine.earlier)
+        return ordinary(run_id) if what == "detail" else engine.files[what]
+
+    engine.get_run = lambda rid, **kw: read("detail", rid)
+    engine.get_run_with_earlier_output = lambda rid, **kw: read("earlier", rid)
+    engine.get_run_artifact = lambda rid, path, **kw: read(path, rid)
+    engine.files = {B_PATH: engine.final.encode()}
+    return engine
+
+
+def _review_once(root, task_id="t-agent"):
+    request, slot = _agent_request(surface="result_review", task_id=task_id, retry_key="one-review"), _agent_slot()
+    llm = FakeLLM()
+    [actor] = run_review_request(request, slots=[slot], drive_root=root, llm=llm).actors
+    assert not llm.calls
+    return request, slot, actor
+
+
+def test_registration_outlives_the_look_for_an_earlier_answer(tmp_path, registered_review):
+    """A nonempty advisory verdict with no earlier report is not a pair with a missing half."""
+    engine = registered_review
+    _, _, actor = _review_once(tmp_path)
+    assert engine.reads == ["detail", "earlier"]
+    assert actor["usage"]["verdict_method"] == "strict" and actor["quorum_contribution"]
+    assert actor["raw_text"] == engine.final
+    assert actor["usage"]["settlement"]["project_retired"] and engine.removals == ["proj-new"]
+
+
+@pytest.mark.parametrize("state", ["succeeded", "failed"])
+def test_registered_review_reads_whole_artifacts_even_for_a_stopped_run(tmp_path, registered_review, state):
+    from ouroboros.observability import read_call_payload
+    from tests._terminal_answer_pair import A, A_PATH, B_PATH, meta
+
+    engine = registered_review
+    engine.final = '[]\nNO_FINDINGS'
+    engine.files[B_PATH] = engine.final.encode()
+    engine.detail["summary"]["state"] = state
+    engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
+    engine.earlier = meta(A_PATH, A, A[:5])
+    engine.files[A_PATH] = A.encode()
+    request, _, actor = _review_once(tmp_path)
+    message = read_call_payload(tmp_path, task_id=request.task_id, call_id=actor["response_ref"]["call_id"])[1]["message"]
+    assert message["session_transcript"] == engine.final
+    if state == "succeeded":
+        assert message["earlier_assistant_output"] == {"text": A}
+    else:
+        assert actor["status"] == "error" and not actor["quorum_contribution"]
+    assert engine.removals == ["proj-new"] and custody.replay(tmp_path)["run-1"].settled
+
+
+@pytest.mark.parametrize("state", ["succeeded", "failed"])
+def test_permanent_artifact_gap_ends_registration_use_without_voting(tmp_path, registered_review, state):
+    from tests._terminal_answer_pair import B_PATH, meta, permanent
+
+    engine = registered_review
+    engine.detail["summary"]["state"] = state
+    engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
+    engine.errors[B_PATH] = permanent("reclaimed artifact")
+    _, _, actor = _review_once(tmp_path)
+    assert actor["status"] == "error" and not actor["quorum_contribution"]
+    assert actor["operation_state"] == "settled" and not actor["late_result_pending"]
+    assert engine.removals == ["proj-new"] and len(engine.start_requests) == len(ledger_rows(tmp_path)) == 1
+
+
+def test_permanent_gap_on_owed_final_closes_the_read_not_the_vote(tmp_path, registered_review):
+    from ouroboros.review_operation import _collect_pending_row
+    from tests._terminal_answer_pair import B_PATH, meta, permanent, transient
+
+    engine = registered_review
+    engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
+    engine.errors[B_PATH] = transient()
+    request, slot, actor = _review_once(tmp_path)
+    assert actor["operation_state"] == "in_flight" and not engine.removals
+    engine.errors[B_PATH] = permanent("reclaimed artifact")
+    recovered, fact = _collect_pending_row(tmp_path, request, slot, actor, None, {})
+    assert fact == "collected" and not recovered.quorum_contribution and not recovered.raw_text
+    assert "http_404" in recovered.usage["verdict_provenance"]["raw_transcript_gap"]
+    assert len(engine.start_requests) == 1 and not engine.removals
+
+
+@pytest.mark.parametrize("missing", ["earlier", "final", "stopped"])
+def test_registration_outlives_the_author_for_an_owed_read(tmp_path, registered_review, missing):
+    from ouroboros import late_review_marks, store
+    from ouroboros.delegate_custody_reconcile import retire_registrations
+    from ouroboros.review_operation import _collect_pending_row
+    from ouroboros.review_session_custody import reread_stopped_output
+    from tests._store_shared import seed_result
+    from tests._terminal_answer_pair import B_PATH, meta, transient
+
+    engine = registered_review
+    if missing == "earlier":
+        engine.errors["earlier"] = transient()
+    else:
+        if missing == "stopped":
+            engine.detail["summary"]["state"] = "failed"
+        engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
+        engine.errors[B_PATH] = transient()
+    request, slot, actor = _review_once(tmp_path)
+    assert not actor["quorum_contribution"] and custody.replay(tmp_path)["run-1"].settled
+    if missing == "stopped":
+        assert actor["status"] == "error" and actor["usage"]["partial_output"]["retry"] == "transient"
+    else:
+        assert actor["operation_state"] == "in_flight"
+    assert late_review_marks.owe_after_end(tmp_path, "owed", {"left_review": {
+        "task_id": "collector", "attempt_task_id": request.task_id, "left": "stop_read" if missing == "stopped" else "unwaited"}})
+    seed_result(tmp_path, request.task_id, {"task_id": request.task_id, "status": "completed"})
+    custody._CUSTODY.clear()  # another process, with nothing but the durable task and late duty
+    retire_registrations(tmp_path, lambda: (set(), ()), gateway_factory=lambda: engine)
+    assert not engine.removals
+    engine.errors.clear()
+    if missing == "stopped":
+        partial = reread_stopped_output(tmp_path, actor)
+        assert partial["text"] == engine.final and not partial["votes"]
+    else:
+        recovered, fact = _collect_pending_row(tmp_path, request, slot, actor, None, {})
+        assert fact == "collected" and recovered.raw_text == engine.final and recovered.quorum_contribution
+    assert len(engine.start_requests) == 1 and not engine.removals  # attach-only means no release either
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.delete_row(late_review_marks.OWED_SET, "owed")
+    retire_registrations(tmp_path, lambda: (set(), ()), gateway_factory=lambda: engine)
+    assert engine.removals == ["proj-new"] and len(ledger_rows(tmp_path)) == 1
+
+
+def test_one_shot_cannot_trade_an_owed_stopped_answer_for_cleanup(tmp_path, registered_review, caplog):
+    from ouroboros.review_session_custody import reread_stopped_output
+    from ouroboros.tools.review_multi_model import review_request_task_id
+    from scripts.contributor_session_evidence import retire_review_registrations
+    from tests._terminal_answer_pair import B_PATH, meta, transient
+
+    engine = registered_review
+    engine.detail["summary"]["state"] = "failed"
+    engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
+    engine.errors[B_PATH] = transient()
+    _, slot, actor = _review_once(tmp_path, review_request_task_id(None))
+    assert actor["operation_state"] == "settled" and actor["usage"]["partial_output"]["retry"] == "transient"
+    seat = {"operation_id": actor["operation_id"], "seat_id": slot.slot_id, "outcome": actor["outcome"],
+            "operation_state": actor["operation_state"], "status": "error"}
+    retire_review_registrations(tmp_path, {"task_id": "", "state": "settled", "rows": [seat]})
+    assert not engine.removals and "no completed read; registration kept" in caplog.text
+    engine.errors.clear()
+    assert reread_stopped_output(tmp_path, actor)["text"] == engine.final
+
+
+@pytest.mark.parametrize("cold", [False, True])
+def test_optional_look_does_not_strand_a_one_shot_all_clear(tmp_path, registered_review, cold):
+    from dataclasses import asdict
+
+    from ouroboros.review_operation import _collect_pending_row
+    from ouroboros.tools.review_multi_model import review_request_task_id
+    from scripts.contributor_session_evidence import retire_review_registrations
+    from tests._terminal_answer_pair import B_PATH, meta, transient
+
+    engine = registered_review
+    engine.final = '[]\nNO_FINDINGS'
+    engine.files[B_PATH] = engine.final.encode()
+    engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
+    engine.errors["earlier"] = transient()
+    if cold:
+        engine.errors[B_PATH] = transient()
+    request, slot, actor = _review_once(tmp_path, review_request_task_id(None))
+    if cold:
+        assert actor["operation_state"] == "in_flight" and not engine.removals
+        del engine.errors[B_PATH]
+        recovered, fact = _collect_pending_row(tmp_path, request, slot, actor, None, {})
+        assert fact == "collected" and not engine.removals
+        actor = asdict(recovered)
+    assert actor["quorum_contribution"] and not actor["usage"].get("earlier_answer_read_pending")
+    seat = {"operation_id": actor["operation_id"], "seat_id": slot.slot_id, "outcome": actor["outcome"],
+            "operation_state": actor["operation_state"], "status": "responded"}
+    retire_review_registrations(tmp_path, {"task_id": "", "state": "settled", "rows": [seat]})
+    assert engine.removals == ["proj-new"] and len(engine.start_requests) == 1
+
+
+def test_one_shot_retries_only_its_completed_readers_after_the_panel(tmp_path, registered_review):
+    from ouroboros.delegate_custody_usage import project_retirement_lock
+    from ouroboros.review_operation import _collect_pending_row
+    from ouroboros.tools.review_multi_model import review_request_task_id
+    from scripts.contributor_session_evidence import retire_review_registrations
+    from tests._terminal_answer_pair import B_PATH, meta, transient
+
+    engine = registered_review
+    engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
+    engine.errors[B_PATH] = transient()
+    request, slot, actor = _review_once(tmp_path, review_request_task_id(None))
+    row = custody.replay(tmp_path)["run-1"]
+    assert row.project_owned and actor["operation_state"] == "in_flight"
+    engine.errors.clear()
+    with project_retirement_lock(tmp_path, row.project_id, engine=row):
+        recovered, fact = _collect_pending_row(tmp_path, request, slot, actor, None, {})
+    assert fact == "collected" and recovered.quorum_contribution and not engine.removals
+    seat = {"operation_id": recovered.operation_id, "seat_id": slot.slot_id, "outcome": recovered.outcome,
+            "operation_state": recovered.operation_state, "status": "responded"}
+    record = {"task_id": "", "state": "settled", "rows": [seat]}
+    retire_review_registrations(tmp_path, {**record, "state": "pending"})
+    retire_review_registrations(tmp_path, {**record, "rows": [{**seat, "operation_id": "other"}]})
+    assert not engine.removals
+    retire_review_registrations(tmp_path, record)
+    retire_review_registrations(tmp_path, record)
+    assert engine.removals == ["proj-new"] and len(engine.start_requests) == 1
+    assert not custody.replay(tmp_path)["run-1"].project_owned
+
+
+@pytest.mark.parametrize("first", ["cancel", "reconcile"])
+def test_another_settler_cannot_archive_a_review_before_its_reader(tmp_path, registered_review, first):
+    engine = registered_review
+    read = engine.get_run
+
+    def race(rid, **kw):
+        engine.get_run = read
+        row = custody.replay(tmp_path)[rid]
+        if first == "cancel":
+            assert custody.cancel_and_verify(tmp_path, engine, row, "stop")["state"] == "succeeded"
+        else:
+            assert custody._reconcile_one(tmp_path, engine, row)["settled"]
+        assert engine.reads == ["detail"]  # no bulk collection on either control path
+        custody.retire_settled_registrations(tmp_path, engine, live_task_ids=set())
+        return read(rid, **kw)
+
+    engine.get_run = race
+    _, _, actor = _review_once(tmp_path, "api_skill_review")  # manual: no task row
+    assert actor["raw_text"] == engine.final and actor["quorum_contribution"]
+    assert engine.removals == ["proj-new"] and len(ledger_rows(tmp_path)) == 1
+
+
+def test_busy_registration_on_manual_rejoin_does_not_cost_an_answer_or_a_send(tmp_path, registered_review):
+    from ouroboros.delegate_custody_usage import project_retirement_lock
+    from ouroboros.usage_accounting import UsageScope, usage_scope
+    from tests._terminal_answer_pair import B_PATH, meta, transient
+
+    engine, state = registered_review, {}
+    scope = UsageScope(drive_root=tmp_path, task_id="api_skill_review", source="review_substrate", non_task_operation=True)
+    engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
+    engine.errors[B_PATH] = transient()
+    with usage_scope(scope), pytest.raises(RuntimeError, match="never read from a preview"):
+        _run_session_directly(tmp_path, retry_state=state, task_id=scope.task_id)
+    entry = custody.replay(tmp_path)["run-1"]
+    assert entry.review_owned and entry.settled and not engine.removals and state["pending_invocation_id"] == entry.invocation_id
+    engine.errors.clear()
+    with usage_scope(scope), project_retirement_lock(tmp_path, entry.project_id, engine=entry):
+        answer = _run_session_directly(tmp_path, retry_state=state, task_id=scope.task_id)
+    assert answer["text"] == engine.final and not answer["settlement"]["project_retired"]
+    assert not state and engine.start_keys == [entry.invocation_id] and not engine.removals
+    custody.retire_settled_registrations(tmp_path, engine, live_task_ids=set())
+    assert engine.removals == ["proj-new"] and len(ledger_rows(tmp_path)) == 1
+
+
 def test_unresolvable_truncated_output_refuses_instead_of_judging_a_preview(tmp_path, fake_route):
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 

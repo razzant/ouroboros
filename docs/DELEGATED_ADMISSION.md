@@ -236,7 +236,9 @@ A lost send closes on a matching `absent` read or on a repeated bound release re
 addressed answer, and never authorize a second START.
 Missing proof or routes opens no release intent. A later engine upgrade does not give the host ownership of an old entry: registrations left without creation evidence stay for manual resolution.
 
-Starts and reviews hold the registration per invocation until the run binds or is refused, not across imports.
+Each start holds its registration through binding or refusal without monopolizing it during imports.
+Bound reviewers, adopters too, still use it to read the terminal answer: release can archive every run
+on that registration. A live reader can retire it after the last read; a deferred read keeps its collector (§6.3).
 Another project's `execution.workspaceRoot` can hold it without owning it (`delegate_workspace_hold`). Only a bound
 `candidateMatch` of `different` for the path as sent, or `absent`, frees that use. Missing or inconclusive evidence
 holds. No comparison rides a START. Older requests use the execution folder or fall back to the scope or thread root.

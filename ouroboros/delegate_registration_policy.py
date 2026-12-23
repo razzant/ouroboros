@@ -782,7 +782,50 @@ def registration_gates(drive, tasks, *ownership):
         yield reason, blocked_task, line.close
 
 
-def observe_continuable(drive, entry, live_task_ids, ownership, *, recoverable_handles=(), reprove=False):
+def review_read_pending(entry) -> bool:
+    """The bound reader of a temporary registration, creator or adopter. A proven absence has no terminal to read."""
+    return bool(entry.review_owned and entry.project_id and entry.invocation_id and not entry.project_persistent
+                and entry.registration_outcome in ("", "kept") and (not entry.settled or entry.terminal_state)
+                and entry.collection_attempt.get("review_read_finished") != entry.invocation_id)
+
+
+def record_review_read(drive, task_id, run_id, invocation_id) -> bool:
+    """Record only that this reader is done. No engine access or output ACK, even on a cold collection."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros.delegate_custody_current import run
+
+    try:
+        # Settlement writes the terminal state on the durable row, not necessarily on the poller's copy.
+        current = run(drive, run_id)
+        if not (current and current.settled and current.review_owned and invocation_id
+                and (current.task_id, current.invocation_id) == (task_id, invocation_id)):
+            return False
+        return current.project_persistent or (review_read_pending(current) and custody.emit(
+            drive, custody.COLLECTION_ATTEMPTED, {"run_id": run_id, "task_id": task_id,
+                "outcome": {**current.collection_attempt, "review_read_finished": invocation_id}}))
+    except Exception:
+        log.warning("Registration read receipt not confirmed for review %s", run_id, exc_info=True)
+        return False
+
+
+def finish_review_read(drive, gateway, entry, settlement):
+    """The last live reader can retire the registration even if Stop settled its bill first.
+    Contention leaves cleanup to the registration duty or the one-shot command after its panel."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros.delegate_custody_usage import project_retirement_lock
+
+    if not (entry.project_id and entry.invocation_id and settlement.get("settled")
+            and record_review_read(drive, entry.task_id, entry.run_id, entry.invocation_id)):
+        return
+    try:
+        with project_retirement_lock(drive, entry.project_id, engine=entry, timeout_sec=0):
+            custody.retire_registration_locked(drive, gateway, entry)
+        settlement.update(entry.registration_settlement())
+    except Exception:
+        log.warning("Registration cleanup deferred after reading review %s", entry.run_id, exc_info=True)
+
+
+def observe_continuable(drive, entry, live_task_ids, ownership, *, recoverable_handles=(), reprove=False, review_reads=None):
     """Ask the existing continuation policy for one run, retaining just its proof addresses and signatures. With
     ``reprove``, a yes over rows rewritten since (a cost refresh) is no proof; the final gate checks it again."""
     from ouroboros.delegate_continuation import still_continuable
@@ -790,7 +833,7 @@ def observe_continuable(drive, entry, live_task_ids, ownership, *, recoverable_h
 
     read = TaskOwnershipRead(drive)
     if still_continuable(drive, entry, live_task_ids, recoverable_handles=recoverable_handles,
-                         ownership=read) and not (reprove and any(moved_ownership(drive, read.stamps))):
+                         ownership=read, review_reads=review_reads) and not (reprove and any(moved_ownership(drive, read.stamps))):
         return True
     for task, stamp in read.stamps.items():
         ownership.setdefault(task, stamp)  # keep the first proof; a second negative never makes it current
@@ -949,9 +992,10 @@ def registration_use(drive_root, record, *, live_task_ids=None, recoverable_hand
                   (not (origin := _fact(row, "project_resolution")) or registration_engine(origin) == key)
                   for row in persistent)
     live = bool(pending) or any(not row.settled and row.run_id != own_run for row in rows)
-    ownership = {}
+    ownership, review_reads = {}, {}
     in_use = live or bool(persistent) or (continuable and any(observe_continuable(
-        drive_root, row, live_task_ids, ownership, recoverable_handles=recoverable_handles) for row in rows))
+        drive_root, row, live_task_ids, ownership, recoverable_handles=recoverable_handles, review_reads=review_reads)
+        for row in rows))
     tasks = {row.task_id for row in rows} | {_fact(record, "task_id"), _fact(owed, "task_id")}
     return RegistrationUse(bool(origins), durable, in_use, not pending and all(row.settled for row in rows), bound_root,
                            tuple(sorted(task for task in tasks if task)), stamp, ownership, creator,

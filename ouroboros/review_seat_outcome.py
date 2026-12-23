@@ -739,6 +739,11 @@ def retain_collected_outcome(root, request, slot, actor, *, transcript="", trans
     except Exception:
         log.warning("Collected review outcome could not be retained: %s", actor.operation_id, exc_info=True)
         return None  # Remain deferred: collection never advertises undurable readiness.
+    # Attach-only collection defers *before* this point when the verdict still needs the earlier answer.
+    if actor.usage.get("invocation_id"):
+        from ouroboros.delegate_registration_policy import record_review_read
+
+        record_review_read(root, request.task_id, actor.usage.get("delegated_run_id"), actor.usage["invocation_id"])
     return unvoted_output(actor, message)
 
 
