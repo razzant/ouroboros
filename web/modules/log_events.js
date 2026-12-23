@@ -198,12 +198,14 @@ export function childLineCause(frame) {
     const { detail: cause, primary } = composed ? taskReasonView(record, codes) : { detail: evt.reason_code
         ? taskReasonPhrase(configuredActorCauseKey(resourceRefusalCause(evt, evt.reason_code), evt.outcome_axes?.execution)) : '' };
     const lead = cancelled || originless || stopped || UNSTARTED_REASONS.has(String(evt.reason_code || '')) ? cause : '';
-    const fallback = failed ? lead || shortText(evt.error, 220) : '';
+    // Beside its own error text a helper never says that no cause was recorded; with no words at all it says just that.
+    const error = shortText(evt.error, 220), unrecorded = Boolean(error) && cause === taskReasonPhrase('cause_unrecorded');
+    const fallback = failed ? lead || error || (evt.result || evt.trace_summary ? '' : cause) : '';
     // The cause its own line keeps, null when none is recorded; undefined for an ending that owes its line no cause.
     const failure = failed || lostFiles ? primary || (fallback ? {
         text: fallback, priority: lead ? 2 : 1, source: { kind: 'literal', value: fallback },
     } : null) : undefined;
-    return { detail: [cause, reasonCodesNote(codes)].filter(Boolean).join('\n\n'), lead: failure?.text || lead, failure };
+    return { detail: [unrecorded ? '' : cause, reasonCodesNote(codes)].filter(Boolean).join('\n\n'), lead: failure?.text || lead, failure };
 }
 
 // A cost in Logs reads as every call's cost on the Dashboard (storage_format.formatUsd); a zero says nothing and is
@@ -566,8 +568,7 @@ function taskReasonView(evt, codes, { includeDetails = true, leftoverFiles = tru
         ...acceptanceIncidentClauses(decision, reason, causePhraseLookup),
         ...terminalLimitations(record, reason, held, authorStop), custody ? taskReasonPhrase(custody) : '',
         terminalDeliveryClause(record.terminal_delivery)].filter(Boolean);  // the host twin appends the delivery clause last too
-    // Never a bare Stopped. A helper's own line keeps its report or error text instead: this names no cause to lead with.
-    if (outcome === 'cut' && !clauses.length && !shortText(record.error)) clauses.push(taskReasonPhrase('cause_unrecorded'));
+    if (outcome === 'cut' && !clauses.length) clauses.push(taskReasonPhrase('cause_unrecorded'));  // never a bare Stopped
     const projection = { clauses, punctuate: stop || !!(remainderSlot || cleanupClause) };
     const primary = clause && priority ? { text: clause, priority, source: source ?? { kind: 'literal', value: clause } }
         // Lost files lead a helper's line only where no more specific cause does.
