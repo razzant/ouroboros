@@ -354,20 +354,6 @@ def _routing_status_root(ctx: ToolContext) -> Path:
     return Path(str(getattr(ctx, "budget_drive_root", "") or ctx.drive_root))
 
 
-def _wait_for_routing_annotation(
-    ctx: ToolContext,
-    client_message_id: str,
-    routing_token: str,
-    *,
-    timeout_sec: float = _PROMOTE_CONFIRM_TIMEOUT_SEC,
-) -> Dict[str, Any]:
-    """Wait for an exact chat-annotation receipt (SSOT in routing_wait, #198)."""
-    from ouroboros.routing_wait import wait_for_routing_annotation
-
-    return wait_for_routing_annotation(_routing_status_root(ctx), client_message_id, routing_token,
-                                       timeout_sec=timeout_sec, poll_sec=_PROMOTE_CONFIRM_POLL_SEC)
-
-
 def _remember_act(ctx: ToolContext, evt: Dict[str, Any], *, about_work: str = "", label: str = "") -> None:
     """Keep the exact identity of an act whose outcome is still to come: a later round tells what became of it once
     (``routing_wait.append_sent_acts``), even for an act no owner message carries (an agent-steer id, a wake's start).
@@ -386,6 +372,18 @@ def _remember_act(ctx: ToolContext, evt: Dict[str, Any], *, about_work: str = ""
             **({"target_label": label} if label else {}),
             **({"about_work": about_work} if about_work else {}),
         })
+
+
+def _handed_to(ctx: ToolContext | None, work: str) -> bool:
+    """Whether this owner turn sent WORK a note or started it: a reply about it is addressed there, landed or not."""
+    from ouroboros.tools.control_routing import ISSUER_OWNER_TURN, _routing_issuer
+
+    return (any(act.get("about_work") == work for act in getattr(ctx, "unconfirmed_routing_acts", None) or ())
+            and _routing_issuer(ctx)["kind"] == ISSUER_OWNER_TURN)
+
+
+# Where a refusal of a queued act finds its sender (``supervisor.steering``): one sentence, true of every sender.
+RETURN_PROMISE = "If it is refused, that comes back here while this work runs, later to its room or its result."
 
 
 def send_act(ctx: ToolContext, evt: Dict[str, Any], *, about_work: str = "", label: str = "") -> Dict[str, Any]:
@@ -417,21 +415,9 @@ def send_act(ctx: ToolContext, evt: Dict[str, Any], *, about_work: str = "", lab
     return {"status": "queued"}
 
 
-def return_promise(ctx: ToolContext) -> str:
-    """Where a refusal of a queued act finds its sender, promised only as far as it is true (``supervisor.steering``):
-    while it runs, here; after that, my human's work in its room, any other in its own result."""
-    from ouroboros.dialogue_store import OWNER_ROOMS
-    from ouroboros.promotion_intent import told_in_its_room
-
-    room = getattr(ctx, "current_chat_id", None)
-    if (type(room) is int and OWNER_ROOMS[0] <= room <= OWNER_ROOMS[1]
-            and told_in_its_room(getattr(ctx, "task_metadata", None), getattr(ctx, "task_contract", None))):
-        return "If it is refused, that comes back: here while this work runs, then in its room."
-    return "If it is refused, that comes back while this work runs; after that it stays in this work's result."
-
-
 def _emit_and_wait_for_routing(ctx: ToolContext, evt: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
     """Emit the placement of this very work and look once, shortly, for its recorded outcome."""
+    from ouroboros.routing_wait import wait_for_routing_annotation
     from ouroboros.tool_custody import forget_unemitted_control, record_control_handoff
 
     record_control_handoff(evt)
@@ -443,10 +429,9 @@ def _emit_and_wait_for_routing(ctx: ToolContext, evt: Dict[str, Any]) -> tuple[s
             "reason": "event_serialization_failed",
             "detail": "The routing event was not emitted.",
         }
-    receipt = _wait_for_routing_annotation(
-        ctx, str(evt.get("client_message_id") or ""), str(evt.get("routing_token") or ""),
-        timeout_sec=_PROMOTE_CONFIRM_TIMEOUT_SEC if mode == "live" else 0.0,
-    )
+    receipt = wait_for_routing_annotation(
+        _routing_status_root(ctx), str(evt.get("client_message_id") or ""), str(evt.get("routing_token") or ""),
+        timeout_sec=_PROMOTE_CONFIRM_TIMEOUT_SEC if mode == "live" else 0.0, poll_sec=_PROMOTE_CONFIRM_POLL_SEC)
     if str(receipt.get("status") or "unconfirmed") == "unconfirmed":
         _remember_act(ctx, evt)  # it may still land, or already has: a later round tells it once
     return mode, receipt

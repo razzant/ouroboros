@@ -16,12 +16,11 @@ from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.utils import utc_now_iso
 
 
-def promotion_intent_notice(task_id: str, result: dict, *, refused: bool = False) -> str:
-    """Expose pending/held/not-started intent through the existing result reader; ``refused``: a refused start's too,
-    whose own result says why but not what was asked."""
+def promotion_intent_notice(task_id: str, result: dict) -> str:
+    """Expose pending/held/not-started intent through the existing result reader."""
     admission = result.get("promotion_admission") or {}
     status = admission.get("status")
-    if status == "not_started" or refused and status == "rejected" and result.get("promotion_intent"):
+    if status == "not_started":
         intent = result.get("promotion_intent") or {}
         arguments = {key: intent[key] for key in (
             "objective", "title", "expected_output", "project_id", "project_name", "workspace_root",
@@ -29,10 +28,7 @@ def promotion_intent_notice(task_id: str, result: dict, *, refused: bool = False
             "destination", "owner_quote", "owner_source", "model", "model_scope", "model_as_typed", "owner_words",
             "review_answer",
         ) if key in intent} | ({"mine": True} if intent.get("own_declared") is True else {})  # the declaration too
-        why = ("not_started. No admission began." if status == "not_started" else
-               f"not started ({admission.get('reason') or 'refused'})"
-               + _refusal_words(intent, admission.get("reason"), admission.get("detail")) + ".")
-        return (f"Task {task_id}: {why} An explicit retry is available: "
+        return (f"Task {task_id}: not_started. No admission began. An explicit retry is available: "
                 f"start_task({json.dumps(arguments, ensure_ascii=False)}). Nothing restarts automatically.")
     if result.get("status") != "requested" or status not in {"emitted", "unconfirmed"}:
         return ""
@@ -46,13 +42,15 @@ def promotion_intent_notice(task_id: str, result: dict, *, refused: bool = False
             "elapsed time alone cannot prove this work was not started. A new start_task creates a NEW task id.")
 
 
-def _refusal_words(intent: dict, reason: Any, detail: Any = "") -> str:
-    """``": <cause>[: <detail>]"`` of a refused start, in the words every tool result reads for its code."""
-    from ouroboros.tools.control_routing import _cause_words
+def refusal_words(reason: Any, detail: Any = "", *, mine: bool = False) -> str:
+    """``": <cause>[: <detail>][. <what own work may do instead>]"`` of a refused start: the words the owner's receipts
+    read for its code (``project_dialogue.ROUTING_REFUSAL_CAUSES``), or the code itself where that table has none."""
+    from ouroboros.project_dialogue import ROUTING_REFUSAL_CAUSES
+    from ouroboros.tools.control_routing import MINE_WAY_FORWARD
 
     reason, detail = str(reason or "").strip(), str(detail or "").strip().rstrip(".")
-    return (_cause_words(reason, mine=intent.get("own_declared") is True) or (f": {reason}" if reason else "")) + (
-        f": {detail}" if detail else "")
+    said = "".join(f": {part}" for part in (ROUTING_REFUSAL_CAUSES.get(reason, reason), detail) if part)
+    return said + (f". {MINE_WAY_FORWARD.rstrip('.')}" if mine and reason.startswith("consciousness_") else "")
 
 
 def start_letter(intent: dict, reason: Any = "", detail: Any = "", *, unknown: bool = False) -> str:
@@ -62,27 +60,11 @@ def start_letter(intent: dict, reason: Any = "", detail: Any = "", *, unknown: b
     if unknown:
         return (f"The program cannot tell whether task {named} started: it stopped in the middle of admitting it. "
                 f"get_task_result({tid!r}) shows what is recorded.")
-    return (f"Task {named} did not start{_refusal_words(intent, reason, detail)}. Nothing of it runs. "
-            f"Its whole assignment is kept: get_task_result({tid!r}).")
+    return (f"Task {named} did not start{refusal_words(reason, detail, mine=intent.get('own_declared') is True)}. "
+            f"Its whole assignment is kept: get_task_result({tid!r}, authority_fields=['promotion_intent']).")
 
 
 ACT_REFUSED = "act_refused"  # task metadata of a turn such a letter opened, with the act's token: it owes nobody words
-
-
-def told_in_its_room(metadata: Any, contract: Any = None) -> bool:
-    """Whether a refusal that comes back after this work ended is told in the room it lived in: my human's own work only,
-    not a place's, my own, a linked Ouroboros's letter or a live call. One rule for the promise in the tool's answer and
-    for the letter that keeps it (``supervisor.steering``)."""
-    from types import SimpleNamespace
-
-    from ouroboros.consciousness_authority import is_consciousness_origin
-    from ouroboros.dialogue_provenance import presence_caller_binding
-    from ouroboros.task_carrier import is_live_call
-
-    metadata = metadata if isinstance(metadata, dict) else {}
-    return (presence_caller_binding(SimpleNamespace(task_metadata=metadata, task_contract=contract)) is None
-            and not is_consciousness_origin(metadata) and not metadata.get("peer_letter")
-            and not is_live_call({"metadata": metadata}))
 
 
 def start_sender(intent: dict) -> str:

@@ -12,7 +12,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from ouroboros.dialogue_provenance import presence_root_carrier, presence_root_relation
-from ouroboros.tools.control_events import _promotion_pool_disabled_from_snapshot, return_promise, send_act
+from ouroboros.promotion_intent import refusal_words
+from ouroboros.tools.control_events import RETURN_PROMISE, _promotion_pool_disabled_from_snapshot, send_act
 from ouroboros.task_results import new_task_id
 from ouroboros.tool_access_paths import canonical_data_root
 from ouroboros.tools.registry import ToolContext
@@ -651,7 +652,7 @@ def _start_task(
     if disabled_reason:
         response = (
             f"⚠️ PROMOTE_REJECTED: task {tid} was not scheduled "
-            f"(worker_pool_unavailable: {disabled_reason}){_cause_words('worker_pool_unavailable')}. "
+            f"(worker_pool_unavailable: {disabled_reason}){refusal_words('worker_pool_unavailable')}. "
             "No project/workspace admission side effects were started."
         )
         return _finish_swarm_handoff(
@@ -755,7 +756,7 @@ def _start_task(
                                    place=bool(presence_carrier) and not private)
     response = (
         f'Queued: separate task {tid} "{card_title}" for {scope}, not started yet; its whole assignment is saved'
-        f"{repo_root_note}.{kind_note}{_files_note(evt, files)} {return_promise(ctx)} " + _result_path_note(metadata, tid)
+        f"{repo_root_note}.{kind_note}{_files_note(evt, files)} {RETURN_PROMISE} " + _result_path_note(metadata, tid)
         + (" It is the owner's private work: nothing it does reaches this conversation by itself, "
            "and it is not this turn's deferred work." if private else "")
         + (f"\n{effort_note}" if effort_note else "")
@@ -955,22 +956,3 @@ def _manage_project_folder(ctx: ToolContext, project_id: str, action: str = "vie
         outcome["note"] = ("Nothing changed. A change sends view.expected back with a reason." if view["actions"]
                            else "Nothing changed. This folder is in place; it is not moved from here.")
     return json.dumps({"ok": outcome["status"] in ("changed", "view"), **outcome}, ensure_ascii=False, default=str)
-
-
-def _cause_words(code: str, *, mine: bool = False) -> str:
-    """``": <words>"`` for a refusal code the host cause table explains, else "".
-
-    The machine prefix and the code stay exactly where readers parse them; the
-    words come from the ONE table the owner's receipts read
-    (``project_dialogue.ROUTING_REFUSAL_CAUSES``), so the mind reads the same
-    fact the owner does. A code without a row stays bare -- never a near-miss.
-    """
-    from ouroboros.project_dialogue import ROUTING_REFUSAL_CAUSES
-
-    phrase = ROUTING_REFUSAL_CAUSES.get(str(code or "").strip(), "")
-    if mine and str(code or "").startswith("consciousness_"):
-        way = MINE_WAY_FORWARD.rstrip(".")  # the caller ends the sentence
-        phrase = f"{phrase}. {way}" if phrase else way
-    return f": {phrase}" if phrase else ""
-
-

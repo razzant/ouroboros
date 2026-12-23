@@ -657,9 +657,6 @@ def _promote_chat_to_task_outcome(evt: Dict[str, Any], ctx: Any) -> Dict[str, An
         from supervisor.worker_promotion import _promotion_origin_error
         origin_error = _promotion_origin_error(evt)
         if not (origin_error or private_refusal) and str(evt.get("source") or "").strip() and not evt.get("_source_prepared"):
-            from supervisor.steering import hold_notes
-
-            hold_notes(ctx, task_id)
             threading.Thread(target=_prepare_promote_source_off_loop, args=(dict(evt), ctx), daemon=True,
                              name=f"promote-source-{task_id[:12]}").start()
             return {"status": "preparing", "task_id": task_id}
@@ -763,6 +760,7 @@ def _promote_chat_to_task_outcome(evt: Dict[str, Any], ctx: Any) -> Dict[str, An
                     **outcome,
                     "status": "unconfirmed",
                     "reason": str(receipt.get("reason") or "routing_receipt_persist_failed"),
+                    "queued": True,  # only its receipt line failed: its sender is owed no letter (``steering.owe_start``)
                 }
             from ouroboros.project_handoff import enqueue_project_handoff
 
@@ -930,10 +928,10 @@ def _handle_promote_chat_to_task(evt: Dict[str, Any], ctx: Any) -> Dict[str, Any
     """The one publication boundary of a promote: every outcome of the handler
     body — the reservation-blocked and unconfirmed early returns included —
     passes the host-initiated refusal notice, and what the start owes its own
-    sender (``steering.settle_start``), before it is returned. A picker's
+    sender (``steering.owe_start``), before it is returned. A picker's
     queued copy behind a later act on its card admits and says nothing."""
     from ouroboros.gateway.routing_decision import picker_claim_superseded
-    from supervisor.steering import settle_start
+    from supervisor.steering import owe_start
 
     outcome = None  # an exit by an exception settles as unknown
     try:
@@ -944,7 +942,7 @@ def _handle_promote_chat_to_task(evt: Dict[str, Any], ctx: Any) -> Dict[str, Any
         carrier = outcome.pop("_routing_notice_carrier", "") if isinstance(outcome, dict) else ""
         _notify_host_initiated_refusal(ctx, evt, outcome, carrier)
     finally:
-        settle_start(ctx, evt, outcome)
+        owe_start(ctx, evt, outcome, now=True)
     return outcome
 
 

@@ -69,7 +69,7 @@ def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, sum
     from ouroboros.dialogue_provenance import presence_caller_binding, presence_sender_origin
     from ouroboros.project_dialogue import AGENT_RECEIPT_ID_PREFIX
     from ouroboros.tools.control_routing import (
-        ISSUER_OWNER_TURN, _attach_client_surface, _routing_issuer, return_promise, send_act,
+        ISSUER_OWNER_TURN, RETURN_PROMISE, _attach_client_surface, _routing_issuer, send_act,
     )
     from ouroboros.store import StoreError
     from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, publish_no_effect
@@ -144,7 +144,7 @@ def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, sum
             meta={"reason_code": reason, "arrival_handed": True}))
     work = f'"{title}" ({target})' if title else target
     result = ((f"{handed} Its separate note: " if handed else "")
-              + f"Queued for {work}, not delivered yet; relay_id={relay_id}. {return_promise(ctx)} "
+              + f"Queued for {work}, not delivered yet; relay_id={relay_id}. {RETURN_PROMISE} "
                 "Nothing to check or send again.")
     if replyable:
         result += f"\nFor a reply confirming this handoff, use finish_task(about_work={task_id!r}, …) so Replies address it."

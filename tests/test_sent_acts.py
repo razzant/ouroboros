@@ -98,7 +98,7 @@ def test_a_note_is_answered_at_once_and_told_once_when_the_late_lane_delivers_it
 
     [event] = desk.lane
     assert answer == (f'Queued for "Catalogue the moths" ({TARGET}), not delivered yet; relay_id={event["relay_id"]}. '
-                      "If it is refused, that comes back: here while this work runs, then in its room. "
+                      "If it is refused, that comes back here while this work runs, later to its room or its result. "
                       "Nothing to check or send again.")
     assert reads == [] and ctx._active_builtin_tool_result is None, "no look at the lane, and no error"
     assert desk.owed() == {event["relay_id"]: {"event": event}}, "saved whole before it was sent"
@@ -123,7 +123,7 @@ def test_a_start_is_answered_at_once_and_its_landing_carries_what_admission_knew
     tid = event["task_id"]
     assert answer.startswith(f'Queued: separate task {tid} "East case" for new project \'Moth Hall\', not started yet; '
                              "its whole assignment is saved."), answer
-    assert "here while this work runs, then in its room" in answer and "Not confirmed" not in answer
+    assert "here while this work runs, later to its room or its result." in answer and "Not confirmed" not in answer
     assert desk.owed() == {} and load_task_result(desk.root, tid)["promotion_intent"]["objective"] == "Draw the east case."
     # admission put it elsewhere, left a file out and attached a source: the queued answer could not say so
     create_project(desk.root, "real-room", name="Real Room")
@@ -180,8 +180,8 @@ def test_a_note_refused_while_its_sender_works_comes_back_as_one_system_letter(d
     assert letter["provenance"] == "system" and letter["source_task_id"] == TARGET
     assert letter["text"].startswith(f'Note to "Catalogue the moths" ({TARGET}), sent ')
     assert "UTC, was not delivered: that task is no longer running." in letter["text"]
-    assert 'Recorded about it: "Catalogue the moths" in Main' in letter["text"]
-    assert letter["text"].endswith('It said: "The east case is ready."')
+    assert letter["text"].endswith(
+        f'It said: "The east case is ready." get_task_result({TARGET!r}) shows what became of it.')
     assert desk.owed() == {} and desk.turns == [] and not desk.mail(TARGET)
     for _ in range(3):
         desk.tick()
@@ -279,9 +279,7 @@ def test_a_refusal_with_nobody_to_wake_stays_as_unread_mail(desk, case):
     if case == "closed":
         bind_task_to_project(desk.root, TELLER, "shut-room", chat, origin={"absent": "system"})
     ctx = desk.teller(chat=chat, **({} if case == "place" else metadata))
-    answer = _tell_task(ctx, TARGET, "Wait.")
-    if case in {"own", "hidden"}:
-        assert "after that it stays in this work's result" in answer, "promised only as far as it is true"
+    _tell_task(ctx, TARGET, "Wait.")
     desk.end(TARGET)
     desk.end(TELLER, "cancelled" if case == "stopped" else "completed")
     if case == "closed":
@@ -429,8 +427,8 @@ def test_a_start_the_restart_cut_is_told_and_never_started(desk, claimed):
     assert letter["text"] == (
         f'The program cannot tell whether task {tid} "East case" started: it stopped in the middle of admitting it. '
         f"get_task_result('{tid}') shows what is recorded." if claimed else
-        f'Task {tid} "East case" did not start: the program restarted before it was admitted. Nothing of it runs. '
-        f"Its whole assignment is kept: get_task_result('{tid}').")
+        f'Task {tid} "East case" did not start: the program restarted before it was admitted. '
+        f"Its whole assignment is kept: get_task_result('{tid}', authority_fields=['promotion_intent']).")
     assert desk.lane == [] and desk.pending == [] and desk.owed() == {}
 
 
@@ -500,66 +498,60 @@ def test_an_act_that_cannot_be_saved_is_never_sent(desk, monkeypatch):
 # --- 7. a start still being prepared --------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("outcome", ["admitted", "refused", "unconfirmed", "lost"])
-def test_notes_to_a_start_still_being_prepared_wait_for_its_real_mailbox(desk, monkeypatch, outcome):
-    """A cloned source forks the new work's drive, so its mail is read there: the notes wait for the admission, then go
-    out in order before it is dispatched, or come back when it is refused or nobody can tell, never waiting again."""
+def cloning(desk, monkeypatch, ctx):
+    """A start whose source is still being cloned: its id, and the event the clone's own thread was given."""
     from supervisor import events_project_routing as routing
 
-    desk.work(TELLER)
-    ctx = desk.teller()
     _start_task(ctx, "Draw it.", title="East case", source="https://example.invalid/cases.git")
     tid, clones = desk.lane[0]["task_id"], []
     monkeypatch.setattr(routing, "threading", SimpleNamespace(  # the clone runs off the loop, for as long as it takes
         Thread=lambda *, args, **_k: SimpleNamespace(start=lambda: clones.append(args[0]))))
     desk.catch_up()
-    assert _tell_task(ctx, tid, "First.").startswith(f'Queued for "East case" ({tid}), not delivered yet')
-    _tell_task(ctx, tid, "Second.")
+    return tid, clones.pop()
+
+
+def test_a_note_to_a_start_still_being_prepared_comes_back_at_once(desk, monkeypatch):
+    """Nobody knows yet which drive that start will read its mail from: the note is not parked, its sender sends it again."""
+    desk.work(TELLER)
+    ctx = desk.teller()
+    tid, _event = cloning(desk, monkeypatch, ctx)
+    _tell_task(ctx, tid, "First.")
     desk.catch_up()
-    assert not desk.mail(tid) and len(desk.owed()) == 2 and not letters(desk.mail(TELLER)), "neither delivered nor refused"
-    desk.tick()
-    assert len(desk.owed()) == 2
+    [letter] = letters(desk.mail(TELLER))
+    assert 'was not delivered: its start is not confirmed yet. It said: "First."' in letter["text"], letter["text"]
+    assert not desk.mail(tid) and desk.owed() == {}
 
-    drive = desk.root / "state" / "headless_tasks" / tid / "data"
-    drive.mkdir(parents=True)
 
-    def admit(event, _ctx):
-        if outcome == "unconfirmed":
-            raise OSError("the queue could not be read back")
-        if outcome == "refused":
-            return {"status": "needs_manual_target", "reason": "project_source_error", "detail": "no such branch.",
-                    "task_id": tid, "never_admitted": True}
-        desk.pending.append({"id": tid, "root_task_id": tid, "chat_id": 1, "drive_root": str(drive), "title": "East case"})
-        return {"status": "scheduled", "task_id": tid}
+@pytest.mark.parametrize("lost", [False, True], ids=["refused", "continuation_lost"])
+def test_a_start_whose_source_failed_is_told_once_and_keeps_its_assignment(desk, monkeypatch, lost):
+    from ouroboros.tools.control_task_results import _get_task_result
+    from supervisor import events_project_routing as routing
 
-    monkeypatch.setattr(workers, "promote_chat_to_task", admit)
-    if outcome == "lost":  # the clone's own thread cannot publish its continuation: the loop's next tick settles it
+    desk.work(TELLER)
+    ctx = desk.teller()
+    tid, event = cloning(desk, monkeypatch, ctx)
+    if lost:  # the clone's own thread cannot publish its continuation: the loop's next tick tells the sender
         monkeypatch.setattr("ouroboros.promotion_source.resolve_promote_source", lambda *a, **k: ("", "", "", "", False))
         with monkeypatch.context() as gone:
             gone.setattr(workers, "get_event_q", lambda *_a, **_k: SimpleNamespace(put=lambda _evt: 1 / 0))
-            routing._prepare_promote_source_off_loop(clones.pop(), desk.ctx)
-        assert len(desk.owed()) == 2 and not letters(desk.mail(TELLER)), "that thread only fills memory"
-        desk.tick()
+            routing._prepare_promote_source_off_loop(event, desk.ctx)
+        assert not letters(desk.mail(TELLER)), "that thread only fills memory"
     else:
-        desk.lane.append({**clones.pop(), "_source_prepared": True})
+        desk.lane.append({**event, "_source_prepared": True, "_source_error": "no such branch."})
         desk.catch_up()
+    desk.tick()
+    desk.tick()
+    [letter] = letters(desk.mail(TELLER))
     assert desk.owed() == {}
-    if outcome == "admitted":
-        assert [row["text"] for row in drain_owner_entries(drive, tid)] == ["First.", "Second."]
-        assert not desk.mail(tid) and not letters(desk.mail(TELLER))
+    if lost:
+        assert letter["text"].startswith(f'The program cannot tell whether task {tid} "East case" started')
         return
-    told = [row["text"] for row in letters(desk.mail(TELLER))]
-    cause = "that task did not start" if outcome == "refused" else "its start is not confirmed"
-    assert len(told) == 3 and all(f"was not delivered: {cause}. It said:" in text for text in told[:2]), told
-    if outcome != "refused":
-        assert told[2].startswith(f'The program cannot tell whether task {tid} "East case" started')
-        return
-    assert told[2] == (f'Task {tid} "East case" did not start: the project folder could not be attached: no such branch. '
-                       f"Nothing of it runs. Its whole assignment is kept: get_task_result('{tid}').")
-    from ouroboros.tools.control_task_results import _get_task_result
-
-    kept = _get_task_result(ctx, tid)
-    assert "the project folder could not be attached" in kept and '"objective": "Draw it."' in kept
+    assert letter["text"] == (
+        f'Task {tid} "East case" did not start: the project folder could not be attached: no such branch. '
+        f"Its whole assignment is kept: get_task_result('{tid}', authority_fields=['promotion_intent']).")
+    assert '"objective": "Draw it."' in _get_task_result(ctx, tid, authority_fields=["promotion_intent"]), "the named reader"
+    ordinary = _get_task_result(ctx, tid)
+    assert "[SUBTASK_OUTCOME]" in ordinary and "project_source_error" in ordinary, "a refused start is an ordinary result"
 
 
 # --- 8. a reply about it, and a place's deferred work --------------------------------------------------------------

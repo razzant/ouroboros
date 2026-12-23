@@ -1369,7 +1369,7 @@ def test_a_source_that_cannot_be_prepared_starts_nothing_and_keeps_its_cause(
         tid = event["task_id"]
         assert out.startswith(f"Queued: separate task {tid} ") and "nothing it does reaches this conversation" in out, out
         [letter] = [row["letter"] for row in obligations.members(r.root, obligations.SENT_NOTES).values()]
-        assert f"did not start: the project folder could not be attached: {detail}. Nothing of it runs." in letter, letter
+        assert f"did not start: the project folder could not be attached: {detail}. Its whole assignment" in letter, letter
         assert not host.PENDING and not hasattr(ctx, "_swarm_handoff_attempt")
         assert tid not in task_queue.ADMISSION_RESERVATIONS
         assert [project["id"] for project in list_projects(r.root)] == projects

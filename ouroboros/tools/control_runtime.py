@@ -14,6 +14,7 @@ from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, comple
 import inspect
 import logging
 
+from ouroboros.tools.control_events import _handed_to
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.utils import run_cmd, utc_now_iso
 
@@ -1381,14 +1382,6 @@ def _effort_switch(ctx: ToolContext, requested: str) -> tuple[str, str]:
              else f"my human's recommended level ({holding})")
     return "", (f"effort={requested} not applied: Main works at {where}; deeper thinking is "
                 "delegated — schedule_subagent(effort=…).")
-
-
-def _handed_to(ctx: ToolContext | None, work: str) -> bool:
-    """Whether this owner turn sent WORK a note or started it: a reply about it is addressed there, landed or not."""
-    from ouroboros.tools.control_routing import ISSUER_OWNER_TURN, _routing_issuer
-
-    return (any(act.get("about_work") == work for act in getattr(ctx, "unconfirmed_routing_acts", None) or ())
-            and _routing_issuer(ctx)["kind"] == ISSUER_OWNER_TURN)
 
 
 def _spoke_live_to_my_human(ctx: ToolContext | None) -> bool:

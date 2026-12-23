@@ -354,7 +354,7 @@ def _get_task_result(
         ))
     from ouroboros.promotion_intent import promotion_intent_notice
 
-    notice = promotion_intent_notice(task_id, data, refused=True)
+    notice = promotion_intent_notice(task_id, data)
     if notice:
         return _publish_tool_result(ctx, ToolResult(status="unavailable", code="LEGACY_UNAVAILABLE", text=notice))
     if authority_fields is not None or source_only and include_authority and not other_source:

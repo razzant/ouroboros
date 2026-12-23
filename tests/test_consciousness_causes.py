@@ -404,12 +404,14 @@ def test_a_declared_start_is_refused_typed_before_anything_is_staged(promote_roo
 
 
 def test_a_declared_start_refused_by_the_cap_or_allowance_says_what_to_do_instead():
-    from ouroboros.tools.control_routing import MINE_WAY_FORWARD, _cause_words
+    from ouroboros.promotion_intent import refusal_words
+    from ouroboros.tools.control_routing import MINE_WAY_FORWARD
 
-    for code in ("consciousness_task_limit", "consciousness_allowance_exhausted"):
-        assert MINE_WAY_FORWARD.rstrip(".") in _cause_words(code, mine=True)
-        assert MINE_WAY_FORWARD.rstrip(".") not in _cause_words(code)
-    assert MINE_WAY_FORWARD.rstrip(".") not in _cause_words("worker_pool_unavailable", mine=True)
+    way = MINE_WAY_FORWARD.rstrip(".")
+    for code in ("consciousness_task_limit", "consciousness_allowance_exhausted"):  # codes the cause table has no words for
+        assert refusal_words(code, "2 of 2 already live.", mine=True) == f": {code}: 2 of 2 already live. {way}"
+        assert refusal_words(code) == f": {code}"
+    assert refusal_words("worker_pool_unavailable", "no_workers", mine=True) == ": no worker is available right now: no_workers"
 
 
 def test_a_declared_stamp_carries_no_owner_schedules_writer_kind():

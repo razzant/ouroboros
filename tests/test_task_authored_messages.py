@@ -419,14 +419,14 @@ def test_a_bind_that_lands_after_a_lost_ack_is_discoverable_from_the_durable_bin
 ):
     """(f) The look times out while the handler still binds: the tool reports the move as
     queued (never scoped), and the next call reads the durable truth."""
-    import ouroboros.tools.control_events as control_events
+    from ouroboros import routing_wait
     from ouroboros.project_facts import project_id_from_display_name
     from ouroboros.projects_registry import project_id_for_task
     from ouroboros.tools.control import _move_to_project
 
     tmp_path = _projects_root
     monkeypatch.setattr(
-        control_events, "_wait_for_routing_annotation",
+        routing_wait, "wait_for_routing_annotation",
         lambda *_a, **_k: {"status": "unconfirmed", "reason": "confirmation_timeout"},
     )
     supervisor = _supervisor(tmp_path, running={"t-root": {"task": {"id": "t-root", "project_id": ""}}})

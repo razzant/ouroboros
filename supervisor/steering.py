@@ -6,7 +6,7 @@ owner quotes and the teller's own contextual note, independently of its lane.
 
 A note or a start was answered "queued", so its refusal comes back to whoever sent
 it: one letter, kept on a row of ``obligations.SENT_NOTES`` until somebody has it
-(``settle_start``, ``return_letters``). What landed wakes nobody.
+(``owe_start``, ``return_letters``). What landed wakes nobody.
 """
 
 from __future__ import annotations
@@ -288,8 +288,7 @@ def _deliver_steer(evt: Dict[str, Any], ctx: Any) -> Tuple[str, str]:
     reported, never silently respawned.
 
     ``landed``: the mailbox holds it, and nothing that fails after the append takes that back. ``refused``: it holds
-    nothing. ``unknown``: its write could not be verified. ``waiting``: the target is a start whose source is still being
-    prepared, and only its admission chooses the drive its mail is read from (``settle_start`` sends the note then).
+    nothing. ``unknown``: its write could not be verified.
     """
     target = str(evt.get("target_task_id") or "").strip()
     message = str(evt.get("message") or "")
@@ -334,9 +333,6 @@ def _deliver_steer(evt: Dict[str, Any], ctx: Any) -> Tuple[str, str]:
             (row for row in list(pending or []) if isinstance(row, dict) and str(row.get("id") or "") == target),
             None,
         )
-
-    if not isinstance(task, dict) and evt.get("relay_id") and target in _waiting(ctx):
-        return "waiting", ""
 
     target_label = ""
     evt = {**evt, "relay_target": task}
@@ -499,7 +495,7 @@ def _deliver_steer(evt: Dict[str, Any], ctx: Any) -> Tuple[str, str]:
                     fence_generation_changed = True
     except Exception:
         log.warning("steer_task delivery failed for task %s", target, exc_info=True)
-        if drive is not None and (relay_entry := _held_relay(drive, target, relay_id)):
+        if drive is not None and (relay_entry := _held_relay(ctx, {**evt, "relay_id": relay_id}, drive)):
             status, reason = "delivered", ""  # the append landed: what failed came after it
         else:
             refused = refuse("mailbox_write_failed")
@@ -533,13 +529,17 @@ def _deliver_steer(evt: Dict[str, Any], ctx: Any) -> Tuple[str, str]:
     return "unknown", reason
 
 
-def _held_relay(drive: pathlib.Path, target: str, relay_id: str) -> Dict[str, Any]:
-    """The whole relay row TARGET's mailbox holds under this relay id; ``{}`` for none, or an unreadable mailbox."""
+def _held_relay(ctx: Any, evt: Dict[str, Any], drive: Optional[pathlib.Path] = None) -> Dict[str, Any]:
+    """The relay row the target's own mailbox holds for this note; ``{}`` for none, or an unreadable mailbox."""
     from ouroboros.owner_mailbox import _mailbox_path, iter_mail_records
+    from ouroboros.work_reply import _live_task
+    from supervisor.queue_timeouts import _task_drive_for_task
 
+    target = str(evt["target_task_id"])
+    drive = drive or _task_drive_for_task(_live_task(ctx, target)[0], target, canonical=ctx.DRIVE_ROOT)
     try:
         return next((row for row in iter_mail_records(_mailbox_path(drive, target))
-                     if row.get("msg_id") == f"relay:{relay_id}:{target}"), {})
+                     if row.get("msg_id") == f"relay:{evt['relay_id']}:{target}"), {})
     except (OSError, ValueError):
         return {}
 
@@ -553,17 +553,14 @@ def _handle_steer_task(evt: Dict[str, Any], ctx: Any) -> None:
         if not evt.get("relay_id"):
             raise
         log.warning("steer_task: the note to %s failed before its delivery", evt.get("target_task_id"), exc_info=True)
-        outcome, reason = ("landed", "") if _note_landed(ctx, evt) else ("refused", "mailbox_write_failed")
+        outcome, reason = ("landed", "") if _held_relay(ctx, evt) else ("refused", "mailbox_write_failed")
     if not evt.get("relay_id"):
         return
-    token = str(evt["relay_id"])
-    if outcome == "waiting":
-        _waiting(ctx)[str(evt["target_task_id"])].append(evt)
-    elif outcome == "landed":
-        _drop_row(ctx, token)
+    if outcome == "landed":
+        _drop_row(ctx, str(evt["relay_id"]))
     else:
-        _owed(ctx)[token] = _note_debt(evt, outcome, reason)
-        _pay(ctx, token)
+        _owe(ctx, evt, outcome, reason)
+        _pay(ctx, str(evt["relay_id"]))
 
 
 # --- letters: a refused or unknown act comes back to whoever sent it ----------------------------------------------
@@ -576,11 +573,17 @@ def _owed(ctx: Any) -> Dict[str, Dict[str, Any]]:
     return ctx.__dict__.setdefault("_owed_act_letters", {})
 
 
-def _waiting(ctx: Any) -> Dict[str, list]:
-    """Notes to starts still being prepared, in the order they were sent; their rows stay owed. A start is a key here only
-    while its source thread runs (``hold_notes``), never by what its record says: a note parked on a start that nobody
-    will settle would wait for ever."""
-    return ctx.__dict__.setdefault("_waiting_notes", {})
+def _owe(ctx: Any, evt: Dict[str, Any], outcome: str, reason: str, detail: str = "", **facts: Any) -> str:
+    """This note or start was refused, or nobody can tell: its sender is owed a letter. The act's token. Any thread may
+    ask: this only fills memory."""
+    from ouroboros.promotion_intent import start_sender
+
+    start, token = evt.get("type") == "promote_chat_to_task", str(evt.get("routing_token") or evt.get("relay_id"))
+    _owed(ctx).setdefault(token, {
+        "event": evt, "start": start, "teller": start_sender(evt) if start else str(_issuer(evt).get("task_id") or ""),
+        "target": str(evt.get("task_id" if start else "target_task_id") or ""),
+        "outcome": outcome, "reason": reason, "detail": detail, **facts})
+    return token
 
 
 def _sent_at(evt: Dict[str, Any]) -> str:
@@ -595,10 +598,7 @@ def _drop_row(ctx: Any, token: str) -> None:
     from ouroboros.store import acquisition_budget
 
     root = ctx.DRIVE_ROOT
-
-    def drop() -> None:
-        obligations.remove(root, obligations.SENT_NOTES, token)
-
+    drop = lambda: obligations.remove(root, obligations.SENT_NOTES, token)  # noqa: E731
     try:
         with acquisition_budget(0):
             drop()
@@ -606,218 +606,146 @@ def _drop_row(ctx: Any, token: str) -> None:
         custody_owed.owe(("sent_note", str(root), token), drop, label=token)
 
 
-def _note_debt(evt: Dict[str, Any], outcome: str, reason: str, **facts: Any) -> Dict[str, Any]:
-    return {"event": evt, "teller": str(_issuer(evt).get("task_id") or ""), "target": str(evt["target_task_id"]),
-            "outcome": outcome, "reason": reason, **facts}
-
-
-def _note_letter(ctx: Any, debt: Dict[str, Any]) -> str:
-    """The letter of a note that was refused, or whose write nobody could verify, in the words of the one cause table."""
-    from types import SimpleNamespace
-
+def _letter(ctx: Any, debt: Dict[str, Any]) -> str:
+    """What the act's sender reads, in the words of the one cause table (a start's: ``promotion_intent.start_letter``)."""
     from ouroboros.owner_relay import quote_receipt_address
     from ouroboros.project_dialogue import ROUTING_REFUSAL_CAUSES
     from ouroboros.projects_registry import task_presentation_name
+    from ouroboros.promotion_intent import start_letter
     from ouroboros.task_results import load_task_result
-    from ouroboros.tools.core_task_mail import ended_work_facts
 
-    root, evt, target = ctx.DRIVE_ROOT, debt["event"], debt["target"]
-    record = load_task_result(root, target) or {}
+    evt, target, reason, unknown = debt["event"], debt["target"], debt["reason"], debt["outcome"] == "unknown"
+    if debt["start"]:
+        return start_letter(evt, reason, debt["detail"], unknown=unknown)
+    record = load_task_result(ctx.DRIVE_ROOT, target) or {}
     title = task_presentation_name(record, fallback="")
     work = f'"{title}" ({target})' if title else target
-    if debt["outcome"] == "unknown":
+    if unknown:
         return (f"The program cannot tell whether the note to {work}, sent {_sent_at(evt)} UTC, arrived: its mailbox write "
                 "could not be verified. Read that work before repeating it.")
-    admission = str((record.get("promotion_admission") or {}).get("status") or "scheduled")
-    if admission != "scheduled" and debt["reason"] == "target_unknown":  # it never ran, so "no longer" would be untrue
-        cause, facts = "its start is not confirmed" if admission in {"emitted", "unconfirmed"} else "that task did not start", ""
-    else:  # the facts its own turn would read beside a refusal at the door
-        teller = load_task_result(root, debt["teller"]) or {}
-        cause = ROUTING_REFUSAL_CAUSES.get(debt["reason"], debt["reason"])
-        facts = ended_work_facts(SimpleNamespace(
-            drive_root=root, budget_drive_root=root, task_id=debt["teller"], is_direct_chat=True,
-            task_metadata=teller.get("metadata") or {}, task_contract=teller.get("task_contract") or {}), target)
-    note = str(evt.get("message") or "")
+    cause = ROUTING_REFUSAL_CAUSES.get(reason, reason)
+    if reason == "target_unknown" and record.get("status") == "requested":  # it never ran, so "no longer" would be untrue
+        cause = "its start is not confirmed yet"
+    elif reason == "target_unknown" and (record.get("promotion_admission") or {}).get("status") in {"rejected", "not_started"}:
+        cause = "that task did not start"
     quoted = [address for quote in evt.get("quotes") or []
               if (address := quote_receipt_address(quote.get("source") or {}, quote.get("owner_row") or {}))]
-    return (f"Note to {work}, sent {_sent_at(evt)} UTC, was not delivered: {cause}.{facts}"
-            + (f' It said: "{note}"' if note.strip() else "")
-            + (f" It quoted my human: {', '.join(quoted)}." if quoted else ""))
+    return (f"Note to {work}, sent {_sent_at(evt)} UTC, was not delivered: {cause}."
+            + (f' It said: "{evt["message"]}"' if str(evt.get("message") or "").strip() else "")
+            + (f" It quoted my human: {', '.join(quoted)}." if quoted else "")
+            + (f" get_task_result({target!r}) shows what became of it." if record else ""))
 
 
-def _keep_letter(ctx: Any, token: str, debt: Dict[str, Any]) -> bool:
-    """Put the letter on the act's row. False when none is owed: a note's row is gone, so it was settled before; or an
-    unconfirmed start's record says it IS queued, and only its receipt line failed."""
-    from ouroboros import store
-    from ouroboros.obligations import SENT_NOTES
-    from ouroboros.task_results import load_task_result
+def _my_humans(work: Dict[str, Any]) -> bool:
+    """My human's own work: not a place's, my own, a linked Ouroboros's letter or a live call."""
+    from ouroboros.consciousness_authority import is_consciousness_origin
+    from ouroboros.dialogue_provenance import presence_task_binding
+    from ouroboros.task_carrier import is_live_call
 
-    if "letter" not in debt:
-        debt["letter"] = _note_letter(ctx, debt)
-    if debt.get("unconfirmed"):
-        admission = (load_task_result(ctx.DRIVE_ROOT, debt["target"]) or {}).get("promotion_admission") or {}
-        if admission.get("queue_snapshot_persisted") is True:
-            return False
-    with store.open_store(ctx.DRIVE_ROOT, write=True) as txn:
-        if "event" in debt and txn.get_row(SENT_NOTES, token) is None:
-            return False
-        txn.put_row(SENT_NOTES, token, {key: debt[key] for key in ("teller", "target", "letter")})
-    debt["kept"] = True
-    return True
+    metadata = work.get("metadata") if isinstance(work.get("metadata"), dict) else {}
+    return (presence_task_binding(work) is None and not is_consciousness_origin(metadata)
+            and not metadata.get("peer_letter") and not is_live_call(work))
 
 
-def _mail_letter(ctx: Any, token: str, debt: Dict[str, Any], tid: str, logical: str, *, states=("reading", "paused")) -> str:
-    """``taken`` once TID's mailbox holds the letter, for its next boundary; ``not_reading`` when TID is in none of
-    ``states``; ``later`` when neither is proved now (a busy lock or store, an append without its receipt): the same id
-    is written once."""
-    from ouroboros.owner_mailbox import write_task_message
-    from ouroboros.work_reply import letter_reader
-
-    drive, state = letter_reader(ctx, tid, logical)
-    if drive is None:
-        return "not_reading"  # no live row: nothing is written into the drive of an ended work
-    seen = ""
-
-    def admit() -> bool:
-        nonlocal seen
-        try:
-            seen = state()
-        except Exception:
-            log.debug("act %s: whether %s still reads is unknown now", token, tid, exc_info=True)
-        return seen in states
-
-    if write_task_message(drive, debt["letter"], tid, admit=admit, **_letter_facts(token, debt)):
-        return "taken"
-    return "not_reading" if seen and seen not in states else "later"
-
-
-def _letter_facts(token: str, debt: Dict[str, Any]) -> Dict[str, Any]:
-    """How a letter is written into any mailbox: a host message about its target, once per mailbox, typed so that a
-    final answer waits for it one round and a sleep on that very work ends (``loop_round_limits``, ``model_sleep``)."""
-    return {"source_task_id": debt["target"], "provenance": "system", "msg_id": f"act-refused:{token}", "once": True,
-            "work_attention": {"kind": "act_refused", "task_id": debt["target"], "waiting_for_task_id": debt["target"],
-                               "episode_id": token}}
-
-
-def _senders_room(root: Any, teller: str, logical: str) -> Tuple[str, Dict[str, Any]]:
-    """Where an ended work of my human's is answered now: ``("open", {chat, project_id, address})``, the room it lived in
-    and, when its own turn answered a Telegram chat, that address without its anchor. ``later``: its end or a hold over it
-    is not settled. ``none``: it was stopped or failed, it was a place's, my own or a call, or its room is closed, deleted
-    or hidden."""
+def _senders_room(root: Any, teller: str, logical: str) -> Optional[Dict[str, Any]]:
+    """Where an ended work of my human's is answered now: its room (chat, project) and, when its own turn answered a
+    Telegram chat, that address without its anchor. ``{}`` while its end or a hold over it is not settled. None when it
+    was stopped or failed, was not my human's (``_my_humans``), or its room is closed, deleted or hidden."""
     from ouroboros.chat_references import reply_transport_from_metadata
     from ouroboros.dialogue_store import OWNER_ROOMS
     from ouroboros.extension_late_result import letter_source_state
     from ouroboros.project_admission import reserved_project_for_chat
     from ouroboros.projects_registry import PROJECT_ACTIVE, RoomResolver
-    from ouroboros.promotion_intent import told_in_its_room
     from ouroboros.task_results import load_task_result
     from ouroboros.task_status import SETTLED_STATUSES
 
-    work = load_task_result(root, teller, strict=True) or {}
+    work, head = (load_task_result(root, tid, strict=True) or {} for tid in (teller, logical))
     state = letter_source_state(root, task_id=teller) if work else "gone"
-    if state == "held" or work and state == "" and work.get("status") not in SETTLED_STATUSES:
-        return "later", {}
-    metadata = work.get("metadata") if isinstance(work.get("metadata"), dict) else {}
-    if state or not told_in_its_room(metadata, work.get("task_contract")):
-        return "none", {}
-    head = work if logical == teller else load_task_result(root, logical, strict=True) or {}
-    if head.get("status") not in SETTLED_STATUSES:
-        return "later", {}
+    if state == "held" or not state and not {work.get("status"), head.get("status")} <= SETTLED_STATUSES:
+        return {}
+    if state or not _my_humans(work):
+        return None
     chat = RoomResolver(root, strict=True)(teller) or head.get("chat_id")
-    if type(chat) is not int or not OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1]:
-        return "none", {}
-    project = reserved_project_for_chat(root, chat)
-    if project and (project.get("lifecycle") != PROJECT_ACTIVE or "closed" in project):
-        return "none", {}
-    return "open", {"chat": chat, "project_id": str(project.get("id") or ""),
-                    "address": reply_transport_from_metadata(root, metadata, anchor=False)}
+    project = reserved_project_for_chat(root, chat) if type(chat) is int else {}
+    if (type(chat) is not int or not OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1]
+            or project and (project.get("lifecycle") != PROJECT_ACTIVE or "closed" in project)):
+        return None
+    return {"chat": chat, "project_id": str(project.get("id") or ""),
+            "address": reply_transport_from_metadata(root, work.get("metadata") or {}, anchor=False)}
 
 
 def _live_turns(ctx: Any, room: Dict[str, Any]) -> list:
     """My human's conversation turns running in this room now: not a wake, a place's turn or a live call."""
-    from ouroboros.promotion_intent import told_in_its_room
     from supervisor.conversation_lane import conversation_row
 
-    found = []
-    for tid, meta in list(getattr(ctx, "RUNNING", {}).items()):
-        task = meta.get("task") if conversation_row(meta) else None
-        if (isinstance(task, dict) and task.get("chat_id") == room["chat"]
-                and str(task.get("project_id") or "") == room["project_id"]
-                and told_in_its_room(task.get("metadata"), task.get("task_contract"))):
-            found.append(tid)
-    return found
-
-
-def _open_turn(ctx: Any, token: str, debt: Dict[str, Any], room: Dict[str, Any]) -> bool:
-    """One ordinary turn in that room with the letter as its opening, never my human's words, as after a lost core
-    (``server_process.core_loss_recovery_turn``). A closed gate or a restart on its way is asked about first and waits for
-    a later tick, so nobody reads a refusal of a message they never sent."""
-    from ouroboros.chat_references import TURN_ADDRESS
-    from ouroboros.promotion_intent import ACT_REFUSED
-    from supervisor.worker_chat_lane import wake_gate_refusal
-
-    if wake_gate_refusal():
-        return False
-    if ctx.handle_chat_direct(room["chat"], f"{_ROOM_HEADING}\n{debt['letter']}", None, task_metadata={
-            "work_kind": "owner", ACT_REFUSED: token, **({"project_id": room["project_id"]} if room["project_id"] else {}),
-            **({TURN_ADDRESS: room["address"]} if room["address"] else {})}):
-        return True
-    # A refused admission past the open gates has already said so in that room: the letter stays as mail, never once a tick.
-    debt["quiet"] = True
-    return False
+    rows = [(tid, meta["task"]) for tid, meta in list(getattr(ctx, "RUNNING", {}).items())
+            if conversation_row(meta) and isinstance(meta.get("task"), dict)]
+    return [tid for tid, task in rows if task.get("chat_id") == room["chat"]
+            and str(task.get("project_id") or "") == room["project_id"] and _my_humans(task)]
 
 
 def _hand_over(ctx: Any, token: str, debt: Dict[str, Any]) -> bool:
     """Whether somebody has the letter: its sender while it reads or is paused, then a helper's root; once its last words
-    are surely out, the room it lived in, through my human's live turn there or one of its own; else nobody is woken and
-    it stays as unread mail in the sender's result. False: the next tick asks again."""
+    are surely out, the room it lived in, through my human's live turn there or one ordinary turn with the letter as its
+    opening, never my human's words (as after a lost core, ``server_process.core_loss_recovery_turn``); else nobody is
+    woken and it stays as unread mail in the sender's result. False: the next tick asks again."""
+    from ouroboros.chat_references import TURN_ADDRESS
     from ouroboros.owner_mailbox import write_task_message
+    from ouroboros.promotion_intent import ACT_REFUSED
     from ouroboros.store import acquisition_budget
     from ouroboros.unanswered_owner_mail import producer_may_send
-    from ouroboros.work_reply import letter_readers
+    from ouroboros.work_reply import letter_readers, mail_letter
+    from supervisor.worker_chat_lane import wake_gate_refusal
 
-    teller = debt["teller"]
+    root, teller, letter, about = pathlib.Path(ctx.DRIVE_ROOT), debt["teller"], debt["letter"], debt["target"]
+    # typed: a final answer waits for it one round, a sleep on that very work ends (loop_round_limits, model_sleep)
+    facts = {"source_task_id": about, "provenance": "system", "msg_id": f"act-refused:{token}", "work_attention": {
+        "kind": "act_refused", "task_id": about, "waiting_for_task_id": about, "episode_id": token}}
     with acquisition_budget(0):
         for tid, logical in letter_readers(ctx, teller):
-            if (heard := _mail_letter(ctx, token, debt, tid, logical)) != "not_reading":
+            if (heard := mail_letter(ctx, tid, logical, letter, **facts)) != "not_reading":
                 return heard == "taken"
             if producer_may_send(tid) is not False:
                 return False  # it reads no more, but its own last words may still be on their way
-        state, room = ("none", {}) if debt.get("quiet") else _senders_room(ctx.DRIVE_ROOT, teller, logical)
-        if state == "later":
+        room = None if debt.get("quiet") else _senders_room(root, teller, logical)
+        if room == {}:
             return False
-        for tid in _live_turns(ctx, room) if state == "open" else ():
-            if (heard := _mail_letter(ctx, token, debt, tid, tid, states=("reading",))) != "not_reading":
+        for tid in _live_turns(ctx, room) if room else ():
+            if (heard := mail_letter(ctx, tid, tid, letter, states=("reading",), **facts)) != "not_reading":
                 return heard == "taken"
-    if state == "open":
-        return _open_turn(ctx, token, debt, room)
-    with acquisition_budget(0):
-        return write_task_message(pathlib.Path(ctx.DRIVE_ROOT), debt["letter"], teller, **_letter_facts(token, debt))
+        if room is None:
+            return write_task_message(root, letter, teller, **facts)
+    if wake_gate_refusal():
+        return False  # asked first, so nobody reads a refusal of a message they never sent
+    if ctx.handle_chat_direct(room["chat"], f"{_ROOM_HEADING}\n{letter}", None, task_metadata={
+            "work_kind": "owner", ACT_REFUSED: token, **({"project_id": room["project_id"]} if room["project_id"] else {}),
+            **({TURN_ADDRESS: room["address"]} if room["address"] else {})}):
+        return True
+    debt["quiet"] = True  # past the open gates the refusal was told in that room: it stays mail, never asked once a tick
+    return False
 
 
 def _pay(ctx: Any, token: str) -> None:
-    """One attempt at one debt, on the supervisor loop: keep its letter on its row, then hand it over. No store read or
-    write here waits: what meets a busy one is tried again at the next tick."""
-    from ouroboros.store import StoreBusy, acquisition_budget
+    """One attempt at one debt, on the supervisor loop: its letter onto its row (a note's row that is gone was settled
+    before), then to somebody. What meets a busy store or mailbox is tried again at the next tick."""
+    from ouroboros import store
+    from ouroboros.obligations import SENT_NOTES
 
-    if (debt := _owed(ctx).get(token)) is None:
-        return
-    if "event" not in debt:
-        _send_waiting(ctx, debt["target"])  # a start that failed off this loop: its notes come back too
+    debt = _owed(ctx)[token]
     try:
-        if not debt["teller"]:
-            paid = True  # an act without a sender has nobody to tell
-        else:
-            with acquisition_budget(0):
-                kept = debt.get("kept") or _keep_letter(ctx, token, debt)
-            if not kept:
-                _owed(ctx).pop(token, None)
-                return
-            paid = _hand_over(ctx, token, debt)
-        if paid:
-            _owed(ctx).pop(token, None)
+        with store.acquisition_budget(0):
+            if debt["teller"] and not debt.get("kept"):
+                debt["letter"] = debt.get("letter") or _letter(ctx, debt)
+                with store.open_store(ctx.DRIVE_ROOT, write=True) as txn:
+                    if "event" in debt and not debt["start"] and txn.get_row(SENT_NOTES, token) is None:
+                        del _owed(ctx)[token]
+                        return
+                    txn.put_row(SENT_NOTES, token, {key: debt[key] for key in ("teller", "target", "letter")})
+                debt["kept"] = True
+        if not debt["teller"] or _hand_over(ctx, token, debt):  # an act without a sender has nobody to tell
+            del _owed(ctx)[token]
             _drop_row(ctx, token)
-    except StoreBusy:
+    except store.StoreBusy:
         log.debug("act %s: its letter waits for a busy store", token)
     except Exception:
         log.log(logging.DEBUG if debt.get("failed") else logging.WARNING, "act %s: its letter is still owed", token,
@@ -825,56 +753,21 @@ def _pay(ctx: Any, token: str) -> None:
         debt["failed"] = True
 
 
-def owe_start(ctx: Any, evt: Dict[str, Any], outcome: Dict[str, Any]) -> str:
-    """The letter a start owes its sender when it did not land, for the next tick: its token, or ``""`` when it owes none.
-    It landed, is still being prepared or was answered before (``replayed``), or the host sent it and tells my human
-    itself. Any thread may ask: this only fills memory."""
-    from ouroboros.promotion_intent import start_letter, start_sender
+def owe_start(ctx: Any, evt: Dict[str, Any], outcome: Any, *, now: bool = False) -> None:
+    """A start left its handler: when it did not land, its sender is told, ``now`` or at the next tick (any thread may
+    ask then). Nothing is owed when it is queued, whatever its receipt line did, is still being prepared or was answered
+    before, or when the host sent it and tells my human itself."""
+    from ouroboros.promotion_intent import start_sender
 
-    sender, target, status = start_sender(evt), str(evt.get("task_id") or ""), str(outcome.get("status") or "")
-    if not sender or outcome.get("replayed") or status in {"scheduled", "preparing"}:
-        return ""
-    detail = ": ".join(part for key in ("worker_pool_disabled_reason", "detail") if (part := str(outcome.get(key) or "")))
-    token, unconfirmed = str(evt.get("routing_token") or target), status == "unconfirmed"
-    _owed(ctx)[token] = {"teller": sender, "target": target, "unconfirmed": unconfirmed,
-                         "letter": start_letter(evt, outcome.get("reason"), detail, unknown=unconfirmed)}
-    return token
-
-
-def hold_notes(ctx: Any, target: str) -> None:
-    """This start's source is prepared on its own thread from now on: notes to it wait until it settles."""
-    _waiting(ctx).setdefault(target, [])
-
-
-def _send_waiting(ctx: Any, target: str) -> None:
-    """The notes that waited for this start go out in the order they were sent, before anything is dispatched to it. Its
-    list leaves first, so none waits twice."""
-    for note in _waiting(ctx).pop(target, ()):
-        _handle_steer_task({**note, "late": True}, ctx)
-
-
-def settle_start(ctx: Any, evt: Dict[str, Any], outcome: Any) -> None:
-    """A start left the supervisor's handler with any outcome but ``preparing``: the notes that waited for it go out, and
-    when it did not land its sender is told."""
-    outcome = outcome if isinstance(outcome, dict) else {"status": "unconfirmed"}
-    if outcome.get("status") == "preparing":
+    outcome = outcome if isinstance(outcome, dict) else {"status": "unconfirmed"}  # the handler raised
+    status = str(outcome.get("status") or "")
+    if (not start_sender(evt) or outcome.get("replayed") or outcome.get("queued")
+            or status in {"scheduled", "preparing"}):
         return
-    try:
-        _send_waiting(ctx, str(evt.get("task_id") or ""))
-        if token := owe_start(ctx, evt, outcome):
-            _pay(ctx, token)
-    except Exception:
-        log.warning("start %s: its sender was not told", evt.get("task_id"), exc_info=True)
-
-
-def _note_landed(ctx: Any, evt: Dict[str, Any]) -> bool:
-    """Whether the target's own mailbox holds this note."""
-    from supervisor.queue_timeouts import _task_drive_for_task
-
-    target = str(evt.get("target_task_id") or "")
-    row = (getattr(ctx, "RUNNING", {}).get(target) or {}).get("task") or next(
-        (row for row in getattr(ctx, "PENDING", ()) if row.get("id") == target), {})
-    return bool(_held_relay(_task_drive_for_task(row, target, canonical=ctx.DRIVE_ROOT), target, str(evt["relay_id"])))
+    detail = ": ".join(part for key in ("worker_pool_disabled_reason", "detail") if (part := str(outcome.get(key) or "")))
+    token = _owe(ctx, evt, "unknown" if status == "unconfirmed" else "refused", str(outcome.get("reason") or ""), detail)
+    if now:
+        _pay(ctx, token)
 
 
 def _read_rows(ctx: Any) -> None:
@@ -899,12 +792,11 @@ def _read_rows(ctx: Any) -> None:
                 continue
             receipt = recorded_act_receipt(root, {**evt, **relay_receipt_scope(evt)})
             status = str(receipt.get("status") or "")
-            if status in {"delivered", "read"} or _note_landed(ctx, evt):
+            if status in {"delivered", "read"} or _held_relay(ctx, evt):
                 _drop_row(ctx, token)
             elif status or stopped:
-                _owed(ctx).setdefault(token, _note_debt(
-                    evt, "unknown" if status == "unconfirmed" else "refused",
-                    str(receipt.get("reason") or "") or "a Panic stopped the program before it was delivered", **stopped))
+                _owe(ctx, evt, "unknown" if status == "unconfirmed" else "refused",
+                     str(receipt.get("reason") or "") or "a Panic stopped the program before it was delivered", **stopped)
             else:
                 resend.append({**evt, "late": True})
     for evt in resend:
