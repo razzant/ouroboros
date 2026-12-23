@@ -452,7 +452,7 @@ def test_promoted_self_body_requirement_reaches_the_contract_and_context_without
         result = entry.handler(tool_ctx, "Inspect this working copy", title="Working copy inspection",
                                project_id=project["id"],
                                workspace_root=str(workspace), **kwargs)
-        assert result.startswith("OK: task"), result
+        assert result.startswith("Queued to start: separate task"), result
         task = copy.deepcopy(host.pending[-1])
         assert events[-1][field] is bool(flag)
         assert task["task_contract"][field] is bool(flag)

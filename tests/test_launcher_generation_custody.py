@@ -300,9 +300,22 @@ class _Generation:
         return self.returncode
 
 
+class Latch(threading.Event):
+    """The launcher's stop latch: the pause before a restart waits on it, here as the ``launcher.time.sleep`` a test
+    put in place."""
+
+    def wait(self, timeout=None):
+        import launcher
+
+        if timeout is not None and not self.is_set():
+            launcher.time.sleep(timeout)
+        return self.is_set()
+
+
 def _lifecycle(launcher, monkeypatch, generations, events, *, intent="owner"):
     """``agent_lifecycle_loop`` with every effect it takes recorded in ``events``; ``os._exit`` raises SystemExit."""
-    monkeypatch.setattr(launcher, "_shutdown_event", threading.Event())
+    monkeypatch.setattr(launcher, "_shutdown_event", Latch())
+    monkeypatch.setattr(launcher, "hold_computer_awake", lambda: None)
     monkeypatch.setattr(launcher, "_agent_exit_before_ready", threading.Event())
     monkeypatch.setattr(launcher, "_agent_restart_requested", threading.Event())
     monkeypatch.setattr(launcher, "_launch_intent", intent)

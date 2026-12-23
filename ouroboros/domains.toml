@@ -226,6 +226,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/desktop_media.py" = "D18"
 "ouroboros/desktop_renderer.py" = "D18"  # a Linux window whose page renderer ended
 "ouroboros/desktop_autostart.py" = "D18"
+"ouroboros/stay_awake.py" = "D18"
 "ouroboros/windows_autostart.py" = "D18"
 "ouroboros/win_hosting.py" = "D18"  # Windows hosting readiness, the hosting switch and the setup receipt
 "ouroboros/win_hosting_setup.py" = "D18"  # Windows hosting Setup/Undo: plan, elevated launch, result custody, keys
@@ -806,7 +807,8 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/preflight_inventory.py" = "D06"  # a gate run's expected/executed test ids; compact durable records
 "ouroboros/preflight_case_facts.py" = "D06"  # side-effect-free facts about a pytest case, shared with CI
 "ouroboros/preflight_diagnosis.py" = "D06"  # formatting of hermetic gate blockers
-"ouroboros/preflight_reading.py" = "D06"  # serving-generation reader of local pre-commit evidence
+"ouroboros/preflight_lanes.py" = "D06"  # one gate run's sessions; its red tests asked again, then without the change
+"ouroboros/preflight_whose.py" = "D06"  # whose a red test is: this change's, or red before it
 "ouroboros/preflight_qualification.py" = "D06"  # exact-commit adoption evidence; publication stays full-only
 "ouroboros/preflight_receipts.py" = "D06"  # unsigned full/selected gate receipts and reviewer execution evidence
 "ouroboros/preflight_runner.py" = "D06"
@@ -1383,6 +1385,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "supervisor/consciousness_carriers.py" = "D08"
 "supervisor/queue_timeouts.py" = "D08"
 "supervisor/silence_attention.py" = "D08"
+"supervisor/unfinished_work.py" = "D08"
 "supervisor/task_model_wait.py" = "D08"
 "supervisor/queue_schedules.py" = "D08"
 "supervisor/schedule_lifecycle.py" = "D08"
@@ -1799,6 +1802,7 @@ lazy_only = [
   "D16->D07",
   "D16->D08",
   "D16->D09",
+  "D16->D10",
   "D16->D11",
   "D16->D14",
   "D16->D15",

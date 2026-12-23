@@ -36,7 +36,7 @@ _RESULTS_LOCK = threading.Lock()
 # The census's execution facts for a member (gateway/state.py), never a work's identity.
 _EXECUTION_FACTS = frozenset({"running", "owner_pause_warm", "owner_wait", "cancel_pending", "nothing_to_stop",
                               "tail_unknown", "convertible_to_project", "queue_custodied", "_presence_turn",
-                              "silence_attention", "queue_attempt", "task_attempt", "standard_retry", "close_unconfirmed",
+                              "silence_attention", "connection_wait", "queue_attempt", "task_attempt", "standard_retry", "close_unconfirmed",
                               "deadline_expired", "model_payer_root"})
 
 

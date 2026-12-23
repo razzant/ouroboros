@@ -354,9 +354,9 @@ def test_the_walks_end_keeps_an_unknown_outcome_with_its_own_attempt(tmp_path, m
     (msg, model, *_rest), _ctx, _tools = _walk(tmp_path, usage, progress)
     assert (msg, model, [text for text, _incident in progress]) == (None, "primary", [
         "Fallback: trying alt-a after a quota or billing refusal on primary.",
-        *(["Fallback: trying alt-b after an attempt with no known outcome on alt-a; the earlier attempt’s outcome and cost "
-           "stay unknown."] if eligible else []),
-        f"Fallback: the last attempt, on {'alt-b' if eligible else 'alt-a'}, has no known outcome; its outcome and cost stay unknown.",
+        *(["Fallback: trying alt-b after an attempt with no known outcome on alt-a; the earlier attempt’s outcome and any "
+           "unreported cost stay unknown."] if eligible else []),
+        f"Fallback: the last attempt, on {'alt-b' if eligible else 'alt-a'}, has no known outcome; its outcome and any unreported cost stay unknown.",
     ])
 
 
@@ -426,7 +426,7 @@ def test_a_route_already_spent_is_skipped_before_any_preparation(tmp_path, monke
     assert msg["content"] == "done" and model == "alt-d"
     assert prepared == dialed == ["alt-b", "alt-d"]
     assert [text for text, _incident in progress] == [
-        "Fallback: trying alt-b after an attempt with no known outcome on primary; the earlier attempt’s outcome and cost stay unknown.",
+        "Fallback: trying alt-b after an attempt with no known outcome on primary; the earlier attempt’s outcome and any unreported cost stay unknown.",
         "Fallback: trying alt-d after a temporary provider failure on alt-b.",
         "Fallback: alt-d is now the active route; it answered.",
     ]
@@ -558,7 +558,7 @@ def test_a_spent_reply_is_adopted_under_the_account_its_own_request_carried(tmp_
     # An opaque 400 is a rejected request, never a guessed context overflow.
     ({"_last_llm_error_kind": "bad_request"}, " after a rejected request on primary"),
     ({"_last_llm_error_kind": "provider_outcome_unknown"},
-     " after an attempt with no known outcome on primary; the earlier attempt’s outcome and cost stay unknown"),
+     " after an attempt with no known outcome on primary; the earlier attempt’s outcome and any unreported cost stay unknown"),
 ])
 def test_an_attempt_says_no_more_than_the_record_knows(tmp_path, monkeypatch, usage, reason):
     """The class the table has no words for reads as the owner's generic words; the

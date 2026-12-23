@@ -250,8 +250,6 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     ),
     "task_exception": (False, "agent.py:777 the attempt ran and crashed; an honest failure"),
     "capability_profile_mismatch": (False, "control_delegation.py:81 rejected delegate call"),
-    "target_not_steerable": (False, "tools/control_relay.py tell_task: the routed note was rejected or needs a manual target; the calling tool's TOOL_REPORTED_FAILURE meta, never a task terminal"),
-    "confirmation_timeout": (False, "tools/control_relay.py tell_task: the routing receipt did not confirm the note in time (it may still land); the calling tool's TOOL_REPORTED_FAILURE meta, never a task terminal"),
     "option_index_required": (False, "gateway/task_decision.py quiz-answer HTTP 400 validation; an owner-UI refusal, never a trial rail"),
     "action_invalid": (False, "gateway/task_decision.py rejects an unknown owner decision action (HTTP 400); no task transition"),
     "close_payload_invalid": (False, "gateway/task_decision.py rejects answer fields or a non-quiz target for closure (HTTP 400); no task transition"),

@@ -248,7 +248,7 @@ Ouroboros binds Ouroboros as the author, never the subject repository.
   answers are not one) or an internal-only refactor stays advisory. Disclosure
   alone (commit message, changelog) is not acceptance.
 - The `Ouroboros Body Layer` sets the severity of its own items and names the
-  body's addresses for items 4-9. Its replay note for item 4 and its editorial
+  body's addresses for items 4-9. Its note for item 4 and its editorial
   calibration of item 5 apply only to the body; other core severities remain
   unchanged.
 
@@ -365,11 +365,11 @@ Ownership` section is delivered beside them.
 
 - Item 4 (`tests_affected`): a change to what the Safety Supervisor flags (its
   prompt `prompts/SAFETY.md`, the evidence its check reads, or which calls reach
-  it) is not "only docs changed". Its evidence is a replay of recorded checks
-  through the configured checker in both directions, with the counts in the
-  commit message or the pull request: the wrong flags that clear and the right
-  flags that stay. Its absence is advisory; where no checks are recorded, the
-  change says so.
+  it) is not "only docs changed": what could it now wrongly flag, and what could
+  it newly miss? `devtools/reask.py` can ask recorded checks again with the new
+  words or order. This is optional, and its absence is never a finding. A
+  comparison that was made says what cleared and what was newly missed, without
+  private words.
 - Item 5 (`architecture_doc`): the documents are `docs/ARCHITECTURE.md` /
   `docs/DEVELOPMENT.md` and their owning physical chapters; the rule is P6
   (present-tense map) and P7 (one home per fact) — see DEVELOPMENT.md
@@ -1050,8 +1050,8 @@ Nobody votes; the mind weighs every open objection and decides.
 Used by `review_change(subject="result")`: the mind asks for it, and under task review Required the host
 asks for it at a root delivery whose result carries produced work; task review Off refuses it. You review
 the RESULT of one task, not a code change. The host builds the subject, frozen at the call, in four parts:
-what was asked (the task, its owner's words and the claims it was held to, the latest accepted plan's
-`done_when` among them), the reply the task gives, what the task produced (files and effects, named by path,
+what was asked (the task, its owner's words and the claims it was held to: those set with the task, else
+the `done_when` of its plan's latest revision, objections open or not), the reply the task gives, what the task produced (files and effects, named by path,
 content hash and exact retained copy, with text excerpts inline) and the host-attested verification receipts.
 
 **One question: does this result do what was asked?**
@@ -1129,7 +1129,7 @@ aggregates `NOT_PERFORMED`, never PASS.
 
 | # | item | what to check | severity when FAIL |
 |---|------|---------------|--------------------|
-| 1 | intent_alignment | Does the staged change actually fulfill the intended transformation, not merely touch related files? | critical if the incompleteness is concrete and evidenced; otherwise advisory |
+| 1 | intent_alignment | Does the staged change actually fulfill the intended transformation, not merely touch related files? When the brief carries a plan that this change follows, compare the change with the plan's latest text: what it promised and is not here, and what is here that neither it, the owner nor an earlier finding asked for. The plan is the author's account, not law: the owner's words and the goal stand above it, one change may be a slice of it, another means or file list alone is no defect, and a text the council never answered about is a fact to weigh, not a fault. | critical if the incompleteness is concrete and evidenced; otherwise advisory |
 | 2 | forgotten_touchpoints | Are there specific coupled files, tests, prompts, docs, configs, or sibling paths that must also change? Name the exact file(s) or symbol(s). | critical if a required touchpoint is concretely omitted; otherwise advisory |
 | 3 | cross_surface_consistency | If behavior changed, do the surfaces that describe it still say what it does — prompts, docs, comments, tool descriptions, automation, user-visible workflow — and do they agree with each other? Severity follows the shared `Critical surface whitelist`: a whitelisted surface (release metadata, tool schema, module map, behavioural documentation of what a tool or command does at runtime, safety contracts) that is now false is critical; commentary, wording and style are advisory. | critical if a whitelisted surface is concretely false; otherwise advisory |
 | 4 | regression_surface | Does wider repository context show a concrete sibling path, migration edge, or parallel flow that remains broken or incomplete after this change? | critical if it leaves a concrete broken/incomplete path; otherwise advisory |

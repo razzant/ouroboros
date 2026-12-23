@@ -718,12 +718,12 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
             or recovered_files["protected"] or recovered_files["errors"]), recovery_report=recovered_files))
 
         previous_fault = previous_fault_parts(held_saved_work_count(PENDING))  # the last generation's fault, if one
-        if restored_pending > 0 or interrupted_running or previous_fault:
+        parts = restored_queue_parts(restored_pending, PENDING, DATA_DIR)
+        if parts or interrupted_running or previous_fault:
             st_boot = load_state()
             if st_boot.get("owner_chat_id"):
                 # The second clause states an INTENT, not an outcome: restore only fences an interrupted task with a
                 # durable cancel intent; cancellation custody writes its terminal a watchdog window later (task_lifecycle._INTENT_WATCHDOG_MIN_AGE_SEC).
-                parts = restored_queue_parts(restored_pending, PENDING, DATA_DIR)
                 if interrupted_running:
                     count = len(interrupted_running)
                     noun = "task that was" if count == 1 else "tasks that were"
@@ -1186,13 +1186,14 @@ async def lifespan(app):
     def _extensions() -> None:  # reload enabled+reviewed extensions across restarts
         try:
             from ouroboros.config import get_skills_repo_path, load_settings as _load_settings
+            from ouroboros.extension_import_staging import retire_extension_import_trees
             from ouroboros.extension_loader import reload_all as _reload_extensions, set_ws_broadcaster as _set_extension_ws_broadcaster
             _set_extension_ws_broadcaster(broadcast_ws_sync)
-            repo_path = get_skills_repo_path()
             if not live:
                 log.info("Skipping extension reload_all against real DATA_DIR during pytest")
             else:
-                _reload_extensions(lifespan_drive_root, _load_settings, repo_path=repo_path or None)
+                _reload_extensions(lifespan_drive_root, _load_settings, repo_path=get_skills_repo_path() or None)
+                retire_extension_import_trees(lifespan_drive_root)  # before a worker loads any
         finally:
             _extensions_ready.set()  # loaded or not, the subscribers that exist are registered: the supervisor may start
 

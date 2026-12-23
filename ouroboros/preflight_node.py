@@ -107,8 +107,8 @@ def node_environment(env: dict, node: Optional[str] = None) -> dict:
 
 def node_scope_error(result: Optional[dict], owed) -> str:
     """Why the lane's ``result`` cannot stand for ``owed``, the web tests a bound workload names (``None``: no proof
-    to mint), or ``""``. Only the files its green run proved count (``ran``, its argv's), exactly those: a count or an
-    exit status alone could hide a floor run in place of the whole lane (#5253)."""
+    to mint), or ``""``. Only the files its run took to its own end count (``ran``, its argv's), exactly those: a count
+    or an exit status alone could hide a floor run in place of the whole lane (#5253)."""
     ran = (result or {}).get("ran") or []
     if owed is None or sorted(ran) == sorted(owed):
         return ""
@@ -136,14 +136,17 @@ def run_node_tests(
     timeout: Optional[float],
     max_output: int,
     files=None,
+    *,
+    alone: bool = False,
 ) -> Optional[dict]:
     """Run the candidate's browser-module tests (all, or ``files``) once, contained, or block typed.
 
     ``files`` (web-relative) is a selected run's Node floor (``test_selection.node_scope``); ``None`` runs every
-    web test. Returns ``None`` while the lane is inactive (no ``web/tests/*.test.js`` in
-    the candidate). Otherwise a small result dict whose ``error`` key carries
-    the bounded typed diagnosis — ``None`` on green, when ``ran`` lists the files
-    proved, for the caller to match to its workload. The caller runs this as
+    web test. ``alone`` runs one file at a time (red ones asked again). Returns ``None`` while the lane is inactive
+    (no ``web/tests/*.test.js`` in the candidate). Otherwise a small result dict whose ``error`` key carries
+    the bounded typed diagnosis — ``None`` on green. A run that reached its own end, green or with failed tests, names
+    in ``ran`` the files it ran, for the caller to match to its workload, and in ``journal`` the record of each test
+    (``preflight_whose.NODE_REPORTER``). The caller runs this as
     the FIRST consumer of the shared preflight budget, before any pytest pass.
     ``reap_error`` is the container's reason when a process the lane spawned
     was not proven gone (empty otherwise): the caller then keeps the tree.
@@ -203,13 +206,23 @@ def run_node_tests(
     # lane closes by scrubbing PYTEST_* (see _preflight_env).
     env = pr._preflight_env(temp_root, worktree, cwd=pathlib.Path(worktree) / WEB_DIR, node=node)  # its children too
     env.pop("NODE_OPTIONS", None)
-    from ouroboros.test_evidence import FileOutput
+    from ouroboros.preflight_whose import NODE_REPORTER
+    from ouroboros.test_evidence import EVIDENCE_ENV, FileOutput
 
     capture = FileOutput(temp_root, "node")
+    reporter = pr.probe_dir(temp_root) / "ouroboros_node_reporter.mjs"
+    reporter.parent.mkdir(parents=True, exist_ok=True)
+    reporter.write_text(NODE_REPORTER, encoding="utf-8")
+    evidence = pathlib.Path(env[EVIDENCE_ENV])
+    evidence.mkdir(parents=True, exist_ok=True)
+    journal = evidence / f"inventory-node-{len(list(evidence.glob('inventory-node-*.jsonl'))) + 1}.jsonl"
     proc = None
     # `--test-timeout` (Node >= 20.11): the per-test bound the pytest passes have (`--timeout=300`), so a hung
     # web test ends that test, not a full run that has no total deadline (owner 5A).
-    argv = [node, "--test", NODE_TEST_TIMEOUT_FLAG, f"--test-concurrency={env['PYTEST_XDIST_AUTO_NUM_WORKERS']}", *files]
+    argv = [node, "--test", NODE_TEST_TIMEOUT_FLAG,
+            f"--test-concurrency={1 if alone else env['PYTEST_XDIST_AUTO_NUM_WORKERS']}",
+            "--test-reporter=spec", "--test-reporter-destination=stdout",
+            f"--test-reporter={reporter.resolve().as_uri()}", f"--test-reporter-destination={journal}", *files]
     try:
         proc = container.spawn(argv, background=True, cwd=str(pathlib.Path(worktree) / WEB_DIR),
                                env=env, stdout=capture.stdout, stderr=capture.stderr)
@@ -266,6 +279,6 @@ def run_node_tests(
             "named below; both CI jobs run every web test, these included.",
             output, max_output,
         )
-    else:  # green and contained: the web tests it proved, as its argv named them
-        result["ran"] = list(files)
+    if not reap_error and returncode in (0, 1):  # it reached its own end: the web tests it ran, as its argv named them
+        result["ran"], result["journal"] = list(files), str(journal)
     return result

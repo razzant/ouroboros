@@ -10,6 +10,7 @@ from tests.test_planned_delegate_assignment import composed as composed, prepare
 from tests.test_swarm_host_admission import host  # noqa: F401
 from tests._stub_delegate_engines import stub_delegate_engines as stub_delegate_engines
 from tests._run_wait_shared import wake_now
+from tests.test_launcher_generation_custody import Latch
 
 
 
@@ -816,6 +817,7 @@ def test_launcher_exit_42_returns_work_only_to_the_start_it_lends_to(composed, m
             launcher._headless_signal_handler(None, None)  # use the latch without delivering a real signal
 
         monkeypatch.setattr(launcher.time, "sleep", between_generations)
+        monkeypatch.setattr(launcher, "_shutdown_event", Latch())
         monkeypatch.setattr(launcher._quit, "requested", type(launcher._shutdown_event)())
         launcher.agent_lifecycle_loop(1)
         assert starts == [None]

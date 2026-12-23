@@ -632,7 +632,7 @@ def test_only_a_complete_default_run_with_a_root_and_a_baseline_becomes_durable(
         assert (run["outcome"], run["relation"], run["differs"]) == ("passed", "same_bytes", ["workload"])
     assert exhibit.get("lanes", exhibit) == {
         "serial_escape": ["single"], "no_root": ["parallel", "serial"], "no_baseline": ["parallel", "serial"],
-        "focused_args": {"status": "not_run", "reason": "the green run's proof does not cover this candidate"}}[case]
+        "focused_args": {"status": "not_run", "reason": "the accepted run's proof does not cover this candidate"}}[case]
 
 
 @pytest.mark.parametrize("outcome", ["red", "timeout", "containment", "workers_lost", "parallel_empty"])
@@ -769,7 +769,7 @@ def test_the_exhibit_never_claims_a_run_for_a_candidate_edited_after_it(tmp_path
     (repo / "tests" / "test_parallel.py").write_text("def test_one():\n    assert False\n", encoding="utf-8")
     exhibit = receipts.execution_exhibit(ctx)
     [run] = exhibit.pop("observed")
-    assert exhibit == {"status": "not_run", "reason": "the green run's proof does not cover this candidate"}
+    assert exhibit == {"status": "not_run", "reason": "the accepted run's proof does not cover this candidate"}
     # The green run stays visible as what it was: a pass of the earlier bytes, not of these.
     assert (run["outcome"], run["relation"], run["differs"]) == ("passed", "other_bytes", ["tree"])
     section = receipts.execution_section({**exhibit, "observed": [run]})

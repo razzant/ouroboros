@@ -1304,7 +1304,7 @@ def test_what_this_calls_tests_did_is_decided_after_the_runner_returns(candidate
 
     monkeypatch.setattr(git, "_run_review_preflight_tests", runner("reused"))
     assert _gate(candidate) is None
-    assert label() == "not run: a passing run of this process already covers the candidate"
+    assert label() == "not run: an earlier run of this process already covers the candidate"
     monkeypatch.setattr(git, "_run_review_preflight_tests", runner("reused", receipt={"status": "reused"}))
     assert _gate(candidate) is None
     assert label() == "not run: an unsigned durable receipt already covers the candidate"
