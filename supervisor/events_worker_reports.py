@@ -12,6 +12,7 @@ import logging
 import pathlib
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict
 from ouroboros.cost_projection import LIVE_ROOT_COSTS
 from ouroboros.deadline_utils import activity_now
@@ -225,7 +226,8 @@ def _beat(evt: Dict[str, Any], ctx: Any) -> None:
         cost_fields = LIVE_ROOT_COSTS.fields(ctx.DRIVE_ROOT, task_id, task, evt)
         try:
             ctx.bridge.push_log({
-                "ts": evt["ts"],
+                "ts": (evt["ts"] if isinstance(evt["ts"], str)  # live log readers parse ISO, never epoch seconds
+                       else datetime.fromtimestamp(spoken, timezone.utc).isoformat()),
                 "type": "task_heartbeat",
                 "task_id": task_id,
                 "task_type": task.get("type"),
