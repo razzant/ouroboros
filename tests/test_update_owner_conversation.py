@@ -36,7 +36,7 @@ _TX = {
     "pre_update_branch": "ouroboros",
     "owner_chat_id": 1,
 }
-LOCK_NOTICE = "An update is using the repository"
+SAVED_NOTICE = "Your message is saved. It starts by itself when the update ends, or after the next Restart."
 
 
 @pytest.fixture(autouse=True)
@@ -132,16 +132,54 @@ def test_direct_lane_runs_the_turn_while_the_resolver_holds_the_repo(tx_repo, tm
     assert notices == []
 
 
-def test_direct_lane_refuses_while_the_tree_is_being_materialized(tx_repo, tmp_path, monkeypatch):
-    _write_tx("materializing_assisted")
+def _saved_words(text):
+    """The one queued row of words the closed door saved, with the first step its carrier owes."""
+    [row] = [task for task in workers.PENDING if task["text"] == text]
+    assert row["_execution_owner"]["lane"] == "conversation" and row["_conversation_prepare"]
+    return row
+
+
+@pytest.mark.parametrize("phase, reason", [("materializing_assisted", "managed_update_tx:materializing_assisted"),
+                                           ("assisted_resolution", "managed_update:rollback")])
+def test_words_written_while_the_tree_changes_are_saved_and_start_by_themselves(tx_repo, tmp_path, monkeypatch, phase, reason):
+    """21 December, 16:11: words typed in Main during an update were thrown back with "Try this message again when it
+    finishes". No body may run over a changing tree; the words wait in the durable queue and start once it opens."""
+    from supervisor import queue, worker_assignment
+
+    _write_tx(phase)
     notices = []
-    _wire_gate(monkeypatch, "managed_update_tx:materializing_assisted", notices)
+    _wire_gate(monkeypatch, reason, notices)
     spare = _lane_carrier(monkeypatch, tmp_path)
 
-    lane.handle_chat_direct(1, "hello?")
+    lane.handle_chat_direct(1, "hello?", task_metadata={"origin_message_ref": {"chat_id": 1, "client_message_id": "typed"}})
 
     assert lane_rows(workers) == {} and dispatched_tasks(spare) == []
-    assert len(notices) == 1 and LOCK_NOTICE in notices[0]
+    assert notices == [SAVED_NOTICE]
+    row = _saved_words("hello?")
+    monkeypatch.setattr(workers, "repo_writer_admission_closed", lambda: "")
+    assert worker_assignment._assign_returned_turns(queue, 10.0, set())
+    assert [task["id"] for task in dispatched_tasks(spare)] == [row["id"]] and not workers.PENDING
+
+
+def test_words_written_after_the_updates_list_was_taken_return_with_it(tx_repo, tmp_path, monkeypatch):
+    """The list an update restarts by is taken before its long part. The same receipt names each row saved after it, so
+    the next process starts the words; a receipt that cannot be extended never turns saved words into a reported error."""
+    from ouroboros import delegate_recovery
+    from supervisor import restart_retention
+
+    notices = []
+    monkeypatch.setattr(workers, "send_with_budget", lambda _chat_id, text, **_k: notices.append(text))
+    _lane_carrier(monkeypatch, tmp_path)
+    root = workers.DRIVE_ROOT
+    workers.close_repo_writer_admission("managed_update:smart", "tx-update")
+    restart_retention.prepare_restart_returns(root, {}, [], transaction_id="tx-update", quiz_reader=False)
+    lane.handle_chat_direct(1, "after the list")
+    assert _saved_words("after the list")["id"] in delegate_recovery._read_restart_transaction(root, "tx-update")["queue_ids"]
+    with monkeypatch.context() as fault:
+        fault.setattr(restart_retention, "prepare_restart_returns", lambda *_a, **_k: (_ for _ in ()).throw(OSError("receipt")))
+        lane.handle_chat_direct(1, "the receipt cannot be written")
+    _saved_words("the receipt cannot be written")
+    assert notices == [SAVED_NOTICE] * 2
 
 
 @pytest.mark.parametrize('live', [False, True])
@@ -168,21 +206,6 @@ def test_native_turn_reaches_execution_while_the_resolver_holds_the_repo(tx_repo
         assert calls == []
         assert [task["text"] for task in dispatched_tasks(spare)] == ["why did the merge conflict?"]
     assert notices == []
-
-
-def test_native_execution_refuses_during_a_destructive_window(tx_repo, tmp_path, monkeypatch):
-    from supervisor import inline_carrier
-
-    _write_tx("assisted_resolution")
-    notices, calls = [], []
-    _wire_gate(monkeypatch, "managed_update:rollback", notices)
-    spare = _lane_carrier(monkeypatch, tmp_path)
-    monkeypatch.setattr(inline_carrier, "run_inline_turn", lambda *a, **kw: calls.append((a, kw)))
-
-    lane.handle_chat_direct(1, "hello?")
-
-    assert calls == [] and lane_rows(workers) == {} and dispatched_tasks(spare) == []
-    assert len(notices) == 1 and LOCK_NOTICE in notices[0]
 
 
 # --- conversation admission is not repo-writing permission ----------------------

@@ -120,14 +120,11 @@ def owner_conversation_gate_open(gate: tuple[str, str, dict] | None = None) -> b
     return conversation_admitted_during_update(reason) if gate is None else conversation_admitted_during_update(reason, gate[1:])
 
 
-def owner_conversation_admitted(chat_id: int, client_message_id: str = "", local_only: bool = False,
-                                gate: tuple[str, str, dict] | None = None) -> bool:
-    """Admit one owner chat turn (``owner_conversation_gate_open``); a refused turn gets the pool's existing
-    lock notice (``_repo_writer_turn_allowed``), naming the submission it answers; ``local_only`` as ``_in_app``."""
-    if gate is None:
-        return owner_conversation_gate_open() or bool(_pool()._repo_writer_turn_allowed(chat_id, client_message_id, local_only))
-    return owner_conversation_gate_open(gate) or bool(
-        _pool()._repo_writer_turn_allowed(chat_id, client_message_id, local_only, closed_reason=gate[0]))
+def owner_conversation_admitted(chat_id: int, client_message_id: str = "") -> bool:
+    """Admit one live call's turn (``owner_conversation_gate_open``): it cannot wait out an update, so a refused one
+    gets the pool's existing lock notice (``_repo_writer_turn_allowed``), naming the submission it answers. Written
+    words are saved instead (``admit_owner_turn``)."""
+    return owner_conversation_gate_open() or bool(_pool()._repo_writer_turn_allowed(chat_id, client_message_id))
 
 
 def _in_app(admission_author: Optional[dict]) -> dict:
@@ -314,10 +311,6 @@ def handle_chat_direct(
     registry = get_direct_activity_registry()
     execution = registry.begin_execution(chat_id, client_message_id=client_msg_id)
     try:
-        quiz = realtime_turn is None and not admission_author and _deferred_quiz_source(task_metadata)
-        if (not quiz and not (admission_author or {}).get("late_report_ref")
-                and not owner_conversation_admitted(chat_id, client_msg_id, bool(admission_author))):
-            return
         if realtime_turn is not None:
             from supervisor.inline_carrier import run_inline_turn
 
@@ -493,7 +486,7 @@ def admit_owner_turn(
     quiz = not admission_author and _deferred_quiz_source(task_metadata)
     intake = open_owner_intake(task, root)  # before its row exists: a carrier only ever replaces the fact
     meta, update_return = None, ""
-    closed_quiz_intake = False
+    closed_quiz_intake, waits_for = False, None  # the update these words wait for: its return id, or "" without one
     try:
         with queue._queue_lock, _pool()._repo_writer_gate_lock:
             if report_ref:
@@ -524,15 +517,14 @@ def admit_owner_turn(
                             update_return = assisted_quiz_return(*gate[1:], restart)
                             if not update_return and _recovered_assisted_quiz_window(gate, restart):
                                 update_return = None  # leave it to the eventual cut, without borrowing a return ID
-                if (not closed_quiz_intake and update_return == ""
-                        and not owner_conversation_admitted(chat_id, client_msg_id, bool(admission_author), gate)):
-                    return None
+                if not closed_quiz_intake and update_return == "" and not owner_conversation_gate_open(gate):
+                    waits_for = _pool()._repo_writer_return_id
                 if not closed_quiz_intake and agent_restart_pending() and queue.RETURNS_NAMED:
                     text, kwargs = _restart_intake_refusal(task_metadata)
                     _pool().send_with_budget(chat_id, text, **kwargs, **_in_app(admission_author),
                         role="system", system_type="task_not_started")
                     return None
-                deferred = update_return != "" or agent_restart_draining()
+                deferred = update_return != "" or waits_for is not None or agent_restart_draining()
             meta = None if closed_quiz_intake or deferred else admit_turn(
                 task, chat_id=chat_id, client_message_id=client_msg_id, quiet=False,
                 reply_expected=reply_expected({"metadata": task_metadata or {}}),
@@ -553,7 +545,7 @@ def admit_owner_turn(
 
                 defer_quiz_turn(root, task, update_return)
             else:
-                _defer_chat_for_restart(task, chat_id, task_metadata)
+                _defer_chat_for_restart(task, chat_id, task_metadata, waits_for)
             return None
         if meta is not None:
             try:
@@ -1322,24 +1314,23 @@ def _announce_turn_start(admitted: Dict[str, Any], *, phase: str = "thinking") -
         log.debug("Direct-turn start typing announce failed", exc_info=True)
 
 
-def _defer_chat_for_restart(task: dict, chat_id: int, metadata: Optional[dict]) -> None:
-    """Use the ordinary durable queue, carrying the same input and attachment sources.
+def _defer_chat_for_restart(task: dict, chat_id: int, metadata: Optional[dict], update: Optional[str] = None) -> None:
+    """Use the ordinary durable queue, carrying the same input and attachment sources. ``update``: the managed update
+    these words wait for, by its return id (its receipt then names this row too), or "" when it returns nothing.
 
     The seed carries the turn's preparation obligation (``PREPARE_KEY``, kept by the saved queue across the
     Restart): the worker that runs it after Restart takes the conversation's first step (attachments, Project
     binding, contract) as a carrier would, never the server."""
     from supervisor import queue
     from supervisor.active_activity import reply_expected
-    from supervisor.conversation_lane import PREPARE_KEY
+    from supervisor.conversation_lane import stamp_conversation_seed
 
     if task.get("image_base64"):
         _store_inline_image(task, (task.pop("image_base64"), task.get("image_mime") or "image/jpeg"))
-    task[PREPARE_KEY] = {"admitted_at": time.time(), "quiet": False, "census": {},
-                         "reply_expected": reply_expected({"metadata": metadata or {}}),
-                         "client_message_id": str((metadata or {}).get("client_message_id") or "")}
     task["drive_root"] = str(_pool().DRIVE_ROOT)
-    task["root_task_id"] = str(task["id"])
-    admitted = queue.enqueue_with_admission_receipt(task, durable=True)
+    stamp_conversation_seed(task, str((metadata or {}).get("client_message_id") or ""), quiet=False, census={},
+                            reply_expected=reply_expected({"metadata": metadata or {}}))
+    admitted = queue.enqueue_with_admission_receipt(task, durable=True, update_return_id=update or "")
     blocked = (admitted or {}).get("_admission_blocked") or ""
     unknown = str((admitted or {}).get("_admission_uncertain") or "")
     in_app = _in_app(task.get("admission_author"))
@@ -1356,7 +1347,16 @@ def _defer_chat_for_restart(task: dict, chat_id: int, metadata: Optional[dict]) 
         _pool().send_with_budget(chat_id, said.format(**values), task_id=str(task["id"]), role="system",
                                  system_type="task_start_unconfirmed", **in_app, **notice)
         return
-    text, said = phrase("turn_saved_for_restart", "Saved for execution after Restart.")
+    if update:  # the update's own list may already be taken: the same receipt gets this one row more
+        from supervisor.restart_retention import prepare_restart_returns
+
+        try:
+            prepare_restart_returns(_pool().DRIVE_ROOT, {}, [admitted], transaction_id=update, extension_only=True)
+        except Exception:  # the row is accepted all the same: a boot its update did not name it to holds it for Resume
+            log.warning("Turn %s is saved, but its update's return did not name it", task["id"], exc_info=True)
+    text, said = (phrase("turn_saved_for_restart", "Saved for execution after Restart.") if update is None else
+                  phrase("turn_saved_for_update", "Your message is saved. It starts by itself when the update ends, "
+                         "or after the next Restart."))
     _pool().send_with_budget(chat_id, text, **in_app, **carried(ack, said), role="system", system_type="restart_notice")
 
 
