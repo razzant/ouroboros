@@ -35,7 +35,8 @@ def _task_issued(evt: Dict[str, Any]) -> bool:
 def _mind_note(evt: Dict[str, Any]) -> bool:
     """An act whose words are the teller's own: no owner quote and a synthetic receipt id (``tell_task`` with a note
     only). Whatever turn speaks it, the note is not my human's words (without a verified source the words are the
-    teller's), so its refusal goes to the teller alone (``_letter``); the owner's chat shows no row and no ACK for it.
+    teller's), so its refusal goes to the teller alone (``_letter``); the owner's chat shows no ACK for it, and a row
+    only where that letter may open no turn (``_refusal_line``).
     An act that carries an owner quote or wears an owner message id (the routing card's click) keeps its owner notice."""
     from ouroboros.project_dialogue import AGENT_RECEIPT_ID_PREFIX
 
@@ -573,13 +574,13 @@ def _letter(ctx: Any, debt: Dict[str, Any]) -> str:
     if unknown:
         return (f"The program cannot tell whether the note {about} arrived: its mailbox write could not be verified. "
                 f"Read that work before repeating it.{said}")
-    cause = ROUTING_REFUSAL_CAUSES.get(reason, reason)
     if reason == "target_unknown":  # the table's "no longer running" is untrue of a work that never ran
         admission = (record.get("promotion_admission") or {}).get("status")
-        cause = ("no work with this id is recorded" if not record else
-                 "its start is not confirmed yet" if record.get("status") == "requested" else
-                 "that task did not start" if admission in {"rejected", "not_started"} else cause)
-    return (f"Note {about} was not delivered: {cause}.{said}"
+        reason = debt["reason"] = (  # kept: a row about it later says the same (``_refusal_line``)
+            "no work with this id is recorded" if not record else
+            "its start is not confirmed yet" if record.get("status") == "requested" else
+            "that task did not start" if admission in {"rejected", "not_started"} else reason)
+    return (f"Note {about} was not delivered: {ROUTING_REFUSAL_CAUSES.get(reason, reason)}.{said}"
             + (f" get_task_result({target!r}) shows what became of it." if record and not place else ""))
 
 
@@ -637,21 +638,33 @@ def _live_turns(ctx: Any, room: Dict[str, Any]) -> list:
             and not task.get("admission_author") and _my_humans(task)]
 
 
-def _refusal_line(ctx: Any, chat: int, debt: Dict[str, Any]) -> None:
+def _refusal_line(ctx: Any, room: Dict[str, Any], token: str, debt: Dict[str, Any]) -> None:
     """A refusal of a turn that a letter opened opens no further turn: its room reads the one System row a refused act of
-    my human's gets there, so nobody waits for what did not start, and its next turn reads it too. An act of the last
-    process left no cause on its row: its letter alone tells it."""
+    my human's gets there, so nobody waits for what did not start, and its next turn reads it too. A start is told from
+    its own record, which keeps its title and the verdict its letter gives, past a restart too. A note of the last process
+    left only its letter: it gets no row."""
     from ouroboros.project_dialogue import routing_target_label
+    from ouroboros.store import acquisition_budget
+    from ouroboros.task_results import load_task_result
     from supervisor.events_project_routing import _notify_host_initiated_refusal
 
-    evt = {**(debt.get("event") or {}), "chat_id": chat}
-    status = "unconfirmed" if debt.get("outcome") == "unknown" else "needs_manual_target"
-    if debt.get("start"):
-        _notify_host_initiated_refusal(ctx, {**evt, "host_initiated": True}, {
-            "status": status, "reason": debt["reason"], "task_id": debt["target"]})
-    elif debt.get("event"):
-        _refusal_row(ctx, evt, debt["target"], routing_target_label(ctx.DRIVE_ROOT, "steer_task", debt["target"]),
-                     status, debt["reason"])
+    root, target, evt, reason = ctx.DRIVE_ROOT, debt["target"], debt.get("event"), debt.get("reason")
+    start, unknown = debt.get("start"), debt.get("outcome") == "unknown"
+    with acquisition_budget(0):
+        record = load_task_result(root, target) or {}
+    admission = record.get("promotion_admission") or {}
+    if admission.get("routing_token") == token:
+        evt, start, reason = record["promotion_intent"], True, admission.get("reason") or reason
+        unknown = admission.get("status") not in {"not_started", "rejected"}
+    if not evt:
+        return
+    evt = {**evt, "chat_id": room["chat"]}
+    status = "unconfirmed" if unknown else "needs_manual_target"
+    if start:
+        _notify_host_initiated_refusal(ctx, {**evt, "host_initiated": True},
+                                       {"status": status, "reason": reason, "task_id": target})
+    else:
+        _refusal_row(ctx, evt, target, routing_target_label(root, "steer_task", target), status, reason)
 
 
 def _hand_over(ctx: Any, token: str, debt: Dict[str, Any]) -> bool:
@@ -688,7 +701,7 @@ def _hand_over(ctx: Any, token: str, debt: Dict[str, Any]) -> bool:
     if room is None:
         return True
     if room["again"]:
-        _refusal_line(ctx, room["chat"], debt)
+        _refusal_line(ctx, room, token, debt)
         return True
     if wake_gate_refusal():
         return False  # asked first, so nobody reads a refusal of a message they never sent

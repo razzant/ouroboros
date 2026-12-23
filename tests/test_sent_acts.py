@@ -276,24 +276,31 @@ def test_a_finished_works_refusal_opens_exactly_one_turn_in_its_own_room(desk, m
     assert completion_request(opened, {"action": "finish", "silent": True})[1] == "", "it owes nobody words"
 
 
+AGAIN = {"work_kind": "owner", "act_refused": "an earlier act"}  # what a turn a letter opened carries
+
+
 @pytest.mark.parametrize("talks", [False, True], ids=["nobody_talks", "my_human_talks"])
-@pytest.mark.parametrize("act", ["note", "start"])
+@pytest.mark.parametrize("act", ["note", "start", "start_its_handler_left"])
 def test_a_turn_a_letter_opened_opens_no_further_turn_by_its_own_refusal(desk, monkeypatch, act, talks):
     """What it sent was refused after it had ended: my human's live turn there hears it, else the room reads one System
     row, so nobody waits for what did not start, and the letter stays as that turn's unread mail."""
+    from ouroboros import promotion_intent
     from ouroboros.task_carrier import LANE_CONVERSATION
     from ouroboros.task_custody import capture_unread_mail
     from supervisor import worker_promotion
 
     desk.work(TARGET, title="Moths")
-    desk.work(TELLER, metadata={"work_kind": "owner", "act_refused": "an earlier act"})
-    ctx = desk.teller(work_kind="owner", act_refused="an earlier act")
+    desk.work(TELLER, metadata=AGAIN)
+    ctx = desk.teller(**AGAIN)
     if act == "note":
         _tell_task(ctx, TARGET, "Once more.")
         desk.end(TARGET)
     else:
         _start_task(ctx, "Once more.", title="East case")
         monkeypatch.setattr(worker_promotion, "_promote_duplicate_reason", lambda *a, **k: "task_id_lookup_failed")
+    if act == "start_its_handler_left":  # it could not tell, but that start's own record proves that it never began
+        monkeypatch.setattr(promotion_intent, "claim_promotion_intent",
+                            lambda *_a: (_ for _ in ()).throw(store.StoreBusy("another writer", reason="contention")))
     desk.end(TELLER)
     if talks:
         desk.work("talking", metadata={"work_kind": "owner", "origin_message_ref": {"chat_id": 1, "client_message_id": "w"}})
@@ -305,9 +312,73 @@ def test_a_turn_a_letter_opened_opens_no_further_turn_by_its_own_refusal(desk, m
     assert len(letters(desk.mail("talking"))) == int(talks)
     assert bool((capture_unread_mail(desk.root, TELLER) or {}).get("rows")) is not talks
     line = {"note": ("steer_not_delivered", "Moths · Not delivered: that task is no longer running"),
-            "start": ("task_not_started", "East case · Not started: the task record could not be read")}[act]
+            "start": ("task_not_started", "East case · Not started: the task record could not be read"),
+            "start_its_handler_left": ("task_not_started", "East case · Not started: the task record could not be saved")}[act]
     said = [(row["chat_id"], row["role"], row["system_type"], row["text"]) for row in desk.notices]
     assert said == ([] if talks else [(1, "system", *line)]), said
+
+
+@pytest.mark.parametrize("target", ["still_prepared", "never_recorded", "never_started"])
+def test_the_rooms_row_gives_the_cause_its_letter_gave(desk, monkeypatch, target):
+    """"No longer running" is untrue of a work that never ran, and what becomes of it before the row is written does not
+    change why the note did not arrive."""
+    from supervisor import worker_promotion
+
+    desk.work(TELLER, metadata=AGAIN)
+    ctx, tid = desk.teller(**AGAIN), "never-heard-of"
+    if target == "still_prepared":
+        tid, _event = cloning(desk, monkeypatch, ctx)
+    elif target == "never_started":
+        _start_task(ctx, "Draw it.", title="East case")
+        tid = desk.lane[0]["task_id"]
+        monkeypatch.setattr(worker_promotion, "_promote_duplicate_reason", lambda *a, **k: "task_id_lookup_failed")
+    _tell_task(ctx, tid, "Once more.")
+    ending = {TELLER: True}  # its own last words may still be on their way, so its letters wait
+    monkeypatch.setattr(queue, "task_settlement_liveness", lambda tid, **_k: ending.get(tid, False))
+    desk.end(TELLER)
+    desk.catch_up()
+    if target == "still_prepared":
+        write_task_result(desk.root, tid, "running")
+    ending.clear()
+    desk.tick()
+    name, cause = {"still_prepared": ("East case", "its start is not confirmed yet"),
+                   "never_recorded": ("Task", "no work with this id is recorded"),
+                   "never_started": ("East case", "that task did not start")}[target]
+    assert [row["text"] for row in desk.notices if row["system_type"] == "steer_not_delivered"] == [
+        f"{name} · Not delivered ({cause})"]
+    assert sum(f"was not delivered: {cause}." in letter["text"] for letter in letters(desk.mail(TELLER))) == 1
+
+
+@pytest.mark.parametrize("cut", ["on_the_bus", "being_admitted", "before_its_letter_was_read", "a_note"])
+def test_past_a_restart_a_start_is_told_from_its_own_record_and_a_note_by_its_letter_alone(desk, monkeypatch, cut):
+    from supervisor import worker_promotion
+
+    desk.work(TARGET, title="Moths")
+    desk.work(TELLER, metadata=AGAIN)
+    ctx = desk.teller(**AGAIN)
+    if cut == "a_note":
+        _tell_task(ctx, TARGET, "Once more.")
+        desk.end(TARGET)
+    else:
+        _start_task(ctx, "Once more.", title="East case")
+    desk.end(TELLER)
+    if cut == "being_admitted":
+        claim_promotion_intent(desk.root, desk.lane[0])
+    elif cut != "on_the_bus":  # refused, and its letter had nobody yet when the process ended
+        with monkeypatch.context() as ends:
+            ends.setattr(worker_promotion, "_promote_duplicate_reason", lambda *a, **k: "task_id_lookup_failed")
+            ends.setattr(steering, "_hand_over", lambda *a: False)
+            desk.catch_up()
+    reconcile_promotion_intents(desk.root, protected=set())
+    restarted(desk)
+    desk.tick()
+    desk.tick()
+    line = {"on_the_bus": ("task_not_started", "East case · Not started (the program restarted before it was admitted)"),
+            "being_admitted": ("task_start_unconfirmed", "East case · Not confirmed: the task may or may not have started"),
+            "before_its_letter_was_read": ("task_not_started", "East case · Not started: the task record could not be read")}
+    assert [(row["chat_id"], row["system_type"], row["text"]) for row in desk.notices] == (
+        [(1, *line[cut])] if cut in line else [])
+    assert desk.turns == [] and desk.owed() == {} and len(letters(desk.mail(TELLER))) == 1
 
 
 @pytest.mark.parametrize("talk", ["my_human", "returned", "an_agents_note", "a_place", "a_wake", "another_room"])
