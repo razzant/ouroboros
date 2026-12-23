@@ -1151,7 +1151,7 @@ def _consciousness_status_facts(ctx: ToolContext) -> str:
                                       "source": "owner settings, not the state file; max null: they gave no longest wait"}
     facts["notes"] = [
         "stored_next_wake_at is the last time the clock persisted and fires only while enabled; the running "
-        "clock keeps it no sooner than MIN after boot; no event moves it, a sooner set_next_wakeup brings it nearer; "
+        "clock keeps it no sooner than MIN after boot; no event moves it, a sooner set_next_wakeup can shorten a sleep; "
         "a changed daily limit retries "
         "an allowance_exhausted last_skip MIN after that skip and after boot instead of at its reset.",
         "last_skip is the newest skipped wake with the allowance window it met (null is unknown). Not in this "

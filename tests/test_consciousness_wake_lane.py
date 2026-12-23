@@ -660,7 +660,7 @@ def test_set_next_wakeup_names_a_time_with_its_offset_and_asks_a_pending_sleep_o
                 "admission set that time, and a choice does not move it.") in moved
         state.update_state(lambda st: st.__setitem__("consciousness_next_wake_at", pending))
         later = control._set_next_wakeup(ctx, at=iso(pending + 60))
-        assert f"The wake-up appointed for {iso(pending)} keeps its time: a choice only brings one nearer." in later
+        assert f"This does not move the wake-up appointed for {iso(pending)}: a choice only brings one nearer." in later
         assert stored()[1]["standing_appointment"] == pending and ctx.pending_events == []
         # A named time further ahead keeps its wake: the sooner one comes before it, not in its place (review, 23 Dec).
         ahead = stored()[1]
@@ -681,7 +681,7 @@ def test_set_next_wakeup_names_a_time_with_its_offset_and_asks_a_pending_sleep_o
         running = control._set_next_wakeup(ctx, at=iso(now + 600))
         assert " A wake-up is running: this applies from its end. From a wake-up's end the next one is " \
                "appointed at the earlier of the interval and this time while it is still ahead" in running
-        assert "one a wake-up outlives adds none" in running and "comes at" not in running  # no promised arrival
+        assert "one a wake-up outlives adds none" in running and "asked to come" not in running  # no promised arrival
         assert stored()[1] == {"at": iso(now + 600), "stored_at": iso(now), "standing_appointment": now - 30}
         assert ctx.pending_events == []
         # The rhythm beside a named time: it still stands while ahead; once passed it adds no wake-up.

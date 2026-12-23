@@ -10,8 +10,8 @@ never below MIN nor above MAX, when my human gave one, after a wake's end: a tim
 intermediate wakes. The
 settlement of a wake appointed after it was stored consumes it once that wake ends at or after it, success or
 failure (``consumed_by``), decided inside the settlement's own state write on the record it holds, so a newer ``at``
-written meanwhile stays and sets the next wake. The wake that stood appointed when it was stored, pending or running,
-never consumes it: each named time is consumed by one wake that started with it stored, and a passed one never adds
+written meanwhile stays and sets the next wake. The wake that stood appointed before that time when it was stored,
+pending or running, never consumes it (``_stood_before``): each named time is consumed by one wake that started with it stored, and a passed one never adds
 a wake. With consciousness on and no wake running, a choice that comes sooner than the pending appointment brings that
 one nearer (owner 23.12; ``BackgroundConsciousness.bring_nearer``), and none moves it later. Turning consciousness on
 (``consciousness.start``) appoints the earlier of the next attempt Off left (its appointment, or the retry a skip or
@@ -82,10 +82,13 @@ def consumed_by(record: Any, *, appointment_at: float, now: float) -> bool:
     """Whether the settlement at ``now`` of the wake appointed for ``appointment_at`` consumes the named time:
     that wake ends at or after it and is not the one that stood appointed when it was stored."""
     target = target_ts(record)
-    if target is None or now < target:
-        return False
+    return target is not None and now >= target and not _stood_before(record, appointment_at)
+
+
+def _stood_before(record: Mapping[str, Any], appointment_at: Any) -> bool:
+    """Whether the wake appointed for ``appointment_at`` already stood when the time was stored, ahead of that time."""
     standing = _seconds(record.get("standing_appointment"))
-    return not standing or standing != _seconds(appointment_at)
+    return bool(standing) and standing == _seconds(appointment_at) and standing < (target_ts(record) or 0.0)
 
 
 def store_choice(*, interval: Optional[int], at: str, target: Optional[_dt.datetime], now: float) -> Dict[str, Any]:
@@ -143,7 +146,7 @@ def _pending(seen: Dict[str, Any], low: int) -> str:
     if attempt and attempt != appointment:
         return (f" The wake-up appointed for {utc_text(appointment)} is tried again at {utc_text(attempt)}: a skip or refused "
                 "admission set that time, and a choice does not move it.")
-    return f" The wake-up appointed for {utc_text(appointment)} keeps its time: a choice only brings one nearer."
+    return f" This does not move the wake-up appointed for {utc_text(appointment)}: a choice only brings one nearer."
 
 
 def choice_receipt(seen: Dict[str, Any], *, interval: Optional[int], clamp_note: str, at: str,
@@ -246,7 +249,7 @@ def own_clock_lines(state: Mapping[str, Any], *, now: float, floor: int, ceiling
         lines = ["- named next wake-up time: none; the interval alone sets the next wake-up"]
     else:
         when = f"in {span_text(target - now)}" if target > now else f"passed {span_text(now - target)} ago"
-        stood = bool(appointment) and _seconds(record.get("standing_appointment")) == appointment
+        stood = _stood_before(record, appointment)
         lines = [f"- named next wake-up time: {record['at']}, {when}; the settlement of a wake-up appointed after it was "
                  "stored consumes it once that wake-up ends at or after it"
                  + ("; this wake was appointed before it was stored, so its end does not" if stood else "")]
