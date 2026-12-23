@@ -146,24 +146,22 @@ def _letter_owed(root: Path, skill: str, payload: dict[str, Any], room: int) -> 
             unknown or payload["state"] == "failed") and (
             sent := list(dispatch_times(root, sender, extension_name_prefix(skill))))):
         return {}
-    task, now = load_task_result(root, sender) or {}, utc_now_iso()
-    name = RoomLabelResolver(root).label({"chat_id": room, "transport": payload}).partition(" [chat_id=")[0]
+    task, now, quote = load_task_result(root, sender) or {}, utc_now_iso(), json.JSONEncoder(ensure_ascii=False).encode
     address = " ".join(f'{payload["provider"]} {payload["conversation_id"]} {payload["thread_id"]}'.split())
-    error, words, details = (" ".join(str(part or "").split()) for part in (  # others' words are data: one line, quoted
+    name, error, words, details = (" ".join(str(part or "").split()) for part in (  # others' words: one line, quoted
+        RoomLabelResolver(root).label({"chat_id": room, "transport": payload}).partition(" [chat_id=")[0],
         facts.pop("error", ""), payload["text"], _detail_words(facts, "; ")))
     about = (f"essage from {sender_name(root, sender)} to "  # a place learns no name here, only the ids it used
-             + (address if address in name or presence_task_binding(task) is not None else f"{name} ({address})")
+             + (address if address in name or presence_task_binding(task) is not None else f"{quote(name)} ({address})")
              + (f", sent {sent[0][:16].replace('T', ' ')} UTC," if len(sent) == 1 else ""))
-    why = (f"{skill} reported {json.dumps(error[:200], ensure_ascii=False) if error else 'no cause'} "
-           f"at {now[:16].replace('T', ' ')} UTC")
-    said = (f' It said: "{payload["text"]}"' if words else
-            f" It had no words. Its recorded facts: {json.dumps(details, ensure_ascii=False)}")
+    why = f"{skill} reported {quote(error[:200]) if error else 'no cause'} at {now[:16].replace('T', ' ')} UTC"
+    said = f' It said: "{payload["text"]}"' if words else f" It had no words. Its recorded facts: {quote(details)}"
     first = words if len(words) <= 60 else words[:60].rsplit(" ", 1)[0] + "…"
     return {"teller": sender, "target": sender, "ts": now, "letter": (
                 f"The program cannot tell whether the m{about} arrived: {why}. Read that conversation before repeating it."
                 if unknown else f"M{about} was not delivered: {why}.") + said,
             "quiet": bool(reaction_fact(facts) or installation_panic(root) or held_input(root)),
-            "line": {"whom": "" if task.get("chat_id") == room else name, "said": f': "{first}"' if words else "",
+            "line": {"whom": name, "own": task.get("chat_id") == room, "said": f': "{first}"' if words else "",
                      "unknown": unknown, "reason": error[:200] or "no cause was given"}}
 
 

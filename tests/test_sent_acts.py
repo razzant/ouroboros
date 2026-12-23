@@ -468,9 +468,9 @@ def test_a_quote_of_my_humans_words_is_told_under_them_and_by_no_second_row(desk
     assert desk.notices == [] and desk.turns == [] and desk.owed() == {} and len(letters(desk.mail(TELLER))) == 1
 
 
-def a_places_turn(desk, **facts):
-    """A turn that answers one person of a place with many conversations: their captured message, the turn its admission
-    builds, and that conversation's chat."""
+def a_places_turn(desk, group="", **facts):
+    """A turn that answers one person of a place with many conversations, in a direct chat or in the ``group`` so named:
+    their captured message, the turn its admission builds, and that conversation's chat."""
     from ouroboros import places
     from ouroboros.presence_admission import admit_presence_turn
     from ouroboros.presence_events import PresenceTurnEvent
@@ -480,8 +480,8 @@ def a_places_turn(desk, **facts):
     admission = admit_presence_turn(drive_root=desk.root, authenticated_transport_skill="bridge", provider="slack",
                                     account_id="acme", conversation_id="D1")
     task = capture_presence_event(admission, PresenceTurnEvent("event-1", "slack", "acme", "D1", "", "slack:acme:D1:0", {
-        "platform_actor_id": "U1", "display_name": "Example person"}, {}, {}, "Send me the report.", facts=("direct_message",)),
-        drive_root=desk.root)
+        "platform_actor_id": "U1", "display_name": "Example person"}, {"title": group, "chat_type": "group"} if group else {}, {},
+        "Send me the report.", facts=("mention" if group else "direct_message",)), drive_root=desk.root)
     metadata = {**task["metadata"], **facts}
     desk.work(TELLER, chat=task["chat_id"], metadata=metadata)
     return desk.teller(chat=task["chat_id"], **metadata), task["chat_id"]

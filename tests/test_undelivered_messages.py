@@ -171,12 +171,23 @@ def test_another_conversation_is_named_to_my_human_and_by_its_ids_to_a_place(des
     long = "The report is ready for you, and it is long enough\nthat my human needs only the beginning of it."
     door.report(conversation_id="D2", text=long, message={"answered": True, "error": 'Bad Request:\n"' + "x" * 300})
     settle(desk)
-    whom = "slack D2" if sender == "a_place" else "Slack · Board room (slack D2)"
+    whom = "slack D2" if sender == "a_place" else '"Slack · Board room" (slack D2)'
     letter = desk.turns[0][1].split("\n", 1)[1] if sender == "my_human" else letters(desk.mail(TELLER))[0]["text"]
     assert untimed(letter) == (f'Message from example-teller to {whom} was not delivered: bridge reported "Bad Request: \\"{"x" * 186}" '
                                f'at <time> UTC. It said: "{long}"')
     row = 'Slack · Board room: "The report is ready for you, and it is long enough that my…" · Not delivered: Bad Request: "'
     assert [text for _chat, text, _to in shown(events)] == ([row + "x" * 186] if sender == "a_place" else [])
+
+
+def test_in_a_group_the_row_names_the_chat_and_not_who_opened_the_turn(desk, door, monkeypatch):
+    """Beside that person's name Ouroboros's own words would read as theirs."""
+    events = published(desk, monkeypatch)
+    a_places_turn(desk, group="Moth\nclub")
+    door.called()
+    desk.end(TELLER)
+    door.report()
+    settle(desk)
+    assert shown(events) == [(1, 'Slack · Moth club · group: "The report is ready." · Not delivered: channel_not_found', {})]
 
 
 def test_a_turn_a_letter_opened_tells_its_room_and_opens_no_further_turn(desk, door, monkeypatch):
@@ -253,6 +264,8 @@ def test_records_that_cannot_be_read_now_are_asked_again_and_a_broken_one_is_pas
     refused = door.report()
     assert (refused.status_code, refused.json()["disposition"]) == (503, "retry")
     assert history(desk) == [] and desk.owed() == {} and desk.lane == []
+    records.unlink()
+    aside.rename(records)
     assert door.report().json()["duplicate"] is False
     settle(desk)
     assert len(letters(desk.mail(TELLER))) == 1 and len(history(desk)) == 1
@@ -264,8 +277,6 @@ def test_records_that_cannot_be_read_now_are_asked_again_and_a_broken_one_is_pas
 @pytest.mark.parametrize("sender", ["my_humans", "a_places"])
 def test_a_repeated_report_is_told_again_only_while_its_letter_waits(desk, door, monkeypatch, sender):
     events = published(desk, monkeypatch)
-    records.unlink()
-    aside.rename(records)
     desk.work(TELLER, metadata=OWNERS) if sender == "my_humans" else a_places_turn(desk)
     door.called()
     desk.end(TELLER)

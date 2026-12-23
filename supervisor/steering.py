@@ -656,7 +656,8 @@ def _senders_room(root: Any, teller: str, logical: str) -> Optional[Dict[str, An
         return {}
     metadata = head.get("metadata") or {}
     if not state and presence_task_binding(head) is not None:
-        return {"chat": 1, "project_id": "", "no_turn": True, "address": {}, "place": place_name(metadata)}  # 1: Main
+        return {"chat": 1, "project_id": "", "no_turn": True, "address": {}, "place": place_name(metadata),  # 1: Main
+                "direct": "direct_message" in (((metadata.get("presence") or {}).get("event") or {}).get("facts") or ())}
     if state or not (_my_humans(work) and _my_humans(head)):
         return None
     chat = RoomResolver(root, strict=True)(teller) or head.get("chat_id")
@@ -695,8 +696,8 @@ def _refusal_line(ctx: Any, room: Dict[str, Any], token: str, debt: Dict[str, An
     from supervisor.events_project_routing import _notify_host_initiated_refusal, _owner_message_receipt
 
     root, target, evt, reason = ctx.DRIVE_ROOT, debt["target"], debt.get("event"), debt.get("reason")
-    if line := debt.get("line"):  # a skill's message: no act, receipt or quote stands behind it
-        whose = (line["whom"] or room.get("place") or "A place") + line["said"]
+    if line := debt.get("line"):  # a skill's message, to that turn's one person by name, else to a chat: no speaker of it
+        whose = (room["place"] if line["own"] and room.get("direct") else line["whom"]) + line["said"]
         return _refusal_row(ctx, {"chat_id": room["chat"]}, target, whose, "", line["reason"], owed=True,
                             transport=room["address"] or ctx.bridge.chat_transport(room["chat"]),
                             words="{title} · Not confirmed: the message may not have arrived" if line["unknown"] else
