@@ -170,6 +170,10 @@ def test_a_window_too_small_for_the_native_candidate_is_refused_before_any_conne
 # holds both; Gemini's (both selections) and Grok's still refuse both, typed, before any socket. A route whose window
 # comes to hold an install moves to ``ADMITS`` in the change that makes it true.
 ADMITS = {"openai_realtime"}
+# Refused one step after planning, where the call's own candidate is measured with its instructions and tools, in the same
+# sentence to the person: Gemini's mature start needed 110,075 of the 108,000 tokens its model takes while a selected account
+# stood whole on every window, and 109,293 since it may go to its first sentence (owner, 22.12.2026).
+REFUSED_AT_CANDIDATE = {("gemini_live", "mature")}
 
 
 def _selected_texts(session):
@@ -225,14 +229,17 @@ def test_each_shipped_adapter_admits_or_refuses_a_mature_start_at_its_own_sessio
         tmp_path, monkeypatch, host_world, route, shape):
     """The eighth of work room is the fresh install's promise; on these installs a start that physically fits is
     admitted, and one that leaves less than the eighth carries the start-room notice the product owes."""
+    from ouroboros.contracts.realtime import RealtimeSetupError
     from tests import _live_works_fixture as works
 
     skill, model_id, facts = route
     guides, published_tools = {}, {}
     if skill not in ADMITS:
-        with pytest.raises(fit.MinimumViewUnfit) as raised:  # a connection attempt would fail the test instead
+        planned = (skill, shape) in REFUSED_AT_CANDIDATE
+        with pytest.raises(RealtimeSetupError if planned else fit.MinimumViewUnfit) as raised:  # an attempt to connect fails the test
             adapter_start(tmp_path, monkeypatch, host_world, skill, model_id, shape=shape, published=guides)
-        assert raised.value.window_tokens == facts.conversation_window_tokens and raised.value.deficit_tokens > 0
+        assert raised.value.code == "context_capacity" if planned else (
+            raised.value.window_tokens == facts.conversation_window_tokens and raised.value.deficit_tokens > 0)
         assert len(guides) == (scale.MCP_SHAPE["servers"] if shape == "rich" else 0)
         return
     (session, _request, proof), attempts = adapter_start(tmp_path, monkeypatch, host_world, skill, model_id, shape=shape,
