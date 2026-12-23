@@ -97,11 +97,9 @@ def test_a_presence_childs_promote_and_follow_up_stay_its_bindings_work_under_th
     from ouroboros.tools.project_journal import _scope_authority
     from ouroboros.tools.recent_tasks import _restricted_actor
     from supervisor.events import _handle_promote_chat_to_task
-    from tests.test_promote_chat_flow import _confirm_promote
 
     monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(queue, "DRIVE_ROOT", str(tmp_path))
-    _confirm_promote(monkeypatch)
     _evt, child = _admitted_child(tmp_path, monkeypatch, _parent(tmp_path, {"presence": _presence()}))
     ceiling = child["task_contract"]["capability_ceiling"]
     pending, emitted = [], []
@@ -136,7 +134,7 @@ def test_a_presence_childs_promote_and_follow_up_stay_its_bindings_work_under_th
 
     authority = {"binding_id": BINDING}
     [evt], [root] = emitted, pending
-    assert out.startswith("OK: task") and "Widened" not in out, out
+    assert out.startswith("Queued: separate task") and "Widened" not in out, out
     assert evt["presence_binding_authority"] == authority and "presence" not in evt  # binding, never speaker
     assert [evt[key] for key in ("project_id", "project_name", "workspace_root", "source")] == ["", "", "", ""]
     assert evt["task_contract"]["capability_ceiling"] == ceiling
@@ -155,7 +153,7 @@ def test_a_presence_childs_promote_and_follow_up_stay_its_bindings_work_under_th
     stranger, _stranger = _registry(tmp_path, binding=OTHER)
     assert "PRESENCE_CAPABILITY_BLOCKED" in stranger.execute("get_task_result", {"task_id": root["id"]})
     steered = _tell_task(_steering_turn(tmp_path, _supervisor(tmp_path, pending=[root]), []), root["id"], "Q2 is in.")
-    assert "Message written to" in steered and len(drain_owner_entries(tmp_path, root["id"])) == 1
+    assert "Queued for" in steered and len(drain_owner_entries(tmp_path, root["id"])) == 1
 
     # A follow-up of that root keeps the same carrier and ceiling, never a Project.
     # The root now acts as a worker, publishing the admitted queue metadata.
@@ -217,6 +215,7 @@ def test_supervisor_steering_follows_the_canonical_binding_over_a_stale_queue_ro
     from ouroboros.project_dialogue import AGENT_RECEIPT_ID_PREFIX
     from ouroboros.tools.control import _tell_task
     from supervisor.events import _handle_steer_task
+    from tests.test_presence_own_work import _returned
 
     monkeypatch.setattr(queue, "DRIVE_ROOT", str(tmp_path))
     names = ("theirs-pending", "theirs-running", "mine-pending", "legacy-pending", "torn-carrier")
@@ -234,11 +233,11 @@ def test_supervisor_steering_follows_the_canonical_binding_over_a_stale_queue_ro
     turn = _steering_turn(tmp_path, supervisor_ctx, [])
 
     for target in ("mine-pending", "legacy-pending"):  # own pending work stays steerable (owner Q2)
-        assert "Message written to" in _tell_task(turn, target, "New figures."), target
+        assert "Queued for" in _tell_task(turn, target, "New figures."), target
         assert len(drain_owner_entries(tmp_path, target)) == 1
     for target in ("theirs-pending", "theirs-running", "torn-carrier"):
-        refused = _tell_task(turn, target, "stop")
-        assert "TELL_REJECTED" in refused and "presence_work_not_related" in refused, target
+        assert "Queued for" in _tell_task(turn, target, "stop"), target
+        assert "presence_work_not_related" in _returned(tmp_path, turn.task_id)[-1], target
         assert drain_owner_entries(tmp_path, target) == []
 
     def stamped(stamp, token):  # the entries this one event adds

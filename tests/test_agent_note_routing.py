@@ -249,6 +249,35 @@ def test_a_project_closed_before_a_turns_first_step_takes_my_humans_turn_and_not
     assert _project_of(host, task) == "harbor" and not _is_closed(host)
 
 
+@pytest.mark.parametrize("closed", [False, True], ids=["open", "closed-meanwhile"])
+def test_a_refused_acts_turn_binds_its_open_project_and_says_nothing_in_a_closed_one(host, monkeypatch, closed):
+    """The program opened it (``steering.return_letters``) and nobody waits for it: a Project closed before its first
+    step stays closed, and no row speaks of a note or a failure there."""
+    import queue
+
+    from ouroboros import agent_task_pipeline
+    from ouroboros.task_results import load_task_result
+    from supervisor import worker_chat_lane
+
+    monkeypatch.setattr(agent_task_pipeline, "_run_post_task_processing_async", lambda *_a, **_k: None)
+    letter = "[From the program that runs me, not from my human]\nNote to example-work was not delivered."
+    metadata = {"project_id": "harbor", "work_kind": "owner", "act_refused": "example-token"}
+    if not closed:
+        assert _project_of(host, _first_step(host, (host.room, letter, {"task_metadata": metadata}))) == "harbor"
+        return
+    _close(host)
+    task = worker_chat_lane._seed_task(host.room, letter, None, None, metadata)
+    with pytest.raises(worker_chat_lane.ConversationRefusal) as refused:
+        worker_chat_lane.prepare_conversation_task(SimpleNamespace(), task, host.root)
+    assert refused.value.code == "act_refused_room_closed" and _is_closed(host)
+    actor = SimpleNamespace(env=SimpleNamespace(drive_root=host.root, repo_dir=host.root, drive_path=lambda p: host.root / p),
+                            memory=None, llm=None, tools=SimpleNamespace(_ctx=None))
+    frames = queue.Queue()
+    worker_chat_lane.refusal_terminal(actor, task, refused.value, frames)
+    assert not [row for row in frames.queue if row.get("type") == "send_message" and str(row.get("text") or "").strip()]
+    assert load_task_result(host.root, task["id"])["status"] == "completed"
+
+
 def _say_everything(host, tid):
     """Each kind of row a turn can show, its own stored card included; returns the types of the frames the app drew."""
     from ouroboros.card_store import write_card

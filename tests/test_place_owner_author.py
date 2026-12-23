@@ -66,7 +66,7 @@ def _selected_place_start(tmp_path, monkeypatch, place):
     address = owner_row_address(physical)
     ref, words = owner_row_source(physical)
     assert retain_owner_message(turn, physical)
-    assert _start_task(turn, "Sort the label index", title="Label index", workspace="none", owner_source=address).startswith("OK: task")
+    assert _start_task(turn, "Sort the label index", title="Label index", workspace="none", owner_source=address).startswith("Queued: separate task")
     [first] = workers.PENDING
     return workers, turn, physical, address, ref, words, first
 
@@ -198,7 +198,7 @@ def test_a_place_opening_the_started_work_cannot_read_is_never_my_humans_words(t
         assert address in held_owner_messages(origin)
         workers.PENDING.clear()
         assert _start_task(origin, "Verify the index", title="Index", workspace="none",
-                           owner_source=address, owner_words=words).startswith("OK: task")
+                           owner_source=address, owner_words=words).startswith("Queued: separate task")
         [first] = workers.PENDING
         assert any(row.get("basis") == "cited" for row in first["metadata"]["owner_corpus"])
     digest, snapshot = ref["row_sha256"], first["metadata"]["origin_message_snapshot"]
@@ -279,7 +279,7 @@ def test_a_cited_copy_of_the_place_opening_follows_the_current_confirmation(tmp_
     assert address in held_owner_messages(reader)
     workers.PENDING.clear()
     assert _start_task(reader, "Check the label index again", title="Label recheck", workspace="none",
-                       owner_source=address, owner_words=words).startswith("OK: task")
+                       owner_source=address, owner_words=words).startswith("Queued: separate task")
     [second] = workers.PENDING
     corpus = second["metadata"]["owner_corpus"]
     assert any(row.get("row_sha256") == ref["row_sha256"] for row in corpus)

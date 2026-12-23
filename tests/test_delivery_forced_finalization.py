@@ -312,8 +312,7 @@ def test_presence_handoff_does_not_replace_ordinary_forced_finalization(tmp_path
     loop, registry, limit_ctx, _trace = _forced_test_context(tmp_path)
     registry._ctx.task_metadata["presence"] = {"binding_id": "presence-binding"}
     registry._ctx._swarm_handoff_attempt = {
-        "task_id": "presence-work", "routing_token": "route-token", "status": "scheduled",
-        "reason": "", "response": "OK: task presence-work accepted and durably scheduled",
+        "task_id": "presence-work", "routing_token": "route-token", "status": "queued", "reason": "",
     }
     monkeypatch.setattr(loop, "call_llm_with_retry", lambda *_args, **_kwargs: (
         {"role": "assistant", "content": "Current verified Presence work."}, 0.0))
@@ -855,20 +854,21 @@ def test_forced_retained_candidate_notice_preserves_unchanged_revision(
     assert returned_trace["delivery_candidate"]["content_sha256"] == candidate.content_sha256
 
 
-def test_forced_accepting_exit_carries_the_confirmed_reply_target(tmp_path, monkeypatch):
+def test_forced_accepting_exit_carries_the_reply_target(tmp_path, monkeypatch):
     """A deadline/budget wrap-up that accepted finish_task(about_work=…) keeps the addressee in
     usage exactly as the ordinary exit does (loop_delivery's _completion_selected transfer), and the
-    terminal send event then addresses that confirmed work — never a fresher id. The confirmed-at-
-    call-time branch never enters unconfirmed_routing_acts, so this is the forced rail's own carry."""
+    terminal send event then addresses that work — never a fresher id. The work it names is one this
+    turn itself started or told, landed or not."""
     loop, registry, ctx, trace = _forced_test_context(tmp_path)
     tool_ctx = registry._ctx
-    # An owner turn that confirmed starting this work (is_direct_chat + owner ingress).
+    # An owner turn that started this work (is_direct_chat + owner ingress).
     tool_ctx.is_direct_chat = True
     tool_ctx.task_metadata = {**tool_ctx.task_metadata, "origin_suppressed": True}
-    tool_ctx._confirmed_reply_works = {"work-confirmed"}
+    tool_ctx.unconfirmed_routing_acts = [
+        {"action": "promote_chat_to_task", "target": "work-started", "about_work": "work-started"}]
 
     answer = "Wrap-up: the first probe is green; the second one is still unread."
-    request = {"action": "finish", "answer": answer, "about_work": "work-confirmed"}
+    request = {"action": "finish", "answer": answer, "about_work": "work-started"}
     monkeypatch.setattr(loop, "call_llm_with_retry",
                         lambda *_a, **_k: ({"role": "assistant", "content": json.dumps(request)}, 0.0))
 
@@ -877,8 +877,8 @@ def test_forced_accepting_exit_carries_the_confirmed_reply_target(tmp_path, monk
 
     assert text == answer
     assert returned_trace["forced_completion_request"]["status"] == "selected"
-    assert usage.get("about_work_task_id") == "work-confirmed"
-    # The terminal projection addresses the confirmed work (the ordinary rail's same consumer).
+    assert usage.get("about_work_task_id") == "work-started"
+    # The terminal projection addresses that work (the ordinary rail's same consumer).
     from ouroboros.task_finalization import TERMINAL_ORIGIN_MODEL_FINAL, prepare_terminal_send_event
 
     event = prepare_terminal_send_event(
@@ -886,7 +886,7 @@ def test_forced_accepting_exit_carries_the_confirmed_reply_target(tmp_path, monk
         {**usage, "terminal_origin": TERMINAL_ORIGIN_MODEL_FINAL},
         {"type": "send_message", "chat_id": 1, "task_id": "parent1", "text": text},
         presence=False, custody_audit={})
-    assert event["progress_meta"]["about_work_task_id"] == "work-confirmed"
+    assert event["progress_meta"]["about_work_task_id"] == "work-started"
 
 
 def test_forced_finalization_stops_services_before_model_and_binds_evidence(

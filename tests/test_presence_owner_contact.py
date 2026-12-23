@@ -453,7 +453,6 @@ def _exercise_late_owner(r, task, monkeypatch):
     from ouroboros.tools.recent_tasks import _restricted_actor
     from supervisor.events import _handle_promote_chat_to_task, _handle_steer_task
     from tests.test_presence_own_work import _queue, _supervisor
-    from tests.test_promote_chat_flow import _confirm_promote
 
     ctx = ToolContext(repo_dir=r.root, drive_root=r.root, task_id=task["id"], current_chat_id=1,
                       task_metadata=task["metadata"], task_contract=task.get("task_contract") or {},
@@ -473,7 +472,7 @@ def _exercise_late_owner(r, task, monkeypatch):
     assert "Message forwarded to task" in _forward_to_worker(ctx, target["id"], "Owner requested an update")
     pool = _supervisor(r.root, running=[target])
     ctx.event_queue = SimpleNamespace(put_nowait=lambda event: _handle_steer_task(event, pool))
-    assert "Message written to" in _tell_task(ctx, target["id"], "Recheck the scope")
+    assert "Queued for" in _tell_task(ctx, target["id"], "Recheck the scope")
     ctx.event_queue = None
     assert "Cancel requested:" in _cancel_task(ctx, target["id"], "Owner requested Stop")
     assert _handle_schedule_followup(ctx, objective="Owner reminder", run_at="2030-01-01T00:00:00Z",
@@ -485,7 +484,6 @@ def _exercise_late_owner(r, task, monkeypatch):
     assert presence_related_work(r.admission.binding_id, followup)
     assert "presence" not in followup["metadata"]
 
-    _confirm_promote(monkeypatch)
     pending = []
     monkeypatch.setattr(workers, "WORKERS", {0: SimpleNamespace()})
     from ouroboros.utils import atomic_write_json
@@ -496,7 +494,7 @@ def _exercise_late_owner(r, task, monkeypatch):
         enqueue_task=lambda child: pending.append(child) or child, load_state=lambda: {"owner_chat_id": 1})
     ctx.event_queue = SimpleNamespace(put_nowait=lambda event: _handle_promote_chat_to_task(event, host))
     assert _start_task(ctx, "Investigate the source", title="Source research",
-                       context_requires_self_body_docs=True).startswith("OK: task")
+                       context_requires_self_body_docs=True).startswith("Queued: separate task")
     [child] = pending
     assert presence_related_work(r.admission.binding_id, child)
     assert "presence" not in child["metadata"]
@@ -582,7 +580,7 @@ def _exercise_related_root(r, owner, root, host, monkeypatch, source_task):
     # Relay: the owner hands this work a retained owner message; the reported refusal was here.
     owner.event_queue = SimpleNamespace(put_nowait=lambda event: _handle_steer_task(event, pool))
     [handle] = list(held_owner_messages(owner))[:1]
-    assert "Message written to" in _tell_task(owner, root["id"], "Reply to the owner directly", quote=[handle])
+    assert "Queued for" in _tell_task(owner, root["id"], "Reply to the owner directly", quote=[handle])
     _drain_incoming_messages([], queue.Queue(), drive, root["id"], None, set(), owner_ctx=ctx)
     [relay_id] = list(ctx._open_relays)
     answered = tools.execute("send_user_message", {"text": "Answered where you asked.", "reply_to_relay": relay_id})
@@ -598,13 +596,13 @@ def _exercise_related_root(r, owner, root, host, monkeypatch, source_task):
     listed = json.loads(_manage_schedules(ctx, "list"))
     assert listed["total"] == len(task_queue.list_scheduled_tasks(r.root)["tasks"]) == 2, listed
     ctx.event_queue = SimpleNamespace(put_nowait=lambda event: _handle_steer_task(event, pool))
-    assert "Message written to" in _tell_task(ctx, peer["id"], "Coordinate on the source")
+    assert "Queued for" in _tell_task(ctx, peer["id"], "Coordinate on the source")
 
     # Its delegated children inherit nothing of the place; a root it starts keeps only the relation.
     assert presence_binding_authority_metadata(ctx.task_metadata, task_contract=ctx.task_contract) == {}
     host.PENDING.clear()
     ctx.event_queue = SimpleNamespace(put_nowait=lambda event: _handle_promote_chat_to_task(event, host))
-    assert _start_task(ctx, "Follow the lead", title="Lead").startswith("OK: task")
+    assert _start_task(ctx, "Follow the lead", title="Lead").startswith("Queued: separate task")
     [started] = host.PENDING
     assert presence_related_work(binding, started) and "presence_binding_authority" not in started["metadata"]
 

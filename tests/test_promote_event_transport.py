@@ -299,17 +299,15 @@ def test_busy_or_reaping_workers_still_allow_queue_admission():
     assert worker_pool_admission_state(ctx)["available"] is True
 
 
-def test_real_event_queue_reaches_dispatch_and_confirms_durable_admission(
+def test_real_event_queue_reaches_dispatch_and_records_durable_admission(
     monkeypatch, tmp_path,
 ):
     import supervisor.workers as workers
     from ouroboros.task_results import load_task_result
-    from ouroboros.tools import control, control_events
+    from ouroboros.tools import control
     from supervisor.events import _handle_promote_chat_to_task
 
     monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
-    monkeypatch.setattr(control_events, "_PROMOTE_CONFIRM_TIMEOUT_SEC", 15.0)
-    monkeypatch.setattr(control_events, "_PROMOTE_CONFIRM_POLL_SEC", 0.01)
     pending = []
 
     def enqueue(task):
@@ -344,16 +342,14 @@ def test_real_event_queue_reaches_dispatch_and_confirms_durable_admission(
         task_metadata={},
     )
     try:
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(control._start_task, tool_ctx, "Build the racer", title="Racer build")
-            event = queue.get(timeout=10)
-            assert event["type"] == "promote_chat_to_task"
-            outcome = _handle_promote_chat_to_task(event, handler_ctx)
-            result_text = future.result(timeout=15)
+        result_text = control._start_task(tool_ctx, "Build the racer", title="Racer build")  # answered before it is handled
+        event = queue.get(timeout=10)
+        assert event["type"] == "promote_chat_to_task"
+        outcome = _handle_promote_chat_to_task(event, handler_ctx)
         task_id = event["task_id"]
         assert outcome == {"status": "scheduled", "task_id": task_id}
-        assert result_text.startswith(f"OK: task {task_id}")
-        assert "accepted and durably scheduled" in result_text
+        assert result_text.startswith(f"Queued: separate task {task_id}")
+        assert "its whole assignment is saved" in result_text
         assert any(task["id"] == task_id for task in pending)
         snapshot = json.loads((tmp_path / "state" / "queue_snapshot.json").read_text())
         assert snapshot["pending_count"] == 1
@@ -374,17 +370,15 @@ def test_real_event_queue_reaches_dispatch_and_confirms_durable_admission(
         queue.cancel_join_thread()
 
 
-def test_steer_tool_reports_delivery_only_after_mailbox_receipt(
+def test_steer_tool_claims_no_delivery_before_the_mailbox_holds_it(
     monkeypatch, tmp_path,
 ):
     import supervisor.queue as supervisor_queue
     from ouroboros.owner_mailbox import drain_owner_entries
-    from ouroboros.tools import control, control_events
+    from ouroboros.tools import control
     from supervisor.events import _handle_steer_task
 
     monkeypatch.setattr(supervisor_queue, "DRIVE_ROOT", tmp_path)
-    monkeypatch.setattr(control_events, "_PROMOTE_CONFIRM_TIMEOUT_SEC", 15.0)
-    monkeypatch.setattr(control_events, "_PROMOTE_CONFIRM_POLL_SEC", 0.01)
     target = {"id": "target01", "chat_id": 1}
     queue = mp.get_context("spawn").Queue()
     tool_ctx = types.SimpleNamespace(
@@ -406,25 +400,21 @@ def test_steer_tool_reports_delivery_only_after_mailbox_receipt(
         persist_queue_snapshot=lambda **_kwargs: True,
     )
     try:
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(control._tell_task, tool_ctx, "target01", "Use the new data")
-            event = queue.get(timeout=10)
-            _handle_steer_task(event, handler_ctx)
-            text = future.result(timeout=15)
-        assert text.startswith("Message written to target01")
-        assert "relay_id=" in text
+        text = control._tell_task(tool_ctx, "target01", "Use the new data")
+        event = queue.get(timeout=10)
+        assert text.startswith("Queued for target01, not delivered yet; relay_id=")
+        assert not drain_owner_entries(tmp_path, "target01")
+        _handle_steer_task(event, handler_ctx)
         assert [e["text"] for e in drain_owner_entries(tmp_path, "target01")] == ["Use the new data"]
     finally:
         queue.close()
         queue.cancel_join_thread()
 
 
-def test_stale_live_transport_returns_unconfirmed_not_ok(monkeypatch, tmp_path):
+def test_stale_live_transport_claims_only_that_the_start_is_queued(tmp_path):
     from ouroboros.task_results import STATUS_REQUESTED, load_task_result
-    from ouroboros.tools import control, control_events
+    from ouroboros.tools import control
 
-    monkeypatch.setattr(control_events, "_PROMOTE_CONFIRM_TIMEOUT_SEC", 0.05)
-    monkeypatch.setattr(control_events, "_PROMOTE_CONFIRM_POLL_SEC", 0.005)
     stale_queue = mp.get_context("spawn").Queue()
     ctx = types.SimpleNamespace(
         event_queue=stale_queue,
@@ -437,8 +427,8 @@ def test_stale_live_transport_returns_unconfirmed_not_ok(monkeypatch, tmp_path):
         out = control._start_task(ctx, "Never drained", title="Undrained promote")
         event = stale_queue.get(timeout=10)
         assert event["type"] == "promote_chat_to_task"
-        assert out.startswith("Not confirmed yet:")
-        assert "complete intent is durable" in out
+        assert out.startswith("Queued: separate task")
+        assert "not started yet; its whole assignment is saved" in out
         # #1160: the id is durably PENDING, never scheduled - the emitted stub is
         # exactly the reconciliation read the refusal names, and it grants nothing.
         stored = load_task_result(tmp_path, event["task_id"])
@@ -452,7 +442,7 @@ def test_stale_live_transport_returns_unconfirmed_not_ok(monkeypatch, tmp_path):
 
 def test_stale_task_result_and_receipt_cannot_confirm_new_admission_token(tmp_path):
     from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
-    from ouroboros.tools.control import _wait_for_promotion_admission
+    from ouroboros.routing_wait import wait_for_promotion_admission
 
     old_token = "a" * 32
     new_token = "b" * 32
@@ -462,8 +452,7 @@ def test_stale_task_result_and_receipt_cannot_confirm_new_admission_token(tmp_pa
         STATUS_SCHEDULED,
         promotion_admission={"status": "scheduled", "routing_token": old_token},
     )
-    ctx = types.SimpleNamespace(drive_root=tmp_path)
-    receipt = _wait_for_promotion_admission(ctx, "deadbeef", new_token, timeout_sec=0.0)
+    receipt = wait_for_promotion_admission(tmp_path, "deadbeef", new_token, timeout_sec=0.0)
     assert receipt == {
         "status": "unconfirmed",
         "reason": "confirmation_timeout",
@@ -724,7 +713,7 @@ def test_duplicate_promote_uses_negative_annotation_without_overwriting_result(
     import supervisor.queue as supervisor_queue
     import supervisor.workers as workers
     from ouroboros.task_results import STATUS_SCHEDULED, load_task_result, write_task_result
-    from ouroboros.tools.control import _wait_for_promotion_admission
+    from ouroboros.routing_wait import wait_for_promotion_admission
     from supervisor.events import _handle_promote_chat_to_task
 
     old_token = "old-token"
@@ -760,8 +749,8 @@ def test_duplicate_promote_uses_negative_annotation_without_overwriting_result(
     )
 
     assert outcome["reason"] == "duplicate_task_id"
-    confirmation = _wait_for_promotion_admission(
-        types.SimpleNamespace(drive_root=tmp_path),
+    confirmation = wait_for_promotion_admission(
+        tmp_path,
         "duplicate-task",
         new_token,
         client_message_id="duplicate-owner-message",

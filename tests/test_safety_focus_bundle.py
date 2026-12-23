@@ -906,19 +906,18 @@ def test_an_exact_work_card_reply_keeps_its_preview_when_selected_or_drained(tmp
         teller.current_chat_id = 1
         assert owner_relay.retain_owner_message(teller, row) is not None
         emitted = []
-        status = "scheduled" if door == "start" else "delivered"
-        monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
-                            lambda _ctx, event, **_k: (emitted.append(event) or "test", {"status": status}))
+        monkeypatch.setattr(control_routing, "send_act",
+                            lambda _ctx, event, **_kw: emitted.append(event) or {"status": "queued"})
         if door == "start":
             assert control_routing._start_task(teller, "Compare versions", title="Diagram audit", workspace="none",
-                                               owner_source=handle).startswith("OK: task")
+                                               owner_source=handle).startswith("Queued: separate task")
             [event] = emitted
             ctx.task_id = event["task_id"]
             ctx.task_metadata = {"origin_message_ref": event["source_ref"], "origin_message_text": event["source_text"],
                                  "owner_corpus": event["owner_corpus"], "objective_author": event["objective_author"]}
             _initialize_owner_directives(ctx, [{"role": "user", "content": event["objective"]}])
         else:
-            assert control_relay._tell_task(teller, ctx.task_id, "For comparison", quote=[handle]).startswith("Message written")
+            assert control_relay._tell_task(teller, ctx.task_id, "For comparison", quote=[handle]).startswith("Queued for")
             [event] = emitted
             _, fresh = owner_relay.write_relay(tmp_path, ctx.task_id, relay_id=event["relay_id"], note=event["message"],
                                                chat_id=event["chat_id"], teller_task_id=teller.task_id, quotes=event["quotes"])
@@ -1012,9 +1011,9 @@ def test_a_room_head_work_card_reply_reaches_safety_and_a_plain_start(tmp_path, 
         assert unattested["source"] == "initial_text" and "reply_to" not in unattested
 
     emitted = []
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
-                        lambda _ctx, event, **_k: (emitted.append(event) or "test", {"status": "scheduled"}))
-    assert control_routing._start_task(ctx, "Check the display", title="Diagram check", workspace="none").startswith("OK: task")
+    monkeypatch.setattr(control_routing, "send_act",
+                        lambda _ctx, event, **_kw: emitted.append(event) or {"status": "queued"})
+    assert control_routing._start_task(ctx, "Check the display", title="Diagram check", workspace="none").startswith("Queued: separate task")
     [event] = emitted
     child = SimpleNamespace(task_id=event["task_id"], drive_root=tmp_path,
                             task_metadata={"origin_message_ref": event["source_ref"], "owner_corpus": event["owner_corpus"],

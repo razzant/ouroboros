@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import queue
 import pathlib
 import threading
 import types
@@ -26,13 +25,6 @@ def _isolated_projects_root(tmp_path_factory, monkeypatch):
     )
 
 
-def _confirm_promote(monkeypatch, effective_project_id: str = ""):
-    monkeypatch.setattr(  # the receipt names where admission actually put the task
-        "ouroboros.tools.control_events._wait_for_promotion_admission",
-        lambda *_a, **_k: {"status": "scheduled", "effective_project_id": effective_project_id},
-    )
-
-
 def test_first_main_conversation_promotion_keeps_its_original_message_annotation(swarm_host):
     """No project/active-root facts are needed to transport the ingress id."""
     import server
@@ -53,7 +45,7 @@ def test_first_main_conversation_promotion_keeps_its_original_message_annotation
                 put_nowait=lambda event: _handle_promote_chat_to_task(event, host.ctx)),
         )
         result = _start_task(ctx, text, title="Owner request", workspace="none")
-        assert result.startswith("OK: task"), result
+        assert result.startswith("Queued: separate task"), result
 
     host.ctx.handle_chat_direct = direct
     server._route_owner_message(host.bridge, host.ctx, case.incoming)
@@ -66,10 +58,9 @@ def test_first_main_conversation_promotion_keeps_its_original_message_annotation
     assert host.pending[0]["origin_message_ref"] == case.ref
 
 
-def test_promote_tool_emits_event_with_chat_and_project(tmp_path, monkeypatch):
+def test_promote_tool_emits_event_with_chat_and_project(tmp_path):
     from ouroboros.tools.control import _start_task
 
-    _confirm_promote(monkeypatch)
     events = []
     ctx = types.SimpleNamespace(
         pending_events=events,
@@ -79,8 +70,8 @@ def test_promote_tool_emits_event_with_chat_and_project(tmp_path, monkeypatch):
     )
     out = _start_task(ctx, "Build the racer prototype", title="Racer prototype",
                                 project_id="racer")
-    assert out.startswith("OK: task")
-    assert "accepted and durably scheduled" in out
+    assert out.startswith("Queued: separate task")
+    assert "for project 'racer', not started yet; its whole assignment is saved." in out
     # A text turn may wait for the work; only a live call's receipt drops wait_task.
     assert "Use wait_task/get_task_result if its result is needed in this conversation." in out
     assert len(events) == 1
@@ -93,7 +84,7 @@ def test_promote_tool_emits_event_with_chat_and_project(tmp_path, monkeypatch):
     assert ctx._typed_routing_action_emitted == "promote_chat_to_task"
 
 
-def test_c13_explicit_project_promotion_carries_the_turn_surface_not_the_room_binding(swarm_host, monkeypatch):
+def test_c13_explicit_project_promotion_carries_the_turn_surface_not_the_room_binding(swarm_host):
     from ouroboros import projects_registry
     from ouroboros.chat_references import TURN_ADDRESS, reply_transport_from_metadata
     from ouroboros.tools.control import _start_task
@@ -101,7 +92,6 @@ def test_c13_explicit_project_promotion_carries_the_turn_surface_not_the_room_bi
 
     host = swarm_host
     pid = projects_registry.create_project(host.root, "reply-work", name="Reply work")["id"]
-    _confirm_promote(monkeypatch, pid)
     bare = {"kind": "telegram", "host_address": "reply", "conversation_id": "42", "bot_id": "123"}
     surface = {**bare, "exact_reply": {"owner_message_id": 55, "reply_card_message_id": 54}}
     ctx = types.SimpleNamespace(current_chat_id=1, drive_root=host.root, is_direct_chat=True,
@@ -109,7 +99,7 @@ def test_c13_explicit_project_promotion_carries_the_turn_surface_not_the_room_bi
                                 event_queue=types.SimpleNamespace(put_nowait=lambda event: _handle_promote_chat_to_task(
                                     event, host.ctx)))
     answer = _start_task(ctx, "Check the attachment", title="Reply work", workspace="none", project_id=pid)
-    assert answer.startswith("OK: task"), answer
+    assert answer.startswith("Queued: separate task"), answer
     [task] = host.pending
     assert task["project_id"] == pid and task["metadata"][TURN_ADDRESS] == surface
     assert reply_transport_from_metadata(host.root, task["metadata"], anchor=False) == bare
@@ -135,11 +125,10 @@ def test_c13_continue_project_preserves_the_reply_address_without_the_old_anchor
     assert result["metadata"][TURN_ADDRESS] == surface
 
 
-def test_presence_promotion_preserves_ceiling_and_cannot_choose_new_scope(tmp_path, monkeypatch):
+def test_presence_promotion_preserves_ceiling_and_cannot_choose_new_scope(tmp_path):
     from ouroboros.presence_authority import PresenceCapabilityCeiling, presence_ceiling_payload
     from ouroboros.tools.control import _build_child_subagent_contract, _start_task
 
-    _confirm_promote(monkeypatch)
     capability_ceiling = presence_ceiling_payload(PresenceCapabilityCeiling(
         skill_name="project-helper", skill_content_hash="a" * 64,
         profile_fingerprint="b" * 64, state_fingerprint="c" * 64,
@@ -175,7 +164,8 @@ def test_presence_promotion_preserves_ceiling_and_cannot_choose_new_scope(tmp_pa
         destination="place",
 
     )
-    assert out.startswith("OK: task")
+    assert out.startswith("Queued: separate task")
+    assert "for this place, not started yet" in out  # the room it was sent with, never the Project it may not choose
     event = ctx.pending_events[0]
     assert event["presence"] == {"binding_id": "b" * 32}
     assert event["task_contract"] == contract
@@ -219,7 +209,6 @@ def test_real_presence_promotion_rebases_root_and_materializes_all_attachments(
     }
     assert presence_task["attachments"] == presence_task["task_contract"]["attachment_manifest"]
 
-    _confirm_promote(monkeypatch)
     tool_ctx = types.SimpleNamespace(
         pending_events=[], event_queue=None, current_chat_id=4242,
         drive_root=tmp_path,
@@ -239,7 +228,7 @@ def test_real_presence_promotion_rebases_root_and_materializes_all_attachments(
         destination="place",
 
     )
-    assert result.startswith("OK: task")
+    assert result.startswith("Queued: separate task")
     event = tool_ctx.pending_events[0]
 
     monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
@@ -309,7 +298,6 @@ def test_real_presence_promotion_rejection_cleans_promoted_attachment_copy(
     original_path = pathlib.Path(presence_task["attachments"][0]["abs_path"])
     assert original_path.is_file()
 
-    _confirm_promote(monkeypatch)
     tool_ctx = types.SimpleNamespace(
         pending_events=[], event_queue=None, current_chat_id=4242,
         drive_root=tmp_path,
@@ -321,7 +309,7 @@ def test_real_presence_promotion_rejection_cleans_promoted_attachment_copy(
         },
         task_contract=presence_task["task_contract"],
     )
-    assert _start_task(tool_ctx, "Long work", title="Long work", destination="place").startswith("OK: task")
+    assert _start_task(tool_ctx, "Long work", title="Long work", destination="place").startswith("Queued: separate task")
     event = tool_ctx.pending_events[0]
 
     monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
@@ -356,12 +344,11 @@ def _managed_swarm_ctx(tmp_path, **overrides):
     return types.SimpleNamespace(**values)
 
 
-def test_managed_swarm_can_choose_a_named_project_for_later_work(tmp_path, monkeypatch):
+def test_managed_swarm_can_choose_a_named_project_for_later_work(tmp_path):
     """The admitted root chooses the ordinary project and source selectors."""
     from ouroboros.project_facts import project_id_from_display_name
     from ouroboros.tools.control import _start_task
 
-    _confirm_promote(monkeypatch, project_id_from_display_name("Slime Lab Escape"))
     ctx = _managed_swarm_ctx(tmp_path, task_id="swarm-root")  # project_id="" — projectless main chat
 
     out = _start_task(
@@ -374,8 +361,8 @@ def test_managed_swarm_can_choose_a_named_project_for_later_work(tmp_path, monke
 
     )
 
-    assert out.startswith("OK: task")
-    assert f"in project '{project_id_from_display_name('Slime Lab Escape')}'" in out
+    assert out.startswith("Queued: separate task")
+    assert "for new project 'Slime Lab Escape', not started yet" in out
     evt = ctx.pending_events[0]
     assert evt["project_name"] == "Slime Lab Escape"
     assert evt["project_id"] == project_id_from_display_name("Slime Lab Escape")
@@ -385,32 +372,30 @@ def test_managed_swarm_can_choose_a_named_project_for_later_work(tmp_path, monke
     assert ctx.task_metadata["force_plan"] is True
 
 
-def test_managed_swarm_can_choose_an_existing_project_for_later_work(tmp_path, monkeypatch):
+def test_managed_swarm_can_choose_an_existing_project_for_later_work(tmp_path):
     """Q9-A sibling parameter: in a PROJECTLESS room an explicitly passed
     project_id is honored, not silently dropped (the same saga failure shape as
     the project_name drop)."""
     from ouroboros.tools.control import _start_task
 
-    _confirm_promote(monkeypatch, "racer")
     ctx = _managed_swarm_ctx(tmp_path)  # project_id="" — projectless main chat
 
     out = _start_task(ctx, "Continue the racer build", title="Racer build continuation",
                                 project_id="racer")
 
-    assert out.startswith("OK: task")
-    assert "in project 'racer'" in out
+    assert out.startswith("Queued: separate task")
+    assert "for project 'racer', not started yet" in out
     assert "ignored" not in out
     evt = ctx.pending_events[0]
     assert evt["project_id"] == "racer"
 
 
-def test_managed_swarm_promotes_in_current_project_without_explicit_target(tmp_path, monkeypatch):
+def test_managed_swarm_promotes_in_current_project_without_explicit_target(tmp_path):
     from ouroboros.tools.control import _start_task
 
-    _confirm_promote(monkeypatch)
     ctx = _managed_swarm_ctx(tmp_path, project_id="alpha", task_id="swarm-root")
     out = _start_task(ctx, "Audit the issue", title="Issue audit")
-    assert out.startswith("OK: task")
+    assert out.startswith("Queued: separate task")
     assert ctx.pending_events[0]["project_id"] == "alpha"
     assert "force_plan_transferred_from" not in ctx.pending_events[0]
     assert not hasattr(ctx, "_swarm_handoff_attempt")
@@ -589,35 +574,15 @@ def test_worker_admits_promoted_presence_with_same_verified_ceiling(tmp_path, mo
     assert task["task_contract"]["capability_ceiling"]["digest"] == ceiling.digest
 
 
-def test_presence_unconfirmed_promotion_records_handoff_for_reconciliation(tmp_path, monkeypatch):
+def test_a_places_queued_start_is_recorded_as_its_handoff(tmp_path):
     from ouroboros.tools.control import _start_task
 
-    monkeypatch.setattr(
-        "ouroboros.tools.control_events._wait_for_promotion_admission",
-        lambda *_args, **_kwargs: {"status": "unconfirmed", "reason": "confirmation_timeout"},
-    )
     ctx = _managed_swarm_ctx(tmp_path, task_metadata={"presence": {"binding_id": "presence-binding"}})
     out = _start_task(ctx, "Audit and fix the issue", title="Issue audit and fix", destination="place")
-    assert out.startswith("Not confirmed yet:")
+    assert out.startswith("Queued: separate task")
     assert len(ctx.pending_events) == 1
     assert ctx._swarm_handoff_attempt["task_id"] == ctx.pending_events[0]["task_id"]
-    assert ctx._swarm_handoff_attempt["status"] == "unconfirmed"
-
-
-def test_promotion_receipt_error_after_emit_propagates(tmp_path, monkeypatch):
-    from ouroboros.tools.control import _start_task
-
-    monkeypatch.setattr(
-        "ouroboros.tools.control_events._wait_for_promotion_admission",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("receipt unavailable")),
-    )
-    event_queue = queue.Queue()
-    ctx = _managed_swarm_ctx(tmp_path, event_queue=event_queue)
-    with pytest.raises(OSError, match="receipt unavailable"):
-        _start_task(ctx, "Audit and fix the issue", title="Issue audit and fix")
-    assert event_queue.qsize() == 1
-    assert event_queue.get_nowait()["type"] == "promote_chat_to_task"
-    assert not hasattr(ctx, "_swarm_handoff_attempt")
+    assert ctx._swarm_handoff_attempt["status"] == "queued"
 
 
 def test_presence_rejected_promotion_records_handoff_without_event(tmp_path, monkeypatch):
@@ -634,18 +599,14 @@ def test_presence_rejected_promotion_records_handoff_without_event(tmp_path, mon
     assert ctx._swarm_handoff_attempt["status"] == "rejected"
 
 
-def test_managed_swarm_can_steer_through_the_ordinary_receipt_path(tmp_path, monkeypatch):
+def test_managed_swarm_can_steer_through_the_ordinary_receipt_path(tmp_path):
     from ouroboros.tools.control import _tell_task
 
-    monkeypatch.setattr(
-        "ouroboros.tools.control_events._wait_for_routing_annotation",
-        lambda *_args, **_kwargs: {"status": "delivered"},
-    )
     ctx = _managed_swarm_ctx(tmp_path, task_id="swarm-root")
     out = _tell_task(ctx, "existing-root", "do this there")
     # A Swarm root speaks for itself: its words are WRITTEN as a task message
     # (never the owner's), on the same receipt rail (wave 2 issuer fact).
-    assert out.startswith("Message written to existing-root")
+    assert out.startswith("Queued for existing-root")
     assert ctx.pending_events[0]["type"] == "steer_task"
     assert ctx.pending_events[0]["target_task_id"] == "existing-root"
     assert ctx.pending_events[0]["issuer"] == {
@@ -665,12 +626,11 @@ def test_promote_tool_rejects_dirty_project_id(tmp_path):
     assert not ctx.pending_events
 
 
-def test_promote_tool_project_name_creates_named_project_event(tmp_path, monkeypatch):
+def test_promote_tool_project_name_creates_named_project_event(tmp_path):
     """LLM-first 'create a named project and work there' (v6.33.0): project_name
     derives a clean id, carries the human display name, and rides title."""
     from ouroboros.tools.control import _start_task
 
-    _confirm_promote(monkeypatch, "airi-research")
     events = []
     ctx = types.SimpleNamespace(
         pending_events=events, event_queue=None, current_chat_id=1, drive_root=tmp_path,
@@ -680,8 +640,8 @@ def test_promote_tool_project_name_creates_named_project_event(tmp_path, monkeyp
         project_name="Airi Research", title="Airi Research",
 
     )
-    assert out.startswith("OK: task")
-    assert "in project 'airi-research'" in out   # the receipt's destination, not the ask
+    assert out.startswith("Queued: separate task")
+    assert "for new project 'Airi Research', not started yet" in out   # the ask: admission settles the room
     evt = events[0]
     assert evt["project_name"] == "Airi Research"
     assert evt["project_id"] == "airi-research"   # derived, filesystem-clean
@@ -700,20 +660,19 @@ def test_project_id_from_display_name_handles_non_ascii():
     assert project_id_from_display_name("") == ""
 
 
-def test_promote_tool_cyrillic_project_name_still_creates(tmp_path, monkeypatch):
+def test_promote_tool_cyrillic_project_name_still_creates(tmp_path):
     """promote_chat_to_task(project_name=<cyrillic>) must NOT fail — it derives a
     hash id while keeping the Cyrillic display name (Workflow-caught regression)."""
     from ouroboros.project_facts import project_id_from_display_name
     from ouroboros.tools.control import _start_task
 
-    _confirm_promote(monkeypatch)
     events = []
     ctx = types.SimpleNamespace(
         pending_events=events, event_queue=None, current_chat_id=1, drive_root=tmp_path,
     )
     out = _start_task(ctx, "исследуй динозавров", project_name="динозавры", title="динозавры")
     assert "TOOL_ARG_ERROR" not in out
-    assert out.startswith("OK: task")
+    assert out.startswith("Queued: separate task")
     evt = events[0]
     assert evt["project_name"] == "динозавры"
     assert evt["project_id"] == project_id_from_display_name("динозавры")
@@ -1873,7 +1832,7 @@ def test_steer_task_tool_emits_event_with_target_and_client_id(tmp_path):
                        "origin_message_ref": {"chat_id": 1, "client_message_id": "cm-42"}},
     )
     out = _tell_task(ctx, "abc12345", "also add the benchmarks slide")
-    assert out.startswith("TELL_UNCONFIRMED")
+    assert out.startswith("Queued for abc12345, not delivered yet; relay_id=")
     assert len(events) == 1
     evt = events[0]
     assert evt["type"] == "steer_task"
@@ -2454,7 +2413,7 @@ def test_swarm_intent_survives_admission_to_the_finalization_read(swarm_host):  
     }
 
 
-def test_promote_emission_row_carries_the_owner_message_id(tmp_path, monkeypatch):
+def test_promote_emission_row_carries_the_owner_message_id(tmp_path):
     """I7: the durable ingress row named the task and the routing token but not the
     owner MESSAGE, so the same message becoming several roots could not be seen in
     the record at all."""
@@ -2462,7 +2421,6 @@ def test_promote_emission_row_carries_the_owner_message_id(tmp_path, monkeypatch
 
     from ouroboros.tools.control import _start_task
 
-    _confirm_promote(monkeypatch)
     ctx = types.SimpleNamespace(
         pending_events=[], event_queue=None, current_chat_id=1, drive_root=tmp_path,
         task_metadata={"client_message_id": "cm-ingress"},
@@ -2470,7 +2428,7 @@ def test_promote_emission_row_carries_the_owner_message_id(tmp_path, monkeypatch
 
     assert _start_task(
         ctx, "Build the racer prototype", title="Racer prototype", project_id="racer",
-    ).startswith("OK: task")
+    ).startswith("Queued: separate task")
 
     rows = [
         json.loads(line)
@@ -2551,46 +2509,23 @@ def test_steer_reaches_a_queue_resident_direct_turn(tmp_path, monkeypatch):
     assert receipts[-1].get("status") == "delivered"
 
 
-def test_the_steer_tool_renders_the_typed_reason_and_still_defaults_without_one(tmp_path, monkeypatch):
-    """The fallback belongs to the RENDERER, not to the emitter: every refusal the
-    handler emits now carries its own typed reason, and a receipt that carries
-    none (another producer, an older row) still renders the documented default."""
-    from ouroboros.tools import control_routing, control_relay
-
-    answers = iter([
-        ("live", {"status": "needs_manual_target", "reason": "target_finished"}),
-        ("live", {"status": "needs_manual_target"}),
-    ])
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
-                        lambda _ctx, _evt: next(answers))
-    ctx = types.SimpleNamespace(pending_events=[], event_queue=None, current_chat_id=1,
-                                task_metadata={}, drive_root=tmp_path)
-
-    assert "target_finished" in control_relay._tell_task(ctx, "t1", "go")
-    assert "target_not_steerable" in control_relay._tell_task(ctx, "t1", "go")
-
-
-def test_a_tell_refused_because_its_target_ended_names_what_is_recorded_about_it(tmp_path, monkeypatch):
-    """Both directions: a refusal of a target whose record shows it ended (``target_finished``, or the usual
-    ``target_unknown`` once it left the queue) carries the same record facts as forward_to_worker's; a refusal for a
-    target whose record has not ended, or for one with no record, carries none."""
+def test_a_tell_refused_because_its_target_ended_names_what_is_recorded_about_it(tmp_path):
+    """Both directions: a target whose own record says it ended is refused at once with the same record facts as
+    forward_to_worker's; one whose record has not ended, or that has none, is no refusal of the tool's to make."""
     from ouroboros.task_results import write_task_result
-    from ouroboros.tools import control_routing, control_relay
+    from ouroboros.tools import control_relay
 
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing", lambda _ctx, _evt: (
-        "live", {"status": "needs_manual_target", "reason": answers.pop(0)}))
     ctx = types.SimpleNamespace(pending_events=[], event_queue=None, current_chat_id=1,
                                 task_metadata={}, drive_root=tmp_path)
     write_task_result(tmp_path, "t1", "completed", chat_id=1, title="Coordinator")
     write_task_result(tmp_path, "t2", "running", chat_id=1, title="Still going")
-    answers = ["target_finished", "target_unknown", "target_unknown", "target_unknown"]
     assert control_relay._tell_task(ctx, "t1", "go") == (
         'TELL_REJECTED: t1: target_finished. Nothing was delivered. Recorded about it: "Coordinator" in Main; '
         "no continuation is recorded (no Continue or retry).")
-    assert control_relay._tell_task(ctx, "t2", "go") == "TELL_REJECTED: t2: target_unknown. Nothing was delivered."
-    assert control_relay._tell_task(ctx, "t1", "go").startswith(
-        'TELL_REJECTED: t1: target_unknown. Nothing was delivered. Recorded about it: "Coordinator" in Main;')
-    assert control_relay._tell_task(ctx, "t9", "go") == "TELL_REJECTED: t9: target_unknown. Nothing was delivered."
+    assert not ctx.pending_events
+    assert control_relay._tell_task(ctx, "t2", "go").startswith('Queued for "Still going" (t2), not delivered yet;')
+    assert control_relay._tell_task(ctx, "t9", "go").startswith("Queued for t9, not delivered yet;")
+    assert [event["target_task_id"] for event in ctx.pending_events] == ["t2", "t9"]
 
 
 def _repair_hint(**kwargs):
@@ -2818,13 +2753,12 @@ def test_host_initiated_unconfirmed_admission_sends_the_unconfirmed_row(swarm_ho
     assert notice["task_id"] == evt["task_id"]
 
 
-def test_promote_maps_the_exact_repo_root_onto_no_workspace(tmp_path, monkeypatch):
+def test_promote_maps_the_exact_repo_root_onto_no_workspace(tmp_path):
     """Q4=A: naming the Ouroboros repository ITSELF names the documented default
     (the ordinary self-modification task): the event carries the existing
     "none" sentinel — in a project room too — and the tool result discloses it."""
     from ouroboros.tools.control import _start_task
 
-    _confirm_promote(monkeypatch)
     repo = tmp_path / "Ouroboros" / "repo"
     repo.mkdir(parents=True)
     events = []
@@ -2837,7 +2771,7 @@ def test_promote_maps_the_exact_repo_root_onto_no_workspace(tmp_path, monkeypatc
 
     )
 
-    assert out.startswith("OK: task")
+    assert out.startswith("Queued: separate task")
     assert (
         "(workspace_root named the Ouroboros repository itself; started as an ordinary task "
         "over it — no separate workspace)"
@@ -2847,12 +2781,11 @@ def test_promote_maps_the_exact_repo_root_onto_no_workspace(tmp_path, monkeypatc
     assert evt["project_id"] == "racer"
 
 
-def test_promote_passes_a_repo_subfolder_through_to_admission_unchanged(tmp_path, monkeypatch):
+def test_promote_passes_a_repo_subfolder_through_to_admission_unchanged(tmp_path):
     """A SUBFOLDER is a different ask the shape cannot serve: it reaches admission
     unchanged and is refused there with the repair hint."""
     from ouroboros.tools.control import _start_task
 
-    _confirm_promote(monkeypatch)
     repo = tmp_path / "Ouroboros" / "repo"
     sub = repo / "ouroboros"
     sub.mkdir(parents=True)
@@ -2864,7 +2797,7 @@ def test_promote_passes_a_repo_subfolder_through_to_admission_unchanged(tmp_path
     out = _start_task(ctx, "Audit the GitHub tool", title="GitHub tool audit",
                                 workspace_root=str(sub))
 
-    assert out.startswith("OK: task") and "named the Ouroboros repository itself" not in out
+    assert out.startswith("Queued: separate task") and "named the Ouroboros repository itself" not in out
     [evt] = events
     assert evt["workspace_root"] == str(sub) and evt["workspace"] == ""
 
