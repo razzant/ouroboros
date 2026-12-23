@@ -597,17 +597,29 @@ def _my_humans(work: Dict[str, Any]) -> bool:
             and not metadata.get("peer_letter") and not is_live_call(work))
 
 
+def _place_name(metadata: Dict[str, Any]) -> str:
+    """A place's turn as Main names it: the place and whom that turn answered, as its card does; a name once."""
+    from ouroboros.subagent_messages import place_origin
+
+    origin = place_origin(metadata)
+    place, who = origin.get("place_label") or origin.get("provider") or "A place", (origin.get("actor") or {}).get("label")
+    return place if not who or f" · {place}".endswith(f" · {who}") else f"{place} · {who}"
+
+
 def _senders_room(root: Any, teller: str, logical: str) -> Optional[Dict[str, Any]]:
     """Where an ended work of my human's is answered now: its room (chat, project) and, when its root's turn answered a
     Telegram chat, that address without its anchor; ``again``: a letter opened that turn, so its own refusal opens no
-    further one. ``{}`` while its end or a hold over it is not settled. None when it was stopped or failed, was not my
-    human's (``_my_humans``), or its room is closed, deleted or hidden."""
+    further one. A place's turn is answered in Main, by its ``place``'s name and never by a turn. ``{}`` while its end or
+    a hold over it is not settled. None when it was stopped or failed, was neither (``_my_humans``), or its room is
+    closed, deleted or hidden."""
     from ouroboros.chat_references import reply_transport_from_metadata
+    from ouroboros.dialogue_provenance import presence_task_binding
     from ouroboros.dialogue_store import OWNER_ROOMS
     from ouroboros.extension_late_result import letter_source_state
     from ouroboros.project_admission import reserved_project_for_chat
     from ouroboros.projects_registry import PROJECT_ACTIVE, RoomResolver
     from ouroboros.promotion_intent import ACT_REFUSED
+    from ouroboros.task_carrier import is_live_call
     from ouroboros.task_results import load_task_result
     from ouroboros.task_status import SETTLED_STATUSES
 
@@ -615,6 +627,9 @@ def _senders_room(root: Any, teller: str, logical: str) -> Optional[Dict[str, An
     state = letter_source_state(root, task_id=teller) if work else "gone"
     if state == "held" or not state and not {work.get("status"), head.get("status")} <= SETTLED_STATUSES:
         return {}
+    metadata = head.get("metadata") or {}
+    if not state and presence_task_binding(head) is not None and not (is_live_call(work) or is_live_call(head)):
+        return {"chat": 1, "project_id": "", "again": True, "address": {}, "place": _place_name(metadata)}  # 1: Main
     if state or not (_my_humans(work) and _my_humans(head)):
         return None
     chat = RoomResolver(root, strict=True)(teller) or head.get("chat_id")
@@ -622,7 +637,6 @@ def _senders_room(root: Any, teller: str, logical: str) -> Optional[Dict[str, An
     if (type(chat) is not int or not OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1]
             or project and (project.get("lifecycle") != PROJECT_ACTIVE or "closed" in project)):
         return None
-    metadata = head.get("metadata") or {}
     return {"chat": chat, "project_id": str(project.get("id") or ""), "again": bool(metadata.get(ACT_REFUSED)),
             "address": reply_transport_from_metadata(root, metadata, anchor=False)}
 
@@ -641,11 +655,12 @@ def _live_turns(ctx: Any, room: Dict[str, Any]) -> list:
 
 
 def _refusal_line(ctx: Any, room: Dict[str, Any], token: str, debt: Dict[str, Any]) -> None:
-    """A refusal of a turn that a letter opened opens no further turn: its room reads the one System row a refused act of
-    my human's gets there, so nobody waits for what did not start, and its next turn reads it too. The row goes where
-    that turn answered, never where the act's target was asked. A start is told from its own record, which keeps its
-    title and the verdict its letter gives, past a restart too. A note of the last process left only its letter, and a
-    quote of my human's words has its own receipt under them: those get no row."""
+    """The one System row of a refusal that opens no turn (``_senders_room``), by the writers of my human's own refused
+    acts, so nobody waits for what did not start, and the next turn there reads it too. It goes where my human's turn
+    answered, never where the act's target was asked; a place's goes to Main and is of a start alone, which a person may
+    have been promised. A start is told from its own record, which keeps its title and the verdict its letter gives, past
+    a restart too. A note of the last process left only its letter, and a quote of my human's words has its own receipt
+    under them: those get no row."""
     from ouroboros.chat_references import TURN_ADDRESS
     from ouroboros.project_dialogue import routing_target_label
     from ouroboros.store import acquisition_budget
@@ -660,9 +675,11 @@ def _refusal_line(ctx: Any, room: Dict[str, Any], token: str, debt: Dict[str, An
     if admission.get("routing_token") == token:
         evt, start, reason = record["promotion_intent"], True, admission.get("reason") or reason
         unknown = admission.get("status") not in {"not_started", "rejected"}
-    if not evt or not start and _owner_message_receipt(evt.get("client_message_id")):
+    if not evt or not start and (room.get("place") or _owner_message_receipt(evt.get("client_message_id"))):
         return
     evt = {**evt, "chat_id": room["chat"], **({TURN_ADDRESS: room["address"]} if room["address"] else {})}
+    if room.get("place"):
+        evt["title"] = f'{room["place"]}: {evt.get("title") or "Task"}'
     status = "unconfirmed" if unknown else "needs_manual_target"
     if start:
         _notify_host_initiated_refusal(ctx, {**evt, "host_initiated": True},
@@ -677,7 +694,8 @@ def _hand_over(ctx: Any, token: str, debt: Dict[str, Any]) -> bool:
     """Whether somebody has the letter: its sender while it reads or is paused, then a helper's root; once its last words
     are surely out, the room it lived in, through my human's live turn there or one ordinary turn with the letter as its
     opening, never my human's words (as after a lost core, ``server_process.core_loss_recovery_turn``); else nobody is
-    woken and it stays as unread mail in the sender's result. False: the next tick asks again."""
+    woken and it stays as unread mail in the sender's result, with a row for who may wait (``_refusal_line``). False: the
+    next tick asks again."""
     from ouroboros.chat_references import TURN_ADDRESS
     from ouroboros.owner_mailbox import write_task_message
     from ouroboros.promotion_intent import ACT_REFUSED
@@ -699,7 +717,7 @@ def _hand_over(ctx: Any, token: str, debt: Dict[str, Any]) -> bool:
         room = None if debt.get("quiet") else _senders_room(root, teller, logical)
         if room == {}:
             return False
-        for tid in _live_turns(ctx, room) if room else ():
+        for tid in _live_turns(ctx, room) if room and not room.get("place") else ():
             if (heard := mail_letter(ctx, tid, tid, letter, states=("reading",), **facts)) != "not_reading":
                 return heard == "taken"
         if (room is None or room["again"]) and not write_task_message(root, letter, teller, **facts):
