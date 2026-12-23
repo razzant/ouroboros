@@ -244,6 +244,10 @@ def test_the_mind_chooses_for_a_recurring_hour_and_may_change_its_mind(tmp_path,
     said = {row["trigger"]["type"] + str(row["keep_awake"]) for row in _rows(root).values()}
     assert said == {"cronNone", "cronTrue", "onceNone", "onceFalse"}, "a new row had the choice, said or not"
     assert "not kept awake for it" in awake_words({"trigger": {"type": "watch"}, "keep_awake": True}), "asked for in vain, said so"
+    with monkeypatch.context() as waits:  # the mind's own schedule: neither the run nor the computer before the switch
+        waits.setattr("supervisor.consciousness_carriers.observe_own_time", lambda _root: "off")
+        own = _followup(ctx, run_at="2099-01-01T00:00:00Z", objective="Look back at the year", mine=True)
+    assert "Consciousness is off" in own and own.endswith(" Once it is on:" + stay_awake.UNTIL_THEN)
     with monkeypatch.context() as elsewhere:
         elsewhere.setattr(stay_awake, "supported", lambda: False)
         asked, plain, unasked = ({"trigger": {"type": kind}, "keep_awake": choice}
@@ -302,14 +306,16 @@ def test_the_wake_consciousness_names_itself_offers_the_same_choice(tmp_path, mo
     state.init(tmp_path)
     state.save_state({"bg_consciousness_enabled": True})
     monkeypatch.setattr(stay_awake, "supported", lambda: True)
-    ctx = SimpleNamespace(task_id="m1")
+    ctx = SimpleNamespace(task_id="m1", pending_events=[], event_queue=None)
 
     def stored():
         return state.load_state()["consciousness_wake_target"].get("keep_awake")
 
     kept = control._set_next_wakeup(ctx, at="2099-01-01T09:00:00+03:00")
     assert kept.startswith("OK") and kept.endswith(stay_awake.UNTIL_THEN) and stored() is None
-    free = control._set_next_wakeup(ctx, at="2099-01-01T09:00:00+03:00", keep_awake=False)
+    appointed = datetime.datetime(2099, 1, 1, 6, tzinfo=datetime.timezone.utc).timestamp()
+    state.update_state(lambda st: st.update({"consciousness_appointment_at": appointed, "consciousness_next_wake_at": appointed}))
+    free = control._set_next_wakeup(ctx, at="2099-01-01T09:00:00+03:00", keep_awake=False)  # its human minded: the same hour again
     assert free.startswith("OK") and "asleep" not in free and stored() is False
     rhythm = control._set_next_wakeup(ctx, 1800)
     assert rhythm.startswith("OK") and "asleep" not in rhythm and stored() is False, "the interval holds no computer"
