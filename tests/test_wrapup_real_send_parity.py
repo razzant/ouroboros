@@ -241,6 +241,8 @@ def test_declared_system_prefix_split_is_projected_once_inside_the_candidate_bui
                     assert wire == [{"role": "system", "content": stable}, *PREFIX_CLOSING_TURN,
                                     {"role": "user", "content": local_notice("evidence")}, {"role": "user", "content": "wrap up"}]
                     assert layout["closed_stable_prefix"] and layout["notice"]["message"] == 3
+                    sealed = captured["request"].sealed_layout  # what the seal keeps for whoever reads this send
+                    assert (sealed["local_notice"], sealed["joined_turns"]) == (layout["notice"], [1, 2])
                     continue
                 assert [message["role"] for message in wire] == ["system"] * len(stable) + ["user", "user"]
                 assert [message["content"][0]["text"] for message in wire[:len(stable)]] == [block["text"] for block in stable]

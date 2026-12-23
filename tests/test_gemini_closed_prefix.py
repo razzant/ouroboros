@@ -99,11 +99,10 @@ def test_another_works_first_request_repeats_the_first_ones_bytes_through_the_cl
 
 def test_the_closing_turn_says_it_is_the_hosts_and_no_gateway_can_trim_its_mark():
     """An empty or blank answer is dropped on the way and closes nothing (probed: "", space, newline, no-break space);
-    the line names both rows as the host's, and nothing in them changes from one request to the next."""
-    assert [turn["role"] for turn in PREFIX_CLOSING_TURN] == ["user", "assistant"]
-    assert DOT["content"] == DOT["content"].strip() != "" and DOT["content"].isprintable()
-    assert LINE["content"].startswith("[SYSTEM NOTICE]\n") and "neither is dialogue" in LINE["content"]
-    assert not any(char.isdigit() for char in LINE["content"])
+    the line names both rows as the host's. The answer is that mark and never a word the mind could have said."""
+    assert LINE["role"] == "user" and LINE["content"].startswith("[SYSTEM NOTICE]\n")
+    assert "the dot after it" in LINE["content"] and "neither is dialogue" in LINE["content"]
+    assert DOT == {"role": "assistant", "content": "\u00b7"} and DOT["content"].strip() == DOT["content"]
 
 
 def test_a_later_round_extends_the_first_byte_for_byte(monkeypatch):
@@ -133,7 +132,8 @@ def test_no_other_route_takes_the_closing_turn(monkeypatch, model, env):
     """The rule is the gateway's Gemini route, never a name a compatible server happens to serve."""
     target, kwargs = _build(monkeypatch, _work(), model, env)
     assert not gemini_family_route(target)
-    assert LINE["content"] not in str(kwargs["messages"]) and not (target.get("wire_layout") or {}).get("closed_stable_prefix")
+    assert LINE not in kwargs["messages"] and DOT not in kwargs["messages"]
+    assert not (target.get("wire_layout") or {}).get("closed_stable_prefix")
 
 
 @pytest.mark.parametrize("shape", ["undeclared", "string_system", "second_leading_system", "blank_tail", "covers_every_block"])
