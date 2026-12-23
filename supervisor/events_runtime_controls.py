@@ -468,7 +468,7 @@ def _handle_toggle_consciousness(evt: Dict[str, Any], ctx: Any) -> None:
 
 def _handle_consciousness_wake_sooner(evt: Dict[str, Any], ctx: Any) -> None:
     """The mind chose a next wake sooner than its sleep under way: the clock brings that one nearer, or keeps it."""
-    ctx.consciousness.bring_nearer(evt["at"])
+    ctx.consciousness.bring_nearer(evt["at"], evt["after"])
 
 
 def _handle_owner_message_injected(evt: Dict[str, Any], ctx: Any) -> None:

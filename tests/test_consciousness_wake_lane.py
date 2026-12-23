@@ -662,6 +662,13 @@ def test_set_next_wakeup_names_a_time_with_its_offset_and_asks_a_pending_sleep_o
         later = control._set_next_wakeup(ctx, at=iso(pending + 60))
         assert f"The wake-up appointed for {iso(pending)} keeps its time: a choice only brings one nearer." in later
         assert stored()[1]["standing_appointment"] == pending and ctx.pending_events == []
+        # A named time further ahead keeps its wake: the sooner one comes before it, not in its place (review, 23 Dec).
+        ahead = stored()[1]
+        kept = control._set_next_wakeup(ctx, at=iso(pending - 600))
+        assert kept.startswith(f"OK. The wake-up appointed for {iso(pending)} is asked to come at {iso(pending - 600)} instead")
+        assert f"The named time {ahead['at']} still stands" in kept and stored() == (1800, ahead)
+        assert ctx.pending_events.pop()["after"] == 0.0 and state.load_state()["consciousness_appointment_at"] == pending
+        state.update_state(lambda st: st.pop(WAKE_TARGET_STATE_KEY))
         sooner = control._set_next_wakeup(ctx, seconds=900, at=iso(pending - 600))
         assert (f"The wake-up appointed for {iso(pending)} is asked to come at {iso(pending - 600)} instead: no sooner than MIN "
                 "(300 s) after the last wake-up, boot or skip; a wait for the spent allowance keeps its time.") in sooner
@@ -932,10 +939,10 @@ def test_wake_affordances_describe_the_real_alarm_and_the_status_audience():
     wake = schemas["set_next_wakeup"]["description"]
     # #1603 (owner 12 Oct): no event pulls the alarm earlier; the mind's own sooner choice does (owner 23 Dec).
     for phrase in ("seconds from a wake-up's end", "OUROBOROS_BG_WAKEUP_MIN and, if set, MAX",
-                   "already pending comes nearer, never later", "with consciousness off it is stored",
+                   "a pending one comes nearer (seconds from now), never later", "with consciousness off it is stored",
                    "failed wake-up doubles the interval (up to 4 h)", "retries after MIN",
-                   "exhausted allowance waits for its reset or a changed daily limit",
-                   "sooner than MIN after the last wake-up, boot or skip", "Events never move one"):
+                   "spent allowance waits for its reset or a changed daily limit",
+                   "sooner than MIN after the last wake-up, boot or skip", "Events move none"):
         assert phrase in wake
     assert len(wake) < 600, "an operational paragraph, not the alarm's whole algorithm"
     # A wake reads this tool in the list of those not loaded, cut after its first words: the freedom stands in them.

@@ -1208,7 +1208,8 @@ def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | Non
         return _publish_tool_result(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=(
             f"⚠️ CAPABILITY_UNAVAILABLE: nothing was stored: runtime state is unavailable ({exc.reason}).")))
     if seen["sooner"]:
-        _emit_control_event(ctx, {"type": "consciousness_wake_sooner", "at": seen["sooner"], "ts": utc_now_iso()})
+        _emit_control_event(ctx, {"type": "consciousness_wake_sooner", "at": seen["sooner"], "after": seen["after"],
+                                  "ts": utc_now_iso()})
     clamp_note = ("" if interval == requested else f" (requested {requested} s; "
                   f"my human's {'shortest' if interval > requested else 'longest'} wait is {interval} s)")
     return consciousness_clock.choice_receipt(seen, interval=interval, clamp_note=clamp_note, at=str(at or "").strip(),

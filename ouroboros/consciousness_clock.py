@@ -91,10 +91,12 @@ def consumed_by(record: Any, *, appointment_at: float, now: float) -> bool:
 def store_choice(*, interval: Optional[int], at: str, target: Optional[_dt.datetime], now: float) -> Dict[str, Any]:
     """Store the rhythm and/or the named time in one state write and return what the receipt names: whether
     consciousness is known on, a running wake, the pending appointment, the next attempt the clock last stored and
-    ``sooner``, the time this choice asks of a sleep under way when that lies further ahead (its clock decides).
+    ``sooner``, the time this choice asks of a sleep under way when that lies further ahead (its clock decides). A
+    named time still further ahead then stands (``kept``): the sooner wake comes before it, not in its place.
     Raises ``StateUnavailable`` when the choice was not written; when only the backup copy of this write's own save
     failed (``primary_written``) it stands, and ``unsaved`` is the receipt's note."""
-    from ouroboros.consciousness import APPOINTMENT_STATE_KEY, INTERVAL_STATE_KEY, NEXT_WAKE_STATE_KEY, OWN_WAKE_STATE_KEY
+    from ouroboros.consciousness import (APPOINTMENT_STATE_KEY, INTERVAL_STATE_KEY, LAST_WAKE_STATE_KEY, NEXT_WAKE_STATE_KEY,
+                                         OWN_WAKE_STATE_KEY)
     from supervisor.state import StateUnavailable, control_value, update_state
 
     seen: Dict[str, Any] = {}
@@ -103,16 +105,17 @@ def store_choice(*, interval: Optional[int], at: str, target: Optional[_dt.datet
         known, enabled = control_value(st, "bg_consciousness_enabled")
         on = known and enabled is True
         appointment, attempt = (_seconds(st.get(key)) if on else 0.0 for key in (APPOINTMENT_STATE_KEY, NEXT_WAKE_STATE_KEY))
-        if interval is not None:
-            st[INTERVAL_STATE_KEY] = interval
-        if target is not None:
-            st[WAKE_TARGET_STATE_KEY] = {"at": at, "stored_at": utc_text(now), "standing_appointment": appointment or None}
         own = st.get(OWN_WAKE_STATE_KEY) if isinstance(st.get(OWN_WAKE_STATE_KEY), dict) else {}
         running = on and bool(own.get("task_id")) and not own.get("finished")
         asked = min(math.inf if interval is None else now + interval, math.inf if target is None else target.timestamp())
-        seen.update(known=known, on=on, running=running, appointment=appointment, next_attempt=attempt,
-                    sooner=asked if not running and asked < appointment == attempt else 0.0,
-                    record=st.get(WAKE_TARGET_STATE_KEY))
+        sooner = asked if not running and asked < appointment == attempt else 0.0
+        kept = bool(sooner) and target is not None and asked == target.timestamp() < (target_ts(st.get(WAKE_TARGET_STATE_KEY)) or 0.0)
+        if interval is not None:
+            st[INTERVAL_STATE_KEY] = interval
+        if target is not None and not kept:
+            st[WAKE_TARGET_STATE_KEY] = {"at": at, "stored_at": utc_text(now), "standing_appointment": appointment or None}
+        seen.update(known=known, on=on, running=running, appointment=appointment, next_attempt=attempt, sooner=sooner,
+                    kept=kept, after=_seconds(st.get(LAST_WAKE_STATE_KEY)), record=st.get(WAKE_TARGET_STATE_KEY))
 
     try:
         update_state(write)
@@ -162,6 +165,10 @@ def choice_receipt(seen: Dict[str, Any], *, interval: Optional[int], clamp_note:
                        "at the earlier of the two while it is still ahead." if stored > now else
                        f" The named time {record['at']} has passed and adds no wake-up; a wake-up appointed after it "
                        "was stored removes it when it ends.")
+    said_interval = f" The wake-up interval is now {interval_text(interval)}{clamp_note}." if interval is not None else ""
+    if seen.get("kept"):
+        return (f"OK.{_pending(seen, low)} The named time {record['at']} still stands: from that wake-up's end the next one is "
+                f"appointed at the earlier of the interval and it.{said_interval}")
     text = f"OK: the named next wake-up time is now {at} ({target.strftime('%Y-%m-%dT%H:%M:%SZ')})."
     text += _pending(seen, low) if on else f" Consciousness is {state}: it is stored for when it is enabled."
     text += (f" From a wake-up's end the next one is appointed at the earlier of the interval and this time while it "
@@ -171,7 +178,7 @@ def choice_receipt(seen: Dict[str, Any], *, interval: Optional[int], clamp_note:
                 "wake-ups, and one a wake-up outlives adds none.")
              + " A wake-up appointed after it was stored that ends at or after it removes it; seconds leaves it standing, "
              "a later at replaces it.")
-    return text + (f" The wake-up interval is now {interval_text(interval)}{clamp_note}." if interval is not None else "")
+    return text + said_interval
 
 
 def owner_zone_report(raw: Any, message: Any, at: str) -> Tuple[Optional[Dict[str, Any]], Optional[_dt.datetime]]:

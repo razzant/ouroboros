@@ -531,13 +531,13 @@ class BackgroundConsciousness:
         skipped = parse_deadline_ts(self._last_skip.get("at")) if isinstance(self._last_skip, dict) else None
         return max(self._last_wake_at, self._booted_at, skipped.timestamp() if skipped is not None else 0.0) + self.floor
 
-    def bring_nearer(self, at: float) -> None:
+    def bring_nearer(self, at: float, after: float) -> None:
         """A newer choice of the mind's own (``set_next_wakeup``) reaches the sleep under way if it comes sooner (owner
-        23 Dec); no choice moves one later. While a wake runs its appointment is past: its end appoints the next, and
-        a time that wake outlived adds none."""
+        23 Dec); no choice moves one later. ``after``: the last wake's end the choice was stored beside; a wake that
+        ended since has read it. An appointment already come is no sleep: that wake's end appoints the next."""
         with self._lock:
-            due = max(float(at), self._not_before())
-            if not self.enabled or at <= self._last_wake_at or not self._sleeps_past(due):
+            due = max(float(at), time.time(), self._not_before())
+            if not self.enabled or self._last_wake_at > after or not self._sleeps_past(due):
                 return
             self._next_wake_at = self._appointment_at = due
         self._save_sooner(due)
@@ -876,9 +876,11 @@ class BackgroundConsciousness:
 
             def schedule(st):
                 nonlocal due
-                # Start keeps the attempt Off left, or an earlier named time, bounded by the last wake/boot/skip.
+                # Start keeps the attempt Off left, or comes sooner by the rhythm (one chosen while off, a MAX lowered) or
+                # an earlier named time, bounded by the last wake/boot/skip.
                 now = time.time()
-                due, named = max(self._shortened(now) or self._next_wake_at, now), target_ts(st.get(WAKE_TARGET_STATE_KEY))
+                rhythm, named = now + self._interval(st), target_ts(st.get(WAKE_TARGET_STATE_KEY))
+                due = rhythm if self._sleeps_past(rhythm) else max(self._next_wake_at, now)
                 if isinstance(self._last_skip, dict):
                     st[LAST_SKIP_STATE_KEY] = self._last_skip  # also recover the basis when a skip's own save failed
                 if named is not None and named > now:

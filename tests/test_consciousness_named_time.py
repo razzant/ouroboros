@@ -135,6 +135,24 @@ def test_a_sooner_choice_reaches_the_sleep_under_way_and_no_choice_moves_it_late
     assert alarm.next_wake_at == now + 3660 + {"seconds": 3600, "at": WEEK, "both": 7200}[how]
 
 
+def test_a_sooner_time_leaves_a_named_one_further_ahead_and_a_rhythm_chosen_while_off_counts_from_on(clock, monkeypatch):
+    """Asleep until the Friday it named, asked on Tuesday for Wednesday: it wakes on both. And a shorter rhythm chosen
+    while consciousness is off is not left waiting behind the long sleep Off froze."""
+    monkeypatch.setenv("OUROBOROS_BG_WAKEUP_MAX", "")
+    alarm, start = clock.clock, T0 + FLOOR + 1
+    friday, wednesday = start + 60 + 4 * 86400, start + 60 + 2 * 86400
+    _wake(clock, monkeypatch, "wake0001", start=start, end=start + 60, seconds=WEEK, at=friday)
+    assert alarm.next_wake_at == friday
+    said = _call_clock_tool(monkeypatch, now=start + 86400, at=wednesday, alarm=alarm)
+    assert f"The named time {_iso(friday)} still stands" in said and alarm.next_wake_at == wednesday
+    _wake(clock, monkeypatch, "wake0002", start=wednesday, end=wednesday + 60)
+    assert alarm.next_wake_at == friday and clock.store[WAKE_TARGET_STATE_KEY]["at"] == _iso(friday)
+    alarm.stop(source=clock_module.OWNER_STOP)
+    _call_clock_tool(monkeypatch, now=wednesday + 3600, seconds=1800, alarm=alarm)
+    alarm.start()
+    assert alarm.next_wake_at == clock.store[NEXT_WAKE_STATE_KEY] == wednesday + 3600 + 1800
+
+
 def test_a_sooner_choice_keeps_min_and_moves_no_wait_of_a_skip_nor_a_running_wake(clock, monkeypatch):
     monkeypatch.setenv("OUROBOROS_BG_WAKEUP_MAX", "")
     alarm, start = clock.clock, T0 + FLOOR + 1
@@ -144,8 +162,12 @@ def test_a_sooner_choice_keeps_min_and_moves_no_wait_of_a_skip_nor_a_running_wak
     assert "A wake-up is running: this applies from its end" in said and alarm.next_wake_at <= start
     monkeypatch.setattr(clock_module.time, "time", lambda: start + 60)
     finished("wake0001", True)
-    alarm.bring_nearer(start + 40)  # an event that arrives late: the wake outlived that time
+    # Requests that arrive late: stored before this wake's end, which has read them, or once the appointment has come.
+    alarm.bring_nearer(start + 7200, after=0.0)
     assert alarm.next_wake_at == start + 60 + WEEK
+    monkeypatch.setattr(clock_module.time, "time", lambda: start + 60 + WEEK + 5)
+    alarm.bring_nearer(start + 3600, after=start + 60)
+    assert alarm.next_wake_at == alarm._appointment_at == start + 60 + WEEK, "the wake that has come keeps its appointment"
     _call_clock_tool(monkeypatch, now=start + 90, at=start + 120, alarm=alarm)
     assert alarm.next_wake_at == start + 60 + FLOOR, "no sooner than MIN after the last wake's end"
     # The allowance is spent when it comes: that wait is the window's, before and after Off and On.
