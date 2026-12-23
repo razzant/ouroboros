@@ -239,7 +239,8 @@ def current_source(root: pathlib.Path, binding: dict, *, addressed: bool = True)
                 or status not in {"running", "completed"}):
             raise LateResultWaiting("source is held")
         _deadline(row)
-        if status == "completed" and (row.get("terminal_origin") != TERMINAL_ORIGIN_MODEL_FINAL
+        spoken = not addressed and meta.get("execution_transport") is not None  # a call ends by the host's own notice
+        if status == "completed" and (not spoken and row.get("terminal_origin") != TERMINAL_ORIGIN_MODEL_FINAL
                 or (row.get("outcome_axes") or {}).get("execution", {}).get("status") != EXECUTION_OK
                 or recorded_stop_rationale(row) is not None):
             raise LateResultUnavailable("source did not finish normally")

@@ -164,6 +164,11 @@ def _linux_on_mains() -> Optional[bool]:
     return False if "Discharging" in batteries else True if "Charging" in batteries else None
 
 
+# A one-time hour the mind named (a schedule, its own next wake), kept: its receipt says so (owner, 23.12.2026).
+UNTIL_THEN = (" On mains power this computer is asked not to fall asleep until then; if that is long, tell your human so. "
+              "A closed lid still puts it to sleep; keep_awake=false lets it sleep.")
+
+
 def unattended_fact() -> str:
     """What a work left alone for hours meets on this computer: the mind's own words to its human start from it
     (``context.py`` ``runtime_env.unattended``, beside ``autostart``). Where this module asks nobody, no code can tell a

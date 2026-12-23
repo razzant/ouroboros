@@ -54,14 +54,14 @@ def test_main_focus_is_retained_in_sent_tail_after_folding_and_revised(main_loop
     def after_fold(kwargs):
         observations["fold_status"] = f.ctx._context_view_receipt["status"]
         f.incoming.put({"text": "Use the corrected estimate; the earlier one was withdrawn.", "msg_id": "correction"})
-        return call("update_focus", {"text": revised, "source_ref": {"reader": "recent_tasks"}}, "revise")
+        return call("update_focus", {"text": revised}, "revise")
 
     def final(kwargs):
         observations["last_measured"] = deepcopy(measured[-1])
         return {"content": "done"}
 
     answer, _, _ = f.run([
-        call("update_focus", {"text": first, "source_ref": {"reader": "recent_tasks"}}, "focus"),
+        call("update_focus", {"text": first}, "focus"),
         after_write,
         call("compact_context", {"working_note": "The estimates and their exact source are retained.",
                                  "keep_unit_ids": []}, "fold"),
@@ -70,7 +70,7 @@ def test_main_focus_is_retained_in_sent_tail_after_folding_and_revised(main_loop
     ])
     assert answer == "done"
     stored = observations["first"]["focus"]
-    assert stored["text"] == first and stored["source_handle"]
+    assert stored["text"] == first
     first_line = _facts(f.inputs[1]["messages"])
     assert first in first_line and stored["authored_at"] in first_line
     assert "self-authored focus" in first_line and "not owner instructions" in first_line

@@ -1163,7 +1163,7 @@ def _consciousness_status_facts(ctx: ToolContext) -> str:
     return json.dumps(facts, ensure_ascii=False, indent=2)
 
 
-def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | None = None) -> str:
+def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | None = None, keep_awake: bool | None = None) -> str:
     """Set the consciousness clock's two facts: ``seconds``, the interval from a wake-up's end to the next (never below
     the owner's ``OUROBOROS_BG_WAKEUP_MIN`` nor above their ``MAX`` when they gave one, persisted as
     ``consciousness_next_interval_sec``), and
@@ -1203,7 +1203,8 @@ def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | Non
     low, high = get_bg_wakeup_min_sec(), get_bg_wakeup_max_sec()
     interval = None if requested is None else max(low, requested if high is None else min(high, requested))
     try:
-        seen = consciousness_clock.store_choice(interval=interval, at=str(at or "").strip(), target=target, now=now)
+        seen = consciousness_clock.store_choice(interval=interval, at=str(at or "").strip(), target=target, now=now,
+                                                keep_awake=keep_awake)
     except StateUnavailable as exc:
         return _publish_tool_result(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=(
             f"⚠️ CAPABILITY_UNAVAILABLE: nothing was stored: runtime state is unavailable ({exc.reason}).")))
