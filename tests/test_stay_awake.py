@@ -220,7 +220,7 @@ def test_the_mind_chooses_for_a_recurring_hour_and_may_change_its_mind(tmp_path,
     plain = _followup(ctx, cron="0 8 * * *", objective="Send the briefing")
     assert "keep_awake=true keeps it awake" in plain, "the choice is named where it is made"
     chosen = _followup(ctx, cron="0 9 * * *", objective="Open the call", keep_awake=True)
-    assert "asked not to fall asleep until then" in chosen and "keep_awake=true" not in chosen
+    assert "never to fall asleep by itself: tell your human so" in chosen and "keep_awake=true" not in chosen
     assert "asked not to fall asleep until then" in _followup(ctx, run_at="2099-01-01T00:00:00Z", objective="Launch")
     assert "keep_awake=true" in _followup(ctx, run_at="2099-01-01T00:00:00Z", objective="A note", notify=True, keep_awake=False)
     assert "not kept awake for it" in awake_words({"trigger": {"type": "watch"}, "keep_awake": True}), "asked for in vain, said so"
