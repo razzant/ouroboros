@@ -1541,6 +1541,8 @@ def test_a_restored_record_keeps_send_audience_and_does_not_invite_a_repeat(focu
     messages, trace = [], {"presence_no_send": {"sends": "possible"}} if saved == "legacy_possible" else {}
     if saved in ("dispatch", "other_conversation"):
         earlier._ctx._place_message_calls = [sent]
+    if saved == "other_conversation":
+        earlier._ctx._message_address_unknown = True  # and words of its left for a conversation no call named
     if saved == "legacy_result":
         trace["tool_calls"] = [{"tool": door, "status": "timeout", "is_error": True}]
     if saved == "pending":
@@ -1553,6 +1555,8 @@ def test_a_restored_record_keeps_send_audience_and_does_not_invite_a_repeat(focu
     ctx.task_metadata, ctx.task_contract = task["metadata"], task["task_contract"]
     restore_continuation_state(resumed, state, [], {}, {}, set())
 
+    # What the person's clock may not call silence (``context_runtime_facts._person_clock``): saved, or a cut batch.
+    assert getattr(ctx, "_message_address_unknown", False) is (saved in ("other_conversation", "pending"))
     own_sends = this_turn_sends(ctx, own)["calls_without_receipt"]
     assert [row["text"] for row in own_sends] == ([sent["text"]] if saved == "dispatch" else [])
     allowed, note = prepare_focus_reply(ctx, "Internal record")

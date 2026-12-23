@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import pathlib
+import unicodedata
 from typing import Any, Dict, Optional, Tuple
 
 from ouroboros.task_pacing import in_task_cost_ceiling_disclosure as _in_task_cost_ceiling
@@ -237,13 +238,16 @@ def _person_clock(ctx: Any, meta: Dict[str, Any], now: float, carried: Optional[
     def minutes(at: Any) -> str:
         return f"{max(0.0, now - at.timestamp()) / 60:.1f} min ago"
 
-    name = str(actor.get("display_name") or actor.get("username") or actor.get("platform_actor_id") or "the author")
-    who = json.dumps(" ".join(name.replace("|", "/").split())[:AUTHOR_LABEL_MAX], ensure_ascii=False)  # their words, as data
+    # Their name is their own words: one quoted line, bounded, without control characters or the row's ``|``.
+    names = (" ".join("".join(" " if unicodedata.category(char)[0] == "C" else char for char in str(actor.get(key) or ""))
+                      .replace("|", "/").split()) for key in ("display_name", "username", "platform_actor_id"))
+    who = json.dumps(next(filter(None, names), "a person")[:AUTHOR_LABEL_MAX], ensure_ascii=False)
     calls, mine = message_calls(ctx, str(event.get("conversation_key") or "")), ""
+    if getattr(ctx, "_message_address_unknown", False):
+        calls = None  # some words left without naming a conversation: whether and when they landed here is not known
     if last := instant(calls[-1].get("at")) if calls else None:
         mine = f"; this turn last tried to write here {minutes(last)}"  # a call, not proof of delivery
-    elif not calls and int(getattr(ctx, "task_attempt", None) or 1) == 1 and not (
-            getattr(ctx, "_restored_send_unknown", False) or getattr(ctx, "_message_address_unknown", False)):
+    elif calls == [] and int(getattr(ctx, "task_attempt", None) or 1) == 1 and not getattr(ctx, "_restored_send_unknown", False):
         mine = "; no message from this turn here is on record yet"  # unsaid where one may have left unseen
     at = since.strftime("%Y-%m-%dT%H:%M:%SZ")
     head = f"opened by {who}, " + (f"who wrote {minutes(since)}" if wrote else f"whose message reached me {minutes(since)}")

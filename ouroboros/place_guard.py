@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import json
 import re
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
@@ -366,6 +366,9 @@ def _author_refusal(ctx: Any, name: str, args: Mapping[str, Any], call: _CallRea
                         "This call sent nothing. You cannot send here until that turn releases the conversation. "
                         "Then reread it and, if a reply is still needed, write it for the latest messages.")
             keys.append(key)
+    if not call.attributable or not all(reach.keys for reach in call.reaches.values()):
+        with suppress(AttributeError):  # a context that takes no attributes keeps no record
+            ctx._message_address_unknown = True  # some of these words leave for a conversation the call does not name
     _note_response_call(ctx, name, args, keys, call.effect)
     return ""
 
@@ -469,11 +472,6 @@ def _note_response_call(ctx: Any, name: str, args: Mapping[str, Any], keys: list
     from ouroboros.utils import utc_now_iso
 
     if not keys:
-        if effect.effect == EFFECT_MESSAGE:
-            try:
-                ctx._message_address_unknown = True  # words left and no conversation is known for them
-            except AttributeError:  # a context that takes no attributes keeps no record
-                pass
         return
     calls = getattr(ctx, "_place_message_calls", None)
     if not isinstance(calls, list):

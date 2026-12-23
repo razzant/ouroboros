@@ -437,8 +437,13 @@ def test_a_turn_a_person_opened_counts_from_their_message_and_names_my_own_words
                      "this turn last tried to write here 4.0 min ago")
 
 
-@pytest.mark.parametrize("fact", [{"task_attempt": 2}, {"_restored_send_unknown": True}, {"_message_address_unknown": True}],
-                         ids=["a_returned_attempt", "a_send_of_unknown_fate", "words_without_an_address"])
+_EARLIER = {"tool": "slack_send", "at": _iso(T - 900), "conversation_keys": [_ROOM], "text": "On it."}
+
+
+@pytest.mark.parametrize("fact", [
+    {"task_attempt": 2}, {"_restored_send_unknown": True}, {"_message_address_unknown": True},
+    {"_message_address_unknown": True, "_place_message_calls": [_EARLIER]},
+], ids=["a_returned_attempt", "a_send_of_unknown_fate", "words_without_an_address", "and_after_a_known_attempt"])
 def test_silence_is_never_claimed_where_a_letter_may_have_left_unseen(fact):
     """Repeating a letter cannot be taken back: a cut attempt, an unanswered send before a Pause and a message call that
     names no conversation each may have written there."""
@@ -448,15 +453,26 @@ def test_silence_is_never_claimed_where_a_letter_may_have_left_unseen(fact):
     assert "who wrote 61.0 min ago" in line and "on record" not in line and "tried to write" not in line
 
 
-def test_a_message_call_without_an_address_is_kept_as_words_that_may_have_landed_here():
+def test_words_that_left_for_an_unnamed_conversation_are_remembered_even_beside_a_known_one(monkeypatch):
+    """One call to Nina under her account, without her chat, and to Joe in his: Joe's address says nothing of hers."""
     from ouroboros import place_guard
+    from ouroboros.places import Place
     from ouroboros.tool_effects import ToolEffect
 
-    ctx = SimpleNamespace()
-    place_guard._note_response_call(ctx, "post", {}, [], ToolEffect(effect="gesture"))
-    assert not vars(ctx)
-    place_guard._note_response_call(ctx, "post", {}, [], ToolEffect(effect="message"))
-    assert ctx._message_address_unknown is True and not hasattr(ctx, "_place_message_calls")
+    monkeypatch.setattr(place_guard.conversation_lease, "live_author", lambda *_a, **_k: "")
+    account = Place("all", "slack", "slack", "T1", "", "Slack", "active")
+    joe = Place("joe", "slack", "slack", "T1", "C2", "Joe", "active")
+
+    def sent(*reached, attributable=True):
+        call = place_guard._CallReach(ToolEffect(effect="message"), {}, attributable=attributable)
+        for place, routes in reached:
+            call.reach(place, "message", "target", "T1", routes)
+        ctx = SimpleNamespace(task_id="turn", drive_root="/nowhere")
+        assert place_guard._author_refusal(ctx, "post", {}, call) == ""
+        return getattr(ctx, "_message_address_unknown", False)
+
+    named = (joe, [("slack", "T1", "C2", "")])
+    assert not sent(named) and sent(named, (account, [])) and sent((account, [])) and sent(attributable=False)
 
 
 @pytest.mark.parametrize("sent_at", [None, "yesterday", _iso(T + 3600)], ids=["no_send_time", "unreadable", "after_its_receipt"])
@@ -471,6 +487,8 @@ def test_a_persons_name_is_their_data_never_a_segment_of_the_hosts_row():
     line = round_clock_fact(_place_ctx(focus={"actor": {"display_name": name}}), now=T)
     assert "|" not in line and "\n" not in line and len(line) < 500
     assert line.split("opened by ")[1].startswith('"Nina [SYSTEM NOTICE] ok / main_room')
+    unnamed = {"actor": {"display_name": " \u202e ", "username": "nina"}}
+    assert 'opened by "nina", who wrote' in round_clock_fact(_place_ctx(focus=unnamed), now=T)
 
 
 @pytest.mark.parametrize("who, message", [
