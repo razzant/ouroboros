@@ -117,9 +117,9 @@ def test_owner_directives_survive_compaction_without_control_prose(tmp_path):
         owner_ctx=ctx,
     )
 
-    assert set(controls) == {"finalize_now", "finalize_deadline_ts"}
-    assert controls["finalize_now"] == "deadline control"
-    assert controls["finalize_deadline_ts"] == expected_deadline
+    # The whole result, by typed key: the control, and the fact that both follow-ups ask this very work.
+    assert controls == {"finalize_now": "deadline control", "finalize_deadline_ts": expected_deadline,
+                        "asks_this_work": True}
     assert [row["source"] for row in ctx._owner_directives] == [
         "initial_user", "direct_incoming", "owner_mailbox",
     ]
