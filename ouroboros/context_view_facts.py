@@ -303,11 +303,7 @@ def _resident_text(snapshot, level):
     elif spec.marks != "none":
         sizes.append("my marks none")
     if spec.story:
-        told: Dict[str, List[Dict[str, Any]]] = {}
-        for entry in snapshot.story:
-            if entry.get("told_by"):
-                told.setdefault(entry["told_by"], []).append(entry)
-        accounts = [entry for entry in snapshot.story if entry.get("kind") == "account" and not entry.get("told_by")]
+        told, _retold, accounts, *_rest = mv.standing_story(snapshot)
         chars = sum(mv.json_chars("\n".join(mv.account_run(entry, mv.story_record_form(entry, (), gone.get("F5l", ())), told))) for entry in accounts)
         sizes.append(f"my selected accounts {floor.tokens_of(chars):,} ({len(accounts)})" if accounts else "my selected accounts none")
     room = snapshot.room if spec.room_page or spec.room_lanes or spec.origin_words else None

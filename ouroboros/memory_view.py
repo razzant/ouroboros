@@ -51,7 +51,7 @@ from ouroboros.memory_view_account import (account_entries, account_lines, accou
 from ouroboros.memory_view_legacy import INDENT, TRANSFER_LABEL, indented as _indented, retelling_status_runs, retold_runs
 from ouroboros.memory_view_marks import _capture_marks, _late_reviews_text, _marks_text, _portable_ref, source_reader
 from ouroboros.memory_view_parts import RoomLines, join_room_parts, mapping as _mapping, placed_pages, rendered as _rendered
-from ouroboros.memory_view_parts import story_block_chars, story_record_form, story_record_lines
+from ouroboros.memory_view_parts import standing_story, story_block_chars, story_record_form, story_record_lines
 from ouroboros.memory_view_work import stored_row_extents as stored_row_extents
 from ouroboros.memory_view_work import entry_reader_rank, stored_row_fields
 from ouroboros.context_timing import counted, timed_section
@@ -1268,13 +1268,7 @@ def _story_runs(snapshot, gone, put):
         put(("unavailable",), lambda: [f"## My story — unavailable now ({snapshot.store_status.get('reason')})\n\n"
             f"The old memory files are untouched: read_file(root='runtime_data', path='{LEGACY_FILE}')."], "unavailable")
         return
-    told, pointers, accounts, pages = {}, [], [], []
-    for entry in snapshot.story:
-        if teller := entry.get("told_by"):
-            told.setdefault(teller, []).append(entry)
-        else:
-            kind = entry["kind"]
-            (pointers if kind == "legacy" else accounts if kind == "account" else pages).append(entry)
+    told, pointers, accounts, pages, _standing = standing_story(snapshot)
     status = snapshot.legacy_blocks
     put(("story heading",), lambda: ["## My story", "", _STORY_INTRO, *tellings.order_lines(status)])
     shown, leads, quotes = (set(gone.get(step, ())) for step in ("F5", "F5l", "F7"))

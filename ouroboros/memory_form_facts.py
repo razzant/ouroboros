@@ -9,7 +9,7 @@ from ouroboros.memory_view_work import (works, folded_work_rows, task_line, task
                                         snapshot_works, work_folds, work_line)
 from ouroboros.memory_view_account import without_acceptances
 from ouroboros.memory_view_conversation_forms import folds
-from ouroboros.memory_view_parts import StoryPrices, story_record_form, story_record_lines
+from ouroboros.memory_view_parts import StoryPrices, standing_story, story_record_form, story_record_lines
 
 
 def _aggregate_source(source, room_id):
@@ -462,7 +462,7 @@ def _count_forms(snapshot, level):
             add("retold" if entry.get("standing") or form == "lead" else "emergency", "room records", 1 if form == "address" else
                 _kept(snapshot, ("label lines", "F4", id(entry)), lambda: len(mv._page_label(entry).splitlines())), 1)
     for step, entries, aggregate_step, label in (
-            ("F5", [e for e in snapshot.story if not e.get("told_by")], "F5a", "story"),
+            ("F5", standing_story(snapshot)[-1], "F5a", "story"),
             ("F8", room.get("notes", ()), "F8a", "notes")):
         aggregated = [e for e in entries if e["id"] in gone.get(step, ())] if gone.get(aggregate_step) else []
         grouped_ids = {e["id"] for e in aggregated}
@@ -689,7 +689,7 @@ def _holding_room(snapshot, level):
 def _hold_story(snapshot, gone, hold, held, tokens_of):
     """Receipt groups omit their framing and round once per unit, independently of the story block's price."""
     prices = StoryPrices(snapshot, mv.json_chars)
-    pages = [e for e in snapshot.story if not e.get("told_by") and e.get("kind") != "legacy"]
+    pages = standing_story(snapshot)[-1]
     addressed, leads, quotes = (gone.get(step, ()) for step in ("F5", "F5l", "F7"))
     aggregated = [e for e in pages if e["id"] in addressed] if gone.get("F5a") else []
     grouped = {e["id"] for e in aggregated}

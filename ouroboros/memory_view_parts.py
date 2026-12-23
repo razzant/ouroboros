@@ -22,6 +22,23 @@ def rendered(lines, kind="framing", sources=(), form="whole", room_id=None):
     return lines
 
 
+def standing_story(snapshot):
+    """``(told records by their teller, retold sections, accounts, the other records, these two in story order)`` of a view's
+    story: the same at every level, so sorted once a snapshot."""
+    groups = vars(snapshot).get("_standing_story")
+    if groups is None:
+        groups = vars(snapshot)["_standing_story"] = told, retold, accounts, pages, standing = {}, [], [], [], []
+        for entry in snapshot.story:
+            if teller := entry.get("told_by"):
+                told.setdefault(teller, []).append(entry)
+            elif entry["kind"] == "legacy":
+                retold.append(entry)
+            else:
+                (accounts if entry["kind"] == "account" else pages).append(entry)
+                standing.append(entry)
+    return groups
+
+
 def story_record_form(entry, addressed, leads):
     """One record's visible form: an address takes precedence over its lead or uncertified opening."""
     if entry["id"] in addressed:
