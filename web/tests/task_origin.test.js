@@ -711,7 +711,7 @@ function quietRoom(t, { isMain = true } = {}) {
         setAttribute: (name) => feed.attributes.add(name), focus: () => { doc.activeElement = feed; } };
     const place = (record) => {
         cards.settle(record);
-        if (cards.stands(record)) rows.add(record.root); else rows.delete(record.root);
+        if (cards.stands(record) || record.modelWaiting) rows.add(record.root); else rows.delete(record.root);
     };
     const reading = { whenResting: (task) => rests.add(task), unseen: (root) => !root.inSight,
         mutate: (write, { excludeAnchorNode }) => { kept.push(excludeAnchorNode); write(); } };
@@ -788,8 +788,8 @@ test('a card that holds an earlier attempt waits for no rest: nothing takes it o
     assert.deepEqual([room.stands(next), room.kept], [true, []]);
 });
 
-test('a menu or a selection keeps a silent card; a focus left on it or in it goes to the feed', (t) => {
-    const room = quietRoom(t), wake = room.card();
+test('a menu or a selection keeps a silent card, its focus too; a focus left on it or in it goes to the feed with it gone', (t) => {
+    const room = quietRoom(t), wake = room.card(), inside = { inside: wake.root };
     room.place(wake);
     room.paint();
     wake.end();
@@ -799,13 +799,16 @@ test('a menu or a selection keeps a silent card; a focus left on it or in it goe
         [() => { room.doc.selection = { isCollapsed: false, rangeCount: 1, anchorNode: { inside: wake.root }, focusNode: { inside: wake.root },
             containsNode: (node) => node === wake.root, getRangeAt: () => ({ intersectsNode: (node) => node === wake.root }) }; },
         () => { room.doc.selection = null; }],
+        [() => { wake.modelWaiting = true; }, () => { delete wake.modelWaiting; }],  // its room keeps it for a wait of its own
     ]) {
+        room.cards.show(wake);
+        room.doc.activeElement = inside;
         hold();
         room.rest();
-        assert.equal(room.stands(wake), true);
+        assert.deepEqual([room.stands(wake), room.doc.activeElement], [true, inside]);
         release();
     }
-    for (const focused of [wake.root, { inside: wake.root }]) {
+    for (const focused of [wake.root, inside]) {
         room.cards.show(wake);
         room.doc.activeElement = focused;
         room.rest();

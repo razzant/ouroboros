@@ -217,15 +217,17 @@ export function createQuietCards({ isMain, feed, reading, place }) {
     function go(record) {
         const { root } = record;
         if (!root.isConnected) return void standing.delete(record);
-        // A focus left on the card (a jump's own) or in it holds nothing out of sight: the feed takes the keyboard on.
-        if (root.contains(root.ownerDocument.activeElement)) {
-            if (!feed.hasAttribute('tabindex')) feed.setAttribute('tabindex', '-1');
-            feed.focus({ preventScroll: true });
-        }
-        if (historyNodeIsHeld(root)) return;
+        // A focus left on the card (a jump's own) or in it holds nothing out of sight: with the card gone the feed takes
+        // the keyboard on.
+        if (historyNodeIsHeld(root, undefined, undefined, false)) return;
+        const focused = root.contains(root.ownerDocument.activeElement);
         standing.delete(record);
         noteUnpainted(record);
         reading.mutate(() => { place(record); return true; }, { excludeAnchorNode: root });
+        if (focused && !root.isConnected) {
+            if (!feed.hasAttribute('tabindex')) feed.setAttribute('tabindex', '-1');
+            feed.focus({ preventScroll: true });
+        }
     }
     return {
         stands: (record) => !isMain || !leavesMain(record) || standing.has(record),
