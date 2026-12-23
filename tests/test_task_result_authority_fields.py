@@ -121,6 +121,21 @@ def test_a_short_view_and_exact_fields_come_from_one_read(tmp_path, view):
         assert refused.code == "TOOL_ARG_ERROR" and f"view={view} is incompatible with authority/source selectors" in refused.text
 
 
+@pytest.mark.parametrize("view", ["answer", "summary", "evidence"])
+def test_a_work_that_has_not_started_says_so_beside_the_fields(tmp_path, view):
+    """A view of such a work alone is the notice about its start. Beside exact fields the view carries that notice, so
+    its empty answer cannot read as a finished work's."""
+    ctx = _ctx(tmp_path)
+    intent = {"objective": "Draw the east case."}
+    write_task_result(ctx.drive_root, "child", "requested", result="", promotion_intent=intent, promotion_admission={
+        "status": "emitted", "phase": "prepared", "prepared_at": "2026-12-23T10:00:00+00:00"})
+    alone, _ = _read(ctx, view=view)
+    assert alone.status == "unavailable" and "not started yet" in alone.text
+    both, value = _read(ctx, view=view, authority_fields=["promotion_intent"])
+    assert both.status == "ok" and (value["start_notice"], value["status"]) == (alone.text, "requested")
+    assert value["authority_selection"]["authority"] == {"promotion_intent": intent}
+
+
 def test_huge_constraint_tail_reads_one_unicode_serialization_without_the_dossier(tmp_path):
     ctx = _ctx(tmp_path)
     contract = {"objective": "small", "constraints": "🌒é漢" * 60000 + "FINAL CONSTRAINT: never publish"}

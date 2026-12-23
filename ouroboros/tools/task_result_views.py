@@ -342,6 +342,7 @@ def render_result_view(
     """
     from ouroboros.outcomes import normalize_outcome_axes
     from ouroboros.owner_continue import offer_view
+    from ouroboros.promotion_intent import promotion_intent_notice
     from ouroboros.task_finalization import terminal_host_notice_text
 
     answer = str(data.get("result") or "")
@@ -366,6 +367,8 @@ def render_result_view(
             payload["authority_selection"] = selection
         return json_dumps_utf8(payload, ensure_ascii=False, indent=2, default=str)
 
+    if waiting := promotion_intent_notice(task_id, dict(data)):  # the reader's whole answer when no fields are asked
+        payload["start_notice"] = waiting
     notice = terminal_host_notice_text(dict(data))
     if notice:
         payload["nonclean_terminal_host_notice"] = notice
