@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { createChatInstance } from '../modules/chat.js';
-import { OWNER_STOP_DETAIL_MARKER, taskTerminalSummary } from '../modules/log_events.js';
+import { OWNER_STOP_DETAIL_MARKER, summarizeLogEvent, taskTerminalSummary } from '../modules/log_events.js';
 import { installDom, PREVIEW_SCOPE, restoreDom } from './chat_dom_fixture.js';
 
 const OWN = 'owner_requested_finalization';
@@ -124,6 +124,12 @@ test('a stopped ending carries no "summary at the owner\'s request" marker; a Wr
         outcome_axes: ANSWERED, cancel_origin: WRAP_UP });
     assert.equal(summary.headline, 'Done');
     assert.equal(summary.body, OWNER_STOP_DETAIL_MARKER);
+    // The provider went silent before the summary came: there is no answer to call the best available.
+    const silent = { type: 'task_done', status: 'failed', reason_code: OWN, cancel_origin: WRAP_UP,
+        outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed', reason_code: OWN } } };
+    assert.equal(taskTerminalSummary(silent).headline, 'Stopped');
+    assert.match(taskTerminalSummary(silent).body, /Stopped from the app \(Wrap up\)/);
+    for (const said of [taskTerminalSummary(silent).body, ...summarizeLogEvent(silent).meta]) assert.doesNotMatch(said, /best available result/);
 });
 
 const LEGACY_AXES = (enforcement) => ({

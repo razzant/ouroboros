@@ -358,6 +358,8 @@ def test_answer_provenance_never_overrides_an_independent_execution_failure(pref
     record = {"status": "failed", "cancel_origin": {"source": "http_graceful", "stop_policy": "finalize_then_cancel"},
               **outcome}
     assert completion_status_label(record, {}) == "Stopped"
+    # An outage under a Wrap up left no answer to call its summary; any other reason is off that rail.
+    assert owner_stop_ending(record) == (("wrap_up", "stop") if reason == OWNER_STOP else ("", ""))
     # Which of the two it was is the cause's: the person's button, or what broke under it.
     assert _completion_verdict(record, {}) == ("Stopped from the app (Wrap up)" if reason == OWNER_STOP
                                               else f"{TASK_CAUSE_PHRASES[reason]}.")
