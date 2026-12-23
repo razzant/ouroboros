@@ -688,8 +688,10 @@ test('isCardConvertible fails closed; leavesMain names only work no conversation
         'the owner can close it': { closeRunBtn: {} },
         'the owner can turn it into a Project': { convertibleToProject: true },
         'it holds an earlier attempt': { episodeHistoryEl: { children: [{}] } },
+        'a reviewer still works on it': { reviewController: { groups: new Map([['g', { activeCount: 1 }]]) } },
     })) assert.equal(leavesMain(makeRec({ ...silent, ...fact })), false, why);
-    assert.equal(leavesMain(makeRec({ ...silent, episodeHistoryEl: { children: [] } })), true, 'no earlier attempt');
+    assert.equal(leavesMain(makeRec({ ...silent, episodeHistoryEl: { children: [] },
+        reviewController: { groups: new Map([['g', { activeCount: 0 }]]) } })), true, 'no earlier attempt, a review that closed');
 
     // A legacy sparse replay with only completion_notice.review_gate (no structured review_overrides) keeps the card too.
     const legacyOverride = makeRec({ initiator: 'consciousness', quietEffective: true });

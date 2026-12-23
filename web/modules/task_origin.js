@@ -11,6 +11,7 @@ import { placeLabelOnce } from './chat_media.js';
 import { writeTextInPlace } from './selection_lifecycle.js';
 import { capitalized, heardFactWord, listWords, sameWords, wakeFactWord } from './consciousness_words.js';
 import { historyNodeIsHeld } from './chat_history_replay.js';
+import { reviewGroupCounts } from './review_presentation.js';
 
 /** @typedef {import('./place_contract_types.js').PlaceOrigin} PlaceOrigin */
 
@@ -187,6 +188,7 @@ export function leavesMain(record) {
         && !blockedByCause && !record.cancelRunBtn && !record.resumeRunBtn && !record.closeRunBtn
         && !isCardConvertible(record)
         && !record.reviewGateTotal && !record.reviewGateLine
+        && !reviewGroupCounts(record.reviewController?.groups).activeCount
         && !record.historyRetentionProblem && !hasRemainder
         && !record.historicalUnavailable && !record.historicalUnconfirmed && !root.dataset.receipt
         && !root.querySelector?.(UNCLEAN_SELECTOR));

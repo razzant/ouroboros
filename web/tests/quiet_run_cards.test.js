@@ -414,6 +414,31 @@ test('a break on an older page brings its silent outcome with it, at its own pla
     assert.deepEqual([room.rows(), attempts(room)], [[1, 'next', 3, 40], ['broke']]);
 });
 
+// A skill review can go on after the work that asked for it has ended (skill_review_runner.py).
+const reviewed = (minute, status) => stored(minute, 7, { task_id: 'skill_lifecycle_review_alpha_job-1', role: 'system',
+    system_type: 'skill_lifecycle', is_progress: true, text: 'Skill review', progress_meta: { lifecycle: { kind: 'review', status,
+        target: 'alpha', job_id: 'job-1', group_id: 'task:wake:alpha', presentation_owner_task_id: 'wake' } } });
+
+test('a review begun after a silent work left brings its card back and keeps it until the review closes', async (t) => {
+    const room = await openRoom(t, [said(1), ...run('wake', 2, { initiator: 'consciousness' }), said(3)]);
+    assert.deepEqual(room.rows(), [1, 3]);
+    await room.emit('chat', live(reviewed(4, 'running')));
+    assert.deepEqual(room.rows(), [1, 'wake', 3], 'at its place');
+    await room.pass('wake');
+    await room.away();
+    assert.deepEqual(room.rows(), [1, 'wake', 3]);
+    await room.emit('chat', live(reviewed(5, 'succeeded')));
+    await room.pass('wake');
+    assert.deepEqual(room.rows(), [1, 3], 'a review closed clean holds nothing');
+});
+
+for (const [status, rows] of [['running', [1, 'wake', 4]], ['queued', [1, 'wake', 4]], ['succeeded', [1, 4]]]) {
+    test(`a page of history: a silent work whose review is ${status}`, async (t) => {
+        const room = await openRoom(t, [said(1), ...run('wake', 2, { initiator: 'consciousness' }), reviewed(3, status), said(4)]);
+        assert.deepEqual(room.rows(), rows);
+    });
+}
+
 const night = [31, 32, 33].map(minute => run(`w${minute}`, minute, { initiator: 'consciousness' }));
 for (const [page, newest, older] of [
     ['whole works', [], { messages: night.flat() }],
