@@ -34,10 +34,9 @@ def _task_issued(evt: Dict[str, Any]) -> bool:
 
 def _mind_note(evt: Dict[str, Any]) -> bool:
     """An act whose words are the teller's own: no owner quote and a synthetic receipt id (``tell_task`` with a note
-    only, ``control_relay._tell_task``). Whatever turn speaks it, the note is not my human's words (D7: without a
-    verified source the words are the teller's), so its refusal is the teller's to narrate from its typed tool
-    result, as a task-issued act's is; the owner's chat shows no row and no ACK for it. An act that carries an owner
-    quote or wears an owner message id (a relayed message, the routing card's click) keeps its owner notice."""
+    only). Whatever turn speaks it, the note is not my human's words (without a verified source the words are the
+    teller's), so its refusal goes to the teller alone (``_letter``); the owner's chat shows no row and no ACK for it.
+    An act that carries an owner quote or wears an owner message id (the routing card's click) keeps its owner notice."""
     from ouroboros.project_dialogue import AGENT_RECEIPT_ID_PREFIX
 
     return not evt.get("quotes") and str(evt.get("client_message_id") or "").startswith(AGENT_RECEIPT_ID_PREFIX)
@@ -45,13 +44,10 @@ def _mind_note(evt: Dict[str, Any]) -> bool:
 
 def _notice_row_owed(evt: Dict[str, Any], carrier: str) -> bool:
     """Whether an owner act's refusal publishes its System row (``_refusal_row``): exactly when its receipt
-    selected that row as the carrier, early or late alike. Nothing else then tells it: no ACK carrying the cause
-    was handed over (its durable row was refused, or no live ACK went out), or the ACK answers no chat row (an
-    unlabelled act of my human's words: a quote whose row has no client id rides a synthetic receipt id), which
-    is never a carrier (``events_project_routing._routing_notice_ack_fields``). A task that spoke for itself reads
-    its typed refusal in its tool result and Logs row; a turn's note without owner words (``_mind_note``) has no
-    owner notice, so its receipt selects no carrier.
-    """
+    selected that row as the carrier, early or late alike. Nothing else then tells my human: no ACK carrying the
+    cause was handed over, or the ACK answers no chat row (a quote whose row has no client id rides a synthetic
+    receipt id), which is never a carrier (``events_project_routing._routing_notice_ack_fields``). A task that
+    spoke for itself and a note without owner words (``_mind_note``) have no owner notice: their sender's letter."""
     return carrier == "system" and not _task_issued(evt)
 
 
@@ -114,16 +110,10 @@ def _refuse_steering_while_cancelling(
     target_label: str = "",
     notify: bool = True,
 ) -> Optional[str]:
-    """Whether a cancellation owns this task — refuse the steering write if so.
-
-    Checked TWICE on purpose: once up front (cheap, off the lock) and once inside
-    the transaction that admits the message to the mailbox. Between those two
-    points the queue lock is taken and the durable liveness re-checked, which is
-    exactly the window a cancel ingress lands in; a single up-front check would
-    let a message reach a task the supervisor is already tearing down.
-    ``None`` when no cancellation owns it; otherwise the carrier the refusal's
-    receipt selected for its owner notice.
-    """
+    """Whether a cancellation owns this task — refuse the steering write if so. Checked TWICE on purpose: up front
+    (cheap, off the lock) and inside the transaction that admits the message, since a cancel ingress lands exactly
+    while the queue lock is taken and the durable liveness re-checked. ``None`` when no cancellation owns it;
+    otherwise the carrier the refusal's receipt selected for its owner notice."""
     try:
         from ouroboros.cancel_intents import cancel_pending
 
@@ -135,11 +125,7 @@ def _refuse_steering_while_cancelling(
     carrier = str(_steer_receipt(
         ctx, evt, target, target_label=target_label, status="rejected", reason="cancel_pending",
     ).get("routing_notice_carrier") or "")
-    # A cancel-pending refusal is a live notice to the OWNER who asked; a task
-    # that spoke for itself reads its typed refusal in the tool result instead.
-    # An act that wears an owner message shows its cause on that message's
-    # receipt line once its ACK is handed over; otherwise its receipt selects the
-    # standalone sentence — the same rule as the other refusals (``_notice_row_owed``).
+    # A live notice to the OWNER who asked, by the same rule as the other refusals.
     if notify and _notice_row_owed(evt, carrier):
         _refusal_row(ctx, evt, target, target_label, "rejected", "cancel_pending")
     return carrier
@@ -207,9 +193,8 @@ def _steer_receipt(
         status=status, reason=reason, detail=detail,
         source_row_address=first[2] if first else "",
         attachment_manifest=attachment_manifest,
-        # The owner hears of an act that carries their words or their click; a task's act and the mind's own note
-        # (``_mind_note``) keep their durable receipt and tell their refusal to the teller alone, except on the
-        # owner message a task's relay keys its receipt on (that passes on no owner authority).
+        # The owner hears of an act that carries their words or their click. A task's act and the mind's own note
+        # (``_mind_note``) keep their durable receipt alone, except on the owner message a task's relay keys it on.
         publish=publish and not unplaced,
     )
     if unplaced and publish and receipt["fields"].get("cause"):
@@ -221,10 +206,8 @@ def _steer_receipt(
                               source_row_address=address, action="steer_task", target=target, target_label=target_label,
                               status=status, reason=reason, detail=detail, publish=bool(address))
     if task_issued:
-        # One typed Logs row per task-authored act: true author, target, outcome
-        # (7A). The receiving task's own timeline gets ``task_message_injected``
-        # when it drains the row; this row lands in the SENDER's timeline (keyed
-        # on its id), so a refusal a target never saw is still visible somewhere.
+        # One typed Logs row per task-authored act, in the SENDER's timeline (true author, target, outcome): the
+        # receiver's own ``task_message_injected`` comes when it drains the row, and never for a refusal.
         read = receipt.get("status") == "read"
         try:
             ctx.append_jsonl(ctx.DRIVE_ROOT / "logs" / "events.jsonl", {
@@ -282,10 +265,9 @@ def _presence_author(ctx: Any, target: str):
 def _deliver_steer(evt: Dict[str, Any], ctx: Any) -> Tuple[str, str]:
     """Deliver a steering message to an addressable independent root: ``(outcome, reason)``.
 
-    Any turn may address an independent root. Quotes keep owner authority and
-    the note is always contextual, independently of the issuer lane. In every case this only enforces
-    transport invariants and writes the active task drive; stale targets are
-    reported, never silently respawned.
+    Any turn may address an independent root. Quotes keep owner authority and the note is always contextual,
+    independently of the issuer lane. This only enforces transport invariants and writes the active task drive;
+    stale targets are reported, never silently respawned.
 
     ``landed``: the mailbox holds it, and nothing that fails after the append takes that back. ``refused``: it holds
     nothing. ``unknown``: its write could not be verified.
@@ -339,31 +321,19 @@ def _deliver_steer(evt: Dict[str, Any], ctx: Any) -> Tuple[str, str]:
     if isinstance(task, dict):
         from ouroboros.project_dialogue import routing_target_label
 
-        target_label = routing_target_label(
-            ctx.DRIVE_ROOT,
-            "steer_task",
-            target,
-            task=task,
-            project_id=str(task.get("project_id") or ""),
-        )
+        target_label = routing_target_label(ctx.DRIVE_ROOT, "steer_task", target, task=task,
+                                            project_id=str(task.get("project_id") or ""))
 
     # Refuse before staging, but only after the active task identity has been
     # resolved so the durable receipt and owner notice use the same event-time
     # human label as a successful delivery.
-    if _refuse_steering_while_cancelling(
-        ctx, evt, target, target_label=target_label,
-    ) is not None:
+    if _refuse_steering_while_cancelling(ctx, evt, target, target_label=target_label) is not None:
         return "refused", "cancel_pending"
 
-    # Three different refusals in the same order the boolean used to fold them
-    # into one. Which one fired is what the owner needs: a task running in its
-    # own project room for another half hour is not a task that "may have
-    # finished", and a receipt that says only `target_not_steerable` cannot tell
-    # the two apart afterwards either. A direct turn is steerable exactly when it
-    # is a live in-process actor OR a queue row — parked under its exact budget
-    # pause, or resumed on a pooled worker under the SAME id (#1196): the owner's
-    # follow-up reaches that actor's mailbox, never a second direct turn. A
-    # direct turn that is neither is simply unknown here.
+    # Which refusal fired is what its reader needs: a task running in its own project room for another half hour is
+    # not one that "may have finished". A direct turn is steerable exactly when it is a live in-process actor OR a
+    # queue row (parked under its exact budget pause, or resumed on a pooled worker under the SAME id, #1196): the
+    # follow-up reaches that actor's mailbox, never a second direct turn. One that is neither is simply unknown here.
     if not isinstance(task, dict):
         refusal = presence_refusal or "target_unknown"
     elif str(task.get("delegation_role") or "") == "subagent":
@@ -373,12 +343,8 @@ def _deliver_steer(evt: Dict[str, Any], ctx: Any) -> Tuple[str, str]:
     else:
         refusal = ""
     if refusal:
-        # Fail visibly: the chosen task is not a steerable running task here.
-        # The receipt carries the cause; an owner act of my human's words that
-        # wears no owner message (a quote without a client id), or whose ACK was
-        # not handed over, also gets the chat sentence, because nothing else in
-        # its chat can show the refusal. A task that spoke for itself, and a note
-        # of the mind (``_mind_note``), read the typed refusal in the tool result.
+        # Fail visibly: the receipt carries the cause, and an owner act nothing else in its chat can show it for also
+        # gets the chat sentence (``_notice_row_owed``).
         carrier = str(_steer_receipt(
             ctx, evt, target, target_label=target_label, status="needs_manual_target", reason=refusal,
         ).get("routing_notice_carrier") or "")
@@ -386,17 +352,13 @@ def _deliver_steer(evt: Dict[str, Any], ctx: Any) -> Tuple[str, str]:
             _refusal_row(ctx, evt, target, target_label, "needs_manual_target", refusal)
         log.info("steer_task: %s target %s for chat %s", refusal, target, chat_id)
         return "refused", refusal
-    # Idempotent delivery: a stable msg_id from client_message_id+target dedups
-    # retries; without a client id use a unique id (avoid false dedup/collision).
-    # The routing token completes the key: one owner message can produce SEVERAL
-    # distinct steers (a turn relaying successive instructions under one origin
-    # id), and without the token the drain deduplicated every one after the
-    # first into silence (#896). The token rides the event by value and both
-    # producers mint it once per steer — the picker derives it deterministically
-    # from the click — so a retried emit of the SAME steer still collides. The
-    # project-chat delivery (server_owner_routing._route_project_chat_to_running_task)
-    # keys `{client_message_id}:{target}`; the two producers sit on mutually exclusive
-    # ingress branches, so the two key forms never dedupe against each other.
+    # Idempotent delivery: a stable msg_id from client_message_id+target dedups retries; without a client id use a
+    # unique id. The routing token completes the key: one owner message can produce SEVERAL distinct steers (a turn
+    # relaying successive instructions under one origin id), and without it the drain deduplicated every one after
+    # the first into silence (#896). Both producers mint it once per steer (the picker derives it from the click), so
+    # a retried emit of the SAME steer still collides. The project-chat delivery
+    # (server_owner_routing._route_project_chat_to_running_task) keys `{client_message_id}:{target}`; the two sit on
+    # mutually exclusive ingress branches, so the two key forms never dedupe against each other.
     client_message_id = str(evt.get("client_message_id") or "").strip()
     routing_token = str(evt.get("routing_token") or "").strip()
     base_id = client_message_id or uuid.uuid4().hex
@@ -405,11 +367,8 @@ def _deliver_steer(evt: Dict[str, Any], ctx: Any) -> Tuple[str, str]:
     queue_lock_held = False
     fence_generation_changed = False
     status, reason = "delivered", ""
-    # A refusal found inside the admission transaction: (status, reason, the carrier its
-    # receipt selected). Nothing was written or staged. No refusal returns early (GR2-9):
-    # each falls through so its owner notice runs AFTER the locks are released (a chat
-    # send is not something to hold the global queue lock for — and an early `return`
-    # skipped the notice entirely).
+    # A refusal found inside the admission transaction: (status, reason, the carrier its receipt selected). Nothing was
+    # written or staged. None returns early: its owner notice runs AFTER the global queue lock is released.
     refused = None
     active_fence = None
     relay_entry, drive = {}, None
