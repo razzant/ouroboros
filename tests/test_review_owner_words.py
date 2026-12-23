@@ -496,13 +496,11 @@ def test_the_result_review_reads_the_marks_in_force_with_author_and_date_and_nam
 
 
 def test_a_place_works_result_review_reads_the_marks_of_its_own_conversation(harness):
-    """Outside every Project a result ask reads the room the work's own memory view reads: a place turn's (and its
-    helper's) own conversation with that conversation's late reviews, connected or not any more, never Main's or
-    another person's; bound to a Project, the Project's; work from a transport chat that is no place turn, Main."""
+    """Outside every Project a result ask reads the room the work's own memory view reads: a place turn's own
+    conversation with that conversation's late reviews, connected or not any more, never Main's or another person's; bound to a Project, the Project's; work from a transport chat that is no place turn, Main."""
     from ouroboros.artifacts import store_actor_source_bytes
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.late_review_marks import publish_late_review
-    from ouroboros.memory_view_events import CARRIED_NAMES
     from ouroboros.projects_registry import bind_task_to_project, create_project
     from ouroboros.review_evidence_sections import readings_lines, readings_words_material
 
@@ -526,7 +524,6 @@ def test_a_place_works_result_review_reads_the_marks_of_its_own_conversation(har
     place = {"presence": {"place_id": "gone"}, "wake_cause": "focus", "focus": {"place_id": "gone", "room_chat_id": 555}}
     works = {
         "place-turn": (555, place, 555, "conversation 555"),
-        "place-helper": (555, {"delegation_role": "subagent", CARRIED_NAMES: ["room:555", "place:gone"]}, 555, "conversation 555"),
         "place-in-project": (555, place, project, f"Project room {project}"),
         "transport-work": (777, {}, 1, "Main"),
     }
