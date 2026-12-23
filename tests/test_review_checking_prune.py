@@ -498,6 +498,7 @@ def test_git_takes_a_linked_copy_whole_in_its_own_process(tmp_path, monkeypatch,
     root, area, _ = _receipted_seat_with_cache_file(tmp_path, "op-1", gitlink=False)
     marker = json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))
     if pointer == "overwritten":  # by the reviewer: Git refuses such a copy, and its files go here
+        (area / ".git").unlink()  # Git hides it on Windows, where a hidden file is not opened to be written over
         (area / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
     if pointer == "junction":  # what ``Path.is_symlink`` does not see on Windows
         monkeypatch.setattr(rc.delegate_named_evidence, "linked", lambda path: Path(path) == area)
