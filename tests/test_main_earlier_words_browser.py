@@ -1,4 +1,4 @@
-"""A work's earlier message in Main stands as one line (docs/DESIGN.md "One message in two rooms"), in the real page:
+"""A work's earlier message stands as one line (docs/DESIGN.md "A work's earlier message in Main"), in the real page:
 which messages, how the line looks at a desk and on a phone, and that nothing moves under the reader's eyes when one
 becomes a line, opens or closes. Over the controlled transport of ``test_room_work_browser``, in Chromium and WebKit;
 the finger's own gestures are Chromium's."""

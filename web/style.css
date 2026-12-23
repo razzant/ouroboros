@@ -2726,10 +2726,10 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .chat-bubble.assistant .sender { color: var(--assistant-sender); }
 .chat-bubble.system .sender { color: var(--system-sender); }
 
-/* A work's earlier message in Main (earlier_words.js; DESIGN "One message in two rooms"): the shared quiet button, one
-   calm line on the room's paper where the message stood; open, its caret in the message's corner. Each line gives half
-   the feed's gap on either side, so lines stand close to one another: a rule reading the neighbour (`+`) would restyle
-   the whole feed with every row that lands. */
+/* A work's earlier message in Main (earlier_words.js; DESIGN under that name): the shared quiet button, one calm line on
+   the room's paper where the message stood; open, its caret in the message's corner. Each line gives half the feed's
+   gap on either side, so lines stand close to one another: a rule reading the neighbour (`+`) would restyle the whole
+   feed with every row that lands. */
 .chat-bubble.assistant:where(.chat-earlier.is-folded) {
     width: 100%;
     margin-block: calc(var(--chat-feed-gap) / -2);

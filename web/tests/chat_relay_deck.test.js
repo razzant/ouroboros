@@ -971,6 +971,7 @@ test('Escape leaves a Main group open while a full note in it is drawn, and fold
 // What else stands open in Main's feed (a work's earlier message, earlier_words.js), as the deck sees it.
 const guestIn = (f, folds) => {
     const row = f.row('an earlier message'), other = f.row('another');
+    row.append(f.env.el('button', { className: 'chat-earlier-line', attrs: { 'aria-expanded': 'true' } }));  // its own caret
     let open = null;
     const show = (guest) => { open = { row: guest, fold: (keep) => { folds.push([guest, keep]); open = null; } }; };
     return { row, other, show, standing: () => open };

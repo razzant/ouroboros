@@ -1,4 +1,4 @@
-// A work's earlier message in Main stands as one line (earlier_words.js; docs/DESIGN.md "One message in two rooms").
+// A work's earlier message in Main stands as one line (earlier_words.js; docs/DESIGN.md "A work's earlier message in Main").
 // Which message, by the two facts that decide it: the same work said something newer below it, and the owner has
 // written in Main since. When: at once for a row nobody saw, at the feed's rest and out of sight for one he may have
 // seen. Over the DOM double with a stand-in for the reading owner; geometry and motion run in the browser lane

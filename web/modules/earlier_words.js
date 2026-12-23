@@ -1,7 +1,7 @@
-// A work's earlier message in Main (docs/DESIGN.md "One message in two rooms"): once the same work has said something
-// newer below it and the owner has written in Main since, the message stands as one line in its own place. The line and
-// the message are one row, the same bubble with its address, history identity, actions and reading anchors; its one
-// button is the line while the message is folded and its caret while it is open.
+// docs/DESIGN.md "A work's earlier message in Main": once the same work has said something newer below it and the owner
+// has written in Main since, the message stands as one line in its own place. The line and the message are one row, the
+// same bubble with its address, history identity, actions and reading anchors; its one button is the line while the
+// message is folded and its caret while it is open.
 //
 // The account is kept per work, never by a pass over the feed, and in places, which outlive the rows that gave them: a
 // page let go takes back nothing he saw. A row no frame has painted folds inside the write that draws it; one he may
