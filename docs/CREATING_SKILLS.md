@@ -1728,7 +1728,7 @@ conversation/thread, actor ID and text. Keep those facts stable on retry;
 returns HTTP 409 `presence_event_identity_conflict` with `disposition: rejected`,
 not another room's answer. Admitted attempts with an unknown outcome, lost local
 stack or cancellation return `disposition: retained`, `turn_ref` for the original,
-optional `work_ref` for a real admitted child, and `delivery_reporting_version`.
+optional `work_ref` for a real child, queued or admitted, and `delivery_reporting_version`.
 Persist the full receipt and source event, release the input FIFO, and observe
 both references independently through `/presence/work`; never resubmit the event
 as new work. A work view is `pending` (202) while its attempt can still change.
