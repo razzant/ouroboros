@@ -22,6 +22,7 @@ from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.tools.control_relay import _tell_task
 from ouroboros.tools.control_routing import _start_task
 from ouroboros.tools.tool_context import ToolContext
+from ouroboros.utils import utc_now_iso
 from supervisor import queue, steering, workers
 from supervisor.events import EVENT_HANDLERS
 from tests._shared import write_queue_document
@@ -67,7 +68,7 @@ def desk(host, monkeypatch):  # noqa: F811
     def mail(tid):
         return drain_owner_entries(host.root, tid, include_acknowledged=True)
 
-    return SimpleNamespace(root=host.root, ctx=host.ctx, running=host.running, pending=host.pending, lane=lane, turns=turns,
+    return SimpleNamespace(born=lambda: monkeypatch.setattr(steering, "_BORN", utc_now_iso()), root=host.root, ctx=host.ctx, running=host.running, pending=host.pending, lane=lane, turns=turns,
                            catch_up=catch_up, work=work, end=end, teller=teller, owed=owed, mail=mail,
                            tick=lambda: steering.return_letters(host.ctx))
 
@@ -348,8 +349,9 @@ def test_a_landed_notes_row_leaves_later_when_the_store_is_busy(desk, monkeypatc
 
 
 def restarted(desk, **attributes):
-    """The next generation: a new bus, an empty memory."""
+    """The next process: a new bus, an empty memory, a later birth."""
     desk.lane.clear()
+    desk.born()
     fresh = SimpleNamespace(**{key: value for key, value in vars(desk.ctx).items() if not key.startswith("_")}, **attributes)
     desk.ctx = fresh
     desk.tick = lambda: steering.return_letters(fresh)
@@ -484,12 +486,40 @@ def test_after_a_panic_nothing_is_sent_again_and_no_turn_opens(desk, monkeypatch
     _tell_task(desk.teller(work_kind="owner"), TARGET, "Hello.")
     desk.end(TELLER)
     restarted(desk)
-    monkeypatch.setattr(installation_stop, "held_input", lambda _root: {"received": "example"})
+    with monkeypatch.context() as panic:
+        panic.setattr(installation_stop, "held_input", lambda _root: {"received": "example"})
+        panic.setattr("ouroboros.owner_mailbox.write_task_message", lambda *_a, **_k: False)  # a busy mail lock
+        desk.tick()
+    assert desk.lane == [] and [row["quiet"] for row in desk.owed().values()] == [True], "kept, and kept quiet"
+    restarted(desk)  # an ordinary start later: the letter written after the Panic still wakes nobody
     desk.tick()
     desk.tick()
-    assert desk.lane == [] and desk.turns == [] and not desk.mail(TARGET)
+    assert desk.lane == [] and desk.turns == [] and not desk.mail(TARGET) and desk.owed() == {}
     [letter] = letters(desk.mail(TELLER))
     assert "was not delivered: a Panic stopped the program before it was delivered." in letter["text"]
+
+
+def test_the_first_tick_judges_only_the_last_processes_acts_and_no_bad_row_stops_it(desk, monkeypatch):
+    desk.work(TARGET)
+    desk.work(TELLER)
+    _tell_task(desk.teller(), TARGET, "Before.")
+    [before] = desk.lane
+    desk.end(TARGET)
+    with monkeypatch.context() as crash:  # refused, its receipt without a reason, and the process ends before the letter
+        crash.setattr(steering, "_pay", lambda *a: None)
+        crash.setattr(steering, "_deliver_steer", lambda evt, ctx: steering._steer_receipt(
+            ctx, evt, TARGET, target_label="", status="needs_manual_target") and ("refused", ""))
+        desk.catch_up()
+    restarted(desk)
+    obligations.add(desk.root, obligations.SENT_NOTES, "unreadable", {"event": {"ts": before["ts"], "message": "?"}})
+    desk.work("still-here")
+    _tell_task(desk.teller(), "still-here", "After.")
+    desk.tick()
+    assert [event["message"] for event in desk.lane] == ["After."], "sent by this process: on its bus once"
+    [letter] = letters(desk.mail(TELLER))
+    assert 'was not delivered: delivery was refused. It said: "Before."' in letter["text"], "no Panic, so none is blamed"
+    desk.catch_up()
+    assert [row["text"] for row in desk.mail("still-here")] == ["After."] and list(desk.owed()) == ["unreadable"]
 
 
 # --- 6. the door ---------------------------------------------------------------------------------------------------

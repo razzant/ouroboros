@@ -566,6 +566,7 @@ def _handle_steer_task(evt: Dict[str, Any], ctx: Any) -> None:
 # --- letters: a refused or unknown act comes back to whoever sent it ----------------------------------------------
 
 _ROOM_HEADING = "[From the program that runs me, not from my human]"  # the first line of a turn a letter opens
+_BORN = utc_now_iso()  # an act sent before this process began is the last one's (``_read_rows``)
 
 
 def _owed(ctx: Any) -> Dict[str, Dict[str, Any]]:
@@ -582,7 +583,7 @@ def _owe(ctx: Any, evt: Dict[str, Any], outcome: str, reason: str, detail: str =
     _owed(ctx).setdefault(token, {
         "event": evt, "start": start, "teller": start_sender(evt) if start else str(_issuer(evt).get("task_id") or ""),
         "target": str(evt.get("task_id" if start else "target_task_id") or ""),
-        "outcome": outcome, "reason": reason, "detail": detail, **facts})
+        "ts": str(evt.get("ts") or ""), "outcome": outcome, "reason": reason, "detail": detail, **facts})
     return token
 
 
@@ -722,7 +723,7 @@ def _hand_over(ctx: Any, token: str, debt: Dict[str, Any]) -> bool:
             "work_kind": "owner", ACT_REFUSED: token, **({"project_id": room["project_id"]} if room["project_id"] else {}),
             **({TURN_ADDRESS: room["address"]} if room["address"] else {})}):
         return True
-    debt["quiet"] = True  # past the open gates the refusal was told in that room: it stays mail, never asked once a tick
+    debt.update(quiet=True, kept=False)  # past the open gates that room was told so itself: the letter stays mail
     return False
 
 
@@ -747,7 +748,8 @@ def _pay(ctx: Any, token: str) -> None:
                         del _owed(ctx)[token]
                         return
                     debt["letter"] = (row or {}).get("letter") or debt["letter"]  # the one written with that verdict
-                    txn.put_row(SENT_NOTES, token, {key: debt[key] for key in ("teller", "target", "letter")})
+                    txn.put_row(SENT_NOTES, token, {key: debt[key] for key in ("teller", "target", "letter", "ts", "quiet")
+                                                    if key in debt})
                 debt["kept"] = True
         if not debt["teller"] or _hand_over(ctx, token, debt):  # an act without a sender has nobody to tell
             del _owed(ctx)[token]
@@ -778,34 +780,40 @@ def owe_start(ctx: Any, evt: Dict[str, Any], outcome: Any, *, now: bool = False)
 
 
 def _read_rows(ctx: Any) -> None:
-    """A generation's first tick: what the last one left owed. A letter is handed over. A note without one says by its own
-    receipt and its target's mailbox whether it landed or was refused; with neither it goes on the new bus, its sending
-    time shown. After a Panic nothing is sent again and no turn opens: its sender keeps the letter as mail."""
+    """The first tick of a process: what the last one left owed. A letter is handed over. A note without one says by its
+    own receipt and its target's mailbox whether it landed or was refused; with neither it goes on the new bus, its
+    sending time shown. After a Panic nothing is sent again and no turn opens: its sender keeps the letter as mail, also
+    past a later start. This process's own acts are not looked at: the bus or a debt in memory answers for them."""
     from ouroboros import obligations
     from ouroboros.installation_stop import held_input
     from ouroboros.routing_wait import recorded_act_receipt, relay_receipt_scope
-    from ouroboros.store import acquisition_budget
+    from ouroboros.store import StoreBusy, acquisition_budget
     from supervisor.workers import get_event_q
 
     root, resend = ctx.DRIVE_ROOT, []
-    stopped = {"quiet": True} if held_input(root) else {}
+    quiet = {"quiet": True} if held_input(root) else {}
     with acquisition_budget(0):
         for token, row in obligations.members(root, obligations.SENT_NOTES).items():
-            evt = row.get("event")
-            if row.get("letter"):
-                _owed(ctx).setdefault(token, {**row, "kept": True, **stopped})
-                continue
-            if not isinstance(evt, dict):
-                continue
-            receipt = recorded_act_receipt(root, {**evt, **relay_receipt_scope(evt)})
-            status = str(receipt.get("status") or "")
-            if status in {"delivered", "read"} or _held_relay(ctx, evt):
-                _drop_row(ctx, token)
-            elif status or stopped:
-                _owe(ctx, evt, "unknown" if status == "unconfirmed" else "refused",
-                     str(receipt.get("reason") or "") or "a Panic stopped the program before it was delivered", **stopped)
-            else:
-                resend.append({**evt, "late": True})
+            try:
+                evt = row.get("event") or {}
+                if str((evt or row).get("ts") or "") >= _BORN:
+                    continue
+                if row.get("letter"):
+                    _owed(ctx).setdefault(token, {**row, **quiet, "kept": not quiet})
+                    continue
+                receipt = recorded_act_receipt(root, {**evt, **relay_receipt_scope(evt)})
+                status = str(receipt.get("status") or "")
+                if status in {"delivered", "read"} or _held_relay(ctx, evt):
+                    _drop_row(ctx, token)
+                elif status or quiet:
+                    _owe(ctx, evt, "unknown" if status == "unconfirmed" else "refused", str(receipt.get("reason") or "") or (
+                        "delivery was refused" if status else "a Panic stopped the program before it was delivered"), **quiet)
+                else:
+                    resend.append({**evt, "late": True})
+            except StoreBusy:
+                raise
+            except Exception:
+                log.warning("act %s: its row could not be settled; it stays for the next start", token, exc_info=True)
     for evt in resend:
         get_event_q().put(evt)
 
