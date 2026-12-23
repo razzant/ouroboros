@@ -162,12 +162,14 @@ def test_benchmark_common_helpers_keep_compact_api_surface():
 
 
 def test_benchmark_manifest_model_slots_cover_runtime_model_settings():
-    from devtools.benchmarks.common.manifests import MODEL_SLOT_KEYS
-    from ouroboros.config import SETTINGS_DEFAULTS
+    from devtools.benchmarks.common.manifests import ACTIVE_MODEL_SLOT_KEYS, MODEL_SLOT_KEYS
+    from ouroboros.config import ENDPOINT_AUTHORED_SETTINGS, SETTINGS_DEFAULTS
 
-    # This matches the OUROBOROS_MODEL* prefix but is a concurrency CAP, not a model-id
-    # slot, so it is not part of the model-slot manifest.
-    _non_model_slot = {"OUROBOROS_MODEL_MAX_CONCURRENCY"}
+    # These match the OUROBOROS_MODEL* prefix but are not model-id slots, so they are not part of the
+    # model-slot manifest: a concurrency CAP, and the model-routing profile, a structured approval record
+    # that only its own endpoint writes.
+    assert "OUROBOROS_MODEL_ROUTING" in ENDPOINT_AUTHORED_SETTINGS
+    _non_model_slot = {"OUROBOROS_MODEL_MAX_CONCURRENCY", "OUROBOROS_MODEL_ROUTING"}
     relevant = {
         key
         for key in SETTINGS_DEFAULTS
@@ -180,6 +182,8 @@ def test_benchmark_manifest_model_slots_cover_runtime_model_settings():
     }
 
     assert relevant.issubset(set(MODEL_SLOT_KEYS))
+    # And the other direction for the private record: no run manifest captures it, newly written or read as history.
+    assert "OUROBOROS_MODEL_ROUTING" not in {*ACTIVE_MODEL_SLOT_KEYS, *MODEL_SLOT_KEYS}
 
 
 def test_benchmark_default_paths_derive_from_workspace_root(monkeypatch):
