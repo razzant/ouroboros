@@ -232,6 +232,10 @@ def test_the_mind_chooses_for_a_recurring_hour_and_may_change_its_mind(tmp_path,
     assert "asked not to fall asleep until then" in _followup(ctx, run_at="2099-01-01T00:00:00Z", objective="Launch")
     assert "keep_awake=true" in _followup(ctx, run_at="2099-01-01T00:00:00Z", objective="A note", notify=True, keep_awake=False)
     assert "not kept awake for it" in awake_words({"trigger": {"type": "watch"}, "keep_awake": True}), "asked for in vain, said so"
+    with monkeypatch.context() as elsewhere:
+        elsewhere.setattr(stay_awake, "supported", lambda: False)
+        asked, plain = ({"trigger": {"type": "cron"}, **choice} for choice in ({"keep_awake": True}, {}))
+        assert "keep_awake changes nothing here" in awake_words(asked) and awake_words(plain) == ""
     [briefing] = [sid for sid, row in _rows(root).items() if (row.get("task") or {}).get("text") == "Send the briefing"]
     before = _rows(root)[briefing]
     assert "keep_awake" not in before
@@ -363,7 +367,12 @@ def test_only_a_gnome_session_is_asked_on_linux(monkeypatch, tmp_path):
     for desktop, asked in (("ubuntu:GNOME", True), ("KDE", False), ("", False)):
         monkeypatch.setenv("XDG_CURRENT_DESKTOP", desktop)
         assert stay_awake.supported() is asked, desktop
-        assert ("not kept awake" in stay_awake.unattended_fact()) is not asked
+        said = stay_awake.unattended_fact()
+        assert ("I cannot ask this computer to stay awake" in said and "A server never sleeps" in said) is not asked
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "ubuntu:GNOME")
+    monkeypatch.setattr(platform_layer, "is_container_env", lambda: True)
+    assert not stay_awake.supported()
+    assert "I cannot ask the computer under this container to stay awake" in stay_awake.unattended_fact()
 
 
 BATTERY, ADAPTER, MOUSE = {"type": "Battery"}, {"type": "Mains"}, {"type": "Battery", "scope": "Device", "status": "Discharging"}
