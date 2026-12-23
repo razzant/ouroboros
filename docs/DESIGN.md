@@ -845,16 +845,18 @@ Status, owner action, and urgent notification are separate product concepts:
   owner can or must act. Task status uses one factual word family, `Working`,
   `Done`, `Done with warnings`, `Failed`, `Stopped`, shared by host task rows in
   Main and the Project thread (`OUTCOME_PHASE_HEADLINE`). `Done` says the turn ended, not that its goal was
-  met. A model's final answer delivered before a stop cut its task's finalization
+  met. `Failed` is only a result that was checked and not accepted. Work that ended before a result reads
+  `Stopped`, whether a person, its author or a cause outside it ended it (a provider, an internal error, a limit,
+  an empty answer, a helper that never started); the cause beside the word tells them apart, and only a person's
+  direct Stop may stand without one. Files lost beside a delivered answer read `Done with warnings`.
+  A model's final answer delivered before a stop cut its task's finalization
   is not a failure of the work (owner 15.11, A): its status is `Done` unless another
   fact of the record fails or warns, with no warning mark; the cause sentence, on the
   collapsed line like any cause, names what was not stored, and the record stays
   failed. An answer the host salvaged, one not yet delivered when the record was
-  written and one whose origin was not recorded keep `Failed`. Stop now reads `Stopped` whatever it kept (answer and files stay shown);
-  a Wrap up reads `Done` over its final answer and `Stopped` without one; failed
-  file preservation beside Wrap up reads `Failed`; the cause names the button.
-  Explicit `task_completion/author_stop` reads `Stopped`, keeping its cause and Continue, including saved records.
-  A record naming no button keeps its recorded word (owner 25.10, A).
+  written and one whose origin was not recorded read `Stopped`. Stop now reads `Stopped` whatever it kept (answer and files stay shown);
+  a Wrap up reads `Done` over its final answer and `Stopped` without one; the cause names the button.
+  Explicit `task_completion/author_stop` reads `Stopped`, keeping its cause and Continue. Saved records read alike.
 - **Owner action** exists only when the responsible domain exposes a current
   concrete continuation, such as Resume, Retry, Connect, Repair, Grant access,
   or Restart: a real adjacent control, which severity alone never manufactures.
@@ -894,7 +896,7 @@ Beside the toast for news, the other channels:
 Activity rows separate schedule lifecycle (`active`, `disabled`, `consumed once ·
 history`, `withdrawn`, `deletion pending · work in flight`) from actions
 (Disable/Enable, Restore, Delete) and the last run's outcome. The run shows its
-stored `completed`, `failed` or `cancelled`, `ran · no message` if quiet, or
+stored `completed`, `failed` or `cancelled`, `ran · no message` if it told nobody, or
 `outcome not observed yet` until read. Its line is the host notice, else the
 whole authored sentence or answer's end. A legacy report has no excerpt; the
 door opens that run's card in its actual room, and Details reads the saved
@@ -961,7 +963,7 @@ and fact delivery; Ouroboros judges the evidence, explains it and chooses any
 further work on an admissible turn. The untyped terminal host notice and the
 origin-addressed routing notices stay ordinary rows by design. Local diagnostic
 failures stay inspectable in details and Logs but do not relabel the whole
-still-working task. A failed child keeps a compact factual `Failed` marker
+still-working task. A child keeps its own word and cause (`Stopped` when it was cut off or never started)
 inside its parent while the root continues under its own authoritative status.
 In root ending summaries, episodes and Main completion rows, a typed cause
 without a sentence reads "The recorded reason has no description yet", with
@@ -989,7 +991,7 @@ owner's row.
 Host text speaks only for the host's own actions, counts and signed quotes; a
 source it could not read is unknown, never zero. A terminal whose preserved
 output was never reviewed shows that output labelled, not hidden: a short
-labelled excerpt beside the pointer to the full copy, so a `Failed` card over
+labelled excerpt beside the pointer to the full copy, so a `Stopped` card over
 applied work is never a bare headline and never names preserved bytes without a
 way to reach them. Where a stop receipt already carries the same text in the
 very chat the card is written to, the card keeps the label and pointer alone; a
@@ -1097,7 +1099,7 @@ and hue painted by `status_mark.js` and standing at rest too, §5).
   (`--accent`, its light crimson in dark) is new messages: it tints the work's
   shape, or is the dot where nothing works. An *outcome* is a dot beside its word:
   green for Done and Done with warnings (the word says the warnings), neutral for
-  Stopped (someone's decision), red for Failed.
+  Stopped (ended before a result, by a person or a cause), red for Failed.
 - **One mark per place.** A row, a bar, a chip or a head carries one mark; the
   owner's move comes first, then an outcome beside its word, then new messages,
   then the work's shape in ink. A lone dot in a list is only new messages or the
@@ -2130,7 +2132,7 @@ Each episode keeps its name, time, outcome and sentence; only the current one ow
 Expanded ordinary cards disclose earlier Files, timeline, Reviews, children
 in collapsible original-content sections, never duplicate cards.
 
-**Project completion mirror.** Eligible managed/transferred model-authored finals reach Main as host-stamped Markdown in Ouroboros's voice; ordinary Project-native replies stay local. Long answers keep a seven-line footprint whose last two lines fade on the shared edge (a clipped fold), the same in every state (folded, while the width moves, with a limitation under it), so no line is cut through its letters; Project, time and actions stay put. Short answers have no fade. Complete text stays selectable; folded text has no keyboard stops. Its Project reference lands on that answer's own row there, found by its delivery identity (`project_row_address`; an older copy, by the whole answer it kept), never by nearness or words; unknown, it lands on the work the answer ended and says so once, above that room's composer. An ending without an authored answer lands on its work, or says there once that the work could not be shown. The Project holds the complete answer and delivered documents; Main has no expansion or Files inventory. A nonclean final has one compact, wrapping limitation from the recorded outcome/review; a clean final has no status caption. Copy and Reply quote the answer alone. Ordinary document readers, quiz materials and task-card Files stay on their existing surfaces; retained availability is not delivery or owner receipt. Full reviews, logs and progress stay in their sources. Durable rows/wire frames keep System metadata and text; Reply uses the persisted visible answer without changing its address. Telegram status replies reference the work instead. Endings without an authored answer keep System voice: Main shows the work's name and true outcome, its cause, accessible recorded details and any labelled preserved output. The Project is named once by its reference; Copy, canonical history and Telegram retain full context. Older rows without these typed facts keep their stored text. A quiet scheduled run (it finished without a message) keeps its internal result and its ordinary card in its own room (`Done · no message` after a clean outcome, which leaves none in Main: "Conversation activity block"; its own outcome word otherwise), titled by its schedule's name with its cause, else the run's own sentence, as the line under it; it creates no Main completion summary and sends no finish notification, while a host notice it carries stays visible. One logical identity joins retries/history and keeps one-ending-one-notification; external transport stays at-least-once.
+**Project completion mirror.** Eligible managed/transferred model-authored finals reach Main as host-stamped Markdown in Ouroboros's voice; ordinary Project-native replies stay local. Long answers keep a seven-line footprint whose last two lines fade on the shared edge (a clipped fold), the same in every state (folded, while the width moves, with a limitation under it), so no line is cut through its letters; Project, time and actions stay put. Short answers have no fade. Complete text stays selectable; folded text has no keyboard stops. Its Project reference lands on that answer's own row there, found by its delivery identity (`project_row_address`; an older copy, by the whole answer it kept), never by nearness or words; unknown, it lands on the work the answer ended and says so once, above that room's composer. An ending without an authored answer lands on its work, or says there once that the work could not be shown. The Project holds the complete answer and delivered documents; Main has no expansion or Files inventory. A nonclean final has one compact, wrapping limitation from the recorded outcome/review; a clean final has no status caption. Copy and Reply quote the answer alone. Ordinary document readers, quiz materials and task-card Files stay on their existing surfaces; retained availability is not delivery or owner receipt. Full reviews, logs and progress stay in their sources. Durable rows/wire frames keep System metadata and text; Reply uses the persisted visible answer without changing its address. Telegram status replies reference the work instead. Endings without an authored answer keep System voice: Main shows the work's name, its true outcome and cause on one line, accessible recorded details and any labelled preserved output. The Project is named once by its reference; at that line's end stands `Continue` while the server offers it, one request for the row and its card, and once the work went on `Continued` with the continuation's present state, from facts the page already holds. The attempt's outcome, time and cause stay, and `Continued` alone claims no start. Copy, canonical history and Telegram retain full context. Older rows without these typed facts keep their stored text. A quiet scheduled run (it finished without a message) keeps its internal result and its ordinary card in its own room (`Done · no message` after a clean outcome, `Done` if it answered someone in another place; it leaves none in Main: "Conversation activity block"; its own outcome word otherwise), titled by its schedule's name with its cause, else the run's own sentence, as the line under it; it creates no Main completion summary and sends no finish notification, while a host notice it carries stays visible. One logical identity joins retries/history and keeps one-ending-one-notification; external transport stays at-least-once.
 
 History with no current execution or known outcome keeps its expandable content under `Outcome unavailable`, without a task chip, typing or Stop. Before complete live-source reconciliation, it is `Activity unconfirmed`. Positive current activity restores only its proven controls. A delivery warning may coexist with a preserved result-review PASS. Root and API-child Details label an observed solve `Last solve response`, naming `initial request` only when that call's route changed; a session child attributes solve metadata to its coordinator (`Coordinator`, `Last coordinator solve response`, or `Coordinator model execution` when unobserved), never the delegated run. `Model handover` shows which routes were involved, whether a successor reply was recorded, and what the successor did: an accepted answer choice or a successful tool call other than schema discovery. An incomplete handover establishes no act. After one reminder, the successor can explicitly select the complete answer or its offered hash. An accepted choice clears the handover warning alone; other failures stay visible. Restoring the same task ID can recover a proved choice; a new task ID must select for itself. Files, Continue and `Model handover` follow one settled stored detail: the census read serves the card, a reveal joins it, an incomplete read is topped up once, and a failed review read keeps its ordinary Retry. An exact row jump opens what it lands in; folded children stay unread, retranslation is local.
 
@@ -2525,7 +2527,8 @@ stored words are never clipped, repaired or replaced with a preview.
 Notes wrap on phones; wide Markdown owns its scroller.
 
 Working, Waiting, Queued, Paused and State unknown stay distinct. “Done · no message”
-requires silent finish, no accepted owner message or host notice, and a clean outcome;
+requires silent finish, no accepted owner message or host notice, no answer to anyone in another
+place (that reads “Done”), and a clean outcome;
 a quiet run that ended with warnings, failed or was stopped keeps its own outcome word
 here and its cause on its card. Holds are not chosen silence. Checks name subjects; warned, held and allowed-despite-check
 facts get amber chips. Details distinguish allowance from a confirmed action. “Not checked” proves no exemption or
@@ -3077,7 +3080,7 @@ worker slot until post-work settles; the answer arrives early. Ordinary native
 chat post-work holds no worker slot; its existing card keeps the same live
 post-task model-wait controls after ordinary dialogue admission closes. Both claims follow the host's live owner
 and post-task checkpoint, not the presence of answer text or a cost estimate.
-Failed main work stays visibly failed after history reload while post-work
+Failed or stopped main work keeps its word after history reload while post-work
 controls remain live; the unfinished checkpoint never erases the outcome.
 
 ### Widgets board
@@ -3807,7 +3810,7 @@ notification shown), the click opens the window as it was left, no navigation.
 owner turns message text on: a banner can appear on a shared screen. With it on,
 a finished task says its work's name and outcome word (`Release notes · Done
 with warnings`) on either wire shape, the word alone without a name, then the
-cause its record holds (`Failed: <cause>`), never the host sentence with its
+cause its record holds (`Stopped: <cause>`), never the host sentence with its
 task id; Telegram's completion line names the work alike, its short id only
 when it has no name.
 
