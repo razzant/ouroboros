@@ -370,7 +370,7 @@ const REFUSALS = {
     replace_not_applied: 'Git refused the first checkout step.',
 };
 
-function attemptText(progress, recovery = false) {
+function attemptText(progress, recovery = false, saidAbove = '') {
     const blockers = Array.isArray(progress.blockers) ? progress.blockers.map(String) : [];
     // Only the drain refusal names active writers, and it returns before any handoff or teardown.
     const busy = blockers.length > 0 && blockers.every((item) => item.startsWith('active:'));
@@ -399,7 +399,7 @@ function attemptText(progress, recovery = false) {
     }
     if (progress.keep_branch) parts.push(`Your local commits are kept on branch ${progress.keep_branch}.`);
     if (progress.stash_note && !recovery) parts.push(progress.stash_note);
-    return parts.filter(Boolean).join(' ');
+    return parts.filter((part) => part && part !== saidAbove).join(' ');
 }
 
 function attemptDetails(progress, outcome) {
@@ -424,9 +424,9 @@ function attemptDetails(progress, outcome) {
 /**
  * One reading of the retained attempt for the pill and the panel: the stage while it runs, then the
  * server's conclusion or its named uncertainty. `tx` is the same status read's `update_tx`. `null` when
- * there is no attempt to show.
+ * there is no attempt to show. `saidAbove`: the panel's own hint, which this server's refusal may already be.
  */
-export function updateAttemptView(progress, tx = null, { showRecoveryInstruction = true, bootWaiting = '', checkoutUnverified = false } = {}) {
+export function updateAttemptView(progress, tx = null, { showRecoveryInstruction = true, saidAbove = '', bootWaiting = '', checkoutUnverified = false } = {}) {
     if (!progress || typeof progress !== 'object' || !progress.operation_id) return null;
     const key = attemptOutcome(progress);
     const base = {
@@ -451,7 +451,7 @@ export function updateAttemptView(progress, tx = null, { showRecoveryInstruction
         const instruction = showRecoveryInstruction && unfinishedRecovery(progress, tx) ? (bootWait?.hint ?? RECOVERY_RETRY) : '';
         return { ...base, terminal: true, tone: outcome.tone, pill: named.pill, headline: named.headline, says: 'outcome',
             restoreTarget: key === 'applied' ? String(progress.base_sha || '') : '',
-            text: [attemptText({ ...progress, outcome: key }, Boolean(recovery)), instruction, retention].filter(Boolean).join(' '),
+            text: [attemptText({ ...progress, outcome: key }, Boolean(recovery), saidAbove), instruction, retention].filter(Boolean).join(' '),
             ...(recovery && bootWait ? { bootWaiting } : {}) };
     }
     // Not concluded: this server's stage, a restart it needs, a reviewed resolution, or a later server's checks.

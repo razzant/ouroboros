@@ -78,7 +78,7 @@ export function applyFailureText(err) {
 }
 
 // The restart a failed Restore or Replace asks for, unless the server's sentence shown before it already does.
-export const restartSuffix = (body) => (body?.restart_required && body.reason !== 'update_writer_fence_blocked'
+export const restartSuffix = (data) => (data?.restart_required && data.reason !== 'update_writer_fence_blocked'
     ? ' Runtime shutdown was incomplete; restart Ouroboros before retrying.' : '');
 
 const waitsForUpdate = (v) => !v.managed && ['available', 'available_unsafe'].includes(v.state);
@@ -891,7 +891,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
     function renderAttempt(verdict) {
         const previous = latestStatus?.lastObservedAttempt;
         const view = previous ? previous.view : updateAttemptView(latestStatus?.update_progress, latestStatus?.update_tx,
-            { showRecoveryInstruction: !verdict.recoveryInstruction, bootWaiting: latestStatus?.boot_waiting,
+            { showRecoveryInstruction: !verdict.recoveryInstruction, saidAbove: verdict.hint, bootWaiting: latestStatus?.boot_waiting,
                 checkoutUnverified: updateCheckoutUnverified(latestStatus) });
         const above = !previous && !view?.terminal && ['updating', 'restarting', 'restart_required'].includes(verdict.state);
         attemptSection.hidden = !view || (above && !view.text);
@@ -1182,7 +1182,8 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                 restartNeeded = true;
                 setPhase('restart_needed');
             } else {
-                showToast(`Rollback failed: ${data.error || 'unknown error'}${restartSuffix(data)}`, 'error');
+                // A Restore leaves no attempt in the panel: only this notice names what blocked it, so it stays until dismissed.
+                showToast(`Rollback failed: ${applyFailureText({ message: data.error || 'unknown error', body: data })}${restartSuffix(data)}`, 'error', { ttl: 0 });
                 if (data.restart_required) { restartNeeded = true; setPhase('restart_needed'); }
             }
         } catch (err) {
