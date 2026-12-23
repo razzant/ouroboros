@@ -332,7 +332,6 @@ export function createChatInstance({
 
     const seenMessageKeys = new Set();
     const messageKeyOrder = [];
-    const pendingUserBubbles = new Map();
     // A source read has painted the room (the saved preview never counts).
     let historyLoaded = false;
     let historySyncPromise = null;
@@ -2017,7 +2016,7 @@ export function createChatInstance({
         if (isMain) reconcilePortalNotes(messagesDiv, bubble);
         rememberMessageKey(messageKey); noteBubbleKeys(bubble);
         if (deliveryKey) rememberMessageKey(deliveryKey);
-        if (opts.pending && meta.clientMessageId) pendingUserBubbles.set(meta.clientMessageId, bubble);
+        if (opts.pending) ownerSends.sent(meta.clientMessageId, bubble);
         return bubble;
 
         function recordBubble(node) {
@@ -2029,27 +2028,7 @@ export function createChatInstance({
     }
 
     const ownerSends = createOwnerSendReceipts({ feed: messagesDiv, chatId, unconfirmed, replies, composer: () => composer,
-        sessionId: chatSessionId, delivered: markPendingDelivered, pending: pendingSubmissions });
-
-    function markPendingDelivered(clientMessageId, dropped = false) {
-        const bubble = pendingUserBubbles.get(clientMessageId || '');
-        if (!bubble) return false;
-        return withStableViewport(() => {
-            const note = bubble.querySelector('.msg-pending');
-            if (dropped) {
-                if (note) { const word = tr('chat.pending.not_delivered', 'Not delivered — send again');
-                    note.dataset.pendingCode = 'chat.pending.not_delivered';
-                    note.textContent = word; }
-            } else {
-                bubble.classList.remove('pending');
-                note?.remove();
-            }
-            pendingUserBubbles.delete(clientMessageId);
-            return true;
-        });
-    }
-
-    const markPendingDropped = (clientMessageId) => markPendingDelivered(clientMessageId, true);
+        sessionId: chatSessionId, write: withStableViewport, pending: pendingSubmissions });
 
     // Host-owned empty state: never a bubble, a history row or a model reply.
     const emptyWelcome = isMain ? mountEmptyChatWelcome(messagesDiv) : null;
@@ -3158,7 +3137,7 @@ export function createChatInstance({
         const cid = String(msg?.clientMessageId || '');
         if (!cid) return;
         unconfirmed.flushed(cid);  // the kept frame offers Send again from now on
-        markPendingDropped(cid);
+        ownerSends.dropped(cid);
         if (pendingSubmissions.delete(cid)) syncChatStatus();
     });
 
@@ -3190,7 +3169,7 @@ export function createChatInstance({
             unconfirmed.flushed(cid);
             // A socket write is not durable acceptance (2A): settle the
             // bubble only; `Sending...` retires on authoritative evidence.
-            markPendingDelivered(cid);
+            ownerSends.delivered(cid);
             syncChatStatus();
         }
     });
@@ -3398,7 +3377,7 @@ export function createChatInstance({
             reviewHydrator.clear();
             // The buffered collections go last; a page replay never clears the subagent lineage, only this does.
             for (const held of [explicitCardExpansion, reviewDisclosureByTask, pendingSuggestedNames, subagentChildParents,
-                subagentTerminalChildren, cancelableTaskIds, missingManagedTaskIds, managedTaskDetailReads, pendingUserBubbles,
+                subagentTerminalChildren, cancelableTaskIds, missingManagedTaskIds, managedTaskDetailReads, ownerSends,
                 seenMessageKeys, pageHistoryIds, historicalTerminals, pendingHistoryEvictions,
                 pendingHistoryUpserts, pendingLiveEvictions, pendingCardLanes]) held.clear();
             messageKeyOrder.length = 0;

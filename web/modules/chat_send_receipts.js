@@ -1,11 +1,31 @@
 /** Owner-row receipts shared by live echoes and history. A projection never settles a send in this room. */
 import { markIngressSaved } from './chat_activity.js';
 import { ownerMessageBubble, ownerRowRoom } from './chat_history_replay.js';
+import { tr } from './i18n.js';
 import { markSwarmLabel } from './swarm_presentation.js';
 
-export function createOwnerSendReceipts({ feed, chatId, unconfirmed, replies, composer, sessionId = '', delivered = () => {},
+export function createOwnerSendReceipts({ feed, chatId, unconfirmed, replies, composer, sessionId = '', write = (apply) => apply(),
     pending = new Map() }) {
     const local = row => !row.origin_projected && ownerRowRoom(row, chatId) === chatId;
+    const onTheWay = new Map();  // a send's id → its bubble, while the bubble says it is pending
+
+    // The bubble of a send that reached the host is an ordinary one; one the offline queue let go says so.
+    function settleBubble(id, dropped = false) {
+        const bubble = onTheWay.get(id || '');
+        if (!bubble) return false;
+        return write(() => {
+            const note = bubble.querySelector('.msg-pending');
+            if (!dropped) {
+                bubble.classList.remove('pending');
+                note?.remove();
+            } else if (note) {
+                note.dataset.pendingCode = 'chat.pending.not_delivered';
+                note.textContent = tr('chat.pending.not_delivered', 'Not delivered — send again');
+            }
+            onTheWay.delete(id);
+            return true;
+        });
+    }
 
     // The host's saved row settles both the kept copy and the model choice its message named (composer.js).
     function settle(row) {
@@ -39,7 +59,7 @@ export function createOwnerSendReceipts({ feed, chatId, unconfirmed, replies, co
         }
         const own = local(msg) && (msg.sender_session_id || '') === sessionId && (msg.client_message_id || '');
         if (own) {
-            delivered(own);  // its bubble no longer pending; its `Sending…` learns the row (chat.js pendingSubmissions)
+            settleBubble(own);  // its `Sending…` learns the row (chat.js pendingSubmissions)
             const sent = pending.get(own);
             if (sent && msg.row_address) sent.rowAddress = msg.row_address;
         }
@@ -47,5 +67,11 @@ export function createOwnerSendReceipts({ feed, chatId, unconfirmed, replies, co
         return own;
     }
 
-    return { local, settle, mark, confirm: confirmRow, outcome };
+    return {
+        local, settle, mark, confirm: confirmRow, outcome,
+        sent(id, bubble) { if (id) onTheWay.set(id, bubble); },
+        delivered: (id) => settleBubble(id),
+        dropped: (id) => settleBubble(id, true),
+        clear() { onTheWay.clear(); },
+    };
 }
