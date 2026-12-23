@@ -529,6 +529,7 @@ def test_an_adopted_answer_reads_by_its_delivery_on_every_surface_of_its_row(qen
     read = _get_task_result(SimpleNamespace(drive_root=qenv.drive, task_metadata={}), tid)
     handoff = json.loads(read.split("[SUBTASK_OUTCOME]\n", 1)[1].split("\n[/SUBTASK_OUTCOME]", 1)[0])
     assert handoff["finalization_recovery"] == recovery and handoff["outcome_phase"] == phase
+    assert handoff.get("stopped_by") == {"cancelled": "cut off, nobody stopped it"}.get(phase), "never a person's stop"
 
     if send_when == "after_adoption" and room == "project" and attempt == 2:
         from ouroboros import terminal_outbox
