@@ -107,12 +107,13 @@ def _running(meta: dict, now: float) -> str:
 
 def _ahead(park: dict, now: float) -> bool:
     """A parked work's own hour stands (a sleep's wake time, a question it asked to go on without), or passed so lately
-    that its wake may still be on its way."""
+    that its wake may still be on its way. A sleep that let the computer fall asleep until then counts as no hour."""
     from ouroboros.deadline_utils import parse_deadline_ts
     from ouroboros.stay_awake import TERM_SEC
 
-    at = parse_deadline_ts(park.get("wait_deadline_at") or (park.get("sleep") or {}).get("wake_at"))
-    return at is not None and at.timestamp() > now - TERM_SEC
+    sleep = park.get("sleep") or {}
+    at = parse_deadline_ts(park.get("wait_deadline_at") or sleep.get("wake_at"))
+    return at is not None and sleep.get("keep_awake") is not False and at.timestamp() > now - TERM_SEC
 
 
 def _named_hour(root: Any, own: bool, now: float) -> bool:
@@ -121,5 +122,6 @@ def _named_hour(root: Any, own: bool, now: float) -> bool:
     from supervisor.schedule_time import named_hour
     from supervisor.state import load_state
 
-    hours = [named_hour(root, own=own), target_ts(load_state().get(WAKE_TARGET_STATE_KEY)) if own else None]
-    return any(at is not None and at > now for at in hours)
+    wake = load_state().get(WAKE_TARGET_STATE_KEY) if own else None
+    kept = isinstance(wake, dict) and wake.get("keep_awake") is not False
+    return any(at is not None and at > now for at in (named_hour(root, own=own), target_ts(wake) if kept else None))

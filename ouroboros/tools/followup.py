@@ -298,8 +298,10 @@ def _own_time_sentence(status: str | None) -> str:
     return future
 
 
-def _own_time_note(root: Any, row: Any, requires_own_time: bool | None = None) -> str:
-    return _own_time_sentence(_own_time_status(root, row, requires_own_time))
+def _hour_notes(root: Any, row: Any) -> str:
+    """What the hour waits for besides its coming, then what this computer is asked until it comes."""
+    status = _own_time_status(root, row)
+    return _own_time_sentence(status) + awake_words(row, off=status == "off")
 
 
 def _mine_error(tool: str, mine: Any, owner_words: Any, *, other: bool = False, other_words: str = "") -> str:
@@ -407,7 +409,7 @@ def _update_schedule(ctx: ToolContext, root: Any, schedule_id: str, reason: str,
             "peer": "future runs follow a linked Ouroboros's letter",
         }.get(schedule_author(row), "the replacement no longer has a confirmed assignment author")
     if patch.keys() & {"keep_awake", "trigger"}:
-        notes += awake_words(row)
+        notes += awake_words(row, off=own_time == "off")
     if notes:
         facts["argument_note"] = notes.strip()
     if watch is not None and row["trigger"]["mode"] == "windows":
@@ -834,7 +836,7 @@ def _register_note(ctx: ToolContext, task_id: str, drive_root: Any, objective: s
         "your objective verbatim in the owner's chat as a System row signed with when you wrote it and when "
         "it was due (after downtime, at the next start with both times). Pending follow-ups for this task: "
         f"{len(pending) + 1}; the owner can disable or delete it from the Schedules "
-        f"surface.{_audit_note(stored)}{notes}{awake_words(stored)}{_own_time_note(drive_root, stored)}"
+        f"surface.{_audit_note(stored)}{notes}{_hour_notes(drive_root, stored)}"
     )
 
 
@@ -957,5 +959,5 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
         f"record is durable in state/scheduled_tasks.json and {lifecycle}; the owner can "
         f"disable or delete it from the Schedules surface. Relationship: {relation['kind']}; "
         f"hold: {stored.get('followup_hold') or 'none'}; wait: {stored.get('followup_wait') or 'none'}."
-        f"{_audit_note(stored)}{timezone_note}{awake_words(stored)}{_own_time_note(drive_root, stored)}"
+        f"{_audit_note(stored)}{timezone_note}{_hour_notes(drive_root, stored)}"
     )
