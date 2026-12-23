@@ -1231,13 +1231,18 @@ def live_transport(root, meta: dict, room_binding: Callable[[], dict], task_id: 
     and its root's address, which alone needs the room's binding read. With a binding, the address rides
     beside it (``telegram_root``, read only by the bundled bridge, so another connector bound there keeps
     the row); an exact Reply's turn's progress gets where its answer goes but without the anchor, so Silent
-    mode replaces it as before; ``{}`` for any other row. An ordinary host status has a room even without a
-    live turn and never reloads completed work to reconstruct a Telegram route."""
+    mode replaces it as before; so does the line that an awaited reply waits for its model (``reply_wait``), by the
+    owner message that began its turn: a restart forgets the room's binding, not that message; ``{}`` for any other
+    row. An ordinary host status has a room even without a live turn and never reloads completed work to reconstruct
+    a Telegram route."""
     if _helper_card(meta, role, system_type, is_progress=is_progress):
         root_id = str(meta.get("root_task_id") or meta.get("parent_task_id") or "")
         if address := turn_reply_transport(root, root_id, anchor=False) or telegram_root_address(root, root_id):
             return _mirror_helper(room_binding(), address)
-    return turn_reply_transport(root, task_id, anchor=False, live_only=role == "system") if is_progress and task_id else {}
+    if not (is_progress and task_id):
+        return {}
+    exact = turn_reply_transport(root, task_id, anchor=False, live_only=role == "system")
+    return exact or (telegram_root_address(root, task_id) if meta.get("reply_wait") else {})
 
 
 def delegated_activity_transport(root, task_id: str, bound: dict, meta: dict, *, role: str, system_type: str) -> dict | None:
