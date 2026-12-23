@@ -421,19 +421,30 @@ def _cut_off(**overrides):
                                                            reason_code=reason, review_trigger="worker_terminal")}
 
 
-def test_a_cut_off_works_row_carries_its_cards_offer_live_and_afresh_on_every_read(tmp_path, monkeypatch):
+_STOP = {"action": "stop", "rationale": "Two checks remain."}
+
+
+@pytest.mark.parametrize("ended, cause", [(_cut_off(), "provider_unavailable"), ({
+    "status": "completed", "reason_code": "final_message", "result": "I stopped here.", "terminal_origin": "model_final",
+    "task_attempt": 0, "task_completion": _STOP, "outcome_axes": {
+        "lifecycle": {"status": "completed"},
+        "execution": {"status": "ok", "reason_code": "final_message", "task_completion": _STOP},
+        "objective": {"status": "fail", "source": "task_completion", "reason": "author_stop"}}}, "author_stop")])
+def test_an_unfinished_works_row_carries_its_cards_offer_live_and_afresh_on_every_read(tmp_path, monkeypatch, ended, cause):
     """The person who reads a cut-off work's ending in Main continues it from there (DESIGN "Project completion
     mirror"): the row is sent with the offer its card has, and a later read states what became of it, from the work's
-    own record, never from the row's saved copy. A row whose words are the work's answer offers nothing."""
+    own record, never from the row's saved copy. The row of a work that stopped itself with an answer draws no button
+    (``work_portal.test.js``), yet it says what continued it: the row above it follows that chain to its last link."""
     from ouroboros.owner_continue import continuation_offer
     from ouroboros.task_results import load_task_result, write_task_result
 
     dialogue_test.confirm_first_use(tmp_path)
-    event = _enqueue_row(tmp_path, monkeypatch, _cut_off())
-    write_task_result(tmp_path, "root-project", "failed", project_id="launch", chat_id=2, title="Ship release",
-                      **{key: value for key, value in _cut_off().items() if key != "status"})
+    event = _enqueue_row(tmp_path, monkeypatch, ended)
+    write_task_result(tmp_path, "root-project", ended["status"], project_id="launch", chat_id=2, title="Ship release",
+                      **{key: value for key, value in ended.items() if key != "status"})
     sent = event["progress_meta"]["continuation_offer"]
-    assert (sent["eligible"], sent["cause"]) == (True, "provider_unavailable")
+    assert (sent["eligible"], sent["cause"]) == (True, cause)
+    assert ("completion_answer" in event["progress_meta"]) == (cause == "author_stop")
     monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
     monkeypatch.setattr(message_bus, "load_state", lambda: {"session_id": "s", "owner_id": 7})
     monkeypatch.setattr(message_bus, "publish_event", lambda *_a, **_k: None)
@@ -448,7 +459,7 @@ def test_a_cut_off_works_row_carries_its_cards_offer_live_and_afresh_on_every_re
     assert live["continuation_offer"] == sent
     assert row["continuation_offer"] == continuation_offer(stored, "root-project") and row["continuation_offer"]["eligible"]
 
-    write_task_result(tmp_path, "root-project", "failed",
+    write_task_result(tmp_path, "root-project", ended["status"],
                       continued_by={"successor_task_id": "root-project-c1", "action_nonce": "n1", "state": "admitted"})
     went_on = _main_ending(tmp_path)
     assert went_on["continuation_offer"] == {"eligible": False, "refusal": "already_continued",

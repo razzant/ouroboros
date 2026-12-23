@@ -3307,9 +3307,10 @@ test('a cut-off work\'s ending row offers Continue only while the server does; c
         assert.equal(rowFor(f).querySelector('.ui-status').dataset.tone, 'neutral', 'calm, never the failure\'s red');
         assert.deepEqual(rowEnd(f), ['Continue']);
         assert.deepEqual(controls(f, 'w-1'), ['Continue'], 'the card offers the same');
-        for (const [id, offer] of [['w-2', { eligible: false, cause: 'deadline', refusal: 'hard_limit_reached' }], ['w-3', null]]) {
-            f.frame(cutRow(id, offer));
-            assert.deepEqual(rowEnd(f, id), [], 'no offer, no button');
+        for (const [id, offer, extra] of [['w-2', { eligible: false, cause: 'deadline', refusal: 'hard_limit_reached' }], ['w-3', null],
+            ['w-4', { eligible: true, cause: 'author_stop', refusal: '' }, { completion_answer: 'Two checks remain.' }]]) {
+            f.frame(cutRow(id, offer, extra));
+            assert.deepEqual(rowEnd(f, id), [], 'no button without an offer, nor on the row of an answer');
         }
         details['w-1'] = failedDetail({ continuation_offer: goesOn, continued_by: { successor_task_id: 'w-1-c1', state: 'admitted' } });
         const press = (button) => button.onclick({ stopPropagation() {} });
@@ -3355,6 +3356,9 @@ test('a Continue from another tab turns the row live; a reload says the same fro
         // The continuation was cut off and went on in its turn: the last one admitted is the present.
         [[cutRow('w-1', goesOn), cutRow('w-1-c1', { ...goesOn, successor_task_id: 'w-1-c2' })],
             partial([work({ ...audit, activity_id: 'w-1-c2' })]), ['Continued', 'Working']],
+        // It stopped itself with an answer and went on: its own row is that answer and has no button, only the link.
+        [[cutRow('w-1', goesOn), endedRow('w-1-c1', 'cancelled', { completion_answer: 'Two checks remain.',
+            continuation_offer: { ...goesOn, successor_task_id: 'w-1-c2' } }), endedRow('w-1-c2', 'done')], partial([]), ['Continued', 'Done']],
     ]) {
         const g = fixture({ history: rows.map((row, n) => saved(row, n + 1)) });
         try {

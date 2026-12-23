@@ -614,9 +614,10 @@ def _annotate_terminal_task_truth(
             final_row = not message.get("is_progress") and message.get("task_terminal_status")
             if same_attempt and (system_type in {"task_summary", "task_evidence"} or final_row or (is_latest and task_id not in summary_anchors)):
                 apply_current_ending(message, truth)
-            elif (same_attempt and system_type == "project_completion_summary" and not message.get("completion_answer")
+            elif (same_attempt and system_type == "project_completion_summary"
                     and task_id in terminal_status_by_task and "continuation_offer" in truth):
-                message["continuation_offer"] = truth["continuation_offer"]  # Main's ending row offers what its card does
+                # Main's ending row offers what its card does; an answer's row only links the rows of a chain of Continues.
+                message["continuation_offer"] = truth["continuation_offer"]
             elif same_attempt and system_type == "subagent_terminal_notice" and "delegated_runs_unreconciled" in truth:
                 # Older terminal notices also state the current list, including an explicit [].
                 message["delegated_runs_unreconciled"] = truth["delegated_runs_unreconciled"]
