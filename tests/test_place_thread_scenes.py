@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import dialogue_store, places
-from ouroboros.chat_chain import format_address, row_address
+from ouroboros.chat_chain import format_address, stored_address
 from ouroboros.owner_citation import evidence_refusal, shown_rows
 from ouroboros.presence_bindings import conversation_key
 from ouroboros.presence_runner import PresenceTurnEvent, _log_dialogue
@@ -48,7 +48,7 @@ def _world(provider, root):
         _log_dialogue(root, direction="in", chat_id=places.conversation_chat_id(event.conversation_key), user_id=7, text=text,
                       event=event, task={"id": "turn", "metadata": {"presence": {"binding_id": "b", **place_id}, **(
                           {"focus": place_id} if imported else {})}}, task_id="turn", historical_import=imported, ts=stored_at)
-        return format_address(row_address(list(dialogue_store.iter_rows(root, "chat"))[-1]))
+        return format_address(stored_address(root, list(dialogue_store.iter_rows(root, "chat"))[-1]))
 
     def shown(address):
         """What Safety reads beside a call that shows ``address``: the words in their order, then the host's own line."""
@@ -109,7 +109,7 @@ def test_a_gesture_and_a_row_of_another_provenance_are_no_version(slack):
     address = slack.say(WORDS)
     slack.say("", reaction={"schema_version": 1, "added": [{"type": "emoji", "value": "+"}]})
     slack.say("", actor="U-peer", non_text=[{"kind": "state_change", "description": "pinned"}])
-    [row, *_] = dialogue_store.iter_rows(slack.root, "chat")
+    row = next(iter(dialogue_store.iter_rows(slack.root, "chat"))).row
     told = {**row["transport"], "message": {**row["transport"]["message"], **DELETED}}
     dialogue_store.append(slack.root, "chat", {"ts": row["ts"], "chat_id": row["chat_id"], "direction": "in", "source": "web",
                                                "text": "", "transport": told})
