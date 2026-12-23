@@ -37,7 +37,12 @@ SELECTION_RULE = ("floor + changed tests + direct importers of changed code, tes
                   "+ the interface's static witnesses when web/ changes + the book witnesses when a runtime book "
                   "changes + the voice census when a runtime Python source changes + authored widening; "
                   "Node: its floor, or every web test when the lane's inputs change")
-OFFICIAL_RULE = "changed = what this installation has apart from the official version, no file asking for the whole suite; "
+NOT_CHOSEN = "a test that reaches a changed file only through another module, or reads it as text, is not chosen"
+OFFICIAL_RULE = ("changed = what this installation has apart from the official version, no file asking for the whole suite, "
+                 "and one real start of the server; ")
+# An update's resolution becomes the running body with no candidate of its own between, and what would undo it starts with
+# the server: so one real start of the resolved server is proven with it, whatever the person's edits touch.
+BOOT_WITNESS = "tests/test_server_admission.py"
 # The interface's static witnesses read web/ as data, which no import traces: a stylesheet edited alone ran none
 # of them and left the target red (#3308, #3311). By name, with no dependency analysis: web/tests/ counts too,
 # since a witness runs a fixture from there in Node, and so does a numbered release, whose version carrier
@@ -329,14 +334,15 @@ class TestSelection:
     official: bool = False  # an official update's resolution: ``base`` is the version it merges (select_tests)
 
     def scope(self) -> dict:
-        """The selection inputs a durable selected record binds beside its workload."""
+        """The selection inputs a durable selected record binds beside its workload; an official update's under a policy
+        of its own, which no adoption accepts."""
         return {"base": self.base, "policy": self.policy, "changed": list(self.changed),
                 "extra_tests": list(self.extra_tests), "full_tests": self.full_tests, "test_reason": self.test_reason}
 
     def record(self) -> dict:
         """What a run records of this selection, as its JSON copies read back (lists, never tuples)."""
-        record = json.loads(json.dumps({**asdict(self), "rule": (OFFICIAL_RULE if self.official else "") + SELECTION_RULE,
-                                        "omitted_files": self.available - len(self.files)}))
+        rule = (OFFICIAL_RULE if self.official else "") + SELECTION_RULE + ("" if self.tier == "full" else f"; {NOT_CHOSEN}")
+        record = json.loads(json.dumps({**asdict(self), "rule": rule, "omitted_files": self.available - len(self.files)}))
         # A full run would list every module; its count and the rule say the same far smaller.
         record["files"] = record["expected_files"] = list(self.files) if self.tier == "selected" else []
         record["file_count"] = len(self.files)
@@ -372,18 +378,19 @@ def select_from_paths(repo: Path, paths: Iterable[str], *, base: str, extra_test
                       test_reason="", each_commit=False, whole_node=False, escalate=True) -> TestSelection:
     """Pure candidate scan seam, also used for historical shadow comparisons. ``whole_node`` asks for every web
     test and changes nothing else (the CLI's --defer-full leg). ``escalate=False``: what the paths select by themselves,
-    where a file that forces the whole suite is one more changed file and says so in the reasons; only the author's
-    ``full_tests`` still widens to it (an official update's resolution, the CLI's --whose --defer-full)."""
+    where a file that forces the whole suite is one more changed file and says so in the reasons, and a floor module the
+    base lacks too is not owed; only the author's ``full_tests`` still widens to the suite (an official update's
+    resolution, whose floor is the older version's; the CLI's --whose --defer-full)."""
     repo = Path(repo)
     extra = validate_widening(repo, extra_tests, full_tests, test_reason)
-    missing = [path for path in FLOOR_TESTS if not (repo / path).is_file()]
-    if missing:
-        raise ValueError("required gate floor is missing: " + ", ".join(missing))
     changed = tuple(sorted(set(paths)))
+    floor = {path: invariant for path, invariant in FLOOR_TESTS.items() if (repo / path).is_file()}
+    if missing := [path for path in FLOOR_TESTS if path not in floor and (escalate or path in changed)]:
+        raise ValueError("required gate floor is missing: " + ", ".join(missing))
     python = sorted(p.relative_to(repo).as_posix() for p in (repo / "tests").rglob("*.py"))
     files = tuple(path for path in python if is_test_module(path))
     sources = tuple(path for path in python if not is_test_module(path))
-    reasons = [(path, f"floor: {invariant}") for path, invariant in FLOOR_TESTS.items()]
+    reasons = [(path, "floor: " + floor.get(path, "neither here nor in the base, so not owed")) for path in FLOOR_TESTS]
     versions = _release_versions(repo, base) if _RELEASE_CARRIERS & set(changed) else set()
     apparatus = "verification apparatus changed"
     full, spared = [("*", "author requested full: " + test_reason.strip())] if full_tests else [], []
@@ -391,7 +398,7 @@ def select_from_paths(repo: Path, paths: Iterable[str], *, base: str, extra_test
     forcing += [(p, apparatus) for p in changed if apparatus_change(p)
                 and not (p in _RELEASE_CARRIERS and _version_only_window(repo, base, p, versions, each_commit))]
     forcing += [(p, "body cutover/recovery changed") for p in changed if p in _CUTOVER]
-    selected = set(FLOOR_TESTS)
+    selected = set(floor)
     # A changed test module or helper is imported like product code; a helper's importers answer for it,
     # unless pytest configuration loads it for every test or nothing traced imports it (a child script).
     modules = {_module(p) for p in changed if p.endswith(".py")}
@@ -412,7 +419,7 @@ def select_from_paths(repo: Path, paths: Iterable[str], *, base: str, extra_test
                 reasons.append((path, "direct import: " + ", ".join(bound)))
     if not full:
         forcing += [(p, apparatus) for p, reached in helpers.items() if not {_module(r) for r in reached} & imported]
-    reasons.extend((p, why + ": tested here as any other changed file") for p, why in dict.fromkeys(spared))
+        reasons.extend((p, why + ": tested here as any other changed file") for p, why in dict.fromkeys(spared))
     if not full and any(p.startswith("web/") and p.endswith(_INTERFACE_SOURCES) for p in changed):
         witnesses = [path for path in files if _STATIC_WITNESS.fullmatch(path)]
         selected.update(witnesses)
@@ -446,13 +453,25 @@ def policy_digest() -> str:
 
 def select_tests(repo: Path, *, base="HEAD", extra_tests=(), full_tests=False, test_reason="",
                  each_commit=False, whole_node=False, official=False) -> TestSelection:
-    """``official``: ``base`` is the version an official update's resolution merges, whose own tests its release ran.
-    What this installation has apart from it selects, and no file of that asks for the whole suite (owner's choice A,
-    23.12.2026: minutes on every such update, a distant break may show only after it)."""
+    """``official``: ``base`` is the version an official update's resolution merges, tested where it was made. What this
+    installation has apart from it selects, beside the ``BOOT_WITNESS``, and no file of that asks for the whole suite
+    (owner's choice A, 23.12.2026: minutes for a few edits, a distant break may show only after the update)."""
     oid, paths = changed_paths(Path(repo), base, each_commit=each_commit)
     chosen = select_from_paths(Path(repo), paths, base=oid, extra_tests=extra_tests, full_tests=full_tests,
                                test_reason=test_reason, each_commit=each_commit, whole_node=whole_node, escalate=not official)
-    return replace(chosen, official=official)
+    if not official:
+        return chosen
+    boot = {BOOT_WITNESS} if chosen.tier != "full" and (Path(repo) / BOOT_WITNESS).is_file() else set()
+    return replace(chosen, official=True, policy="official update " + chosen.policy,
+                   files=tuple(sorted({*chosen.files, *boot})),
+                   reasons=tuple(sorted({*chosen.reasons, *((path, "the resolved server really starts") for path in boot)})))
+
+
+def covers_request(selection, request) -> bool:
+    """Whether a run of SELECTION (None: of the whole suite) did all that REQUEST asks for beside the choice."""
+    request = request or {}
+    return selection is None or selection.tier == "full" or (
+        not request.get("full_tests") and set(request.get("extra_tests") or ()) <= set(selection.files))
 
 
 def inherit_widening(repo: Path, request: dict, earlier: dict) -> dict:

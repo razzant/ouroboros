@@ -366,8 +366,8 @@ def _managed_candidate_needs_proof(ctx: ToolContext) -> bool:
     """Managed single-run mandate (Q10): True when the authorized resolver's
     CURRENT candidate workload carries no recorded proof (advisory ran with
     skip_tests, or the tree changed since), full or measured from the official
-    version (``test_selection.select_tests``); an ordinary selected run cannot
-    stand for one — the compensating preflight
+    version (``test_selection.select_tests``) with all this call's widening; an
+    ordinary selected run cannot stand for one — the compensating preflight
     must then run PRE-commit, before paid review and before any commit exists,
     regardless of skip_tests (the only exemption the ordinary rule knows), so a
     red candidate is fixed in place instead of committed and rolled back.
@@ -377,7 +377,7 @@ def _managed_candidate_needs_proof(ctx: ToolContext) -> bool:
     stays forensic. A restart loses that record, so the runner is entered again
     and may reuse a matching unsigned receipt of a complete run — but only a
     process running the code on disk mints or accepts one: the resolver booted
-    on the base before its merge landed runs the suite and records nothing
+    on the base before its merge landed runs its tests and records nothing
     durable, so reuse starts once a process that loaded the merge ran it (owner
     decision 3A retired synthesis F2's resolver-writable-file premise: the
     receipt is writable too and authenticates no one)."""
@@ -385,9 +385,11 @@ def _managed_candidate_needs_proof(ctx: ToolContext) -> bool:
         return False
     try:
         from ouroboros.commit_admission import preflight_test_proof_matches
+        from ouroboros.test_selection import covers_request
 
         selection = getattr(getattr(ctx, "_preflight_test_proof", None), "selection", None)
-        return not preflight_test_proof_matches(ctx, ctx.repo_dir, require_full=not getattr(selection, "official", False))
+        return not (covers_request(selection, getattr(ctx, "_commit_test_request", None)) and preflight_test_proof_matches(
+            ctx, ctx.repo_dir, require_full=not getattr(selection, "official", False)))
     except Exception:
         log.debug("managed proof check failed; running the preflight", exc_info=True)
         return True

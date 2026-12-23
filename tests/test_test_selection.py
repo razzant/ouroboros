@@ -595,6 +595,7 @@ def test_an_official_update_is_measured_from_the_version_it_merges_and_no_file_a
         write(repo, path, "value = 1\n")
     write(repo, "tests/test_server.py", "import server\n")
     write(repo, "tests/test_official.py", "import official\n")
+    write(repo, selection.BOOT_WITNESS)
     git("init", "-q")
     git("add", ".")
     git("commit", "-qm", "the version both started from")
@@ -613,18 +614,40 @@ def test_an_official_update_is_measured_from_the_version_it_merges_and_no_file_a
     own = {"server.py", "ouroboros/leaf.py", "tests/conftest.py"}
     chosen = selection.select_tests(repo, base=official, official=True)
     assert (chosen.tier, set(chosen.changed)) == ("selected", own)
-    assert set(chosen.files) == {"tests/test_floor.py", "tests/test_server.py", "tests/test_direct.py", "tests/test_nested.py"}
+    assert set(chosen.files) == {"tests/test_floor.py", "tests/test_server.py", "tests/test_direct.py", "tests/test_nested.py",
+                                 selection.BOOT_WITNESS}  # what would undo a body that does not start starts with it
     spared = {path: reason for path, reason in chosen.reasons if reason.endswith("tested here as any other changed file")}
     assert set(spared) == {"server.py", "tests/conftest.py"} and "cutover" in spared["server.py"]
-    assert chosen.record()["rule"] == selection.OFFICIAL_RULE + selection.SELECTION_RULE and chosen.record()["official"] is True
+    record = chosen.record()
+    assert record["rule"] == f"{selection.OFFICIAL_RULE}{selection.SELECTION_RULE}; {selection.NOT_CHOSEN}" and record["official"] is True
     assert selection.refresh_selection(repo, chosen) == chosen
+    assert chosen.scope()["policy"] not in ("", selection.policy_digest())  # no adoption takes it for its own selected run
     # The person's own line would run what the update brought instead, and an ordinary change of these files everything.
     assert set(selection.select_tests(repo).changed) == {"official.py"}
     ordinary = selection.select_tests(repo, base=official)
     assert ordinary.tier == "full" and ordinary.record()["rule"] == selection.SELECTION_RULE and ordinary != chosen
+    assert selection.BOOT_WITNESS not in selection.select_tests(repo).files
     # The resolver still widens to everything where it judges the impact broad.
     asked = selection.select_tests(repo, base=official, official=True, full_tests=True, test_reason="both rewrote the loop")
     assert asked.tier == "full" and ("*", "author requested full: both rewrote the loop") in asked.reasons
+    assert not [reason for _path, reason in asked.reasons if "as any other" in reason]  # everything ran
+    wider = selection.select_tests(repo, base=official, official=True, extra_tests=["tests/test_official.py"], test_reason="x")
+    for held, request, covered in ((chosen, None, True), (chosen, {"extra_tests": ["tests/test_official.py"]}, False), (
+            wider, {"extra_tests": ["tests/test_official.py"]}, True), (wider, {"full_tests": True}, False), (
+            asked, {"full_tests": True}, True), (None, {"full_tests": True}, True)):
+        assert selection.covers_request(held, request) is covered, (held and held.tier, request)
+
+
+def test_a_floor_module_the_official_version_retired_is_not_owed_by_its_update(repo, monkeypatch):
+    """The body that resolves an update still holds the older floor. A module both versions lack stops no update; one the
+    resolution itself drops still does."""
+    monkeypatch.setattr(selection, "FLOOR_TESTS", {**selection.FLOOR_TESTS, "tests/test_retired.py": "an older witness"})
+    kept = selection.select_from_paths(repo, ["ouroboros/leaf.py"], base="b", escalate=False)
+    assert "tests/test_floor.py" in kept.files and "tests/test_retired.py" not in kept.files
+    assert "not owed" in dict(kept.reasons)["tests/test_retired.py"]
+    for paths, escalate in ((["ouroboros/leaf.py"], True), (["tests/test_retired.py"], False)):
+        with pytest.raises(ValueError, match="floor is missing: tests/test_retired.py"):
+            selection.select_from_paths(repo, paths, base="b", escalate=escalate)
 
 
 def test_extra_tests_the_preflight_cannot_run_are_skipped_with_a_note_not_a_refusal(repo):

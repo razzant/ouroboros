@@ -486,13 +486,21 @@ def accepted_reds(ctx: Any) -> dict:
 
 
 def reds_note(ctx: Any, commit: str) -> str:
-    """What the author is told beside ``commit`` when the run that accepted it was not all green; ``""`` when it was, or
-    when the proof the task still holds is of another commit (``skip_tests``)."""
+    """What the author is told beside ``commit`` when the run that accepted it was not all green, and how much of the suite
+    an official update's resolution ran; ``""`` when neither, or when the proof the task still holds is of another commit
+    (``skip_tests``)."""
     from ouroboros.preflight_whose import summary
+    from ouroboros.test_selection import NOT_CHOSEN
 
-    head = getattr(getattr(ctx, "_preflight_test_proof", None), "head", None)
-    said = summary(accepted_reds(ctx)) if commit and head == commit else ""
-    return f"\n\nTests: no red test is this change's ({said})." if said else ""
+    proof = getattr(ctx, "_preflight_test_proof", None)
+    if not commit or getattr(proof, "head", None) != commit:
+        return ""
+    said, selection = summary(accepted_reds(ctx)), getattr(proof, "selection", None)
+    lines = [f"no red test is this change's ({said})."] if said else []
+    if getattr(selection, "official", False) and selection.tier != "full":
+        lines.append(f"{len(selection.files):,} of {selection.available:,} test modules ran, chosen by what this installation "
+                     f"has apart from the official version; {NOT_CHOSEN}.")
+    return "\n\nTests: " + " ".join(lines) if lines else ""
 
 
 def _shown_reds(kept: dict) -> dict:

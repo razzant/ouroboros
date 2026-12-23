@@ -482,6 +482,8 @@ def test_a_selected_scope_qualifies_only_its_exact_base_policy_paths_and_declare
     assert _scope_gap(repo, sha, scope, local) == ""
     assert "not the serving HEAD" in _scope_gap(repo, sha, {**scope, "base": "older"}, local)
     assert "another selection policy" in _scope_gap(repo, sha, {**scope, "policy": "other"}, local)
+    update = selection.select_tests(repo, base="HEAD", official=True)  # the same paths, chosen by an update's own rule
+    assert "another selection policy" in _scope_gap(repo, sha, {**scope, "policy": update.scope()["policy"]}, local)
     assert "did not cover c.py" in _scope_gap(repo, sha, scope, {**local, "paths": ["a.py", "c.py"]})
     assert "declared broad impact" in _scope_gap(repo, sha, scope, {**local, "widening": {"full_tests": True}})
     assert "declared indirect consumers tests/test_kept.py" in _scope_gap(repo, sha, {**scope, "extra_tests": []}, local)

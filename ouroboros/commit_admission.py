@@ -661,7 +661,7 @@ def preflight_test_workload(
         tuple((p.label, tuple(preflight_probe.WORKER_PROBE_MODULE if probe_module and arg == probe_module else
                              MODULE if arg.startswith(MODULE + "_") else arg
                              for arg in p.args), p.parallel) for p in specs),
-        pr._resolve_preflight_timeout(timeout, full=pr._full_tier(selection, pytest_args)),
+        pr._resolve_preflight_timeout(timeout, unbounded=pr._unbounded(selection, pytest_args)),
         environment, _executable_identity(python),
         (_executable_identity(node), node_tests) if node_tests else (),
         preflight_probe.WORKER_PROBE_SOURCE,

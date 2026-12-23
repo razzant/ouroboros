@@ -168,6 +168,8 @@ from ouroboros import preflight_runner as pr
 from ouroboros.tools import git
 from ouroboros.tools.registry import ToolContext
 from supervisor import update_merge
+from ouroboros import test_selection
+test_selection.FLOOR_TESTS = {"tests/test_candidate.py": "the candidate's own suite"}
 lanes = []
 execute = pr._execute_pytest_pass
 
@@ -284,7 +286,7 @@ def _recording(inner, evidence: list):
     return run_review_request
 
 
-def test_a_managed_wave_shows_every_seat_the_full_tested_tree_while_it_reviews_the_m0_delta(tmp_path, monkeypatch):
+def test_a_managed_wave_shows_every_seat_the_full_tested_tree_while_it_reviews_the_m0_delta(tmp_path, monkeypatch, physical_passes):
     """The gate's own review-only cycle over an authorized managed resolution, with only the
     paid seam replaced: the seats review the M0->S resolution delta, and every one of them is
     shown the execution of the FULL staged tree S that the hermetic suite ran on."""

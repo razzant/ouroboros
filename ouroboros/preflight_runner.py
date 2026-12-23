@@ -591,12 +591,13 @@ def _verify_preflight_plugins(agent_python: str, probe_root: pathlib.Path) -> li
     return _probe_plugins(agent_python, probe_root, env=env)
 
 
-def _full_tier(selection, pytest_args) -> bool:
-    """The whole default suite: a selection says so itself; without one, a run with no argv of its caller's."""
-    return selection.tier == "full" if selection is not None else pytest_args is None
+def _unbounded(selection, pytest_args) -> bool:
+    """What the owner's time limit for a selected run leaves alone: the whole default suite (a selection says so itself;
+    without one, a run with no argv of its caller's) and an official update's resolution, which no repeat gets past it."""
+    return selection.tier == "full" or getattr(selection, "official", False) if selection is not None else pytest_args is None
 
 
-def _resolve_preflight_timeout(timeout: Optional[int] = None, *, full: bool = False) -> Optional[int]:
+def _resolve_preflight_timeout(timeout: Optional[int] = None, *, unbounded: bool = False) -> Optional[int]:
     """The total budget, in seconds, of the lanes that decide a run (Node, the passes and what is asked again); None,
     the default, is no budget.
 
@@ -604,10 +605,10 @@ def _resolve_preflight_timeout(timeout: Optional[int] = None, *, full: bool = Fa
     proof on a slow computer red, whatever the change did (owner 5A for the full suite; #2110 and a four-core server
     for a selection). A run therefore ends by its tests' own 300 s bound, the containment proof and the owner's Stop,
     and records how long it took. A bounded run (a selected tier, an explicit pytest argv) takes the env override
-    (`OUROBOROS_PREFLIGHT_TIMEOUT_SEC`, one SSOT across callers), then the caller's own; the full suite only the
+    (`OUROBOROS_PREFLIGHT_TIMEOUT_SEC`, one SSOT across callers), then the caller's own; an ``unbounded`` one only the
     latter. The residual: nothing bounds a run's collection or its bytecode warm, so a candidate whose test import
     blocks holds the gate until Stop."""
-    raw = None if full else os.environ.get("OUROBOROS_PREFLIGHT_TIMEOUT_SEC")
+    raw = None if unbounded else os.environ.get("OUROBOROS_PREFLIGHT_TIMEOUT_SEC")
     if raw:
         try:
             parsed = int(float(raw))
@@ -1190,7 +1191,7 @@ def _run_hermetic_pytest(
     A full run is the default; reviewed ordinary commits request ``selected`` against
     ``base`` (default HEAD before commit, HEAD~1 after) plus authored widening, an official
     update's resolution against the version it merges, whatever ``base`` says. Green
-    runs mint receipts: full ones as full, selected ones only of an exact commit.
+    runs mint receipts: full ones as full, selected ones only of an exact commit or of such a resolution.
     Skip/no suite returns None without proof; failures return bounded diagnostics.
     Node and the passes share one total budget (``_resolve_preflight_timeout``; the
     full suite has none). The bytecode warm decides nothing, so it takes none of it:
@@ -1325,7 +1326,7 @@ def _run_hermetic_pytest(
         if pytest_args is None:  # every pass of the gate's own recipe records what it ran, a full one too
             passes = selection_passes(selection, probe_module=probe_module, temp_root=temp_root, inventory_dir=evidence["path"])
         # The tier is known only now: a selection may have widened to the whole suite.
-        timeout = evidence["budget_seconds"] = _resolve_preflight_timeout(timeout, full=_full_tier(selection, pytest_args))
+        timeout = evidence["budget_seconds"] = _resolve_preflight_timeout(timeout, unbounded=_unbounded(selection, pytest_args))
 
         describe = functools.partial(
             capture_preflight_test_subject, worktree, timeout=timeout, pytest_args=pytest_args, passes=passes,
