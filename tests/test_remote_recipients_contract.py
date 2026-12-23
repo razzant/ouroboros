@@ -676,7 +676,7 @@ def test_a_works_own_card_confirmation_stays_with_a_new_choice_of_that_very_reci
         owner_model.admit(task_id, {"request_id": "key-1", "action": "set", "model": "openai::eye-small", "use_local": False})
     assert lead() == {"source": "owner", "model": "openai::eye-small", "use_local": False}, "no card follows it there"
     owner_model.admit(task_id, {"request_id": "follow-1", "action": "follow"})
-    assert lead() == {"source": "main"} and not sent(THERE), "following Main is another choice: the card stays behind"
+    assert lead() == {"source": "main", "chosen": True} and not sent(THERE), "following Main is another choice: the card stays behind"
 
 
 def test_choosing_again_the_recipient_a_works_own_stamp_speaks_for_keeps_that_stamp_and_follow_clears_it_everywhere(

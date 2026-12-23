@@ -165,6 +165,23 @@ def _cited_choice(basis):
     return {"source": "owner_press" if basis["source"] == "owner_press" else "owner_words", "cited": basis["cited"]}
 
 
+def own_choice_refusal(ctx) -> str:
+    """Why this work may not take a model by my own decision (``switch_model(primary="set")``), "" where it may: in
+    Cyber Pro alone, marked as mine on its card (the owner's decision of 21 December 2026), and never over the model my
+    human chose for this very work."""
+    from ouroboros.owner_model import work_choice
+    from ouroboros.route_choice import BINDING_REFUSAL, lead_snapshot
+
+    if not cyber_pro(ctx):
+        return ("primary='set' is my own choice of this work's model, and only Cyber Pro allows it. Here cite your human's "
+                "words, press or its row address in owner_words, or pass an available model without primary.")
+    picked = getattr(getattr(ctx, "model_wait_context", None), "overrides", None) or {}  # their picks on this work's wait cards:
+    theirs = (work_choice(lead_snapshot((getattr(ctx, "task_metadata", None) or {}).get("lead")))
+              or (getattr(ctx, "primary_route", None) or {}).get("role") in picked  # one for the primary, or one acting now
+              or (getattr(ctx, "route_choice", None) or {}).get("source") == "wait_card")
+    return BINDING_REFUSAL.format(where="this work") if theirs else ""
+
+
 def _new_room_choice(ctx, choice: dict, scope: str, cited: bool) -> tuple[dict, str]:
     """``(event fields, reply words)`` for a room the start would register. It begins on the work's model, unless the
     start keeps that to the work (``scope`` ``work``) or this caller may not set a room's model as
@@ -262,6 +279,10 @@ def start_choice(ctx, model: str, basis: dict | None, project_id: str, *, model_
     return {"lead": lead}, note
 
 
+LOCAL_ONLY_REFUSAL = ("This work's routing rules keep it on this computer: only your human's own model choice for it "
+                      "sends it to a model elsewhere. Nothing was switched.")
+
+
 def tactical_switch_refusal(ctx, model: str, use_local: bool, *, role: str = "") -> str:
     """Refusal of this work's own switch ("" when allowed). An ordinary switch and Return judge the same actual role:
     the one this turn's calls run in, its primary's (``owner_model.primary_target``); with no recorded primary, ``lead``.
@@ -270,8 +291,7 @@ def tactical_switch_refusal(ctx, model: str, use_local: bool, *, role: str = "")
     from ouroboros.route_rules import keeps_local
 
     if keeps_local(ctx, model, use_local):  # local-only routing rules: the cloud only by my human's own choice
-        return ("This work's routing rules keep it on this computer: only your human's own model choice for it "
-                "sends it to a model elsewhere. Nothing was switched.")
+        return LOCAL_ONLY_REFUSAL
     primary = getattr(ctx, "primary_route", None)
     check_role = role or (str(primary.get("role") or "") if isinstance(primary, dict) else "")
     meta = getattr(ctx, "task_metadata", None) or {}
@@ -300,8 +320,8 @@ def request_work_model(ctx, choice: dict) -> SwitchOutcome:
     nonce = hashlib.sha256(json.dumps([actor, "switch_model", call_id]).encode()).hexdigest()
     event = {"type": "mind_task_control", "action": "switch_model", "task_id": actor,
              "actor_task_id": actor, "action_nonce": nonce, "model": choice["model"],
-             "use_local": choice["use_local"], "cited": choice["cited"],
-             "cited_source": choice["source"], "reason": "My human chose this work's primary."}
+             "use_local": choice["use_local"], "cited": choice.get("cited", ""), "cited_source": choice["source"],
+             "reason": "My human chose this work's primary." if choice.get("cited") else "I chose this work's primary."}
     mode = _emit_control_event(ctx, event)
     if mode == "serialization_failed":
         return SwitchOutcome(refuse(ctx, "Model request was not emitted. The primary has not changed."), "refused")
@@ -335,10 +355,16 @@ def cited_switch(ctx, *, model: str, owner_words: str, scope: str, project_id: o
                                 effort=effort, model_as_typed=model_as_typed, match_model=match_model).text
 
 
+def own_switch_outcome(ctx, **asked) -> SwitchOutcome:
+    """``switch_model(model=…, primary="set")``: this work's primary by my own decision, through the cited choice's writer."""
+    return cited_switch_outcome(ctx, **asked, own=True)
+
+
 def cited_switch_outcome(ctx, *, model: str, owner_words: str, scope: str, project_id: object, effort: str = "",
-                         model_as_typed: bool = False, match_model: str = "") -> SwitchOutcome:
+                         model_as_typed: bool = False, match_model: str = "", own: bool = False) -> SwitchOutcome:
     """Only an integrating focus can carry the owner's room, new-work or Main choice.
 
+    ``own``: this work's primary by my own decision (``own_choice_refusal``), through the same writer.
     ``new`` saves the model new work starts on in the Main chat, which a new room starts on: the composer
     capsule's own writer, so words about everything new and a pick there are one choice. ``main`` stays the
     separate, explicit write of Main the role. Presence is an integrating focus too: at Full autonomy its
@@ -354,6 +380,7 @@ def cited_switch_outcome(ctx, *, model: str, owner_words: str, scope: str, proje
     from ouroboros.tools.control_routing import _inherited_project_scope
     from ouroboros.deployment_policy import DeploymentPolicyRefusal
     from ouroboros.remote_recipients import RecipientsUnconfirmed
+    from ouroboros.route_rules import keeps_local
     from ouroboros.safety_config import SupervisorOwnerRefusal
 
     def refused(text: str) -> SwitchOutcome:
@@ -361,8 +388,10 @@ def cited_switch_outcome(ctx, *, model: str, owner_words: str, scope: str, proje
 
     if scope in {"room", "new", "main"} and not is_integrating_focus(ctx):
         return refused("Only an integrating work can set a room's model, new work's or Main. Ask the work that delegated you to carry your human's choice.")
-    basis, error = cited_owner_basis(ctx, owner_words, call_speech=True)
-    if error or not basis:
+    basis, error = (None, own_choice_refusal(ctx)) if own else cited_owner_basis(ctx, owner_words, call_speech=True)
+    if own and error:
+        return refused(error)
+    if not own and (error or not basis):
         hint = (" In Cyber Pro you may make your own room or Main change through its existing writer; this tool carries your human's words."
                 if cyber_pro(ctx) and scope in {"room", "new", "main"} else "")
         return refused("This model choice requires verified owner_words. " + (error or "Cite their exact words, the label they pressed or its row address.") + hint)
@@ -414,7 +443,9 @@ def cited_switch_outcome(ctx, *, model: str, owner_words: str, scope: str, proje
                                           task={"id": tid, "metadata": metadata} if tid or metadata else None,
                                           own=True, role="lead"):  # what its next send accepts; words add nothing
             return refused(refusal + " Words in chat confirm nothing new; your human confirms a new recipient on this work's card.")
-        outcome = request_work_model(ctx, {**choice, **_cited_choice(basis)})
+        if own and keeps_local(ctx, choice["model"], choice["use_local"]):
+            return refused(LOCAL_ONLY_REFUSAL)
+        outcome = request_work_model(ctx, {**choice, **(_cited_choice(basis) if basis else {"source": "mind"})})
         if outcome.state in ("applied", "requested"):
             return outcome._replace(text=finished(outcome.text + "\n" + note))
         return outcome
