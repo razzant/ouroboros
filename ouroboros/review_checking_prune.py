@@ -56,6 +56,7 @@ import json
 import os
 import pathlib
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, Mapping, Optional
@@ -676,6 +677,21 @@ def retire_orphan_checkouts(data_root: Any, chosen: list, live: Callable[[str], 
         return outcome
     finally:
         _PASS_LOCK.release()
+
+
+def prune_in_turns(data_root: Any, live_task_ids: Any, seconds: float, **options: Any) -> Dict[str, Any]:
+    """The server's pass: SECONDS of judging, from the place the last pass left on the job row. A lap over hundreds of
+    copies outlives a server; one that began again at the first name with every restart never reached the last."""
+    from ouroboros import maintenance_jobs
+
+    row, until = maintenance_jobs.job(data_root, "review_checkout_prune") or {}, time.monotonic() + seconds
+    place = {"cursor": str(row.get("cursor") or ""), "lap": row.get("lap") or []}
+    report = prune_review_checkouts(data_root, live_task_ids, enough=lambda: time.monotonic() > until,
+                                    after=place["cursor"], lap=place["lap"], **options)
+    reached = {key: report.pop(key, value) for key, value in place.items()}
+    if reached != place:  # also of a pass a Restart ends
+        maintenance_jobs.record(data_root, "review_checkout_prune", **reached)
+    return report
 
 
 def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: Optional[float] = None,
