@@ -597,6 +597,8 @@ def test_an_official_update_is_measured_from_the_version_it_merges_and_no_file_a
     write(repo, "tests/test_official.py", "import official\n")
     write(repo, selection.BOOT_WITNESS)
     git("init", "-q")
+    git("config", "user.email", "selection@example.invalid")
+    git("config", "user.name", "Selection tests")
     git("add", ".")
     git("commit", "-qm", "the version both started from")
     trunk = git("symbolic-ref", "--short", "HEAD")
@@ -616,7 +618,7 @@ def test_an_official_update_is_measured_from_the_version_it_merges_and_no_file_a
     assert (chosen.tier, set(chosen.changed)) == ("selected", own)
     assert set(chosen.files) == {"tests/test_floor.py", "tests/test_server.py", "tests/test_direct.py", "tests/test_nested.py",
                                  selection.BOOT_WITNESS}  # what would undo a body that does not start starts with it
-    spared = {path: reason for path, reason in chosen.reasons if reason.endswith("tested here as any other changed file")}
+    spared = {path: reason for path, reason in chosen.reasons if reason.endswith("does not ask for the whole suite here")}
     assert set(spared) == {"server.py", "tests/conftest.py"} and "cutover" in spared["server.py"]
     record = chosen.record()
     assert record["rule"] == f"{selection.OFFICIAL_RULE}{selection.SELECTION_RULE}; {selection.NOT_CHOSEN}" and record["official"] is True
@@ -630,7 +632,7 @@ def test_an_official_update_is_measured_from_the_version_it_merges_and_no_file_a
     # The resolver still widens to everything where it judges the impact broad.
     asked = selection.select_tests(repo, base=official, official=True, full_tests=True, test_reason="both rewrote the loop")
     assert asked.tier == "full" and ("*", "author requested full: both rewrote the loop") in asked.reasons
-    assert not [reason for _path, reason in asked.reasons if "as any other" in reason]  # everything ran
+    assert not [reason for _path, reason in asked.reasons if "does not ask" in reason]  # everything ran
     wider = selection.select_tests(repo, base=official, official=True, extra_tests=["tests/test_official.py"], test_reason="x")
     for held, request, covered in ((chosen, None, True), (chosen, {"extra_tests": ["tests/test_official.py"]}, False), (
             wider, {"extra_tests": ["tests/test_official.py"]}, True), (wider, {"full_tests": True}, False), (

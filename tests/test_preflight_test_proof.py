@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import preflight_runner as pr, test_selection
+from ouroboros import preflight_inventory, preflight_runner as pr, test_selection
 from ouroboros.commit_admission import (
     capture_preflight_test_subject, preflight_test_proof_matches,
     run_tests_preflight_with_proof,
@@ -39,6 +39,12 @@ def _suite(repo):
         "@pytest.mark.serial('exclusive')\ndef test_serial():\n    test_parallel()\n"
     )
     (repo / "candidate.txt").write_text("tested")
+
+
+def stub_inventory(monkeypatch):
+    """A stubbed lane writes no journal of its own, and a selected run is held to one."""
+    ran = ["tests/test_candidate.py::test_parallel"]
+    monkeypatch.setattr(preflight_inventory, "read_inventory", lambda root, label: ({"expected": ran, "executed": ran}, ""))
 
 
 def _proof_events(root):
@@ -449,9 +455,10 @@ def test_managed_telemetry_uses_the_tested_tree_even_after_a_live_edit(tmp_path,
 
     monkeypatch.setattr(pr, "_execute_pytest_pass", changed_source)
     monkeypatch.setattr(pr, "observed_worker_ids", lambda *a: {"gw0", "gw1"})
+    stub_inventory(monkeypatch)
     assert run_tests_preflight_with_proof(ctx, runner=_run_review_preflight_tests) is None
     assert update_merge.read_update_tx()["tests_evidence"]["tree"] == tested.tree
-    assert not preflight_test_proof_matches(ctx, repo)
+    assert not preflight_test_proof_matches(ctx, repo, require_full=False)
 
 
 def test_postcommit_baseline_runs_before_reuse(candidate, monkeypatch):

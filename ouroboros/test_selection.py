@@ -419,7 +419,7 @@ def select_from_paths(repo: Path, paths: Iterable[str], *, base: str, extra_test
                 reasons.append((path, "direct import: " + ", ".join(bound)))
     if not full:
         forcing += [(p, apparatus) for p, reached in helpers.items() if not {_module(r) for r in reached} & imported]
-        reasons.extend((p, why + ": tested here as any other changed file") for p, why in dict.fromkeys(spared))
+        reasons.extend((p, why + ", but does not ask for the whole suite here") for p, why in dict.fromkeys(spared))
     if not full and any(p.startswith("web/") and p.endswith(_INTERFACE_SOURCES) for p in changed):
         witnesses = [path for path in files if _STATIC_WITNESS.fullmatch(path)]
         selected.update(witnesses)

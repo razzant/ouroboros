@@ -85,8 +85,8 @@ def _stage_marker(repo):
 
 def _stub_preflight_lanes(repo, monkeypatch):
     """Keep runner/checkout/proof real; stub only lane execution in composition tests."""
-    from ouroboros import preflight_inventory, preflight_runner as pr, test_selection
-    from tests.test_preflight_test_proof import _suite
+    from ouroboros import preflight_runner as pr, test_selection
+    from tests.test_preflight_test_proof import _suite, stub_inventory
 
     _suite(repo)
     monkeypatch.setattr(test_selection, "FLOOR_TESTS", {"tests/test_candidate.py": "the candidate's own suite"})
@@ -99,8 +99,8 @@ def _stub_preflight_lanes(repo, monkeypatch):
     monkeypatch.setattr(pr, "_verify_preflight_plugins", lambda *a: [])
     monkeypatch.setattr(pr, "observed_worker_ids", lambda *a: {"gw0", "gw1"})
     monkeypatch.setattr(git, "_consecutive_test_failures", 0)
-    lanes, ran = [], ["tests/test_candidate.py::test_parallel"]  # a stubbed lane writes no journal of its own
-    monkeypatch.setattr(preflight_inventory, "read_inventory", lambda root, label: ({"expected": ran, "executed": ran}, ""))
+    stub_inventory(monkeypatch)
+    lanes = []
 
     def green_lane(python, worktree, temp_root, args, timeout):
         assert worktree != repo and (worktree / "candidate.txt").read_text(encoding="utf-8") == "tested"
