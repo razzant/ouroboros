@@ -1020,6 +1020,6 @@ def test_abort_handoff_reaches_the_real_loop_without_replaying_unknown_effects(t
     notice = next(str(row.get("content")) for row in seen
                   if "continued from its working checkpoint" in str(row.get("content")))
     assert "unknown-invocation: stop_unknown" in notice
-    assert "update was aborted before restart" in notice
+    assert "an update or a Restore was refused before its restart" in notice
     assert custody_at_model == before["runs"]
     assert not wc.checkpoint_path(tmp_path, "saved", 1).exists()

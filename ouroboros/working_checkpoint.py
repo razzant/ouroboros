@@ -878,8 +878,8 @@ def close_unanswered_calls(messages: List[Dict[str, Any]], kind: str) -> List[st
 
 _CAUSES = {"worker_crash": "its worker process ended unexpectedly",
            "idle_timeout": "its stalled attempt was stopped and retried",
-           "restart": "the application restarted", "app_stop": "the application stopped",
-           "update_aborted": "the managed update was aborted before restart"}
+           "restart": "its worker was stopped for a planned restart", "app_stop": "the application stopped",
+           "update_aborted": "an update or a Restore was refused before its restart"}
 
 
 def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace: dict,
