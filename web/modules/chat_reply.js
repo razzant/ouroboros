@@ -154,7 +154,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
     // the room decides how the address reads (Main is chat 1) and lends a fanned column its reading owner and placement.
     // What of the feed a reader sees below: the composer is drawn over the feed's foot.
     const band = () => readBand(feed, null, composerArea);
-    // What he sees: from under the bar to above the composer.
+    // What the reader sees: from under the bar to above the composer.
     const view = () => ({ top: feed.getBoundingClientRect().top + headerClearance(), bottom: band().bottom });
     // In Main a work's earlier message stands as one line (earlier_words.js); the press outside and the Escape that fold
     // a group of notes fold it too, and every landing opens it as it opens a tucked note.

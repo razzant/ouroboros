@@ -2117,10 +2117,10 @@ below it and the owner has written in Main since, a message stands as one line i
 and name (else the place's, else Ouroboros), its first words, a caret; two rows in a narrow column, lines close together,
 no plate. It is the same row, with its address and menus. A press opens it there with its own controls; its caret, Escape
 or a press outside folds it as it folds a group of notes, and only one stands open. A quote, a row link, search, an unread
-opening and a return to where he was reading open it before landing. History brings it as a line; what grows old while he
-is there waits until none of it shows and the feed rests, and while he holds or answers it. A work's newest word, endings,
-questions, files, pictures and Ouroboros's own messages stay whole, and so does everything below his last message (a
-program's letter is not his) and in every other room. A line earns no read (`web/modules/earlier_words.js`).
+opening and a return to the reading place open it before landing. History brings it as a line; what grows old while the
+owner is there waits until none of it shows and the feed rests, and while they hold or answer it. A work's newest word,
+endings, questions, files, pictures and Ouroboros's own messages stay whole, and so does everything below the owner's last
+message (a program's letter is not theirs) and in every other room. A line earns no read (`web/modules/earlier_words.js`).
 
 **Work portal.** Work keeps its Main card at the request’s place after a Project move
 (Turn into project, the mind's move, a binding); start/transfer rows name the destination, no second entry. Its portal: status chip and quiet fact, title,
