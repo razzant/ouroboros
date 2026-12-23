@@ -1769,7 +1769,8 @@ def test_the_turns_own_queued_acts_tell_their_landing_once_and_leave_a_refusal_t
     row stays unlisted; a refused act is told by its letter, never here; a move, which has none, tells its refusal here."""
     from ouroboros.routing_wait import append_routing_receipts as _append_routing_receipts
 
-    own = [{"action": action, "client_message_id": message, "routing_token": token, "target": target} for action, message, token, target in (
+    own = [{"action": action, "client_message_id": message, "routing_token": token, "target": target,  # as the tools keep it
+            **({"letter": True} if action != "ensure_project_scope" else {})} for action, message, token, target in (
         ("steer_task", "agent-steer:tok-s", "tok-s", "root-s"), ("steer_task", "agent-steer:tok-r", "tok-r", "root-r"),
         ("promote_chat_to_task", "", "tok-p", "wake-root"), ("ensure_project_scope", "agent-steer:tok-m", "tok-m", "turn"))]
     messages = [{"role": "system", "content": "s"}]
