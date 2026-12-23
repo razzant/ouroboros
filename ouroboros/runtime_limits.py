@@ -414,12 +414,14 @@ def get_max_subagent_depth() -> int:
     )
 
 
-# Consciousness wake-ups. The interval between wakes is the MODEL's choice (``set_next_wakeup``),
-# clamped to [``get_bg_wakeup_min_sec``, ``get_bg_wakeup_max_sec``]; WAKE_DEFAULT_SEC is the interval
-# used when it has chosen none — 55 minutes, just under the default ``OUROBOROS_PROMPT_CACHE_TTL``
-# of 1 h, so the shared prefix is still warm on TTL-metered routes when the next wake lands. SSOT
-# for the alarm; ``consciousness.py`` adopts these readers in P2.
+# Consciousness wake-ups. The interval between wakes is the MODEL's choice (``set_next_wakeup``), never below
+# ``get_bg_wakeup_min_sec`` nor above the longest wait the owner gave, if any (``get_bg_wakeup_max_sec``);
+# WAKE_DEFAULT_SEC is the interval used when it has chosen none — 55 minutes, just under the default
+# ``OUROBOROS_PROMPT_CACHE_TTL`` of 1 h, so the shared prefix is still warm on TTL-metered routes when the next
+# wake lands. A wake that did not happen (it failed or was refused) is tried again within WAKE_RETRY_MAX_SEC,
+# however long a sleep was chosen. SSOT for the alarm; ``consciousness.py`` adopts these readers in P2.
 WAKE_DEFAULT_SEC = 3300
+WAKE_RETRY_MAX_SEC = 14400
 CONSCIOUSNESS_AUTONOMY_LEVELS = ("observe", "act", "full")
 # A DISPLAY reader of the usage store (heartbeat cost fields, the ``llm_usage`` budget
 # refresh, loop-thread budget pre-checks, ``/api/state``, the cost views) waits at most
@@ -462,11 +464,12 @@ def get_bg_wakeup_min_sec() -> int:
     return _clamped_number_setting("OUROBOROS_BG_WAKEUP_MIN", low=60, cast=int)
 
 
-def get_bg_wakeup_max_sec() -> int:
-    """Upper bound of the wake-up interval; never below the lower bound, so an inverted pair
-    collapses to a fixed interval instead of an empty range."""
-    return _clamped_number_setting(
-        "OUROBOROS_BG_WAKEUP_MAX", low=get_bg_wakeup_min_sec(), cast=int)
+def get_bg_wakeup_max_sec() -> Optional[int]:
+    """The owner's longest wait between wake-ups; ``None`` is no number, the mind's own choice (a typo reads finite,
+    ``settings_scales.optional_bound_value``). Never below the lower bound, so an inverted pair collapses to a
+    fixed interval instead of an empty range."""
+    value = optional_bound_value("OUROBOROS_BG_WAKEUP_MAX", runtime_setting("OUROBOROS_BG_WAKEUP_MAX"))
+    return None if value is None else max(get_bg_wakeup_min_sec(), value)
 
 
 HELPER_INPUT_RESERVE_KEY = "OUROBOROS_HELPER_INPUT_RESERVE_BYTES"

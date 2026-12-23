@@ -286,7 +286,7 @@ def test_timeout_after_send_closes_the_session_and_never_resends(tmp_path, monke
         again = call(registry, "bump", timeout=15)
     second = body(replaced)
     assert second["pid"] != first["pid"] and second["count"] == 1
-    assert restarted(replaced) == "a call did not answer in time"  # the mind learns the state did not carry over
+    assert restarted(replaced) == "a call did not finish in time"  # the mind learns the state did not carry over
     assert body(again) == {"pid": second["pid"], "count": 2} and restarted(again) is None  # said once
     assert [row["tool"] for row in rows(log, "call")].count("hang") == 1  # never resent
     mcp_task_session.close_context_sessions(registry._ctx)
