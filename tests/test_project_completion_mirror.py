@@ -504,6 +504,19 @@ def test_a_red_ending_row_saved_before_reads_by_todays_rule_everywhere_it_is_dra
     assert found["completion_notice"] == row["completion_notice"]
 
 
+@pytest.mark.parametrize("facts, notice, cause", [
+    (_cut_off(), {"phase": "error", "cause": ""}, "The task was cut off before it could finish, and no cause was recorded."),
+    (_cut_off(), {"phase": "error"}, None),  # older than the stated cause: its own text carries it
+    ({"status": "cancelled", "cancel_origin": {"source": "http_single", "stop_policy": "immediate"}},
+     {"phase": "cancelled", "cause": ""}, ""),  # a person's Stop may stand alone
+    ({"status": "completed", "outcome_axes": {"review": {"status": "fail"}}}, {"phase": "error", "cause": ""}, ""),
+])
+def test_a_saved_cut_off_row_that_stated_no_cause_says_so(facts, notice, cause):
+    from ouroboros.outcome_ending import recorded_notice
+
+    assert recorded_notice({**facts, "completion_notice": notice}).get("cause") == cause
+
+
 def _deliver(root, monkeypatch, chat_id, text, *, ts, task_id="root-project", delivery_id=""):
     """A saved row of ``chat_id`` delivering ``text``, named as an answer's delivery names it: by the id of its
     bytes (``delivery_id_for``), or ``delivery_id`` (a Stop receipt's). Returns its address."""

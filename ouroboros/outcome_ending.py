@@ -113,6 +113,14 @@ def recorded_phase(row: Dict[str, Any]) -> str:
 
 
 def recorded_notice(row: Dict[str, Any]) -> Dict[str, Any]:
-    """The ``completion_notice`` a saved ending row shows, its phase read by today's rule (``recorded_phase``)."""
+    """The ``completion_notice`` a saved ending row shows, its phase read by today's rule (``recorded_phase``); a cut-off
+    that stated no cause says so, never a bare Stopped. A row older than the stated cause keeps its own text."""
+    from ouroboros.project_dialogue import TASK_CAUSE_PHRASES
+
     notice = dict(row["completion_notice"])
-    return {**notice, "phase": recorded_phase(row)} if notice.get("phase") else notice
+    if not notice.get("phase"):
+        return notice
+    notice["phase"] = recorded_phase(row)
+    if notice["phase"] == "cancelled" and notice.get("cause") == "" and outcome_ending(row, {}) == "cut":
+        notice["cause"] = TASK_CAUSE_PHRASES["cause_unrecorded"]
+    return notice
