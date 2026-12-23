@@ -205,7 +205,7 @@ def test_prose_edits_keep_structure_and_deliver_conditions_in_every_profile(tmp_
             assert "computer_confirmation" not in stripped.get("required", ())
             assert stripped["properties"].pop("computer_confirmation") == {"type": "string"}
             persistent = function["parameters"]["properties"]["persistent"]
-            assert "Quote my human's exact words choosing Persistent for this task." in persistent["description"]
+            assert "My human's exact words choosing Persistent for this task, or their row address." in persistent["description"]
             assert "persistent" not in stripped.get("required", ())
             assert stripped["properties"].pop("persistent") == {"type": "string"}
         if name == "schedule_subagent":
