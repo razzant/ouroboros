@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from ouroboros.context_fit import _physical_context_for_fit, extract_plain_text_from_content
 from ouroboros.context_measurement import main_context_profile as _main_context_profile
+from ouroboros.context_measurement import measure_main_context_view as _measure_main_context_view  # noqa: F401 -- loop facade
 from ouroboros.context_assembly_trace import bind_contribution_input, carry_contributions, settle_copied_contributions
 
 import logging
@@ -19,7 +20,7 @@ import queue
 import sys
 import time
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from ouroboros import task_pacing, routing_wait, density_identity
@@ -48,7 +49,8 @@ from ouroboros.tools.registry import ToolRegistry
 from ouroboros.transcript_prefix import (count_processed_send, forget_attempt_prefix, remember_attempt_prefix, rewrite_epoch,
                                          rewrite_view, with_attempt_prefix)
 from ouroboros.usage_accounting import PhysicalAttemptContext, PhysicalAttemptPreconditionFailed, invalidate_task_cache_splits
-from ouroboros.window_learning import fit_route_tool_ceiling as _fit_route_tool_ceiling, route_schema_trials
+from ouroboros.window_learning import (emit_physical_mode as _emit_physical_mode, fit_route_tool_ceiling as _fit_route_tool_ceiling,
+                                       route_schema_trials)
 
 
 log = logging.getLogger("ouroboros.loop")
@@ -634,30 +636,6 @@ def _adopt_view_facts(tool_ctx: Any, plan: Any, mode: str) -> None:
         trace[VIEW_TRACE_KEY] = dict(tool_ctx.memory_view_facts)
 
 
-def _emit_physical_mode(event_queue: Any, task_id: str, drive_logs: Any, plan: Any, mode: str) -> None:
-    """The known window lowered this plan's starting mode (no shorter view fit): one owner-visible checkpoint, with
-    the recorded reason the Context capsule reads (``cause``: ``context_measurement.mode_cause``, never recomputed).
-
-    The sent projection's own fact says so (``mode_switch``); a lower mode a task kept from before
-    (task-local Low after an overflow, an earlier route's choice) is not this window's doing.
-    """
-    from ouroboros.context_measurement import mode_cause
-
-    projection = plan.projection(mode) if hasattr(plan, "projection") else None
-    switch = ((getattr(projection, "memory_facts", None) or {}).get("floor") or {}).get("mode_switch")
-    if not switch or mode != str(getattr(plan, "initial_mode", "") or ""):
-        return
-    _loop()._emit_checkpoint_event(event_queue, task_id, drive_logs, {
-        "checkpoint_kind": "context_fit_physical_mode",
-        "route_fp": str(getattr(plan, "route_fp", "") or ""),
-        "preferred_mode": str(switch.get("from") or ""),
-        **shown_fields(mode),
-        "cause": mode_cause(plan, mode),
-        "window_tokens": int(getattr(plan, "window_tokens", 0) or 0),
-        "owner_visible": True,
-    })
-
-
 @dataclass
 class _RoundModelCallContext:
     llm: LLMClient
@@ -759,33 +737,6 @@ def _measure_round_main_fit(
     )
     _remember_main_fit(ctx, disposition)
     return disposition
-
-
-def _measure_main_context_view(plan, messages, schemas, mode, effort, round_id, usage=None) -> dict:
-    """Measure an authored candidate without changing Main's dispatch policy.
-
-    Predictions inform the next ordinary reclaim/send; neither capacity nor
-    economy estimates veto a useful authored view. No route probe or model runs.
-    ``usage`` (the task's) supplies this conversation's own anchor; a candidate
-    view is a rewrite, so its estimate is labelled as one.
-    """
-    from ouroboros.context_fit import estimate_context_prompt_tokens, measure_main_fit
-    from ouroboros.loop_llm_call import MAIN_LOOP_MAX_TOKENS
-
-    if plan is None:
-        return {"accepted": True, "strict_bound_proven": False,
-                "estimated_input_tokens": estimate_context_prompt_tokens(messages, schemas, reasoning_effort=effort),
-                "response_reserve_tokens": MAIN_LOOP_MAX_TOKENS, "capacity_total_tokens": None,
-                "measurement_basis": "cold_estimate", "reason": "main_route_capacity_unknown"}
-    anchor, accepted = main_input_anchor(usage, plan)
-    disposition = measure_main_fit(
-        plan, messages, schemas, profile=_main_context_profile(plan, mode),
-        rendered_mode=mode, round_id=round_id, reasoning_effort=effort,
-        anchor=anchor, accepted_input_tokens=accepted,
-    )
-    return {"accepted": True, "strict_bound_proven": False,
-            "predicted_capacity_miss": disposition.predicted_capacity_miss,
-            **asdict(disposition.measurement)}
 
 
 @contextlib.contextmanager
