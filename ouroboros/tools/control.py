@@ -115,11 +115,10 @@ GIST_RULE = (
 # the card. Cited work is my human's (their allowance, not stopped by the consciousness switch); uncited work from a
 # wake is my own.
 _OWNER_WORDS_PARAM = (
-    "Optional: your human's order for this work. Their words verbatim from one message that reached this run, the "
-    "complete label they pressed, or the row address of their message or press, wherever they said it. The host "
-    "verifies it is theirs and records which one you cited. A place message must come directly from their confirmed "
-    "account. A verified order starts their work; a mere permission does not: show it with call_tool's owner_evidence. "
-    "A missing cite leaves work from a place turn or wake your own. In Main the work is already your human's.")
+    "Optional: your human's order for this work. Their exact words from one message that reached this run, the complete "
+    "label they pressed, or the row address of either, from any room. The host verifies they are theirs. A verified order "
+    "starts their work; show a mere permission with call_tool's owner_evidence instead. Uncited, work from a place turn "
+    "or wake is your own; in Main it is already your human's.")
 _START_TASK_DESCRIPTION = (
     (
         'Start separate independent work with its own task id, card, short title and objective. This '
@@ -379,7 +378,7 @@ def _switch_model_entry() -> ToolEntry:
         "parameters": {"type": "object", "properties": {
             "model": {"type": "string", "description": "Exact model route. Cited work/Main choices need it; cited room/new accepts '' or 'main' to follow Main. Uncited empty work switch keeps acting route."},
             "model_as_typed": {"type": "boolean", "default": False, "description": "With owner_words, use exact typed id despite catalog suggestions; stays unverified and grants no extra model authority."},
-            "owner_words": {"type": "string", "description": "Human's verbatim words, complete pressed label or the row address of their message or press; host verifies the cited source."},
+            "owner_words": {"type": "string", "description": "Human's exact words, pressed label or the row address of either; host verifies it."},
             "scope": {"type": "string", "enum": ["work", "room", "new", "main"], "default": "work",
                       "description": "With owner_words: work sets this work's primary; room saves its room's model; new saves new Main/room default; main changes Main role. Without a cite, work keeps Main/Light switching; in Cyber Pro use the settings writer for your own room/Main changes."},
             "project_id": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}],

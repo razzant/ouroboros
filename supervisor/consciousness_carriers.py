@@ -67,7 +67,7 @@ def paused_tree_members(root_task_id: str, *, fence_id=None) -> list[tuple[str, 
 
 def _cited_quote(corpus, origin) -> str:
     """The span or label a run cited from my human (``cited``; older rows hold only the span as ``content``): their place
-    words, or any word or press of theirs that a wake or a place's turn cited for the work it began (``origin``)."""
+    words, or any word or press of theirs that a wake, a place's turn or own work cited for what it began (``origin``)."""
     woken = isinstance(origin, dict) and bool(origin.get("origin_wake_task_id"))
     return next((str(row.get("cited") or row.get("content") or "") for row in corpus or [] if isinstance(row, dict)
                  and row.get("basis") == "cited" and (woken or row.get("source") == "place_owner")), "")

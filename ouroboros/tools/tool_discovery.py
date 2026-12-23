@@ -671,7 +671,7 @@ def resolve_gateway_call(
     resolved = {**function, "name": name, "arguments": json.dumps(inner, ensure_ascii=False)}
     sent = args["name"] if isinstance(args.get("name"), str) else name  # as the model wrote it, before any binding
     return {**call, "function": resolved, "via": outer, **({"raw_tool": sent} if sent != name else {}),
-            **{key: bound_args[key] for key in (OWNER_EVIDENCE,) if bound_args.get(key)}}  # never an argument of the target
+            **{key: bound_args[key] for key in (OWNER_EVIDENCE,) if bound_args.get(key) not in (None, "")}}  # never the target's argument
 
 
 def with_gateway_schema(registry: "ToolRegistry", name: str, result: Any, *, via: Optional[str] = None,
@@ -925,9 +925,8 @@ def get_tools() -> List[ToolEntry]:
                     '"mcp_<server>" selects the whole server, a skill\'s name every tool of that skill. In text '
                     "tasks with call_tool, returns complete parameter schemas in text without changing the "
                     "request's tools array (standing tools included). Reports policy-hidden and unknown names; "
-                    "grants no permission. schema_only=true reads one registry tool's parameters without loading it. "
-                    "In a live voice call the new schemas reach the voice session (an engine that cannot take them "
-                    "in place reconnects once)."
+                    "grants no permission. In a live voice call the new schemas reach the voice session (an engine that "
+                    "cannot take them in place reconnects once)."
                 ),
                 "parameters": {
                     "type": "object",
@@ -949,25 +948,24 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "call_tool",
                 "description": (
-                    "Call any tool in your capability catalog (built-in, skill extension, or connected MCP server) "
-                    "by its exact callable name and arguments, without loading its schema into the request; "
-                    'enable_tools("<name>") shows the full parameter schema in text. The call runs as that tool\'s '
-                    "own: permissions, safety check, timeout, and result."
+                    "Call any tool of your catalog (built-in, skill or MCP) by its exact callable name without loading its "
+                    'schema; enable_tools("<name>") shows the parameters. The call runs as that tool\'s own: permissions, '
+                    "safety check, timeout and result."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "name": {
                             "type": "string",
-                            "description": "Exact callable tool name (e.g. commit_reviewed, ext_<n>_<skill>_<tool>, or mcp_<server>__<tool>).",
+                            "description": "E.g. commit_reviewed, ext_<n>_<skill>_<tool>, mcp_<server>__<tool>.",
                         },
                         "arguments": {
                             "type": "object",
-                            "description": "The tool's arguments as a JSON object, or omitted when it takes none.",
+                            "description": "Its arguments as a JSON object; omit for none.",
                         },
                         "owner_evidence": {"type": "string", "description": (
-                            "The row address of your human's message or press that bears on this call, wherever they said it. "
-                            "Safety reads it with this call, your later ones and your final reply; it grants nothing.")},
+                            "Row address of your human's message or press, from any room, that bears on this call. "
+                            "Safety reads it here and in your later checks; it grants nothing.")},
                     },
                     "required": ["name"],
                 },

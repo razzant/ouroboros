@@ -285,6 +285,15 @@ def staged_attachment_facts(authority: Mapping[str, Any]) -> dict[str, Any]:
     return {"items": rows} if rows else {}
 
 
+def sent_by_program(row: Any) -> bool:
+    """Whether the connector saw a program send this place row's message, whichever account it used: a bot, an app posting
+    for that account, a channel's automatic forward."""
+    transport = _mapping(_mapping(row).get("transport"))
+    message = _mapping(transport.get("message"))
+    return bool(_mapping(message.get("provider_facts")).get("posted_via_app") or message.get("is_automatic_forward")
+                or _mapping(transport.get("actor")).get("is_bot"))
+
+
 def _message_facts(message: Mapping[str, Any]) -> dict[str, Any]:
     """The same one-message projection for the waking event and a selected captured message."""
     facts = {key: message[key] for key in ("message_id", "sent_at", "sent_at_epoch", "event_type", "event_kind", "revision",

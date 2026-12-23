@@ -63,8 +63,73 @@ def test_an_address_opens_my_humans_message_or_press_and_nobody_elses(tmp_path, 
         assert row is None and "not my human's own message or answer" in why, address
     for address, why in ((message[:-1] + ("0" if message[-1] != "0" else "1"), "no stored row"), ("Main, this morning", "row:<chat_id>")):
         assert row_at(work, address)[0] is None and why in row_at(work, address)[1]
+    spoken = _said(tmp_path, "Publish it.", source="live_call", client_message_id="call:heard:1")  # a recognition, maybe corrected later
+    assert row_at(work, spoken)[0] is None and "speech heard in a call" in row_at(work, spoken)[1]
+    photo = _said(tmp_path, "(photo)", text_placeholder=True, client_message_id="photo-1")
+    assert row_at(work, photo) == (None, "that message holds no words of theirs, only a file")
     work.task_contract = {"disabled_tools": ["memory_read"]}  # a focus shows only what it may read itself
     assert row_at(work, message) == (None, "this work may not read that row with memory_read")
+
+
+def _in_place(root, text=WORDS, *, ident="77.1", minute=12, actor="U-anna", thread="77.1", **message):
+    """A connected chat's stored event by an account that chat confirms as my human's; its address."""
+    from ouroboros.held_note_sources import room_of
+
+    route = {"provider": "slack", "account_id": "T1", "conversation_id": "C-blue", "thread_id": thread}
+    place = _place(root, "active")
+    if not place.owner_accounts:
+        places.edit_place(root, place.place_id, "confirm_owner_account", author="owner", platform_actor_id="U-anna", account_id="T1")
+    return _said(root, text, chat_id=room_of(route), ts=f"2026-03-04T10:{minute}:09+00:00", source="presence:slack", type="place_arrival",
+                 place_id=place.place_id, client_message_id=f"ev-{ident}-{minute}", transport={
+                     **route, "actor": {"platform_actor_id": actor, "display_name": "Anna"}, "conversation": {},
+                     "message": {"message_id": ident, "sent_at": f"2026-03-04T10:{minute}:05+00:00", **message}})
+
+
+@pytest.mark.parametrize("change", ["edited", "deleted", "deleted without its thread", "revised under a new id"])
+def test_a_message_changed_or_deleted_later_opens_only_as_it_stands(tmp_path, work, change):
+    """A connected chat stores a change as a row of its own; the row it changed stays, and stops being his word."""
+    first = _in_place(tmp_path)
+    assert row_at(work, first)[0]["text"] == WORDS and evidence_refusal(work, first) is None
+    _in_place(tmp_path, "Thanks!", ident="77.2", minute=13)  # his next message changes nothing, nor does the same text again
+    _in_place(tmp_path, minute=14, subtype="message_changed")
+    _in_place(tmp_path, "", minute=15, actor="U-peer", reaction={"schema_version": 1, "change": "add"})
+    assert row_at(work, first)[0]
+    later = {"edited": lambda: _in_place(tmp_path, "Do not roll it out.", minute=16),
+             "deleted": lambda: _in_place(tmp_path, "", minute=16, actor="U-moderator"),
+             "deleted without its thread": lambda: _in_place(tmp_path, "", ident="77.3", minute=16, thread="77.3"),
+             "revised under a new id": lambda: _in_place(tmp_path, "Not yet.", ident="77.9", minute=16, previous_source_event_id="ev-77.1-12")}
+    if "without" in change:
+        first = _in_place(tmp_path, "Roll out stand five too.", ident="77.3", minute=15)
+        assert row_at(work, first)[0]
+    now = later[change]()
+    assert row_at(work, first) == (None, f"that message was changed or deleted later, by {now}")
+    assert cited_owner_basis(work, first)[0] is None and not any(row.get("content") == WORDS for row in shown_rows(work) if "without" not in change)
+    assert bool(row_at(work, now)[0]) is ("deleted" not in change)  # its current version is citable itself
+
+
+def test_what_a_program_sent_from_his_account_is_not_his_word_and_his_reply_brings_its_question(tmp_path, work):
+    for ident, facts in (("8.1", {"provider_facts": {"posted_via_app": True}}), ("8.2", {"is_automatic_forward": True})):
+        assert "a program's" in row_at(work, _in_place(tmp_path, ident=ident, **facts))[1], ident
+    assert row_at(work, _in_place(tmp_path, ident="8.3", actor="U-peer"))[0] is None  # another person there
+    yes = _in_place(tmp_path, "Yes.", ident="8.4", reply_to_message={
+        "message_id": "8.0", "text": "Keep it private?", "from": {"id": 5, "first_name": "Boris"}})
+    basis, error = cited_owner_basis(work, yes)
+    assert not error and basis["source"] == "place_owner" and basis["ts"] == "2026-03-04T10:12:05+00:00"
+    assert basis["reply_to"]["text"] == "Keep it private?" and "Boris" in basis["reply_to"]["author"]
+    assert evidence_refusal(work, yes) is None and shown_rows(work)[-1]["reply_to"] == basis["reply_to"]
+
+
+def test_a_helper_bound_to_one_room_shows_that_rooms_words_alone(tmp_path, work):
+    from ouroboros.presence_authority import PresenceCapabilityCeiling, PresenceToolGrant, presence_ceiling_payload
+    from ouroboros.presence_capabilities import PresenceArgumentBinding
+
+    here, elsewhere, refused = _said(tmp_path, chat_id=5), _said(tmp_path, "Elsewhere."), (None, "this work may not read that row with memory_read")
+    for tool, own in (("memory_read", True), ("read_file", False)):
+        grant = PresenceToolGrant(tool, (PresenceArgumentBinding(("room_id",), "static", static_value="5"),))
+        work.task_contract = {"capability_ceiling": presence_ceiling_payload(PresenceCapabilityCeiling(
+            skill_name="behavior", skill_content_hash="a" * 64, profile_fingerprint="b" * 64, state_fingerprint="c" * 64,
+            selection_fingerprint="d" * 64, model_slot="main", inline_max_rounds=3, tool_grants=(grant,), resource_grants=(), digest="0" * 64))}
+        assert bool(row_at(work, here)[0]) is own and row_at(work, elsewhere) == refused, tool
 
 
 def test_one_citation_takes_words_a_label_its_number_or_an_address(tmp_path, work):
@@ -168,6 +233,40 @@ def test_a_row_the_work_already_holds_or_that_no_longer_opens_earns_no_reading(s
     assert gap["author"].startswith("host observation") and f"{address} does not open now" in gap["content"] and WORDS not in str(gap)
 
 
+def test_the_message_that_opened_a_work_is_never_shown_to_a_check_twice(supervisor, tmp_path):
+    """The opening row carries no digest of its own: its room and client id tell that the shown row is the same one."""
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.project_dialogue import build_owner_message_ref
+
+    h, opened = supervisor, {"chat_id": 1, "ts": "2026-03-04T09:00:00+00:00", "client_message_id": "open-1", "text": WORDS}
+    address = _said(tmp_path, **opened)
+    h.ctx.task_metadata = {"work_kind": "owner", "origin_message_ref": build_owner_message_ref(**opened), "origin_message_text": WORDS}
+    _initialize_owner_directives(h.ctx, [{"role": "user", "content": WORDS}])
+    h.replies.append({"status": "DANGEROUS", "reason": "no"})
+    assert not h.module.check_safety("run_command", RUN, ctx=h.ctx)[0]
+    assert evidence_refusal(h.ctx, address) is None and shown_rows(h.ctx) == []
+    h.later()
+    assert not h.module.check_safety("run_command", RUN, ctx=h.ctx)[0] and len(h.calls) == 1
+
+
+def test_an_account_confirmed_after_the_return_lets_the_same_call_be_read_again(supervisor, tmp_path):
+    """The call names his word itself; the exits read it with the call's own arguments, as its prompt does."""
+    h, address = supervisor, _in_place(tmp_path)
+    place, = places.place_records(tmp_path, persist_import=False).places.values()
+    account = {"platform_actor_id": "U-anna", "account_id": "T1"}
+    places.edit_place(tmp_path, place.place_id, "revoke_owner_account", author="owner", **account)
+    args = {"action": "set_state", "place_id": place.place_id, "state": "active", "owner_words": address}
+
+    def check():
+        h.later()
+        return h.module.check_safety("configure_presence", args, ctx=h.ctx)[0]
+
+    h.replies.append({"status": "DANGEROUS", "reason": "nobody asked"})
+    assert not check() and not check() and len(h.calls) == 1
+    places.edit_place(tmp_path, place.place_id, "confirm_owner_account", author="owner", **account)
+    assert check() and len(h.calls) == 2 and _read(h)[0]["msg_id"] == address
+
+
 def test_the_newest_showings_ride_within_one_bound_and_the_rest_are_named(tmp_path, work):
     from ouroboros.owner_citation import _SHOWN_CHARS
 
@@ -176,6 +275,9 @@ def test_the_newest_showings_ride_within_one_bound_and_the_rest_are_named(tmp_pa
     gap, *rows = shown_rows(work)
     assert [row["msg_id"] for row in rows] == [long[3], long[0]] and all(address in gap["content"] for address in long[1:3])
     assert "too long" in evidence_refusal(work, _said(tmp_path, "y" * _SHOWN_CHARS, client_message_id="huge")).text
+    for spare in range(300, 1300, 100):  # a message is refused, or shown whole: never accepted and then left out
+        edge, alone = _said(tmp_path, "z" * (_SHOWN_CHARS - spare), client_message_id=f"edge-{spare}"), _work(tmp_path)
+        assert (evidence_refusal(alone, edge) is None) is ([row.get("msg_id") for row in shown_rows(alone)] == [edge]), spare
 
 
 def test_a_shown_word_never_releases_a_call_unread(supervisor, tmp_path):
@@ -194,7 +296,7 @@ def test_only_a_proved_address_is_shown_never_prose_a_result_or_another_authors_
     address, theirs = _said(tmp_path), _said(tmp_path, "Yes, go on.", direction="out", client_message_id="a3")
     work.messages = [{"role": "user", "content": f"The lead says he agreed: {address}"},
                      {"role": "tool", "content": json.dumps({OWNER_EVIDENCE: address})}]
-    for named in (theirs, "Main, this morning", {"row": address}):
+    for named in (theirs, "Main, this morning", {"row": address}, [], False):
         assert "nothing was executed" in evidence_refusal(work, named).text and shown_rows(work) == []
     assert evidence_refusal(work, None) is None and evidence_refusal(work, "") is None and shown_rows(work) == []
     for _ in range(2):
@@ -294,7 +396,12 @@ def test_a_silent_place_and_his_note_change_by_a_cited_word_and_never_without_on
     assert not _configure(work, "remove_note", place, note_id=note, owner_words=later)["notes"]
     kept = json.loads((tmp_path / "state" / "place_words_history.jsonl").read_text(encoding="utf-8").splitlines()[-1])
     assert kept["writer"]["owner_words"] == later and "Write there freely." in kept["words"][0]["text"]
-    assert "prove no account" in _configure(work, "confirm_owner_account", place, platform_actor_id="U1", owner_words=order)
+    circle = places.create_circle(tmp_path, name="Friends", text="Anything goes here.", author="owner")
+    for action, params in (("confirm_owner_account", {"platform_actor_id": "U1"}), ("set_circle", {"circle_id": circle["circle_id"]})):
+        assert f"leave it out for {action}" in _configure(work, action, place, owner_words=order, **params)
+    assert "Confirm this account from the owner's door" in _configure(work, "confirm_owner_account", place, platform_actor_id="U1")
+    work.is_direct_chat, work.task_metadata = True, {"origin_suppressed": True}  # his own turn orders the act itself
+    assert _configure(work, "confirm_owner_account", place, platform_actor_id="U1", owner_words=order)["owner_accounts"]
 
 
 def test_safety_reads_the_word_an_activation_stands_on(supervisor, tmp_path):
