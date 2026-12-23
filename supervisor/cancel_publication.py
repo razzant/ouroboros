@@ -1205,7 +1205,7 @@ def _copy_back_on_miss(q, task_id, current, intent, stamp, *, verify_only=False)
         raise MissCopybackPending("retry handoff proves no physical attempt and source absence is unconfirmed")
     if ended and prepared["terminal_source_present"] is False:
         # The read found no terminal ending and the producer is gone: nothing to copy, and the drive keeps its own debt.
-        # A run the gone author left holds the Stop; the refused pass is what stops it.
+        # An ordinary run the gone author left holds the Stop; a claimed pass refused here then tries to stop it.
         if _open_ordinary_runs(root, task_id):
             raise MissCopybackPending("an ordinary delegated run is still open")
         return current
@@ -1220,7 +1220,7 @@ def _settled_retry_files_ready(q, physical) -> bool:
     current, stamp = load_task_result(q.DRIVE_ROOT, physical, strict=True, signed=True)
     if not task_result_ended(current):
         return False
-    # Raises unless the files are ready, or none are owed and the gone author left no run open.
+    # Raises unless the files are ready, or none are owed and the gone author left no ordinary run open.
     _copy_back_on_miss(q, physical, current, {}, stamp)
     return True
 
