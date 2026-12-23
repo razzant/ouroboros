@@ -14,7 +14,7 @@ concurrency:
 jobs:
   native:
     runs-on: ubuntu-22.04
-    timeout-minutes: 120
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -22,6 +22,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Bind source and prepare separate disposable containers
+        id: bind
         env:
           EXPECTED_SHA: ${{ inputs.candidate_sha }}
         run: |
@@ -31,15 +32,30 @@ jobs:
           test "$GITHUB_SHA" = "$EXPECTED_SHA"
           mkdir -p "$RUNNER_TEMP/ob688-evidence" "$RUNNER_TEMP/ob688-build"
           git rev-parse HEAD HEAD^{tree} > "$RUNNER_TEMP/ob688-evidence/source.txt"
-          docker build --progress=plain --target builder -f packaging/appimage/native-qualification.Dockerfile \
+          docker build --progress=plain --target builder -f packaging/appimage/matrix.Dockerfile \
             -t ob688-builder . 2>&1 | tee "$RUNNER_TEMP/ob688-evidence/docker-build.log"
-          docker build --progress=plain --target desktop -f packaging/appimage/native-qualification.Dockerfile \
-            -t ob688-desktop . 2>&1 | tee "$RUNNER_TEMP/ob688-evidence/docker-desktop.log"
-          docker image inspect ob688-builder ob688-desktop > "$RUNNER_TEMP/ob688-evidence/images.json"
+          # A host whose image cannot be built costs only itself: it fails below, and the others are still measured.
+          prepare() {
+            docker build --progress=plain --target "$2" --build-arg MODERN_IMAGE="$3" \
+              -f packaging/appimage/matrix.Dockerfile -t "ob688-$1" . \
+              2>&1 | tee "$RUNNER_TEMP/ob688-evidence/docker-$1.log" \
+              || echo "::error::No image of $1: read docker-$1.log"
+          }
+          noble=ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+          current=ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+          prepare ubuntu-22.04 desktop "$current"
+          prepare ubuntu-24.04 modern-desktop "$noble"
+          prepare ubuntu-26.04 modern-desktop "$current"
+          prepare ubuntu-26.04-without-gles without-gles "$current"
+          prepare ubuntu-26.04-wayland wayland-desktop "$current"
+          docker image inspect ob688-builder ob688-ubuntu-22.04 ob688-ubuntu-24.04 ob688-ubuntu-26.04 \
+            ob688-ubuntu-26.04-without-gles ob688-ubuntu-26.04-wayland \
+            > "$RUNNER_TEMP/ob688-evidence/images.json" || true
       - name: Build diagnostic AppImage and run focused tests
         timeout-minutes: 90
         run: |
           set -euo pipefail
+          df -h / "$RUNNER_TEMP"
           docker run --name ob688-build --rm \
             -v "$GITHUB_WORKSPACE:/input:ro" -v "$RUNNER_TEMP/ob688-build:/work" \
             -v "$RUNNER_TEMP/ob688-evidence:/evidence" -w /work ob688-builder \
@@ -52,7 +68,9 @@ jobs:
                 bash scripts/build_linux_native_experiment.sh /evidence' \
             2>&1 | tee "$RUNNER_TEMP/ob688-evidence/build.log"
       - name: Exercise actual AppImage on clean Linux X11 without network
-        timeout-minutes: 18
+        # A red focused test must not hide how the finished AppImage behaves.
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' }}
+        timeout-minutes: 180
         run: |
           set -euo pipefail
           # The build container ran as root and wrote the AppImage and its
@@ -61,35 +79,248 @@ jobs:
           # for the unprivileged qualifier user in the desktop container.
           sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/ob688-evidence"
           chmod -R a+rwX "$RUNNER_TEMP/ob688-evidence"
+          test "$(find "$RUNNER_TEMP/ob688-evidence" -maxdepth 1 -name '*.AppImage' | wc -l)" = 1 \
+            || { echo 'The build left no single AppImage to exercise.'; exit 1; }
+          # The build writes these two only after it has fetched every Debian source. A refused
+          # download turns the run red, but the hosts still get the finished AppImage.
+          cd "$RUNNER_TEMP/ob688-evidence"
+          test -s repo_bundle_manifest.json || cp ../ob688-build/repo_bundle_manifest.json .
+          test -s appimage.sha256 || sha256sum ./*.AppImage | sed 's|\./|/evidence/|' > appimage.sha256
+          # Each launch unpacks the whole package, so the finished build tree gives its space back.
+          sudo rm -rf "$RUNNER_TEMP/ob688-build"
+          df -h "$RUNNER_TEMP"
           # No GTK from the builder, no display socket from the runner, no secrets,
           # no network and no privilege flag. Unconfined seccomp only lets a bwrap
           # attempt, if WebKit made one, be observed rather than refused by Docker.
-          docker run --name ob688-desktop-run --rm --network none --shm-size=1g \
+          # Every host gets the same read-only AppImage, and one host's failure
+          # never hides the next. The last one lacks libGLESv2: it must open the browser.
+          failed=''
+          for host in ubuntu-22.04 ubuntu-24.04 ubuntu-26.04 ubuntu-26.04-without-gles; do
+            limit=3000
+            test "$host" != ubuntu-26.04-without-gles || limit=900
+            mkdir -m 777 "$RUNNER_TEMP/ob688-evidence/$host"
+            docker run --pull never --name "ob688-$host-run" --rm --network none --shm-size=1g \
+              --security-opt seccomp=unconfined \
+              -v "$GITHUB_WORKSPACE:/source:ro" -v "$RUNNER_TEMP/ob688-evidence:/evidence:ro" \
+              -v "$RUNNER_TEMP/ob688-evidence/$host:/results" \
+              -w /source "ob688-$host" bash -c 'set -euo pipefail
+                sha256sum --check --strict /evidence/appimage.sha256
+                mkdir -p /tmp/ob688-native
+                cp -R /source /tmp/ob688-source
+                cd /tmp/ob688-source
+                python3 -I -S scripts/safe_test.py --temp-parent /tmp/ob688-native \
+                  --evidence-dir /results/safe-test --timeout "$2" -- \
+                  dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24" bash -c '\''
+                    openbox > /results/openbox.log 2>&1 &
+                    python3 -I -S scripts/qualify_linux_matrix.py /evidence/*.AppImage /results/native "$1"
+                  '\'' qualifier "$1"' qualifier "$host" "$limit" \
+              2>&1 | tee "$RUNNER_TEMP/ob688-evidence/$host.log" || failed="$failed $host"
+            cat "$RUNNER_TEMP/ob688-evidence/$host/native/summary.md" >> "$GITHUB_STEP_SUMMARY" \
+              || echo "### $host: no summary, read $host.log" >> "$GITHUB_STEP_SUMMARY"
+          done
+          test -z "$failed" || { echo "Failed hosts:$failed"; exit 1; }
+      - name: Run the candidate's own qualifier separately on the same Jammy image
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' }}
+        timeout-minutes: 18
+        run: |
+          set -euo pipefail
+          host=jammy-product
+          limit=900
+          mkdir -m 777 "$RUNNER_TEMP/ob688-evidence/$host"
+          docker run --pull never --name "ob688-$host-run" --rm --network none --shm-size=1g \
             --security-opt seccomp=unconfined \
-            -v "$GITHUB_WORKSPACE:/source:ro" -v "$RUNNER_TEMP/ob688-evidence:/evidence" \
-            -w /source ob688-desktop bash -c 'set -euo pipefail
+            -v "$GITHUB_WORKSPACE:/source:ro" -v "$RUNNER_TEMP/ob688-evidence:/evidence:ro" \
+            -v "$RUNNER_TEMP/ob688-evidence/$host:/results" \
+            -w /source ob688-ubuntu-22.04 bash -c 'set -euo pipefail
+              sha256sum --check --strict /evidence/appimage.sha256
               mkdir -p /tmp/ob688-native
-              cp -R /source/. /tmp/ob688-source
+              cp -R /source /tmp/ob688-source
               cd /tmp/ob688-source
               python3 -I -S scripts/safe_test.py --temp-parent /tmp/ob688-native \
-                --evidence-dir /evidence/native-safe-test --timeout 900 -- \
+                --evidence-dir /results/safe-test --timeout "$2" -- \
                 dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24" bash -c '\''
-                  openbox > /evidence/openbox.log 2>&1 &
-                  python3 -I -S scripts/qualify_linux_appimage.py /evidence/*.AppImage /evidence/native
-                '\''' 2>&1 | tee "$RUNNER_TEMP/ob688-evidence/native.log"
-      - name: Return container evidence to the runner
+                  openbox > /results/openbox.log 2>&1 &
+                  python3 -I -S scripts/qualify_linux_appimage.py /evidence/*.AppImage /results/native
+                '\'' qualifier "$1"' qualifier "$host" "$limit" \
+            2>&1 | tee "$RUNNER_TEMP/ob688-evidence/$host.log"
+      - name: Look at Setup of the same AppImage on Wayland and on Arch, without network
+        # Last and with a time of its own: it can neither hide nor shorten the hosts above.
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' }}
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ob688-evidence"
+          test "$(find . -maxdepth 1 -name '*.AppImage' | wc -l)" = 1 \
+            || { echo 'The build left no single AppImage to look at.'; exit 1; }
+          failed=''
+          # HOST SESSION SECONDS CLOSING...: each closing is one launch, see scripts/probe_linux_host_abi.py.
+          look() {
+            mkdir -m 777 "$1"
+            docker run --pull never --name "ob688-$1-run" --rm --network none --shm-size=1g \
+              -v "$GITHUB_WORKSPACE:/source:ro" -v "$PWD:/evidence:ro" -v "$PWD/$1:/results" \
+              -w /source "ob688-$1" bash -c 'set -euo pipefail
+                sha256sum --check --strict /evidence/appimage.sha256
+                mkdir -p /tmp/ob688-setup
+                cp -R /source /tmp/ob688-source
+                cd /tmp/ob688-source
+                python3 -I -S scripts/safe_test.py --temp-parent /tmp/ob688-setup \
+                  --evidence-dir /results/safe-test --timeout "$3" -- \
+                  dbus-run-session -- python3 -I -S scripts/probe_linux_host_abi.py \
+                  /evidence/*.AppImage /results/setup --name "$1" --session "$2" --closings "${@:4}"' look "$@" \
+              2>&1 | tee "$1.log" || failed="$failed $1"
+            cat "$1/setup/summary.md" >> "$GITHUB_STEP_SUMMARY" \
+              || echo "### $1: no summary, read $1.log" >> "$GITHUB_STEP_SUMMARY"
+          }
+          look ubuntu-26.04-wayland wayland 600 terminate
+          # Arch is large, and the images above are no longer needed.
+          docker image rm --force ob688-builder ob688-ubuntu-22.04 ob688-ubuntu-24.04 ob688-ubuntu-26.04 \
+            ob688-ubuntu-26.04-without-gles ob688-ubuntu-26.04-wayland || true
+          docker builder prune --all --force || true
+          df -h "$RUNNER_TEMP"
+          docker build --progress=plain --target arch-desktop \
+            -f "$GITHUB_WORKSPACE/packaging/appimage/matrix.Dockerfile" \
+            -t ob688-archlinux "$GITHUB_WORKSPACE" 2>&1 | tee docker-archlinux.log \
+            || echo '::error::No image of archlinux: read docker-archlinux.log'
+          docker image inspect ob688-archlinux > image-archlinux.json || true
+          # Three times each: closed as a person does, and by the signal after which Arch once reported a broken heap.
+          look archlinux x11 1500 window window window terminate terminate terminate
+          test -z "$failed" || { echo "Failed hosts:$failed"; exit 1; }
+      - name: Return container evidence to the runner, without raw JUnit and the AppImage
         if: always()
         run: |
-          if test -d "$RUNNER_TEMP/ob688-evidence"; then
-            sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/ob688-evidence"
-            chmod -R u+rwX "$RUNNER_TEMP/ob688-evidence"
+          set -euo pipefail
+          # A cancelled step leaves its container running, and that one could still write here.
+          docker ps --quiet --filter name=ob688- | xargs --no-run-if-empty docker kill || true
+          test -d "$RUNNER_TEMP/ob688-evidence" || exit 0
+          cd "$RUNNER_TEMP/ob688-evidence"
+          sudo chown -R "$(id -u):$(id -g)" .
+          chmod -R u+rwX .
+          # Raw JUnit is never uploaded (docs/development/14-build-and-ci.md). build.log shows the same tests.
+          find . -maxdepth 1 -name '*.xml' -delete
+          # The AppImage leaves its hash here. Only the next step can bring it into an upload.
+          mkdir -p "$RUNNER_TEMP/ob688-binary"
+          find . -name '*.AppImage' -exec sha256sum {} + > appimage-kept-apart.sha256
+          find . -name '*.AppImage' -exec mv --target-directory "$RUNNER_TEMP/ob688-binary" {} +
+      - name: Confirm that the archive holds the sources of exactly this AppImage
+        id: pair
+        # It fails closed: no other step makes the directory from which the AppImage is uploaded.
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/ob688-evidence/pair.log"
+          trap 'printf "### AppImage and its sources\n\n%s\n" "$(tail -n 1 "$log")" >> "$GITHUB_STEP_SUMMARY"' EXIT
+          python3 -I -B - "$RUNNER_TEMP" "$GITHUB_WORKSPACE" <<'PY' 2>&1 | tee "$log"
+          import json, os, runpy, subprocess, sys, tempfile
+          from pathlib import Path
+
+          temp, repo = map(Path, sys.argv[1:])
+          evidence, capture = temp / 'ob688-evidence', runpy.run_path(str(repo / 'scripts/capture_linux_sources.py'))
+          sha256 = capture['sha256']
+
+          def require(truth, reason):
+              if not truth:
+                  raise SystemExit(f'Not confirmed, so no artifact has the AppImage: {reason}')
+
+          binaries = list((temp / 'ob688-binary').glob('*'))
+          require(len(binaries) == 1, f'the build left {len(binaries)} of them')
+          binary, digest = binaries[0], sha256(binaries[0])
+          require((evidence / 'appimage.sha256').read_text().split() == [digest, f'/evidence/{binary.name}'],
+                  'its hash is not the one the hosts checked')
+          archive, checksum = evidence / 'native-sources-linux.tar.gz', evidence / 'native-sources-linux.tar.gz.sha256'
+          require(archive.is_file() and checksum.is_file(), 'the build has not finished the archive of its sources')
+          require(checksum.read_text().splitlines() == [f'{sha256(archive)}  {archive.name}'],
+                  f'{archive.name} is not the file of its .sha256')
+          with tempfile.TemporaryDirectory(dir=temp) as place:
+              place = Path(place)
+              subprocess.run(['tar', '--extract', '--gzip', '--file', archive, '--directory', place], check=True)
+              sources = place / 'linux-native-sources'
+              listed = dict(line.split('  ', 1)[::-1] for line in (sources / 'SHA256SUMS').read_text().splitlines())
+              held = {path.relative_to(sources).as_posix(): sha256(path) for path in sources.rglob('*') if path.is_file()}
+              del held['SHA256SUMS']
+              require(listed == held, 'the archive does not hold exactly what its SHA256SUMS lists')
+              # The manifest inside the AppImage names its source packages; the two beside it must be the same file.
+              inside = Path('usr/lib/ouroboros/_internal/linux-gtk/manifest.json')
+              for wanted in ([inside], []):  # all of it, should this runtime not take a pattern
+                  if not (place / 'squashfs-root' / inside).is_file():
+                      subprocess.run([binary, '--appimage-extract', *wanted], cwd=place, stdout=subprocess.DEVNULL)
+              manifests = {(folder / name).read_bytes() for folder, name in (
+                  (place / 'squashfs-root', inside), (sources, 'gtk-manifest.json'), (evidence, 'gtk-manifest.json'))}
+              require(len(manifests) == 1, 'the AppImage and the archive are of different builds')
+              packages = json.loads(manifests.pop())['source_packages']
+              require(packages and set(packages) == {path.name for path in (sources / 'debian').iterdir()},
+                      'the archive does not hold exactly the source packages of the AppImage')
+              for package, version in packages.items():
+                  capture['verify_source'](sources / 'debian' / package, package, version)
+          paired = Path(tempfile.mkdtemp(dir=temp))
+          for path in (binary, archive, checksum, evidence / 'gtk-manifest.json', evidence / 'repo_bundle_manifest.json'):
+              os.link(path, paired / path.name)
+          (paired / 'appimage.sha256').write_text(f'{digest}  {binary.name}\n')
+          paired.rename(temp / 'ob688-paired')  # all of it or nothing
+          print(f'Confirmed: {archive.name} holds all {len(packages)} source packages of {binary.name} ({digest})')
+          PY
+      - name: Preserve the AppImage together with its sources
+        id: binary
+        # Only from a run in which everything passed. Any other one keeps the hash, the sources and the diagnostics.
+        if: ${{ success() && steps.pair.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: issue688-appimage-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ob688-paired
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Leave one copy of the confirmed sources
+        if: ${{ always() && steps.pair.outcome == 'success' }}
+        env:
+          WITH_THE_APPIMAGE: ${{ steps.binary.outcome == 'success' }}
+        run: |
+          cd "$RUNNER_TEMP/ob688-evidence"
+          rm -rf linux-native-sources  # the unpacked copy of the archive
+          test "$WITH_THE_APPIMAGE" != true || rm native-sources-linux.tar.gz
+      - name: Collect the key evidence, at most 60 MiB
+        id: key
+        if: always()
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ob688-evidence"
+          archive="$RUNNER_TEMP/ob688-key-evidence.tar.gz"
+          members="$RUNNER_TEMP/ob688-key-members"
+          # Every picture and text of the run: frames, maps, bridge answers, verdicts, errors, logs, metadata.
+          # Debian sources are left to the full diagnostics or to the AppImage's artifact; the list names all files here.
+          find . -type f -printf '%s %P\n' | sort -rn > all-evidence-files.txt
+          find . \( -path ./linux-native-sources -o -path ./apt-release \) -prune -o -type f \( \
+            -name '*.png' -o -name '*.json' -o -name '*.jsonl' -o -name '*.txt' -o -name '*.log' -o -name '*.md' \
+            -o -name '*.tsv' -o -name '*.sha256' -o -name '*.patch' \) -print0 > "$members"
+          # Status 1 only says that a file grew meanwhile, as after a cancelled run.
+          tar --create --gzip --file "$archive" --null --files-from "$members" || test $? = 1
+          size=$(stat -c %s "$archive")
+          if test "$size" -gt 62914560; then
+            echo "The key evidence takes $size bytes, over 60 MiB, and is left to the full artifact. Largest files:"
+            xargs -0 stat -c '%s %n' < "$members" | sort -rn | head -20
+            exit 1
           fi
-      - name: Preserve every successful and failed attempt
+          echo "The key evidence takes $size bytes."
+          echo 'fits=true' >> "$GITHUB_OUTPUT"
+      - name: Preserve the key evidence apart
+        if: ${{ always() && steps.key.outputs.fits == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: issue688-key-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ob688-key-evidence.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Preserve the diagnostics of every successful and failed attempt
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: issue688-native-${{ github.sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ob688-evidence
+          # The exclusions repeat what has been taken out above, for a run in which that step did not finish.
+          path: |
+            ${{ runner.temp }}/ob688-evidence
+            !${{ runner.temp }}/ob688-evidence/**/*.AppImage
+            !${{ runner.temp }}/ob688-evidence/*.xml
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
