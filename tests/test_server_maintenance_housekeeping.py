@@ -1275,7 +1275,7 @@ def test_the_review_copies_pass_hands_its_prune_its_generation_token(root, open_
     stops = []
     monkeypatch.setattr(sm, "_startup_live_task_ids", lambda _root, include_pending=False: set())
     monkeypatch.setattr(review_checking_prune, "prune_review_checkouts",
-                        lambda _root, _live, *, views_since, stop: stops.append(stop) or {"rested": True})
+                        lambda _root, _live, *, stop, **_turn: stops.append(stop) or {"rested": True})
     generation = threading.Event()
     _finished_copy_pass(REVIEW_PASS, generation)
     [stop] = stops

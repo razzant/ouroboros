@@ -11,12 +11,14 @@ import errno
 import json
 import os
 import shutil
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
 from ouroboros import delegate_custody_current as current
+from ouroboros import maintenance_jobs
 from ouroboros import review_checking as rc
 from ouroboros import review_checking_prune as rp
 from ouroboros import review_continuation
@@ -423,6 +425,97 @@ def test_repeated_folder_reviews_leave_only_evidence(tmp_path, monkeypatch):
     checkouts = root / "state" / "review_checkouts"
     assert not (checkouts / "views").exists()
     assert sum(path.stat().st_size for path in checkouts.rglob("*") if path.is_file()) < 1024 * 1024
+
+def test_a_lap_goes_on_from_the_copy_the_last_pass_reached(tmp_path, monkeypatch):
+    """Every pass here has time for one copy. Only the one that judged the last ends the lap, and what a copy judged
+    passes ago needs stays then."""
+    root, source = _frozen(tmp_path)
+    kept = _seat(root, source, "op-kept")
+    other = directory_source(tmp_path / "subject", root)
+    (tmp_path / "subject" / "check.py").write_bytes(b"# another candidate\n")
+    done = [_seat(root, directory_source(tmp_path / "subject", root) if n else other, f"op-{n}") for n in range(3)]
+    views = {Path(json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))["source"]["view"]) for area in done}
+    _custody(monkeypatch, running=[kept], settled=done)
+    turn, reached = {"after": "", "lap": []}, []
+    for left in (3, 2, 1, 0):
+        report = rp.prune_review_checkouts(root, set(), views_since=time.time() + 1, enough=lambda: True, **turn)
+        turn = {"after": report["cursor"], "lap": json.loads(json.dumps(report["lap"]))}
+        reached.append(report["cursor"])
+        assert report["errors"] == [] and report.get("partial", False) is bool(left) is not ("views_done" in report)
+        assert Path(source["view"]).exists() and all(view.exists() for view in views) is bool(left)
+    assert reached == [*sorted(area.parent.name for area in (kept, *done))[:3], ""] and turn["lap"] == []
+    assert kept.is_dir() and not any(area.exists() for area in done)
+    assert report["holds"] == [{"class": "run_open", "count": 1, "example": kept.parent.name}], "of the whole lap"
+    assert rp.prune_review_checkouts(root, set(), **turn)["holds"] == report["holds"], "the next lap counts anew"
+
+
+def test_a_restart_does_not_begin_the_lap_again(tmp_path, monkeypatch):
+    root, source = _frozen(tmp_path)
+    areas = sorted((_seat(root, source, f"op-{n}") for n in range(4)), key=lambda area: area.parent.name)
+    _custody(monkeypatch, running=areas[:1], settled=areas[1:])
+    monkeypatch.setattr(sm, "DATA_DIR", root)
+    monkeypatch.setattr(sm, "_startup_live_task_ids", lambda _root, include_pending=False: set())
+    judged, copy_run_state = [], rp._copy_run_state
+    monkeypatch.setattr(rp, "_copy_run_state", lambda *args: judged.append(Path(args[2])) or copy_run_state(*args))
+
+    monkeypatch.setattr(sm, "CUSTODY_SWEEP_SEC", -1)  # a pass has time for one copy
+    sm._prune_review_checkouts()
+    monkeypatch.setattr(sm, "CUSTODY_SWEEP_SEC", 600)
+    stopping = threading.Event()
+    monkeypatch.setattr(rp, "_copy_present", lambda home: judged[-1:] == areas[1:2] and stopping.set() or home.is_dir())
+    sm._prune_review_checkouts(stop_event=stopping)
+    assert judged == areas[:2] and not areas[1].exists(), "the second pass went on, and a Restart ended it"
+    sm._prune_review_checkouts()
+    assert judged == areas and [area.is_dir() for area in areas] == [True, False, False, False]
+    row = maintenance_jobs.job(root, "review_checkout_prune")
+    assert row["cursor"] == "" and row["lap"] == [] and [(hold["class"], hold["count"]) for hold in row["holds"]] == [("run_open", 1)]
+
+
+@pytest.mark.parametrize("pointer", ["kept", "overwritten"])
+def test_git_takes_a_linked_copy_whole_in_its_own_process(tmp_path, monkeypatch, pointer):
+    """The server's threads share one interpreter: unlinked there, a copy of thousands of files took minutes."""
+    from ouroboros import subagent_worktrees
+
+    root, area, _ = _receipted_seat_with_cache_file(tmp_path, "op-1", gitlink=False)
+    marker = json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))
+    if pointer == "overwritten":  # by the reviewer: Git refuses such a copy, and its files go here
+        (area / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
+    left, remove = [], subagent_worktrees._force_rmtree
+    monkeypatch.setattr(subagent_worktrees, "_force_rmtree", lambda path: left.append(Path(path).exists()) or remove(path))
+    rc._remove_checking_area(area, marker["git"])
+    assert left == [pointer == "overwritten"] and not area.exists()
+    assert str(area) not in _git(tmp_path / "author", "worktree", "list", "--porcelain")
+
+
+def test_a_copy_replaced_by_a_link_never_takes_the_worktree_it_names(tmp_path):
+    root, area, _ = _receipted_seat_with_cache_file(tmp_path, "op-1", gitlink=False)
+    git, own = json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))["git"], tmp_path / "own"
+    _git(tmp_path / "author", "worktree", "add", "-q", "--detach", str(own))
+    area.rename(tmp_path / "aside")
+    try:
+        area.symlink_to(own, target_is_directory=True)
+    except OSError:
+        pytest.skip("no link can be made here")
+    with pytest.raises(rc.CheckingAreaUnavailable):
+        rc._remove_checking_area(area, git)
+    assert (own / "f.txt").is_file() and area.is_symlink()
+
+
+def test_a_stop_among_the_homes_without_a_copy_leaves_a_whole_lap(tmp_path, monkeypatch):
+    root, source = _frozen(tmp_path)
+    running, done = (_seat(root, source, f"op-{name}") for name in ("running", "done"))
+    empty = rc.seat_dir(root, TASK, "op-empty")
+    empty.mkdir()
+    _custody(monkeypatch, running=[running], settled=[done])
+    monkeypatch.setattr(sm, "DATA_DIR", root)
+    monkeypatch.setattr(sm, "_startup_live_task_ids", lambda _root, include_pending=False: set())
+    stopping, locked = threading.Event(), rp._seat_locked
+    monkeypatch.setattr(rp, "_seat_locked", lambda home, **kw: (stopping.set() if home == empty else None, locked(home, **kw))[1])
+    monkeypatch.setattr(sm, "_REVIEW_VIEWS_OWED", [True])
+    sm._prune_review_checkouts(stop_event=stopping)
+    row = maintenance_jobs.job(root, "review_checkout_prune")
+    assert (row["released"], row["held"], row.get("cursor")) == (1, 1, None) and sm._REVIEW_VIEWS_OWED == [True]
+
 
 def test_the_review_copy_prune_owes_views_until_done(monkeypatch, tmp_path):
     calls, answers = [], [{"skipped": "views_busy"}, {"views_done": True}, {}]
@@ -926,10 +1019,11 @@ def _held(report):
 
 
 def _half_removed(monkeypatch, area, gone=("f.txt", "note.txt")):
-    """A removal of AREA that stops after some of its files went (a file a process still holds)."""
+    """A removal of AREA that stops after some of its files went (a file a process still holds): Git's own, then ours."""
     from ouroboros import subagent_worktrees as sw
 
-    real = sw._force_rmtree
+    real, worktree = sw._force_rmtree, rc._worktree
+    monkeypatch.setattr(rc, "_worktree", lambda common, *args: False if args[-1] == str(area) else worktree(common, *args))
     monkeypatch.setattr(sw, "_force_rmtree", lambda path: [(area / name).unlink() for name in gone]
                         if Path(path) == area else real(path))
 

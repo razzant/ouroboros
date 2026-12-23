@@ -979,21 +979,28 @@ _PROCESS_STARTED = time.time()
 def _prune_review_checkouts(*, stop_event: Any = None) -> None:
     """Review checking copies live only as long as their review (owner 1A, 2026-10-12).
     Live ownership is asked again for every thread seat; when it cannot be read, nothing is
-    removed. The views pass stays owed to later passes until one completes."""
+    removed. The views pass stays owed to later passes until one completes. A pass judges copies for its own cadence
+    and the job row carries its place: a lap over hundreds of them outlives a server, and one that began again at the
+    first name with every restart never reached the last."""
     try:
         from functools import partial
 
+        from ouroboros import maintenance_jobs
         from ouroboros.review_checking_prune import prune_review_checkouts
 
         live = partial(_startup_live_task_ids, DATA_DIR, include_pending=True)
         live()
+        row, began = maintenance_jobs.job(DATA_DIR, "review_checkout_prune") or {}, time.monotonic()
+        place = {"cursor": str(row.get("cursor") or ""), "lap": row.get("lap") or []}
         report = prune_review_checkouts(
             DATA_DIR, live, views_since=_PROCESS_STARTED if _REVIEW_VIEWS_OWED[0] else None,
-            stop=lambda: _stop_requested(stop_event))
+            stop=lambda: _stop_requested(stop_event), enough=lambda: time.monotonic() - began > CUSTODY_SWEEP_SEC,
+            after=place["cursor"], lap=place["lap"])
         if report.get("views_done"):
             _REVIEW_VIEWS_OWED[0] = False
-        from ouroboros import maintenance_jobs
-
+        reached = {key: report.pop(key, value) for key, value in place.items()}
+        if reached != place:  # also of a pass a Restart ends
+            maintenance_jobs.record(DATA_DIR, "review_checkout_prune", **reached)
         released = int(report.get("released") or 0) + int(report.get("removed") or 0) + int(report.get("checkouts_removed") or 0)
         maintenance_jobs.record_pass(DATA_DIR, "review_checkout_prune", {**report, "released": released}, event="review_checkout_prune")
     except Exception as exc:
