@@ -491,8 +491,7 @@ def admit_owner_turn(
     try:
         with queue._queue_lock, _pool()._repo_writer_gate_lock:
             if report_ref:
-                # Unlike owner input, a program's note cannot use the owner's Restart deferral door.
-                if not owner_conversation_gate_open() or agent_restart_pending() or agent_restart_draining():
+                if wake_gate_refusal():  # unlike owner input, a program's note cannot use the owner's Restart deferral door
                     raise LateResultWaiting("conversation admission is temporarily closed")
                 try:
                     with acquisition_budget(0):
