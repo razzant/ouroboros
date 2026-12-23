@@ -1,0 +1,105 @@
+{
+  "id": "updates",
+  "name": ["Обновления", "Updates"],
+  "sub": [
+    "Проверка новых версий Ouroboros, выбор канала обновлений, описание изменений и откат.",
+    "Check for new Ouroboros versions, choose a channel, read changes, and roll back."
+  ],
+  "min": 3,
+  "what": [
+    "На странице `Updates` видно, вышла ли новая версия Ouroboros и что в ней изменилось. Обновление ставится нажатием кнопки, а прежнюю версию можно вернуть. Если вы или сам Ouroboros меняли код, эти правки сохраняются.",
+    "The `Updates` page shows whether a new Ouroboros version is out and what changed in it. You install an update with a button and can go back to an earlier version. If you or Ouroboros itself changed the code, those edits are kept."
+  ],
+  "need": [
+    [
+      "Доступ в интернет: новые версии проверяются на GitHub.",
+      "Internet access: new versions are checked on GitHub."
+    ]
+  ],
+  "when": [
+    [
+      "Нужно проверить выход новой версии или переключиться между каналами `Stable`, `QA` и `Development`.",
+      "You want to check for updates or switch between `Stable`, `QA`, and `Development`."
+    ],
+    [
+      "Перед установкой хочется прочитать сводку изменений от основной модели.",
+      "You want your Main model to summarize what changed before you update."
+    ],
+    [
+      "После обновления нужно вернуться к предыдущей рабочей версии.",
+      "You need to roll back an update to an earlier working version."
+    ]
+  ],
+  "steps": [
+    {
+      "t": ["Проверьте наличие обновлений", "Check for updates"],
+      "p": [
+        "Откройте `Dashboard` → `Updates` и выберите канал, по умолчанию `Stable`. Нажмите `Check for updates`, а если проверка уже была, `Check again`. Модель при этом не вызывается.",
+        "Open `Dashboard` → `Updates` and choose a channel, `Stable` by default. Click `Check for updates`, or `Check again` if a check has already run. This does not call a model."
+      ]
+    },
+    {
+      "t": ["Прочитайте изменения и установите", "Read what is new and install"],
+      "p": [
+        "В блоке `What’s new` описано, что изменилось. Если описания ещё нет, нажмите `Describe this update`. Затем нажмите `Update to …` и подтвердите кнопкой `Update now`: программа перезапустится сама.",
+        "The `What’s new` block says what changed. If there is no description yet, click `Describe this update`. Then click `Update to …` and confirm with `Update now`: Ouroboros restarts by itself."
+      ]
+    },
+    {
+      "t": ["Вернитесь к прежней версии", "Return to an earlier version"],
+      "p": [
+        "Раскройте `Recovery` и нажмите `Restore` рядом с нужным релизом или прошлой версией. Прочитайте предупреждения в окне: старая версия не всегда может работать с данными новой.",
+        "Expand `Recovery` and click `Restore` next to the release or version you want. Read the warnings in the window: an older version cannot always use data written by a newer one."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "`Check for updates` только проверяет обновления без вызова модели. `Check and describe` и `Describe this update` вызывают основную модель и могут расходовать квоту или лимит.",
+      "`Check for updates` checks for updates with zero model cost. `Check and describe` and `Describe this update` ask your Main model and can use quota or budget."
+    ],
+    [
+      "Локальные правки без конфликтов перед обновлением программа сама откладывает и применяет снова. Конфликты разбирает задача `Start reviewed resolution`.",
+      "Clean local edits are set aside automatically during an update and put back afterwards. Conflicting edits start `Start reviewed resolution` in chat."
+    ],
+    [
+      "В `Recovery` кнопка `Save recovery point` сохраняет локальную точку отката, а `Replace with the official version` сбрасывает код к официальной версии, сохраняя резервную копию текущего.",
+      "Under `Recovery`, `Save recovery point` saves the current version as your local fallback, while `Replace with the official version` resets to the official build while saving a backup."
+    ],
+    [
+      "Значок `App` показывает версию оболочки на компьютере, а заголовок `Updates` показывает версию кода Ouroboros.",
+      "The `App` badge shows the desktop app version, while the `Updates` headline shows the Ouroboros core code version."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["Кнопка перезапуска после обновления не срабатывает", "In-app restart refuses to run after an update"],
+      "a": [
+        "Обновление ждёт полного перезапуска, чтобы не потерять файлы. Закройте программу и откройте её снова, а на сервере перезапустите процесс (см. [[remote|«Сервер и терминал»]]).",
+        "An active update needs a clean restart so your files stay safe. Fully quit and reopen the app, or restart the process on a [[remote|remote server]]."
+      ]
+    },
+    {
+      "q": ["Проверка обновлений не может связаться с сервером", "Checking for updates fails to reach releases"],
+      "a": [
+        "Нет интернета или папка программы потеряла связь с репозиторием. Проверьте сеть и нажмите `Check again`.",
+        "Internet access is down or the install folder cannot verify its repository. Check your connection and click `Check again`."
+      ]
+    },
+    {
+      "q": [
+        "Обновление установилось, но осталась кнопка перезапуска или есть сбои",
+        "Restart stayed on screen or the new version has issues"
+      ],
+      "a": [
+        "Перезапуск не завершился сам или новая версия работает со сбоями. Нажмите `Restart now` сверху, а для отката откройте `Recovery` и нажмите `Restore`.",
+        "Restart did not finish automatically or the new version misbehaves. Click `Restart now` at the top, or open `Recovery` and click `Restore`."
+      ]
+    }
+  ],
+  "rel": ["evolution", "data", "access", "help"],
+  "keys": [
+    "апдейт, релиз-кандидат, даунгрейд, список изменений, свежая сборка, патч",
+    "upgrade, downgrade, changelog, revert, patch, hotfix, rollout"
+  ]
+}
