@@ -525,12 +525,15 @@ class PreflightTestProof(NamedTuple):
     def tier(self) -> str:
         if self.selection is not None:
             return self.selection.tier
-        from ouroboros.preflight_runner import DEFAULT_PYTEST_ARGS
+        from ouroboros.preflight_inventory import MODULE
+        from ouroboros.preflight_runner import DEFAULT_PYTEST_ARGS, SINGLE_PASS_ARGS
 
         specs = self.workload[0]
         complete = ([spec[0] for spec in specs] == ["parallel", "serial"]
                     and all(spec[1][0] == "tests/" for spec in specs))
-        legacy = len(specs) == 1 and tuple(specs[0][1]) == tuple(DEFAULT_PYTEST_ARGS)
+        # OUROBOROS_PREFLIGHT_SERIAL's one pass, or an explicitly empty argv.
+        legacy = len(specs) == 1 and tuple(specs[0][1]) in {
+            (*args, *plugin) for args in (DEFAULT_PYTEST_ARGS, SINGLE_PASS_ARGS) for plugin in ((), ("-p", MODULE))}
         return "full" if complete or legacy else "selected"
 
     def covers(self, candidate: PreflightTestProof | None) -> bool:
@@ -574,8 +577,8 @@ def preflight_proof_disclosure(ctx, proof: PreflightTestProof, *, previous: bool
 
 def log_preflight_test_proof(ctx, proof: PreflightTestProof, *, reused: bool, phase: str,
                              passes: list[tuple[str, float]] | None = None, receipt: dict | None = None,
-                             empty_lanes: list[str] | None = None) -> None:
-    """Disclose the runner's actual proof on the existing event log, never read it as authority.
+                             empty_lanes: list[str] | None = None, kept: dict | None = None) -> None:
+    """Disclose the runner's actual proof on the existing event log.
 
     ``passes`` are the executed passes' own `(label, seconds)`. A green run renders
     no pytest output at all, so this row is the only durable record of what the gate
@@ -583,8 +586,10 @@ def log_preflight_test_proof(ctx, proof: PreflightTestProof, *, reused: bool, ph
     ``receipt`` is the durable receipt's disclosure (``preflight_receipts``). The same
     row stays on the ctx as the source of the reviewer exhibit (``execution_exhibit``).
     ``empty_lanes`` are the lanes the proof's run observed collecting no test (a green
-    gate tolerates one, the exhibit must not call it green). A reused process proof
-    passes neither and keeps both from the row of THIS exact proof, so a proof taken
+    gate tolerates one, the exhibit must not call it green). ``kept`` are the red tests
+    that run accepted as none of its change's (``preflight_whose.excused``): whoever
+    accepts the proof reads them here. A reused process proof
+    passes none and keeps all three from the row of THIS exact proof, so a proof taken
     from a receipt keeps that receipt as its provenance; any other row lends nothing.
     """
     from ouroboros.preflight_receipts import canonical_data_root
@@ -592,7 +597,7 @@ def log_preflight_test_proof(ctx, proof: PreflightTestProof, *, reused: bool, ph
 
     if reused and receipt is None and empty_lanes is None:
         prior = preflight_proof_disclosure(ctx, proof, previous=True)
-        receipt, empty_lanes = prior.get("receipt"), prior.get("empty_lanes")
+        receipt, empty_lanes, kept = prior.get("receipt"), prior.get("empty_lanes"), prior.get("not_this_change")
     event = {
         **_proof_disclosure_identity(proof, getattr(ctx, "_preflight_test_evidence", None)), "ts": utc_now_iso(),
         "action": "reused" if reused else "created", "phase": phase,
@@ -601,6 +606,7 @@ def log_preflight_test_proof(ctx, proof: PreflightTestProof, *, reused: bool, ph
         **scope_record(proof, getattr(ctx, "_preflight_test_inventory", None)),
         **({"receipt": receipt} if receipt is not None else {}),
         **({"empty_lanes": list(empty_lanes)} if isinstance(empty_lanes, list) else {}),
+        **({"not_this_change": kept} if kept else {}),
     }
     ctx._preflight_test_disclosure = event
     root = canonical_data_root(ctx)
@@ -648,7 +654,8 @@ def preflight_test_workload(
                                              and key not in OUTPUT_LOCATION_KEYS},
                                             sort_keys=True).encode()).hexdigest()
     python = agent_python or os.environ.get("OUROBOROS_AGENT_PYTHON") or sys.executable or "python3"
-    specs = passes if passes is not None else (selection_passes(selection) if selection else pr._preflight_pass_specs(pytest_args))
+    specs = passes if passes is not None else (
+        selection_passes(selection) if pytest_args is None else pr._preflight_pass_specs(pytest_args))
     packages = preflight_packages.installed_identity(python, data_root, repo, lock) if packages is None else packages
     return (
         tuple((p.label, tuple(preflight_probe.WORKER_PROBE_MODULE if probe_module and arg == probe_module else
