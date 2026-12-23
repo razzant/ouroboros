@@ -7,14 +7,15 @@ Safety off included): the call that opens a connector's tool that delivers words
 and a letter issued in one step come too early for each other. A letter always names where it landed.
 
 A work is not told twice what it holds: the last words it was told for that very place, compared as they stand now
-(removed words are news too), while its transcript, another call of the same step, or the frame of the place's own
-turn still shows them. Words folded out of view come again; what was told survives a Pause and a restart with the
-transcript (``owner_wait.continuation_state``).
+(removed words are news too), while they are the last ones its transcript still shows for that place, or another call
+of the same step or the frame of the place's own turn has them. Words folded out of view come again; what was told
+survives a Pause and a restart with the transcript (``owner_wait.continuation_state``).
 """
 
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 from typing import Any, Mapping
 
@@ -23,6 +24,7 @@ from ouroboros import places
 from ouroboros.tool_effects import EFFECT_MESSAGE, EFFECT_READ, connector_of, delivers_words
 
 LETTER, NOTES = "[DESTINATION]", "[PLACE NOTES]"
+STAND = "the words for this place stand above, unchanged"
 
 
 def with_destination_facts(ctx: Any, name: str, args: Mapping[str, Any], result: Any, *, ext_tool: Any = None) -> Any:
@@ -85,7 +87,7 @@ def _opened(ctx: Any, root: Any) -> list[str]:
                          if place not in shown and _human(guard.authored_notes(records, place))):
             line = (f"Chats of {connector} with words of their own, shown by the first call that names one "
                     "(by a letter only after it has gone): " + ", ".join(own))
-            lines.append("" if _holds(ctx, f"chats of {connector}", line) else f"{NOTES} {line}")
+            lines.append("" if _holds(ctx, f"chats of {connector}", f"Chats of {connector} ", line) else f"{NOTES} {line}")
     return lines
 
 
@@ -102,12 +104,11 @@ def _told(ctx: Any, records: Any, place: Any, letter: bool = False) -> str:
     framed = own and _as_framed(ctx, records, place)
     if not (letter or _human(entries) or own and not framed or place.place_id in (getattr(ctx, "_place_words_told", None) or {})):
         return ""  # a call that sends nothing speaks only of my human's words, or of their removal
-    if not _holds(ctx, place.place_id, line.partition("] ")[2], framed=framed):
+    if not _holds(ctx, place.place_id, f"{label}: ", line.partition("] ")[2], framed=framed):
         return line
     if own or not letter:
         return ""
-    return line if line == guard.destination_line(label, [], LETTER) else (
-        f"{LETTER} {label}: the words for this place stand above, unchanged")
+    return line if line == guard.destination_line(label, [], LETTER) else f"{LETTER} {label}: {STAND}"
 
 
 def _human(entries: list[Mapping[str, Any]]) -> bool:
@@ -133,9 +134,9 @@ def _as_framed(ctx: Any, records: Any, place: Any) -> bool:
         [{"text": note.text, "author": note.author} for note in place.notes], records.circle_context(place.place_id))
 
 
-def _holds(ctx: Any, key: str, words: str, *, framed: bool = False) -> bool:
-    """Whether these are the last words this work was told for ``key`` and it still sees them; else they are told now.
-    ``framed``: nothing was told yet, and the turn's own frame says the same."""
+def _holds(ctx: Any, key: str, subject: str, words: str, *, framed: bool = False) -> bool:
+    """Whether these are the last words this work was told for ``key`` and the last it still sees about ``subject``
+    (their beginning); else they are told now. ``framed``: nothing was told yet, and the turn's own frame says the same."""
     told = getattr(ctx, "_place_words_told", None)
     if told is None:
         told = ctx._place_words_told = {}
@@ -146,18 +147,25 @@ def _holds(ctx: Any, key: str, words: str, *, framed: bool = False) -> bool:
     running, said = getattr(ctx, "_place_words_step", None) or (None, set())
     if step is None or running is not step:
         said = set()
-    if told.get(key) == words and (key in said or any(_shows(row, words) for row in rows if row.get("role") == "tool")):
+    if told.get(key) == words and (key in said or _last_shown(rows, subject) == words):
         return True
     told[key] = words
     ctx._place_words_step = (step, said | {key})
     return False
 
 
-def _shows(row: Mapping[str, Any], words: str) -> bool:
-    """Whether a tool result still carries these words as the host's own line."""
-    content = row.get("content")
-    texts = [part.get("text") if isinstance(part, Mapping) else part for part in (content if isinstance(content, list) else [content])]
-    return any(f"\n{tag} {words}\n" in f"\n{text}\n" for text in texts if isinstance(text, str) for tag in (LETTER, NOTES))
+def _last_shown(rows: list, subject: str) -> str:
+    """The host's latest line about ``subject`` that a tool result still carries; a repeat's short receipt is none. A
+    fold may take the newest of them and leave an older one, with a leave that was withdrawn since."""
+    line = re.compile(rf"^(?:{re.escape(LETTER)}|{re.escape(NOTES)}) ({re.escape(subject)}.*)$", re.M)
+    for row in reversed(rows):
+        if row.get("role") == "tool":
+            content = row.get("content")
+            text = "\n".join(str(part.get("text") or "") if isinstance(part, Mapping) else str(part or "")
+                             for part in (content if isinstance(content, list) else [content]))
+            if said := [words for words in line.findall(text) if not words.endswith(STAND)]:
+                return said[-1]
+    return ""
 
 
 __all__ = ["LETTER", "NOTES", "with_destination_facts"]

@@ -64,6 +64,17 @@ def test_words_folded_out_of_view_come_again_whatever_the_transcripts_length(wor
     assert work.step(("message", "C1")) == f'[DESTINATION] Quiet: {NOTED}"Write briefly"'
 
 
+def test_a_fold_that_took_the_newest_words_and_left_an_older_leave_has_them_said_again(work):
+    """The rule, the rule with an exception for Nina, the rule alone; a fold drops the last of the three reads. The
+    first still shows the very words that stand now, but the last thing in view is the exception."""
+    for texts in (("Write briefly",), ("Write briefly", "Nina may read drafts"), ("Write briefly",)):
+        work.notes("quiet", *texts)
+        assert work.step(("read", "C1")) != ""
+    del work.ctx.messages[-1]
+    assert work.step(("message", "C1")) == f'[DESTINATION] Quiet: {NOTED}"Write briefly"'
+    assert work.step(("message", "C1")) == f"[DESTINATION] Quiet: {STAND}"
+
+
 def test_what_was_told_survives_a_pause_so_words_taken_back_meanwhile_are_news(work, tmp_path, monkeypatch):
     """Anton withdraws a leave while the work is paused: the restored transcript still shows it as the latest word."""
     import json
