@@ -586,6 +586,11 @@ def test_only_the_accepted_exact_reply_gives_its_turn_a_physical_address(tmp_pat
 
     assert carried("plain-turn", reply_wait="entered") == {**address, "host_address": "reply", "reply_wait": "entered"}
     assert carried("plain-turn") == carried("web-turn", reply_wait="entered") == {}
+    # A continued work running now keeps that message in its metadata alone (``continuation_admission._successor_task``).
+    from supervisor import queue
+
+    monkeypatch.setattr(queue, "RUNNING", {"continued": {"task": {"id": "continued", "metadata": {"origin_message_ref": asked}}}})
+    assert carried("continued", reply_wait="recovered") == {**address, "host_address": "reply", "reply_wait": "recovered"}
     # A row accepted before the bridge sent its bot proves one only by its bot-qualified id, in exact agreement.
     before = {"kind": "telegram", "conversation_id": "42", "sender_label": "Telegram (Owner)"}
     for client_message_id, proven in (("tg:123:42:52", address), ("tg:42:53", {}), ("tg:123:43:54", {})):

@@ -1078,10 +1078,10 @@ def _origin_ref(root, task_id: str):
     else:
         with queue._queue_lock:
             running = queue.RUNNING.get(task_id)
-        ref = ((running or {}).get("task") or {}).get("origin_message_ref")
+        task = (running or {}).get("task") or {}
         if running is None:
             task = load_effective_task_result(root, task_id, materialize_artifacts=False) or {}
-            ref = task.get("origin_message_ref") or (task.get("metadata") or {}).get("origin_message_ref")
+        ref = task.get("origin_message_ref") or (task.get("metadata") or {}).get("origin_message_ref")
     return ref if isinstance(ref, dict) else None
 
 
