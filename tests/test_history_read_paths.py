@@ -457,50 +457,6 @@ def test_a_run_of_timed_rows_behind_the_untimed_rooms_is_not_walked(tmp_path):
     assert 0 < work[256] <= work[32] + 50, work
 
 
-def test_update_focus_retains_the_direct_page_and_refuses_one_past_its_bound(tmp_path, monkeypatch):
-    """The ordinary ``update_focus`` fixture (``test_cross_focus_awareness``: a running root under the real admission):
-    the retained source is the very bytes ``chat_history`` answers the same caller directly, both by the bounded read;
-    a page whose answer passes the focus bound, counted on that answer, is refused and nothing is retained."""
-    import types
-
-    from ouroboros.task_results import STATUS_RUNNING, write_task_result
-    from ouroboros.tools import project_journal as pj
-    from ouroboros.tools.control_runtime import _chat_history
-    from tests._store_shared import read_result
-
-    served, real = [], cc.reading_tail
-    monkeypatch.setattr(cc, "reading_tail", lambda *args, **kwargs: served.append(1) or real(*args, **kwargs))
-
-    def running_root(name):
-        data = tmp_path / name
-        monkeypatch.setattr("ouroboros.config.DATA_DIR", data)
-        write_task_result(data, "root", STATUS_RUNNING, project_id="alpha")
-        return data, types.SimpleNamespace(task_id="root", drive_root=data, project_id="alpha", is_direct_chat=False,
-                                           event_queue=None,
-                                           task_metadata={"root_task_id": "root", "budget_drive_root": str(data)})
-
-    normal, ctx = running_root("normal")
-    _reading_store(normal, "timed")
-    direct = _chat_history(ctx)
-    assert type(direct) is str and direct.startswith("Showing 100 of ")
-    assert pj._update_focus(ctx, "Reading the newest conversation", {"reader": "chat_history"}).startswith("OK: focus[root]")
-    from tests._source_store_helpers import read_retained_source_bytes
-
-    handle = read_result(normal, "root")["focus"]["source_handle"]
-    assert read_retained_source_bytes(normal, "root", handle) == direct.encode("utf-8")
-
-    large, ctx = running_root("large")
-    _dialogue.seed(large, live={"chat": [{"ts": _stamp(index), "chat_id": 1, "direction": "out",
-                                           "text": f"long answer {index} " + "x" * 3000} for index in range(100)]})
-    _dialogue.import_all(large)
-    direct = _chat_history(ctx)
-    size = len(direct.encode("utf-8"))
-    assert size > pj._FOCUS_SOURCE_MAX_BYTES
-    refused = pj._update_focus(ctx, "Reading a page too large to retain", {"reader": "chat_history"})
-    assert "FOCUS_SOURCE_UNRESOLVED" in refused and f"answered {size} bytes" in refused
-    assert "focus" not in read_result(large, "root") and len(served) == 4
-
-
 def test_project_source_checksum_keeps_legacy_utf8_and_distinguishes_posix_name_bytes():
     import hashlib
 
@@ -522,19 +478,12 @@ def test_project_source_checksum_keeps_legacy_utf8_and_distinguishes_posix_name_
     assert not entry_matches_source_ref(byte, [literal_ref])
 
 
-def test_update_focus_refuses_a_failed_history_read_and_keeps_the_pages_quoting_it(tmp_path, monkeypatch):
-    """The same failure is an error at dispatch and no evidence for focus. A page quoting an error marker is a page;
-    a workpad starting with the old diagnostic prose is its own bytes."""
+def test_a_failed_history_read_is_a_typed_error_and_a_page_may_quote_one(tmp_path, monkeypatch):
     import sqlite3
 
-    from ouroboros.project_facts import project_workpad_path
-    from ouroboros.task_results import STATUS_RUNNING, write_task_result
-    from ouroboros.tools import project_journal as pj
     from ouroboros.tools.registry import ToolContext, ToolRegistry
-    from tests._store_shared import read_result
 
     monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
-    write_task_result(tmp_path, "root", STATUS_RUNNING, project_id="alpha")
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root", project_id="alpha",
                       task_metadata={"root_task_id": "root", "budget_drive_root": str(tmp_path)})
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
@@ -546,21 +495,14 @@ def test_update_focus_refuses_a_failed_history_read_and_keeps_the_pages_quoting_
         for index, text in enumerate((quoted, byte_text), 1)
     ]})
     _dialogue.import_all(tmp_path)
-    retained, retain = [], pj._retain_focus_source
-    monkeypatch.setattr(pj, "_retain_focus_source", lambda *args: retained.append(args[3]) or retain(*args))
     good = registry.execute_result("chat_history", {})
     assert good.status == "ok" and quoted in good.text
     label = "[JSON literal] "
     [encoded] = [line[len(label):] for line in good.text.split("\n") if line.startswith(label)]
     assert json.loads(encoded).endswith(byte_text)
-    assert pj._update_focus(ctx, "Reading a page that quotes the words",
-                            {"reader": "chat_history"}).startswith("OK: focus[")
-    kept = read_result(tmp_path, "root")["focus"]
-    assert retained == [good.text] and good.text.startswith("Showing 2 of 2 messages")
-    reads = []
+    assert good.text.startswith("Showing 2 of 2 messages")
 
     def broken(*_args, **_kwargs):
-        reads.append(1)
         raise sqlite3.OperationalError("disk I/O error")
 
     monkeypatch.setattr(Memory, "read_chat_generations", broken)
@@ -568,19 +510,3 @@ def test_update_focus_refuses_a_failed_history_read_and_keeps_the_pages_quoting_
     assert (failed.status, failed.code) == ("error", "TOOL_ERROR")
     assert failed.meta["operation_outcome"] == "completed_no_effect"
     assert "disk I/O error" in failed.text
-    refused = pj._update_focus(ctx, "Reading what failed", {"reader": "chat_history"})
-    assert refused == "⚠️ FOCUS_SOURCE_UNRESOLVED (update_focus): chat_history refused: " + failed.text.splitlines()[0]
-    assert read_result(tmp_path, "root")["focus"] == kept and len(retained) == 1 and len(reads) == 2
-    page = project_workpad_path("alpha")
-    page.parent.mkdir(parents=True, exist_ok=True)
-    # Workpad focus keeps the page's own line endings, independent of the host writing the fixture.
-    previous = kept["source_handle"]
-    pages = ["(error reading history: quoted by my human)" + ending for ending in ("\n", "\r\n")]
-    for prose in pages:
-        page.write_bytes(prose.encode("utf-8"))
-        assert pj._update_focus(ctx, "A page that starts with the words",
-                                {"reader": "workpad_read"}).startswith("OK: focus[")
-        current = read_result(tmp_path, "root")["focus"]["source_handle"]
-        assert current != previous
-        previous = current
-    assert retained[1:] == pages

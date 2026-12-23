@@ -484,10 +484,8 @@ def test_a_turn_in_another_process_is_known_there_and_refused_as_elsewhere_not_e
 
 def test_update_focus_belongs_to_a_moved_author_only(root):
     from ouroboros.tools.project_journal import _update_focus
-    from ouroboros.utils import append_jsonl
 
     seen = {}
-    source = {"reader": "journal_read", "project_id": PROJECT}
 
     def ctx(author, task, events):
         return SimpleNamespace(task_id=task["id"], drive_root=root, is_direct_chat=True,
@@ -497,10 +495,9 @@ def test_update_focus_belongs_to_a_moved_author_only(root):
 
     def scenario(author, task):
         events = []
-        seen["unmoved"] = _update_focus(ctx(author, task, events), "Drafting the reply", source)
+        seen["unmoved"] = _update_focus(ctx(author, task, events), "Drafting the reply")
         _move(root, task["id"], PROJECT)
-        append_jsonl(root / "projects" / PROJECT / "journal.jsonl", {"kind": "note", "text": "reply facts"})
-        seen["moved"] = _update_focus(ctx(author, task, events), "Drafting the reply", source)
+        seen["moved"] = _update_focus(ctx(author, task, events), "Drafting the reply")
         seen["events"] = [event["type"] for event in events]
         census, works, _complete = _state(root)
         seen["work_focus"] = (_work(works, task["id"]).get("focus") or {}).get("text")
