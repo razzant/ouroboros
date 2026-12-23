@@ -720,10 +720,11 @@ def _copy_child_artifacts_to_parent(
     *, promotion: Dict[str, Any] | None = None, capture_targets=None,
 ) -> List[Dict[str, Any]]:
     """Copy back at child-store relpaths. Editable files keep their prior version; returned and historical capture
-    addresses are not replaced. A failure keeps the row and a pending reference to the child's file."""
+    addresses are not replaced. A failure keeps the row and its fact (``history_retention.record_failed_copy``)."""
     from ouroboros import artifacts as files
     from ouroboros.confined_files import lexical_relative, physical_path
     from ouroboros.delegate_folder_results import free_beside, returned_file_home
+    from ouroboros.history_retention import record_failed_copy
     from ouroboros.outcome_receipt_store import is_verification_receipts_path
     from ouroboros.payload_release_state import copyback_collision_path, read_release_state, released_publication_row
     from ouroboros.task_custody import _collision
@@ -799,19 +800,18 @@ def _copy_child_artifacts_to_parent(
                     rebased.append(saved)
                     continue
                 raise OSError("historical_capture_address_conflict")
+            if dest == src and item.get("sha256") and not os.path.lexists(dest):  # carried once, and gone from here since
+                own = task_artifacts_dir(child_drive.resolve(), task_id, create=False) / rel  # through no link
+                if own.is_file() and own.resolve() == own:
+                    src, expected = own, item  # the child's copy, if it holds these very bytes
             if expected is None and dest != src and dest.is_file() and not dest.is_symlink():
                 files._archive_previous_artifact_version(pathlib.Path(parent_drive_root), task_id, dest, src)
             measured = files.copy_artifact_file(src, dest, expected=expected, exclusive=dest != canonical_candidate)
         except OSError as exc:
             item.update(copy_status="failed", copy_error=f"{type(exc).__name__}: {exc}")
             if promotion is not None:
-                pending = {"path": str(source), "kind": "task_artifact", "reason": item["copy_error"]}
-                if expected is not None and isinstance(exc, files.ArtifactIdentityError):
-                    pending.update(failure_kind="immutable_identity_mismatch", source_path=str(source),
-                                   destination_path=str(dest), canonical_path=str(canonical_candidate),
-                                   sha256=item.get("sha256"), size=item.get("size"),
-                                   failed_path=str(exc.source_path), failed_stamp=list(exc.source_stamp))
-                promotion["pending_refs"].append(pending)
+                record_failed_copy(promotion, item, exc, source=source, dest=dest, canonical=canonical_candidate,
+                                   mismatch=expected is not None and isinstance(exc, files.ArtifactIdentityError))
             rebased.append(item)
             continue
         item.pop("copy_status", None)
