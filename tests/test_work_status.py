@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -451,6 +452,14 @@ def test_model_wait_is_the_owners_turn_only_when_it_requires_him():
     assert calm["activity"] == "waiting" and calm["turn"] == [] and calm["release"] == "self"
     other_attempt = ws.classify_member(row("t", model_waits={"w1": {**waits["w1"], "task_attempt": 2}}))
     assert other_attempt["activity"] == "working"
+    unreachable = ws.classify_member(row("t"), {"running": True, "connection_wait": "connection_wait"})
+    assert (unreachable["activity"], unreachable["live"], unreachable["turn"], unreachable["release"]) == (
+        "waiting", False, [], "self")
+    assert unreachable["reasons"][0]["text"] == calm["reasons"][0]["text"] == "Waiting for the model to become available"
+    working = ws.classify_member(row("t"), {"running": True})
+    assert ws.controls_for(unreachable, row("t")) == ws.controls_for(working, row("t")), "Wrap up and Hurry wake it"
+    asks = ws.classify_member(row("t"), {"running": True, "connection_wait": "consent_wait"})
+    assert asks["activity"] == "working", "its card asks for the owner's word: nothing becomes available by itself"
 
 
 def test_project_hold_queue_finalizing_and_unknown():
@@ -1434,6 +1443,10 @@ def test_the_live_silence_fact_reaches_the_work_line_from_the_running_row(tmp_pa
     meta["last_progress_at"] = 1794193900.0
     silence_attention.recovered(queue, "quiet", meta, 1794193900.0)
     assert all(code != "no_progress" for code, _since in reasons())
+    # The live wait for an unreachable model rides the same row and way.
+    meta["active_operation_leases"] = {"in_slot_wait:model:": {"kind": "connection_wait", "until_ts": time.time() + 60,
+                                                               "task_attempt": 1}}
+    assert reasons() == [("model_wait", None)]
 
 
 # #2801: the word beside Finalizing… is a settled lifecycle's. A split-drive root's census row stays its canonical

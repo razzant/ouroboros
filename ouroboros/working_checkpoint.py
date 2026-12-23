@@ -972,7 +972,7 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
     opaque = (state.get("working") or {}).get("opaque_values") or []
     question = (" It was waiting for the owner's answer to its question; that question stays open and an "
                 "answer that arrives is delivered to this task as a message — never assume one you have not "
-                "received." if handoff.get("source_kind") == SOURCE_OWNER_WAIT else "")
+                "received." if handoff.get("source_kind") == SOURCE_OWNER_WAIT and boundary != "review_wait" else "")
     messages.append({"role": "user", "content": (
         f"[SYSTEM NOTICE]\nThis task continued from its working checkpoint ({boundary}, saved "
         f"{handoff.get('saved_at') or 'earlier'}) because {_CAUSES.get(str(handoff.get('cause') or ''), 'it was interrupted')}"

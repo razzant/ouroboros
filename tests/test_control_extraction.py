@@ -46,8 +46,6 @@ _MOVED_OWNERS = {
     "_emit_control_event": control_events,
     "_promotion_pool_disabled_from_snapshot": control_events,
     "_routing_status_root": control_events,
-    "_wait_for_promotion_admission": control_events,
-    "_wait_for_routing_annotation": control_events,
     "_attach_client_surface": control_routing,
     "_attach_origin_from_metadata": control_routing,
     "_finish_swarm_handoff": control_routing,

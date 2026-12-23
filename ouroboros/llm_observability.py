@@ -333,6 +333,7 @@ class SendRefusals:
         self._returned: Dict[str, bool] = {}
         self._refused: Dict[str, Dict[str, Any]] = {}
         self._non_delivery: Dict[str, str] = {}
+        self._released: set[str] = set()
         self._unended: set[str] = set()
         self._api_key_body = None
         self._seen: set = set()
@@ -389,6 +390,12 @@ class SendRefusals:
         except Exception:
             logging.getLogger(__name__).warning("Could not read a refused send's counts", exc_info=True)
 
+    def has_unreleased_attempt(self, error: Any, observed: set) -> bool:
+        """A released final repair says nothing about the call's other physical sends."""
+        with self._lock:
+            return not self._released.issuperset(observed) or not self._released.issuperset(
+                getattr(error, "ledger_attempt_ids", ()) or ())
+
     def all_not_delivered(self, error: Any, observed: set, prior: Any) -> bool:
         """Require an operation-matched release for every ledger ID in this call, not just its last capture."""
         last = getattr(getattr(error, "physical_attempt_capture", None), "attempt_id", None)
@@ -407,6 +414,8 @@ class SendRefusals:
         abandoned = getattr(error, "receiver_abandoned", False)
         with self._lock:
             delivered = self._delivered.pop(attempt_id, None)
+            if capture.state == "released" and not abandoned:
+                self._released.add(attempt_id)
             # Proven unsent, or cut for a turn the owner awaits with no answer: the notice goes with the next send.
             if (delivered and (capture.state == "released" or isinstance(error, YieldedToOwnerTurn))
                     and not self._closed and attempt_id not in self._abandoned):
@@ -843,6 +852,10 @@ def record_main_response(
             wire["provider_code"] = typed.strip().lower()
         if type(code) is int:
             wire["provider_body_status_code"] = code  # the body's code, never the HTTP envelope's status
+        from ouroboros.provider_connections import connection_account_matches
+
+        if bound and connection_account_matches(revision := getattr(physical, "connection_revision", ""), model, bool(use_local)):
+            wire["refused_revision"] = revision  # a repaired key is another binding for this round's refusal hold
     _remember_llm_call(
         accumulated_usage,
         call_ids={

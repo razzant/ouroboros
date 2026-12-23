@@ -1728,7 +1728,7 @@ conversation/thread, actor ID and text. Keep those facts stable on retry;
 returns HTTP 409 `presence_event_identity_conflict` with `disposition: rejected`,
 not another room's answer. Admitted attempts with an unknown outcome, lost local
 stack or cancellation return `disposition: retained`, `turn_ref` for the original,
-optional `work_ref` for a real admitted child, and `delivery_reporting_version`.
+optional `work_ref` for a real child, queued or admitted, and `delivery_reporting_version`.
 Persist the full receipt and source event, release the input FIFO, and observe
 both references independently through `/presence/work`; never resubmit the event
 as new work. A work view is `pending` (202) while its attempt can still change.
@@ -1847,17 +1847,19 @@ deduplicate by `output_ref`, never by text, since an identical correction is new
   - Promoted children and retained refusals keep their own references and carry no anchor.
   - A turn answered within the request (`status: "completed"`) carries the same anchor.
 
-**Saved work of a moved turn.** When the owner has moved a text turn to a Project, the owner's Pause,
-spent money or a technical stop saves it instead of ending it: the server's queue keeps its work under
-the same task id until the owner resumes it or a restart returns it. Once that custody is durable the
-request answers at every version: 1 and 2 take the `continuing` envelope; a request without
+**Saved work of a turn.** An update or a Restart that cuts a text turn returns it: the server's queue keeps
+its work under the same task id and the next process continues it from its last saved step. A request still
+waiting then answers 503 `presence_turn_interrupted` at every version. When the owner has moved the turn to a
+Project, their Pause, spent money or a technical stop saves it too, until they resume it, and once that custody
+is durable the request answers: 1 and 2 take the `continuing` envelope; a request without
 `continuation_version` answers HTTP 409 `{ok: false, code: "presence_turn_parked", disposition:
 "retained", custody: "queued", turn_ref}` instead of waiting. A resend of the same event gets the same
 answer, never a rerun. While the server's queue is unrestored or unreadable, a resend of a turn it
 may keep answers 409 `presence_turn_custody_unknown` (`custody: "unknown"`, `retained`): neither
 lost nor running; resend later. Its poll answers 202 `pending` while the queue keeps or may keep the
-work and the terminal once it ends; the resumed author reacquires the conversation and receives the
-facts since it was saved before it speaks again. Live calls and turns not moved keep the behaviour above.
+work and the terminal once it ends; the returned author reacquires the conversation and receives the
+facts since it was saved before it speaks again. A new event that meets a server already stopping for a
+restart answers 503 `presence_turn_not_started`, `retry`. Live calls keep the behaviour above.
 
 Before speaking again, the same author reacquires the conversation and active slot and receives
 observed conversation and delivery facts since its yield. Reentry retains the exact observed text,
