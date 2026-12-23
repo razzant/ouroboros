@@ -637,9 +637,9 @@ def place_name(source: Dict[str, Any]) -> str:
 def _senders_room(root: Any, teller: str, logical: str) -> Optional[Dict[str, Any]]:
     """Where an ended work of my human's is answered now: its room (chat, project) and, when its root's turn answered a
     Telegram chat, that address without its anchor. ``no_turn``: none opens there, since a letter had opened that work
-    too, or since it was a place's, which Main hears of under its ``place``'s name. ``{}`` while its end or a hold over it
-    is not settled. None when it was stopped or failed, was neither (``_my_humans``), or its room is closed, deleted or
-    hidden."""
+    too, or since it was a place's, which Main hears of under its ``place``'s name (``direct``: a chat with one person).
+    ``{}`` while its end or a hold over it is not settled. None when it was stopped or failed, was neither
+    (``_my_humans``), or its room is closed, deleted or hidden."""
     from ouroboros.chat_references import reply_transport_from_metadata
     from ouroboros.dialogue_provenance import presence_task_binding
     from ouroboros.dialogue_store import OWNER_ROOMS
@@ -696,7 +696,7 @@ def _refusal_line(ctx: Any, room: Dict[str, Any], token: str, debt: Dict[str, An
     from supervisor.events_project_routing import _notify_host_initiated_refusal, _owner_message_receipt
 
     root, target, evt, reason = ctx.DRIVE_ROOT, debt["target"], debt.get("event"), debt.get("reason")
-    if line := debt.get("line"):  # a skill's message, to that turn's one person by name, else to a chat: no speaker of it
+    if line := debt.get("line"):  # a skill's message; a group's is led by the chat, its opener would seem to speak
         whose = (room["place"] if line["own"] and room.get("direct") else line["whom"]) + line["said"]
         return _refusal_row(ctx, {"chat_id": room["chat"]}, target, whose, "", line["reason"], owed=True,
                             transport=room["address"] or ctx.bridge.chat_transport(room["chat"]),
