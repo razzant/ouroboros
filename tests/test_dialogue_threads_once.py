@@ -362,6 +362,7 @@ _CONVERSATION_READERS = {
     "ouroboros/tools/chronicle_telling.py::write_telling": ("the tool call's own argument: an over selector's conversation "
                                                             "flag, handed to _expand as a page's is; never a row's conversation"),
     "ouroboros/memory_reading.py::_arrivals": "the task document's presence event: its thread snapshot's message ids only",
+    "supervisor/steering.py::place_name": "a turn's or start's own event, the chat's title/name only, for Main's row",
 }
 # Every function that decodes a stored dialogue body itself (``Row`` readers go through ``project_source``).
 _BODY_DECODERS = {
