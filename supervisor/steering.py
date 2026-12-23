@@ -606,11 +606,16 @@ def _my_humans(work: Dict[str, Any]) -> bool:
 
 def place_name(source: Dict[str, Any]) -> str:
     """The conversation of a place's work (its metadata), or of a start it sent (its event), as my human reads it: the
-    place and whom it answers; a name once."""
+    place and the person of a direct chat; elsewhere several may speak and be answered, so the chat's own name and who
+    opened that turn. A name once."""
     presence = source.get("presence") or {}
     event = presence.get("event") or {}
-    actor, place = event.get("actor") or {}, (presence.get("place") or {}).get("label") or event.get("provider") or "A place"
-    who = actor.get("display_name") or actor.get("platform_actor_id")
+    actor, chat = event.get("actor") or {}, event.get("conversation") or {}
+    place = (presence.get("place") or {}).get("label") or event.get("provider") or "A place"
+    who = (actor.get("display_name") or actor.get("username")
+           or " ".join(filter(None, (actor.get("first_name"), actor.get("last_name")))) or actor.get("platform_actor_id"))
+    if "direct_message" not in (event.get("facts") or ()):
+        who = ", ".join(filter(None, (chat.get("title") or chat.get("name"), who and f"opened by {who}")))
     return place if not who or f" · {place}".endswith(f" · {who}") else f"{place} · {who}"
 
 
