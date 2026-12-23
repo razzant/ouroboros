@@ -488,11 +488,14 @@ def after_mail(limit: Any, plan: Any, mode: str, preferred: str, controls: dict)
 
 def request_fit_current(plan: Any, model: str, use_local: bool, effort: Optional[str] = None, *,
                         previous_effort: str = "") -> bool:
-    """Can a prepared fit still price the next send's API and effort?"""
+    """Can a prepared fit still price the next send's model, lane, API and effort?"""
     from ouroboros.context_fit import effort_lengthens_request
 
     provider = str(getattr(plan, "provider", "") or "")
     surface = getattr(plan, "route_api_surface", "")
+    # A model and its lane name one provider for fit and dispatch alike (``provider_models.parse_model_route``).
+    if (getattr(plan, "model", "") or model) != model or provider and (provider == "local") != bool(use_local):
+        return False
     if provider == "openai" and not use_local:
         from ouroboros.llm_attempt import ConnectionUnavailable
         from ouroboros.provider_models import OPENAI_API_SURFACES

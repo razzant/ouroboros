@@ -123,6 +123,24 @@ def test_wrap_up_receipt_row_goes_while_other_card_rows_follow_the_toggle(tmp_pa
         assert sent == [receipt["text"]]
 
 
+def test_a_key_without_money_reaches_the_bot_with_progress_off(tmp_path, monkeypatch):
+    """This chat has no waiting card: Main's System line is the one word it gets of a refusal that holds a work (owner 22.12.2026)."""
+    from ouroboros import llm_substitution
+
+    owed = []
+    monkeypatch.setattr("supervisor.terminal_delivery.enqueue_terminal_delivery_outcome", lambda root, payload, event_queue=None: owed.append(payload))
+    monkeypatch.setattr("supervisor.schedule_notes.owner_chat_id", lambda root: 1)
+    plugin, api = _setup(tmp_path, monkeypatch, TELEGRAM_MIRROR_PROGRESS="off")
+    handle = plugin._make_outbound(api)
+    failure = {"status_code": 402, "failure_code": "quota_exhausted", "provider_code": "api_key_billing", "connection_revision": "",
+               "provider_display": {"_last_llm_provider_message": "Top up at https://openrouter.ai/settings/credits"}}
+    for lineage in ({}, {"delegation_role": "subagent", "parent_task_id": "root-1", "root_task_id": "root-1"}):
+        assert llm_substitution.announce_api_connection_refusal(tmp_path, model="google/gemini-4-hydrogen", task_id="held",
+                                                                task={"id": "held", **lineage}, failure=failure, waits=True)
+        asyncio.run(handle({**{key: value for key, value in owed[-1].items() if key != "progress_meta"}, **owed[-1]["progress_meta"]}))
+    assert len(_Rec.sent) == 2 and all("https://openrouter.ai/settings/credits" in text for _chat, text, *_rest in _Rec.sent)
+
+
 def test_real_reply_is_sent(tmp_path, monkeypatch):
     plugin, api = _setup(tmp_path, monkeypatch)
     handle = plugin._make_outbound(api)

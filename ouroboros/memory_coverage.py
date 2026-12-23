@@ -207,9 +207,11 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
       stored under the work's id before the work is delivered it); or the opening that work was delivered
       (``opening``: row digests);
     - ``gist``: a row of a finished work whose gist the writer was carried whole, at or before that gist: one that
-      stands in a view only as its task's line, or a reply of mine the gist is established for. Never a row read;
+      stands in a view only as its task's line, or a reply of mine the gist is established for. Never a row read, nor
+      one another attempt of that work wrote (a Retry): that gist does not tell it;
     - ``unread``: the rest, a human row of such a work among them."""
     from ouroboros.dialogue_provenance import row_class
+    from ouroboros.project_completion_facts import recorded_attempt
     from ouroboros.task_store import task_facts
 
     entries, own, first = list(entries), str(author.get("task_id") or ""), set(opening)
@@ -220,7 +222,9 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
         address, row, pos = entry
         tasks = [str(row.get(key) or "") for key in ("task_id", "root_task_id", "parent_task_id") if row.get(key)]
         cls = row_class(row, pos=pos, **(lineage or {}))
-        told = next((gists[task] for task in tasks if task in gists and pos <= int(gists[task]["pos"])), None)
+        attempt = recorded_attempt(row)  # of the row's own task; what either side does not record separates nothing
+        told = next((gists[task] for task in tasks if task in gists and pos <= int(gists[task]["pos"]) and (
+            attempt is None or task != row.get("task_id") or gists[task].get("finish_attempt", attempt) == attempt)), None)
         if busy.intersection(tasks) or not any(row.get(key) for key in ("task_id", "root_task_id")) and busy.intersection(
                 (selected or {}).get(address.get("row_sha256"), ())):
             name = RUNNING

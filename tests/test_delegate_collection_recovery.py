@@ -102,7 +102,7 @@ def test_actual_terminal_boundary_retries_money_without_an_extra_runtime(tmp_pat
     assert (owed.terminal_state, owed.settled) == (state, False)
     tools, messages = SimpleNamespace(_ctx=ctx, available_tools=lambda: ["delegate_start", "delegate_wait"]), []
     assert _maybe_inject_finalization_nudges(tools, tmp_path, entry.task_id, {"reasoning_notes": [], "tool_calls": []},
-                                             "done", messages, lambda *_: None) is False, "no extra round"
+                                             "done", messages) is False, "no extra round"
     assert messages == [] and not getattr(ctx, "_completion_hold_cause", "")
     ctx._nanny_route_dispatched = True
     note = _forced_delegation_note(ctx, {"tool_calls": []})

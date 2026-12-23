@@ -100,14 +100,12 @@ SUBROOT_ALIASES = {
     # aliased path, so the two spellings collapse onto one entity.
     "uninstalled.json": "state/skills/*/uninstalled.json",
     # _stage_extension_import_tree (extension_import_staging.py) builds the content-addressed
-    # `state_dir / "__extension_imports" / identity` tree (`skill/`, `complete.json`, `owners/<pid>`)
+    # `state_dir / "__extension_imports" / identity` tree (`skill/`, `complete.json`)
     # and extension_cache_lock spells `state_dir / f".extension-{purpose}.lock"`; every caller
     # passes `state_dir = skill_state_dir(drive_root, skill.name)` (extension_loader.py, the
-    # catalog cache in extension_process_runner.py, the sweep's own skill_state_dir binding).
+    # catalog cache in extension_process_runner.py).
     "__extension_imports/*": "state/skills/*/__extension_imports/*",
     "__extension_imports/*/complete.json": "state/skills/*/__extension_imports/*/complete.json",
-    "__extension_imports/*/owners": "state/skills/*/__extension_imports/*/owners",
-    "__extension_imports/*/owners/*": "state/skills/*/__extension_imports/*/owners/*",
     "__extension_imports/*/skill": "state/skills/*/__extension_imports/*/skill",
     "__extension_imports/*/skill/*": "state/skills/*/__extension_imports/*/skill/*",
     ".extension-*.lock": "state/skills/*/.extension-*.lock",
