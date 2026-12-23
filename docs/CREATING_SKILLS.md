@@ -40,7 +40,7 @@ admit the exact resulting files as Modified, not grant access. An observation
 alone admits nothing (see "Repair task path scheme and edit tools"). For an owner-requested edit in an ordinary
 task, `skill_owner_action(action="attest")` can carry the owner's Skip for the
 exact revision (`expected_content_hash`, `owner_source`); preflight still runs.
-For blockers and other acceptance bases see the [Skill Review Checklist](CHECKLISTS.md#severity-rules-1).
+For blockers and other acceptance bases see the [Skill Review Checklist](CHECKLISTS.md#severity-rules).
 
 There are three skill types:
 
@@ -1515,8 +1515,12 @@ Use the connector's ordinary content-hash-bound skill token for:
   is their words by provenance (said where others can hear) at a turn's opening, mid-turn and when a focus hands it
   on, whole and citable after a Continue; a forward of it is not, though its sender stays their confirmed account
   (history, the Safety occasion). Whom words address and whether they ask for work is the mind's reading: an order
-  exists only where the mind cites their exact words (`owner_words` of `start_task`, `schedule_followup`,
-  `manage_schedules` update) and the host verifies the bytes inside a message of theirs that reached that run.
+  exists only where the mind cites it (`owner_words` of `start_task`, `schedule_followup`, `manage_schedules` update)
+  and the host verifies the bytes inside a message of theirs that reached that run, or opens that message by its address.
+  An address opens no message changed or deleted since: a change names its message (the same `message_id`; without one,
+  `previous_source_event_id` names the event that holds the words), a deletion says `event_kind: "message_deleted"` (an
+  empty text alone is a change of state). An app's post for their account carries `provider_facts.posted_via_app`:
+  by its address Safety is shown it as an app's and no order can cite it; the turn it reached still hears it as theirs.
   An `actor` the connector marks `origin: "machine"` (a program it authenticated, such as a named A2A peer) is never
   my human's, even from an account they confirmed, at the turn and on every later read: the fact can only lower
   authority. The room and focus show the recorded program as such, and people counts and owner-account suggestions

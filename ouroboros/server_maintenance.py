@@ -48,6 +48,7 @@ _PAUSE_NOTICE_SWEEP_LOCK = threading.Lock()
 _USAGE_SWEEP_LOCK = threading.Lock()
 _SYNTHESIS_SWEEP_LOCK = threading.Lock()
 _WAL_CHECKPOINT_LOOK_LOCK = threading.Lock()  # the checkpoint lane's look (``store_checkpoint``)
+_STAY_AWAKE_LOCK = threading.Lock()
 _OWNER_PAUSE_SWEEP_LOCK = threading.Lock()
 _CONTINUATION_SWEEP_LOCK = threading.Lock()
 _ARCHIVE_RECOVERY_SWEEP_LOCK = threading.Lock()  # one pass across generations (``queue_snapshot.settle_archive_recovery``)
@@ -238,6 +239,9 @@ def _run_terminal_duty(drive_root: pathlib.Path, step: str, latch: Any,
         elif step == "wal_checkpoint_look":  # the lane's own look reads the WAL logs' backlog (store_checkpoint)
             from ouroboros.maintenance import child
             child.request(lane="checkpoint")
+        elif step == "stay_awake":
+            from supervisor import unfinished_work
+            unfinished_work.look(drive_root, lambda: _serving_generation(stop_event))
         elif step == "copy-retirement":  # in order; last, the engine's own pass as a row for the mind's fact
             for retire in (lambda: _prune_worktrees(stop_event), lambda: _prune_delegated_snapshots(stop_event),
                            _prune_engine_runtimes, lambda: _release_finished_scratch(stop_event), _record_engine_pass):
@@ -979,16 +983,17 @@ _PROCESS_STARTED = time.time()
 def _prune_review_checkouts(*, stop_event: Any = None) -> None:
     """Review checking copies live only as long as their review (owner 1A, 2026-10-12).
     Live ownership is asked again for every thread seat; when it cannot be read, nothing is
-    removed. The views pass stays owed to later passes until one completes."""
+    removed. The views pass stays owed to later passes until one completes. A pass judges copies for half its cadence:
+    its last copy and the lap's end take the rest."""
     try:
         from functools import partial
 
-        from ouroboros.review_checking_prune import prune_review_checkouts
+        from ouroboros.review_checking_prune import prune_in_turns
 
         live = partial(_startup_live_task_ids, DATA_DIR, include_pending=True)
         live()
-        report = prune_review_checkouts(
-            DATA_DIR, live, views_since=_PROCESS_STARTED if _REVIEW_VIEWS_OWED[0] else None,
+        report = prune_in_turns(
+            DATA_DIR, live, CUSTODY_SWEEP_SEC / 2, views_since=_PROCESS_STARTED if _REVIEW_VIEWS_OWED[0] else None,
             stop=lambda: _stop_requested(stop_event))
         if report.get("views_done"):
             _REVIEW_VIEWS_OWED[0] = False
@@ -1224,6 +1229,7 @@ HOST_DUTIES: Tuple[HostDuty, ...] = (
     HostDuty("abandoned_usage_reconciliation", _USAGE_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("post_task_synthesis_recovery", _SYNTHESIS_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("wal_checkpoint_look", _WAL_CHECKPOINT_LOOK_LOCK, _run_terminal_duty),
+    HostDuty("stay_awake", _STAY_AWAKE_LOCK, _run_terminal_duty),
     HostDuty("held_continuation_recheck", _CONTINUATION_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("archive_recovery", _ARCHIVE_RECOVERY_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("owner_pause_settlement", _OWNER_PAUSE_SWEEP_LOCK, _run_terminal_duty),
@@ -1237,7 +1243,7 @@ HOST_DUTIES: Tuple[HostDuty, ...] = (
     HostDuty("schedule-watch", schedule_watch.LATCH, schedule_watch.run_duty),
     *(HostDuty(name, latch, _run_terminal_duty) for name, latch in _COPY_RETIREMENT_LOCKS.items()),
 )
-TWENTY_SECOND_DUTIES = HOST_DUTIES[:7]  # the one cadence stamped by _LAST_CANCEL_INTENT_SWEEP
+TWENTY_SECOND_DUTIES = HOST_DUTIES[:8]  # the one cadence stamped by _LAST_CANCEL_INTENT_SWEEP
 
 
 def host_duty(name: str) -> HostDuty:
@@ -1321,12 +1327,14 @@ def _run_drive_custody_pass(stop_event: Any = None) -> None:
     layouts = (("headless", prune_headless_task_drives, HEADLESS_TASKS_DIR), ("direct", prune_task_drives, TASK_DRIVES_DIR))
     for key, prune, base in layouts:
         if stop():
-            return
+            break  # what a layout before it did is recorded all the same, and this one's rest stands as it was
         reports[key] = prune(root, live=task_settlement_liveness, guard=lambda: task_settlement_interlock(stop=stop),
                              stop=stop, budget=DRIVE_SETTLEMENTS_PER_PASS, after=cursors.get(key, ""), rested=rested,
                              rest=rests.setdefault(key, {}))
         cursors[key] = str(reports[key].get("cursor") or "")
         looked[base.name] = list(reports[key].get("arrivals") or ())
+    if not reports:
+        return
     moved_map = "map" in loaded and json.dumps(loaded["map"], sort_keys=True) != loaded["before"]
     moved_row = json.dumps([cursors, rests], sort_keys=True) != before or "retained" in row
     if moved_map or moved_row or any(looked.values()):
@@ -1356,8 +1364,7 @@ def _run_drive_custody_pass(stop_event: Any = None) -> None:
                 if skipped.get("reason") not in ("younger_than_retention", "custody_unchanged"):
                     holds.note(skipped.get("reason"), task_id)
         maintenance_jobs.record_pass(root, "drive_settlement", {**maintenance_jobs.pass_report(released, holds, errors),
-                                                                "headless": _young_counted(reports["headless"]),
-                                                                "direct": _young_counted(reports["direct"]),
+                                                                **{key: _young_counted(report) for key, report in reports.items()},
                                                                 "mailboxes": mailboxes}, event="headless_task_drive_prune")
 
 

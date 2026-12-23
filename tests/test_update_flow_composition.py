@@ -593,11 +593,14 @@ def test_managed_flow_runs_the_hermetic_suite_once_per_head(tmp_path, monkeypatc
     )
     assert outcome is None
     assert len(lanes) == 2 and len({worktree for worktree, _ in lanes}) == 1
-    assert any("mandatory hermetic suite" in note for note in progress)
+    assert any("mandatory tests" in note for note in progress)
     evidence = update_merge.read_update_tx().get("tests_evidence") or {}
     assert evidence.get("tree")
     proof = ctx._preflight_test_proof
     assert proof.tree == evidence["tree"]
+    # Chosen by what this installation has apart from the official version, not by what the update brought it.
+    assert proof.tier == "selected" and (proof.selection.base, proof.selection.official) == (tx["target_sha"], True)
+    assert {"conflict.txt", "resolver_note.txt"} <= set(proof.selection.changed) and "official.txt" not in proof.selection.changed
     assert git_mod._managed_candidate_needs_proof(ctx) is False
 
     # Commit the exact candidate; the new HEAD requires a fresh test pair.
@@ -620,7 +623,7 @@ def test_managed_flow_runs_the_hermetic_suite_once_per_head(tmp_path, monkeypatc
     # Synthesis F2: the authority the gate consulted is the PROCESS-HELD ctx
     # record pinned by the recording site — not the durable (forensic) tx copy.
     assert committed_tree == ctx._preflight_test_proof.tree == proof.tree
-    assert ctx._preflight_test_proof.head != proof.head
+    assert ctx._preflight_test_proof.head != proof.head and ctx._preflight_test_proof.selection == proof.selection
 
 
 def test_managed_phase_writes_merge_onto_fresh_tx_not_stale_snapshot(

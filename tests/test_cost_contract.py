@@ -826,6 +826,7 @@ COMPANION_COUNTERS = {
     "pause_notice_replay": ("writes",),
     "post_task_synthesis_recovery": ("writes",),
     "subscription-census": ("open",),  # the engine's descriptor, read once a census file exists
+    "stay_awake": ("replace",),  # the stand's computer notes each request it is asked for
     "wal_checkpoint_look": ("child_spawn",),  # the checkpoint lane's child, once a log holds SQLite's own threshold
     "display-projections": ("replace",),  # state.json and its last-good copy, written for the marked budget
     "schedule-watch": ("replace",),  # the schedule table, written once with what one read observed

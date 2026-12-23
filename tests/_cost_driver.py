@@ -381,12 +381,12 @@ class _NoProcess:
         pass
 
 
-def _stub_duty_effects(result: Dict[str, Any]) -> Dict[str, Any]:
+def _stub_duty_effects(result: Dict[str, Any], root: pathlib.Path) -> Dict[str, Any]:
     """What the duty passes must not reach: the daemon (every gateway read refuses typed, as an
-    install without one answers), the maintenance child's process (its spawn is recorded), the body's
+    install without one answers), the computer's own sleep, the maintenance child's process (its spawn is recorded), the body's
     own driver clock and the lifespan's reconcile pickup (parked; a pass drives them and advances the
     clock itself) and a process behind the event bus."""
-    from ouroboros import claudexor_daemon, delegate_collection, extension_reconcile_queue, maintenance
+    from ouroboros import claudexor_daemon, delegate_collection, extension_reconcile_queue, maintenance, stay_awake
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from supervisor import workers
     from supervisor.event_observation import ObservedEventQueue
@@ -411,6 +411,17 @@ def _stub_duty_effects(result: Dict[str, Any]) -> Dict[str, Any]:
         result.setdefault("child_lanes", []).append(args[args.index("--lane") + 1] if "--lane" in args else None)
         return _NoProcess()
 
+    def ask_the_computer() -> Callable[[], None]:
+        # The request not to fall asleep, without a computer to ask: noted in one replaced file, with no clock of its own.
+        from supervisor import queue
+
+        queue.RUNNING.pop("cur-acts", None)  # the companion's work, which asked
+        noted = root / "state" / "asked-to-stay-awake"
+        noted.with_suffix(".new").write_text("asked", encoding="utf-8")
+        os.replace(noted.with_suffix(".new"), noted)
+        return lambda: None
+
+    stay_awake.supported, stay_awake._ask, stay_awake._expiring = lambda: True, ask_the_computer, lambda release: release
     maintenance.spawn_maintenance_job = spawn_maintenance_job
     maintenance.finish_maintenance_job = lambda *_args, **_kwargs: None
     park, clock = _Park(delegate_collection.BodyRuntime.tick), _Clock()
@@ -1073,6 +1084,13 @@ def _companions(srv: Any, root: pathlib.Path, facts: Dict[str, Any], ctx: Any = 
                            "usage": {"prompt_tokens": 1, "cost": 0.01}}, ctx)
         return "one llm_usage event handled: the compatibility budget projection is marked"
 
+    def work_begins() -> str:
+        """A work that acts, until the stand's computer is asked (``ask_the_computer``): no later duty runs beside it."""
+        from supervisor import queue
+
+        queue.RUNNING["cur-acts"] = {"task": {"id": "cur-acts", "root_task_id": "cur-acts"}, "attempt": 1}
+        return "a work began to act"
+
     from tests._live_set import companions as live_set_companions
 
     return {"delegated-body": body, "abandoned_usage_reconciliation": late_body, "custody-maintenance": owed_projection,
@@ -1080,6 +1098,7 @@ def _companions(srv: Any, root: pathlib.Path, facts: Dict[str, Any], ctx: Any = 
             "registration-retirement": owned_registration,
             "reconcile-maintenance": owed_mark, "maintenance-child": child_job, "question_delivery_replay": question,
             "terminal_delivery_replay": delivery, "cancel_intent_sweep": cancel, "subscription-census": census_file,
+            "stay_awake": work_begins,
             "wal_checkpoint_look": wal_backlog, **live_set_companions(root)}
 
 
@@ -1256,7 +1275,7 @@ def run(spec: Dict[str, Any]) -> Dict[str, Any]:
         _mark(result, "imported")
         READER.install(root, spec.get("facts", {}))
         _stub_external_effects(srv, result, meter)
-        stubs = _stub_duty_effects(result)
+        stubs = _stub_duty_effects(result, root)
         # The install root is resolved once per process, in whichever boundary's thread asks first:
         # a race the history size tips, not history work. Resolve it before any boundary starts.
         from ouroboros import install_identity

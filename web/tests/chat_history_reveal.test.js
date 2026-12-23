@@ -631,7 +631,12 @@ test('a card out of the feed stands again for every landing in it, asked of the 
         await lands(() => reveal.exact(line), helper);
         await lands(async () => (await reveal.task('w', () => true)).target, wake);
         await lands(() => reveal.prepareReturn({ anchor: { cardChain: [{ taskId: 'w' }] } }, () => true), true);
-        await lands(() => reveal.prepareReturn({ anchor: { cardChain: [], fallbacks: [{ node: { dataset: { taskId: 'w' } } }] } }, () => true), true);  // by its work: a page read again draws a new node
+        const below = (className) => ({ anchor: { cardChain: [], fallbacks: [{ node: env.el('div', { className, dataset: { taskId: 'w' } }) }] } });
+        await lands(() => reveal.prepareReturn(below('chat-live-card'), () => true), true);  // by its work: a page read again draws a new node
+        // A message of that work he had below his line (its letter to another Ouroboros) stands by itself and brings no card.
+        wake.remove();
+        await reveal.prepareReturn(below('chat-bubble peer-letter-card'), () => true);
+        assert.deepEqual([asked, wake.isConnected], [[], false]);
     } finally { env.restore(); }
 });
 

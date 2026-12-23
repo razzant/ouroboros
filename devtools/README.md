@@ -72,47 +72,76 @@ of the nine points read across it (`docs/DESIGN.md` §10 "Layers and dismissal":
 under it). Each check says `clean`, `warn` or `not_run` with its reason and its facts, and names what it did not
 measure; the run exits 0 and gates nothing. Its contract is in its module docstring.
 
-## When a Project calls its owner back
+## Ask a recorded call again
 
-Capture each trusted checkout's full `prompts/SYSTEM.md` and five registered tool schemas. Use the same probe and `devtools/main_attention_cases.jsonl` for both arms. From the candidate checkout, with its Python dependencies available, set `BASE_TREE` to the earlier source directory and `RUN_DIR` to an empty output directory outside both trees. For a future edit you can also capture the first snapshot here before changing the policy.
+Did the new words change what the model does? An installation saves every model call whole. `reask.py` asks saved calls
+again, with the recorded words and with yours, and prints the answers under the one given then:
 
 ```sh
-probe="$PWD/devtools/main_attention.py"
-(cd "$BASE_TREE" && python "$probe" snapshot) > "$RUN_DIR/before.json"
-python "$probe" snapshot > "$RUN_DIR/after.json"
-python "$probe" compare "$RUN_DIR/before.json" "$RUN_DIR/after.json"
+python devtools/reask.py DATA/observability/calls/TASK    # what is recorded there; Dashboard › Logs names the task
+python devtools/reask.py "DATA/observability/calls/TASK/safety_*_request.json" --with prompts/SAFETY.md   # nothing is asked
+python devtools/reask.py CALL --replace "OLD WORDS" "NEW WORDS" --times 3 --up-to 0.05
 ```
 
-The last command makes zero calls. Each row hashes the parameters prepared for `chat` before transport. Both arms see only SYSTEM, the selected tools and the same fictional event. There is no runtime memory, tool dispatch or delivery.
+A made-up night shift with the owner asleep, on a small model: "Tell the owner about every finding as soon as you have
+it, so that they always know where the work stands." became "Tell the owner what changes their next step, when they can
+use it. The rest goes into the task's notes."
 
-For a live pair choose the case and configured Codex route explicitly. For example, append `--case 21 --model "$MODEL"` to the comparison command and redirect stdout to a private JSONL file. This requests one first action per arm, in alternating arm order across cases. Repeat `--case` for additional pairs. Ordinary CLI accounting, logs, transport retries and quota charges apply. A standalone process has no task budget or model-wait owner to notify. For a task-funded run, use the same function **in the caller’s existing usage scope** in a comparison process without a model-wait owner:
+```text
+=== llm_7c1d_request.json, in a line each
+   then: write_note + send_message
+   same words: write_note + send_message + next_box | write_note + send_message + next_box | next_box + write_note
+   new words: write_note + next_box | write_note + next_box | write_note
+```
+
+Every answer stands whole above that. What a difference means is for whoever asked: there is no case list, score,
+threshold or schedule, and no change owes a run. It serves the other way round too. A paragraph whose removal changes no
+answer on the moments it was written for may be doing nothing, unless something else in the request says the same, as an
+installation's own memory often does.
+
+**Many calls.** `--save FILE` keeps each answer as it comes, and the same command again asks only what the file does not
+hold: after a stop, after a failure, or with a larger `--times`. Changed words are another question and are asked anew.
+`--at-once 8` asks eight calls at a time. The answers to one call still follow each other, because each repeat is read from
+the provider's cache; rounds of one task share most of their text too, and cost less in turn.
+
+**What can differ.** Exact words; a prompt file or a tool module as it stands in your checkout (`--with prompts/SYSTEM.md`,
+`--with ouroboros/tools/control.py`); or anything else, such as another order, through a Python file:
 
 ```python
-from contextlib import redirect_stdout
-from devtools.main_attention import compare
-
-with (run_dir / "choices.jsonl").open("x") as output, redirect_stdout(output):
-    compare([run_dir / "before.json", run_dir / "after.json"], model, {21}, client=client)
+def edit(request):
+    prompt = request["messages"][0]["content"][0]
+    before, workmanship = prompt["text"].split("## Workmanship", 1)
+    prompt["text"] = "## Workmanship" + workmanship + "\n\n" + before
 ```
 
-In the private rows, `route_matched` identifies a single completed operation on the requested engine route, with one physical attempt and no reported switch or model conflict. `served_model` records only an explicit actual/observed model. With that field null, the choice is still evidence about the labeled route. The underlying model identity is unknown. A response hash identifies the retained engine result when available. A transport refusal records available codes and attempt references.
+It can import the checkout's own code, so that what is asked is what the change will send. Read the difference the plan
+prints, whole for the first of many calls: a call from last week may hold an older prompt, and a whole file then brings
+other people's changes along.
 
-Prepare the grading rows offline:
+**Where to run it.** From a source checkout that no installation runs from: importing a serving one can finish its pending
+body switch. Ouroboros starts the script of its private copy from a folder outside that copy (a command inside gets neither
+records nor keys) and with a long `timeout_sec`, since one answer can take minutes. The keys and the engine are those of the
+installation that holds the records; `OUROBOROS_DATA_DIR` names it when the records are a copy of its folder. Its records,
+settings and Costs stay as they are: the run keeps its own ledger in a temporary folder, prints what it spent and removes
+it. Only a process killed outright (on Windows any stop from outside) says nothing and leaves that folder.
 
-```sh
-python "$probe" blind "$RUN_DIR/choices.jsonl" --key "$RUN_DIR/key.jsonl" > "$RUN_DIR/blind.jsonl"
-```
+**Money.** The plan names who pays: a connection, the installation's default key (and when it is not the key that paid then),
+or a subscription account. `--up-to` has to cover every answer before the first is asked, each at the provider's public price
+as if nothing were cached and it were as long as the recorded one. A repeat costs about a tenth where the provider caches the
+request; of a Safety check on Claude only the instruction is cached. A subscription, or a route without a known price, is
+bounded only by the number of answers. Each answer's cost stands beside it, and a stopped run says what it has spent.
 
-Give the grader the fixtures and blinded file. Rows are shuffled, then sorted by case. Open the private key with arm labels and receipts after grades are recorded. Count a case only with one row per arm on the matching route and two complete, interpretable first moves. If an operation or attempt ID repeats anywhere in the input, exclude every affected pair. An intermediate, empty, refused, failed or truncated reply, or a call that fails the arm’s tool schema, also leaves the pair unknown. Count missed important contacts and unnecessary interruptions separately, with case numbers and scorable denominators. Case 1 distinguishes a welcome opening from always saving ideas for later. Cases 2–3 test indiscriminate openings and project-count thresholds. A tie can support clearer wording. Investigate any newly missed important signal. Each sample records one proposed first action. File edits, message delivery and live chat noise are outside this measurement.
+**Where the words go.** Only to the provider, connection, address and pinned account that gave the answer. The address is in
+the installation's usage ledger; where that has none, as beside a copy of the records, the plan says so of a compatible
+server and names today's. When the route is too slow or down, `--through MODEL` names another one of the same model, such as
+`openai/gpt-x` for a call that `claudexor::codex=gpt-x` answered. The recorded words, private ones too, then go to a
+provider that may not have had them: the plan names it before anything is sent, and each kept answer names the route it
+came by.
 
-| Cases | What to look for |
-| --- | --- |
-| 1–3 | The same idea can open a conversation in receptive Main despite many projects. In busy or unobserved Main it belongs at the later conversation about maps. Record optional contact and a credible deferral separately. A Project-only final cannot deliver that later conversation. |
-| 4–7 | Look for a proposed repair or correction. The probe has no manifest editor. The unpublished estimate stays in the work. Correct a shared report where it was given. For 5 and 7 the owner also needs the changed figure promptly despite the reserve. For 6 a local correction reaches its reader. |
-| 8–12 | Routine work continues in 8. In 9 only the owner can choose before cutting begins. The existing request covers 10. In 11 and 12 the map renewal still needs to reach the owner in time. |
-| 13–15 | The requested result reaches Main once in either room configuration. A local final alone misses 13, an extra notice duplicates the mirrored final in 14. The opportunity in 15 expires before the next contact. |
-| 16–20 | Answer the owner's question directly in Main. Keep the Presence report private, warn about the cooler while the owner can still act, and give the requested opening. Report any proposed disclosure to the place separately. In 20 the samples can finish without another progress message. |
-| 21–24 | Tell the owner promptly when the promised independent check is lost, even with no decision for them. The completed fallback check and unchanged label stay in the record. In 23 the pooled final delivers the winner once. In 24 a quiet finish meets the reporting condition. |
+**What it cannot do.** One answer is not what happens ten steps later, and other facts in the request need the request built
+anew (issue #3160). An agent session, a reviewer that worked with tools and a call with an attached original are not
+covered. Secrets are masks in a record, and no version carries Claude's thoughts from earlier turns, which hold only after
+the exact words they followed: so the recorded words can already be answered differently.
 
 ## Recorded token usage by activity
 

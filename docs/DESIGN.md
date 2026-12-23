@@ -977,7 +977,8 @@ fallback text all say the one sentence from the shared table
 a refused addressing act carries the host-composed `cause` sentence
 (`project_dialogue.routing_refusal_cause`, one host table for the receipt line,
 the System row and the picker toast), a landed act carries none, and an unknown
-reason stays raw. A provider failure quotes only the provider's own sentence (a
+reason stays raw. A picked choice the queue still holds reads `Queued, not confirmed
+yet`, live and after a reload, never as a failure. A provider failure quotes only the provider's own sentence (a
 long one, or one its producer already cut, shortened in words beside the Logs
 pointer); a fallback notice names the failure class first (owner decision 25.10).
 A terminal row without one names the host's classification (beside an
@@ -2982,7 +2983,7 @@ inside a block that exists for other reasons but is never content the block
 stands on, and the evidence row of a turn whose calls were all addressing calls,
 without error, is a receipt row too (live from the stamped frames, on reload
 from `routing_tool_calls`). So a turn that only addressed work («turn this into
-a project») draws no block, live or on reload: the annotation on the owner
+a project») draws no block: the annotation on the owner
 message and the managed root's own card are its whole record (owner decision
 11.09). Successful local completion acts get the same receipt semantics through
 the host's `completion_control` fact and `completion_tool_calls` aggregate,
@@ -2994,14 +2995,14 @@ states the cause in the owner's words. A call refused before it was sent stays
 the error row inside the block, its result carrying the typed reason; a start or
 note refused after it was queued comes back to the work that sent it; once that
 is over, to a turn in its room if it was my human's own and ended normally, else
-to the unread mail in its result. The cause (and repair where the producer holds
-one) comes along, so the model narrates; no
-host bubble interrupts a narrating turn. When the host itself issued the act (a
-skill-card repair, a picker click), or a refused steer of my human's words
+to the unread mail in its result. The cause (and any repair the producer holds)
+comes along, so the model narrates; no host bubble interrupts it. When the host
+itself issued the act (a skill-card repair, a picker click), a turn that such a
+refusal opened did (it opens no other), or a refused steer of my human's words
 carries no owner-message receipt, the host states the refusal as ONE typed
 System row (`task_not_started`, `task_start_unconfirmed` for unconfirmed
 admission, or `steer_not_delivered` for steering) in the issuing chat, keyed to
-the named target. The Project start row is announced only once the task is
+the named target. The Project start row appears once the task is
 really queued. A refusal receipt with neither options nor a cause sentence reads
 «Not routed», never «Choose a target». No client list of tool names decides
 presence (`docs/development/02-naming-and-boundaries.md`, "an open default
