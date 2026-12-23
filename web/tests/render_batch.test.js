@@ -689,6 +689,33 @@ test('a saved place at a card that left the feed is exact on the row that follow
     assert.equal(restoreVisibleTimelineAnchor(saved, { exact: true }), false, 'a card paged out may come back: its read decides');
 });
 
+test('a work\'s earlier message read open is saved as open; folded since, its line stands at the top of the read band', () => {
+    let folded = false;
+    const row = { isConnected: true, dataset: { historyId: 'chat:9', ts: '1' }, bounds: { top: -300, bottom: 200, width: 600, height: 500 },
+        classList: { contains: (name) => name === 'chat-earlier' || name === 'is-folded' && folded },
+        querySelectorAll: () => [], closest: (selector) => (selector === '[data-history-id]' ? row : null),
+        getBoundingClientRect() { return this.bounds; }, getClientRects() { return [this.bounds]; } };
+    const messages = { scrollTop: 1000, offsetHeight: 400, children: [row], getBoundingClientRect: () => ({ top: 0, bottom: 400, height: 400 }),
+        contains: (node) => node === row, querySelectorAll: () => [row] };
+    const anchors = createTimelineAnchors({ messagesDiv: messages, liveCardRecords: new Map(), band: () => ({ top: 60, bottom: 400 }) });
+    const open = anchors.serializeTimelineAnchor();
+    assert.deepEqual([open.opened, open.offset], [true, -300]);
+    folded = true;
+    row.bounds = { top: 500, bottom: 530, width: 600, height: 30 };
+    const line = anchors.serializeTimelineAnchor({ ...open, opened: undefined });
+    for (const [saved, top, name] of [[open, 60, 'in sight, under the bar'], [line, -300, 'a row read as it stands keeps its own place']]) {
+        messages.scrollTop = 1000;
+        assert.equal(anchors.restoreVisibleTimelineAnchor(saved, { exact: true }), true);
+        assert.equal(500 - (messages.scrollTop - 1000), top, name);
+    }
+    // Open again, it stands exactly where he read it.
+    folded = false;
+    row.bounds = { top: 500, bottom: 1000, width: 600, height: 500 };
+    messages.scrollTop = 1000;
+    anchors.restoreVisibleTimelineAnchor(open, { exact: true });
+    assert.equal(messages.scrollTop, 1800);
+});
+
 test('a restore that finds its node in place writes nothing to the feed', () => {
     // Even a write of the same scrollTop stops a scroll WebKit animates (End, PageDown).
     let scrollTop = 500, writes = 0;

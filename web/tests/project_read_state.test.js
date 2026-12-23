@@ -669,6 +669,13 @@ test('a named newest message is read where it is on screen, and only there', () 
     assert.equal(at(100, false), true, 'on screen with taller rows below it: nowhere else can it be read');
 });
 
+test('a message that stands as a line on screen is not read; a long answer folded to its first words is', () => {
+    const box = { isConnected: true, getClientRects: () => [{}], getBoundingClientRect: () => ({ top: 100, bottom: 130 }), closest: () => null };
+    const at = (folded) => isAtNewestMessage({ history_id: 'chat:9', out_of_order: true }, { delivered: () => true, atBottom: () => true,
+        viewport: { ...box, getBoundingClientRect: () => ({ top: 0, bottom: 300 }) }, nodes: () => [{ ...box, matches: (selector) => selector === folded }] });
+    assert.deepEqual([at('.chat-earlier.is-folded'), at('.project-answer.is-folded'), at('')], [false, true, true]);
+});
+
 // The landing moves the feed by the named message's distance in the feed's own pixels: a room scaled while it moves
 // (the phone drawer's handover, about 0.93) shows that distance smaller on screen than the scroll it takes.
 test('the distance to the named message is the feed\'s own, also while the room is scaled', () => {

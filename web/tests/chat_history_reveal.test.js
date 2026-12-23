@@ -635,6 +635,19 @@ test('a card out of the feed stands again for every landing in it, asked of the 
     } finally { env.restore(); }
 });
 
+test('Back opens the earlier message he read there before it decides how to land, and only while he waits for it', async () => {
+    const asked = [], anchor = { opened: true, historyId: 'chat:9', cardChain: [], fallbacks: [] };
+    let present = true;
+    const reveal = createHistoryReveal({ feed: { contains: () => false }, records: new Map(), present: () => present,
+        reading: { claim: () => () => true }, pager: {}, reopen: (place) => asked.push(place) });
+    assert.equal(await reveal.prepareReturn({ anchor }, () => true), true);
+    assert.deepEqual(asked, [anchor]);
+    assert.equal(await reveal.prepareReturn({ anchor }, () => false), null);
+    present = false;
+    assert.equal(await reveal.prepareReturn({ anchor }, () => true), null);
+    assert.equal(asked.length, 1, 'a superseded Back opens nothing');
+});
+
 // The same work once its current attempt moved to a Project: Main draws it as a portal (work_portal.js), the earlier
 // attempt folded into it, and that attempt's team and lines live in the room. Only the portal's quote and the earlier
 // attempt's own land on the portal; for anything it holds the read decides, before anything opens, reads or is picked,

@@ -922,7 +922,7 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             shift() { const out = { delta: 0 }; restoreVisibleTimelineAnchor(this, { out }); return out.delta; },
             clientMessageId: topNode.dataset?.clientMessageId || '',
             // A work's earlier message he had open (earlier_words.js): Back opens it again; else its line stands for it.
-            ...(topNode.matches?.('.chat-earlier:not(.is-folded)') ? { opened: true } : {}),
+            ...(topNode.classList.contains('chat-earlier') && !topNode.classList.contains('is-folded') ? { opened: true } : {}),
             ts,
             ordinal: ts ? nodes.filter((item) => item.dataset?.ts === ts).indexOf(topNode) : -1,
             offset: flowAt(node, noteContent),
@@ -947,7 +947,7 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             // nearest place (cardOnly): a card that shrank since (a portal now) is seen, not landed out of sight. So does
             // the line of a message that was open.
             const shrinks = (inPlace || cardOnly) && (node.classList?.contains?.('chat-card-bubble')
-                || node.classList?.contains?.('chat-live-card')) || anchor.opened && node.matches?.('.chat-earlier.is-folded');
+                || node.classList?.contains?.('chat-live-card')) || anchor.opened && node.classList?.contains?.('is-folded');
             let targetOffset = shrinks && offset < bandOffset && nodeRect.height / scale + offset <= bandOffset ? bandOffset : offset;
             if (inPlace && node === anchor.node && anchor.scrollBox && anchor.scrollBox !== node
                 && anchor.scrollBox.contains?.(node)) {
