@@ -30,6 +30,7 @@ disclosed on the later rows. Nothing here vetoes execution.
 
 from __future__ import annotations
 
+import json
 import pathlib
 import threading
 import time
@@ -132,15 +133,17 @@ def persist_dispatch_source(meta: Dict[str, Any], drive_logs: pathlib.Path, task
 
 def dispatch_times(root: pathlib.Path, task_id: str, tool_prefix: str) -> Iterator[str]:
     """When this work called a tool so named, by its own dispatch records (``persist_dispatch_source``), which no log
-    rotation removes: the host's proof of who called. What cannot be read now raises; a broken record is passed over."""
-    from ouroboros.observability import call_manifest_directory, read_call_manifest
+    rotation removes: the host's proof of who called. A caller may stop early. What cannot be read now raises; a broken
+    record, or one of another work whose id gives the same folder, is passed over."""
+    from ouroboros.observability import call_manifest_directory
 
     folder = call_manifest_directory(root, task_id)
     for path in folder.iterdir() if folder.exists() else ():
-        if path.name.startswith("tool_dispatch_"):
-            with suppress(ValueError):  # broken, or of another work whose id gives the same folder
-                record, _ref = read_call_manifest(root, task_id=task_id, call_id=path.stem)
-                if record.get("call_type") == "tool_dispatch" and str(record.get("tool")).startswith(tool_prefix):
+        if path.name.startswith("tool_dispatch_") and path.suffix == ".json":
+            with suppress(ValueError, AttributeError):  # broken, or no object
+                record = json.loads(path.read_bytes())
+                ours = [record.get(key) for key in ("call_type", "task_id", "call_id")] == ["tool_dispatch", task_id, path.stem]
+                if ours and str(record.get("tool")).startswith(tool_prefix):
                     yield str(record.get("created_at"))
 
 

@@ -50,13 +50,16 @@ def test_start_is_durable_before_the_handler_and_the_settlement_shares_its_ident
 
 
 def test_a_works_calls_of_one_skill_are_known_by_their_dispatch_records(tmp_path):
-    """On the canonical drive, whatever the logs hold, also for a forked work whose metadata names an empty root."""
+    """On the canonical drive, for a forked work too, whatever the logs hold. A broken record or a stray file is no call."""
     from ouroboros.extension_surface_names import extension_name_prefix, extension_surface_name
 
     registry = _Registry(tmp_path, lambda *_a: ToolResult(status="ok", code="OK", text="queued"))
-    registry._ctx.budget_drive_root, registry._ctx.task_metadata = str(tmp_path / "canonical"), {"budget_drive_root": ""}
+    registry._ctx.budget_drive_root = str(tmp_path / "canonical")
     for name in (extension_surface_name("bridge", "send"), extension_surface_name("bridge-2", "send"), "read_file"):
         _call(registry, tmp_path, name=name)
+
+    for name, body in (("tool_dispatch_1.json", b"{torn"), ("tool_dispatch_2.json", b"[]"), ("tool_dispatch_3.tmp", b"")):
+        (tmp_path / "canonical/observability/calls/task-1" / name).write_bytes(body)
 
     def times(task_id, skill):
         return list(dispatch_times(tmp_path / "canonical", task_id, extension_name_prefix(skill)))
