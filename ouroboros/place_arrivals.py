@@ -44,9 +44,12 @@ _PEOPLE_FIELDS = ("json_extract(body,'$.sender_session_id') AS actor, json_extra
                   "json_extract(body,'$.transport.actor.origin') AS origin, "
                   "json_extract(body,'$.historical_import.authorship') AS authorship")
 _CANDIDATES = f"SELECT {_PEOPLE_FIELDS} {_RECENT} LIMIT 50"
+# One conversation's arrivals of a place, newest first. A place may cover every chat of an account, so the busiest accounts
+# bound the walk too: ``CHAT_SCAN_CAP`` arrivals of the place back, whosever chat they were in.
+_CHAT_FLOOR = f"SELECT ts FROM dialogue INDEXED BY dialogue_place_recent WHERE {_ARRIVAL} AND {_PLACE}=? AND ts>=? ORDER BY ts DESC LIMIT 1 OFFSET ?"
 _CHAT_SINCE = (f"SELECT stream,seq,length,body FROM dialogue INDEXED BY dialogue_place_recent WHERE {_ARRIVAL} AND {_PLACE}=? "
-               "AND ts>=? ORDER BY ts DESC LIMIT ?")
-CHAT_ROW_CAP = 2000  # the newest arrivals of one place a check reads (about 50 ms); a busier stretch says so
+               "AND ts>=? AND json_extract(body,'$.transport.conversation_id')=? ORDER BY ts DESC LIMIT ?")
+CHAT_ROW_CAP, CHAT_SCAN_CAP = 2000, 20000  # physical bounds of one check's read (about 50 ms and 200 ms), said where they bite
 
 
 def _place_rooms(conn, place_id):
@@ -226,41 +229,75 @@ def message_now(root, row, seq):
     return events[at][0], None if gone else words, next((events[at][0] for _, changed, _, at, *_ in versions if not changed), None)
 
 
-def later_in_chat(root, row):
-    """What this place row's chat stored that was written after its message, in the order it came: ``(events, whole)``, ``whole``
-    False where a chat busier than ``CHAT_ROW_CAP`` left its oldest unread. Each is ``(coordinate, event, names, in_thread,
-    changed, before)``: the row, the names that tie it to its message, whether it is in the message's own thread, whether it
-    changes or deletes a message heard before, and the words that message had in the event stored last before it (None: none
-    was read). Which words stand is the reader's to judge.
+def _chat_since(root, row, here, since):
+    """``({coordinate: event}, whole)``: this conversation's arrivals since ``since``, under every place that covers it (one
+    connected later than another takes its new events); ``whole`` False where a bound left the oldest unread."""
+    from ouroboros.places import account_in_place_scope, place_records, row_place_id
 
-    The chat is the message's own thread, the one opened under it and the chat's flow; a connector may give each post of a
-    flow a thread of its own, named by that post. Other threads are other talks. Left out: the message's own events
-    (``message_now``) and what writes no words."""
+    provider, account, conversation = here
+    places = {row_place_id(row)} | {place.place_id for place in place_records(root).places.values() if place.provider == provider
+                                    and place.conversation_id in ('', conversation) and account_in_place_scope(place, account)}
+    events, whole = {}, True
+    with dialogue_store.transaction(root, write=False) as conn:
+        for place_id in places:
+            floor = conn.execute(_CHAT_FLOOR, (place_id, since, CHAT_SCAN_CAP)).fetchone()
+            stored = conn.execute(_CHAT_SINCE, (place_id, max(since, floor[0]) if floor else since, conversation, CHAT_ROW_CAP + 1)).fetchall()
+            whole = whole and not floor and len(stored) <= CHAT_ROW_CAP
+            events.update((record['seq'], dialogue_store.decode(dialogue_store.body_text(record))) for record in stored[:CHAT_ROW_CAP])
+    return events, whole
+
+
+def later_in_chat(root, row):
+    """The messages of this place row's chat written after its own, and the dated edits of older ones: ``(messages, whole)``,
+    ``whole`` False where the chat could not be read back to that message. Each message is ``(events, first, in_thread)``: its
+    events in the order they came, each ``(coordinate, event, changed, before)`` with the words it had before (None: none
+    read); the event that tells whose it is and where it was written (as it was sent, else the first stored); and whether that
+    was the shown message's own thread. Nothing is settled: which words stand is the reader's to judge.
+
+    The chat is that thread, the one opened under the message and the chat's flow; a connector may give each post of a flow a
+    thread of its own, named by the post. Other threads are other talks. No event of a message: one that writes no words (a
+    gesture), and a change that leaves its words as they were (a link's preview)."""
     from ouroboros.place_intake import observed_change
-    from ouroboros.places import row_place_id
-    from ouroboros.presence_message_facts import rewrites
+    from ouroboros.presence_message_facts import deletes, rewrites
 
     here, message, names = _told(row)
     if not here or not _dialogue_indexes(root):
         return [], True
-    sent, since = _moment(reading_key(row, 0)[0]), min(reading_key(row, 0)[0], dialogue_store.facts(row)['ts'])
-    with dialogue_store.transaction(root, write=False) as conn:
-        stored = [(record['seq'], dialogue_store.decode(dialogue_store.body_text(record)))
-                  for record in conn.execute(_CHAT_SINCE, (row_place_id(row), since, CHAT_ROW_CAP + 1))]
-    events = {at: (event, *_told(event)) for at, event in sorted(stored[:CHAT_ROW_CAP])}
-    own, _ = _about(events, here, names)
-    thread_of = {name for name in (str(row['transport'].get('thread_id') or ''), str(message.get('message_id') or '')) if name}
-    later, words_before = [], {}
-    for at, (event, there, message, tied) in events.items():
-        if at in own or there != here or not (version := _version(event, at, message)):
+    said, order, _ = reading_key(row, 0)
+    said, thread_of = _moment(said), {str(row['transport'].get('thread_id') or ''), str(message.get('message_id') or '')} - {''}
+    stored, whole = _chat_since(root, row, here, min(reading_key(row, 0)[0], dialogue_store.facts(row)['ts']))
+    messages, of = {None: []}, dict.fromkeys(names, None)  # message → its events; name → message; None is the shown one
+    for at, event in sorted(stored.items()):
+        there, told, tied = _told(event)
+        if there == here:
+            same = {of[name] for name in tied if name in of}
+            key = None if None in same else min(same, default=at)
+            for other in same - {key}:  # this event ties what looked like two messages
+                messages[key] = messages.get(key, []) + messages.pop(other)
+                of.update((name, key) for name, held in list(of.items()) if held == other)
+            of.update(dict.fromkeys(tied, key))
+            messages.setdefault(key, []).append((at, event, told))
+    del messages[None]
+
+    later = []
+    for events in messages.values():
+        events, before = sorted(events, key=lambda item: item[0]), None
+        marked = {at: deletes(told) or observed_change(told) or rewrites(told, dated=False) for at, _, told in events}
+        _, first, sent = next((item for item in events if not marked[item[0]]), events[0])
+        thread, (when, place, _) = str(first['transport'].get('thread_id') or ''), reading_key(first, 0)
+        if thread not in {'', *thread_of, str(sent.get('message_id') or '')}:
             continue
-        thread, before = str(event['transport'].get('thread_id') or ''), next((words_before[name] for name in tied if name in words_before), None)
-        words_before.update(dict.fromkeys(tied, version[4]))
-        if version[2] >= sent and (thread in {'', *thread_of} or thread == str(message.get('message_id') or '')):
-            # An ``edited_at`` alone is a message first heard after its edit: a new one here.
-            changed = observed_change(message) or rewrites({**message, 'edited_at': None})
-            later.append((at, event, tied, thread in thread_of, changed, before))
-    return later, len(stored) <= CHAT_ROW_CAP
+        after = _moment(when) > said or _moment(when) == said and not -1 < place < order
+        listed = []
+        for at, event, told in events:
+            if not (version := _version(event, at, told)) or marked[at] and not version[0] and version[4] == before:
+                continue
+            if after or told.get('edited_at') and version[2] >= said:
+                listed.append((at, event, marked[at], before))
+            before = version[4]
+        if listed:
+            later.append((listed, first, thread in thread_of))
+    return later, whole
 
 
 def heard_attention(root, seqs):

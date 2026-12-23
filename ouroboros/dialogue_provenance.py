@@ -779,6 +779,7 @@ def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False, reacti
         return _host_facts_text(entry)
     from ouroboros.answer_facts import card_answer_row  # D15->D09 is lazy-only
     from ouroboros.chat_uploads import attachment_ref_delivery_block
+    from ouroboros.presence_message_facts import place_revision_note
 
     entry = card_answer_row(entry, root=root)
     delivery = attachment_ref_delivery_block(entry.get("attachments")) if entry.get("source") == "skill:telegram" else ""
@@ -795,11 +796,8 @@ def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False, reacti
     message = _mapping(transport.get("message"))
     if entry.get("type") == "presence_delivery" and message:
         text += "\n[Delivery details: " + json.dumps(dict(message), ensure_ascii=False, sort_keys=True) + "]"
-    else:
-        if note := place_revision_note(entry):
-            text += ("\n" if text else "") + f"[{note}]"
-        if facts := place_message_facts(entry, parent_reader=parent_reader):
-            text += ("\n\n" if text else "") + facts
+    elif facts := "\n\n".join(filter(None, (place_revision_note(entry), place_message_facts(entry, parent_reader=parent_reader)))):
+        text += ("\n\n" if text else "") + facts
     evidence = entry.get("late_evidence")  # an old task-acceptance late-settlement row; nothing writes one now
     if entry.get("type") == "acceptance_late_settlement" and isinstance(evidence, Mapping):
         text += "\n[Late review evidence: " + json.dumps(dict(evidence), ensure_ascii=False, sort_keys=True) + "]"
@@ -810,16 +808,6 @@ def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False, reacti
                  "memory_read(source_ref=" + json.dumps(locator, ensure_ascii=False, sort_keys=True,
                                                       separators=(",", ":")) + ")]")
     return text + relation_text(entry, model=model_reply) + private_contact_text(entry)
-
-
-def place_revision_note(entry: Mapping[str, Any]) -> str:
-    """That an inbound place row changes or deletes an earlier message (``presence_message_facts.revision_note``), else
-    ``""``. Beside the words and not among the row's facts: a repeat of the same words stays one (``memory_inventory``)."""
-    if not (entry.get("direction") == "in" and row_provenance(entry) == "place"):
-        return ""
-    from ouroboros.presence_message_facts import revision_note
-
-    return revision_note(_mapping(entry.get("transport")).get("message"))
 
 
 def place_message_facts(entry: Mapping[str, Any], *, parent_reader: str = "") -> str:

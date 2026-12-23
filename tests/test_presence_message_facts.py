@@ -409,9 +409,9 @@ def test_memory_prints_a_change_as_a_later_version_and_a_deletion_as_one():
 
     of = 'the message sent "2026-03-04T10:10:05+00:00"'
     assert text("Leave it.") == "Leave it." == text("Leave it.", edited_at="2026-03-04T10:11:00+00:00")
-    assert text("Leave it.", subtype="message_changed") == (f"Leave it.\n[A later version of {of}, changed at a time not given; a link's preview "
+    assert text("Leave it.", subtype="message_changed") == (f"Leave it.\n\n[A later version of {of}, changed at a time not given; a link's preview "
                                                             "counts as a change too.]")
     assert text("Take it.", event_kind="edited_message", edited_at="2026-03-04T10:12:00+00:00") == (
-        f'Take it.\n[A later version of {of}, edited "2026-03-04T10:12:00+00:00".]')
+        f'Take it.\n\n[A later version of {of}, edited "2026-03-04T10:12:00+00:00".]')
     assert text("", subtype="message_deleted") == f"[The chat reports {of} deleted; who deleted it is not told.]"
     assert "later version" not in text("", previous_source_event_id="e1", non_text=[{"kind": "state_change", "description": "Assigned Boris."}])
