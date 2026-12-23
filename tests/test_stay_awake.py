@@ -291,9 +291,11 @@ def test_a_sleep_until_an_hour_keeps_the_computer_awake_unless_its_author_says_n
 def test_the_wake_consciousness_names_itself_offers_the_same_choice(tmp_path, monkeypatch):
     from ouroboros.tools import control
     from supervisor import state
-    from tests.test_consciousness_wake_lane import _initialized_state
 
-    _initialized_state(tmp_path, {"bg_consciousness_enabled": True})
+    for folder in ("state", "locks"):
+        (tmp_path / folder).mkdir()
+    state.init(tmp_path)
+    state.save_state({"bg_consciousness_enabled": True})
     monkeypatch.setattr(stay_awake, "supported", lambda: True)
     ctx = SimpleNamespace(task_id="m1")
 
