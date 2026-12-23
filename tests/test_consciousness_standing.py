@@ -289,6 +289,9 @@ AUTHOR_STOP = {"status": "completed", "reason_code": "final_message", "outcome_a
     (AUTHOR_STOP, "Stopped (by its own author)"),
     ({"status": "cancelled", "cancel_origin": {"source": "agent_tool"}}, "Stopped (cancelled by agent_tool)"),
     ({"status": "cancelled", "cancel_origin": {"source": "server_shutdown"}}, "Stopped (cancelled by server_shutdown)"),
+    # Every helper of a stopped tree carries the cascade's own source, whoever stopped the tree: a human or an agent.
+    ({"status": "cancelled", "cancel_origin": {"source": "cascade_descendant", "requested_by": "root"}}, "Stopped (with the work it belongs to)"),
+    ({"status": "cancelled", "reason_code": "budget_exhausted"}, "Stopped (cut off, nobody stopped it)"),  # a limit
     ({"status": "cancelled"}, "Stopped (who stopped it is not recorded)"),
     ({"status": "completed", "outcome_axes": {"review": {"status": "fail"}}}, "Failed"),
     ({"status": "completed"}, "Done"), ({"status": "interrupted"}, "Interrupted"),

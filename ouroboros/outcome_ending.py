@@ -66,21 +66,26 @@ def outcome_ending(result: Dict[str, Any], event: Dict[str, Any]) -> str:
 def stopped_by(row: Dict[str, Any]) -> str:
     """Who ended a stored work that reads Stopped, for the mind, whose lines say it beside the word: alone the word could
     sound like my human's wish to leave the work. ``""`` for every other ending."""
+    from ouroboros.outcomes import recorded_cause
+    from ouroboros.owner_continue import HARD_LIMIT_REASON_CODES, TECHNICAL_REASON_CODES
     from ouroboros.task_finalization import owner_ended
 
     ending = outcome_ending(row, {})
     if ending not in DISPLAY_PHASE:
         return ""
+    source = (row.get("cancel_origin") if isinstance(row.get("cancel_origin"), dict) else {}).get("source")
+    if source == "cascade_descendant":  # a helper of a stopped tree: who stopped that tree is its root's fact
+        return "with the work it belongs to"
     if owner_ended(row):  # a provider that never answered their Wrap up included
         return "by my human"
-    if ending == "cut":
-        return "cut off, nobody stopped it"
-    origin = row.get("cancel_origin") if isinstance(row.get("cancel_origin"), dict) else {}
-    if origin.get("source"):
-        return f"cancelled by {origin['source']}"
     axes = row.get("outcome_axes") if isinstance(row.get("outcome_axes"), dict) else {}
-    author = (axes.get("objective") or {}).get("reason") == "author_stop"
-    return "by its own author" if author else "who stopped it is not recorded"
+    if ending == "stop" and source:
+        return f"cancelled by {source}"
+    if ending == "stop" and (axes.get("objective") or {}).get("reason") == "author_stop":
+        return "by its own author"
+    if ending == "cut" or recorded_cause(row) in TECHNICAL_REASON_CODES | HARD_LIMIT_REASON_CODES:
+        return "cut off, nobody stopped it"  # a limit that ended it as cancelled, too
+    return "who stopped it is not recorded"
 
 
 def told_outcome(row: Dict[str, Any]) -> str:
