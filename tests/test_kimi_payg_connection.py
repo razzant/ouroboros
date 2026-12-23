@@ -115,7 +115,7 @@ def test_saved_payg_catalog_and_moved_key_are_bound(both, monkeypatch):
             return await read(BASE_URL), await read(ROW["base_url"])
 
     catalog, rejected = asyncio.run(read_both())
-    assert catalog.json() == {"models": [MODEL]}
+    assert catalog.json() == {"models": [MODEL], "windows": {MODEL: 1048576}}, "the list and the window it states"
     assert rejected.status_code == 400 and rejected.json()["code"] == "masked_key_endpoint_changed"
     [(request, _)] = server.requests
     assert str(request.url) == f"{BASE_URL}/models"
