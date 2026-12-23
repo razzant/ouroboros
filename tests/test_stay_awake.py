@@ -197,7 +197,7 @@ def test_named_hours_count_and_the_ordinary_rhythm_does_not(host):
 
     old = {"id": "o", "enabled": True, "trigger": {"type": "once", "run_at": _iso(3600)}}
     assert table(old) == "", "it stood before anyone could choose: nobody decided, nobody was told"
-    once = {**old, "keep_awake": True}
+    once = {**old, "keep_awake": None}
     daily = {"id": "d", "enabled": True, "trigger": {"type": "cron", "expr": "0 8 * * *"}, "next_run_at": _iso(3600)}
     assert table(once) == rule.COMES
     assert table({**once, "keep_awake": False}) == "", "a distant note need not hold the computer for weeks"
@@ -242,12 +242,12 @@ def test_the_mind_chooses_for_a_recurring_hour_and_may_change_its_mind(tmp_path,
     assert "until then; if that is long, tell your human so" in launch and "keep_awake=false lets it sleep" in launch
     assert "keep_awake=true" in _followup(ctx, run_at="2099-01-01T00:00:00Z", objective="A note", notify=True, keep_awake=False)
     said = {row["trigger"]["type"] + str(row["keep_awake"]) for row in _rows(root).values()}
-    assert said == {"cronFalse", "cronTrue", "onceTrue", "onceFalse"}, "a new row says itself what its hour does"
+    assert said == {"cronNone", "cronTrue", "onceNone", "onceFalse"}, "a new row had the choice, said or not"
     assert "not kept awake for it" in awake_words({"trigger": {"type": "watch"}, "keep_awake": True}), "asked for in vain, said so"
     with monkeypatch.context() as elsewhere:
         elsewhere.setattr(stay_awake, "supported", lambda: False)
         asked, plain, unasked = ({"trigger": {"type": kind}, "keep_awake": choice}
-                                 for kind, choice in (("cron", True), ("cron", False), ("once", True)))
+                                 for kind, choice in (("once", True), ("cron", None), ("once", None)))
         assert "keep_awake changes nothing" in awake_words(asked) and awake_words(plain) == awake_words(unasked) == ""
     [briefing] = [sid for sid, row in _rows(root).items() if (row.get("task") or {}).get("text") == "Send the briefing"]
     before = _rows(root)[briefing]
@@ -268,6 +268,11 @@ def test_the_mind_chooses_for_a_recurring_hour_and_may_change_its_mind(tmp_path,
     assert _rows(root)[briefing]["keep_awake"] is True, "the owner's form does not offer the choice, so it keeps it"
     assert update(cron="30 8 * * *")["changed"] and _rows(root)[briefing]["keep_awake"] is True
     assert update(keep_awake=False)["changed_fields"] == ["keep_awake"] and _rows(root)[briefing]["keep_awake"] is False
+    [unsaid] = [sid for sid, row in _rows(root).items() if (row.get("task") or {}).get("text") == "Launch"]
+    for hour, held in (({"cron": "0 9 * * *"}, None), ({"run_at": "2099-02-01T00:00:00Z"}, True)):
+        json.loads(_manage_schedules(ctx, action="update", schedule_id=unsaid, reason="as asked", **hour))
+        [row] = [row for row in json.loads(_manage_schedules(ctx, action="list"))["tasks"] if row["id"] == unsaid]
+        assert row.get("keeps_awake") is held, "unsaid, a changed kind of hour brings its own answer"
 
 
 @pytest.mark.parametrize("tool", ["await_messages", "wait_task", "wait_tasks"])
@@ -312,7 +317,7 @@ def test_the_wake_consciousness_names_itself_offers_the_same_choice(tmp_path, mo
     assert "asleep" not in control._set_next_wakeup(ctx, at="2099-01-02T09:00:00+03:00")
     state.update_state(lambda st: st.update({"bg_consciousness_enabled": False}))
     monkeypatch.setattr(stay_awake, "supported", lambda: True)
-    assert "asleep" not in control._set_next_wakeup(ctx, at="2099-01-03T09:00:00+03:00"), "off: it waits, so it holds nothing"
+    assert " Once it is on: On mains power" in control._set_next_wakeup(ctx, at="2099-01-03T09:00:00+03:00")
 
 
 def test_the_request_stands_on_battery_only_while_something_acts(host, monkeypatch):

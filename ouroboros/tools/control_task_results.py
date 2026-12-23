@@ -1034,13 +1034,15 @@ def await_messages_entry() -> ToolEntry:
     requested time, narrowed by a task bound (``_wait_window``), and an owner Stop ends it (its
     mail, or an in-process turn's open intent), so the entry keeps no outer window of its own (``ToolEntry.timeout_sec=None``):
     the executor's deadline clamp is the only kill timer. An older call's ``senders`` reaches the handler outside the schema."""
+    from ouroboros.native_task_wait import KEEP_AWAKE_PARAM
+
     _await_messages._hidden_legacy_params = ("senders",)  # ``tool_resolution``: read as tasks, named in the result
     return ToolEntry("await_messages", {
         "name": "await_messages",
         "description": (
             "Wait without model rounds for this task's mail or for what you select. With no mode named it SLEEPS: no "
-            "slot is held and your process is released once nothing live keeps it (what does is named and it "
-            "stays). Without selectors any addressed mail wakes you; timeout_sec (or wake_at/wake_after_sec) adds a "
+            "slot is held and your process is released once nothing live keeps it (what does is named). "
+            "Without selectors any addressed mail wakes you; timeout_sec (or wake_at/wake_after_sec) adds a "
             "wake time. Selectors narrow it: the letters and end of readable `tasks` (one already ended is listed under "
             "ended, not awaited) or the host's silence notice about one of them or its subtree, the terminal of delegated "
             "`runs` you own, the exit of "
@@ -1075,9 +1077,7 @@ def await_messages_entry() -> ToolEntry:
                          "description": "Warm sleep: names of your own running services."},
             "wake_at": {"type": "string", "description": "Sleep: an absolute ISO-8601 time with timezone. A time your human names for this work's return belongs here."},
             "wake_after_sec": {"type": "integer", "description": "Sleep: wake after this many seconds."},
-            "keep_awake": {"type": "boolean", "description": (
-                "With a wake time: unset, this computer stays awake until then (on mains only; tell your human "
-                "before a long one); false lets it sleep, and you wake when it does.")},
+            "keep_awake": KEEP_AWAKE_PARAM,
         }},
     }, _await_messages, timeout_sec=None)
 

@@ -189,12 +189,14 @@ def choice_receipt(seen: Dict[str, Any], *, interval: Optional[int], clamp_note:
 
 
 def awake_words(seen: Dict[str, Any], at: str) -> str:
-    """What the receipt says of this computer until the time just named: kept awake, unless the mind let it sleep."""
+    """What the receipt says of this computer until the time just named: kept awake while consciousness is on, unless the
+    mind let it sleep."""
     from ouroboros.stay_awake import UNTIL_THEN, supported
 
     record = seen.get("record") or {}
-    kept = seen.get("on") and at and record.get("at") == at and record.get("keep_awake") is not False
-    return UNTIL_THEN if kept and supported() else ""
+    if not (at and record.get("at") == at and record.get("keep_awake") is not False and supported()):
+        return ""
+    return UNTIL_THEN if seen.get("on") else " Once it is on:" + UNTIL_THEN
 
 
 def owner_zone_report(raw: Any, message: Any, at: str) -> Tuple[Optional[Dict[str, Any]], Optional[_dt.datetime]]:

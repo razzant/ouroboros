@@ -771,7 +771,7 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
             settle_watch(None, incoming, host_watch)
             stamp_schedule_writer(incoming, writer_kind, writer_metadata, declare=declare,
                                   started_root=relation_kind(incoming) == "independent")
-            incoming.setdefault("keep_awake", (incoming.get("trigger") or {}).get("type") == "once")  # unsaid: by its kind
+            incoming.setdefault("keep_awake", None)  # the choice was there; unsaid, the kind of the hour decides
         incoming["task"] = normalize_template(incoming)
         # An empty HTTP template defaults to text except when editing a task follow-up,
         # where only the locked row can tell a retime from a changed fallback.

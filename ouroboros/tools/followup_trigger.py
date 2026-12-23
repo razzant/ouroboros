@@ -301,10 +301,9 @@ def awake_words(stored: Dict[str, Any]) -> str:
     from ouroboros.stay_awake import UNTIL_THEN, supported
     from supervisor.schedule_time import keeps_awake
 
+    if not supported():
+        return " Nothing here asks this computer to stay awake, so keep_awake changes nothing." if stored.get("keep_awake") else ""
     kind = (stored.get("trigger") or {}).get("type")
-    if not supported():  # a one-time row says true by default, so it asked for nothing
-        return (" Nothing here asks this computer to stay awake, so keep_awake changes nothing."
-                if stored.get("keep_awake") and kind != "once" else "")
     if kind == "watch":
         return " A watch has no hour of its own: this computer is not kept awake for it." if stored.get("keep_awake") else ""
     if keeps_awake(stored):  # a recurring hour is always ahead, so its human always hears of it (owner, 23.12.2026)

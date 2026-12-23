@@ -614,8 +614,8 @@ def get_tools() -> List[ToolEntry]:
                     "at or after it, so a time beyond MAX is reached through intermediate wake-ups and one a wake-up "
                     "outlives adds none; seconds leaves it standing, a later at replaces it.")},
                 "keep_awake": {"type": "boolean", "description": (
-                    "With at. Unset: until then this computer is kept awake, on mains power only. false: it may fall "
-                    "asleep, and the wake-up comes when it wakes.")},
+                    "With at. Unset: while consciousness is on, this computer, where it can be asked, stays awake until "
+                    "then, on mains only. false: it may fall asleep, and the wake-up may come late.")},
             }, "required": []},
         }, _set_next_wakeup),
         _switch_model_entry(),
@@ -628,7 +628,7 @@ def get_tools() -> List[ToolEntry]:
                 "view": {"type": "string", "enum": ["answer", "summary", "evidence", "full"], "description": "Settled result view; omitted/full preserves the existing handoff. Early returns remain compact wait observations, not a result or full read."},
                 "known_result_sha256": {"type": "string", "description": "Prior child_result_sha256 in every view; current facts still refresh. This does not change when the wait ends."},
                 "timeout_sec": {"type": "integer", "description":
-                                "With no sleep_mode: the sleep's wake time, in seconds. With sleep_mode=in_slot: maximum seconds to wait (default 180); a larger value is clamped to "
+                                "No sleep_mode: the sleep's wake time, in seconds. in_slot: maximum seconds to wait (default 180); a larger value is clamped to "
                                 f"{_WAIT_TASK_CLAMP_SEC}, and a deadline narrows it (named in the result). Size the window to the child's expected life."},
                 **SLEEP_PARAMS,
             }},
@@ -640,7 +640,7 @@ def get_tools() -> List[ToolEntry]:
                 "task_ids": {"type": "array", "items": {"type": "string"}, "description": "Task IDs returned by schedule_subagent."},
                 "known_result_sha256_by_task": {"type": "object", "additionalProperties": {"type": "string"}, "description": 'Map task_id to a previously seen child_result_sha256. A match replaces only result/trace with result_unchanged and a full-read ref. Missing/different hashes return normal body/trace. Status, cost, outcome, capabilities and wait timing remain current.'},
                 "timeout_sec": {"type": "integer", "description":
-                                "With no sleep_mode: the sleep's wake time, in seconds. With sleep_mode=in_slot: maximum seconds to wait (default 600); a larger value is clamped to "
+                                "No sleep_mode: the sleep's wake time, in seconds. in_slot: maximum seconds to wait (default 600); a larger value is clamped to "
                                 f"{_WAIT_TASKS_CLAMP_SEC}. Size the window to the children's expected life; "
                                 "an expired wait returns the still-live ids and this ceiling; a deadline narrows it (window_bound)."},
                 "mode": {"type": "string", "enum": ["all_terminal", "any_terminal"], "default": "all_terminal"},

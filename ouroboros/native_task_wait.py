@@ -45,20 +45,23 @@ log = logging.getLogger(__name__)
 
 SLEEP_MODES = ("in_slot", "warm", "cold")
 # What each named mode keeps, in the one wording every sleep_mode says (the task waits below, ``delegate_wait``).
-SLEEP_MODE_WORDS = ("in_slot keeps the process/call, yielding acting capacity. warm keeps your process; cold saves "
+SLEEP_MODE_WORDS = ("in_slot keeps the call, yielding acting capacity. warm keeps your process; cold saves "
                     "your continuation and releases it (non-transferable work refuses it). ")
+# What a sleep's own hour asks of the computer, said by every tool that takes one (its answer comes after the sleep).
+KEEP_AWAKE_PARAM = {"type": "boolean", "description": (
+    "By default a wake time asks a supported computer to stay awake until then (on mains; warn your human of a long one). "
+    "false: you may wake late.")}
 # The schema fragment both task-wait catalog entries splice in (``tools/control.py``).
 SLEEP_PARAMS: Dict[str, Dict[str, Any]] = {
     "sleep_mode": {"type": "string", "enum": list(SLEEP_MODES), "description": (
-        "Omitted: you sleep; your process is released once nothing live keeps it (what does is named and it "
-        "stays). " + SLEEP_MODE_WORDS + "You wake when this wait is "
-        "satisfied, a waited child raises an attention beacon, addressed mail or owner input arrives or an executor "
-        "of yours asks a question; the wait's result then reaches your next request. A selected task whose "
-        "record is lost wakes it as unknown, never success.")},
+        "Omitted: you sleep and your process is released once nothing live keeps it (what does is named). "
+        + SLEEP_MODE_WORDS + "You wake on this wait's condition, a waited child's attention beacon, addressed mail, owner "
+        "input or a question of your executor; your next request gets its result. A lost task record wakes you as "
+        "unknown, never success.")},
     "wake_after_sec": {"type": "integer", "minimum": 1, "description": (
         "Sleep: inspect after this many seconds (not with wake_at).")},
     "wake_at": {"type": "string", "description": "Sleep: inspect at this ISO-8601 time with timezone."},
-    "keep_awake": {"type": "boolean", "description": "As in await_messages."},
+    "keep_awake": KEEP_AWAKE_PARAM,
 }
 
 

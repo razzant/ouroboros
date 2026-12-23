@@ -212,12 +212,12 @@ def pass_due(root: Any, now: float) -> bool:
 
 
 def keeps_awake(row: Dict[str, Any]) -> bool:
-    """Whether this computer stays awake on mains power for the row's next hour: its author's choice, ``keep_awake``,
-    written with the row (unsaid: a one-time hour does, a recurring one does not). A row older than the choice has no
-    such field and holds nothing: nobody decided, nobody was told. A watch has no hour."""
-    trigger = row.get("trigger")
+    """Whether this computer stays awake on mains power for the row's next hour: its author's choice, ``keep_awake``;
+    None, unsaid: a one-time hour does, a recurring one does not. A row older than the choice has no such field and
+    holds nothing: nobody decided. A watch has no hour."""
+    trigger, chosen = row.get("trigger"), row.get("keep_awake")
     kind = str((trigger.get("type") if isinstance(trigger, dict) else "") or "cron").strip().lower()
-    return kind in ("cron", "once") and row.get("keep_awake") is True
+    return "keep_awake" in row and kind in ("cron", "once") and (chosen if isinstance(chosen, bool) else kind == "once")
 
 
 def named_hour(root: Any, *, own: bool) -> Optional[float]:
