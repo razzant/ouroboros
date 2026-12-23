@@ -77,16 +77,17 @@ _FILE_ROW_FIELDS = ("ordinal", "status", "reason", "label")
 
 def admitted_files(result: Dict[str, Any]) -> Dict[str, Any]:
     """The files an admitted start recorded, from the task result already read: the inline rows its admission wrote
-    (a long list is cut to a preview), how many files it declared, and the descriptor of the complete list when it
-    saved one. Only each row's outcome (ordinal, status, reason, label) is kept, never a path."""
+    (a long list is cut to a preview), how many files it declared (its intent's own list counts, whether or not any
+    outcome was recorded), and the descriptor of the complete list when it saved one. Only each row's outcome (ordinal, status, reason, label) is kept, never a path."""
     contract = result.get("task_contract") if isinstance(result.get("task_contract"), dict) else {}
     listed = result.get("attachment_manifest") or contract.get("attachment_manifest")
     rows = [{key: row[key] for key in _FILE_ROW_FIELDS if key in row}
             for row in (listed if isinstance(listed, list) else []) if isinstance(row, dict)]
     ref = contract.get("attachment_manifest_ref")
     ref = ref if isinstance(ref, dict) else {}
-    count = ref.get("count")
-    return {"attachment_manifest": rows, "attachment_declared": max(len(rows), count if type(count) is int else 0),
+    count, asked = ref.get("count"), (result.get("promotion_intent") or {}).get("attachment_uploads")
+    return {"attachment_manifest": rows, "attachment_declared": max(
+                len(rows), count if type(count) is int else 0, len(asked) if isinstance(asked, list) else 0),
             **({"attachment_manifest_ref": ref} if ref else {})}
 
 
@@ -123,7 +124,7 @@ def wait_for_promotion_admission(
 ) -> Dict[str, Any]:
     """Wait for matching-token admission in the canonical task-result SSOT. A timeout carries
     the wait it measured (``waited_sec``, monotonic): reads can overrun the configured bound.
-    A ``scheduled`` outcome also carries the files that admission recorded (``admitted_files``).
+    A start that is queued, whatever its receipt line did, also carries the files admission recorded (``admitted_files``).
 
     ``after`` (a picker's claim fields, on the claim's source): the negative fallback reads only a
     receipt in order after that claim (``_receipt_after``), since a refusal of the same derived token
@@ -154,7 +155,8 @@ def wait_for_promotion_admission(
                     "task_status": str(result.get("status") or ""),
                     "effective_project_id": str(result.get("project_id") or ""),
                     "asked_project_id": str((result.get("promotion_intent") or {}).get("project_id") or ""),
-                    **(admitted_files(result) if status == "scheduled" else {}),
+                    **(admitted_files(result) if status == "scheduled"
+                       or admission.get("queue_snapshot_persisted") is True else {}),
                 }
         # A duplicate id must never overwrite the existing task_result merely
         # to report the loser.  The exact-token chat annotation is therefore a
@@ -319,7 +321,8 @@ def routing_act_fields(row: Dict[str, Any], settled: Dict[str, Any]) -> Dict[str
 
 def _landed_start_facts(root: Path, task_id: str, settled: Dict[str, Any]) -> Dict[str, Any]:
     """What the answer of a start could not know while it was queued: the Project it landed in when that is not the
-    one it asked for, every file admission did not stage with its reason, and how its source was attached."""
+    one it asked for, every file admission did not stage with its reason, how many have no outcome that could be read,
+    and how its source was attached."""
     facts: Dict[str, Any] = {}
     project = str(settled.get("effective_project_id") or "")
     if project and project != settled.get("asked_project_id"):
@@ -330,9 +333,8 @@ def _landed_start_facts(root: Path, task_id: str, settled: Dict[str, Any]) -> Di
     rows = complete_admitted_files(root, task_id, settled)
     missing = [f"{row.get('label') or 'attachment'} ({row.get('reason') or 'staging_failed'})"
                for row in rows if row.get("status") != "staged"]
-    if (unread := int(settled.get("attachment_declared") or 0) - len(rows)) > 0:
-        missing.append(f"{unread} more: read the new work's own input manifest")
-    return {**facts, **({"files_not_staged": missing} if missing else {}),
+    unread = int(settled.get("attachment_declared") or 0) - len(rows)
+    return {**facts, **({"files_not_staged": missing} if missing else {}), **({"files_unread": unread} if unread > 0 else {}),
             **({"source_note": settled["source_note"]} if settled.get("source_note") else {})}
 
 
@@ -359,7 +361,9 @@ def routing_act_lines(acts: Any) -> list:
                         f" ({act['source_note']})" if act.get("source_note") else "",
                         ", explicit retry via start_task available" if act.get("retry_available") else "",
                         f", files not staged: {'; '.join(act['files_not_staged'])}" if act.get("files_not_staged") else
-                        f", {act['files_not_attached']} file(s) not attached" if act.get("files_not_attached") else ""))
+                        f", {act['files_not_attached']} file(s) not attached" if act.get("files_not_attached") else "",
+                        f", no outcome read for {act['files_unread']} file(s): see the new work's own input manifest"
+                        if act.get("files_unread") else ""))
 
     return [f"- {act.get('action') or '?'} → {where(act)}: {act.get('status') or 'unknown'}{note(act)}, "
             f"recorded {act.get('ts') or '?'}" for act in sorted(acts, key=lambda row: str(row.get("ts") or ""))]

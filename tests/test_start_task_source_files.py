@@ -365,7 +365,7 @@ def _told(tmp_path, ctx):
     return [line for message in messages for line in message["content"].splitlines() if line.startswith("- ")]
 
 
-@pytest.mark.parametrize("declared", [2, 5], ids=["all-listed", "more-declared"])
+@pytest.mark.parametrize("declared", [2, 5, 0], ids=["all-listed", "more-declared", "no-outcome-recorded"])
 def test_a_start_answers_with_pending_files_and_its_landing_names_each_one_left_out(tmp_path, declared):
     from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
 
@@ -378,12 +378,14 @@ def test_a_start_answers_with_pending_files_and_its_landing_names_each_one_left_
     assert _told(tmp_path, ctx) == []
     write_task_result(tmp_path, event["task_id"], STATUS_SCHEDULED, attachment_manifest=[
         {"ordinal": 0, "status": "rejected", "reason": "copy_failed", "label": "table.csv"},
-        {"ordinal": 1, "status": "staged", "reason": "", "label": "report staged at start.txt"}],
+        {"ordinal": 1, "status": "staged", "reason": "", "label": "report staged at start.txt"}] if declared else [],
         **({"task_contract": {"attachment_manifest_ref": {"count": declared}}} if declared > 2 else {}),
         promotion_admission={"status": "scheduled", "routing_token": event["routing_token"]})
     [line] = _told(tmp_path, ctx)
-    more = "; 3 more: read the new work's own input manifest" if declared > 2 else ""
-    assert f": scheduled, files not staged: table.csv (copy_failed){more}, recorded" in line, line
+    unread = {2: 0, 5: 3, 0: 2}[declared]  # an outcome nobody read is never called a refusal
+    said = (", files not staged: table.csv (copy_failed)" if declared else "") + (
+        f", no outcome read for {unread} file(s): see the new work's own input manifest" if unread else "")
+    assert f": scheduled{said}, recorded" in line, line
     assert "report staged at start.txt" not in line and _told(tmp_path, ctx) == []
 
 

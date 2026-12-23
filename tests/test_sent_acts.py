@@ -139,6 +139,28 @@ def test_a_start_is_answered_at_once_and_its_landing_carries_what_admission_knew
     assert boundary(desk, ctx)[0] is False
 
 
+@pytest.mark.parametrize("receipt", ["written", "failed"])
+def test_a_real_admission_is_told_once_with_the_file_it_could_not_take(desk, tmp_path, monkeypatch, receipt):
+    """The supervisor's own admission, staging included. A receipt line that failed changes nothing: the work is queued."""
+    plan = tmp_path / "plan.txt"
+    plan.write_text("plan\n", encoding="utf-8")
+    desk.work(TELLER)
+    ctx = desk.teller(client_message_id="owner-words", chat_attachment_uploads=[
+        {"path": str(plan), "label": "plan.txt"}, {"path": str(tmp_path / "gone.txt"), "label": "gone.txt"}])
+    _start_task(ctx, "Draw the east case.", title="East case", workspace="none")
+    tid = desk.lane[0]["task_id"]
+    if receipt == "failed":
+        monkeypatch.setattr("ouroboros.project_dialogue.append_chat_annotation", lambda *_a, **_k: False)
+    desk.catch_up()
+    admission = load_task_result(desk.root, tid)["promotion_admission"]
+    assert [task["id"] for task in desk.pending] == [tid] and admission["status"] == (
+        "scheduled" if receipt == "written" else "unconfirmed")
+    shown, [row] = boundary(desk, ctx)
+    assert shown and f"→ East case ({tid}): scheduled, files not staged: gone.txt (source_missing), recorded" in row["content"], row
+    desk.tick()
+    assert boundary(desk, ctx)[0] is False and not letters(desk.mail(TELLER)) and desk.owed() == {}, "it owes no letter"
+
+
 def test_the_owner_message_list_leaves_out_this_works_own_acts(desk):
     """My own act on a message of my human's is told in its own row; the list of what was done with that message keeps
     another turn's acts and its own comparison."""
