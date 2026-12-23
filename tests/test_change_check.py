@@ -114,8 +114,8 @@ def test_the_check_starts_only_when_asked_and_no_other_workflow_waits_for_it():
     assert triggers["push"] == {"branches": ["ouroboros"], "paths": [".github/workflows/change-check.yml"]}
     assert CHECK["jobs"]["plan"]["if"] == "github.event_name == 'workflow_dispatch'"  # that push only introduces the file
     assert CHECK["jobs"]["check"]["needs"] == "plan"
-    assert not [path.name for path in WORKFLOWS.glob("*.yml")
-                if path.name != "change-check.yml" and "change-check" in path.read_text(encoding="utf-8")]
+    assert not [path.name for path in WORKFLOWS.glob("*.yml") if path.name != "change-check.yml"
+                and "change-check" in str(yaml.safe_load(path.read_text(encoding="utf-8")))]  # a comment starts nothing
 
 
 def test_the_check_reads_the_repository_and_writes_nothing():
