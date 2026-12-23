@@ -479,7 +479,7 @@ def a_places_turn(desk, **facts):
     places.connect_place(desk.root, connector="bridge", provider="slack", account_id="acme", label="Slack", wakes=["direct_message"])
     admission = admit_presence_turn(drive_root=desk.root, authenticated_transport_skill="bridge", provider="slack",
                                     account_id="acme", conversation_id="D1")
-    task = capture_presence_event(admission, PresenceTurnEvent("event-1", "slack", "acme", "D1", "", "slack:acme:D1", {
+    task = capture_presence_event(admission, PresenceTurnEvent("event-1", "slack", "acme", "D1", "", "slack:acme:D1:0", {
         "platform_actor_id": "U1", "display_name": "Example person"}, {}, {}, "Send me the report.", facts=("direct_message",)),
         drive_root=desk.root)
     metadata = {**task["metadata"], **facts}
