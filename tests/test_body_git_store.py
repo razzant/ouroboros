@@ -196,6 +196,7 @@ def test_nothing_a_marked_store_holds_is_pruned(world):
 def test_what_a_shared_clone_uses_stays_whoever_collects(world, tmp_path, by_hand):
     """A branch the clone was made from is deleted here, and its commits grow older than Git's two weeks."""
     git(world.body, "config", "--unset", "gc.pruneExpire")
+    git(world.body, "config", "gc.worktreePruneExpire", "never")  # another term: it says nothing about objects
     assert world.due() and world.pass_() == "done" and not world.due(), "a store at rest gets the setting, once"
 
     git(world.body, "fetch", "-q", "--no-tags", world.url, f"{world.foreign('work')}:refs/heads/work")
@@ -232,16 +233,42 @@ def test_a_clock_that_cannot_be_stopped_is_named_and_does_not_run_in_the_pass(wo
     assert world.due() and world.pass_() == "done" and not world.due() and not world.row()["errors"]
 
 
-def test_the_row_of_a_long_pass_waits_for_a_busy_store(world, monkeypatch):
-    record, refusals = maintenance_jobs.record, iter([True, True])
+def test_a_pass_that_failed_before_the_term_existed_does_not_hold_it_back(world, monkeypatch):
+    """The row an older body left names no clock; the failed collection itself still waits for other packs."""
+    world.crowd()
+    left = {key: value for key, value in body_git_store._seen(world.body).items() if key != "expires"}
+    maintenance_jobs.record(world.root, LANE, state="failed", left=left, errors=["no space"])
+    assert not world.due()
+    git(world.body, "config", "--unset", "gc.pruneExpire")
+    monkeypatch.setattr(body_git_store, "_collect", None)
+    assert world.due() and world.pass_() == "failed" and not world.due() and world.row()["errors"] == ["no space"]
+    assert git(world.body, "config", "--local", "gc.pruneExpire").stdout == "never\n"
 
-    def busy_twice(*args, **facts):
-        if next(refusals, False):
-            raise store.StoreBusy("busy")
+
+def test_the_row_of_a_long_pass_waits_while_others_write_the_store(world, monkeypatch):
+    record, refusals = maintenance_jobs.record, ["contention", "contention"]
+
+    def refused(*args, **facts):
+        if refusals:
+            raise store.StoreBusy("busy", reason=refusals.pop(0))
         return record(*args, **facts)
-    monkeypatch.setattr(maintenance_jobs, "record", busy_twice)
+    monkeypatch.setattr(maintenance_jobs, "record", refused)
+    monkeypatch.setattr(body_git_store.time, "sleep", lambda _seconds: None)
     world.crowd()
     assert world.pass_() == "done" and world.row()["left"]["packs"] <= 2
+    refusals.append("uninspectable")  # waiting would not end this one
+    world.crowd("later")
+    assert world.pass_() == "pending" and not refusals
+
+
+@pytest.mark.parametrize("text, says", [
+    ("[gc]\n\tpruneExpire = never\n", "never"), ("[gc] pruneexpire=2.weeks.ago", "2.weeks.ago"),
+    ('[gc]\r\n\tPRUNEEXPIRE = "Never" # kept\r\n', "never"), ("[gc]\n\tpruneExpire = now\n\tpruneExpire = never\n", "never"),
+    ("[gc]\n\tworktreePruneExpire = never\n", ""), ("[gc]\n\t# pruneExpire = never\n", ""), (None, "")])
+def test_the_term_a_repositorys_own_configuration_names(tmp_path, text, says):
+    if text is not None:
+        (tmp_path / "config").write_bytes(text.encode("utf-8"))
+    assert body_git_store.term(tmp_path) == says
 
 
 def test_completing_a_store_changes_no_ref_whatever_the_persons_fetch_settings_say(world):

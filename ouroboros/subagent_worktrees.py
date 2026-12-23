@@ -17,7 +17,8 @@ metadata (``worktree add`` marks a new worktree "initializing" against ``prune``
 The legacy whole-file registry ``state/subagent_worktrees.json`` is imported at startup.
 
 Snapshot blobs live in the source's object database; once a pin goes they are
-ordinary unreachable objects that the repository's own ``git gc`` removes.
+ordinary unreachable objects that the repository's own ``git gc`` removes (the
+app's own checkout keeps them: ``body_git_store``).
 """
 
 from __future__ import annotations
