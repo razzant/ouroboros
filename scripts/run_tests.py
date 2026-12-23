@@ -5,6 +5,9 @@
     python scripts/run_tests.py --selected --base HEAD  commit/PR floor + affected tests, with both lanes
     python scripts/run_tests.py --selected --keep-going ...  the same, but a red lane does not skip the next
     python scripts/run_tests.py --selected --each-commit ...  also what each first-parent commit since --base changed
+    python scripts/run_tests.py --whose --base B [TESTS]  a change's affected (or the named) test modules; each red runs again
+                                                 alone, then on B, and the last lines say what the change broke and what
+                                                 was red before it (--screens: the browser tests it touches)
     python scripts/run_tests.py --node            only the complete Node lane (CI runs it as its own step)
     python scripts/run_tests.py --evidence-dir DIR  pytest diagnostics in DIR/<phase>, passed by argv; with --node, DIR/node.json
     python scripts/run_tests.py tests/test_x.py  focused run; every argument is forwarded to pytest
@@ -459,6 +462,130 @@ def _selected(args, evidence) -> int:
     return code
 
 
+def _change_passes(args, named, root) -> tuple:
+    """``(selection, passes, web test files)`` of a ``--whose`` run: the tests its caller named, else those the change
+    affects; with ``--screens`` the browser tests of either (``scripts/browser_select.py``), in one session."""
+    from ouroboros import preflight_runner as gate
+    from ouroboros.preflight_inventory import repeat_pass, selection_passes
+    from ouroboros.preflight_node import candidate_node_tests
+    from ouroboros.preflight_probe import write_worker_probe
+    from ouroboros.test_selection import TestSelection, _git, policy_digest, select_tests
+
+    if missing := [path for path in named if not (REPO / path.split("::", 1)[0]).is_file()]:
+        raise ValueError("this checkout has no " + ", ".join(missing))
+    if not named and not args.screens:
+        selection = select_tests(REPO, base=args.base or "HEAD", extra_tests=args.extra_test, full_tests=args.full_tests,
+                                 test_reason=args.test_reason, whole_node=args.defer_full)
+        if args.defer_full and selection.tier == "full":
+            selection = _defer_full(selection)
+        return (selection, selection_passes(selection, probe_module=write_worker_probe(root), temp_root=root),
+                candidate_node_tests(REPO) if selection.node_tests is None else list(selection.node_tests))
+    base = _git(REPO, "rev-parse", "--verify", f"{args.base or 'HEAD'}^{{commit}}").decode().strip()
+    modules, web = ([path for path in named if path.startswith("web/") is wanted] for wanted in (False, True))
+    if args.screens and not named:
+        from scripts import browser_select
+
+        plan = browser_select.plan(base, "HEAD")
+        modules = plan["args"]
+        for row in plan["dropped"]:
+            print(f"=== screens: {row['module']} does not run: {row['why']}", flush=True)
+    selection = TestSelection("selected", base, tuple(modules), (), (), policy_digest(), len(modules))
+    if not args.screens:
+        return selection, selection_passes(selection, probe_module=write_worker_probe(root), temp_root=root) if modules else [], [
+            path.removeprefix("web/") for path in web]
+    flags = ["-m", "ui_browser", "-p", "timeout", "--timeout=900", "-vv", "--tb=short"]
+    write_worker_probe(root)  # ``_run`` records the admission beside it
+    return selection, [repeat_pass(gate._make_pass("screens", ["tests/", *flags, "-p", ""]), modules, "screens", alone=False,
+                                   temp_root=root, inventory_dir=root)] if modules else [], []
+
+
+def _whose(args, evidence, named) -> int:
+    """Run a change's tests and say whose each red is: the commit gate's own comparison (``ouroboros/preflight_whose.py``).
+
+    What is red runs again alone, then on ``--base`` in a tree of its own, since this checkout is its author's. The last
+    lines are the answer; ``whose.json`` and the job's summary keep it. Only a red the change broke, one that got no
+    answer and a run that did not finish fail.
+    """
+    from ouroboros import preflight_whose as whose
+    from ouroboros.preflight_inventory import inventory_problem, launch_args, read_inventory
+    from ouroboros.preflight_lanes import Lanes
+    from ouroboros.preflight_node import run_node_tests
+    from ouroboros.preflight_probe import probe_dir, record_admission
+    from ouroboros.test_evidence import EVIDENCE_POINTER, TEST_DURATIONS_ENV
+
+    root, scratch = evidence or pathlib.Path(tempfile.mkdtemp(prefix="ouroboros-whose-")), pathlib.Path(tempfile.mkdtemp(prefix="whose-"))
+    root.mkdir(parents=True, exist_ok=True)
+    (scratch / EVIDENCE_POINTER).write_text(str(root), encoding="utf-8")
+    os.environ.pop(TEST_DURATIONS_ENV, None)  # a file asked only for its red tests is no weight
+    try:
+        selection, passes, web = _change_passes(args, named, root)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        print(f"nothing ran: {exc}", file=sys.stderr)
+        return 2
+    print(f"=== whose: {len(selection.files)} Python modules, {len(web)} web test files; base {selection.base}", flush=True)
+    unfinished = []
+
+    def run_pytest(spec, _left, *node):
+        command = [sys.executable, "-m", "pytest", *launch_args(spec.args), "--ci-evidence-dir", str(root / spec.label)]
+        code = _run(spec.label, lambda admitted: record_admission(root, admitted) or command, lanes.worktree, *node)
+        if code not in (0, 1, _PYTEST_EXIT_NO_TESTS):
+            unfinished.append(f"{spec.label} ended with {code}")
+        return code, "", ""
+
+    def run_web(_left, files, **alone):
+        result = run_node_tests(lanes.worktree, scratch, None, 20_000, files, **alone) or {}
+        print(f"\n=== node: {len(files)} file(s), exit {result.get('returncode')}\n{result.get('error') or ''}", flush=True)
+        if result.get("returncode") not in (0, 1) or result.get("reap_error"):
+            unfinished.append(f"the Node lane ended with {result.get('returncode')}")
+        return {**result, "reap_error": ""}
+
+    class Beside(Lanes):
+        def _set_to(self, commit):  # the base stands beside the author's checkout, which stays as it is
+            self.worktree = scratch / "base"
+            added = subprocess.run(["git", "worktree", "add", "--detach", "--quiet", str(self.worktree), commit], cwd=str(REPO),
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace")
+            return "" if added.returncode == 0 else added.stderr.strip() or f"git exited {added.returncode}"
+
+    lanes = Beside({"path": root}, REPO, root, None, 20_000, run_pytest=run_pytest, run_web=run_web, run_git=None)
+    previous, red, inventory, record = os.environ.get("PYTHONPATH"), [], {}, None
+    ran = skipped = 0
+    os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(probe_dir(root)), previous)))
+    try:
+        node = lanes.web(web) if web else {}
+        lanes.node = [node["node"]] if node.get("node") else []  # the passes run the Node the lane ran
+        for spec in passes:
+            code = lanes.pytest(spec)[0]
+            journal = root / f"inventory-{spec.label}.jsonl"
+            session, (inventory[spec.label], problem) = whose.read_session(journal), read_inventory(root, spec.label)
+            ran, skipped = ran + len(session.finished - session.skipped), skipped + len(session.skipped)
+            if found := whose.red_session(code, journal):
+                red.append((spec, found))
+            elif problem and code in (0, 1):
+                unfinished.append(f"{spec.label}: {problem}")
+        red_web = whose.red_session(node.get("returncode"), node.get("journal"))
+        if red or red_web:
+            record = lanes.without_change(*lanes.with_change(passes, red, red_web), [selection.base])
+        if not named and not args.screens and (problem := inventory_problem(selection, inventory, record)):
+            unfinished.append(problem)
+    finally:
+        os.environ.pop("PYTHONPATH") if previous is None else os.environ.update(PYTHONPATH=previous)
+        subprocess.run(["git", "worktree", "remove", "--force", str(scratch / "base")], cwd=str(REPO), capture_output=True)
+    if not ran and not node.get("ran"):
+        unfinished.append("no test ran")
+    count = {key: len((record or {}).get(key, ())) for key in ("broken", "before", "flaky", "unsettled")}
+    text = "\n".join([*([whose.render(record, 200_000)] if record else []), *(f"DID NOT FINISH: {why}" for why in unfinished),
+                      f"Against {selection.base[:12]}: {count['broken']} broken by this change, {count['before']} red before it, "
+                      f"{count['flaky']} red once, {count['unsettled']} not established; {ran:,} Python tests ran"
+                      + (f", {skipped:,} skipped (they check nothing here)" if skipped else "") + "."])
+    (root / "whose.json").write_text(json.dumps({"base": selection.base, "ran": ran, "skipped": skipped, "unfinished": unfinished,
+                                                 "reds": record}, indent=1) + "\n", encoding="utf-8")
+    print(f"\n=== whose\n{text}", flush=True)
+    if destination := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(destination, "a", encoding="utf-8") as stream:
+            stream.write(f"```text\n{text[:60_000]}\n```\n")
+    return int(bool(unfinished or record and whose.stops(record)))
+
+
 def _defer_full(selection, fell_back=None):
     """A full escalation this leg leaves to the landed matrix, which runs full on Windows in eight shards.
 
@@ -532,6 +659,11 @@ def main(argv: list[str] | None = None, *, caller_dir: pathlib.Path | None = Non
     parser.add_argument("--each-commit", action="store_true",
                         help="with --selected: also select what each first-parent commit since --base changed, "
                              "which their net diff hides once a later commit reverts it (the post-merge window)")
+    parser.add_argument("--whose", action="store_true",
+                        help="run the change's affected test modules, or the named ones, then each red again alone and on "
+                             "--base: what the change broke fails, what was red before it is named")
+    parser.add_argument("--screens", action="store_true",
+                        help="with --whose: the browser tests of the change (scripts/browser_select.py), or the named ones")
     parser.add_argument("--node", action="store_true", help="only the complete Node lane, owned like every pass")
     parser.add_argument("--lane-pass", choices=("parallel", "exclusive"),
                         help="one CI pass over test targets; keeps the gate's -m, process and timeout policy")
@@ -548,9 +680,15 @@ def main(argv: list[str] | None = None, *, caller_dir: pathlib.Path | None = Non
         print(f"{REPO} is not an Ouroboros checkout (no tests/conftest.py)", file=sys.stderr)
         return 2
     point_at_durations()
+    if args.whose:
+        if args.selected or args.node or args.lane_pass or args.each_commit or any(arg.startswith("-") for arg in pytest_args):
+            parser.error("--whose takes --base, --screens, --defer-full, widening and test modules")
+        return _whose(args, evidence, [pathlib.PurePath(arg).as_posix() for arg in pytest_args])
+    if args.screens:
+        parser.error("--screens requires --whose")
     if not args.selected and (args.base or args.extra_test or args.full_tests or args.test_reason or args.defer_full
                               or args.keep_going or args.each_commit):
-        parser.error("--base, --defer-full, --keep-going, --each-commit and widening options require --selected")
+        parser.error("--base, --defer-full, --keep-going, --each-commit and widening options require --selected or --whose")
     if args.node:
         if args.selected or pytest_args or args.lane_pass:
             parser.error("--node runs only the Node lane")

@@ -228,7 +228,8 @@ def _entries(record: dict) -> list:
             + (f"\n    without the change it says: {_said(_texts(row['failures_without']))}" if row.get("failures_without") else "")
             for row in rows]))
     if rows := record["unsettled"]:
-        found.append((f"NOT ESTABLISHED WHOSE ({len(rows)}): ask again by repeating the call", [
+        why = "".join(f"; {commit[:12]} could not be checked out ({_said([problem])})" for commit, problem in record.get("unasked", {}).items())
+        found.append((f"NOT ESTABLISHED WHOSE ({len(rows)}): ask again by repeating the call{why}", [
             f"{label(row['id'])} {_failed(row) + ' ' if row.get('failures') else ''}: {row['why']}" for row in rows]))
     if rows := record["before"]:
         found.append((f"RED WITHOUT THIS CHANGE TOO ({len(rows)}), so it does not count against it", [

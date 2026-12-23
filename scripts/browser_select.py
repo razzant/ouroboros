@@ -1,26 +1,20 @@
 #!/usr/bin/env python3
-"""Which browser tests a post-merge window runs: the selection rule of the browser check (pilot).
+"""Which browser tests a change touches, and which jobs of .github/workflows/change-check.yml it needs.
 
-    python3 -I -S scripts/post_merge_browser_select.py scope --base SHA --head SHA
-    python3 -I -S scripts/post_merge_browser_select.py plan --base SHA --head SHA --out plan.json
-        [--durations ci-durations.json] [--budget-seconds N] [--args-out args.txt]
+    python3 -I -S scripts/browser_select.py legs --base SHA --head SHA --systems "linux windows" [--tests "MODULE ..."]
 
-.github/workflows/post-merge-browser.yml (owner choice 1, 2026-11-25: a narrow, non-blocking browser check of the
-windows that change the interface; a pilot until 2026-12-10 or the first release after v7.12.1) runs a small
-set chosen here, browserless and deterministic, from the window's first-parent commits BASE..HEAD. post-merge.yml's
-window job runs `scope` to decide whether to start that workflow; its `check` job asks again before it installs
-anything, then runs `plan`.
+`scripts/run_tests.py --whose --screens` runs what `plan` chooses here, browserless and deterministic, from the
+first-parent commits BASE..HEAD (owner's choice, 2026-12-22: a change's own screens, before its merge; the full browser
+lane stays with the release and with whoever starts it).
 
 - A module is a `ui_browser` module when its code declares the marker: a `pytestmark`, or a decorator of a test, a
   test class or a method of one, read with `ast` (a module that does not parse counts by its text, or as the base
   declared it, and runs whole, so its collection error surfaces). A string or a comment that mentions the marker
   declares nothing.
-- The check APPLIES when a commit of the window touches `web/**`, a `ui_browser` module (at the head, or at the base
-  where the window deleted it or took its marker away), a file under `tests/` that such a module names (a helper or a
-  fixture), or the browser lane every browser test loads (SHARED: tests/browser_lane.py and the conftests), which
-  runs the sentinels. That is the owner's scope; dependencies (uv.lock, pyproject.toml), the CI runners and the
-  setup action stay with the release and manual lanes. Otherwise the window is NOT APPLICABLE: nothing runs, and
-  nothing is green.
+- The screens APPLY when a commit touches `web/**`, a `ui_browser` module (at the head, or at the base where the change
+  deleted it or took its marker away), a file under `tests/` that such a module names (a helper or a fixture), or the
+  browser lane every browser test loads (SHARED: tests/browser_lane.py and the conftests), which runs the sentinels.
+  Dependencies (uv.lock, pyproject.toml), the CI runners and the setup action stay with the release and manual lanes.
 - Candidates are the `ui_browser` modules at the head: (1) a changed module; (2) a module whose name holds the stem of a
   changed `web/` file (`web/room_work.css` → `test_room_work_browser.py`); (3) a module that names a changed `web/`
   file (`chat_cards.js`), test helper or fixture, or imports from a changed module whose change reaches beyond its
@@ -28,26 +22,16 @@ anything, then runs `plan`.
   runs those tests (a hunk that only deletes lines, or removes a base line outside the base's tests, is confined to
   none: the module runs whole). A changed test that
   the lane's `-m ui_browser` deselects (a Docker-only test) is EXCLUDED by the lane, named, never passed. A file or stem more than WIDE modules name (`chat.js`, `style.css`, the stem `chat`) is a hub: it
-  selects nothing apart from the module named exactly after it, and stays with the release lane. Within a tier the
-  window's commits take turns (each commit's cheapest candidate first), so one large merge cannot crowd out the
-  others of a burst; then the cheaper candidate first.
+  selects nothing apart from the module named exactly after it, and stays with the full lane. Within a tier the
+  change's commits take turns, so one large commit cannot crowd out the others.
 - The SENTINELS, the WebKit scenarios whose product regressions reached the 7.12.0 release lane, always run as their
-  tests (every engine and parameter the test declares), and run first: pytest runs each test once, in its module's
-  order wherever an argument overlaps a wider one, so scripts/post_merge_browser.py (a plugin of the head session)
-  moves the two exact cases to the front of the collected items. A sentinel whose test the head no longer defines is
-  named, never passed to pytest; scripts/post_merge_browser.py names a scenario the session did not collect or
-  complete. An applicable window whose plan has nothing to run (no candidate, no sentinel the head defines) is not
-  runnable: scripts/post_merge_browser.py reports it CHECKED PARTIALLY, naming the missing sentinels, and no browser
-  is installed.
-- The plan takes candidates in that order while the estimate fits BUDGET_SECONDS and at most MAX_MODULES of them; the
-  rest are DROPPED and named with their reasons. The estimate counts each node once: the run's frozen weight table
-  (scripts/ci_shard_plan.py `ci-durations.json`, `ui_nodes`, milliseconds) times a node; a candidate the table does
-  not time weighs the table's median module and is counted as unknown; a sentinel's nodes count under the sentinel.
+  tests (every engine and parameter the test declares). A sentinel whose test the head no longer defines is not passed.
+- The plan takes candidates in that order, at most MAX_MODULES of them; the rest are DROPPED and named.
 - `browser`-marked modules without `ui_browser` run in no lane and are not candidates; neither are the tests that
   need the Caddy only the full lane installs (EXCLUDED, named as excluded by the lane): a module of such tests runs
   its other tests by their ids.
 
-Stdlib only: the window job runs `scope` on the runner's bare interpreter.
+Stdlib only: the workflow asks for its `legs` on the runner's bare interpreter.
 """
 from __future__ import annotations
 
@@ -56,17 +40,12 @@ import ast
 import json
 from pathlib import Path, PurePosixPath
 import re
-import statistics
 import subprocess
 import sys
 
 REPO = Path(__file__).resolve().parents[1]
 WIDE = 10  # a file named by more modules than this is a hub: naming it selects nothing
-MAX_MODULES = 24
-# The plan's estimated test phases. A dry run over the post-merge windows of 18–25.11.2026 measured a median plan of
-# 31.1 minutes against a median Linux leg of 60.5 minutes in the windows it applies to.
-BUDGET_SECONDS = 2100
-SESSION_FACTOR = 1.3
+MAX_MODULES = 24  # what the pilot of November 2026 gave one runner; its median plan took half an hour
 MIN_STEM = 4  # shorter stems (`app`, `ws`) match by accident
 CADDY = "needs the Caddy only the full lane installs"
 # A module or a test (its node id without parameters) the plan never passes: those that start a Caddy proxy. The rest of
@@ -77,16 +56,15 @@ EXCLUDED = {"tests/test_separate_ui_browser.py": CADDY,
                 "test_copied_builtin_parent_recovers_a_broken_selected_setup",
                 "test_builtin_recovery_is_a_whole_working_page_before_and_after_auth")}}
 DESELECTED = "`-m ui_browser` deselects it (a Docker-only or unmarked test)"
-# (scenario, the web/ files it guards): the 7.12.0 release lane found these WebKit-only product regressions
-# (web/modules/chat_cards.js: job 137377977467; web/room_work.css: job 138790711236).
+# The 7.12.0 release lane found these WebKit-only product regressions (web/modules/chat_cards.js: job 137377977467;
+# web/room_work.css: job 138790711236).
 SENTINELS = (
-    ("tests/test_living_cards_browser.py::test_chat_repaint_keeps_place_across_face_switch_and_temp_rows[webkit]",
-     ("web/modules/chat_cards.js",)),
-    ("tests/test_room_work_browser.py::"
-     "test_a_queued_row_says_behind_which_work_it_stands_and_never_overflows[webkit-282]", ("web/room_work.css",)),
+    "tests/test_living_cards_browser.py::test_chat_repaint_keeps_place_across_face_switch_and_temp_rows[webkit]",
+    "tests/test_room_work_browser.py::"
+    "test_a_queued_row_says_behind_which_work_it_stands_and_never_overflows[webkit-282]",
 )
 # The browser lane every browser test loads, whatever it selects (owner choice 1: web/, browser tests, their helpers and
-# the lane's own infrastructure): a change here can break any browser test, so the window runs the sentinels.
+# the lane's own infrastructure): a change here can break any browser test, so the change runs the sentinels.
 # Browser modules live in tests/ itself, so the conftests they load are these two.
 SHARED = ("tests/browser_lane.py", "tests/conftest.py", "conftest.py")
 
@@ -116,13 +94,6 @@ def window_commits(base: str, head: str, cwd: Path = REPO) -> list[dict]:
         files = git("diff", "--name-only", "-z", "--no-renames", f"{sha}^1", sha, cwd=cwd).split("\0")
         rows.append({"sha": sha, "files": sorted(path for path in files if path)})
     return rows
-
-
-def first_parent(sha: str, cwd: Path = REPO) -> str:
-    """`sha^1`, or "" for a root commit: a merge is named only when it is the window's one commit after its base."""
-    done = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{sha}^1^{{commit}}"], cwd=cwd,
-                          capture_output=True, text=True)
-    return done.stdout.strip() if done.returncode == 0 else ""
 
 
 def _marks(expression) -> bool:
@@ -195,7 +166,7 @@ def _named_by(path: str, index: dict[str, set[str]]) -> set[str]:
 
 def applicability(changed: list[str], head_modules: dict[str, str], base_modules=(),
                   index: dict[str, set[str]] | None = None) -> tuple[bool, str]:
-    """(applies, why) for the files the window's commits touched."""
+    """(applies, why) for the files the change's commits touched."""
     index = token_index(head_modules) if index is None else index
     web = [path for path in changed if path.startswith("web/")]
     if web:
@@ -209,7 +180,7 @@ def applicability(changed: list[str], head_modules: dict[str, str], base_modules
     shared_ = [path for path in changed if shared(path)]
     if shared_:
         return True, f"the shared browser infrastructure changed ({', '.join(shared_)}): the sentinels run"
-    return False, ("no commit of the window touches web/, a browser test module, a file such a module names or the "
+    return False, ("no commit of the change touches web/, a browser test module, a file such a module names or the "
                    "shared browser infrastructure")
 
 
@@ -220,7 +191,7 @@ def _span(text: str) -> range:
 
 
 def changed_lines(base: str, head: str, paths, cwd: Path = REPO) -> dict[str, set[int]]:
-    """{module: head line numbers the window changed} from one `git diff -U0 BASE HEAD`; a hunk that only deletes
+    """{module: head line numbers the change changed} from one `git diff -U0 BASE HEAD`; a hunk that only deletes
     lines, or removes or replaces a base line outside the base's tests (a helper, a fixture, an import), adds line 0,
     which no test holds, so its module runs whole (`changed_tests`)."""
     paths = sorted(paths)
@@ -297,29 +268,6 @@ def _under(node: str, prefix: str) -> bool:
     return node == prefix or node.startswith(prefix + ("::" if prefix.endswith(".py") else "["))
 
 
-def _timed(table: dict | None, prefixes, minus=()) -> tuple[int, dict, bool]:
-    """(ms, {chromium, webkit, other} node counts, timed) of the table's nodes under `prefixes`; nodes under `minus`
-    are counted elsewhere (a sentinel's) and add nothing, though they still show the candidate is timed."""
-    weights = (table or {}).get("ui_nodes") or {}
-    total, engines, found = 0, {"chromium": 0, "webkit": 0, "other": 0}, False
-    for node, milliseconds in weights.items():
-        if any(_under(node, prefix) for prefix in prefixes):
-            found = True
-            params = node.rsplit("[", 1)[1] if node.endswith("]") and "[" in node else ""
-            engines["chromium" if "chromium" in params else "webkit" if "webkit" in params else "other"] += 1
-            if not any(_under(node, prefix) for prefix in minus):
-                total += int(milliseconds)
-    return total, engines, found
-
-
-def _fallback(table: dict | None) -> int:
-    """A module the table does not time weighs its median module."""
-    modules: dict[str, int] = {}
-    for node, milliseconds in ((table or {}).get("ui_nodes") or {}).items():
-        modules[node.split("::", 1)[0]] = modules.get(node.split("::", 1)[0], 0) + int(milliseconds)
-    return int(statistics.median(modules.values())) if modules else 60_000
-
-
 def _name_matches(stem: str, modules) -> list[str]:
     return [module for module in modules if f"_{stem}_" in f"_{PurePosixPath(module).stem[len('test_'):].lower()}_"]
 
@@ -328,10 +276,9 @@ def _covers(arg: str, test: str) -> bool:
     return test == arg or test.startswith(arg + "::")
 
 
-def select(commits: list[dict], head_modules: dict[str, str], *, base_modules=(), table: dict | None = None,
-           budget_seconds: int = BUDGET_SECONDS, max_modules: int = MAX_MODULES, wide: int = WIDE,
-           index: dict[str, set[str]] | None = None, lines: dict[str, set[int]] | None = None) -> dict:
-    """The plan of one window: its applicability, candidates with reasons, what runs and what was dropped.
+def select(commits: list[dict], head_modules: dict[str, str], *, base_modules=(), max_modules: int = MAX_MODULES,
+           wide: int = WIDE, index: dict[str, set[str]] | None = None, lines: dict[str, set[int]] | None = None) -> dict:
+    """The plan of one change: its applicability, candidates with reasons, what runs and what was dropped.
 
     `lines` ({module: changed head lines}) narrows a module chosen only for its own change to the tests that hold
     it; without them a changed module runs whole."""
@@ -339,11 +286,8 @@ def select(commits: list[dict], head_modules: dict[str, str], *, base_modules=()
     index = token_index(head_modules) if index is None else index
     lines = lines or {}
     applies, why = applicability(changed, head_modules, base_modules, index)
-    plan = {"format": 2, "applicable": applies, "runnable": False, "reason": why, "changed": changed,
-            "commits": [{"sha": c["sha"], "files": c["files"]} for c in commits],
-            "shared": [path for path in changed if shared(path)],
-            "budget_ms": budget_seconds * 1000, "max_modules": max_modules, "selected": [], "dropped": [],
-            "excluded": [], "wide": [], "sentinels": [], "args": [], "estimate_ms": 0, "unknown_modules": 0}
+    plan = {"applicable": applies, "reason": why, "changed": changed, "shared": [path for path in changed if shared(path)],
+            "selected": [], "dropped": [], "excluded": [], "wide": [], "sentinels": [], "args": []}
     if not applies:
         return plan
     candidates: dict[str, dict] = {}
@@ -390,14 +334,11 @@ def select(commits: list[dict], head_modules: dict[str, str], *, base_modules=()
             if path.startswith("web/") or (path.startswith("tests/") and path not in head_modules):
                 offer_naming(path, number, f"names {PurePosixPath(path).name}")
     plan["wide"] = [hubs[path] for path in sorted(hubs)]
-    for scenario, guards in SENTINELS:
+    for scenario in SENTINELS:
         module, test = scenario.split("::", 1)[0], scenario.split("[", 1)[0]
         spans = collectable_spans(module, head_modules[module]) if module in head_modules else None
-        present = test in {name for _, _, name in spans or ()}
-        plan["sentinels"].append({"scenario": scenario, "test": test, "guards": list(guards), "present": present,
-                                  "estimate_ms": _timed(table, [test])[0] if present else 0})
+        plan["sentinels"].append({"scenario": scenario, "test": test, "present": test in {name for _, _, name in spans or ()}})
     pinned = [row["test"] for row in plan["sentinels"] if row["present"]]
-    fallback = _fallback(table)
     for module, row in list(candidates.items()):
         tests = None if row["whole"] else changed_tests(module, head_modules[module], lines.get(module))
         marked = lane_tests(module, head_modules[module])
@@ -417,47 +358,22 @@ def select(commits: list[dict], head_modules: dict[str, str], *, base_modules=()
             for own in offered.values():
                 own.discard(module)
             continue
-        estimate, engines, timed = _timed(table, tests or [module], minus=pinned)
-        row.update(tests=tests, estimate_ms=estimate if timed else fallback, timed=timed, nodes=engines)
+        row["tests"] = tests
     # Each commit's own candidates take turns, so one large merge cannot crowd out the others of its window.
     rank = {}
     for number in sorted(offered):
-        own = sorted(offered[number], key=lambda m: (candidates[m]["tier"], candidates[m]["estimate_ms"], m))
+        own = sorted(offered[number], key=lambda m: (candidates[m]["tier"], m))
         for position, module in enumerate(own):
             rank[module] = min(rank.get(module, position), position)
-    order = sorted(candidates.values(), key=lambda row: (row["tier"], rank[row["module"]], row["estimate_ms"],
-                                                         row["module"]))
-    used = sum(row["estimate_ms"] for row in plan["sentinels"])  # each node once: a sentinel's under the sentinel
-    for row in order:
-        if len(plan["selected"]) >= max_modules:
-            plan["dropped"].append({**row, "why": f"over the cap of {max_modules} modules"})
-        elif used + row["estimate_ms"] > plan["budget_ms"]:
-            plan["dropped"].append({**row, "why": "over the time budget"})
-        else:
-            plan["selected"].append(row)
-            used += row["estimate_ms"]
-    # A session stopped early keeps the head of the plan: the sentinels first (the head session's plugin moves their
-    # exact cases to the front, whichever argument covers them), then the plan's priority order. pytest runs each
-    # test once however many arguments overlap it.
+    order = sorted(candidates.values(), key=lambda row: (row["tier"], rank[row["module"]], row["module"]))
+    plan["selected"] = order[:max_modules]
+    plan["dropped"] = [{**row, "why": f"over the cap of {max_modules} modules"} for row in order[max_modules:]]
+    # pytest runs each test once however many arguments overlap it.
     chosen = [arg for row in plan["selected"] for arg in row["tests"] or [row["module"]]]
     for arg in [test for test in pinned if not any(_covers(other, test) for other in chosen)] + chosen:
         if not any(_covers(other, arg) for other in plan["args"]):
             plan["args"].append(arg)
-    plan["estimate_ms"] = used
-    plan["unknown_modules"] = sum(not row["timed"] for row in plan["selected"])
-    plan["runnable"] = bool(plan["args"])
-    if not plan["args"]:  # never pytest without arguments (the whole lane): checked partially, nothing installed
-        missing = [row["scenario"] for row in plan["sentinels"] if not row["present"]]
-        plan["reason"] = (f"{why}, but no browser test matches it and the head defines no sentinel"
-                          + (f" (missing: {', '.join(missing)})" if missing else ""))
     return plan
-
-
-def session_seconds(budget_seconds: int) -> int:
-    """The run's `--session-timeout`: the plan's budget plus the lane's measured overhead over its summed test phases
-    (collection, server start; release run 45583955362: 58 min median shard wall against 57.6 min of phases), with
-    room for estimates that run slow. It stops the session between tests: what it never started is named."""
-    return round(budget_seconds * SESSION_FACTOR)
 
 
 def tree_modules(root: Path) -> dict[str, str]:
@@ -491,46 +407,44 @@ def unparsed_at_head(paths, root: Path) -> dict[str, str]:
     return found
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="post_merge_browser_select.py", description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
-    commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("scope", "plan"):
-        command = commands.add_parser(name)
-        command.add_argument("--base", required=True)
-        command.add_argument("--head", required=True)
-        if name == "plan":
-            command.add_argument("--out", type=Path, required=True)
-            command.add_argument("--durations", type=Path)
-            command.add_argument("--budget-seconds", type=int, default=BUDGET_SECONDS)
-            command.add_argument("--args-out", type=Path, help="the pytest arguments of the plan, one per line")
-    args = parser.parse_args(argv)
-    commits = window_commits(args.base, args.head)
+def _change(base: str, head: str) -> tuple:
+    """``(commits, browser modules at the head, those the change deleted or unmarked)``."""
+    commits = window_commits(base, head, REPO)
     modules = tree_modules(REPO)
-    deleted = base_modules(args.base, sorted({path for commit in commits for path in commit["files"]}), modules)
+    deleted = base_modules(base, sorted({path for commit in commits for path in commit["files"]}), modules, REPO)
     modules.update(unparsed_at_head(deleted, REPO))
-    if args.command == "scope":  # whether the window is the owner's scope; an empty plan is the check's to report
-        applies, why = applicability(sorted({path for commit in commits for path in commit["files"]}), modules, deleted)
-        print(f"applicable={'true' if applies else 'false'}")
-        print(f"why={one_line(why)}")
-        return 0
-    table = None
-    if args.durations and args.durations.is_file():
-        table = json.loads(args.durations.read_text(encoding="utf-8"))
+    return commits, modules, deleted
+
+
+def plan(base: str, head: str) -> dict:
+    commits, modules, deleted = _change(base, head)
     touched = {path for commit in commits for path in commit["files"] if path in modules}
-    plan = select(commits, modules, base_modules=deleted, table=table, budget_seconds=args.budget_seconds,
-                  lines=changed_lines(args.base, args.head, touched))
-    plan.update(base=args.base, head=args.head, head_parent=first_parent(args.head), timed=table is not None,
-                session_seconds=session_seconds(args.budget_seconds))
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(plan, indent=1) + "\n", encoding="utf-8")
-    if args.args_out:
-        args.args_out.write_text("".join(arg + "\n" for arg in plan["args"]), encoding="utf-8")
-    print(f"applicable={'true' if plan['applicable'] else 'false'}")
-    print(f"runnable={'true' if plan['runnable'] else 'false'}")
-    print(f"modules={len(plan['selected'])}")
-    print(f"session_seconds={plan['session_seconds']}")
-    print(f"dropped={len(plan['dropped'])}")
+    return select(commits, modules, base_modules=deleted, lines=changed_lines(base, head, touched, REPO))
+
+
+def legs(base: str, head: str, systems: list[str], tests: list[str]) -> tuple[list[str], str]:
+    """The jobs one check needs: ``systems`` for the default lanes, ``screens`` for browser tests. A named browser module
+    runs in no default lane, and any other named one in no browser."""
+    commits, modules, deleted = _change(base, head)
+    if tests:
+        screens = [path for path in tests if path.split("::", 1)[0] in modules]
+        return [*(systems if len(screens) < len(tests) else []), *(["screens"] if screens else [])], "the named tests"
+    applies, why = applicability(sorted({path for commit in commits for path in commit["files"]}), modules, deleted)
+    return [*systems, *(["screens"] if applies else [])], why
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="browser_select.py", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", choices=["legs"])
+    parser.add_argument("--base", required=True)
+    parser.add_argument("--head", required=True)
+    parser.add_argument("--systems", type=str.split, default=["linux", "windows"])
+    parser.add_argument("--tests", type=str.split, default=[])
+    args = parser.parse_args(argv)
+    chosen, why = legs(args.base, args.head, args.systems, args.tests)
+    print(f"legs={json.dumps(chosen)}")
+    print(f"why={one_line(why)}")
     return 0
 
 

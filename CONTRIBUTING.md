@@ -146,7 +146,10 @@ named and does not count against it; what your change broke stops it. Verifier
 changes and `full_tests` run the whole battery (a selected pass is not);
 post-merge CI selects per commit.
 Ordinary PR/branch cloud CI is disabled: local verification and independent
-review remain.
+review remain. `change-check.yml`, started by hand on a branch, runs the tests and
+screens a change affects on Linux and Windows and says which reds are its own
+([DEVELOPMENT §14](docs/development/14-build-and-ci.md#checking-a-change-before-its-merge));
+no merge waits for it.
 Maintainers may dispatch CI for a reviewed candidate; review outside code before
 that secret-bearing run. Release tags retain the full gate.
 

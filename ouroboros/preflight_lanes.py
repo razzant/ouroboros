@@ -110,7 +110,7 @@ class Lanes:
 
     def without_change(self, tries, unanswered, starts) -> dict:
         """The settlement, once each starting commit was asked what stayed red with the change and no earlier one explained."""
-        answers: list = []
+        answers, unasked = [], {}
         for commit in starts:
             known = {row["id"] for row in whose.judge(tries, (), answers)["before"]} if answers else set()
             owed = [node for node in whose.persistent(tries) if node not in known]
@@ -118,13 +118,13 @@ class Lanes:
                 break
             found: dict = {}
             if problem := self._set_to(commit):
-                self.evidence.setdefault("evidence_errors", []).append(f"{commit[:12]} was not asked: {problem}")
+                unasked[commit] = problem
             else:
                 for web in (True, False):
                     if ids := [node for node in owed if node.startswith("web/") is web]:
                         found.update(whose.ask(lambda ids, web=web: self._again(None if web else self.alone, ids, True), ids)[0])
             answers.append((commit, found))
-        return whose.judge(tries, unanswered, answers)
+        return {**whose.judge(tries, unanswered, answers), **({"unasked": unasked} if unasked else {})}
 
     def _set_to(self, commit: str) -> str:
         """Set the checkout to ``commit`` with nothing of the change or of its tests left in it, ignored files included."""

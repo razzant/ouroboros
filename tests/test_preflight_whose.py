@@ -170,7 +170,8 @@ def test_a_starting_commit_that_cannot_be_asked_stops_without_blaming(repo, gate
     verdict, ctx = gate()
     record = _whose(ctx)
     assert record["broken"] == [] and HERE <= _ids(record["unsettled"]) and "BROKEN" not in verdict
-    assert "NOT ESTABLISHED WHOSE" in verdict and ctx._preflight_tests_passed is False
+    assert "NOT ESTABLISHED WHOSE" in verdict and "could not be checked out (the disk is full)" in verdict
+    assert ctx._preflight_tests_passed is False
 
 
 @pytest.mark.parametrize("resolving", [True, False])
