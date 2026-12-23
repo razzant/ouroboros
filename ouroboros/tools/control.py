@@ -598,14 +598,14 @@ def get_tools() -> List[ToolEntry]:
         }, _toggle_consciousness),
         ToolEntry("set_next_wakeup", {
             "name": "set_next_wakeup", "description": (
-                "Choose the next consciousness wake-up, minutes or weeks away: seconds, how long after a wake-up ends the "
-                "next starts, and/or at, a named time; the earlier wins, within the owner's OUROBOROS_BG_WAKEUP_MIN "
+                "Choose the next consciousness wake-up, minutes or weeks away: seconds from a wake-up's end "
+                "and/or at, a named time; the earlier wins, within the owner's OUROBOROS_BG_WAKEUP_MIN "
                 "and, if set, MAX. A wake-up calling this sets its own next; one already pending keeps its time; with "
                 "consciousness off it is stored. A failed wake-up doubles the interval (up to 4 h), a skipped one retries "
                 "after MIN (an exhausted allowance waits for its reset or a changed daily limit), and none starts "
                 "sooner than MIN after the last wake-up, boot or skip. Events never bring a wake-up forward."),
             "parameters": {"type": "object", "properties": {
-                "seconds": {"type": "integer", "description": "The interval, in seconds, after a wake-up ends"},
+                "seconds": {"type": "integer", "description": "Seconds from the end of a wake-up to the next one (the interval)"},
                 "at": {"type": "string", "description": (
                     "A named time: ISO 8601 with an explicit UTC offset or Z, e.g. 2026-11-21T09:00:00+03:00; a time "
                     "without an offset, or not in the future, is refused, and so is one at or before a wake-up already "
