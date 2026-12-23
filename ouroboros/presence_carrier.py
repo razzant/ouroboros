@@ -835,13 +835,13 @@ def adopt_saved_records(rows: Any, drive_root: Any, *, read_for=None, on_gap=Non
     from ouroboros.task_results import load_task_result
 
     for task in rows or ():
-        if not (isinstance(task, dict) and task.get("_presence_turn") and text_turn(task.get("metadata"))):
+        if not (isinstance(task, dict) and task.get("_presence_turn")):
             continue
-        task_id = str(task.get("id") or "")
+        task_id, text = str(task.get("id") or ""), text_turn(task.get("metadata"))
         read = read_for(task_id) if read_for is not None else None
         try:
-            moved = (read(moved_text_turn_binding, drive_root, task_id, task["metadata"]) if read else
-                     moved_text_turn(drive_root, task_id, task["metadata"], unreadable=True))
+            moved = text and (read(moved_text_turn_binding, drive_root, task_id, task["metadata"]) if read else
+                              moved_text_turn(drive_root, task_id, task["metadata"], unreadable=True))
             if _saved_record(task):
                 root = Path(task.get("budget_drive_root") or task.get("drive_root") or drive_root)
                 stored = (read(load_task_result, root, task_id, strict=True) if read else load_task_result(root, task_id)) or {}
@@ -849,7 +849,7 @@ def adopt_saved_records(rows: Any, drive_root: Any, *, read_for=None, on_gap=Non
                     lift_allowance(task, kept_allowance_lift(stored))
                     from ouroboros.owner_model import preserve_carrier
                     task.update(preserve_carrier(stored, task))
-            else:
+            elif text:
                 try:
                     stored = (read(load_task_result, Path(drive_root), task_id, strict=True) or {}) if read else None
                 except (ValueError, TypeError):  # Known malformed result: keep the seed under its existing typed hold.
@@ -861,7 +861,7 @@ def adopt_saved_records(rows: Any, drive_root: Any, *, read_for=None, on_gap=Non
                 _record_return(drive_root, task)
             if moved:  # its Project's work, in that room's slot and folder
                 task.pop("_execution_owner", None)
-            else:
+            elif text:
                 task["_execution_owner"] = {"kind": "presence", "lane": LANE_CONVERSATION, "executor": EXECUTOR_WORKER}
         except Exception as exc:
             if read is not None and on_gap is not None:
