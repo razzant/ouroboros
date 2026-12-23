@@ -137,8 +137,8 @@ def _pending(seen: Dict[str, Any], low: int) -> str:
     if not appointment:
         return ""
     if seen.get("sooner"):
-        return (f" The wake-up appointed for {utc_text(appointment)} comes at {utc_text(seen['sooner'])} instead, no sooner "
-                f"than MIN ({low} s) after the last wake-up, boot or skip; a wait for the spent allowance keeps its own time.")
+        return (f" The wake-up appointed for {utc_text(appointment)} is asked to come at {utc_text(seen['sooner'])} instead: no "
+                f"sooner than MIN ({low} s) after the last wake-up, boot or skip; a wait for the spent allowance keeps its time.")
     if attempt and attempt != appointment:
         return (f" The wake-up appointed for {utc_text(appointment)} is tried again at {utc_text(attempt)}: a skip or refused "
                 "admission set that time, and a choice does not move it.")

@@ -119,7 +119,7 @@ def test_a_sooner_choice_reaches_the_sleep_under_way_and_no_choice_moves_it_late
     assert alarm.next_wake_at == asleep
     chosen = {"seconds": {"seconds": 3600}, "at": {"at": now + 3600}, "both": {"seconds": 7200, "at": now + 3600}}[how]
     said = _call_clock_tool(monkeypatch, now=now, alarm=alarm, **chosen)
-    assert f"appointed for {_iso(asleep)[:19]}Z comes at {_iso(now + 3600)[:19]}Z instead" in said
+    assert f"appointed for {_iso(asleep)[:19]}Z is asked to come at {_iso(now + 3600)[:19]}Z instead" in said
     assert alarm.next_wake_at == clock.store[NEXT_WAKE_STATE_KEY] == clock.store[APPOINTMENT_STATE_KEY] == now + 3600
     for later in ({"seconds": WEEK}, {"at": now + 7200}):
         said = _call_clock_tool(monkeypatch, now=now + 60, alarm=alarm, **later)
@@ -160,7 +160,7 @@ def test_a_sooner_choice_keeps_min_and_moves_no_wait_of_a_skip_nor_a_running_wak
     clock.store.pop(WAKE_TARGET_STATE_KEY, None)
     alarm.start()
     said = _call_clock_tool(monkeypatch, now=skipped + 120, seconds=1800, alarm=alarm)
-    assert "a wait for the spent allowance keeps its own time" in said and alarm.next_wake_at == resets
+    assert "a wait for the spent allowance keeps its time" in said and alarm.next_wake_at == resets
 
 
 def test_a_refused_admission_retries_on_the_ordinary_path_shortened_only_by_a_time_ahead(clock):

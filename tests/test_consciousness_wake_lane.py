@@ -667,8 +667,8 @@ def test_set_next_wakeup_names_a_time_with_its_offset_and_asks_a_pending_sleep_o
         assert f"The wake-up appointed for {iso(pending)} keeps its time: a choice only brings one nearer." in later
         assert stored()[1]["standing_appointment"] == pending and ctx.pending_events == []
         sooner = control._set_next_wakeup(ctx, seconds=900, at=iso(pending - 600))
-        assert (f"The wake-up appointed for {iso(pending)} comes at {iso(pending - 600)} instead, no sooner than MIN (300 s) "
-                "after the last wake-up, boot or skip; a wait for the spent allowance keeps its own time.") in sooner
+        assert (f"The wake-up appointed for {iso(pending)} is asked to come at {iso(pending - 600)} instead: no sooner than MIN "
+                "(300 s) after the last wake-up, boot or skip; a wait for the spent allowance keeps its time.") in sooner
         assert [(event["type"], event["at"]) for event in ctx.pending_events] == [("consciousness_wake_sooner", pending - 600)]
         assert stored()[0] == 900 and stored()[1]["at"] == iso(pending - 600)
         ctx.pending_events.clear()
