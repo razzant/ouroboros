@@ -210,8 +210,8 @@ def _tool_task_metadata(tools: ToolRegistry) -> Dict[str, Any]:
             data[key] = value
     if ctx is not None and getattr(ctx, "task_depth", None) is not None:
         data.setdefault("task_depth", getattr(ctx, "task_depth"))
-    if ctx is not None and getattr(ctx, "budget_drive_root", ""):
-        data.setdefault("budget_drive_root", getattr(ctx, "budget_drive_root"))
+    if ctx is not None and getattr(ctx, "budget_drive_root", "") and not data.get("budget_drive_root"):
+        data["budget_drive_root"] = getattr(ctx, "budget_drive_root")  # an empty one names no root
     return data
 
 
