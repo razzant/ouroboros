@@ -261,9 +261,12 @@ def test_signed_entry_exec_refusal_restores_only_after_reacquiring_the_lock(laun
 def _lifecycle(l, monkeypatch, *, returncode=42, landed=lambda: None, waited=lambda: None):
     """The real lifecycle loop with its process, port and sync boundaries replaced; a second start stops it.
     ``landed`` is what the server lands before it exits ``returncode``."""
+    from tests.test_launcher_generation_custody import Latch
+
     module = l.module
-    for event in ("_shutdown_event", "_agent_restart_requested", "_agent_exit_before_ready"):
+    for event in ("_agent_restart_requested", "_agent_exit_before_ready"):
         monkeypatch.setattr(module, event, threading.Event())
+    monkeypatch.setattr(module, "_shutdown_event", Latch())
     monkeypatch.setattr(module, "_launch_intent", "owner")
     monkeypatch.setattr(module, "_pre_generation_cleanup", lambda: [])
     monkeypatch.setattr(module, "_clear_port_file", lambda: True)

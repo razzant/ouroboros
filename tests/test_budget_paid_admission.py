@@ -719,32 +719,46 @@ def test_at_the_limit_the_pre_pass_asks_nothing_about_a_row_another_hold_keeps(t
     assert rows["ordinary"]["_budget_pause"]["status"] == "paused_before_dispatch"
 
 
-@pytest.mark.parametrize("row, gate", [
-    ({"_is_direct_chat": True, "_conversation_prepare": {"quiet": False}}, True),  # a message saved for after Restart
-    ({"_is_direct_chat": True, "budget_resumed_at": "2026-12-09T00:00:00+00:00"}, True),  # paused before its body
-    ({"_is_direct_chat": True, "_presence_turn": True, "budget_resumed_at": "2026-12-09T00:00:00+00:00"}, False),
-    ({}, False),  # ordinary queued work
-], ids=["restart_saved_message", "resumed_before_body", "place_turn", "ordinary"])
-def test_at_the_limit_the_queue_leaves_the_owners_fresh_input_to_its_start_gate(tmp_path, monkeypatch, row, gate):
+PLACE_ROW = {"_is_direct_chat": True, "_presence_turn": True, "budget_resumed_at": "2026-12-09T00:00:00+00:00",
+             "metadata": {"presence": {}}}
+
+
+@pytest.mark.parametrize("row, project, outcome", [
+    ({"_is_direct_chat": True, "_conversation_prepare": {"quiet": False}}, "", "gate"),  # a message saved for after Restart
+    ({"_is_direct_chat": True, "budget_resumed_at": "2026-12-09T00:00:00+00:00"}, "", "gate"),  # paused before its body
+    (PLACE_ROW, "moved-room", "pause"),  # my human moved it to a Project: their Resume is there
+    (PLACE_ROW, "", "end"),  # a stop returned it to its own place
+    ({}, "", "pause"),  # ordinary queued work
+], ids=["restart_saved_message", "resumed_before_body", "place_turn", "returned_place_turn", "ordinary"])
+def test_at_the_limit_the_queue_leaves_the_owners_fresh_input_to_its_start_gate(tmp_path, monkeypatch, row, project, outcome):
     """B1 (#5062): the owner's fresh direct input on the queue (``usage_admission.start_gate_owns``) is its worker's
     start gate's to decide: at a reached limit the pre-pass asks nothing about it, the sweep writes no pause over it
     and the chooser dispatches it, so that gate concludes it with the spent-budget notice when its route pays (owner
-    answer 1A). A place turn and ordinary queued work that pay keep the queue's pause before dispatch."""
+    answer 1A). Ordinary queued work and a place turn moved to a Project that pay keep the queue's pause before dispatch.
+    One that came back to its own place ends: nobody there could press Resume, so a pause would hold it for good."""
     from ouroboros import usage_admission
+    from ouroboros.projects_registry import bind_task_to_project
+    from ouroboros.task_results import load_task_result
 
     monkeypatch.setenv("OUROBOROS_MODEL", "claudexor@gone::codex=gpt-6-astra")  # pays, with no tariff to read
     monkeypatch.setenv("USE_LOCAL_MAIN", "")
     _queue, _state, workers, sent = _install_queue(tmp_path, monkeypatch)
     asked, route = [], usage_admission.task_route
     monkeypatch.setattr(usage_admission, "task_route", lambda task: asked.append(task.get("id")) or route(task))
+    if project:
+        bind_task_to_project(tmp_path, "queued", project, origin={"absent": "post_hoc_unresolved"})
     workers.PENDING.append({"id": "queued", "admitted_dispatch": "none", "type": "task", "chat_id": 0, "priority": 1,
                             **row})
     workers.assign_tasks()
-    if gate:
+    if outcome == "gate":
         assert asked == [] and [task["id"] for task in sent] == ["queued"] and workers.PENDING == []
-    else:
-        assert asked == ["queued"] and sent == []
+        return
+    assert asked == ["queued"] and sent == []
+    if outcome == "pause":
         assert workers.PENDING[0]["_budget_pause"]["status"] == "paused_before_dispatch"
+    else:
+        ended = load_task_result(tmp_path, "queued")
+        assert workers.PENDING == [] and (ended["status"], ended["reason_code"]) == ("failed", "budget_exhausted")
 
 
 def test_an_unresolvable_route_logs_its_traceback_once_per_work_and_error(data_root, monkeypatch, caplog):

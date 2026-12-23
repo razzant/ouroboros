@@ -173,6 +173,7 @@ Reviewed skills, transport bridges, tools, and widgets are available through [Ou
 - **Continue across restarts.** Self-authored identity and knowledge, retained memory and dialogue, earlier reflections kept as dated history, and version history form one ongoing biography.
 - **Think between requests.** Background consciousness supports reflection, initiative, and preparation outside the immediate request-response loop.
 - **Coordinate a live swarm.** Specialist agents can investigate or act in parallel, share task-tree findings, and return work for integration.
+- **Work through the night.** While work is unfinished, Ouroboros asks a Mac, a Windows PC or a GNOME desktop not to fall asleep: on battery too while something runs, only on mains power while it waits for an hour you named or for its model. It decides for each recurring schedule whether the hour itself matters, and tells you when it does. The screen still goes dark. A closed lid still puts the computer to sleep, other Linux desktops are not asked, nor is the computer under Docker, and some Windows laptops sleep on battery anyway.
 - **Work on external projects.** A separate Git workspace can receive the full task loop while Ouroboros keeps its own repository and governance boundary distinct.
 - **Operate through desktop or CLI.** The native app and gateway-backed command line expose the same managed tasks, progress, artifacts, logs, and schedules.
 - **Organize long-running work.** Project rooms keep working folders, journals, knowledge, task history, and conversations connected to the same identity.
@@ -415,7 +416,7 @@ curl -sG http://127.0.0.1:8765/api/recall --data-urlencode 'row=row:1@…#…'  
 
 The server checks the connection itself: a numeric loopback peer and no `Forwarded`, `X-Forwarded-*` or `X-Real-IP` header. A relay on this computer that adds none looks like a local program, here as on every other route ([docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)). In Docker with ordinary port publishing, run the command inside the container. A tool whose own sandbox blocks network access (Codex in its default workspace-write mode) cannot reach it until that sandbox allows loopback connections. A search across rooms uses the word index when available. Broad searches can take several seconds. A very common word or an unusable index, including one still building, can require a full scan lasting a minute or more. Give `room_id` to search one room. Shapes: [docs/CLIENT_CONTRACT.md](docs/CLIENT_CONTRACT.md).
 
-To change Ouroboros itself, follow [CONTRIBUTING.md](CONTRIBUTING.md): read [docs/CHECKLISTS.md](docs/CHECKLISTS.md) in full, and map [BIBLE.md](BIBLE.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md), and [docs/DESIGN.md](docs/DESIGN.md) by their headings, reading every section relevant to your change in full before editing.
+To change Ouroboros itself, follow [CONTRIBUTING.md](CONTRIBUTING.md): read in full the [docs/CHECKLISTS.md](docs/CHECKLISTS.md) sections it names, and map [BIBLE.md](BIBLE.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md), and [docs/DESIGN.md](docs/DESIGN.md) by their headings, reading every section relevant to your change in full before editing.
 
 #### Configuration
 

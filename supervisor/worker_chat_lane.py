@@ -1356,8 +1356,8 @@ def _defer_chat_for_restart(task: dict, chat_id: int, metadata: Optional[dict], 
         except Exception:  # the row is accepted all the same: a boot its update did not name it to holds it for Resume
             log.warning("Turn %s is saved, but its update's return did not name it", task["id"], exc_info=True)
     text, said = (phrase("turn_saved_for_restart", "Saved for execution after Restart.") if update is None else
-                  phrase("turn_saved_for_update", "Your message is saved. It starts by itself when the update ends; "
-                         "if it does not, press Resume on it."))
+                  phrase("turn_saved_for_update", "Your message is saved. It starts by itself when the update ends or "
+                         "after a Restart. If its card shows Resume, press it."))
     _pool().send_with_budget(chat_id, text, **in_app, **carried(ack, said), role="system", system_type="restart_notice")
 
 

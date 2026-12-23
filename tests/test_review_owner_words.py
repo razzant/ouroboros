@@ -155,6 +155,32 @@ def test_the_retrieving_triad_reads_the_words_in_its_session_task(tmp_path, monk
     assert ABSENT_CONSCIOUS in conscious and OWNER not in conscious
 
 
+@pytest.mark.parametrize("delivery", ["packet", "native"])
+def test_every_critic_of_the_change_reads_the_plan_of_its_work(tmp_path, monkeypatch, delivery):
+    """The plan rides the dynamic half after the owner's words; a work without one keeps its brief as it was."""
+    from tests.test_plan_packet import _planned_work
+
+    set_review_pool(monkeypatch, ["test/reviewer"], **({"delivery": "native"} if delivery == "native" else {}))
+    bare = _triad_prompt(tmp_path, monkeypatch, "root")
+    _planned_work(tmp_path, answered=(1,), task="root")
+    prompt, stable, task = _triad_prompt(tmp_path, monkeypatch, "root")
+    before, after = (bare[0], prompt) if delivery == "packet" else (bare[2], task)
+    title = "## The plan of the work that asks for this review"
+    assert title not in before and after.index(OWNER) < after.index(title) < after.index("one page")
+    assert delivery == "native" or after.index(title) > stable == bare[1]
+
+
+def test_a_packet_that_cannot_hold_the_plan_says_so_and_still_carries_the_change(tmp_path, monkeypatch):
+    from ouroboros.tools import review
+    from tests.test_plan_packet import _planned_work
+
+    set_review_pool(monkeypatch, ["test/reviewer"])
+    monkeypatch.setattr(review, "reviewer_context_window", lambda *_a, **_k: 128_000)
+    _planned_work(tmp_path, answered=(1,), task="root", prose="the plan's own line\n" * 20_000)
+    prompt, _stable, _task = _triad_prompt(tmp_path, monkeypatch, "root")
+    assert "+x = 1" in prompt and "characters do not fit this packet" in prompt and "the plan's own line" not in prompt
+
+
 # --- the two-part brief (Part 2 asks the coupling question) ---------------------------------------------
 
 def _two_part_brief(tmp_path, kind: str) -> tuple[str, str]:

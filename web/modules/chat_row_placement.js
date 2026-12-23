@@ -94,7 +94,7 @@ export function createPlacedCardAnchors({ repaint, updateCount, withStableViewpo
 
     return {
         // Own progress can be a card's first line. A receipt that only names a task needs its card already here.
-        attach(msg, rawTs = '', options = {}) {
+        attach(msg, rawTs = '') {
             const placed = placedCardRow(msg);
             if (!placed) return undefined;
             const { taskId, placement, opensCard, ownRoom } = placed, prior = get(taskId, ownRoom);
@@ -107,7 +107,7 @@ export function createPlacedCardAnchors({ repaint, updateCount, withStableViewpo
                 if (opensCard && msg.cancelable === true) observeCancel(taskId, msg);
                 const changed = fresh && repaint(record);
                 updateCount(record);
-                show(record, rawTs, options);
+                show(record, rawTs);
                 if (fresh && placement === 'reviews') readReviews(taskId);
                 if (fresh && !msg.history_id && record.finished && msg.terminal_receipt) syncHistory();
                 return Boolean(changed || liveCardProjectionChanged(before, record));
