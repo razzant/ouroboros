@@ -163,7 +163,7 @@ def nested_world(root):
     acc3 = account("Both tellings at once.", [acc1, acc2])
     acc4 = account("The same, a season later.", [acc3])
     acc5 = account("Again, with Main's page read anew.", [acc4, b1])
-    outer = account("The whole arc, told last.", [acc5])
+    outer = account("The whole arc, told last. Nothing in it is new.", [acc5])
     assert store.select_account(outer, replaces=[acc5], author=MIND, reason="The latest telling.").ok
     fixes = []
     for target, words in ((a1, "Alpha counted twice, not once."), (b1, "The owner asked twice."),
@@ -181,11 +181,14 @@ def nested_world(root):
 def test_beside_its_first_sentence_an_account_keeps_every_correction_and_counts_my_acceptances(tmp_path):
     """A correction changes what the account says and stays in full; an acceptance of a draft changes no word, so a tight
     window gets all of them as one count with the reader that names each. Whole, the account prints both as before."""
+    from ouroboros.memory_floor import _elements
     from ouroboros.memory_form_facts import _rendered_changes
 
     made = nested_world(tmp_path)
-    entry = next(e for e in _snapshot(tmp_path).story if e["id"] == made["outer"])
-    whole, short = "\n".join(mv._page_lines(entry)), mv._page_short(entry, lead=True)
+    snapshot = _snapshot(tmp_path)
+    table, entry = _elements(snapshot), next(e for e in snapshot.story if e["id"] == made["outer"])
+    whole, short = (mv.render_story(snapshot, table.level(forms & set(table.listed))) for forms in (set(), {("F5l", made["outer"])}))
+    assert "Nothing in it is new." in whole and "Nothing in it is new." not in short and "The whole arc, told last." in short
     count = f"- 1 later acceptance of drafts under it, its text unchanged; memory_read(node_id='{made['outer']}') names each"
     assert whole.count("- acceptance of nested source page") == 1 and "The helper's draft holds." in whole and count not in whole
     assert "acceptance of nested source" not in short and "The helper's draft holds." not in short and short.split("\n").count(count) == 1
