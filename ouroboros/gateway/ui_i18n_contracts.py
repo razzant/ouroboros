@@ -76,7 +76,7 @@ class UiI18nResponse(TypedDict):
     ok: NotRequired[bool]
     language: str  # BCP-47 tag; "" = not chosen (English source renders)
     chosen: bool
-    english: bool  # not chosen or chosen English: entries are empty by construction
+    english: bool  # not chosen or chosen English: entries hold the owner's own pins alone, usually none
     revision: int
     profile: UiI18nProfile | None
     plural_select: dict[str, Any] | None  # {"map": {"0": "other", ...}, "period": int|None}, written by the browser

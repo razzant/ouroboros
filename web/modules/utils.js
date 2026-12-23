@@ -2,7 +2,7 @@
 
 import { apiClient } from './api_client.js';
 import { EXTERNAL_LINK_MARK } from './page_icons.js';
-import { currentLanguage, fmt, isEnglish, tr } from './i18n.js';
+import { currentLanguage, englishTag, fmt, tr } from './i18n.js';
 export { fetchJson } from './api_client.js';
 
 export function escapeHtmlText(text) {
@@ -88,7 +88,7 @@ const FORMS = { weekday: { weekday: 'short' }, day: { day: 'numeric', month: 'sh
 // formatter does not hold (its plural rules may: the two tables differ), asked once per language.
 const calendars = new Map();
 function dateLanguage() {
-    const language = isEnglish() ? '' : currentLanguage();
+    const language = englishTag(currentLanguage()) ? '' : currentLanguage();
     if (language && !calendars.has(language)) {
         let held = false;
         try { held = Intl.DateTimeFormat.supportedLocalesOf([language]).length > 0; } catch { /* no tag Intl reads */ }

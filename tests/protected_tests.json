@@ -2661,8 +2661,7 @@
    2067,
    2146
   ],
-  "tests/test_post_merge_routing.py::test_a_culprit_gets_one_pr_comment_and_one_new_issue": [
-   100,
+  "tests/test_post_merge_routing.py::test_a_culprit_gets_one_new_issue_and_no_pr_comment": [
    2067
   ],
   "tests/test_post_merge_routing.py::test_each_leg_extends_and_closes_only_the_issues_of_its_own_system": [

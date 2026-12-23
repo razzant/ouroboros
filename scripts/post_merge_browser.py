@@ -9,11 +9,10 @@
     python3 scripts/post_merge_browser.py route --run-url URL [--dry-run]     (input: the environment's ROUTING)
     python -m pytest -p scripts.post_merge_browser ...                       (records the permitted skips)
 
-.github/workflows/post-merge-browser.yml runs these. post-merge.yml's window job starts that workflow for its frozen
-window when the window touches the interface; it holds no post-merge concurrency group, changes no post-merge run,
-leg, verdict or base, and ouroboros/update_qualification.py reads post-merge.yml's runs only. Its `check` job runs the
-plan of scripts/post_merge_browser_select.py once through scripts/ci_retry.py (DIR/head: a failed test runs once
-more), and then:
+.github/workflows/post-merge-browser.yml runs these on manual dispatch for a frozen interface window. It holds no
+post-merge concurrency group, changes no post-merge run, leg, verdict or base, and ouroboros/update_qualification.py
+reads post-merge.yml's runs only. Its `check` job runs the plan of scripts/post_merge_browser_select.py once through
+scripts/ci_retry.py (DIR/head: a failed test runs once more), and then:
 
 - CONFIRM: a failure with one completed observation and no retry (the session reached its time limit, so ci_retry
   retried nothing, or the run was killed) runs once more at the head within CONFIRM_SECONDS: a second failure is RED,
@@ -41,10 +40,9 @@ more), and then:
   verdict of ci_retry that no test explains. Red and partial can hold together. What the lane excludes (the plan's
   `excluded`: Caddy tests, tests `-m ui_browser` deselects) is named, neither green evidence nor partial; dropped
   tier-3 modules and hub files are named only.
-- ATTRIBUTION, the owner's rule (2026-11-25: name the author only when the comparison with the base confirms it, else
-  "not attributed"): a merge is named only when the window holds exactly one first-parent commit, whose first parent
-  is the base, and the red passed whole at the base (setup, call and teardown); a masked id (`***`, which two raw
-  parameters can share) never names one. A test absent at the base is not
+- ATTRIBUTION: since 2026-12-22 the hand-over names no author. A merge is named only when the window holds exactly
+  one first-parent commit, its first parent is the base, and the red passed whole at the base (setup, call and teardown).
+  A masked id (`***`, which two raw parameters can share) never names a merge. A test absent at the base is not
   attributed ("not present at the base"); one that failed there is pre-existing; an inconclusive base answer is
   unknown. Unattributed reds list their candidate merges: the window's commits that touched the files that selected
   the test (its module, the changed files that chose it, a sentinel's guarded files), else all of them, saying none
@@ -52,9 +50,10 @@ more), and then:
 
 The `route` job runs no test and no code of the window: from the dispatching workflow's own revision it reads the
 check job's hand-over as data and calls scripts/post_merge_routing.py `route` with the system `browser`, so its issues
-are `post-merge-red` issues of their own system, each red with its own base answer and candidates, and a culprit's
-pull request gets one comment. It writes only for a window whose base and head both lie on `ouroboros`'s first-parent
-chain, base first, and that the hand-over names (BASE, HEAD_SHA). Off the `ouroboros` branch (a trial) it holds a
+are `post-merge-red` issues of their own system, each red with its own base answer and candidates; a culprit's
+pull request gets a comment only when its issue is not confirmed to record the red. It writes only for a window
+whose base and head both lie on `ouroboros`'s first-parent chain, base first, and that the hand-over names (BASE,
+HEAD_SHA). Off the `ouroboros` branch (a trial) it holds a
 read-only token and DryGitHub records the writes it would make. It retires (narrows or closes) issues only while this
 run's head is still the branch tip; past it, `reconcile` first drops each test a newer head recorded green and holds
 one a newer head recorded failing. A refused write or a red no open issue carries fails it, named in its

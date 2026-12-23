@@ -80,7 +80,7 @@ def _card(page, identity):
 def _save(page):
     """Write this server's form; an Add returns to the list, a saved entry stays on its page."""
     from playwright.sync_api import expect
-    adding = top_path(page) == 'tools/new'
+    adding = top_path(page) == 'tools/+new'
     identity = page.locator('[data-mcp-field="id"]').input_value()
     if adding:
         with page.expect_response(lambda r: r.url.endswith('/api/settings') and r.request.method == 'POST') as saved:
@@ -244,7 +244,7 @@ def test_mcp_import_ui(direct_server_with_data, loopback, engine):  # noqa: F811
             card.locator('[data-mcp-header-row="0"] [data-mcp-header-toggle]').click()
 
             card.locator("[data-mcp-refresh]").click()
-            card.locator("[data-mcp-message]").filter(has_text="Listed again.").wait_for(timeout=20_000)
+            card.locator("[data-mcp-refresh-result]").filter(has_text="Listed again.").wait_for(timeout=20_000)
             sse_card = _card(page, 'docs_sse')
             sse_card.locator("[data-mcp-test]").click()
             sse_card.locator("[data-mcp-message]").filter(has_text="The connection works.").wait_for(timeout=20_000)
@@ -396,7 +396,7 @@ def test_late_status_keeps_typed_field(direct_server_with_data, loopback, engine
             saved = page.locator('[data-mcp-card]').first
             with page.expect_request(lambda request: request.url.endswith('/api/mcp/status'), timeout=20_000):
                 saved.locator('[data-mcp-refresh]').click()
-            open_settings(page, 'tools/new')
+            open_settings(page, 'tools/+new')
             card = page.locator('[data-mcp-card]').last
             card.locator('[data-mcp-field="id"]').fill('typed_draft')
             card.locator('[data-mcp-field="transport"]').select_option('stdio')
@@ -444,7 +444,7 @@ def test_late_status_keeps_tools_disclosure(direct_server_with_data, loopback, e
             _seed(page, url, [{'id': 'tools_focus', 'enabled': True, 'transport': 'streamable_http',
                                'url': http_url, 'headers': {'X-Api-Key': CUSTOM}}])
             card = page.locator('[data-mcp-card]').first
-            message, badge = card.locator('[data-mcp-message]'), card.locator('[data-mcp-state]')
+            message, badge = card.locator('[data-mcp-refresh-result]'), card.locator('[data-mcp-state]')
 
             def answer(change=None, focused=False, expected='Listed again.'):
                 """Refresh without moving focus, then answer its held status read, changed or not."""
@@ -541,7 +541,8 @@ def test_late_status_keeps_tools_disclosure(direct_server_with_data, loopback, e
             _capture(page, 'mcp-catalog-never-listed-narrow')
             page.route('**/api/mcp/refresh', lambda route: route.fulfill(json={
                 'ok': True, 'published': False, 'tool_count': 1, 'publication_error': 'disk full'}))
-            answer(lambda entry: entry.update(publication_error='disk full'), expected='Refresh failed.')
+            # HTTP 200 with the listing's own answer: the list arrived, its catalog did not publish.
+            answer(lambda entry: entry.update(publication_error='disk full'), expected='Listed, but the catalog was not published.')
             _reveal(message, 'disk full')  # the raw words, behind the message's own Details summary
             expect(badge).to_have_text(re.compile(r'^1 tool · listed [^·]+ · catalog not published$'))
             assert _facts(card)['Catalog publication'] == 'Details', _facts(card)
@@ -550,7 +551,7 @@ def test_late_status_keeps_tools_disclosure(direct_server_with_data, loopback, e
             page.unroute('**/api/mcp/refresh')
             page.route('**/api/mcp/refresh', lambda route: route.fulfill(json={'ok': False, 'error': 'offline'}))
             answer(lambda entry: entry.update(latest_attempt={'at': '2026-10-21T11:00:00+00:00',
-                'ok': False, 'error': 'offline', 'partial': False}), expected='Refresh failed.')
+                'ok': False, 'error': 'offline', 'partial': False}), expected='Listing failed.')
             _reveal(message, 'offline')
             expect(badge).to_have_text(re.compile(r'^1 tool · listed [^·]+ · listing failed [^·]+$'))
             facts = _facts(card)
@@ -799,9 +800,10 @@ def test_mcp_header_editor_ui(direct_server_with_data, loopback, engine):  # noq
             named = _card(page, "name_only")
             named.locator("[data-mcp-test]").click()
             expect(named.locator("[data-mcp-message]")).to_contain_text("The connection works.", timeout=20_000)
-            assert tests[-1]["server_id"] == "Name Only" and tests[-1]["server"]["headers"] == {"X-Api-Key": "***set***"}
+            assert tests[-1]["server_id"] == "Name Only" and "server" not in tests[-1]
+            assert tests[-1]["if_unchanged"]["MCP_SERVERS"]
             named.locator("[data-mcp-refresh]").click()
-            expect(named.locator("[data-mcp-message]")).to_contain_text("Listed again.", timeout=20_000)
+            expect(named.locator("[data-mcp-refresh-result]")).to_contain_text("Listed again.", timeout=20_000)
 
             # Save this entry once to materialize its form defaults; unrelated row saves never do that.
             legacy = _card(page, "legacy_docs")
@@ -924,7 +926,7 @@ def test_mcp_header_editor_ui(direct_server_with_data, loopback, engine):  # noq
             page.wait_for_timeout(300)
             expect(page.locator('[data-settings-page="tools"] [data-entry-id]')).to_have_count(2)
             named = _card(page, 'name_only')
-            assert 'Listed again.' not in named.locator('[data-mcp-message]').inner_text()
+            assert 'Listed again.' not in named.locator('[data-mcp-refresh-result]').inner_text()
             page.unroute("**/api/mcp/refresh")
         finally:
             browser.close()
@@ -997,7 +999,7 @@ def test_mcp_import_replaces_legacy_ui(direct_server_with_data, loopback, engine
             card = _card(page, 'legacy_docs')
             seen_before = len(http_app.seen)
             card.locator("[data-mcp-refresh]").click()
-            expect(card.locator("[data-mcp-message]")).to_contain_text("Listed again.", timeout=20_000)
+            expect(card.locator("[data-mcp-refresh-result]")).to_contain_text("Listed again.", timeout=20_000)
             _edit(card)
             for theme in ("light", "dark"):
                 page.set_viewport_size({"width": 1440, "height": 1000})
@@ -1061,7 +1063,8 @@ def test_removed_legacy_then_import(direct_server_with_data, loopback, engine, i
             seen = len(http_app.seen)
             card.locator("[data-mcp-test]").click()
             expect(card.locator("[data-mcp-message]")).to_contain_text("The connection works.", timeout=20_000)
-            assert tests[-1]["server"].get("auth_token", "") == ""
+            assert tests[-1]["server_id"] == "legacy_docs" and "server" not in tests[-1]
+            assert tests[-1]["if_unchanged"]["MCP_SERVERS"]
             assert http_app.seen[seen:] and all("authorization" not in headers for headers in http_app.seen[seen:])
             disk = _disk(data_dir)["legacy_docs"]
             assert (disk.get("auth_token", ""), disk["headers"]) == ("", expected)

@@ -2,19 +2,18 @@
 #
 # Owner choice 1 (2026-11-25): a narrow, non-blocking browser check of the post-merge windows that touch web/, a
 # browser test, a file such a test names or the browser lane's own infrastructure; one Ubuntu runner, both engines;
-# the full browser lane stays in the release run and the manual dispatch. post-merge.yml's `browser-dispatch` job
-# starts this workflow with the window's frozen base and head; it is a run of its own, so it never holds the
-# post-merge concurrency group, never becomes that run's conclusion or a leg's verdict, never moves the window's base,
-# and ouroboros/update_qualification.py, which reads post-merge.yml's runs, never reads it. `check` first decides
+# the full browser lane stays in the release run. Dispatch this workflow manually with the window's frozen base
+# and head. It runs separately, so it never holds the post-merge concurrency group, becomes that run's conclusion
+# or a leg's verdict, or moves the window's base.
+# ouroboros/update_qualification.py reads only post-merge.yml's runs. `check` first decides
 # without a browser (a window outside the owner's scope ends NOT APPLICABLE before anything is installed, never
 # green), then runs the plan with a read-only token, compares each red with the window's base and judges
 # (scripts/post_merge_browser_select.py chooses, scripts/post_merge_browser.py judges and hands over); `route` hands the
 # reds over and runs no test and no code of the window: from this workflow's own revision, on `ouroboros` with the only
 # write permissions here, and only for a window whose base and head lie on `ouroboros`'s first-parent chain, base
-# first; elsewhere (a trial dispatched on another branch) dry, with a read-only token. A red whose author's task has
-# ended is Ouroboros's to take over: it reads the open post-merge-red issues (ouroboros/update_qualification.py
-# `post_merge_reds`). A manual dispatch is supported only for a window whose head contains this pilot (its check
-# scripts run from the head).
+# first; elsewhere (a trial dispatched on another branch) dry, with a read-only token. Ouroboros takes up the reds
+# from the open post-merge-red issues (ouroboros/update_qualification.py `post_merge_reds`). A manual dispatch is
+# supported only for a window whose head contains this pilot (its check scripts run from the head).
 # The pilot lasts until 2026-12-10 or the first release after v7.12.1, whichever comes first: post-merge.yml's
 # `browser-dispatch` then starts nothing (PILOT_UNTIL, PILOT_RELEASE; re-enabled by a pull request). It stops earlier if
 # a release run waited because of it, if more than half of its reds are FLAKY or not attributed, or if post-merge
@@ -299,7 +298,7 @@ jobs:
             printf '## Post-merge browser hand-over\n\nNothing handed over: %s..%s is not a window on the first-parent chain of ouroboros (both on it, base first).\n' \
               "$BASE" "$HEAD_SHA" >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Hand each red to its author and to Ouroboros as the browser system
+      - name: Hand each red to Ouroboros as the browser system
         id: route
         if: steps.trusted.outputs.trusted == 'true'
         timeout-minutes: 6
