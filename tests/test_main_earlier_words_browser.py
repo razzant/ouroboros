@@ -238,6 +238,20 @@ def test_one_stands_open_until_a_press_outside_escape_or_its_own_line(room_ui):
     assert _lines(page) == LINES
 
 
+def test_a_message_read_where_it_opened_is_read_in_its_project_too(room_ui):
+    """A line earns no read; its message, opened and whole in sight, does, though nothing scrolled."""
+    works = {**WORKS, 203: [_word(203, 6, "page", FIRST, room_revisions={"9001": 5}, **PAGE), *WORKS[203][1:]]}
+    page, _ = _open(room_ui, [_page(200, 12, works)], viewport=DESK)
+    said = []
+    page.on("request", lambda request: said.append(request.post_data) if "shared_read" in (request.post_data or "") else None)
+    _to(page, A)
+    page.wait_for_timeout(300)
+    assert said == [], "the line itself"
+    with page.expect_request(lambda request: "shared_read" in (request.post_data or ""), timeout=5000) as read:
+        _line(page, A).click()
+    assert read.value.post_data_json["shared_read"] == [A]
+
+
 def test_a_long_message_shut_from_its_middle_leaves_its_line_in_view(room_ui):
     page, _ = _open(room_ui, [NEWEST], viewport=DESK)
     _to(page, E)
