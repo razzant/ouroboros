@@ -41,7 +41,7 @@ def test_an_addressed_message_is_found_by_any_of_its_ids_and_a_time_is_not_a_sec
                                        "reply_to_message": {"message_id": "m-7", "text": "Conflicting reply"}}}
     assert captured_target(with_reply, "m-7", same_route=True)["text_status"] == (
         "ambiguous in the waking message's reply target")
-    assert captured_target(event, "m-404", same_route=True)["text_status"] == "not recorded"
+    assert captured_target(event, "m-404", same_route=True)["text_status"] == "not among the messages this turn received"
 
 
 def test_a_forwarded_waking_message_keeps_its_sender_apart_from_its_reported_author():

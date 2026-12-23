@@ -193,8 +193,8 @@ def with_producer_source(row: Mapping[str, Any], text: str) -> str:
     typed = row.get("tool_result")
     if getattr(typed, "producer_text", None) is None:
         return text
-    if text != str(row["result"]) and typed.host_annotations:
-        text += "\n\n" + "\n\n".join(typed.host_annotations)
+    if text != str(row["result"]):  # a cut view: the host notes it lost trail it, one its kept tail still shows does not
+        text += "".join(f"\n\n{note}" for note in typed.host_annotations if note not in text)
     ref = row.get("producer_source_ref") or {}
     return text + (
         "\nPRODUCER_RESULT_SOURCE_JSON=" + json.dumps(ref, ensure_ascii=False)

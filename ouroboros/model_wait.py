@@ -1068,7 +1068,7 @@ class TaskModelWait:
                "model": kwargs["model"], "source": source,
                **({"connection": conn_id} if conn_id else {}),
                **({"connection_profile": profile} if profile in {kimi_code.PROFILE, kimi_payg.PROFILE} else {}),
-               **({"refusal_code": api_reason} if api_reason else {"refusal_code": "subscription_window_exhausted"}
+               **({"refusal_code": api_reason, "refusal_words": route_health.extract_provider_words(exc=error)} if api_reason else {"refusal_code": "subscription_window_exhausted"}
                    if profile == kimi_code.PROFILE and failure_classification.confirmed_subscription_refusal(
                        error, model=kwargs["model"], use_local=bool(kwargs.get("use_local"))) else {}),
                # The tier this call captured before waiting, which its continuation pays (the picker's catalog price).
@@ -1112,9 +1112,9 @@ class TaskModelWait:
                 raise ModelWaitInterrupted(control, role=role, cause=error)
 
         try:
+            self._publish(row)  # its card first: the page that shows it keeps the notice of the same refusal inside
             if api_reason:
                 route_health.announce_api_key_wait(self, error, kwargs["model"], api_reason)
-            self._publish(row)
             while True:
                 check_control()
                 self._drain_controls()

@@ -484,7 +484,7 @@ class TestEvidenceReadHonesty:
         msgs: list = []
         assert _maybe_inject_finalization_nudges(
             tools, tmp_path, "t1",
-            {"reasoning_notes": [], "tool_calls": []}, "done", msgs, lambda *_: None,
+            {"reasoning_notes": [], "tool_calls": []}, "done", msgs,
         ) is False, "unreadable custody states no open run: no notice line from a guess"
         assert msgs == []
 

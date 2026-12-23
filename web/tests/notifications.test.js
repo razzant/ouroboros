@@ -211,12 +211,16 @@ test('a finished root\'s body is its work\'s name and outcome word on both wire 
         'Publish the release notes · Stopped');
     // Without a name only the word and its cause: no invented "Task", no task id, never the host sentence.
     assert.equal(chat({ outcome_phase: 'warn' }).body, 'Done with warnings');
-    // A detail-only fact (nothing examined the result) keeps the word Done and still says its cause (9 Nov 2026).
-    const unexamined = { status: 'completed', outcome_axes: { objective: { status: 'pass', warning: 'receipt_absent',
-        warnings: ['receipt_absent'] } } };
-    const cause = taskReasonDetail({ type: 'task_done', chat_id: 1, ...unexamined });
-    const body = log(unexamined).body;
-    assert.ok(cause && body.startsWith('Done: ') && `Done: ${cause}`.startsWith(body.replace(/…$/, '')), body);
+    // What keeps the word Done and asks nothing of its reader (a result nothing examined, files a work left) stays on
+    // the work's card, as in Main; a scan that failed is still said.
+    const ending = (uncommitted_remainder) => ({ status: 'completed', outcome_axes: {
+        execution: { status: 'ok', mutation_attribution: { uncommitted_remainder } },
+        objective: { status: 'pass', warning: 'receipt_absent', warnings: ['receipt_absent'] } } });
+    const left = ending({ state: 'known', count: 2 });
+    assert.match(taskReasonDetail({ type: 'task_done', chat_id: 1, ...left }), /2 uncommitted files remain/);
+    assert.equal(log(left).body, 'Done');
+    assert.equal(log(ending({ state: 'unknown' })).body,
+        'Done: Uncommitted files in the saved candidate could not be checked.');
     assert.ok(!chat({ outcome_phase: 'error' }).body.includes('Root task'));
     // Both shapes stay one event.
     assert.equal(chat({ outcome_phase: 'done' }).key, log({ status: 'completed' }).key);

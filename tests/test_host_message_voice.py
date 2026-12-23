@@ -192,11 +192,10 @@ PROGRESS_SITES = {
     "ouroboros/density_probe.py": (5, "raw probe outcome lines"),
     "ouroboros/failure_classification.py": (1, "the fallback announcer's typed attempt line"),
     "ouroboros/live_context_view.py": (1, "the work-room shortfall evidence line"),
-    "ouroboros/loop_delivery.py": (4, "delivery/review outcome lines, frozen str"),
+    "ouroboros/loop_delivery.py": (1, "an owner follow-up reopened the sealed task, frozen str"),
     "ouroboros/loop_forced_finalization.py": (1, "the plan-review gate line, frozen str"),
     "ouroboros/loop_messages.py": (2, "the model's own round narration and reasoning display (narration=True)"),
     "ouroboros/loop_model_call.py": (6, "fallback and unsent route notes, frozen str with route names and refusal reasons"),
-    "ouroboros/loop_nudges.py": (1, "the nudge note"),
     "ouroboros/loop_output_exhaustion.py": (1, "the output-exhaustion notice"),
     "ouroboros/loop_round_limits.py": (4, "context-view-kept notes, frozen str"),
     "ouroboros/loop_transport.py": (13, "connection/redial/wait notes, frozen str with dynamic times"),
@@ -241,7 +240,7 @@ BARE_WRAPPER_CALLS = {
 
 UPGRADE_PRODUCERS = {
     "optional_bounds_notice", "command_timeout_notice", "review_enforcement_notice",
-    "processing_preference_retired_notice", "model_cap_notice", "subagent_cap_notice",
+    "processing_preference_retired_notice", "model_cap_notice", "subagent_cap_notice", "wake_max_notice",
     "fileless_coverage_notice", "legacy_memory_notice", "light_local_notice", "subscription_roles_notice",
 }
 UPGRADE_PATH = "ouroboros/upgrade_notices.py"
@@ -1241,7 +1240,7 @@ HOST_ROW_CLASSES = {
     "host_progress": ("card_row", 2),  # a task's own host progress: merge receipts + the body's delegated-run feed (delegate_feed.publisher)
     "initialization_notice": ("not_started", 1),
     "low_start_notice": ("runtime_state", 1),  # once per Low episode of memory-lowered starts (owner A, 07.11; was 1B)
-    "managed_update_notice": ("runtime_state", 3),  # boot stash, repo-writer hold, and the Resume-after-restart admission notice (budget_resume, getattr-resolved)
+    "managed_update_notice": ("runtime_state", 2),  # boot stash and repo-writer hold; a refused Resume answers its own door
     "model_capability_notice": ("runtime_state", 1),
     "owner_pause_notice": ("card_row", 1),
     "project_completion_summary": ("main_lifecycle", 1),

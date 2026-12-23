@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from ouroboros import chat_chain, memory_coverage as coverage, memory_reading as reading, memory_view as mv
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.tools.chronicle import _chronicle_write, _memory_read, publish_covered_page
@@ -596,6 +598,39 @@ def test_a_reply_drawn_as_its_works_line_is_taken_through_the_gist_and_left_when
     assert told["ok"] and told["rows"] == 2 and told["through_gist"] == {"count": 2, "task_ids": ["done0001"]}
     assert {sha(reply), sha(finish)} <= store.sealed_row_refs("1") and "left" not in told
     assert "2 rows of them taken through the gist of their finished work, not as rows read" in told["effect"]
+
+
+@pytest.mark.parametrize("newest", [2, 1], ids=["the retry's finish", "the first attempt's late copy"])
+def test_a_retried_works_gist_takes_only_the_rows_of_the_attempt_that_finished_with_it(tmp_path, newest):
+    """A Retry keeps the work's id, so one work holds two attempts' rows and its newest gist tells one of them. The
+    other attempt's host rows stay open with their reader; a row that records no attempt is taken as before."""
+    _install(tmp_path)
+    gist = {1: "Stopped at the third shelf.", 2: "All five shelves are counted."}
+
+    def end(minute, attempt, **extra):
+        row = _finish(minute, 1, "retr0001", wake_summary=gist[attempt],
+                      terminal_time={"attempt": {"task_id": "retr0001", "task_attempt": attempt}}, **extra)
+        _append(tmp_path, row)
+        return row
+
+    def facts(minute, **attempt):
+        row = {**_finish(minute, 1, "retr0001", **attempt), "summary_kind": "host_task_facts"}
+        _append(tmp_path, row)
+        return row
+
+    rows = {1: [end(31, 1), facts(32, task_attempt=1)], 2: [facts(33, task_attempt=2)], None: [facts(34)]}
+    rows[newest].append(end(35, newest))
+    snapshot, text = _view(tmp_path, MAIN_TASK)
+    assert f"«{gist[newest]}»" in text and f"«{gist[3 - newest]}»" not in text
+    ctx = ctx_for(tmp_path, "teller01")
+    ctx.context_fit_plan, ctx.active_context_mode = _ctx(snapshot).context_fit_plan, "max"
+    reading.note_view(ctx, None, [{"role": "system", "content": text}])
+    told = tell(ctx, text="What the count found.", over=[{"task_ids": ["retr0001"]}], room_id="1")
+    taken = ChronicleStore(tmp_path).sealed_row_refs("1")
+    assert told["ok"] and {sha(row) for row in rows[newest] + rows[None]} == {ref for ref in taken if ref in {
+        sha(row) for group in rows.values() for row in group}}
+    [left] = told["left"]["unread"]
+    assert (left["count"], left["from"]) == (len(rows[3 - newest]), _addr(rows[3 - newest][0]))
 
 
 def test_a_helpers_telling_is_its_draft_and_over_the_minds_page_an_offer_the_mind_takes(tmp_path):

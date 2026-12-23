@@ -309,7 +309,10 @@ def _context_capacity_terminal(unfit: Any) -> Tuple[str, Dict[str, Any], Dict[st
         if not input_limit and getattr(unfit, "builtin_role_window_matches", False):
             template += (" The configured Context window and the built-in model's Context length both limit this start. "
                          "Raising only one won't help.")
-        if other is None and window.get("source") in {"provider_metadata", "pool", "refusal", "server_metadata"} and not local_ollama:
+        source = "" if other is not None or local_ollama else window.get("source")
+        if source == "server_metadata" and getattr(unfit, "ollama_load", None) is None:  # an own server (Ollama names its load)
+            template += " That window is the server's own: a larger context is given where the server is started."
+        elif source in {"provider_metadata", "pool", "refusal", "server_metadata"}:
             template += " Main's setting does not enlarge the provider's window."
         if retry:
             template += " A different model may need a different size."

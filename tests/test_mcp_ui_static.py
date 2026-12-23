@@ -13,21 +13,12 @@ import pathlib
 import shutil
 import subprocess
 
-import pytest
-
-
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
-WEB = REPO_ROOT / "web" / "modules"
 
 
 def _node_bin():
     bundled = pathlib.Path.home() / ".claudexor" / "node" / "bin" / "node"
     return str(bundled if bundled.exists() else pathlib.Path(shutil.which("node") or "node"))
-
-
-@pytest.fixture(scope="module")
-def mcp_source() -> str:
-    return (WEB / "mcp_settings.js").read_text(encoding="utf-8")
 
 
 # The page on the DOM stand-in: `open(path, settings, status)` mounts a Tools page over a fake settings read and
@@ -83,13 +74,22 @@ def _run(script: str) -> str:
     return result.stdout
 
 
-def test_mcp_module_drops_masked_token_in_test_payload(mcp_source: str) -> None:
+def test_mcp_module_drops_masked_token_in_test_payload() -> None:
     """A masked token must not be sent as a Bearer credential when the user
     hits Test without re-typing it, unless paired with server_id
     so the backend can rehydrate the persisted token."""
-    assert "looksMasked" in mcp_source
-    assert "looksMasked(server.auth_token) ? { ...server, auth_token: '' }" in mcp_source
-    assert "{ server_id: saved.identity, server: candidate }" in mcp_source
+    _run(r"""
+import { serverForTest } from './web/modules/mcp_header_fields.js';
+for (const auth_token of ['***', 'hidden...']) {
+    const draft = { auth_token };
+    assert.equal(serverForTest(draft).auth_token, '');
+    assert.equal(draft.auth_token, auth_token);
+}
+assert.equal(serverForTest({ auth_token: 'fixture' }).auth_token, 'fixture');
+const page = await open('tools/saved', { MCP_SERVERS: [{id:'saved', url:'https://host.test/mcp', auth_token:'***'}] });
+await page.press('[data-mcp-test]');
+assert.equal(server.tests.at(-1).server_id, 'saved');
+""")
 
 
 def test_mcp_ui_roundtrip_preserves_environment_and_unsupported_fields():
@@ -304,19 +304,20 @@ for (const [row, page_id, selected] of [
     [{ id: 'saved', url: 'https://host.test/mcp', auth_token: '***' }, 'saved', 'saved'],
     // A saved server identified by its name alone still names its saved identity.
     [{ name: 'Name Only', url: 'https://host.test/mcp', headers: { 'X-Key': '***set***' } }, 'name_only', 'Name Only'],
-    // A plain saved server sends its fields alone: nothing of it is kept on the server's side.
-    [{ id: 'plain', url: 'https://new:credential@host.test/mcp', auth_token: '' }, 'plain', undefined],
+    // Test the saved entry even if none of its fields is masked.
+    [{ id: 'plain', url: 'https://new:credential@host.test/mcp', auth_token: '' }, 'plain', 'plain'],
 ]) {
-    const page = await open(`tools/${page_id}`, { MCP_SERVERS: [row] });
+    const tokens = { MCP_SERVERS: 'shown-list' };
+    const page = await open(`tools/${page_id}`, { MCP_SERVERS: [row], _meta: { tokens } });
     await page.press('[data-mcp-test]');
-    const body = server.tests.at(-1);
-    assert.equal(body.server.url, row.url);
-    assert.equal(body.server_id, selected);
+    // The saved row is selected on the host. No credential or masked URL is copied into the probe.
+    assert.deepEqual(server.tests.at(-1), { server_id: selected, if_unchanged: tokens });
+    assert.equal(page.field('url').getAttribute('value'), row.url);
     assert.match(page.result(), /The connection works\. 1 tool discovered\. No tool was called\./);
     assert.equal(page.container.querySelector('[data-mcp-test]').disabled, false);
 }
 // A server not saved yet has no saved identity to name.
-const fresh = await open('tools/new', { MCP_SERVERS: [] });
+const fresh = await open('tools/+new', { MCP_SERVERS: [] });
 await fresh.type('name', 'Fresh');
 await fresh.type('url', 'https://host.test/mcp');
 await fresh.press('[data-mcp-test]');
@@ -439,7 +440,8 @@ applyPayload(EN);
 
 def test_mcp_cards_show_a_remote_servers_sign_in_with_one_fact_in_view():
     """A remote server that asked for sign-in (``mcp_oauth``) shows why and one button; the paste and the
-    owner's own app registration stay under Details; a signed-in server offers Sign out; others show nothing."""
+    owner's own app registration stay under Sign-in options, so a signed-in server can renew with the owner's
+    own app, or sign out; others show nothing."""
     _run(r"""
 const status = { enabled: true, sdk_available: true, servers: [
     { id: 'superset', tool_count: 0, sign_in: { state: 'sign_in_required', reason: 'refresh_rejected', since: 'x', issuer: 'https://a.test/' } },
@@ -453,12 +455,14 @@ const asked = await open('tools/superset', settings, status);
 assert.match(strip(asked).textContent, /Sign-in needed: the provider no longer accepts the sign-in/);
 assert.deepEqual(actions(asked), ['begin', 'complete']);
 const details = strip(asked).querySelector('.mcp-sign-in-details');
-assert.ok(details.querySelector('[data-mcp-sign-in-returned]') && details.querySelector('[data-mcp-sign-in-client-id]'), 'the paste and the app registration are under Details');
+assert.equal(details.querySelector('summary').textContent, 'Sign-in options');
+assert.ok(details.querySelector('[data-mcp-sign-in-returned]') && details.querySelector('[data-mcp-sign-in-client-id]'));
 assert.equal(details.querySelectorAll('[data-mcp-sign-in-action]')[0].dataset.mcpSignInAction, 'complete');
 const signed = await open('tools/docs', settings, status);
 assert.match(strip(signed).textContent, /Signed in/);
-assert.deepEqual(actions(signed), ['sign_out']);
-assert.equal(strip(signed).querySelector('[data-mcp-sign-in-returned]'), null);
+assert.deepEqual(actions(signed), ['begin', 'sign_out', 'complete']);
+assert.equal(strip(signed).querySelector('[data-mcp-sign-in-action="begin"]').textContent, 'Sign in again');
+assert.ok(strip(signed).querySelector('.mcp-sign-in-details').querySelector('[data-mcp-sign-in-client-id]'), 'its own app stays reachable while signed in');
 const plain = await open('tools/plain', settings, status);
 assert.ok(strip(plain).hidden && strip(plain).dataset.signInKey === '');
 // The list offers Sign in on the head of the one server whose status asks for it.
@@ -484,7 +488,8 @@ const named = await open('tools/superset', settings, status);  // its page is fo
 assert.match(strip(named).textContent, /Sign-in needed: not signed in yet/);
 assert.equal(actions(named)[0], 'begin:Sign in');
 const wider = await open('tools/files', settings, status);
-assert.match(strip(wider).textContent, /Signed in; a call needs more access: files:read files:write/);
+assert.match(strip(wider).querySelector('[data-mcp-sign-in-fact]').textContent, /Signed in; a call needs more access/);
+assert.match(strip(wider).querySelector('.mcp-sign-in-details').textContent, /Requested access: files:read files:write/);
 assert.deepEqual(actions(wider), ['begin:Sign in again', 'sign_out:Sign out', 'complete:Finish sign-in']);  // a step-up finishes by paste too
 assert.ok(strip(wider).querySelector('[data-mcp-sign-in-returned]'));
 const list = await open('tools', settings, status);
