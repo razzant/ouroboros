@@ -160,6 +160,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_ONBOARDING_COMPLETED_AT | "" | Onboarding timestamp; likewise |
 | OUROBOROS_ONBOARDING_ATTEMPT_ID | "" | Onboarding attempt (§2); likewise |
 | OUROBOROS_ONBOARDING_CONSCIOUSNESS | "" | Setup Consciousness switch (PERSISTENCE); likewise |
+| OUROBOROS_ONBOARDING_SURFACE | "" | The page Start was pressed on, JSON `client_surface` with its language, for the first meeting; likewise |
 | OUROBOROS_ONBOARDING_RESET_STARTERS | "" | First completed setup's starter choice, bound to its Reset (PERSISTENCE); likewise |
 | OUROBOROS_TASK_REVIEW_MODE | auto | Result review `auto`/`required`/`off` (§6) |
 | OUROBOROS_SAFETY_MODE | light | Safety mode of owner work (brand-new installs `light`, an older one without `settings.json` too, told once: `upgrade_notices.fileless_coverage_notice`; existing `settings.json` without it, or any other text, `full`; lowering owner-guarded, §6) |

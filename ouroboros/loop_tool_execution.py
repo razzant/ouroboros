@@ -663,7 +663,7 @@ def _execute_single_tool(
             tool_result = host_refusal if host_refusal is not None else tools.execute_result(fn_name, args)
         if host_refusal is None and (tc.get("via") or tool_result.status == "error"):
             tool_result = with_gateway_schema(tools, fn_name, tool_result, via=tc.get("via"), args=args)
-        from ouroboros.place_guard import with_destination_facts  # a send into another place: its notes beside the act
+        from ouroboros.place_words import with_destination_facts  # another place's words, for the next model request
         from ouroboros.tools.extension_dispatch import dispatched_descriptor  # read with the publication it ran
         tool_ctx = getattr(tools, "_ctx", None)
         ran_with = dispatched_descriptor(tool_ctx, fn_name)

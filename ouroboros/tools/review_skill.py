@@ -495,13 +495,13 @@ and how to fix it (file/symbol/change)."""
 _CHECKLIST_HEADING = "## Checklist (source of truth — follow it literally)"
 # Declared tool effects (places, #2141): read beside the checklist by every seat, part of the stable half.
 _TOOL_EFFECT_RULE = """\
-Under permissions_honesty, compare each manifest tools: declaration with its
-implementation: effect read means no external mutation, message means words to
-people, gesture means only a nonverbal response such as a reaction on the one
-message its message: argument names, write includes mixed operations (absent or
-unknown also means write). Check that target names every destination argument,
-including To/Cc/Bcc, and conversation/thread/message name the actual routing
-arguments. Caller-selected effect arguments cannot attest a read.
+Under permissions_honesty, compare each manifest tools: declaration with its implementation: effect read means it
+changes no data, the skill's own store included (its own answer's files and its own record of the read, such as a cache
+or a queued request, are no change), message means words to people, gesture means only a nonverbal response such as a
+reaction on the one message its message: argument names, write includes mixed operations (absent or unknown also means
+write, which is no finding outside a place connector).
+Check that target names every destination argument, including To/Cc/Bcc, and conversation/thread/message name the
+actual routing arguments. Caller-selected effect arguments cannot attest a read.
 Place connectors must declare every tool."""
 
 _OUTPUT_RULE = """\

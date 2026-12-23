@@ -135,12 +135,13 @@ def test_a_button_reaches_the_council_as_its_card_showed_it(harness):
     assert "Run once — On this computer" in shown and "the option's words are the host's" in shown
 
 
-def test_the_council_names_files_sent_alone_and_who_wrote_a_question_while_a_room_view_keeps_its_bytes():
+def test_every_view_names_files_sent_alone_and_the_council_who_wrote_a_question():
     """Files sent alone carry no words of my human: the answer row's text is then the host's frame, which the council
     read as their own answer, naming the files itself — a file this work received by its name, a declaration whose
     file never arrived by the transport's reason, so no reception is claimed the recorded facts do not state. The same
     facts ride a press or written words; a card the host writes under the asking task (here a computer offer) said so
-    on its answer only. An ordinary room view, an answer with words and an answer without attachments keep their text."""
+    on its answer only. An ordinary room view names files sent alone too: the stored frame holds the whole card, which
+    stood there as my human's own words. An answer with words and an answer without attachments keep their text."""
     from ouroboros.answer_facts import question_text
     from ouroboros.chat_uploads import delivery_ref
     from ouroboros.tools.plan_dialogue import _quiz_text
@@ -152,7 +153,9 @@ def test_the_council_names_files_sent_alone_and_who_wrote_a_question_while_a_roo
     council = _quiz_text(answer, provenance=True)
     assert council == "[answer q3] answered with files only, no words and no offered option: deck.pdf, notes.md"
     assert "uploads/" not in council  # a host path never rides the council's view
-    assert _quiz_text(answer) == f'[answer q3] own answer: "{frame}"'
+    assert _quiz_text(answer) == council
+    # The stored row by its address: the same fact, then the host's whole record, never as my human's words.
+    assert _quiz_text(answer, addressed=True) == f"{council}\n[recorded by the host as] {frame}"
     worded = {**answer, "quiz": {**files, "comment": "See the deck."}}
     assert _quiz_text(worded) == '[answer q3] own answer: "See the deck."'
     assert _quiz_text(worded, provenance=True) == ('[answer q3] own answer: "See the deck."\n'
@@ -170,7 +173,7 @@ def test_the_council_names_files_sent_alone_and_who_wrote_a_question_while_a_roo
         "- clip.mp4: not received (reason=too_large, mime=application/octet-stream, size=30000000, "
         "limit_bytes=26214400, ordinal=0)\n"
         "- notes.md: not received (reason=download_failed, mime=application/octet-stream, ordinal=1)")
-    assert _quiz_text(never) == f'[answer q5] own answer: "{frame}"'
+    assert _quiz_text(never) == _quiz_text(never, provenance=True)
     # Mixed beside no words: the received file is named, the never-received one keeps its reason and place.
     mixed = {"type": "quiz_answer", "text": frame, "quiz": {
         "quiz_id": "q6", "state": "answered", "options": ["Ship", "Wait"],
@@ -179,7 +182,7 @@ def test_the_council_names_files_sent_alone_and_who_wrote_a_question_while_a_roo
     assert _quiz_text(mixed, provenance=True) == (
         "[answer q6] answered with files only, no words and no offered option: deck.pdf\n"
         "- notes.md: not received (reason=download_failed, mime=application/octet-stream, ordinal=7)")
-    assert _quiz_text(mixed) == f'[answer q6] own answer: "{frame}"'
+    assert _quiz_text(mixed) == _quiz_text(mixed, provenance=True)
     # A press beside mixed files: the choice, its words, the received file and the never-received one.
     pressed = {"type": "quiz_answer", "text": "host frame", "quiz": {
         "quiz_id": "q7", "state": "answered", "options": ["Ship", "Wait"],

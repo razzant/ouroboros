@@ -1303,9 +1303,7 @@ def _no_tool_final_answer(
                 stage_whole_children(tools._ctx, getattr(handoff_msg, "complete_children", ()), messages[-1:])
                 note = "Subagent handoff status refreshed before final response." + (
                     " Pre-delivery facts shown with it." if notice else "")
-                if not getattr(tools._ctx, "_nanny_route_dispatched", False):  # no nanny line in the owner's chat
-                    emit_progress(note)
-                llm_trace["reasoning_notes"].append(note)
+                llm_trace["reasoning_notes"].append(note)  # what the host told the mind is no news to a person
                 _note_delivery_facts(tools, limit_ctx, llm_trace)
                 return held("subagent_handoff", (_hold_cause(tools._ctx) or "pre_delivery_notice") if notice else "")
             if not ready:  # child news is delivered even while selection remains owed
@@ -1318,12 +1316,11 @@ def _no_tool_final_answer(
                 if content and content.strip() and not explicit_candidate:  # a selection is already its own row
                     messages.append({"role": "assistant", "content": content})
                 messages.extend(review_rows)
-                emit_progress("Review answers that arrived before delivery were shown first.")
                 _loop()._arm_delivery_control(tools, limit_ctx, llm_trace)
                 tools._ctx._completion_pair_appended = bool(explicit_candidate)
                 return held("review_update")
             if _loop()._maybe_inject_finalization_nudges(
-                tools, limit_ctx.drive_root, limit_ctx.task_id, llm_trace, content, messages, emit_progress,
+                tools, limit_ctx.drive_root, limit_ctx.task_id, llm_trace, content, messages,
                 **({"restored": True} if resume_candidate else {}),
             ):
                 cause = _hold_cause(tools._ctx)
@@ -1379,7 +1376,6 @@ def _no_tool_final_answer(
         if content and str(content).strip():
             messages.append({"role": "assistant", "content": str(content)})
         _loop()._append_or_merge_user_message(messages, text)
-        emit_progress("Result review outcome shown before delivery.")
         llm_trace["reasoning_notes"].append("Result review outcome shown before delivery.")
 
     from ouroboros.tools.review_result import record_review_decision, result_review_at_delivery
