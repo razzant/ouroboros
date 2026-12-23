@@ -279,6 +279,18 @@ def test_a_finished_works_refusal_opens_exactly_one_turn_in_its_own_room(desk, m
 AGAIN = {"work_kind": "owner", "act_refused": "an earlier act"}  # what a turn a letter opened carries
 
 
+def published(desk, monkeypatch):
+    """The real send seam: the System rows as every connector hears them, their address included."""
+    from supervisor import message_bus
+
+    events, bridge = [], message_bus.LocalChatBridge()
+    for name, value in (("DATA_DIR", desk.root), ("get_bridge", lambda: bridge), ("load_state", desk.ctx.load_state),
+                        ("publish_event", lambda _topic, event: events.append(event))):
+        monkeypatch.setattr(message_bus, name, value)
+    desk.ctx.bridge, desk.ctx.send_with_budget = bridge, message_bus.send_with_budget
+    return lambda: [event for event in events if event.get("role") == "system"]
+
+
 @pytest.mark.parametrize("talks", [False, True], ids=["nobody_talks", "my_human_talks"])
 @pytest.mark.parametrize("act", ["note", "start", "start_its_handler_left"])
 def test_a_turn_a_letter_opened_opens_no_further_turn_by_its_own_refusal(desk, monkeypatch, act, talks):
@@ -379,6 +391,56 @@ def test_past_a_restart_a_start_is_told_from_its_own_record_and_a_note_by_its_le
     assert [(row["chat_id"], row["system_type"], row["text"]) for row in desk.notices] == (
         [(1, *line[cut])] if cut in line else [])
     assert desk.turns == [] and desk.owed() == {} and len(letters(desk.mail(TELLER))) == 1
+
+
+@pytest.mark.parametrize("act, asked", [("note", "the_sender"), ("start", "the_sender"), ("note", "the_target")])
+def test_the_rooms_row_goes_where_the_ended_turn_answered(desk, monkeypatch, act, asked):
+    """A Telegram chat that asked that turn reads the row too, for its helper's act as for its own, without the anchor of
+    a message nobody is answering. A work it only wrote to lends the row no address."""
+    from ouroboros.chat_references import TURN_ADDRESS
+    from supervisor import worker_promotion
+
+    address = {"kind": "telegram", "host_address": "reply", "conversation_id": "42", "bot_id": "123"}
+    phone = {TURN_ADDRESS: {**address, "exact_reply": {"owner_message_id": 55}}}
+    heard = published(desk, monkeypatch)
+    room = create_project(desk.root, "moth-hall", name="Moth Hall")["chat_id"]
+    desk.work(TARGET, title="Moths", metadata={"work_kind": "owner", **(phone if asked == "the_target" else {})})
+    desk.work(TELLER, chat=room, project_id="moth-hall", metadata={**AGAIN, **(phone if asked == "the_sender" else {})})
+    bind_task_to_project(desk.root, TELLER, "moth-hall", room, origin={"absent": "system"})
+    write_task_result(desk.root, "helper", "completed", chat_id=room, parent_task_id=TELLER, root_task_id=TELLER,
+                      delegation_role="subagent", result="done", terminal_origin="model_final", metadata={"work_kind": "owner"},
+                      outcome_axes={"execution": {"status": "ok"}})
+    helper = desk.teller("helper", chat=room, work_kind="owner", project_id="moth-hall", parent_task_id=TELLER, root_task_id=TELLER)
+    if act == "note":
+        assert _tell_task(helper, TARGET, "Once more.").startswith("Queued")
+        desk.end(TARGET)
+    else:
+        assert _start_task(helper, "Once more.", title="East case", project_id="moth-hall").startswith("Queued")
+        monkeypatch.setattr(worker_promotion, "_promote_duplicate_reason", lambda *a, **k: "task_id_lookup_failed")
+    desk.end(TELLER)
+    desk.catch_up()
+    desk.tick()
+    [row] = heard()
+    assert (row["chat_id"], row["transport"]) == (room, address if asked == "the_sender" else {})
+    assert desk.turns == [] and desk.owed() == {}
+
+
+def test_a_quote_of_my_humans_words_is_told_under_them_and_by_no_second_row(desk):
+    row = {"chat_id": 1, "direction": "in", "ts": "2031-05-04T10:00:00Z", "text": "Move the moths.", "source": "web",
+           "client_message_id": "owner-words"}
+    dialogue_store.append(desk.root, "chat", row)
+    desk.work(TARGET, title="Moths")
+    desk.work(TELLER, metadata=AGAIN)
+    ctx = desk.teller(**AGAIN)
+    retain_owner_message(ctx, row)
+    assert _tell_task(ctx, TARGET, "", quote=[format_address(row_address(row))]).startswith("Queued")
+    desk.end(TARGET)
+    desk.end(TELLER)
+    desk.catch_up()
+    desk.tick()
+    assert [(ack["client_message_id"], ack["cause"]) for ack in desk.ctx.bridge.acks if ack.get("cause")] == [
+        ("owner-words", "Not delivered: that task is no longer running")]
+    assert desk.notices == [] and desk.turns == [] and desk.owed() == {} and len(letters(desk.mail(TELLER))) == 1
 
 
 @pytest.mark.parametrize("talk", ["my_human", "returned", "an_agents_note", "a_place", "a_wake", "another_room"])

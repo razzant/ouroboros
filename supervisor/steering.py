@@ -132,11 +132,12 @@ def _refuse_steering_while_cancelling(
     return carrier
 
 
-def _refusal_row(ctx: Any, evt: Dict[str, Any], target: str, target_label: str, status: str, reason: str) -> None:
+def _refusal_row(ctx: Any, evt: Dict[str, Any], target: str, target_label: str, status: str, reason: str,
+                 **meta: Any) -> None:
     """Publish an owner act's host cause as the System row its receipt selected as the notice's
     carrier (``_notice_row_owed``): every client shows it, the phone included.
 
-    It replies to the act's own owner message, never to the target task's origin.
+    It replies to the act's own owner message, never to the target task's origin. ``meta``: the row's further facts.
     """
     from supervisor.events_project_routing import _routing_notice_reply, routing_refusal_notice
     from supervisor.message_bus import notification_chat_route
@@ -156,7 +157,7 @@ def _refusal_row(ctx: Any, evt: Dict[str, Any], target: str, target_label: str, 
         ctx.send_with_budget(
             chat, text,
             role="system", system_type="steer_not_delivered", task_id=target,
-            progress_meta={"routing_notice_carrier": "system", "reply_to": reply, "notice": said["notice"]},
+            progress_meta={"routing_notice_carrier": "system", "reply_to": reply, "notice": said["notice"], **meta},
         )
     except Exception:
         log.warning("steer refusal row failed for %s", target, exc_info=True)
@@ -640,13 +641,15 @@ def _live_turns(ctx: Any, room: Dict[str, Any]) -> list:
 
 def _refusal_line(ctx: Any, room: Dict[str, Any], token: str, debt: Dict[str, Any]) -> None:
     """A refusal of a turn that a letter opened opens no further turn: its room reads the one System row a refused act of
-    my human's gets there, so nobody waits for what did not start, and its next turn reads it too. A start is told from
-    its own record, which keeps its title and the verdict its letter gives, past a restart too. A note of the last process
-    left only its letter: it gets no row."""
+    my human's gets there, so nobody waits for what did not start, and its next turn reads it too. The row goes where
+    that turn answered, never where the act's target was asked. A start is told from its own record, which keeps its
+    title and the verdict its letter gives, past a restart too. A note of the last process left only its letter, and a
+    quote of my human's words has its own receipt under them: those get no row."""
+    from ouroboros.chat_references import TURN_ADDRESS
     from ouroboros.project_dialogue import routing_target_label
     from ouroboros.store import acquisition_budget
     from ouroboros.task_results import load_task_result
-    from supervisor.events_project_routing import _notify_host_initiated_refusal
+    from supervisor.events_project_routing import _notify_host_initiated_refusal, _owner_message_receipt
 
     root, target, evt, reason = ctx.DRIVE_ROOT, debt["target"], debt.get("event"), debt.get("reason")
     start, unknown = debt.get("start"), debt.get("outcome") == "unknown"
@@ -656,15 +659,16 @@ def _refusal_line(ctx: Any, room: Dict[str, Any], token: str, debt: Dict[str, An
     if admission.get("routing_token") == token:
         evt, start, reason = record["promotion_intent"], True, admission.get("reason") or reason
         unknown = admission.get("status") not in {"not_started", "rejected"}
-    if not evt:
+    if not evt or not start and _owner_message_receipt(evt.get("client_message_id")):
         return
-    evt = {**evt, "chat_id": room["chat"]}
+    evt = {**evt, "chat_id": room["chat"], **({TURN_ADDRESS: room["address"]} if room["address"] else {})}
     status = "unconfirmed" if unknown else "needs_manual_target"
     if start:
         _notify_host_initiated_refusal(ctx, {**evt, "host_initiated": True},
                                        {"status": status, "reason": reason, "task_id": target})
     else:
-        _refusal_row(ctx, evt, target, routing_target_label(root, "steer_task", target), status, reason)
+        _refusal_row(ctx, evt, target, routing_target_label(root, "steer_task", target), status, reason,
+                     transport=room["address"] or ctx.bridge.chat_transport(room["chat"]))
 
 
 def _hand_over(ctx: Any, token: str, debt: Dict[str, Any]) -> bool:
