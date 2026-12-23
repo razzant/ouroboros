@@ -11,12 +11,12 @@ intermediate wakes. The
 settlement of a wake appointed after it was stored consumes it once that wake ends at or after it, success or
 failure (``consumed_by``), decided inside the settlement's own state write on the record it holds, so a newer ``at``
 written meanwhile stays and sets the next wake. The wake that stood appointed before that time when it was stored,
-pending or running, never consumes it (``_stood_before``): each named time is consumed by one wake that started with it stored, and a passed one never adds
-a wake. With consciousness on and no wake running, a choice that comes sooner than the pending appointment brings that
-one nearer (owner 23.12; ``BackgroundConsciousness.bring_nearer``), and none moves it later. Turning consciousness on
-(``consciousness.start``) appoints the earliest of the next attempt Off left (its appointment, or the retry a skip or
-refused admission moved it to), for a sleep the rhythm counted from On, and a named time still ahead, no sooner than MIN
-after the last wake, boot or skip.
+pending or running, never consumes it (``_stood_before``): each named time is consumed by one wake that started with
+it stored, and a passed one never adds a wake. With consciousness on and no wake running, a choice that comes sooner
+than the pending appointment brings that one nearer (owner 23.12; ``BackgroundConsciousness.bring_nearer``), and none
+moves it later. Turning consciousness on (``consciousness.start``) appoints the earliest of the next attempt Off left
+(its appointment, or the retry a skip or refused admission moved it to), for a sleep the rhythm counted from On, and a
+named time still ahead, no sooner than MIN after the last wake, boot or skip.
 
 My human's last reported zone (``OWNER_ZONE_STATE_KEY``) comes from their own message reporting a valid IANA zone,
 dated by that message's time, never over a later report. The display duty coalesces same-zone refreshes and retries
