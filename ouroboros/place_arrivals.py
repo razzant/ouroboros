@@ -6,12 +6,14 @@ The task store continues to own every focus that actually started.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime, timezone
+from itertools import groupby
 import json
 import logging
 from pathlib import Path
 
 from ouroboros import chat_chain, dialogue_store, store
-from ouroboros.dialogue_provenance import MACHINE_ORIGIN
+from ouroboros.dialogue_provenance import MACHINE_ORIGIN, reaction_fact, row_provenance
 
 _PLACE = "json_extract(body, '$.place_id')"
 _ARRIVAL = "stream='chat' AND kind='place_arrival'"
@@ -133,6 +135,74 @@ def admitted_facts(root, task_id, identity):
     event = presence.get('event') if isinstance(presence, dict) else None
     facts = event.get('facts') if isinstance(event, dict) else None
     return tuple(facts) if isinstance(facts, list) else ()
+
+
+def _inbound_since(root, rooms, since):
+    """``(coordinate, row)`` of each inbound row of ``rooms`` stored since ``since``, decoded one by one."""
+    with dialogue_store.transaction(root, write=False) as conn:
+        for record in conn.execute("SELECT stream,seq,length,body FROM dialogue INDEXED BY dialogue_room_ts WHERE stream='chat' AND "
+                                   "chat_id IN (SELECT value FROM json_each(?)) AND ts>=? AND direction='in'",
+                                   (json.dumps(sorted(rooms)), since)):
+            yield record['seq'], dialogue_store.decode(dialogue_store.body_text(record))
+
+
+def message_now(root, row, seq):
+    """What its chat stored of this place row's message since it was sent: ``(now, words, original)``. ``now``: the event
+    that wrote the words standing now (a copy of them after it did not); ``words``: those words, None once deleted;
+    ``original``: the event of the message as it was sent, None where only later ones were stored (whoever changes a message
+    is not its author). None for a row of no place.
+
+    Its events name it by the provider's id, or each other by ``previous_source_event_id``. Whatever order they came in, a
+    deletion stands, else the change written last (its ``edited_at``, else its arrival), else the original. No version: a
+    gesture, a change of state without words, and an undated change to words the original or a dated change had, unless it
+    names the event it revises (a link's preview). An event that lost its thread is looked for in the chat's flow and under
+    the message's own id."""
+    from ouroboros.held_note_sources import room_of
+    from ouroboros.place_intake import observed_change
+    from ouroboros.presence_history import instant
+    from ouroboros.presence_message_facts import deletes, exact_route, rewrites
+
+    def told(event):
+        """``(conversation, message, the names that tie the event to its message)``; no conversation for a row of no place."""
+        sent = event.get('transport') if row_provenance(event) == 'place' and isinstance(event.get('transport'), dict) else {}
+        *here, _thread = exact_route(sent) or ('',)
+        message = sent.get('message') or {}
+        ident, revised = (str(message.get(key) or '').strip() for key in ('message_id', 'previous_source_event_id'))
+        return here, message, {name for name in (ident and (ident,), str(event.get('client_message_id') or ''), revised) if name}
+
+    def moment(text):
+        return instant(text) or datetime.min.replace(tzinfo=timezone.utc)
+
+    here, message, names = told(row)
+    if not here:
+        return None
+    since = min(reading_key(row, seq)[0], dialogue_store.facts(row)['ts'])
+    events, mine, read = {seq: (row, here, message, names)}, {seq}, set()
+    # An event may teach another id of the message, and under each id is a room where its events can be filed.
+    while rooms := {int(row['chat_id']), *(room_of({**row['transport'], 'thread_id': name[0]}) for name in {('',), *names}
+                                           if isinstance(name, tuple))} - read:
+        events, read = {at: (event, *told(event)) for at, event in _inbound_since(root, rooms, since)} | events, read | rooms
+        while more := {at for at, (_, there, _, tied) in events.items() if at not in mine and there == here and names & tied}:
+            mine, names = mine | more, names.union(*(events[at][3] for at in more))
+
+    versions = []  # (deleted, changed, when it was written, coordinate, words, whether that change is told for sure)
+    for at in mine:
+        event, _, message, _ = events[at]
+        words, edited = str(event.get('text') or '').strip(), instant(message.get('edited_at'))
+        if not (words or rewrites(message)) and (observed_change(message) or reaction_fact(message)):
+            continue
+        gone, sure = deletes(message), bool(edited or message.get('previous_source_event_id'))
+        changed, sent = sure or rewrites(message), moment(reading_key(event, at)[0])
+        # A change is never older than its message, whatever its clock says.
+        when = max(edited or moment(dialogue_store.facts(event)['ts']), sent) if changed else sent
+        versions.append((gone, changed, when, at, words, sure or gone or not changed))
+    said = {words for *_, words, sure in versions if sure}
+    versions = sorted(version for version in versions if version[5] or version[4] not in said)
+    if not versions:
+        return None
+    *_, standing = (list(run) for _, run in groupby(versions, lambda version: (version[0], version[4])))
+    gone, _changed, _when, at, words, _sure = standing[0]
+    return events[at][0], None if gone else words, next((events[at][0] for _, changed, _, at, *_ in versions if not changed), None)
 
 
 def heard_attention(root, seqs):

@@ -167,7 +167,7 @@ def _manage_schedules(
             owner_basis, cite_error = schedule_owner_basis(ctx, owner_words, owner_choice, watch=watch is not None)
             if cite_error:
                 return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
-                                                         text=f"⚠️ OWNER_WORDS_UNVERIFIED (manage_schedules): {cite_error}"))
+                                                         text=f"⚠️ OWNER_WORDS_UNVERIFIED (manage_schedules): {cite_error} Uncited, work from a place turn or wake is your own."))
             return _update_schedule(ctx, root, schedule_id, reason, {
                 "name": name, "objective": objective, "context": context, "run_at": run_at,
                 "cron": cron, "timezone": timezone, "reasoning_effort": reasoning_effort}, owner_basis=owner_basis,
@@ -573,7 +573,7 @@ def get_tools() -> List[ToolEntry]:
                 "offset": {"type": "integer", "minimum": 0, "description": "Zero-based list offset."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Rows per list page (max 20; responses stay bounded)."},
                 "owner_words": {"type": "string", "description": (
-                    "Update: read the whole message; cite verbatim words or the complete pressed label for a new "
+                    "Update: read the whole message; cite verbatim words, the complete pressed label or its row address for a new "
                     "assignment or watch change. A message can give two requests. A spent press cannot authorize "
                     "a new assignment. Ordinary edits keep the author; independent owner work does not wait for Consciousness.")},
                 "owner_choice": owner_choice,
@@ -694,7 +694,7 @@ def _handle_schedule_followup(ctx: ToolContext, **params) -> str:
                                                   params.get("owner_choice", NO_OWNER_CHOICE), watch=timing["watch"] is not None)
     if cite_error:
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
-                                                 text=f"⚠️ OWNER_WORDS_UNVERIFIED (schedule_followup): {cite_error}"))
+                                                 text=f"⚠️ OWNER_WORDS_UNVERIFIED (schedule_followup): {cite_error} Uncited, work from a place turn or wake is your own."))
     origin = {"task_id": task_id, "root_task_id": str(getattr(ctx, "root_task_id", "") or
               (getattr(ctx, "task_metadata", None) or {}).get("root_task_id") or task_id)}
     if notify and str(params.get("relation") or "") == "related":

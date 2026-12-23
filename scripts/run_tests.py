@@ -517,7 +517,7 @@ def _whose(args, evidence, named) -> int:
     from ouroboros.preflight_probe import probe_dir, record_admission
     from ouroboros.test_evidence import EVIDENCE_POINTER, TEST_DURATIONS_ENV
     from ouroboros.test_parallelism import reserve
-    from ouroboros.test_selection import _release_versions, _version_only_change
+    from ouroboros.test_selection import NOT_CHOSEN, _release_versions, _version_only_change
 
     for stream in (sys.stdout, sys.stderr):  # a Windows console's encoding lacks what a test may say
         if hasattr(stream, "reconfigure"):
@@ -610,11 +610,14 @@ def _whose(args, evidence, named) -> int:
         {name, name.split("::", 1)[0]} & met or any(node.startswith((name + "::", name + "[")) for node in met))]
     notes += [f"{name} by itself: a web test runs with its whole file" for name in named if web and name.startswith("web/") and "::" in name]
     count = {key: len((record or {}).get(key, ())) for key in ("broken", "before", "flaky", "unsettled")}
+    among = ("only the named ones" if named else "only the screens that name a changed file and the sentinels" if args.screens else
+             f"from {len(selection.files):,} of {selection.available:,} test modules"
+             + ("" if selection.tier == "full" else f"; {NOT_CHOSEN}"))
     text = "\n".join([*([whose.render(record, 200_000)] if record else []), *(f"DID NOT FINISH: {why}" for why in unfinished),
                       *(f"NOT RUN HERE: {note}" for note in notes),
                       f"Against {selection.base[:12]}: {count['broken']} broken by this change, {count['before']} red before it, "
                       f"{count['flaky']} red once, {count['unsettled']} not established; {ran:,} Python tests ran"
-                      + (f", {skipped:,} skipped (they check nothing here)" if skipped else "") + "."])
+                      + (f", {skipped:,} skipped (they check nothing here)" if skipped else "") + f", {among}."])
     (root / "whose.json").write_text(json.dumps({"base": selection.base, "ran": ran, "skipped": skipped, "unfinished": unfinished,
                                                  "not_run": notes, "reds": record}, indent=1) + "\n", encoding="utf-8")
     print(f"\n=== whose\n{text}", flush=True)

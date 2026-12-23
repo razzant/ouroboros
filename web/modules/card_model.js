@@ -58,6 +58,7 @@ const BASIS_WORDS = Object.freeze({
     owner_words: ['model.basis.owner_words', 'you asked for it'],
     owner_press: ['model.basis.owner_press', 'you pressed this option'],
     mind: ['model.basis.mind', 'Ouroboros switched to it'],
+    own: ['model.basis.own', 'Ouroboros chose it in Cyber Pro'],  // the work's own model by its decision (`lead.own`)
     place: ['model.basis.place', 'its place\'s model'],
     circle: ['model.basis.circle', 'its circle\'s model'],
     presence: ['model.basis.presence', 'started on Light'],
@@ -66,7 +67,7 @@ const BASIS_WORDS = Object.freeze({
 // The bases a card's face names: a model somebody, or the owner's model rules, chose for this work. An inherited one
 // (Main, its room, place or circle, a role it follows, Presence's Light) is the routine case, so its words stay in
 // the sheet, the fact's accessible name and Details.
-const FACE_BASES = new Set(['owner', 'owner_words', 'owner_press', 'mind', 'rules']);
+const FACE_BASES = new Set(['owner', 'owner_words', 'owner_press', 'mind', 'own', 'rules']);
 // A fallback's cause is the failed call's code (lead_fact.fallback_cause). The codes whose condition the wait card
 // already names are said in its words (model_wait.js), an API key's own refusal in its card's title. No card waits for
 // a server engine this computer may not send to yet, nor for a model that declined the request under its content
@@ -209,8 +210,9 @@ export function leadView(lead, { index = null, since = '', queued = false, routi
     const facePrefix = cardFaceSourcePrefix(said, index, { forceDisambiguate });
     const modelWord = fallback && facePrefix ? `${facePrefix} · ${displayModel}` : displayModel;
     const parts = [fallback ? origin : facePrefix, modelWord, fallback && since ? fmt('since {time}', { time: since }) : ''];
-    // The basis the words name: a room's model nobody chose there is its initial one (`lead.copied`).
-    const basisKey = basis === 'room' && lead.copied === true ? 'copied' : basis;
+    // The basis the words name: a room's model nobody chose there is its initial one (`lead.copied`), and a primary
+    // Ouroboros chose itself (`lead.own`) is no passing switch.
+    const basisKey = basis === 'room' && lead.copied === true ? 'copied' : basis === 'mind' && lead.own === true ? 'own' : basis;
     // The chat's own model opened a work its rules could not choose for; a model picked since is said as that choice.
     const unruled = rulesUnapplied(routing) && ['main', 'room'].includes(basis) ? tr('model.basis.unruled', 'your model rules were not applied') : '';
     return {
@@ -380,8 +382,9 @@ function nextChoice({ lead, said, main }) {
     const pending = normalizeRoute(lead.pending);
     const basis = pending ? lead.pending.basis : said.basis;
     const follows = basis === 'main';
+    const own = (pending ? lead.pending : lead).own === true;
     return { route: pending || (follows && main) || said.said?.route || null, follows, pending,
-        explicit: EXPLICIT_LEADS.has(basis) && Boolean(pending || lead.cause !== 'wait_card') };
+        explicit: (own || EXPLICIT_LEADS.has(basis)) && Boolean(pending || lead.cause !== 'wait_card') };
 }
 
 function cardLeadView(record, lead, view, index) {
@@ -696,7 +699,8 @@ export function openCardModel(record) {
                     : said.name, said.cause].filter(Boolean).join(' · ')
             : [tr('model.popover.title', 'Model for this work'), said.said ? (said.why || basisWords(said.basis)) : said.name,
                 said.pending].filter(Boolean).join(' · ');
-        if (said.cited && said.primary) heading += ` · ${basisWords(now.lead.primary.basis)}`;
+        const leftOwn = said.primary && now.lead.primary.own === true;
+        if (leftOwn || (said.cited && said.primary)) heading += ` · ${basisWords(leftOwn ? 'own' : now.lead.primary.basis)}`;
         const nextHead = JSON.stringify([heading, said.cited]);
         if (nextHead !== headKey) {
             headKey = nextHead;

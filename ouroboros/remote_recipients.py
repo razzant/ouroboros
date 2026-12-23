@@ -74,6 +74,9 @@ UNCONFIRMED = "remote_recipient_unconfirmed"
 SEND_REFUSAL = "remote_scope_unconfirmed"
 CHECKER_CHOICES = ("keep", "send")
 IDENTITY = ("engine", "ssh_host", "engine_home", "store", "principal", "source")
+#: What a work may point one check at (``owner_citation.shown_rows``).
+_SHOWN_WORDS = ("; a work can also show its checks a message or a card answer of yours from another conversation, a private "
+                "one included")
 #: What each scope carries there, as the owner reads it before confirming.
 SCOPES: Dict[str, str] = {
     "main": "Main's conversations, work in Main on its own model, the rooms that follow Main (a room set to follow it "
@@ -82,7 +85,7 @@ SCOPES: Dict[str, str] = {
                      "which can include other rooms' memory. Not Safety, other model roles or Projects.",
     "safety": "Safety checks of actions in every room and place: each action as the check reads it (what it would "
               "send or change, and where), the messages that led to it, your rules and the places' notes, and earlier "
-              "verdicts",
+              "verdicts" + _SHOWN_WORDS,
     "light": "Light's short jobs: memory drafts, names and translations, each with the text it needs",
     "vision": "Image reading: the images and the request about them",
     "consciousness": "Background consciousness and its turns in places: its wakes, the place conversations it answers "
@@ -91,7 +94,7 @@ SCOPES: Dict[str, str] = {
             "rooms' memory",
     "work": "This work's calls in this role until it ends: its conversation and the memory it can read",
     "work_safety": "This work's Safety checks until it ends: each action as the check reads it, the messages that led to "
-                   "it, your rules and the places' notes",
+                   "it, your rules and the places' notes" + _SHOWN_WORDS,
 }
 SETTINGS_SCOPES = ("main", "safety", "light", "vision", "consciousness", MAIN_CHAT_SCOPE)
 FOLLOWING_ROLES = ("light", "safety", "vision", "consciousness")  # the slots an empty value lets follow Main
