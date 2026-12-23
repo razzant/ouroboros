@@ -1001,11 +1001,11 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         if (caught) letGoTimer = setTimeout(letGo, 0);  // after the click and the fold it owes
     }
     const dropPress = () => { press = null; letGo(); };
-    // Escape folds the group that holds the focus, else the one opened last; a field keeps its own Escape, and a menu, a
-    // dialog or a layer above the room takes the key first (read as the key went down, before they close). What keeps a
-    // group open against a press keeps it against Escape (a full note or another drawn disclosure in it, a field in
-    // use, a selection). A group the reader left (out of sight, the keyboard elsewhere) folds where it lies, and the
-    // view stays.
+    // Escape folds the group that holds the focus, else the message open beside the groups, else the group opened last; a
+    // field keeps its own Escape, and a menu, a dialog or a layer above the room takes the key first (read as the key
+    // went down, before they close). What keeps a group open against a press keeps it against Escape (a full note or
+    // another drawn disclosure in it, a field in use, a selection). A group the reader left (out of sight, the keyboard
+    // elsewhere) folds where it lies, and the view stays.
     function onKeyStart(event) {
         if (event.key === 'Escape' && (heads.size || beside())
             && (!roomShown() || popupShown() || capsuleShown() || shellLayers()?.size() || selected())) ownedKeys.add(event);
