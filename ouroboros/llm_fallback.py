@@ -23,6 +23,7 @@ from ouroboros._usage_response import (
     refusal_failure_payload, stamp_physical_timing,
 )
 from ouroboros.request_wire_contract import physical_candidate_sha256
+from ouroboros.request_wire_receipts import message_reasoning_content_holders
 from ouroboros.request_wire_prework import raised_retry_conflicts, returned_retry_conflicts
 from ouroboros.llm_ollama import forget_rejection, limit_compatible_send
 from ouroboros.local_role_order import (
@@ -52,7 +53,7 @@ from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.pricing import openrouter_has_conditional_media
 from ouroboros.pricing_catalog import pin_tariff
 from ouroboros.llm_stream import ProviderStreamError, consume_stream, consume_stream_async
-from ouroboros.zai_chat import reject_interrupted_json
+from ouroboros.zai_chat import answered_echo_retry, reject_interrupted_json
 from ouroboros.openai_responses import responses_route
 from ouroboros.openai_responses_custody import EXCHANGE_TARGET_KEY, REPLAYED_TARGET_KEY, replay_exposure
 from ouroboros.qwencloud import mark_qwencloud_attempt
@@ -60,7 +61,7 @@ from ouroboros.kimi_code import mark_attempt as mark_kimi_attempt
 from ouroboros.transport_custody import (ProviderNotDispatched, is_processing_refusal, returned_refusal_conflicts,
                                          standard_retry_send, stream_answered)
 from ouroboros.reasoning_artifacts import (
-    note_replay_omission,
+    note_replay_omission, note_zai_replay_omission,
     pop_reasoning_pin_note,
     pop_replay_omission,
     transcript_has_sealed_reasoning,
@@ -77,6 +78,16 @@ from ouroboros.usage_accounting import UsageAccountingError, last_physical_attem
 
 # The moved warnings keep the logger identity they were emitted under.
 log = logging.getLogger("ouroboros.llm")
+
+
+def _note_answered_chat_omission(client, target, candidate, result, replayed, original_echo):
+    if replayed or original_echo:
+        body = _plain(result)
+        if original_echo and not message_reasoning_content_holders(candidate):
+            if answered_echo_retry(body):
+                note_zai_replay_omission(target)
+        elif replayed and client._provider_body_error(body) is None:
+            note_replay_omission(not client._has_replayed_reasoning_metadata(candidate.get("messages") or []))
 
 
 def _before_dispatch(target, candidate, request):
@@ -553,16 +564,19 @@ class _RecoveryLadderMixin:
         # Discard a prior aborted ladder's pin note and omission fact.
         pop_reasoning_pin_note()
         pop_replay_omission()
-        replayed = (bool(target.get("supports_openrouter_extensions"))
+        replayed = (target.get("supports_openrouter_extensions") and target.get("provider") != "zai"
                     and self._has_replayed_reasoning_metadata(kwargs.get("messages") or []))
+        original_echo = None if target.get("provider") == "zai" else False
         transport_timeout = kwargs.get("timeout")
         prior_capture = None
         sent: list = [None]  # the physical copy the last send carried: a strict template's refusal reads its turns
 
         @reseal_ordinary_chat_before_reservation(target)
         def _send_once(candidate: Dict[str, Any], *, openrouter_catalog=None) -> Any:
-            nonlocal prior_capture
+            nonlocal prior_capture, original_echo
             candidate = sent[0] = _finalized_chat_candidate(target, candidate, _wire_surface(target), openrouter_catalog=openrouter_catalog)
+            if original_echo is None:
+                original_echo = bool(message_reasoning_content_holders(candidate))
             request = _with_tariff(_attempt_request(target, candidate), target, candidate)
 
             def dispatch():
@@ -603,9 +617,7 @@ class _RecoveryLadderMixin:
                 note_accepted(target, candidate, result)  # a local route's answer disproves its display facts
                 prior_capture = strongest_dispatch_capture(prior_capture, last_physical_attempt_capture())
                 self._stage_reasoning_pin_disclosure(candidate)
-                # Only a generated answer means the model read this send; a body error read nothing.
-                note_replay_omission(replayed and self._provider_body_error(_plain(result)) is None
-                                     and not self._has_replayed_reasoning_metadata(candidate.get("messages") or []))
+                _note_answered_chat_omission(self, target, candidate, result, replayed, original_echo)
                 ordinary_accepted(target, "/v1", candidate, result)  # a strict route's record ends (``local_role_order``)
                 return result
             except UsageAccountingError as exc:
@@ -782,16 +794,19 @@ class _RecoveryLadderMixin:
         # Discard a prior aborted ladder's pin note and omission fact.
         pop_reasoning_pin_note()
         pop_replay_omission()
-        replayed = (bool(target.get("supports_openrouter_extensions"))
+        replayed = (target.get("supports_openrouter_extensions") and target.get("provider") != "zai"
                     and self._has_replayed_reasoning_metadata(kwargs.get("messages") or []))
+        original_echo = None if target.get("provider") == "zai" else False
         transport_timeout = kwargs.get("timeout")
         prior_capture = None
         sent: list = [None]  # the physical copy the last send carried: a strict template's refusal reads its turns
 
         @reseal_ordinary_chat_before_reservation(target)
         async def _send(candidate: Dict[str, Any], *, openrouter_catalog=None) -> Any:
-            nonlocal prior_capture
+            nonlocal prior_capture, original_echo
             candidate = sent[0] = await _finalized_chat_candidate_async(target, candidate, _wire_surface(target), openrouter_catalog=openrouter_catalog)
+            if original_echo is None:
+                original_echo = bool(message_reasoning_content_holders(candidate))
             request = _attempt_request(target, candidate)
             if target.get("provider") == "deepseek":  # its key's balance read stays off the event loop
                 request = await asyncio.to_thread(_with_tariff, request, target, candidate)
@@ -832,9 +847,7 @@ class _RecoveryLadderMixin:
                 await note_accepted_async(target, candidate, result)  # as the sync send; store work off the loop
                 prior_capture = strongest_dispatch_capture(prior_capture, last_physical_attempt_capture())
                 self._stage_reasoning_pin_disclosure(candidate)
-                # Only a generated answer means the model read this send; a body error read nothing.
-                note_replay_omission(replayed and self._provider_body_error(_plain(result)) is None
-                                     and not self._has_replayed_reasoning_metadata(candidate.get("messages") or []))
+                _note_answered_chat_omission(self, target, candidate, result, replayed, original_echo)
                 ordinary_accepted(target, "/v1", candidate, result)  # a strict route's record ends (``local_role_order``)
                 return result
             except UsageAccountingError as exc:

@@ -741,6 +741,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         from ouroboros.openai_chat_dispatch import custom_validation_by_call_id, pop_custom_validation_receipts
         from ouroboros.remote_recipients import seated_review
         from ouroboros.review_execution_projection import api_reply_model
+        from ouroboros.send_clock import main_send_scope
 
         request, slot = self.assignment.request, self.assignment.slot
         selected_slot = slot
@@ -814,7 +815,8 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                 with bind_api_review_paid_stamp(self.assignment.dispatch_stamp), preparation_scope, seated_review(selected_slot):
                     self._round_messages = []
                     try:
-                        msg, usage = chat(**chat_kwargs)
+                        with main_send_scope(None, messages, adopt_general_reasoning=False):
+                            msg, usage = chat(**chat_kwargs)
                     except BaseException as exc:
                         # A budget or authority refusal of the NEXT send is not a transport fault.
                         end_reason = ("budget_exhausted" if isinstance(exc, BudgetExceeded) else "billing_authority_unavailable"

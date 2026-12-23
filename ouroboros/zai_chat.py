@@ -27,6 +27,30 @@ def _finish_label(choice):
     return value.strip().lower() if isinstance(value, str) else ""
 
 
+def answered_echo_retry(body):
+    """Only a usable completion confirms that removing the old echo worked."""
+    if not isinstance(body, dict) or body.get("error") is not None:
+        return False
+    choice = _first_chat_choice(body)
+    message = choice.get("message")
+    if not isinstance(message, dict) or _finish_label(choice) not in {"stop", "length", *TOOL_CALL_FINISH_REASONS}:
+        return False
+    text = message.get("content")
+    if isinstance(text, str) and text.strip():
+        return True
+    # Reuse the stream's structural check even for JSON. Bare legacy function_call
+    # can make a batch unsafe to execute, but isn't a tool turn Main or review can use.
+    from ouroboros.llm_stream import _tool_call_problem
+
+    calls = message.get("tool_calls")
+    return isinstance(calls, list) and any(
+        isinstance(call, dict) and call.get("type") in (None, "", "function")
+        and isinstance(call.get("function"), dict) and not _tool_call_problem(call)
+        and call["function"]["name"].strip()
+        for call in calls
+    )
+
+
 def reject_interrupted_json(body, response, attempt_id):
     choice = _first_chat_choice(body)
     if (finish := _finish_label(choice)) in ZAI_INTERRUPTED_FINISHES and has_calls(choice.get("message")):
