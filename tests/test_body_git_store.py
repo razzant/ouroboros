@@ -679,8 +679,11 @@ def test_its_child_runs_the_git_the_server_chose_and_reaches_the_network_as_it_d
         unit = maintenance.MaintenanceChild(lane)
         assert unit.tick(world.root, world.body)
         unit._thread.join(10)
-    given = {name.upper() if os.name == "nt" else name: value for name, value in given.items()}  # as Windows keeps them
-    assert spawned["trash"] is None and given.items() <= spawned[LANE].items()
+
+    def named(env):  # Windows finds a name whatever its case: its environment capitalizes one, a marker keeps its own spelling
+        return {name.upper() if os.name == "nt" else name: value for name, value in env.items()}
+
+    assert spawned["trash"] is None and named(given).items() <= named(spawned[LANE]).items()
     assert not {"GIT_DIR", "OPENAI_API_KEY"} & set(spawned[LANE])
 
 

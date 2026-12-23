@@ -8,7 +8,9 @@ the translation memory through its one locked, revision-counted writer
 (``i18n_memory.update_memory``), or removes that pin. Which entry the owner meant is
 the mind's call; the search never picks one, and a key that neither the memory, its
 miss queue nor the host catalog knows is refused, because a pin under a guessed key
-is written where nothing renders. Precedence stays the memory's: a pin hides an
+is written where nothing renders. Under the English interface no window reports its
+labels, so a text key is taken as given and the answer says how one is spelled; that
+memory (``ui_language.words_tag``) holds the owner's pins alone. Precedence stays the memory's: a pin hides an
 imported entry (which returns on unpin) and replaces a generated one (an unpinned key
 shows English until it is translated again, not necessarily as before).
 
@@ -43,7 +45,7 @@ from ouroboros import i18n_memory as memory
 from ouroboros.tool_access import canonical_data_root
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, completed_local_read, publish_no_effect
-from ouroboros.ui_language import is_english, normalize_language_tag
+from ouroboros.ui_language import is_english, words_tag
 from ouroboros.utils import read_json_dict
 
 log = logging.getLogger(__name__)
@@ -51,6 +53,12 @@ log = logging.getLogger(__name__)
 _DEFAULT_MATCHES = 20
 _MAX_MATCHES = 50
 _SLOT_TAG_RE = re.compile(r"</?\d+>")
+
+
+# Under English no window reports what it cannot translate, so most labels are in no list.
+_ENGLISH_KEYS = ("under English a label's key is its own text exactly as the window shows it, listed here or not; "
+                 "a pin under any other text shows nowhere.")
+_ENGLISH_PLURALS = {"plural_categories": ["one", "other"], "plural_select": {"map": {"1": "one"}}}
 
 
 class _Refused(Exception):
@@ -75,14 +83,10 @@ def _language(requested: Any) -> Tuple[str, Tuple[str, ...]]:
     """``(tag, refusal)``: the named memory or the interface language's, else the refusal's
     ``(status, code, reason_code, message)``."""
     raw = str(requested or "").strip()
-    tag = normalize_language_tag(raw) if raw else memory.current_language()
+    tag = words_tag(raw or memory.current_language())
     if tag is None:
         return "", ("error", "TOOL_ARG_ERROR", "language_not_a_tag",
                     f"language={raw!r} is not a language tag such as ru or pt-BR.")
-    if is_english(tag):
-        return "", ("unavailable", "CAPABILITY_UNAVAILABLE", "english_interface",
-                    "the interface shows its English source, so there is no translation to find or pin; "
-                    "an English label is source copy and changes in the code.")
     return tag, ()
 
 
@@ -197,6 +201,8 @@ def _search_ui_translations(ctx: ToolContext, query: str = "", language: str = "
     except memory.MemoryFormatError as exc:
         return _refusal(ctx, "unavailable", "CAPABILITY_UNAVAILABLE", "memory_invalid",
                         f"the {tag} translation memory is unreadable and is left as it is: {exc}")
+    if doc is None and is_english(tag):
+        doc = memory.new_memory(tag, **_ENGLISH_PLURALS)  # nothing pinned yet; the host catalog is still searched
     if doc is None:
         return _refusal(ctx, "unavailable", "CAPABILITY_UNAVAILABLE", "no_memory",
                         f"no translation memory exists for {tag}.")
@@ -211,6 +217,7 @@ def _search_ui_translations(ctx: ToolContext, query: str = "", language: str = "
         "language": tag, "label": doc["profile"].get("label") or tag, "revision": doc["revision"],
         "plural_categories": doc.get("plural_categories"), "query": query, "total": len(hits),
         "limit": bounded, "matches": [row for _rank, _key, row in hits[:bounded]],
+        **({"note": _ENGLISH_KEYS} if is_english(tag) else {}),
     }, effect=False)
 
 
@@ -257,7 +264,10 @@ def _pin_ui_translation(ctx: ToolContext, action: str = "", key: str = "", scope
             if not memory.remove_owner_entry(doc, target):
                 return None
         else:
-            if current is None and target not in catalog and target not in queued and target not in (doc.get("refused") or {}):
+            unlisted = current is None and target not in catalog and target not in queued and target not in (doc.get("refused") or {})
+            if unlisted and is_english(tag) and not memory.is_code_key(target):
+                facts["note"] = _ENGLISH_KEYS
+            elif unlisted:
                 raise _Refused("key_unknown", (
                     f"no interface string has the key {target.split(memory.SCOPE_SEPARATOR)[0]!r}"
                     + (" with that scope" if memory.SCOPE_SEPARATOR in target else "")
@@ -289,7 +299,8 @@ def _pin_ui_translation(ctx: ToolContext, action: str = "", key: str = "", scope
         return doc
 
     try:
-        written = memory.update_memory(root, tag, _mutate)
+        written = memory.update_memory(root, tag, _mutate, create=is_english(tag) and operation == "pin",
+                                       **(_ENGLISH_PLURALS if is_english(tag) else {}))
     except _Refused as exc:
         return _refusal(ctx, "error", "TOOL_ARG_ERROR", exc.reason_code, str(exc))
     except FileNotFoundError:
@@ -308,12 +319,12 @@ def _pin_ui_translation(ctx: ToolContext, action: str = "", key: str = "", scope
         receipt["reason"] = "already_pinned" if operation == "pin" else "not_pinned"
         return _reply(ctx, receipt, effect=False)
     if operation == "unpin" and receipt["now"]["provenance"] == "untranslated":
-        receipt["note"] = (
+        receipt["note"] = "The English source shows again." if is_english(tag) else (
             "English shows. The generator previously refused this key; use Regenerate before it can retry."
             if target in (written.get("refused") or {}) else
             "English shows until the generator translates it again after a window shows it; "
             "that wording need not match any earlier one.")
-    shown = tag == memory.current_language()
+    shown = tag == words_tag(memory.current_language())
     handed = _hand_on_refresh(ctx, root, tag, written["revision"]) if shown else "not_sent"
     receipt["window_refresh"] = "not_sent" if handed == "covered" else handed
     if handed == "covered":
