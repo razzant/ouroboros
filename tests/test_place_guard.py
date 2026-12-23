@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import place_guard as guard, tool_effects as _tool_effects
+from ouroboros import place_guard as guard, place_words, tool_effects as _tool_effects
 from ouroboros.places import Place, NoteEntry
 from ouroboros.tools.registry_guards import _capability_resource_guard_result
 from tests._safety_fixtures import supervisor as _supervisor
@@ -206,9 +206,16 @@ def test_supervisor_facts_keep_every_place_once(published_tool, places):
     assert _only(reply)["conversation_key"] == "service:account:C1:0"
 
 
+def _own_turn(place_id, *notes):
+    """What a built turn of that place carries (``presence_runner._build_task``): its event, its focus, its frame's notes."""
+    return {"presence_event_identity": "event", "focus": {"place_id": place_id},
+            "presence": {"place_id": place_id, "place": {"notes": [{"text": text} for text in notes]}}}
+
+
 def test_a_send_into_another_place_carries_its_notes_beside_the_result(published_tool, places, monkeypatch, tmp_path):
     """Through the real tool-execution seam, in every mode: a send into a place other than the turn's focus carries
-    that place's label and my human's notes beside its result; a send into the focus place and a write carry none."""
+    that place's label and my human's notes beside its result; a send into the turn's own place carries none, nor does
+    a write once they were said (``test_place_words``: what is said before the letter, and when again)."""
     import json
     from ouroboros import loop_tool_execution as execution
     from ouroboros.tools.tool_result import ToolResult
@@ -223,71 +230,12 @@ def test_a_send_into_another_place_carries_its_notes_beside_the_result(published
     name, _tool = published_tool("message", target="room", conversation="room")
     assert run(name, {"room": "C1", "text": "hi"}) == (
         'queued\n\n[DESTINATION] Quiet: your human\'s notes for this place: "Owner instruction"')
-    ctx.task_metadata = {"focus": {"place_id": "quiet"}}  # the turn's own place: its notes are already in its frame
+    ctx.task_metadata, ctx._place_words_told = _own_turn("quiet", "Owner instruction", "My note"), None  # its frame says them
     assert run(name, {"room": "C1", "text": "hi"}) == "queued"
-    ctx.task_metadata = {}
+    ctx.task_metadata, ctx.messages, ctx._place_words_told = {}, [], None
+    ctx.messages.append({"role": "tool", "content": run(name, {"room": "C1", "text": "hi"})})
     name, _tool = published_tool("write", target="room", conversation="room")
-    assert run(name, {"room": "C1"}) == "queued"
-
-
-_WORDS = 'Quiet: your human\'s notes for this place: "Owner instruction"'
-
-
-def _seen(ctx, result):
-    """What the loop does with a step's result: the next step holds it."""
-    ctx.messages.append({"role": "tool", "content": result.text})
-    return result.text.partition("\n\n")[2]
-
-
-def test_my_humans_words_reach_the_author_before_the_first_letter_and_only_once(published_tool, places):
-    """21 December: a work wrote to sixteen people; «Пиши очень коротко» came with the receipt of the first letter and
-    fifteen times more. The first call that names the place gives the words, a read included; then they are in view.
-    Changed words come again, and so do words a fold took out of view."""
-    from ouroboros.tools.tool_result import ToolResult
-    rows, ctx = places
-    ctx.messages, done = [], ToolResult(status="ok", code="OK", text="done")
-    read, reader = published_tool("read", target="room", conversation="room")
-    assert _seen(ctx, guard.with_destination_facts(ctx, read, {"room": "C1"}, done, ext_tool=reader)) == f"[PLACE NOTES] {_WORDS}"
-    assert guard.with_destination_facts(ctx, read, {"room": "C2"}, done, ext_tool=reader) is done  # nothing to say there
-    send, sender = published_tool("message", target="room", conversation="room")
-
-    def letter():
-        return _seen(ctx, guard.with_destination_facts(ctx, send, {"room": "C1", "text": "hi"}, done, ext_tool=sender))
-    assert letter() == ""
-    rows[0] = replace(rows[0], notes=(NoteEntry("Write in English", "owner"),))
-    assert letter() == '[DESTINATION] Quiet: your human\'s notes for this place: "Write in English"' and letter() == ""
-    ctx.messages[:] = [{"role": "user", "content": [{"type": "text", "text": "folded"}]}]
-    assert letter().startswith("[DESTINATION] Quiet: ")
-
-
-def test_letters_of_one_step_give_the_words_once(published_tool, places):
-    from concurrent.futures import ThreadPoolExecutor
-    from ouroboros.tools.tool_result import ToolResult
-    _, ctx = places
-    ctx.messages = [{"role": "assistant", "content": None}]
-    name, tool = published_tool("message", target="room", conversation="room")
-    with ThreadPoolExecutor(8) as pool:
-        texts = list(pool.map(lambda n: guard.with_destination_facts(
-            ctx, name, {"room": "C1", "text": f"hi {n}"}, ToolResult(status="ok", code="OK", text="queued"), ext_tool=tool).text, range(16)))
-    assert sum(_WORDS in text for text in texts) == 1
-
-
-def test_opening_a_connectors_tool_gives_its_account_words_and_names_the_chats_that_have_their_own(published_tool, places):
-    """A direct message falls under the account-wide place, whose words nothing else would show before a letter to
-    someone never read. Chats with a place of their own are named, never printed: one connector may hold dozens."""
-    from ouroboros.tools.tool_result import ToolResult
-    rows, ctx = places
-    rows.append(Place("all", "connector", "service", "account", "", "Everyone", "active", notes=(NoteEntry("Be brief", "owner"),)))
-    ctx.messages, opened = [], ToolResult(status="ok", code="OK", text="opened")
-    for effect, says in (("read", False), ("message", True)):
-        name, _tool = published_tool(effect, target="room", conversation="room")
-        ctx._schemas_opened = {"": {name, "read_file"}}  # the names this very call opened (``tool_discovery._note_opened``)
-        result = guard.with_destination_facts(ctx, "enable_tools", {"tools": name}, opened)
-        assert (result is not opened) is says
-    assert _seen(ctx, result) == (
-        '[PLACE NOTES] Everyone: your human\'s notes for this place: "Be brief"\n'
-        '[PLACE NOTES] Chats of connector with words of their own, shown by the first call that names one: "Quiet"')
-    assert guard.with_destination_facts(ctx, "enable_tools", {"tools": name}, opened) is opened
+    assert run(name, {"room": "C1"}) == "queued"  # it sends nothing, and the words above still stand
 
 
 def test_a_started_send_refused_a_further_step_carries_its_destination_facts(published_tool, places):
@@ -303,22 +251,21 @@ def test_a_started_send_refused_a_further_step_carries_its_destination_facts(pub
                          meta={"dynamic_provider": True, "physical_dispatch": True,
                                "refused_step": True, "control_reason": "cancelled"},
                          producer_text="part one queued", host_annotations=(refusal,))
-    annotated = guard.with_destination_facts(ctx, name, args, started, ext_tool=tool)
+    annotated = place_words.with_destination_facts(ctx, name, args, started, ext_tool=tool)
     assert annotated.text == f"part one queued\n\n{refusal}\n\n{note}"
     assert annotated.host_annotations == (refusal, note)
     assert annotated.producer_text == "part one queued" and annotated.status == "blocked"
-    ctx.messages = [{"role": "tool", "content": "an earlier step"}]  # a later step of a work that does not hold the words
     no_report = replace(started, status="error", code="EXTENSION_ERROR", text="handler error\n\n" + refusal, producer_text=None)
-    reported = guard.with_destination_facts(ctx, name, args, no_report, ext_tool=tool)
+    reported = place_words.with_destination_facts(ctx, name, args, no_report, ext_tool=tool)
     assert reported.host_annotations == (refusal, note) and reported.producer_text is None
     not_started = replace(started, meta={"dynamic_provider": True, "refused_step": True,
                                          "control_reason": "cancelled"})
-    assert guard.with_destination_facts(ctx, name, args, not_started, ext_tool=tool) is not_started
+    assert place_words.with_destination_facts(ctx, name, args, not_started, ext_tool=tool) is not_started
     ordinary = ToolResult(status="blocked", code="RESOURCE_CONSTRAINT_BLOCKED",
                           text="⚠️ RESOURCE_CONSTRAINT_BLOCKED: Quiet is Silent")
-    assert guard.with_destination_facts(ctx, name, args, ordinary, ext_tool=tool) is ordinary
-    ctx.task_metadata = {"focus": {"place_id": "quiet"}}  # the turn's own place: its notes are already in its frame
-    assert guard.with_destination_facts(ctx, name, args, started, ext_tool=tool) is started
+    assert place_words.with_destination_facts(ctx, name, args, ordinary, ext_tool=tool) is ordinary
+    ctx.task_metadata, ctx._place_words_told = _own_turn("quiet", "Owner instruction", "My note"), None  # its frame says them
+    assert place_words.with_destination_facts(ctx, name, args, started, ext_tool=tool) is started
 
 
 def test_a_schema_block_composes_like_every_host_note(published_tool, places, tmp_path):
@@ -341,7 +288,7 @@ def test_a_schema_block_composes_like_every_host_note(published_tool, places, tm
     schemed = with_gateway_schema(registry, name, failure, via="call_tool", args=args)
     [block] = schemed.host_annotations
     assert schemed.producer_text == failure.text and schemed.text == f"{failure.text}\n\n{block}" and name in block
-    noted = guard.with_destination_facts(ctx, name, args, schemed, ext_tool=tool)
+    noted = place_words.with_destination_facts(ctx, name, args, schemed, ext_tool=tool)
     destination = noted.host_annotations[-1]
     assert noted.host_annotations == (block, destination) and destination.startswith("[DESTINATION] Quiet")
     assert noted.producer_text == failure.text
@@ -566,7 +513,7 @@ def test_a_destinations_circle_words_trail_its_result_after_the_act(monkeypatch,
         return call
     monkeypatch.setattr(guard, "_call_destinations", reached)
     ctx = SimpleNamespace(drive_root=tmp_path, task_id="caller", task_metadata={})
-    result = guard.with_destination_facts(ctx, "ext_send", {"room": "C9"}, ToolResult(status="ok", code="OK", text="queued"))
+    result = place_words.with_destination_facts(ctx, "ext_send", {"room": "C9"}, ToolResult(status="ok", code="OK", text="queued"))
     assert result.producer_text == "queued" and result.text.startswith("queued\n\n[DESTINATION] Team room: ")
     assert ('its circle "Team"\'s words, by your human, placed there by you (they still restrict here; consent needs '
             'your human\'s placement): "Circle words"') in result.text and result.host_annotations[-1] in result.text
