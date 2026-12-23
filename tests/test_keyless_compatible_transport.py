@@ -268,7 +268,8 @@ def test_keyed_sdk_routes_without_their_key_refuse_typed_before_the_sdk(model, l
         assert refused.value.code == PROVIDER_POLICY_REFUSAL and _is_provider_policy_refusal(refused.value)
         assert refused.value.route_caution.startswith(
             f"This request could not get an API key for {label}, so {target['resolved_model']} was not asked")
-    assert openai_client_class({**target, "api_key": "k"}) is openai.OpenAI  # a key always wins
+    keyed = openai_client_class({**target, "api_key": "k"})  # a key always wins; Z.ai's client drops the SDK env
+    assert keyed.__name__ == "Profiled" if model.startswith("zai::") else keyed is openai.OpenAI
 
 
 def test_keyless_and_unconfigured_routes_never_share_a_cached_client():
