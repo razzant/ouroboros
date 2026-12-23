@@ -107,6 +107,24 @@ def is_system_copy(ctx: Any) -> bool:
     return binding.get("source_is_system_repo") is not False
 
 
+def own_folder_wait(result: dict) -> dict:
+    """What a requested writer waits for, from the phase its preparation stored (``supervisor.workspace_preparation``)
+    and since when: its own folder not begun, being copied, or ready for admission; ``{}`` for any other row
+    (a copy about to be refused has no folder, an admission cut short by a crash stays unknown)."""
+    constraint, marker = result.get("task_constraint"), result.get("workspace_preparation")
+    if (str(result.get("status") or "") != "requested" or not isinstance(constraint, dict)
+            or constraint.get("surface") != "self_worktree"):
+        return {}
+    marker = marker if isinstance(marker, dict) else {}
+    phase = str(marker.get("phase") or "queued")
+    if phase == "queued":
+        return {"state": "waiting", "reason": "waiting_for_own_folder", "since": result.get("created_at")}
+    if phase == "copying" or phase == "ready" and marker.get("resource"):
+        return {"state": "waiting", "reason": "copying_own_folder" if phase == "copying" else "own_folder_ready",
+                "since": marker.get("updated_at")}
+    return {}
+
+
 def admitted_copy_metadata(write_root: str, data_dir: Any = None) -> dict:
     """Materialize the newly provisioned host registry fact in durable task state."""
     from ouroboros.subagent_worktrees import list_worktrees
@@ -119,7 +137,7 @@ def admitted_copy_metadata(write_root: str, data_dir: Any = None) -> dict:
             "source_is_system_repo": row.get("source_is_system_repo", True),
             "baseline_sha": row["base_sha"], "target_head": row.get("target_head", ""),
             "source_index_clean": row.get("source_index_clean", False),
-            **{key: row[key] for key in ("clean_dispatch", "received_git_preimages", "git_file_preimages") if key in row},
+            **{key: row[key] for key in ("clean_dispatch", "provisioning_sec", "received_git_preimages") if key in row},
             "file_baseline": row.get("file_baseline", {}),
         }
     raise ValueError("provisioned isolated child has no task-owned registry binding")
