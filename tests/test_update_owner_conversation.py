@@ -36,7 +36,8 @@ _TX = {
     "pre_update_branch": "ouroboros",
     "owner_chat_id": 1,
 }
-SAVED_NOTICE = "Your message is saved. It starts by itself when the update ends; if it does not, press Resume on it."
+SAVED_NOTICE = ("Your message is saved. It starts by itself when the update ends or after a Restart. "
+                "If its card shows Resume, press it.")
 
 
 @pytest.fixture(autouse=True)
@@ -257,6 +258,26 @@ def test_words_written_after_the_updates_list_was_taken_return_with_it(tx_repo, 
         lane.handle_chat_direct(1, "the receipt cannot be written")
     _saved_words("the receipt cannot be written")
     assert notices == [SAVED_NOTICE] * 2
+
+
+def test_words_saved_behind_the_door_a_refused_update_left_closed_start_after_a_restart(tx_repo, tmp_path, monkeypatch):
+    """22 December (#5858): the update was over and its door stayed closed. Nothing in this server starts the saved words
+    and their card shows no Resume, so the notice names the Restart; that Restart's own list has them."""
+    from ouroboros import delegate_recovery
+    from ouroboros.work_stop import queue_control
+    from supervisor import queue, restart_retention, worker_assignment
+
+    notices = []
+    monkeypatch.setattr(workers, "send_with_budget", lambda _chat_id, text, **_k: notices.append(text))
+    spare = _lane_carrier(monkeypatch, tmp_path)
+    workers.close_repo_writer_admission("managed_update:smart", "tx-refused")
+    lane.handle_chat_direct(1, "why did the update not work?")
+    row = _saved_words("why did the update not work?")
+    assert notices == [SAVED_NOTICE]
+    assert worker_assignment._assign_returned_turns(queue, 10.0, set()) and dispatched_tasks(spare) == []
+    assert queue_control(workers.DRIVE_ROOT, row, {})["phase"] == "queued"  # a card shows Resume only for a held work
+    restart_retention.prepare_restart_returns(workers.DRIVE_ROOT, {}, workers.PENDING, transaction_id="tx-restart")
+    assert row["id"] in delegate_recovery._read_restart_transaction(workers.DRIVE_ROOT, "tx-restart")["queue_ids"]
 
 
 @pytest.mark.parametrize('live', [False, True])
