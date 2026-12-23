@@ -136,12 +136,6 @@ def test_search_refuses_typed_and_reads_nothing_it_cannot(tmp_path, monkeypatch)
     absent = reg.execute_result("search_ui_translations", {"query": "x", "language": "de"})
     assert (absent.status, absent.meta["reason_code"]) == ("unavailable", "no_memory")
 
-    monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "en")
-    english = reg.execute_result("search_ui_translations", {"query": "Sections"})
-    assert (english.status, english.code, english.meta["reason_code"]) == ("unavailable", "CAPABILITY_UNAVAILABLE", "english_interface")
-    assert english.meta["operation_outcome"] == "completed_no_effect"
-
-    monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "ru")
     path = memory.memory_path(drive, "ru")
     path.write_text('{"schema": 2}', encoding="utf-8")
     broken = reg.execute_result("search_ui_translations", {"query": "Sections"})
@@ -180,6 +174,47 @@ def test_pin_replaces_a_generated_wording_and_hands_on_a_refresh(tmp_path, monke
     late = _json(reg.execute_result("pin_ui_translation", {"action": "pin", "key": "Sections", "text": "Мои проекты"}))
     assert late["revision"] == before + 2 and late["window_refresh"] == "not_sent" and len(frames) == 1
     assert "already took one for revision" in late["window_refresh_note"]
+
+
+@pytest.mark.parametrize("chosen", ["", "en", "en-GB"])
+def test_an_english_label_takes_the_owners_words_and_gives_them_back(tmp_path, monkeypatch, frames, chosen):
+    """English chosen in any region or not at all has one memory, of the owner's pins alone (owner 22.12.2026): made by the
+    first of them, read by the windows and the host's own sentences, no work for the generator, no language to choose."""
+    from ouroboros import host_notice
+    from ouroboros.gateway.ui_i18n import memory_payload
+
+    drive, reg = _drive(tmp_path), _registry(tmp_path)
+    monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", chosen)
+    line, said = host_notice.phrase("project_closed", "Ouroboros closed this project. {note}", step="reopen_project", note="Done.")
+    shown = host_notice.line_parts({"text": line, **said}, chosen, drive_root=drive)
+    assert shown == ("Ouroboros closed this project. Done.", host_notice.STEPS["reopen_project"])
+    assert memory_payload(drive, chosen)["entries"] == {} and not (drive / "state" / "i18n").exists()
+    # No window reports an English label, so the search says how its key is spelled; the host's catalog is still searched.
+    found = _json(reg.execute_result("search_ui_translations", {"query": "Done"}))
+    assert "exactly as the window shows it" in found["note"] and "code:task.headline.done" in {row["key"] for row in found["matches"]}
+    for key, text in (("Send", "Go"), ("code:task.headline.done", "Finished")):
+        receipt = _json(reg.execute_result("pin_ui_translation", {"action": "pin", "key": key, "text": text}))
+        assert receipt["changed"] is True and receipt["window_refresh"] == "handed_to_server_loop"
+    payload = memory_payload(drive, chosen)
+    assert payload["english"] is True and {key: row["text"] for key, row in payload["entries"].items()} == {
+        "Send": "Go", "code:task.headline.done": "Finished"}
+    assert [memory.tr(key, chosen, key, drive_root=drive) for key in ("Send", "Files")] == ["Go", "Files"]
+    assert memory.fmt("{n} files", {"n": 2}, chosen, drive_root=drive) == "2 files"
+    # A counted phrase keeps its two English forms, and a host line takes the pinned clause beside the step nobody pinned.
+    for pin in ({"key": "{n} files", "forms": {"one": "{n} paper", "other": "{n} papers"}},
+                {"key": "Ouroboros closed this project. {note}", "text": "This room is closed. {note}"}):
+        assert _json(reg.execute_result("pin_ui_translation", {"action": "pin", **pin}))["changed"] is True
+    assert [memory.fmt("{n} files", {"n": n}, chosen, drive_root=drive) for n in (1, 2, 21)] == ["1 paper", "2 papers", "21 papers"]
+    assert host_notice.line_parts({"text": line, **said}, chosen, drive_root=drive) == ("This room is closed. Done.", shown[1])
+    for key in ("{n} files", "Ouroboros closed this project. {note}"):
+        _json(reg.execute_result("pin_ui_translation", {"action": "unpin", "key": key}))
+    assert memory.pending_count(drive, "en") == 0 and memory.list_languages(drive) == []
+    unknown = reg.execute_result("pin_ui_translation", {"action": "pin", "key": "code:no.such", "text": "x"})
+    assert unknown.meta["reason_code"] == "key_unknown", "a code no catalog has is a guess in English too"
+    for key in ("Send", "code:task.headline.done"):
+        gone = _json(reg.execute_result("pin_ui_translation", {"action": "unpin", "key": key}))
+        assert gone["note"] == "The English source shows again."
+    assert memory_payload(drive, chosen)["entries"] == {} and memory.tr("Send", chosen, "Send", drive_root=drive) == "Send"
 
 
 def test_owner_pins_keep_the_memory_precedence(tmp_path, monkeypatch, frames):

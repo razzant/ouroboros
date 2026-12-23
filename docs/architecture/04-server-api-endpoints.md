@@ -260,9 +260,9 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/local-model/status` | |
 | POST | `/api/local-model/test` | |
 | POST | `/api/local-model/install-runtime` | installs llama-cpp-python `VERIFIED_RUNTIME_VERSION` (`local_model_launch`, the release Ouroboros's checks run against) where none is installed; where one is, upgrades to the newest, which Settings confirms first |
-| GET | `/api/mcp/status` | read-only listing |
+| GET | `/api/mcp/status` | passive facts |
 | POST | `/api/mcp/refresh` | list and publish |
-| POST | `/api/mcp/sign-in` | sign-in steps |
+| POST | `/api/mcp/sign-in` | sign-in + listing |
 | GET | `/auth/mcp-client.json` | public MCP client document at `OUROBOROS_MCP_PUBLIC_BASE` (§7), else 404 |
 | POST | `/api/sign-in` | skill sign-in steps (§13) |
 | GET | `/api/sign-in/status` | read-only status (§13) |

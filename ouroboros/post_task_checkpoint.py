@@ -113,6 +113,9 @@ def post_task_synthesis_in_flight(drive_root: Any, task_id: str) -> bool:
     tid = str(task_id or "").strip()
     if not tid or not drive_root:
         return False
+    with POST_TASK_SYNTHESIS_LOCK:
+        if all(held != tid for _root, held in POST_TASK_SYNTHESIS_INFLIGHT):
+            return False  # asked of every relative, also under the queue lock: no path is resolved for a task not held
     try:
         root_key = str(pathlib.Path(drive_root).resolve(strict=False))
     except (TypeError, OSError, ValueError):

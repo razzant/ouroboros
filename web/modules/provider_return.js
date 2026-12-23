@@ -3,7 +3,8 @@
  * page owns no tokens or grants.
  */
 import { apiFetch } from './api_client.js';
-import { bootLanguage, tr, tx } from './i18n.js';
+import { bootLanguage, fmt, tr, tx } from './i18n.js';
+import { signInOutcome } from './mcp_recovery.js';
 
 const RETURN_PATH = '/onboarding/static/provider-return.html';
 const RETURN_FIELDS = ['state', 'code', 'error', 'error_description', 'iss'];
@@ -108,16 +109,36 @@ export async function mountProviderReturn(root, { href = globalThis.location.hre
                 saved = serviceReturn && result?.reason === 'answer_saved' && Boolean(result.attempt_id);  // the host's typed receipt of this attempt
                 unsent = request.kind === 'mcp' && result?.reason === 'not_sent' && Boolean(failure.connectorMessage);
                 failure.technical = unsent && typeof result.detail === 'string' ? result.detail : '';
+                // The sign-in step itself refused as the connection or its access changed meanwhile (409 MCP_REFRESH_STALE).
+                failure.stale = request.kind === 'mcp' && response.status === 409 && result?.code === 'MCP_REFRESH_STALE';
                 throw failure;
             }
+            // A server's sign-in is one fact and its tool list another (mcp_recovery.js): only a confirmed list is connected,
+            // and a server that asked again or whose settings changed meanwhile is not called signed in.
+            const listing = request.kind === 'mcp' ? signInOutcome(result.listing, { away: true }) : null;
+            const unlisted = Boolean(listing) && listing.kind !== 'listed';
             request = null;
             const limited = serviceReturn && (result.state !== 'signed_in' || result.reason === 'insufficient_scope' || Boolean(result.missing_required?.length));
-            status.dataset.tone = limited ? 'warn' : 'ok';
-            status.textContent = limited ? translate('provider_return.limited', 'Account confirmed · access needs attention')
-                : translate('provider_return.connected', 'Account connected');
+            status.dataset.tone = limited || unlisted ? 'warn' : 'ok';
+            // A sign-in that stands but needs more access, and one the server refused, are told apart from a plain ask again.
+            status.textContent = unlisted ? (listing.code === 'auth_more_access' ? translate('provider_return.more_access', 'Signed in · more access needed')
+                : listing.code === 'auth_rejected' ? translate('provider_return.rejected', 'Sign-in not accepted · the server refused it')
+                    : listing.signedIn ? translate('provider_return.unlisted', 'Signed in · tool list not confirmed')
+                        : listing.kind === 'auth' ? translate('provider_return.asked_again', 'Sign-in not finished · the server asks again')
+                            : translate('provider_return.stale', 'Sign-in not confirmed · the connection changed'))
+                : limited ? translate('provider_return.limited', 'Account confirmed · access needs attention')
+                    : translate('provider_return.connected', 'Account connected');
             if (named) { account.textContent = label; account.hidden = false; }
-            detail.textContent = limited ? translate('provider_return.review_access', 'Return to Ouroboros to review this skill’s access.')
-                : translate('provider_return.done', 'Return to Ouroboros to use this account. You can close this tab.');
+            // A server's confirmed list says how many tools it found, none included, before the way back.
+            const found = listing && !unlisted ? fmt(listing.count === 1 ? '{n} tool discovered.' : '{n} tools discovered.', { n: listing.count }) : '';
+            detail.textContent = unlisted ? translate(`provider_return.listing.${listing.code}`, listing.text)
+                : limited ? translate('provider_return.review_access', 'Return to Ouroboros to review this skill’s access.')
+                    : [found, translate('provider_return.done', 'Return to Ouroboros to use this account. You can close this tab.')].filter(Boolean).join(' ');
+            if (unlisted && next && listing.next) {
+                next.textContent = translate(`provider_return.next.${listing.code}`, listing.next);
+                show(next, true);
+            }
+            if (unlisted && said && listing.details) { said.textContent = listing.details; show(technical, true); }
         } catch (error) {
             if (abort.signal.aborted) return;
             status.dataset.tone = 'warn';
@@ -145,6 +166,13 @@ export async function mountProviderReturn(root, { href = globalThis.location.hre
                 return;
             }
             request = null;
+            if (error.stale) {  // its exchange may have happened and its code is spent: the step is the server's page, not this tab
+                const stale = signInOutcome({ code: 'MCP_REFRESH_STALE' }, { away: true });
+                status.textContent = translate('provider_return.stale', 'Sign-in not confirmed · the connection changed');
+                detail.textContent = translate('provider_return.step_stale', 'The connection or its access changed while this sign-in finished, so it is not confirmed.');
+                if (next) { next.textContent = translate(`provider_return.next.${stale.code}`, stale.next); show(next, true); }
+                return;
+            }
             const check = translate('provider_return.check', 'Return to Ouroboros and check the account before starting sign-in again.');
             status.textContent = translate('provider_return.failed', 'Could not finish connecting');
             detail.textContent = error.connectorMessage || check;

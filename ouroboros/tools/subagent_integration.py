@@ -42,7 +42,7 @@ from ouroboros.tools.join_ledger import (
     _child_disposition_outcome, _child_result_sha256,
 )
 from ouroboros.workspace_file_outputs import (
-    file_output_states, file_return_sources, prepare_file_outputs, verify_file_outputs,
+    file_output_states, prepare_file_outputs, verify_file_outputs,
 )
 from ouroboros.runtime_mode_policy import protected_paths_in
 from ouroboros.workspace_copies import protected_apply_refusal, protected_write_admitted
@@ -412,7 +412,7 @@ def _baseline_drifted_paths(
     """B, W and raw-only matches for touched paths. An unobserved comparison raises.
 
     Plain Git can relocate a hunk on changed content. Observe W under the same Git attributes in a scratch index,
-    using recorded entries if B was released. Exact file results compare their own preimages, outside Git's filters.
+    using recorded entries if B was released. Whole-file results are compared where their originals are saved.
     For a clean-form difference in the patch, compare B's raw blob and Git mode independently of the real index.
     """
     from ouroboros import work_domain
@@ -1248,7 +1248,7 @@ def _apply_to_parent_repo(ctx: ToolContext, child_task_id: str, *, reason: str, 
             outcome = _locked_apply(
                 ctx, target, patch_path, touched, child_copy["baseline_sha"],
                 file_changes=file_rows, file_baseline=child_copy.get("file_baseline", {}), baseline_entries=manifest.get("baseline_entries"),
-                source_preimages=file_return_sources(child_copy, (row["path"] for row in file_rows)),
+                source_preimages=child_copy.get("received_git_preimages"),
                 clean_dispatch=child_copy.get("clean_dispatch") is True,
                 three_way=bool(child_copy.get("source_index_clean") and child_copy.get("target_head") == child_copy["baseline_sha"]),
                 admission_check=lambda: copy_apply_refusal(ctx, target, touched),

@@ -277,7 +277,7 @@ def test_a_copy_recorded_while_its_sources_drive_retires_holds_it_and_the_move_r
     queue lock. With no copy the drive goes."""
     import contextlib
 
-    from ouroboros import private_copy_read, task_custody
+    from ouroboros import drive_use, private_copy_read, task_custody
     from ouroboros.task_custody import settle_child_drive
     from ouroboros.task_results import write_task_result
     from ouroboros.tools import services
@@ -318,8 +318,17 @@ def test_a_copy_recorded_while_its_sources_drive_retires_holds_it_and_the_move_r
     # Asked again on the next pass, never laid to rest by a verdict a copy record cannot move (Fable REV3 R3-1).
     assert {"copy_source_in_use", "copy_records_unreadable", "copy_records_changed"} <= task_custody.TRANSIENT_RETENTIONS
     late.unlink()
+    # Another work's record that lands while the family is proven is read before Phase B: it holds nothing of this drive.
+    observe = drive_use.DriveUse.observe
+
+    def proven_meanwhile(probe, *args):
+        if probe.moving:
+            atomic_write_json(late, {"path": "/copies/late", "repo_dir": "/elsewhere", "git_dir": "/elsewhere/.git"})
+        return observe(probe, *args)
+
+    monkeypatch.setattr(drive_use.DriveUse, "observe", proven_meanwhile)
     gone = settle_child_drive(data, "parent", drive, live=lambda _task: False, guard=guard(False))
-    assert gone["status"] == "removed" and not drive.exists()
+    assert gone["status"] == "removed" and not drive.exists() and late.is_file()
 
 
 @pytest.mark.parametrize("mode", ["light", "advanced", "cyber_pro"])

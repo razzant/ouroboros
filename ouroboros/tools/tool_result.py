@@ -498,7 +498,8 @@ TOOL_CODE_SPECS: Mapping[str, ToolCodeSpec] = MappingProxyType(
             "unavailable",
             "unavailable",
             "warning",
-            "the owner signs in (Extensions → MCP servers, or a link from remote_mcp_sign_in)",
+            "the owner signs in on its card (Extensions → MCP servers; a send_links button with place mcp-server/<id>), "
+            "or by a link from remote_mcp_sign_in",
         ),
         "EXTENSION_UNAVAILABLE": _code_spec(
             "unavailable",

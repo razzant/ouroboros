@@ -1483,10 +1483,9 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
                     raise _Retained("custody_busy")
             for item in prepared:
                 outcome["published"] += _secure_occupant(canonical, drive, item, closed, spellings)
-        if hold := "generation_closed" if closed() else source_lending_hold(canonical, drive):
-            raise _Retained(hold)  # read again after Phase A's long work: Phase B only compares the copy records with it
-        # Phase A may have secured a late owner row. Close its unanswered words before
-        # preparing any of the observations the move will carry into Q.
+        if closed():
+            raise _Retained("generation_closed")
+        # Phase A may have secured a late owner row: close its unanswered words before any observation the move carries into Q.
         for item in prepared:
             if settle_unanswered_owner_words(canonical, item["task_id"]) is None:
                 raise _Retained("owner_receipt_owed")  # a receipt or a lane-held answer is still owed: the next pass
@@ -1503,6 +1502,8 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
                 raise _Retained(proof.reason)
             if related_cutoff is not None and proof.related and proof.ended > related_cutoff:
                 raise _Retained("canonical_changed")  # the next selection records the new retention instant
+            if hold := source_lending_hold(canonical, drive):
+                raise _Retained(hold)  # read again as late as it may be: Phase B only compares the copy records with it
             _require_not_live(occupants, live)  # latest single-use reads for the Phase B supervisor probe
             with contextlib.ExitStack() as phase_b:
                 if closed():
