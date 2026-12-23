@@ -20,6 +20,28 @@ def test_quiet_finish_and_projected_row_use_all_delivery_facts(tmp_path, silent,
     assert (projected["text"] == "Done · no message") is quiet
 
 
+@pytest.mark.parametrize("told", [True, False])
+def test_the_label_says_no_message_only_when_nobody_was_told(tmp_path, told):
+    """A silent work that answered someone in another place is as silent as any for the notices and for Main
+    (``quiet_effective``); every label of it reads the second fact and says Done."""
+    from ouroboros.consciousness_view import recent_wakes
+    from ouroboros.late_review_marks import current_outcome
+    from ouroboros.terminal_projection import _project_row
+    from supervisor.schedule_view import project_last_outcome
+
+    row = seed_wake(tmp_path, **({"spoke_elsewhere": True} if told else {}))
+    assert quiet_finish(row)
+    published, late = _project_row(row["task_id"], row, {}, {"chat_id": 1}), current_outcome(row)
+    for facts in (published, late):
+        assert (facts["quiet_effective"], facts.get("spoke_elsewhere", False)) == (True, told)
+    assert (published["text"] == "Done · no message") is not told
+    assert published["text"].startswith("Done")
+    wake, = recent_wakes(tmp_path, [])
+    assert (wake["quiet"], wake.get("spoke_elsewhere", False)) == (True, told)
+    ran = {"last_task_id": row["task_id"], "last_status": "completed"}
+    assert project_last_outcome(ran, row)["quiet"] is not told
+
+
 # Wakes that did not end clean, as their producers store them: the fields and the outcome word.
 UNCLEAN_ENDINGS = {
     "warn": ({"reason_code": "tool_failure", "outcome_axes": {"lifecycle": {"status": "completed"},
@@ -72,7 +94,7 @@ def test_both_live_terminal_writers_keep_wake_words_and_delivery_truth(tmp_path,
     from supervisor import events, events_task_done
 
     # A schedule-born run carries its schedule's name; any other run's frame gains no origin key at all.
-    fields = {**({"wake_summary": summary} if summary else {}), **({"schedule_name": origin} if origin else {})}
+    fields = {**({"wake_summary": summary} if summary else {}), **({"schedule_name": origin, "spoke_elsewhere": True} if origin else {})}
     stored = seed_wake(tmp_path, owner_message_sent=sent, **fields)
     ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={})
     captured = []
@@ -86,6 +108,7 @@ def test_both_live_terminal_writers_keep_wake_words_and_delivery_truth(tmp_path,
         events_task_done._handle_task_done(event, ctx)
     assert len(captured) == 1
     assert captured[0]["quiet_effective"] is (not sent)
+    assert captured[0].get("spoke_elsewhere", False) is bool(origin)  # beside the silence, for its label
     assert captured[0].get("wake_summary", "") == summary
     assert captured[0].get("schedule_name", "absent") == (origin or "absent")
     durable = [json.loads(line) for line in (tmp_path / "logs/events.jsonl").read_text(encoding="utf-8").splitlines()]

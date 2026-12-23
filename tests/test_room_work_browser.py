@@ -1066,7 +1066,7 @@ def test_main_rows_say_each_census_state_with_its_own_tone_and_controls(room_ui)
         # A Pause still settling: neutral ink. Its press declared nobody (this transport records no author), so its
         # line names nobody either; the word never carries a who.
         "rw-pausing": ("Pausing…", "", "held"),
-        "rw-failfin": ("Failed", "Finalizing…", "failed"),
+        "rw-failfin": ("Stopped", "Finalizing…", "stopped"),
         "rw-unknown": ("Activity unconfirmed", "", "unknown"),
         "rw-queued": ("Queued", "", "queued"),
         "rw-ask": ("Waiting for your answer", "", "wait"),

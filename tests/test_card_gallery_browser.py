@@ -216,7 +216,7 @@ def test_frames_and_presses_move_a_card_between_its_recorded_states(tmp_path, en
                 page = open_scene(context, server.scene_url("task_card.failed", theme))
                 card = page.locator('.chat-live-card[data-task-id="gallery-task-failed"]')
                 assert card.get_attribute("data-expanded") == "1" and card.get_attribute("data-finished") == "1"
-                expect(card.locator("[data-live-phase]").first).to_have_text("Failed")
+                expect(card.locator("[data-live-phase]").first).to_have_text("Stopped")
                 page.locator("[data-gallery-subject]").screenshot(path=str(evidence / f"transition-task-{engine}-{theme}.png"))
                 page.close()
 
