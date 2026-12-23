@@ -83,6 +83,8 @@ def _scenes():
         "its question waits for a person": ("", {"park": QUESTION}),
         "a question it goes on without at an hour": (rule.COMES, {"park": {**QUESTION, "wait_deadline_at": _iso(3600)}}),
         "asleep until an hour it chose": (rule.COMES, {"park": _asleep(wake_at=_iso(7200))}),
+        "an hour it let the computer sleep through": ("", {"park": {
+            **_asleep(wake_at=(hour := _iso(7200)), keep_awake=False), "wait_deadline_at": hour}}),
         "that hour has just come": (rule.COMES, {"park": _asleep(wake_at=_iso(-30))}),
         "a long passed hour holds nothing": ("", {"park": _asleep(wake_at=_iso(-7200))}),
         "asleep on its helper alone": ("", {"park": _asleep(tasks=["kid"])}),
@@ -150,6 +152,9 @@ def test_a_saved_sleep_keeps_its_hour_unless_someone_stopped_it(host):
         "mode": "cold", "wake_at": _iso(7200)}}}
     host.pending.append(task)
     assert rule.unfinished(host.root) == rule.COMES
+    task["_budget_pause"]["sleep"]["keep_awake"] = False
+    assert rule.unfinished(host.root) == "", "its author let the computer fall asleep until then"
+    del task["_budget_pause"]["sleep"]["keep_awake"]
     _run(host, "warm", park=_asleep(wake_at=_iso(7200)))
     for root in ("cold", "warm"):
         host.queue.BUDGET_ROOT_FENCES[root] = {"cause": "owner_pause", "status": "paused", "fence_id": "f"}
@@ -190,7 +195,9 @@ def test_named_hours_count_and_the_ordinary_rhythm_does_not(host):
                                      datetime.datetime.now(datetime.timezone.utc))
         return rule.unfinished(host.root)
 
-    once = {"id": "o", "enabled": True, "trigger": {"type": "once", "run_at": _iso(3600)}}
+    old = {"id": "o", "enabled": True, "trigger": {"type": "once", "run_at": _iso(3600)}}
+    assert table(old) == "", "it stood before anyone could choose: nobody decided, nobody was told"
+    once = {**old, "keep_awake": True}
     daily = {"id": "d", "enabled": True, "trigger": {"type": "cron", "expr": "0 8 * * *"}, "next_run_at": _iso(3600)}
     assert table(once) == rule.COMES
     assert table({**once, "keep_awake": False}) == "", "a distant note need not hold the computer for weeks"
@@ -208,7 +215,9 @@ def test_named_hours_count_and_the_ordinary_rhythm_does_not(host):
     host.state["bg_consciousness_enabled"] = True
     assert table(own) == rule.COMES
     assert table() == ""
-    host.state["consciousness_wake_target"] = {"at": _iso(3600)}
+    host.state["consciousness_wake_target"] = {"at": _iso(3600), "keep_awake": False}
+    assert rule.unfinished(host.root) == ""
+    del host.state["consciousness_wake_target"]["keep_awake"]
     assert rule.unfinished(host.root) == rule.COMES
     host.state["bg_consciousness_enabled"] = False
     assert rule.unfinished(host.root) == ""
@@ -229,16 +238,19 @@ def test_the_mind_chooses_for_a_recurring_hour_and_may_change_its_mind(tmp_path,
     assert "keep_awake=true keeps it awake" in plain, "the choice is named where it is made"
     chosen = _followup(ctx, cron="0 9 * * *", objective="Open the call", keep_awake=True)
     assert "never to fall asleep by itself: tell your human so" in chosen and "keep_awake=true" not in chosen
-    assert "asked not to fall asleep until then" in _followup(ctx, run_at="2099-01-01T00:00:00Z", objective="Launch")
+    launch = _followup(ctx, run_at="2099-01-01T00:00:00Z", objective="Launch")
+    assert "until then; if that is long, tell your human so" in launch and "keep_awake=false lets it sleep" in launch
     assert "keep_awake=true" in _followup(ctx, run_at="2099-01-01T00:00:00Z", objective="A note", notify=True, keep_awake=False)
+    said = {row["trigger"]["type"] + str(row["keep_awake"]) for row in _rows(root).values()}
+    assert said == {"cronFalse", "cronTrue", "onceTrue", "onceFalse"}, "a new row says itself what its hour does"
     assert "not kept awake for it" in awake_words({"trigger": {"type": "watch"}, "keep_awake": True}), "asked for in vain, said so"
     with monkeypatch.context() as elsewhere:
         elsewhere.setattr(stay_awake, "supported", lambda: False)
-        asked, plain = ({"trigger": {"type": "cron"}, **choice} for choice in ({"keep_awake": True}, {}))
-        assert "keep_awake changes nothing" in awake_words(asked) and awake_words(plain) == ""
+        asked, plain, unasked = ({"trigger": {"type": kind}, "keep_awake": choice}
+                                 for kind, choice in (("cron", True), ("cron", False), ("once", True)))
+        assert "keep_awake changes nothing" in awake_words(asked) and awake_words(plain) == awake_words(unasked) == ""
     [briefing] = [sid for sid, row in _rows(root).items() if (row.get("task") or {}).get("text") == "Send the briefing"]
     before = _rows(root)[briefing]
-    assert "keep_awake" not in before
 
     def update(**fields):
         return json.loads(_manage_schedules(ctx, action="update", schedule_id=briefing, reason="as asked", **fields))
@@ -256,6 +268,49 @@ def test_the_mind_chooses_for_a_recurring_hour_and_may_change_its_mind(tmp_path,
     assert _rows(root)[briefing]["keep_awake"] is True, "the owner's form does not offer the choice, so it keeps it"
     assert update(cron="30 8 * * *")["changed"] and _rows(root)[briefing]["keep_awake"] is True
     assert update(keep_awake=False)["changed_fields"] == ["keep_awake"] and _rows(root)[briefing]["keep_awake"] is False
+
+
+@pytest.mark.parametrize("tool", ["await_messages", "wait_task", "wait_tasks"])
+def test_a_sleep_until_an_hour_keeps_the_computer_awake_unless_its_author_says_no(host, tmp_path, tool):
+    """The choice stands where the hour is named; without an hour there is nothing to choose."""
+    from ouroboros.tools import control_task_results as waits
+    from tests.test_model_sleep import _ctx, _result
+
+    _result(tmp_path, "kid")
+    call = {"await_messages": waits._await_messages, "wait_task": lambda ctx, **args: waits._wait_for_task(ctx, "kid", **args),
+            "wait_tasks": lambda ctx, **args: waits._wait_for_tasks(ctx, ["kid"], **args)}[tool]
+    for chosen, expected in (({"timeout_sec": 7200}, rule.COMES), ({"wake_at": _iso(7200), "keep_awake": True}, rule.COMES),
+                             ({"wake_after_sec": 7200, "keep_awake": False}, ""), ({"keep_awake": False}, "")):
+        ctx = _ctx(tmp_path)
+        assert json.loads(call(ctx, **chosen))["reason"] == "sleep_armed"
+        assert ("keep_awake" in ctx._model_sleep) is (chosen.get("keep_awake") is False and "wake_after_sec" in chosen)
+        _run(host, park={"reason": "sleep", "sleep": dict(ctx._model_sleep)})
+        assert rule.unfinished(host.root) == expected, chosen
+
+
+def test_the_wake_consciousness_names_itself_offers_the_same_choice(tmp_path, monkeypatch):
+    from ouroboros.tools import control
+    from supervisor import state
+    from tests.test_consciousness_wake_lane import _initialized_state
+
+    _initialized_state(tmp_path, {"bg_consciousness_enabled": True})
+    monkeypatch.setattr(stay_awake, "supported", lambda: True)
+    ctx = SimpleNamespace(task_id="m1")
+
+    def stored():
+        return state.load_state()["consciousness_wake_target"].get("keep_awake")
+
+    kept = control._set_next_wakeup(ctx, at="2099-01-01T09:00:00+03:00")
+    assert kept.startswith("OK") and kept.endswith(stay_awake.UNTIL_THEN) and stored() is None
+    free = control._set_next_wakeup(ctx, at="2099-01-01T09:00:00+03:00", keep_awake=False)
+    assert free.startswith("OK") and "asleep" not in free and stored() is False
+    rhythm = control._set_next_wakeup(ctx, 1800)
+    assert rhythm.startswith("OK") and "asleep" not in rhythm and stored() is False, "the interval holds no computer"
+    monkeypatch.setattr(stay_awake, "supported", lambda: False)
+    assert "asleep" not in control._set_next_wakeup(ctx, at="2099-01-02T09:00:00+03:00")
+    state.update_state(lambda st: st.update({"bg_consciousness_enabled": False}))
+    monkeypatch.setattr(stay_awake, "supported", lambda: True)
+    assert "asleep" not in control._set_next_wakeup(ctx, at="2099-01-03T09:00:00+03:00"), "off: it waits, so it holds nothing"
 
 
 def test_the_request_stands_on_battery_only_while_something_acts(host, monkeypatch):

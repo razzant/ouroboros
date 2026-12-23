@@ -613,6 +613,9 @@ def get_tools() -> List[ToolEntry]:
                     "appointed (that one keeps its time). It stands until a wake-up appointed after it was stored ends "
                     "at or after it, so a time beyond MAX is reached through intermediate wake-ups and one a wake-up "
                     "outlives adds none; seconds leaves it standing, a later at replaces it.")},
+                "keep_awake": {"type": "boolean", "description": (
+                    "With at. Unset: until then this computer is kept awake, on mains power only. false: it may fall "
+                    "asleep, and the wake-up comes when it wakes.")},
             }, "required": []},
         }, _set_next_wakeup),
         _switch_model_entry(),

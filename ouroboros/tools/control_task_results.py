@@ -686,7 +686,7 @@ def _terminal_probe(ctx: ToolContext, ids: list) -> Callable:
 
 def _wait_for_task(
     ctx: ToolContext, task_id: str, timeout_sec: Any = None, known_result_sha256: str = "",
-    view: str = "", sleep_mode: Any = None, wake_after_sec: Any = None, wake_at: Any = None,
+    view: str = "", sleep_mode: Any = None, wake_after_sec: Any = None, wake_at: Any = None, keep_awake: Any = None,
 ) -> str:
     """Wait for a subtask to reach a terminal status: asleep unless a mode is named (``native_task_wait``:
     released once nothing live keeps it; ``timeout_sec`` is then the wake time), or in_slot for a window."""
@@ -706,7 +706,7 @@ def _wait_for_task(
     if sleep != "in_slot":
         return request(ctx, tool="wait_task", task_ids=[tid], mode="all_terminal", sleep_mode=sleep, view=selected_view,
                        known={tid: known_result_sha256}, wake_after_sec=wake_after_sec, wake_at=wake_at,
-                       timeout_sec=timeout_sec)
+                       timeout_sec=timeout_sec, keep_awake=keep_awake)
     try:
         requested = 180 if timeout_sec is None else int(timeout_sec)
     except (TypeError, ValueError):
@@ -918,7 +918,7 @@ def _wait_window(
 
 def _await_messages(ctx: ToolContext, timeout_sec: Optional[int] = None, mode: Any = None, senders: Any = None,
                     tasks: Any = None, runs: Any = None, wake_at: Any = None, wake_after_sec: Any = None,
-                    services: Any = None) -> str:
+                    services: Any = None, keep_awake: Any = None) -> str:
     """Unless a mode is named, an omitted or positive ``timeout_sec`` (the wake time of any sleep) sleeps
     (``_await_as_sleep``: released once nothing live keeps it, owner Q2=A). A named in_slot, a zero
     window (a peek) and a task with no continuation owner instead hold this task's worker slot until an
@@ -949,7 +949,7 @@ def _await_messages(ctx: ToolContext, timeout_sec: Optional[int] = None, mode: A
     if named not in ("", "in_slot") or sources:
         wake_after_sec = timeout_sec if timed and not (wake_at or wake_after_sec) else wake_after_sec
         return _await_as_sleep(ctx, named, senders=senders, tasks=tasks, runs=runs, services=services,
-                               wake_at=wake_at, wake_after_sec=wake_after_sec)
+                               wake_at=wake_at, wake_after_sec=wake_after_sec, keep_awake=keep_awake)
     try:
         requested = int(timeout_sec) if timeout_sec is not None else 0
     except (TypeError, ValueError):
@@ -1039,16 +1039,16 @@ def await_messages_entry() -> ToolEntry:
         "name": "await_messages",
         "description": (
             "Wait without model rounds for this task's mail or for what you select. With no mode named it SLEEPS: no "
-            "slot is held and your process is released once nothing live in it keeps it (what does is named and it "
+            "slot is held and your process is released once nothing live keeps it (what does is named and it "
             "stays). Without selectors any addressed mail wakes you; timeout_sec (or wake_at/wake_after_sec) adds a "
             "wake time. Selectors narrow it: the letters and end of readable `tasks` (one already ended is listed under "
             "ended, not awaited) or the host's silence notice about one of them or its subtree, the terminal of delegated "
             "`runs` you own, the exit of "
             "your own `services` (warm only: the start each has now; a replaced, stopped or lost one wakes you as "
             "unknown, never as success). A place event the host marks as a wake wakes any wait past its selectors; one "
-            "marked as context ends none and stays unread for your next round. The owner's messages, controls and "
-            "typed descendant escalations always wake you; other mail waits unread. A new question from any "
-            "ordinary run you own also wakes you. Selecting a reviewer run refuses the whole wait "
+            "marked as context ends none and stays unread for your next round. The owner's messages, controls, "
+            "typed descendant escalations and a new question from any ordinary run you own always wake you; other "
+            "mail waits unread. Selecting a reviewer run refuses the whole wait "
             "and points to its review surface. Question "
             "sources are delivered, not answered. mode=warm keeps your process and browser; mode=cold saves your "
             "continuation and releases the process only after the body accepts custody of your bound external runs "
@@ -1056,14 +1056,14 @@ def await_messages_entry() -> ToolEntry:
             "external runs and live children keep your tree's folder lane. A source already ready answers at once; "
             "so does a named task, unseen by you, held by a stop or a lasting Project "
             "hold (dependency_held, naming it): the same request then sleeps. Sleep is not execution time; an explicit deadline "
-            "still applies. A settled task is not a successful one: read its result when you wake. mode=in_slot (and "
+            "still applies. Settled is not successful: read a task's result when you wake. mode=in_slot (and "
             "a zero timeout_sec, a peek) keeps your process but yields acting capacity until this task has unread mail or the window "
             "elapses, narrowed only by your deadline or execution budget (the result names the bound), and delivers "
-            "nothing itself: the message reaches you at the next round top, exactly as after a wait_task early return. "
-            "The ordinary in-flight tool lease keeps the supervisor's silence attention (a notice, never a stop) off "
+            "nothing itself: the message reaches you at the next round top. "
+            "The in-flight tool lease keeps the supervisor's silence attention (a notice, never a stop) off "
             f"you until that bound, or for at most {IDLE_LEASE_MAX_SEC // 3600} hours without one (a longer wait keeps "
-            "running and may draw that notice). The result reports time in the wait; round facts report the previous "
-            "response's age and recorded request cache TTL separately."
+            "running and may draw that notice). The result reports the time waited; round facts, the previous "
+            "response's age and recorded request cache TTL."
         ),
         "parameters": {"type": "object", "properties": {
             "timeout_sec": {"type": "integer", "description": "Seconds: a sleep's wake time, or the in_slot window."},
@@ -1073,8 +1073,11 @@ def await_messages_entry() -> ToolEntry:
                      "description": "Sleep: ordinary delegated run ids you own."},
             "services": {"type": "array", "items": {"type": "string"},
                          "description": "Warm sleep: names of your own running services."},
-            "wake_at": {"type": "string", "description": "Sleep: an absolute ISO-8601 wake time (with timezone). A time your human names for this work's return belongs here."},
+            "wake_at": {"type": "string", "description": "Sleep: an absolute ISO-8601 time with timezone. A time your human names for this work's return belongs here."},
             "wake_after_sec": {"type": "integer", "description": "Sleep: wake after this many seconds."},
+            "keep_awake": {"type": "boolean", "description": (
+                "With a wake time: unset, this computer stays awake until then (on mains only; tell your human "
+                "before a long one); false lets it sleep, and you wake when it does.")},
         }},
     }, _await_messages, timeout_sec=None)
 
@@ -1314,7 +1317,7 @@ def _wait_for_tasks(
     timeout_sec: Any = None,
     mode: str = "all_terminal",
     known_result_sha256_by_task: Dict[str, str] | None = None,
-    view: str = "", sleep_mode: Any = None, wake_after_sec: Any = None, wake_at: Any = None,
+    view: str = "", sleep_mode: Any = None, wake_after_sec: Any = None, wake_at: Any = None, keep_awake: Any = None,
 ) -> str:
     """Wait for multiple subtasks and return a compact structural projection per child (settled ones in
     ``view`` when one is chosen); an omitted window is 600 s.
@@ -1369,7 +1372,7 @@ def _wait_for_tasks(
     if sleep != "in_slot":
         return request(ctx, tool="wait_tasks", task_ids=normalized_ids, mode=normalized_mode, sleep_mode=sleep,
                        view=selected_view, known=known_result_sha256_by_task, wake_after_sec=wake_after_sec,
-                       wake_at=wake_at, timeout_sec=timeout_sec)
+                       wake_at=wake_at, timeout_sec=timeout_sec, keep_awake=keep_awake)
     try:
         # The normalized RAW request, kept before the clamp: an expiry that
         # reports the ceiling as the asked-for window hides the very fact the

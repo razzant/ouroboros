@@ -1162,7 +1162,7 @@ def _consciousness_status_facts(ctx: ToolContext) -> str:
     return json.dumps(facts, ensure_ascii=False, indent=2)
 
 
-def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | None = None) -> str:
+def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | None = None, keep_awake: bool | None = None) -> str:
     """Set the consciousness clock's two facts: ``seconds``, the interval from a wake-up's end to the next (never below
     the owner's ``OUROBOROS_BG_WAKEUP_MIN`` nor above their ``MAX`` when they gave one, persisted as
     ``consciousness_next_interval_sec``), and
@@ -1202,7 +1202,8 @@ def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | Non
     low, high = get_bg_wakeup_min_sec(), get_bg_wakeup_max_sec()
     interval = None if requested is None else max(low, requested if high is None else min(high, requested))
     try:
-        seen = consciousness_clock.store_choice(interval=interval, at=str(at or "").strip(), target=target, now=now)
+        seen = consciousness_clock.store_choice(interval=interval, at=str(at or "").strip(), target=target, now=now,
+                                                keep_awake=keep_awake)
     except consciousness_clock.PendingWakeKeepsItsTime as held:
         return refused(consciousness_clock.pending_refusal(str(at).strip(), held.appointment_at, held.next_attempt))
     except StateUnavailable as exc:
@@ -1210,8 +1211,10 @@ def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | Non
             f"⚠️ CAPABILITY_UNAVAILABLE: nothing was stored: runtime state is unavailable ({exc.reason}).")))
     clamp_note = ("" if interval == requested else f" (requested {requested} s; "
                   f"my human's {'shortest' if interval > requested else 'longest'} wait is {interval} s)")
-    return consciousness_clock.choice_receipt(seen, interval=interval, clamp_note=clamp_note, at=str(at or "").strip(),
-                                              target=target, low=low, high=high, now=now) + seen.get("unsaved", "")
+    at = str(at or "").strip()
+    return (consciousness_clock.choice_receipt(seen, interval=interval, clamp_note=clamp_note, at=at, target=target, low=low,
+                                               high=high, now=now)
+            + consciousness_clock.awake_words(seen, at) + seen.get("unsaved", ""))
 
 
 def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: str = "",

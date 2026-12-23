@@ -35,7 +35,8 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.deadline_utils import naive_instant, parse_deadline_ts, span_text, utc_offset_text
 
-WAKE_TARGET_STATE_KEY = "consciousness_wake_target"  # {at, stored_at, standing_appointment}; one overwritten record
+# {at, stored_at, standing_appointment, keep_awake?: false}; one overwritten record
+WAKE_TARGET_STATE_KEY = "consciousness_wake_target"
 OWNER_ZONE_STATE_KEY = "owner_last_reported_zone"  # {zone, at, message}; overwritten by my human's zoned messages
 _EXAMPLE = "2026-11-21T09:00:00+03:00"
 
@@ -97,7 +98,8 @@ class PendingWakeKeepsItsTime(Exception):
         self.appointment_at, self.next_attempt = appointment_at, next_attempt
 
 
-def store_choice(*, interval: Optional[int], at: str, target: Optional[_dt.datetime], now: float) -> Dict[str, Any]:
+def store_choice(*, interval: Optional[int], at: str, target: Optional[_dt.datetime], now: float,
+                 keep_awake: Any = None) -> Dict[str, Any]:
     """Store the rhythm and/or the named time in one state write and return what the receipt names: whether
     consciousness is known on, a running wake, the pending appointment and the next attempt the clock last stored.
     Raises ``PendingWakeKeepsItsTime`` or ``StateUnavailable`` when the choice was not written; when only the backup
@@ -116,7 +118,8 @@ def store_choice(*, interval: Optional[int], at: str, target: Optional[_dt.datet
         if interval is not None:
             st[INTERVAL_STATE_KEY] = interval
         if target is not None:
-            st[WAKE_TARGET_STATE_KEY] = {"at": at, "stored_at": utc_text(now), "standing_appointment": appointment or None}
+            st[WAKE_TARGET_STATE_KEY] = {"at": at, "stored_at": utc_text(now), "standing_appointment": appointment or None,
+                                         **({"keep_awake": False} if keep_awake is False else {})}
         own = st.get(OWN_WAKE_STATE_KEY) if isinstance(st.get(OWN_WAKE_STATE_KEY), dict) else {}
         seen.update(known=known, on=on, running=on and bool(own.get("task_id")) and not own.get("finished"),
                     appointment=appointment, next_attempt=_seconds(st.get(NEXT_WAKE_STATE_KEY)) if on else 0.0,
@@ -183,6 +186,15 @@ def choice_receipt(seen: Dict[str, Any], *, interval: Optional[int], clamp_note:
              + " A wake-up appointed after it was stored that ends at or after it removes it; seconds leaves it standing, "
              "a later at replaces it.")
     return text + (f" The wake-up interval is now {interval_text(interval)}{clamp_note}." if interval is not None else "")
+
+
+def awake_words(seen: Dict[str, Any], at: str) -> str:
+    """What the receipt says of this computer until the time just named: kept awake, unless the mind let it sleep."""
+    from ouroboros.stay_awake import UNTIL_THEN, supported
+
+    record = seen.get("record") or {}
+    kept = seen.get("on") and at and record.get("at") == at and record.get("keep_awake") is not False
+    return UNTIL_THEN if kept and supported() else ""
 
 
 def owner_zone_report(raw: Any, message: Any, at: str) -> Tuple[Optional[Dict[str, Any]], Optional[_dt.datetime]]:

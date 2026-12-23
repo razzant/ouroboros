@@ -298,18 +298,19 @@ def watch_patch(ctx: Any, row: Optional[dict], schedule_id: str, watch: Any, own
 def awake_words(stored: Dict[str, Any]) -> str:
     """What a receipt says of this computer sleeping at the schedule's hour; where it cannot be asked, only that the
     choice changes nothing."""
-    from ouroboros.stay_awake import supported
+    from ouroboros.stay_awake import UNTIL_THEN, supported
     from supervisor.schedule_time import keeps_awake
 
-    if not supported():
-        return " Nothing here asks this computer to stay awake, so keep_awake changes nothing." if stored.get("keep_awake") else ""
     kind = (stored.get("trigger") or {}).get("type")
+    if not supported():  # a one-time row says true by default, so it asked for nothing
+        return (" Nothing here asks this computer to stay awake, so keep_awake changes nothing."
+                if stored.get("keep_awake") and kind != "once" else "")
     if kind == "watch":
         return " A watch has no hour of its own: this computer is not kept awake for it." if stored.get("keep_awake") else ""
-    if keeps_awake(stored):  # a recurring hour is always ahead, so its human hears of it (owner, 23.12.2026)
-        return ((" On mains power this computer is asked not to fall asleep until then." if kind == "once" else
-                 " While it is on, this computer on mains power is asked never to fall asleep by itself: tell your human so.")
-                + " A closed lid still puts it to sleep; keep_awake=false lets it sleep.")
+    if keeps_awake(stored):  # a recurring hour is always ahead, so its human always hears of it (owner, 23.12.2026)
+        return UNTIL_THEN if kind == "once" else (
+            " While it is on, this computer on mains power is asked never to fall asleep by itself: tell your human so. "
+            "A closed lid still puts it to sleep; keep_awake=false lets it sleep.")
     return (" If this computer has fallen asleep by then, the run starts when it wakes; keep_awake=true keeps it awake for "
             "this hour on mains power.")
 
