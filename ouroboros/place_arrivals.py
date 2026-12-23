@@ -168,7 +168,7 @@ def thread_since(root, row, seq, authors=()):
     An event names its message by the provider's id, or by the earlier event it revises (``previous_source_event_id``).
     Whatever order they came in, a deletion stands, else the change written last (its ``edited_at``, else its arrival),
     else the original. No version: a gesture, a change of state without words, and an undated change to words the original
-    or a dated change had (a link's preview). The thread is this row's, the one its message opens, and the message that
+    or a dated change had, unless it names the event it revises (a link's preview). The thread is this row's, the one its message opens, and the message that
     opened it, which a direct chat keeps in its flow; a change that lost its thread is looked for there and under its
     message's id. What such an author changed is read from its sending on, whoever sent it: that tells whose the message
     is, and whether its words changed at all."""
@@ -228,7 +228,7 @@ def thread_since(root, row, seq, authors=()):
         sent = moment(time), order, at
         # A change is never older than its message, whatever its clock says.
         written = (max(edited or moment(dialogue_store.facts(event)['ts']), sent[0]), float('inf'), at) if rank else sent
-        versions.setdefault(of, []).append((rank, written, None if rank == 2 else words, sent, event, rank != 1 or bool(edited)))
+        versions.setdefault(of, []).append((rank, written, None if rank == 2 else words, sent, event, rank != 1 or bool(edited or revised)))
 
     def stands(held):
         had = {words for _, _, words, _, _, dated in held if dated}
