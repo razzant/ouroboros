@@ -48,7 +48,8 @@ def _notice_row_owed(evt: Dict[str, Any], carrier: str) -> bool:
     selected that row as the carrier, early or late alike. Nothing else then tells my human: no ACK carrying the
     cause was handed over, or the ACK answers no chat row (a quote whose row has no client id rides a synthetic
     receipt id), which is never a carrier (``events_project_routing._routing_notice_ack_fields``). A task that
-    spoke for itself and a note without owner words (``_mind_note``) have no owner notice: their sender's letter."""
+    spoke for itself and a note without owner words (``_mind_note``) have no owner notice: their sender has a letter
+    (and a row says it where that letter may open no turn, ``_refusal_line``)."""
     return carrier == "system" and not _task_issued(evt)
 
 
@@ -667,7 +668,8 @@ def _refusal_line(ctx: Any, room: Dict[str, Any], token: str, debt: Dict[str, An
         _notify_host_initiated_refusal(ctx, {**evt, "host_initiated": True},
                                        {"status": status, "reason": reason, "task_id": target})
     else:
-        _refusal_row(ctx, evt, target, routing_target_label(root, "steer_task", target), status, reason,
+        whose = f'Ouroboros → {routing_target_label(root, "steer_task", target)}'  # its own note, not my human's words
+        _refusal_row(ctx, evt, target, whose, status, reason,
                      transport=room["address"] or ctx.bridge.chat_transport(room["chat"]))
 
 

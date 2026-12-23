@@ -323,7 +323,7 @@ def test_a_turn_a_letter_opened_opens_no_further_turn_by_its_own_refusal(desk, m
     assert desk.turns == [] and desk.owed() == {}
     assert len(letters(desk.mail("talking"))) == int(talks)
     assert bool((capture_unread_mail(desk.root, TELLER) or {}).get("rows")) is not talks
-    line = {"note": ("steer_not_delivered", "Moths · Not delivered: that task is no longer running"),
+    line = {"note": ("steer_not_delivered", "Ouroboros → Moths · Not delivered: that task is no longer running"),
             "start": ("task_not_started", "East case · Not started: the task record could not be read"),
             "start_its_handler_left": ("task_not_started", "East case · Not started: the task record could not be saved")}[act]
     said = [(row["chat_id"], row["role"], row["system_type"], row["text"]) for row in desk.notices]
@@ -357,7 +357,7 @@ def test_the_rooms_row_gives_the_cause_its_letter_gave(desk, monkeypatch, target
                    "never_recorded": ("Task", "no work with this id is recorded"),
                    "never_started": ("East case", "that task did not start")}[target]
     assert [row["text"] for row in desk.notices if row["system_type"] == "steer_not_delivered"] == [
-        f"{name} · Not delivered ({cause})"]
+        f"Ouroboros → {name} · Not delivered ({cause})"]
     assert sum(f"was not delivered: {cause}." in letter["text"] for letter in letters(desk.mail(TELLER))) == 1
 
 
