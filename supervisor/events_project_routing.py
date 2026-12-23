@@ -13,7 +13,6 @@ import threading
 from typing import Any, Dict, Optional
 
 from ouroboros.dialogue_provenance import presence_root_carrier
-from ouroboros.store import StoreBusy
 from ouroboros.task_results import STATUS_FAILED, STATUS_SCHEDULED, write_task_result
 from ouroboros.utils import utc_now_iso
 
@@ -887,7 +886,7 @@ def _notify_host_initiated_refusal(ctx: Any, evt: Dict[str, Any], outcome: Any, 
     model turn narrates such a refusal, so exactly one typed System row lands in the chat the OWNER wrote in — never
     ``task["chat_id"]``, which project admission may have rewritten to a new room — bound to the task that never started.
     A tool-issued promote is told by a letter to the work that sent it (``steering.owe_start``), and here only where that
-    opens no turn (``steering._refusal_line``: ``owed``, so a busy history raises and that caller tries again); preparing, scheduled
+    opens no turn (``steering._refusal_line``: ``owed``, so a row left unwritten raises and that caller tries again); preparing, scheduled
     and replayed outcomes send nothing. The row names the carrier its act's receipt selected: ``routing_ack`` when the
     ACK on the owner's message already carried the notice (a transport showing ACKs skips this copy), otherwise
     ``system``. It replies to the owner's message, never to the unstarted task's own origin."""
@@ -897,7 +896,7 @@ def _notify_host_initiated_refusal(ctx: Any, evt: Dict[str, Any], outcome: Any, 
     if status not in {"needs_manual_target", "unconfirmed"}:
         return
     try:
-        from supervisor.message_bus import notification_chat_route
+        from supervisor.message_bus import MessageTransportError, notification_chat_route
 
         chat = notification_chat_route(evt.get("chat_id"))
         if chat is None:
@@ -924,7 +923,7 @@ def _notify_host_initiated_refusal(ctx: Any, evt: Dict[str, Any], outcome: Any, 
             progress_meta=progress_meta, **({"require_write": True} if owed else {}),
         )
     except Exception as exc:
-        if owed and isinstance(exc, StoreBusy):
+        if owed and not isinstance(exc, MessageTransportError):  # that one failed after its row was written
             raise
         log.warning("host-initiated refusal row failed for %s", evt.get("task_id"), exc_info=True)
 

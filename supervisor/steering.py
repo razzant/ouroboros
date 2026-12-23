@@ -139,12 +139,11 @@ def _refusal_row(ctx: Any, evt: Dict[str, Any], target: str, target_label: str, 
     carrier (``_notice_row_owed``): every client shows it, the phone included.
 
     It replies to the act's own owner message, never to the target task's origin. ``transport``: where it goes, for an
-    act that answers no such message (the send seam would lend it the target's address). ``owed``: a busy history raises,
-    and the caller tries again.
+    act that answers no such message (the send seam would lend it the target's address). ``owed``: a row left
+    unwritten raises, and the caller tries again.
     """
-    from ouroboros.store import StoreBusy
     from supervisor.events_project_routing import _routing_notice_reply, routing_refusal_notice
-    from supervisor.message_bus import notification_chat_route
+    from supervisor.message_bus import MessageTransportError, notification_chat_route
 
     chat = notification_chat_route(evt.get("chat_id"))
     if chat is None:
@@ -167,7 +166,7 @@ def _refusal_row(ctx: Any, evt: Dict[str, Any], target: str, target_label: str, 
             **({"require_write": True} if owed else {}),
         )
     except Exception as exc:
-        if owed and isinstance(exc, StoreBusy):
+        if owed and not isinstance(exc, MessageTransportError):  # that one failed after its row was written
             raise
         log.warning("steer refusal row failed for %s", target, exc_info=True)
 
@@ -669,8 +668,8 @@ def _refusal_line(ctx: Any, room: Dict[str, Any], token: str, debt: Dict[str, An
     have been promised (my human's own private work, started there from their answer, is named alone). A start's receipt
     has told their phone already, so the row says so and is no second notice there. A start is told from its own record,
     which keeps its title and the verdict its letter gives, past a restart too. A note of the last process left only its
-    letter, and a quote of my human's words has its own receipt under them: those get no row. A busy history raises: the
-    debt stays, and the next tick writes the row."""
+    letter, and a quote of my human's words has its own receipt under them: those get no row. A row left unwritten raises:
+    the debt stays, and the next tick writes it."""
     from ouroboros.chat_references import TURN_ADDRESS
     from ouroboros.project_dialogue import chat_annotation_receipt, routing_target_label
     from ouroboros.task_results import load_task_result

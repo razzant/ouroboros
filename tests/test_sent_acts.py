@@ -622,7 +622,7 @@ def test_no_other_refusal_of_a_place_makes_a_row(desk, monkeypatch, case):
 @pytest.mark.parametrize("act", ["a_places_start", "a_note"])
 def test_a_row_waits_for_a_busy_history_and_a_restart_in_between_loses_nothing(desk, monkeypatch, act):
     """What owes the row stays until the row is written, and nothing is shown before that."""
-    from supervisor import message_bus, worker_promotion
+    from supervisor import worker_promotion
 
     events = published(desk, monkeypatch)
     if act == "a_places_start":
@@ -645,7 +645,7 @@ def test_a_row_waits_for_a_busy_history_and_a_restart_in_between_loses_nothing(d
                 [entry.row["text"] for entry in dialogue_store.iter_rows(desk.root, "chat") if entry.row["chat_id"] == 1])
 
     with monkeypatch.context() as patch:
-        patch.setattr(message_bus, "log_chat", busy)
+        patch.setattr(dialogue_store, "append", busy)  # the store itself: its writer renames what it raises
         desk.tick()
         desk.tick()
     assert shown() == ([], []) and len(desk.owed()) == 1
