@@ -645,6 +645,22 @@ def test_a_start_its_handler_gave_up_is_settled_as_soon_as_the_store_allows(desk
     assert wake_reason(ctx, {"tasks": [tid]}, seen={letter["msg_id"]}), "a second wait on it ends at once"
 
 
+def test_the_mark_that_an_unknown_start_was_told_is_saved_with_its_letter(desk):
+    """The process may end right after that mark, before the letter's own turn: the next one hands over what is saved."""
+    desk.work(TELLER)
+    _start_task(desk.teller(), "Draw the east case.", title="East case")
+    [event] = desk.lane
+    claim_promotion_intent(desk.root, event)
+    reconcile_promotion_intents(desk.root, protected=set(), given_up=(
+        event["task_id"], event["routing_token"], "unknown", "promotion_persistence_failed", "OSError: disk"))
+    assert "its admission could not be confirmed: " in desk.owed()[event["routing_token"]]["letter"]
+    restarted(desk)
+    assert reconcile_promotion_intents(desk.root, protected=set())["held"] == [event["task_id"]]
+    desk.tick()
+    [letter] = letters(desk.mail(TELLER))
+    assert letter["text"].endswith("shows what is recorded.") and "OSError: disk" in letter["text"] and desk.owed() == {}
+
+
 def test_a_start_refused_after_its_claim_is_settled_at_once_and_told_once(desk, monkeypatch):
     """The supervisor could not read the record it had just claimed, so it refused the start and left the row as it was."""
     from ouroboros.tools.control_task_results import _get_task_result
