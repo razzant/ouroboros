@@ -569,6 +569,32 @@ def test_restored_handoff_grounds_prior_physical_runs_in_local_custody(tmp_path,
     assert not stub_delegate_engines
 
 
+@pytest.mark.parametrize("server", ["the one that prepared it", "the next one"])
+def test_a_planned_handoff_needs_no_exit_only_while_the_server_that_prepared_it_still_runs(tmp_path, monkeypatch, server):
+    """An update refused after its pool ended gives the attempt back in the same process: the exit its handoff names
+    did not happen, and nothing else can run that attempt here. After a crash the same prepared record proves no
+    exit, and the next server refuses the handoff."""
+    from ouroboros import delegate_restart_records as records
+
+    _custody, recovery, task, *_ = _pending_handoff(tmp_path, "nanny")
+    task["_working_recovery"] = {}
+    row = recovery._read(tmp_path, "nanny")
+    recovery._write(tmp_path, {**row, "cause": recovery.CAUSE_PLANNED_SELF_RESTART, "restart_transaction_id": "tx"})
+    records.publish(tmp_path, {"schema": 1, "transaction_id": "tx", "status": "prepared", "expected_exit_code": 42,
+                               "generation": recovery._PROCESS_GENERATION, "supervisor_pid": row["supervisor_pid"],
+                               "prepared_at": "2026-08-25T00:00:00+00:00", "task_ids": ["nanny"], "return_ids": []},
+                    previous={})
+    if server == "the next one":
+        monkeypatch.setattr(recovery, "_PROCESS_GENERATION", "next-generation")
+    ctx = SimpleNamespace(task_id="nanny", task_attempt=2, drive_root=tmp_path, budget_drive_root=tmp_path)
+    receipt = recovery.adopt_handoff(ctx, task)
+    if server == "the next one":
+        assert (receipt["status"], receipt["reason"]) == ("recovery_required", "restart_normal_exit_unproven")
+        assert recovery._read(tmp_path, "nanny")["status"] == "vetoed"
+    else:
+        assert receipt["status"] == "adopted" and recovery._read(tmp_path, "nanny")["status"] == "adopted"
+
+
 # A bad OLD holder (foreign binding, unreadable fate) no longer decides the fate of a valid sleeping
 # sibling: holders are proven and preserved one by one (tests/test_delegate_plural_recovery.py).
 @pytest.mark.parametrize("fate", ["refused", "bound_settled", "refused_running"])
