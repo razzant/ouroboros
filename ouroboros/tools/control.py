@@ -116,7 +116,7 @@ GIST_RULE = (
 # wake is my own.
 _OWNER_WORDS_PARAM = (
     "Optional: your human's order for this work. Their words verbatim from one message that reached this run, the "
-    "complete label they pressed, or the row: address of their message or press, wherever they said it. The host "
+    "complete label they pressed, or the row address of their message or press, wherever they said it. The host "
     "verifies it is theirs and records which one you cited. A place message must come directly from their confirmed "
     "account. A verified order starts their work; a mere permission does not: show it with call_tool's owner_evidence. "
     "A missing cite leaves work from a place turn or wake your own. In Main the work is already your human's.")
@@ -374,12 +374,12 @@ def _switch_model_entry() -> ToolEntry:
         "description": (
             "Switch model or effort next round. No args lists models. After host fallback, "
             "primary='return'|'wait' returns to this turn's primary route. "
-            "Models beyond Main/Light need cited human words, press or its row: address (owner_words, scope)."
+            "Models beyond Main/Light need cited human words, press or its row address (owner_words, scope)."
         ),
         "parameters": {"type": "object", "properties": {
             "model": {"type": "string", "description": "Exact model route. Cited work/Main choices need it; cited room/new accepts '' or 'main' to follow Main. Uncited empty work switch keeps acting route."},
             "model_as_typed": {"type": "boolean", "default": False, "description": "With owner_words, use exact typed id despite catalog suggestions; stays unverified and grants no extra model authority."},
-            "owner_words": {"type": "string", "description": "Human's verbatim words, complete pressed label or the row: address of their message or press; host verifies the cited source."},
+            "owner_words": {"type": "string", "description": "Human's verbatim words, complete pressed label or the row address of their message or press; host verifies the cited source."},
             "scope": {"type": "string", "enum": ["work", "room", "new", "main"], "default": "work",
                       "description": "With owner_words: work sets this work's primary; room saves its room's model; new saves new Main/room default; main changes Main role. Without a cite, work keeps Main/Light switching; in Cyber Pro use the settings writer for your own room/Main changes."},
             "project_id": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}],

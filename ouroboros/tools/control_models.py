@@ -215,7 +215,7 @@ def start_choice(ctx, model: str, basis: dict | None, project_id: str, *, model_
             raise ValueError(refusal)
         return {}, ""
     if not basis and not cyber_pro(ctx):
-        raise ValueError("A model requires your human's verified owner_words: their exact words, the label they pressed or its row: address.")
+        raise ValueError("A model requires your human's verified owner_words: their exact words, the label they pressed or its row address.")
     choice, note = resolve_model(model, model_as_typed=model_as_typed)
     if refusal := work_choice_refusal(canonical_data_root(ctx), "", choice["model"], choice["use_local"],
                                       project_id=eff_pid, consciousness=is_cons, place=place, main_chat=not place):
@@ -353,7 +353,7 @@ def cited_switch_outcome(ctx, *, model: str, owner_words: str, scope: str, proje
     if error or not basis:
         hint = (" In Cyber Pro you may make your own room or Main change through its existing writer; this tool carries your human's words."
                 if cyber_pro(ctx) and scope in {"room", "new", "main"} else "")
-        return refused("This model choice requires verified owner_words. " + (error or "Cite their exact words, the label they pressed or its row: address.") + hint)
+        return refused("This model choice requires verified owner_words. " + (error or "Cite their exact words, the label they pressed or its row address.") + hint)
     def finished(text):
         if effort:
             from ouroboros.tools.control_runtime import _effort_switch

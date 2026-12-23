@@ -1136,7 +1136,7 @@ def safety_check_wait(ctx: Optional[Any], tool_name: str):
 # my human's sources can compare the call with them. A returned call is released by a decision, never by bytes
 # re-presented: the identical call from a later model call.
 LATER_WORD = ("A verified owner message or card answer new to this check in this work (including a relayed quote, or one "
-              "said elsewhere that call_tool's owner_evidence shows by its row: address; not speech in a call) can earn one reread")
+              "said elsewhere that call_tool's owner_evidence shows by its row address; not speech in a call) can earn one reread")
 MIND_DECIDES = ("After checking the sources named above, you decide: drop the call, change it for a new reading, "
                 f"or act by issuing the identical call in a later step. {LATER_WORD}. Otherwise the repeat may "
                 "run immediately; never use it as a probe.")

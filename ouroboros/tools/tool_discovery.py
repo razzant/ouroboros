@@ -966,7 +966,7 @@ def get_tools() -> List[ToolEntry]:
                             "description": "The tool's arguments as a JSON object, or omitted when it takes none.",
                         },
                         "owner_evidence": {"type": "string", "description": (
-                            "The row: address of your human's message or press that bears on this call, wherever they said it. "
+                            "The row address of your human's message or press that bears on this call, wherever they said it. "
                             "Safety reads it with this call, your later ones and your final reply; it grants nothing.")},
                     },
                     "required": ["name"],

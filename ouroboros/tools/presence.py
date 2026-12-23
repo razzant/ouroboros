@@ -165,7 +165,7 @@ def get_tools() -> list[ToolEntry]:
             "state": {"type": "string", "enum": ["active", "silent", "paused"]},
             "fact": {"type": "string", "description": "A core wake fact or signal.<slug> declared by this live connector."},
             "text": {"type": "string"}, "note_id": {"type": "string"},
-            "owner_words": {"type": "string", "description": "My human's word for this act: the row: address of their "
+            "owner_words": {"type": "string", "description": "My human's word for this act: the row address of their "
                             "message or press, their exact words here, or the pressed label. With add_note: that whole message as their note."},
             "working_folder": {"type": "string"}, "model": {"type": "string"},
             "platform_actor_id": {"type": "string"}, "label": {"type": "string"},
