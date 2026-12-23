@@ -223,7 +223,7 @@ def start_inline_turn(meta: Dict[str, Any], *, executor: str, reason: str, agent
     owner = dict(task.get("_execution_owner") or {})
     owner.update(lane=LANE_CONVERSATION, executor=executor)
     task["_execution_owner"] = owner
-    presence = bool(task.get("_presence_run"))
+    presence = bool(task.get("_presence_run") or task.get("_presence_turn"))
     # #3149: a Presence body on a host thread takes a NEGATIVE pseudo-slot id, never an
     # address the pool could own; a degraded direct-chat/call executor keeps the base
     # on-demand nonnegative id (clamped at 0), so the spawn guard and the boot stop can
