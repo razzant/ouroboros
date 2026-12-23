@@ -317,6 +317,7 @@ def handle_chat_direct(
             run_inline_turn(chat_id, text, image_data, task_constraint, task_metadata,
                             realtime_turn=realtime_turn, executor=EXECUTOR_INLINE_CALL, execution=execution)
             return
+        _pool().repo_writer_admission_closed()  # a held update gate is waited out here, never under the queue lock
         return admit_owner_turn(chat_id, text, image_data, task_constraint=task_constraint, task_metadata=task_metadata,
                                 admission_author=admission_author)
     finally:
