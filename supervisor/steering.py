@@ -606,16 +606,19 @@ def _my_humans(work: Dict[str, Any]) -> bool:
 
 def place_name(source: Dict[str, Any]) -> str:
     """The conversation of a place's work (its metadata), or of a start it sent (its event), as my human reads it: the
-    place and the person of a direct chat; elsewhere several may speak and be answered, so the chat's own name and who
-    opened that turn. A name once."""
+    place and the person of a direct chat; elsewhere another person may have asked, so the chat's own name and whose
+    message opened that turn. Names are their owners' words: one line each, and none twice."""
+    def named(facts: Any, *keys: str) -> str:
+        return next(filter(None, (" ".join(str((facts or {}).get(key) or "").split()) for key in keys)), "")
+
     presence = source.get("presence") or {}
     event = presence.get("event") or {}
-    actor, chat = event.get("actor") or {}, event.get("conversation") or {}
-    place = (presence.get("place") or {}).get("label") or event.get("provider") or "A place"
-    who = (actor.get("display_name") or actor.get("username")
-           or " ".join(filter(None, (actor.get("first_name"), actor.get("last_name")))) or actor.get("platform_actor_id"))
+    actor, place = event.get("actor"), named(presence.get("place"), "label") or named(event, "provider") or "A place"
+    who = (named(actor, "display_name", "username")
+           or f'{named(actor, "first_name")} {named(actor, "last_name")}'.strip() or named(actor, "platform_actor_id"))
     if "direct_message" not in (event.get("facts") or ()):
-        who = ", ".join(filter(None, (chat.get("title") or chat.get("name"), who and f"opened by {who}")))
+        chat = named(event.get("conversation"), "title", "name")
+        who = ", ".join(filter(None, (chat if chat not in place else "", who and f"after a message from {who}")))
     return place if not who or f" · {place}".endswith(f" · {who}") else f"{place} · {who}"
 
 
