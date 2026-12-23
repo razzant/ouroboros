@@ -32,7 +32,7 @@ PHASES = _case_facts.PHASES
 CRASH_FACTS = _case_facts.CRASH_FACTS
 attempt_text, error_text = _case_facts.attempt_text, _case_facts.error_text
 valid = _case_facts.valid
-observed_outcomes, case_key = _case_facts.observed_outcomes, _case_facts.case_key
+observed_outcomes = _case_facts.observed_outcomes
 
 # One spelling, the runner's: scripts/run_tests.py sets this marker aside with an attempt's files and takes no
 # tests/ helper for it. Read from this checkout's own file by path, never by name: `scripts` is a namespace

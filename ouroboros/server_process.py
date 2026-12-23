@@ -781,12 +781,17 @@ def previous_fault_parts(held: int) -> list[dict]:
 
 def restored_queue_parts(restored: int, pending: Any, drive_root: Any) -> list[dict]:
     """The startup notice's restored-queue clause: the count taken at restore, then what the queue's rows need now
-    (``work_stop.restored_rows_parts``: empty when a row cannot be read, and not bound to sum to that count)."""
+    (``work_stop.restored_rows_parts``: empty when a row cannot be read, and not bound to sum to that count). A
+    correspondent's returned turn is its place's: never counted among my human's tasks."""
     from ouroboros.work_stop import restored_rows_parts
     from supervisor.queue import BUDGET_ROOT_FENCES as fences
+    from supervisor.restart_retention import presence_turn
 
+    pending = list(pending or ())
+    rows = [row for row in pending if not presence_turn(row, drive_root)]
+    restored -= len(pending) - len(rows)
     return [{"template": "Restored pending queue: {n} tasks.", "values": {"n": restored}},
-            *restored_rows_parts(drive_root, pending, fences)] if restored > 0 else []
+            *restored_rows_parts(drive_root, rows, fences)] if restored > 0 else []
 
 
 def held_saved_work_ids(pending: Any, since: str) -> List[str]:

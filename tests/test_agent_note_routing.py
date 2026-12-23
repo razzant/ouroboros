@@ -662,16 +662,18 @@ def test_main_routing_knows_whether_a_connector_sent_the_words(host, monkeypatch
     assert seen == [source != "web"] and len(host.opened) == 1  # no reader took them: their own turn
 
 
-def test_an_update_turns_a_note_away_in_the_app_alone(monkeypatch):
-    from supervisor import worker_chat_lane, workers
+def test_an_update_saves_a_notes_turn_like_my_humans_words_and_says_so_in_the_app_alone(monkeypatch, tmp_path):
+    from supervisor import queue, worker_chat_lane, workers
 
-    told = []
-    monkeypatch.setattr(workers, "repo_writer_admission_closed", lambda: "update")
-    monkeypatch.setattr(worker_chat_lane, "conversation_admitted_during_update", lambda _reason: False)
+    told, saved = [], []
+    monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(workers, "send_with_budget", lambda *_, **sent: told.append(sent.get("local_only", False)))
-    for note in (False, True):
-        assert worker_chat_lane.owner_conversation_admitted(7, "m-1", note) is False
-    assert told == [False, True]
+    monkeypatch.setattr(queue, "enqueue_with_admission_receipt", lambda task, **_k: saved.append(task) or task)
+    for number, author in enumerate((None, AUTHOR)):
+        task = {"id": f"turn-{number}", "chat_id": 7, "text": "x", "_is_direct_chat": True,
+                **({"admission_author": author} if author else {})}
+        worker_chat_lane._defer_chat_for_restart(task, 7, {"client_message_id": f"m-{number}"}, "")
+    assert told == [False, True] and [task["_execution_owner"]["lane"] for task in saved] == ["conversation"] * 2
 
 
 def _shown_after_a_reload(host, chat):

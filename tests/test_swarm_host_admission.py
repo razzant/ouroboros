@@ -29,11 +29,6 @@ EXACT_OWNER = "  Исследуй варианты A и B.\nСначала ут�
 WORDLESS = "(image attached)"
 SURFACE = {"channel": "web", "viewport": {"width": 1280, "height": 800}}
 CONSTRAINT = {"mode": "normal"}
-REFUSALS = {
-    "update": "🔒 An update is using the repository. Try this message again when it finishes.",
-    "budget": "The total budget is spent, so this turn did not start.",
-    "ledger": "⚠️ Cost accounting is unavailable. Task was not dispatched; retry after ledger recovery.",
-}
 
 
 def rows(path):
@@ -215,7 +210,7 @@ def test_replay_identity_requires_original_durable_token(host, monkeypatch, coll
 
 
 @pytest.mark.parametrize("failure", ["update", "budget", "ledger"])
-def test_ordinary_routing_keeps_update_first_and_leaves_money_to_registered_turn(host, failure):
+def test_ordinary_routing_leaves_an_update_and_money_to_the_registered_turn(host, failure):
     case = incoming_case(host, "main")
     calls = []
     if failure == "update":
@@ -223,11 +218,7 @@ def test_ordinary_routing_keeps_update_first_and_leaves_money_to_registered_turn
     host.monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: pytest.fail("routing must leave money to the ordinary turn"))
     host.monkeypatch.setattr(lane, "admit_owner_turn", lambda *a, **kw: calls.append((a, kw)))
     server._route_owner_message(host.bridge, host.ctx, case.incoming)
-    assert not host.pending
-    if failure == "update":
-        assert [row["text"] for row in host.notices] == [REFUSALS["update"]] and not calls
-    else:
-        assert len(calls) == 1 and not host.notices
+    assert not host.pending and len(calls) == 1 and not host.notices  # that turn's admission saves the words itself
 
 
 def _tcp_fallback_host(monkeypatch, request):

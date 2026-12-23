@@ -6,6 +6,11 @@ accept only its evidence, for exactly the commit in question. Publication of the
 serving line needs full evidence. Local adoption (owner choice A, 21.10.2026)
 also accepts a selected run of the commit when it was selected against exactly
 the serving HEAD it adopts onto and carried every widening its commits declared.
+
+A run whose red tests are none of the change's is such evidence too (owner choice
+A, 22.12.2026), and it says so in ``not_this_change``. For an adoption the change
+starts at the serving HEAD: a test red before the commit but not there is a break
+the adoption would bring in.
 """
 from __future__ import annotations
 
@@ -14,9 +19,9 @@ import os
 from pathlib import Path
 import subprocess
 
-_HOW = ("a run that also carried uncommitted or untracked files does not count; commit from a clean checkout so "
-        "the post-commit run tests exactly this tree (selected over the whole candidate delta, or full_tests=true "
-        "for verifier, cutover or broad changes), then request the restart again")
+HOW = ("a run that also carried uncommitted or untracked files does not count; commit from a clean checkout so "
+       "the post-commit run tests exactly this tree (selected over the whole candidate delta, or full_tests=true "
+       "for verifier, cutover or broad changes), then request the restart again")
 
 
 def _git(repo, *args, text=True):
@@ -42,7 +47,7 @@ def _web_tests(repo, commit):
 
 
 def _exact_proof(ctx, repo, commit, *, require_full):
-    """The task's own green proof when it is a run of exactly ``commit`` (or of the live
+    """The task's own proof when it is a run of exactly ``commit`` (or of the live
     candidate, with no commit named) that still matches; otherwise ``None``."""
     from ouroboros.commit_admission import preflight_test_proof_matches
 
@@ -60,9 +65,30 @@ def _exact_proof(ctx, repo, commit, *, require_full):
 
 
 def full_proof_error(ctx, repo, commit="") -> str:
-    if _exact_proof(ctx, repo, commit, require_full=True) is not None:
-        return ""
-    return "a full green exact-tree test proof is required; selected, skipped or stale evidence cannot qualify"
+    """Why ``commit`` cannot be published by itself, or ``""``. A push carries every unpublished commit below it, so a
+    test that was red before this one counts as such only on a commit already published."""
+    from ouroboros.preflight_receipts import accepted_reds
+
+    if _exact_proof(ctx, repo, commit, require_full=True) is None:
+        return "a full exact-tree test proof is required; selected, skipped or stale evidence cannot qualify"
+    kept = accepted_reds(ctx)
+    unpublished = [start for start in kept.get("starts", ())
+                   if not _git(repo, "for-each-ref", "--count=1", "--contains", start, "refs/remotes").stdout.strip()]
+    return (f"{len(kept['before'])} of its tests were already red on {unpublished[0][:12]}, which is not published, so "
+            "nothing says they were red on what is") if unpublished else ""
+
+
+def _start_gap(kept, onto) -> str:
+    """Why a run that accepted red tests cannot qualify an adoption onto ``onto``, or ``""``."""
+    from ouroboros.preflight_whose import still_holds
+
+    return "" if still_holds(kept, (onto,)) else (
+        f"{len(kept['before'])} of its tests were red before it on {', '.join(str(sha)[:12] for sha in kept['starts'])}, "
+        f"which says nothing of the serving HEAD {str(onto)[:12]}")
+
+
+def _accepted(kept) -> dict:
+    return {"not_this_change": kept} if kept else {}
 
 
 def _scope_gap(repo, commit, scope, local) -> str:
@@ -87,10 +113,10 @@ def _scope_gap(repo, commit, scope, local) -> str:
     return ""
 
 
-def receipt_for_commit(data_dir, repo, commit, local=None, gaps=None) -> dict:
+def receipt_for_commit(data_dir, repo, commit, local=None, gaps=None, onto="") -> dict:
     """A coherent durable receipt of exactly ``commit``, or ``{}``: a complete full run, else
     (only for a ``local`` adoption) a selected one whose scope qualifies it; ``gaps``
-    collects why the selected records found do not."""
+    collects why the records found do not. ``onto``: the serving HEAD an adoption starts from."""
     from ouroboros.preflight_receipts import RECEIPT_SCHEMA, RECEIPTS_DIR, SELECTED_SCHEMA, _record_problem
     from ouroboros.test_selection import node_scope
 
@@ -98,7 +124,7 @@ def receipt_for_commit(data_dir, repo, commit, local=None, gaps=None) -> dict:
     web_tests = _web_tests(repo, commit) if tree else None
     if web_tests is None:  # an unreadable tree is no proof that the commit has no web tests
         return {}
-    selected = {}
+    selected, gaps = {}, [] if gaps is None else gaps
     for path in sorted((Path(data_dir) / "state" / RECEIPTS_DIR).glob("*.json")):
         try:
             document = json.loads(path.read_text(encoding="utf-8"))
@@ -112,16 +138,18 @@ def receipt_for_commit(data_dir, repo, commit, local=None, gaps=None) -> dict:
                 expected = node_scope(identity["scope"]["changed"], web_tests)[0] or web_tests
             if _record_problem(document, identity, expected):
                 continue
+            kept = document.get("not_this_change")
             found = {"source": "receipt", "key": path.stem, "head": commit, "tree": tree,
-                     "created_at": document["created_at"], "phase": document["phase"]}
-            if identity["schema"] == RECEIPT_SCHEMA:
+                     "created_at": document["created_at"], "phase": document["phase"], **_accepted(kept)}
+            full = identity["schema"] == RECEIPT_SCHEMA
+            if not full and (local is None or selected):
+                continue
+            if gap := _start_gap(kept, onto) or ("" if full else _scope_gap(repo, commit, identity["scope"], local)):
+                gaps.append(f"its {'full' if full else 'selected'} record {path.stem[:12]}: {gap}")
+            elif full:
                 return {"tier": "full", **found}
-            if identity["schema"] == SELECTED_SCHEMA and local is not None and not selected:
-                gap = _scope_gap(repo, commit, identity["scope"], local)
-                if not gap:
-                    selected = {"tier": "selected", **found, **_scope_facts(identity["scope"], document.get("selection"))}
-                elif gaps is not None:
-                    gaps.append(f"its selected record {path.stem[:12]}: {gap}")
+            else:
+                selected = {"tier": "selected", **found, **_scope_facts(identity["scope"], document.get("selection"))}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
     return selected
@@ -135,8 +163,8 @@ def _scope_facts(scope, counts) -> dict:
             "extra_tests": list(scope["extra_tests"]), "test_reason": scope["test_reason"]}
 
 
-def adoption_test_evidence(data_dir, repo, commit, ctx=None, *, local=None) -> dict:
-    """Existing evidence of exactly ``commit`` for its adoption; never a new run.
+def adoption_test_evidence(data_dir, repo, commit, ctx=None, *, onto="", local=None) -> dict:
+    """Existing evidence of exactly ``commit`` for its adoption onto the serving HEAD ``onto``; never a new run.
 
     Full evidence qualifies any adoption: the task's own proof, else a durable receipt.
     ``local`` — ``{"onto": serving HEAD, "paths": switch paths, "widening": what the
@@ -145,21 +173,26 @@ def adoption_test_evidence(data_dir, repo, commit, ctx=None, *, local=None) -> d
     durable record) selected against ``onto`` under the policy this process loaded,
     covering every switched path and every declared widening.
     """
-    if ctx is not None and (proof := _exact_proof(ctx, repo, commit, require_full=True)) is not None:
-        return {"tier": "full", "source": "proof", "head": proof.head, "tree": proof.tree}
+    from ouroboros.preflight_receipts import accepted_reds
+
     gaps: list = []
-    receipt = receipt_for_commit(data_dir, repo, commit, local, gaps)
+    if ctx is not None and (proof := _exact_proof(ctx, repo, commit, require_full=True)) is not None:
+        if not (gap := _start_gap(kept := accepted_reds(ctx), onto)):
+            return {"tier": "full", "source": "proof", "head": proof.head, "tree": proof.tree, **_accepted(kept)}
+        gaps.append(f"the task's full run: {gap}")
+    receipt = receipt_for_commit(data_dir, repo, commit, local, gaps, onto)
     if receipt.get("tier") == "full":
         return receipt
     proof = _exact_proof(ctx, repo, commit, require_full=False) if local is not None and ctx is not None else None
     if proof is not None:
-        selection = getattr(proof, "selection", None)
-        gap = "it has no selection" if selection is None else _scope_gap(repo, commit, selection.scope(), local)
+        selection, kept = getattr(proof, "selection", None), accepted_reds(ctx)
+        gap = "it has no selection" if selection is None else (
+            _start_gap(kept, onto) or _scope_gap(repo, commit, selection.scope(), local))
         if not gap:
             return {"tier": "selected", "source": "proof", "head": proof.head, "tree": proof.tree,
-                    **_scope_facts(selection.scope(), selection.record())}
+                    **_accepted(kept), **_scope_facts(selection.scope(), selection.record())}
         gaps.insert(0, f"the task's selected run: {gap}")
     if receipt:
         return receipt
     why = f" ({'; '.join(gaps[:3])})" if gaps else ""
-    raise ValueError(f"no qualifying test run of exactly {str(commit)[:12]} is on record{why}; {_HOW}")
+    raise ValueError(f"no qualifying test run of exactly {str(commit)[:12]} is on record{why}")
