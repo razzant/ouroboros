@@ -795,7 +795,7 @@ Room writers return saved `cognition` (`context_mode`, `effort_range`, `subagent
 **The interface language:**
 - `GET /api/ui/i18n` returns the language and its translation memory.
 - `POST /api/ui/i18n/language` chooses a language and broadcasts `ui_language_changed`; `ui_i18n_updated` tells every client to read the memory again.
-- `GET /api/ui/i18n/export` downloads a language's memory file; `POST /api/ui/i18n/import` (`UiI18nMemoryDocument`) replaces its imported layer, keeping the owner's own entries; `POST /api/ui/i18n/regenerate` drops generated entries and schedules the catalog and known host templates for rebuilding. A positive `host_templates_not_requeued` counts distinct keys from that combined set that could not be queued. Unmarked historical phrases may need another send; history reads never enqueue translations. Each bumps the memory's `revision`.
+- `GET /api/ui/i18n/export` downloads a language's memory file (none for English: `404`, `no_memory`); `POST /api/ui/i18n/import` (`UiI18nMemoryDocument`) replaces its imported layer, keeping the owner's own entries; `POST /api/ui/i18n/regenerate` drops generated entries and schedules the catalog and known host templates for rebuilding. A positive `host_templates_not_requeued` counts distinct keys from that combined set that could not be queued. Unmarked historical phrases may need another send; history reads never enqueue translations. Each bumps the memory's `revision`.
 
 ## 10. Files
 

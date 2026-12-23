@@ -6,7 +6,8 @@ writes through ``store_choice``: the instant as given (ISO 8601 with an explicit
 refuses a naive, unreadable or past one and never reads it as UTC), when it was stored, and the appointment that
 stood then. ``seconds``, the rhythm, leaves it standing; a later ``at`` replaces it; nothing withdraws it. The alarm
 (``consciousness.BackgroundConsciousness._next_delay``) lets it shorten a delay only while it lies strictly ahead,
-never below MIN nor above MAX after a wake's end, so a time beyond MAX is reached through intermediate wakes. The
+never below MIN nor above MAX, when my human gave one, after a wake's end: a time beyond MAX is reached through
+intermediate wakes. The
 settlement of a wake appointed after it was stored consumes it once that wake ends at or after it, success or
 failure (``consumed_by``), decided inside the settlement's own state write on the record it holds, so a newer ``at``
 written meanwhile stays and sets the next wake. The wake that stood appointed when it was stored, pending or running,
@@ -39,8 +40,13 @@ OWNER_ZONE_STATE_KEY = "owner_last_reported_zone"  # {zone, at, message}; overwr
 _EXAMPLE = "2026-11-21T09:00:00+03:00"
 
 
-def _utc(ts: float) -> str:
+def utc_text(ts: float) -> str:
     return _dt.datetime.fromtimestamp(float(ts), tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def interval_text(seconds: int) -> str:
+    """An interval as stored, and as a person counts it: a slip of a unit shows at once."""
+    return f"{seconds} s ({span_text(seconds)})"
 
 
 def _seconds(value: Any) -> float:
@@ -62,7 +68,7 @@ def named_time(raw: Any, *, now: float) -> Tuple[Optional[_dt.datetime], str]:
         problem = "carries no UTC offset" if naive else "is not an ISO 8601 time"
         return None, f"at={raw!r} {problem}; give the time with its offset, e.g. {_EXAMPLE}"
     if instant.timestamp() <= now:
-        return None, f"at={raw!r} is not in the future (now {_utc(now)})"
+        return None, f"at={raw!r} is not in the future (now {utc_text(now)})"
     return instant, ""
 
 
@@ -110,7 +116,7 @@ def store_choice(*, interval: Optional[int], at: str, target: Optional[_dt.datet
         if interval is not None:
             st[INTERVAL_STATE_KEY] = interval
         if target is not None:
-            st[WAKE_TARGET_STATE_KEY] = {"at": at, "stored_at": _utc(now), "standing_appointment": appointment or None}
+            st[WAKE_TARGET_STATE_KEY] = {"at": at, "stored_at": utc_text(now), "standing_appointment": appointment or None}
         own = st.get(OWN_WAKE_STATE_KEY) if isinstance(st.get(OWN_WAKE_STATE_KEY), dict) else {}
         seen.update(known=known, on=on, running=on and bool(own.get("task_id")) and not own.get("finished"),
                     appointment=appointment, next_attempt=_seconds(st.get(NEXT_WAKE_STATE_KEY)) if on else 0.0,
@@ -131,29 +137,29 @@ def store_choice(*, interval: Optional[int], at: str, target: Optional[_dt.datet
 
 def _moved(appointment: float, attempt: Any) -> str:
     """The clause naming a next attempt a skip or refused admission moved away from the appointment, else ""."""
-    return (f" (a skip or refused admission moved its next attempt to {_utc(attempt)})"
+    return (f" (a skip or refused admission moved its next attempt to {utc_text(attempt)})"
             if attempt and attempt != appointment else "")
 
 
 def pending_refusal(at: str, appointment_at: float, next_attempt: float = 0.0) -> str:
     return (f"⚠️ TOOL_ARG_ERROR (set_next_wakeup): at={at!r} is at or before the wake-up already appointed for "
-            f"{_utc(appointment_at)}, which keeps its time{_moved(appointment_at, next_attempt)}; nothing was stored. "
+            f"{utc_text(appointment_at)}, which keeps its time{_moved(appointment_at, next_attempt)}; nothing was stored. "
             "To have work done at that moment, use schedule_followup(run_at=…); a later at applies once that wake-up "
             "ends.")
 
 
 def choice_receipt(seen: Dict[str, Any], *, interval: Optional[int], clamp_note: str, at: str,
-                   target: Optional[_dt.datetime], low: int, high: int, now: float) -> str:
+                   target: Optional[_dt.datetime], low: int, high: Optional[int], now: float) -> str:
     """What the write set, and nothing the alarm will not do: the stored time, MIN and MAX, the pending appointment
     and, when a skip or refusal moved it, the next attempt. A named time sets a wake only while it is still ahead at
     a wake's end (``consciousness._next_delay``), so a time a wake-up outlives is said to add none."""
     known, on, record = seen.get("known"), seen.get("on"), seen.get("record")
     state = "off" if known else "unknown (runtime state is recovering)"
     if target is None:  # the rhythm alone: today's receipt, and the named time it leaves standing
-        text = (f"OK: the wake-up interval is now {interval} s{clamp_note}; it applies from the end of the next wake-up "
-                "(a wake-up already pending keeps its time; a wake-up calling this sets its own next one)." if on else
-                f"OK: consciousness is {state}; the next wake-up interval of {interval} s{clamp_note} is stored for "
-                "when it is enabled.")
+        text = (f"OK: the wake-up interval is now {interval_text(interval)}{clamp_note}; it applies from the end of the next "
+                "wake-up (a wake-up already pending keeps its time; a wake-up calling this sets its own next one)." if on else
+                f"OK: consciousness is {state}; the next wake-up interval of {interval_text(interval)}{clamp_note} is stored "
+                "for when it is enabled.")
         stored = target_ts(record)
         if stored is None:
             return text
@@ -167,14 +173,16 @@ def choice_receipt(seen: Dict[str, Any], *, interval: Optional[int], clamp_note:
     elif seen.get("running"):
         text += " A wake-up is running; what follows applies from its end."
     elif seen.get("appointment"):
-        text += (f" The wake-up appointed for {_utc(seen['appointment'])} keeps its time and does not consume it"
+        text += (f" The wake-up appointed for {utc_text(seen['appointment'])} keeps its time and does not consume it"
                  f"{_moved(seen['appointment'], seen.get('next_attempt'))}.")
     text += (f" From a wake-up's end the next one is appointed at the earlier of the interval and this time while it "
-             f"is still ahead, no sooner than MIN ({low} s) and no later than MAX ({high} s) after that end: a time "
-             "beyond MAX is reached through intermediate wake-ups, and one a wake-up outlives adds none. A wake-up "
-             "appointed after it was stored that ends at or after it removes it; seconds leaves it standing, a later at "
-             "replaces it.")
-    return text + (f" The wake-up interval is now {interval} s{clamp_note}." if interval is not None else "")
+             f"is still ahead, no sooner than MIN ({low} s)"
+             + (" after that end: one a wake-up outlives adds none." if high is None else
+                f" and no later than MAX ({high} s) after that end: a time beyond MAX is reached through intermediate "
+                "wake-ups, and one a wake-up outlives adds none.")
+             + " A wake-up appointed after it was stored that ends at or after it removes it; seconds leaves it standing, "
+             "a later at replaces it.")
+    return text + (f" The wake-up interval is now {interval_text(interval)}{clamp_note}." if interval is not None else "")
 
 
 def owner_zone_report(raw: Any, message: Any, at: str) -> Tuple[Optional[Dict[str, Any]], Optional[_dt.datetime]]:
@@ -229,7 +237,7 @@ def _zone_line(fact: Any, *, now: float) -> str:
     return f"- my human's last reported time zone: {zone} ({offset} now), from their message at {at}"
 
 
-def own_clock_lines(state: Mapping[str, Any], *, now: float, floor: int, ceiling: int) -> List[str]:
+def own_clock_lines(state: Mapping[str, Any], *, now: float, floor: int, ceiling: Optional[int]) -> List[str]:
     """The "Own clock" facts of a wake from the runtime state it was prepared with: the named time if one stands,
     how far ahead and whether this wake's end consumes it; this wake's appointment (the reason line says whether it
     came on time); the owner's MIN and MAX; my human's last reported zone with its UTC offset now."""
@@ -247,8 +255,10 @@ def own_clock_lines(state: Mapping[str, Any], *, now: float, floor: int, ceiling
                  "stored consumes it once that wake-up ends at or after it"
                  + ("; this wake was appointed before it was stored, so its end does not" if stood else "")]
     if appointment:
-        lines.append(f"- this wake's appointment: {_utc(appointment)} (whether it came on time: the reason line)")
-    lines.append(f"- each next wake-up is appointed no sooner than MIN {floor} s and no later than MAX {ceiling} s after "
+        lines.append(f"- this wake's appointment: {utc_text(appointment)} (whether it came on time: the reason line)")
+    lines.append(f"- each next wake-up is appointed no sooner than MIN {floor} s after a wake-up ends (owner setting); my "
+                 "human gave no longest wait" if ceiling is None else
+                 f"- each next wake-up is appointed no sooner than MIN {floor} s and no later than MAX {ceiling} s after "
                  "a wake-up ends (owner settings); a named time beyond MAX is reached through intermediate wake-ups")
     lines.append(_zone_line(state.get(OWNER_ZONE_STATE_KEY), now=now))
     return lines
