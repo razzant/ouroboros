@@ -74,7 +74,7 @@ _RUNTIME_OWNED_FIELDS: tuple[str, ...] = (
 )
 # Audit only lifecycle and assignment facts, never the private task template.
 _AUDIT_ROW_KEYS: tuple[str, ...] = (
-    "id", "name", "enabled", "source", "skill", "trigger", "timezone",
+    "id", "name", "enabled", "source", "skill", "trigger", "timezone", "keep_awake",
     "created_at", "updated_at", "last_run_at", "last_task_id", "completed_at",
     "next_run_at", "delete_requested_at", "delete_requested_by", "delete_reason", "writer_kind",
     "followup_relation", "followup_origin", "followup_hold", "followup_wait",
