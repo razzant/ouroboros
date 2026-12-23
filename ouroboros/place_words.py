@@ -8,7 +8,8 @@ and a letter issued in one step come too early for each other. A letter always n
 
 A work is not told twice what it holds: the last words it was told for that very place, compared as they stand now
 (removed words are news too), while its transcript, another call of the same step, or the frame of the place's own
-turn still shows them. Words folded out of view come again.
+turn still shows them. Words folded out of view come again; what was told survives a Pause and a restart with the
+transcript (``owner_wait.continuation_state``).
 """
 
 from __future__ import annotations
@@ -37,14 +38,14 @@ def with_destination_facts(ctx: Any, name: str, args: Mapping[str, Any], result:
         if not isinstance(args, Mapping) or root is None or (
                 getattr(result, "status", "") == "blocked" and not started_refusal):
             return result
-        note = "\n".join(filter(None, _opened(ctx, root) if name == "enable_tools" else _met(ctx, root, name, args, ext_tool)))
+        notes = tuple(filter(None, _opened(ctx, root) if name == "enable_tools" else _met(ctx, root, name, args, ext_tool)))
     except Exception:  # the call already ran: a missing note never turns its result into a failure
         import logging
         logging.getLogger(__name__).warning("destination facts for %s unavailable", name, exc_info=True)
         return result
-    if not note:
+    if not notes:
         return result
-    return replace(result, text=f"{result.text}\n\n{note}", host_annotations=(*result.host_annotations, note),
+    return replace(result, text="\n\n".join((result.text, *notes)), host_annotations=(*result.host_annotations, *notes),
                    producer_text=(result.producer_text if result.host_annotations or result.producer_text is not None else result.text))
 
 
@@ -52,9 +53,10 @@ def _met(ctx: Any, root: Any, name: str, args: Mapping[str, Any], ext_tool: Any)
     """The places this call names: every one a letter changes, a group's write beside the words included, and the one
     or ones another call is about; not the many a read only searches across."""
     call, met = guard._call_destinations(ctx, name, args, ext_tool, False), {}
+    searched = sum(reach.via == {"touches"} for reach in call.reaches.values())
     for reach in call.reaches.values():  # place id -> whether a letter lands there
         changes = bool(reach.effects - {EFFECT_READ})
-        if changes or reach.via != {"touches"} or len(call.reaches) == 1:
+        if changes or reach.via != {"touches"} or searched == 1:
             met[reach.place.place_id] = met.get(reach.place.place_id, False) or (
                 changes and call.effect.effect == EFFECT_MESSAGE)
     records = places.place_records(root) if met else None
@@ -63,24 +65,27 @@ def _met(ctx: Any, root: Any, name: str, args: Mapping[str, Any], ext_tool: Any)
 
 def _opened(ctx: Any, root: Any) -> list[str]:
     """What the ``enable_tools`` call that opened a connector's tool says when that tool can deliver words: those of its
-    account-wide place, which every chat without a place of its own falls under, or of its only place; and which chats
+    account-wide place, which every chat without a place of its own falls under, and of its only chat; and which chats
     have words of their own. One connector may hold dozens, so they are named, never printed. A place's own turn opens
-    its connector's tool to answer there: the rules of other chats are not its, and come with the first call there."""
+    its connector's tool to answer there: it hears only what changed in its own words since its frame, and the rules
+    of other chats come with the first call there."""
     from ouroboros.tool_call_log import current_tool_call_id
 
     opened, lines, records = (getattr(ctx, "_schemas_opened", None) or {}).get(current_tool_call_id()) or (), [], None
     for connector in dict.fromkeys(connector_of(tool, None) for tool in sorted(opened) if delivers_words(tool)):
         records = records or places.place_records(root)
-        mine = [place for place in records.places.values() if connector and place.connector == connector]
-        if any(_own_place(ctx, place) for place in mine):
+        mine = [place for place in records.places.values() if place.connector == connector]
+        if own_place := [place for place in mine if _own_place(ctx, place)]:
+            lines += [_told(ctx, records, place) for place in own_place]
             continue
-        shown = [place for place in mine if not place.conversation_id or len(mine) == 1]
+        chats = sum(bool(place.conversation_id) for place in mine)
+        shown = [place for place in mine if not place.conversation_id or chats == 1]
         lines += [_told(ctx, records, place) for place in shown]
         if own := sorted(json.dumps(place.label or place.place_id, ensure_ascii=False) for place in mine
                          if place not in shown and _human(guard.authored_notes(records, place))):
-            line = (f"{NOTES} Chats of {connector} with words of their own, shown by the first call that names one "
+            line = (f"Chats of {connector} with words of their own, shown by the first call that names one "
                     "(by a letter only after it has gone): " + ", ".join(own))
-            lines.append("" if _holds(ctx, f"chats of {connector}", line) else line)
+            lines.append("" if _holds(ctx, f"chats of {connector}", line) else f"{NOTES} {line}")
     return lines
 
 
@@ -88,7 +93,10 @@ def _told(ctx: Any, records: Any, place: Any, letter: bool = False) -> str:
     """One place's line, or "" when this call has nothing to say about it."""
     entries, label = guard.authored_notes(records, place), place.label or place.place_id
     if not place.conversation_id:
-        label += f" (any {place.connector} chat without a place of its own)"
+        account = f" of {place.account_id}" if place.account_id not in ("", "*") else ""
+        label += f" (any {place.connector} chat{account} without a place of its own)"
+    elif any(other.label == place.label and other is not place for other in records.places.values()):
+        label += f" ({place.connector} {place.conversation_id})"  # one person in two messengers: whose words these are
     line = guard.destination_line(label, entries, LETTER if letter else NOTES)
     own = _own_place(ctx, place)
     framed = own and _as_framed(ctx, records, place)
@@ -99,7 +107,7 @@ def _told(ctx: Any, records: Any, place: Any, letter: bool = False) -> str:
     if own or not letter:
         return ""
     return line if line == guard.destination_line(label, [], LETTER) else (
-        f"{LETTER} {label}: your human's words for this place stand above, unchanged")
+        f"{LETTER} {label}: the words for this place stand above, unchanged")
 
 
 def _human(entries: list[Mapping[str, Any]]) -> bool:
@@ -114,11 +122,15 @@ def _own_place(ctx: Any, place: Any) -> bool:
 
 
 def _as_framed(ctx: Any, records: Any, place: Any) -> bool:
-    """Whether the place's words stand now as this turn's own frame said them."""
+    """Whether the place's words stand now as this turn's own frame said them, and by the same hands."""
+    def words(notes: Any, circle: Any) -> tuple:
+        circle = circle or {}
+        return ([(note.get("text"), note.get("author")) for note in notes or ()],
+                [circle.get(key) or "" for key in ("name", "text", "text_author", "placed_by")])
+
     presence = guard._metadata(ctx).get("presence") or {}
-    then = [note.get("text") for note in (presence.get("place") or {}).get("notes") or ()]
-    return (then == [note.text for note in place.notes]
-            and (presence.get("circle") or {}).get("text", "") == (records.circle_context(place.place_id) or {}).get("text", ""))
+    return words((presence.get("place") or {}).get("notes"), presence.get("circle")) == words(
+        [{"text": note.text, "author": note.author} for note in place.notes], records.circle_context(place.place_id))
 
 
 def _holds(ctx: Any, key: str, words: str, *, framed: bool = False) -> bool:
@@ -130,18 +142,22 @@ def _holds(ctx: Any, key: str, words: str, *, framed: bool = False) -> bool:
     if key not in told and framed:
         return True
     rows = [row for row in getattr(ctx, "messages", None) or () if isinstance(row, Mapping)]
-    step = next((row["tool_calls"][0].get("id") for row in reversed(rows) if row.get("tool_calls")), None)
-    last, at = told.get(key, (None, None))
-    if last == words and (step is not None and at == step or any(words in text for row in rows for text in _texts(row))):
-        return True  # results join the transcript only after every call of their step returned
-    told[key] = (words, step)
+    step = next((row for row in reversed(rows) if row.get("tool_calls")), None)  # its results join the view together
+    running, said = getattr(ctx, "_place_words_step", None) or (None, set())
+    if step is None or running is not step:
+        said = set()
+    if told.get(key) == words and (key in said or any(_shows(row, words) for row in rows if row.get("role") == "tool")):
+        return True
+    told[key] = words
+    ctx._place_words_step = (step, said | {key})
     return False
 
 
-def _texts(row: Mapping[str, Any]) -> list[str]:
+def _shows(row: Mapping[str, Any], words: str) -> bool:
+    """Whether a tool result still carries these words as the host's own line."""
     content = row.get("content")
-    return [str(part.get("text") if isinstance(part, Mapping) else part or "")
-            for part in (content if isinstance(content, list) else [content])]
+    texts = [part.get("text") if isinstance(part, Mapping) else part for part in (content if isinstance(content, list) else [content])]
+    return any(f"\n{tag} {words}\n" in f"\n{text}\n" for text in texts if isinstance(text, str) for tag in (LETTER, NOTES))
 
 
 __all__ = ["LETTER", "NOTES", "with_destination_facts"]

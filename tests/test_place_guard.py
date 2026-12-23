@@ -209,7 +209,8 @@ def test_supervisor_facts_keep_every_place_once(published_tool, places):
 def _own_turn(place_id, *notes):
     """What a built turn of that place carries (``presence_runner._build_task``): its event, its focus, its frame's notes."""
     return {"presence_event_identity": "event", "focus": {"place_id": place_id},
-            "presence": {"place_id": place_id, "place": {"notes": [{"text": text} for text in notes]}}}
+            "presence": {"place_id": place_id, "place": {"notes": [
+                {"text": text, "author": "ouroboros" if text == "My note" else "owner"} for text in notes]}}}
 
 
 def test_a_send_into_another_place_carries_its_notes_beside_the_result(published_tool, places, monkeypatch, tmp_path):
