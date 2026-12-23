@@ -118,7 +118,8 @@ def reask(data: pathlib.Path, *arguments: str):
     temp.mkdir(exist_ok=True)
     # A person's own process beside this installation: the test harness would name another data folder for a child.
     env = {**{key: value for key, value in os.environ.items() if key != "PYTEST_CURRENT_TEST"},
-           "OUROBOROS_DATA_DIR": str(data), "OUROBOROS_SETTINGS_PATH": str(data / "settings.json")}
+           "OUROBOROS_DATA_DIR": str(data), "OUROBOROS_SETTINGS_PATH": str(data / "settings.json"),
+           "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252"}  # a pipe on Windows speaks the code page: the script speaks UTF-8
     done = subprocess.run([sys.executable, "-B", str(REPO / "devtools" / "reask.py"), *arguments], cwd=data.parent, encoding="utf-8",
                           capture_output=True, timeout=120, env={**env, "TMPDIR": str(temp), "TEMP": str(temp), "TMP": str(temp)})
     assert not list(temp.glob("ouroboros-reask-*")), "the run left the private requests it asked behind"
