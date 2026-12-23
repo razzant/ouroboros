@@ -208,6 +208,9 @@ def test_the_next_words_join_the_ones_the_closed_door_saved(tx_repo, tmp_path, m
     origin = {"origin_message_ref": {"chat_id": 1, "client_message_id": "first"}}
     lane.handle_chat_direct(1, "Do it on Monday", task_metadata=origin)
     row = _saved_words("Do it on Monday")
+    # The author this update cut stands in RUNNING until the next start, and reads nothing before it.
+    workers.RUNNING["cut-author"] = {"task": {**row, "id": "cut-author"}, "attempt": 1, "lane": "conversation",
+                                     "worker_id": 7, "retained_for_boot": True}
     ctx = SimpleNamespace(DRIVE_ROOT=workers.DRIVE_ROOT, RUNNING=workers.RUNNING, PENDING=workers.PENDING,
                           BUDGET_ROOT_FENCES=queue.BUDGET_ROOT_FENCES)
 

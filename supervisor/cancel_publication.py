@@ -1283,7 +1283,8 @@ def _finalize_cancel_intent_on_miss(
             settled = _settle_intent(q, task_id, outcome=SETTLED_NOT_FOUND,
                                      detail="no durable task result for this id", intent=intent)
             return CANCEL_NOT_FOUND if cascade or settled else CANCEL_FAILED
-        if live_presence_row(existing):
+        kept = (q.RUNNING.get(task_id) or {}).get("retained_for_boot")  # its author is dead, and the next start returns it
+        if live_presence_row(existing) and not kept:
             # A live Presence turn runs on its own thread outside every supervisor
             # map: nothing here can capture it, and a cancelled write would only
             # strand a turn that keeps spending. The row stays its runner's and

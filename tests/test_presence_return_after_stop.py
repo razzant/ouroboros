@@ -12,6 +12,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 
 import pytest
@@ -28,7 +29,8 @@ def cut_turn(tmp_path, monkeypatch):
     from tests.test_presence_continuation import _build_harness_repo
 
     def cut(ending):
-        root, repo = tmp_path / "data", tmp_path / "repo"
+        case = pathlib.Path(tempfile.mkdtemp(dir=tmp_path))
+        root, repo = case / "data", case / "repo"
         root.mkdir()
         repo.mkdir()
         _build_harness_repo(repo)
@@ -100,13 +102,13 @@ class _Turn:
 
         capture_presence_event(fixture.admission(), fixture.event(43, fixture.AGAIN), drive_root=self.root)
 
-    def stop(self, *, captured=False):
-        """The returning door: its list, then the worker stop that keeps what it named."""
+    def stop(self, *, captured=False, names=True):
+        """The returning door: its list, then the worker stop that keeps what it named. ``names`` False: Quit's."""
         from ouroboros import custody_owed
         from supervisor import restart_retention, worker_pool_lifecycle
 
         named = restart_retention.prepare_restart_returns(self.root, self.workers.RUNNING, self.workers.PENDING,
-                                                          transaction_id="tx-return", quiz_reader=False)
+                                                          transaction_id="tx-return", quiz_reader=False) if names else set()
         batch = restart_retention.capture_update_returns(
             self.root, self.workers.RUNNING, self.workers.WORKERS, return_ids=named) if captured else None
         assert worker_pool_lifecycle.kill_workers_for_update(
@@ -232,6 +234,22 @@ def test_a_returned_turn_that_still_waits_when_the_application_quits_ends_but_a_
     assert turn.boot(acknowledged=False) == [] and turn.poll()[:2] == (200, "failed")
 
 
+def test_an_unread_binding_at_quit_ends_no_work_my_human_moved_to_a_project(cut_turn, monkeypatch):
+    """The same while the turn still ran: the stop keeps its row, and the next start, once it can read the move, holds it
+    for Resume. A turn that was not moved ends there."""
+    from ouroboros import presence_carrier
+    from ouroboros.store import StoreBusy
+
+    for moved in ({"project_id": "project"}, {}):
+        turn = cut_turn("half_the_work")
+        with monkeypatch.context() as gap:
+            gap.setattr(presence_carrier, "moved_text_turn_binding", lambda *_a: (_ for _ in ()).throw(StoreBusy("binding")))
+            turn.stop(names=False)
+        assert turn.workers.RUNNING[turn.id]["retained_for_boot"], "an unread binding ended the work"
+        monkeypatch.setattr(presence_carrier, "moved_text_turn_binding", lambda *_a: moved)
+        assert [row["id"] for row in turn.boot(acknowledged=False)] == ([turn.id] if moved else [])
+
+
 def test_the_owners_restart_lists_a_turn_that_started_while_it_asked_works_about_their_waits(tmp_path, monkeypatch):
     """The Restart copied what runs, then read each work's wait, then closed the door: a message landing in between ran
     outside the list and its answer was lost."""
@@ -259,6 +277,18 @@ def test_the_owners_restart_lists_a_turn_that_started_while_it_asked_works_about
     assert returning == {"presence-late"}
 
 
+def test_my_humans_stop_ends_a_turn_the_update_keeps_for_the_next_start(cut_turn):
+    """Between the kill and the next start nothing runs it: "not active" would forget the Stop, and it would return."""
+    from ouroboros.cancel_intents import request_cancel
+    from supervisor.task_lifecycle import cancel_task_custody
+
+    turn = cut_turn("half_the_work")
+    turn.stop()
+    request_cancel(turn.root, turn.id, source="web", requested_by="owner")
+    cancel_task_custody(turn.id)
+    assert turn.boot() == [] and turn.row["status"] == "cancelled" and turn.poll()[:2] == (200, "cancelled")
+
+
 def test_a_returned_turn_that_meets_a_spent_budget_ends_as_a_new_one_would(cut_turn, monkeypatch):
     """Nobody in its place could press Resume: held for one, it would read "pending" there for good."""
     from supervisor import state, worker_assignment
@@ -272,6 +302,19 @@ def test_a_returned_turn_that_meets_a_spent_budget_ends_as_a_new_one_would(cut_t
     monkeypatch.setattr(turn.workers, "reconstruct_task_cost", lambda *_a, **_k: {"cost_accounting_status": "available", "total_rounds": 2})
     worker_assignment._assign_before_capacity()
     assert turn.pending() == [] and (turn.row["status"], turn.row["reason_code"]) == ("failed", "budget_exhausted")
+
+
+def test_a_call_that_is_over_holds_no_returned_turn_and_one_that_may_still_act_does(tmp_path, monkeypatch):
+    """A dead worker's send and a call whose answer was lost on the way (an MCP server's) never settle: waiting for them
+    held the conversation and its slot for good. A lend while the author lives still waits for the second."""
+    from ouroboros import tool_custody
+    from ouroboros.presence_carrier import _CALL_OVER
+    from ouroboros.presence_continuation import _custody_blockers
+
+    reasons = ["owner_ended_effect_unknown", "returned_effect_unconfirmed", "local_completion_unknown", "local_call_live"]
+    monkeypatch.setattr(tool_custody, "retained_tool_custody", lambda *_a, **_k: [{"reason": reason} for reason in reasons])
+    held = lambda **over: [row["reason"] for row in _custody_blockers(tmp_path, "t", scope=True, **over)]  # noqa: E731
+    assert held(over=_CALL_OVER) == reasons[2:] and held() == reasons[1:]
 
 
 def test_a_log_that_does_not_answer_leaves_a_gap_in_the_note_and_never_ends_the_turn(tmp_path, monkeypatch):
@@ -301,7 +344,7 @@ def test_nothing_a_cut_turn_had_chosen_ends_it_before_it_reads_what_came_since(m
 @pytest.mark.parametrize("task, parked_by", [
     ({"_working_recovery": {"cause": "restart"}, "budget_resumed_at": "2026-12-22T10:00:00+00:00"}, "restart"),
     ({"_seed_return": {"from_attempt": 1}}, "restart"),
-    ({"_working_recovery": {"cause": "restart"}, "_budget_pause_resume": {"pause": {}}}, "pause"),
+    ({"_working_recovery": {"cause": "restart"}, "_budget_pause_resume": {"pause": {}}, "_seed_return": {}}, "pause"),
     ({"budget_resumed_at": "2026-12-22T10:00:00+00:00"}, "pause")],
     ids=["cut_after_an_earlier_resume", "cut_before_any_call", "resumed_from_its_pause", "a_start_the_owner_released"])
 def test_what_parked_a_turn_is_the_continuation_it_runs_on(task, parked_by):

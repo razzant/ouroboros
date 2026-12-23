@@ -312,12 +312,13 @@ def _hard_stop_check(ctx: Any) -> Callable[[], bool]:
     return stop
 
 
-def _custody_blockers(root: Path, task_id: str, *, scope: bool = False, found: dict | None = None) -> list[dict]:
+def _custody_blockers(root: Path, task_id: str, *, scope: bool = False, found: dict | None = None,
+                      over: frozenset = frozenset({"owner_ended_effect_unknown"})) -> list[dict]:
     """This task's still-live invocations, executor processes and owned services.
 
     The existing readers Pause and cold sleep use; promoted independent work is not the
-    author's custody and stays pollable. Unreadable custody is a blocker, never "none". A call whose worker is dead
-    acts no more: its unknown effect is a fact its restored author reads, never a hold no one could end.
+    author's custody and stays pollable. Unreadable custody is a blocker, never "none". ``over``: the ended calls whose
+    unknown effect is a fact their author reads, never a hold no one could end.
     ``scope`` (a moved turn's park or reentry, never the review lend) also reads the task's own
     process scope, last and only while nothing else holds (``tool_custody.task_scope_blockers``;
     ``found``: that hold's own poll).
@@ -329,7 +330,7 @@ def _custody_blockers(root: Path, task_id: str, *, scope: bool = False, found: d
     try:
         row = load_task_result(root, task_id, strict=True) or {}
         blockers = [held for held in retained_tool_custody(root, task_id, row)
-                    if held.get("reason") != "owner_ended_effect_unknown"] + task_process_blockers(root, {task_id})
+                    if held.get("reason") not in over] + task_process_blockers(root, {task_id})
         blockers += [{"kind": "owned_process", "detail": str(record.get("pid"))} if state == "live" else
                      unconfirmed_process_blocker(record, state)
                      for record, state in unsettled_rows(root, {task_id}, member_rows={task_id: row})]

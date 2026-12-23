@@ -186,8 +186,8 @@ def _route_project_chat_to_running_task(
     """Deliver ordinary room input to its sole live reader, under admission locks.
 
     Queued or paused roots remain explicit tell_task targets, never implicit
-    readers (but my human's words a closed door saved: ``room_reader.is_reading``). Zero or several readers starts a fresh head in this room; the
-    model chooses whether to relay, move, detach, answer or start work. A late
+    readers, but for my human's words a closed door saved (``room_reader.is_reading``).
+    Zero or several readers starts a fresh head in this room; the model chooses whether to relay, move, detach, answer or start work. A late
     answer or a press on a finished author's card (``thread_of``: that author)
     reads only a head that a late answer or press of the same author started,
     in a Project or Main, the earliest of several: one author's late input is
@@ -232,8 +232,8 @@ def _owner_turn_key(ctx: Any, row: Dict[str, Any], meta: Any, chat_id: int) -> s
     from supervisor.conversation_lane import conversation_row
 
     if (row.get("inline_presence") or not conversation_row(meta)
-            or meta.get("_unpublished") or meta.get("_inline_bind")):
-        return ""
+            or meta.get("_unpublished") or meta.get("_inline_bind") or meta.get("retained_for_boot")):
+        return ""  # nor does one a stop killed and keeps for the next start
     task = meta.get("task") or {}
     if (task.get("admission_author") or {}).get("late_report_ref"):
         return ""  # a subsequent owner message keeps its own full conversation authority
@@ -301,9 +301,10 @@ def _route_main_followup(
                        for meta in (running.get(str(row["task_id"])),)
                        for key in (_owner_turn_key(ctx, row, meta, chat_id),)
                        if key and not _owner_turn_closed(row, meta, key)]
-        if not owner_turns:  # words a closed update or Restart door saved: their turn has not started, and reads these too
+        if not owner_turns and not note:  # words a closed door saved: their turn has not started, and reads these too
             owner_turns = [(row, None, "") for row in roots.rows(chat_id) if row.get("room_reader")
-                           and row.get("status") == "pending" and str(row.get("task_id") or "") != excluded]
+                           and row.get("status") == "pending" and not row.get("project_id")
+                           and str(row.get("task_id") or "") != excluded]
         if len(owner_turns) != 1:
             return ""
         row, meta, key = owner_turns[0]

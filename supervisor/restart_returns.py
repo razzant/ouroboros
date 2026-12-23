@@ -69,13 +69,13 @@ def update_list_taken() -> bool:
 
 
 def its_places_alone(task: dict, root: Any) -> bool:
-    """A correspondent's queued turn, proved not moved to a Project: nobody in its place could press Resume. A binding
-    that cannot be read now proves nothing, for the caller ends what this says."""
+    """A correspondent's turn, proved not moved to a Project: nobody in its place could press Resume. A binding that
+    cannot be read now proves nothing, for the caller ends or keeps nothing of what this says."""
     from ouroboros.presence_carrier import moved_text_turn
     from ouroboros.task_carrier import execution_kind
 
     return execution_kind(task) == "presence" and not moved_text_turn(
-        root, str(task.get("id") or ""), task.get("metadata"), unreadable=True)
+        root, str(task.get("id") or task.get("task_id") or ""), task.get("metadata"), unreadable=True)
 
 
 def ends_with_its_place(task: dict, root: Any, named: set) -> bool:

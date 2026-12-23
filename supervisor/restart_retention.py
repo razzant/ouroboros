@@ -1086,7 +1086,7 @@ def retain_saved_running(running: Dict[str, Any], preserve: Iterable[str], drive
                          pending=None, dead_workers=()) -> List[str]:
     """Keep saved work in RUNNING; an incompatible D5 seed needs the older reader's pending lane instead."""
     from ouroboros.presence_carrier import call_turn
-    from supervisor.restart_returns import queued_stopped_seed
+    from supervisor.restart_returns import its_places_alone, queued_stopped_seed
     from supervisor.task_admission import SEED_RETURN, seed_returnable
     from supervisor.update_quiz_turn import QUIZ_READER, requires_quiz_reader
     kept, lineage, seeds, queue_seeds, preserved = [], {}, {}, {}, set(preserve or ())
@@ -1097,7 +1097,7 @@ def retain_saved_running(running: Dict[str, Any], preserve: Iterable[str], drive
         root = pathlib.Path(task.get("budget_drive_root") or drive_root)
         attempt = int(meta.get("attempt") or task.get("_attempt") or 1) if task else 0
         if (not task or task_id in preserved or _cancel_intent_active(root, task_id)
-                or (task_id not in named or call_turn(task)) and presence_turn(task, drive_root)):
+                or (task_id not in named or call_turn(task)) and its_places_alone(task, drive_root)):
             continue
         if not working_saved(root, task_id, attempt, task=task):
             held_seed = (door.get(QUIZ_READER) is False and _txn()._preparing_here(door)
@@ -1189,15 +1189,16 @@ def prepare_restart_returns(drive_root: Any, running: Dict[str, Any], pending: L
         root = pathlib.Path(task.get("budget_drive_root") or drive_root)
         if not task_id or task_id in blocked or task_id in owner_wait_ids or call_turn(task):
             continue
+        placed = presence_turn(task, drive_root)  # a wait begun since the look above: unnamed, nobody could release it
         try:
             # A native wait not prepared above stays held. An earlier checkpoint is not another way to name it.
-            if live_park(root, task_id, attempt) == "owner_wait":
+            if not placed and live_park(root, task_id, attempt) == "owner_wait":
                 continue
         except (OSError, ValueError, TypeError, RuntimeError):
             log.warning("Saved work of %s could not read its park for Restart", task_id, exc_info=True)
             continue
         # A correspondent's turn is named while it runs, whatever it has saved: a step it saves before the kill returns too.
-        if ((presence_turn(task, drive_root) or working_saved(root, task_id, attempt, task=task)
+        if ((placed or working_saved(root, task_id, attempt, task=task)
              or seed_returnable(root, task, attempt)) and pause_retention(root, task_id, attempt) not in kept):
             returns.add(task_id)
     queue_ids, pending_handoffs = set(), set()
@@ -1510,7 +1511,7 @@ def recover_saved_running(rows: Iterable[Dict[str, Any]], drive_root: Any, *,
     from ouroboros.working_checkpoint import _read_once, registered_answer
     from supervisor.ended_work_helpers import restore_custody_owns
     from supervisor.events_budget import HOLD_SAVED_WORK, _apply_consumed_resume, hold_budget_row
-    from supervisor.restart_returns import return_read_gap, return_reader
+    from supervisor.restart_returns import its_places_alone, return_read_gap, return_reader
     from supervisor.task_admission import SEED_RETURN, seed_returnable
 
     returning = set((transaction or {}).get("return_ids") or [])
@@ -1530,8 +1531,8 @@ def recover_saved_running(rows: Iterable[Dict[str, Any]], drive_root: Any, *,
             stored = read(load_task_result, root, task_id, strict=True) or {}
             refused[task_id] = ("no_result" if not task_id or not stored
                                 else "terminal" if stored.get("status") in _TRULY_TERMINAL_STATUSES
-                                else "presence_turn" if not auto and (presence_turn(task, drive_root)
-                                                                      or presence_turn(stored, drive_root))
+                                else "presence_turn" if not auto and (its_places_alone(task, drive_root)
+                                                                      or its_places_alone(stored, drive_root))
                                 else "stopped" if stored.get("status") == STATUS_CANCEL_REQUESTED or read(
                                     restore_custody_owns if selected else _cancel_intent_active, root, task_id) else "")
             if refused[task_id]:

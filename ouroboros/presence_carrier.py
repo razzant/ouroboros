@@ -589,6 +589,9 @@ _TERMINAL = frozenset({"completed", "failed", "cancelled"})
 # A park's hold reads the author's process scope (``tool_custody.task_scope_blockers``). Once a second: one identity
 # read of the members it knows, the whole-table census (on macOS one ``ps -E`` of every process) only once they ended.
 _HOLD_POLL_SEC = 1.0
+# A call that is over, with an outside effect nobody can confirm any more: its worker is dead, or it returned without
+# an answer. The first holds nothing (``_custody_blockers``), and at a returned author's reentry neither does.
+_CALL_OVER = frozenset({"owner_ended_effect_unknown", "returned_effect_unconfirmed"})
 _RUNS_RECHECK_SEC = 5.0
 # Queue facts a saved record keeps from the row it replaces: the attempt, the park/grant/recovery locators.
 _QUEUE_FACTS = ("_attempt", "_budget_pause", "_budget_pause_resume", "_working_recovery", "_owner_wait_resume",
@@ -1081,7 +1084,8 @@ class _SavedCarrier:
         # A restored question/review park reads its own facts at its reentry; an exact pause or saved work here.
         self.restored_wait = isinstance(task.get("_owner_wait_resume"), Mapping)
         # The continuation this start runs on decides: an earlier Resume's clock stays on a turn a stop cut later.
-        self.parked_by = "restart" if governing_continuation(task) == "working" or "_seed_return" in task else "pause"
+        governs = governing_continuation(task)
+        self.parked_by = "restart" if governs == "working" or not governs and "_seed_return" in task else "pause"
         self.entered = self.intake_open = False
         self.live_key: tuple | None = None
         self.own_start = 0
@@ -1095,7 +1099,10 @@ class _SavedCarrier:
             _LIVE_PRESENCE_TASKS.add(self.live_key)
         self.lease.bind_author(self.task_id)
         self.lease.intake_agent = self.agent
-        self.own_start = len(_live_task_rows(self.root, self.task_id, self.event.conversation_key))
+        try:
+            self.own_start = len(_live_task_rows(self.root, self.task_id, self.event.conversation_key))
+        except Exception:  # a busy log ends no returned turn; its own earlier rows then count as this start's
+            log.warning("Presence %s: its rows before this start are not counted", self.task_id, exc_info=True)
         try:
             self.intake_open = open_author_intake(self.root, self.task_id, self.event.conversation_key)
         except Exception:
@@ -1177,7 +1184,7 @@ def reenter(ctx: Any) -> _SavedCarrier | None:
     if not state.lease.reacquire(stop):
         ctx._presence_conversation_lost = stop.reason or "cancelled"
         return state
-    while _custody_blockers(state.root, state.task_id, scope=True) and not stop():
+    while _custody_blockers(state.root, state.task_id, scope=True, over=_CALL_OVER) and not stop():
         time.sleep(_HOLD_POLL_SEC)
     if stop.reason:
         ctx._presence_conversation_lost = stop.reason
