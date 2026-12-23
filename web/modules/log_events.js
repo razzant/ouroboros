@@ -941,7 +941,7 @@ export function summarizeLogEvent(evt) {
         const money = formatLogMoney(ownValue);
         const ownCost = unavailable ? 'cost unavailable' : money && `${money}${evt.cost_final === false ? ' (pending)' : ''}`;
         return Object.assign(view(presentation.phase, presentation.headline, {
-            body: reviewDetails,
+            body: reviewDetails || (failed ? taskReasonDetail(evt) : ''),  // its cause tells a cut from a person's Stop
             meta: [
                 ...taskOutcomeMeta(evt),
                 modelExecutionLabel(evt.model_execution),
