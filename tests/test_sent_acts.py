@@ -597,6 +597,10 @@ def test_a_start_its_handler_gave_up_is_settled_as_soon_as_the_store_allows(desk
         return
     assert f"did not start: {why}. Its whole assignment is kept" in letter["text"], letter["text"]
     assert f"Task {tid}: not_started." in read and '"objective": "Draw the east case."' in read
+    kept = _get_task_result(ctx, tid, authority_fields=["promotion_intent"])  # the reader the letter names, no notice
+    assert '"objective": "Draw the east case."' in kept and "not_started." not in kept, kept[:300]
+    refused = _tell_task(ctx, tid, "Are you there?")
+    assert refused.startswith(f"TELL_REJECTED: {tid}: target_not_started. Nothing was delivered."), "it never ran to finish"
     assert wake_reason(ctx, {"tasks": [tid]}, seen={letter["msg_id"]}), "a second wait on it ends at once"
 
 

@@ -50,7 +50,8 @@ def _door_check(ctx, event: dict) -> tuple[str, str]:
         record = load_task_result(root, target) or {}
         named = named_work(target, {} if place else record)  # whose work it is may be judged only when the note arrives
         if record.get("status") in SETTLED_STATUSES:
-            return named, "target_finished"
+            never = (record.get("promotion_admission") or {}).get("status") in {"rejected", "not_started"}
+            return named, "target_not_started" if never else "target_finished"
         if record.get("delegation_role") == "subagent":
             return named, "subagent_target"
         if record and place and not is_presence_task(record):

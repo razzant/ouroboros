@@ -365,7 +365,7 @@ def test_tell_task_distinguishes_refusal_and_lost_mailbox_confirmation(tmp_path,
     else:
         assert (receipt["status"], receipt["reason"], receipt["routing_token"]) == (
             "unconfirmed", "mailbox_write_unconfirmed", token)
-        assert returned.startswith("The program cannot tell whether the note to t-target, sent "), returned
+        assert returned.startswith("The program cannot tell whether the note from turn-1 to t-target, sent "), returned
     assert fence["owner_message_generation"] == 3 + int(fault in {"full", "readback-error"} and quote and route == "queue")
     assert persisted == ([{"reason": "acceptance_fence_owner_message"}] if fence["owner_message_generation"] == 4 else [])
     if route == "direct":

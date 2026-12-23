@@ -476,7 +476,7 @@ def get_tools() -> List[ToolEntry]:
                 "Its journal, knowledge tools and progress routing use the room immediately. "
                 "The current execution keeps its folder and writer lease until readmission "
                 "at the next execution boundary; knowledge is not automatically reloaded. "
-                "The result reports the recorded durable binding or refusal, else that the move is requested. "
+                "The result reports the recorded binding or refusal, else that the move is requested. "
                 "A task already bound to a room stays there; a requested name renames that room. "
             ),
             "parameters": {
