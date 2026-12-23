@@ -1,14 +1,21 @@
-"""Overflow recovery in a rendered Nano and the reprepare rebinding of one call (A8/A9).
+"""Overflow recovery in a rendered Nano, the reprepare rebinding of one call (A8/A9), and the road out of a Nano my human
+did not choose: which route may run a work there, when it goes on in Low, and that no work ends for it.
 
-Shares the serial Main fit fixtures of ``tests.test_loop_compaction``.
+Shares the serial Main fit fixtures of ``tests.test_loop_compaction`` and the whole loop of ``tests.test_max_return``.
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 
+import pytest
+
+from tests import test_max_return as loop_world
 from tests.test_loop_compaction import _candidate_request, _ctx, _failed_capture, _fit, _measure_cycle, _steps_applied
+
+work = loop_world.work  # the whole loop on a task whose own start is real, requested by parameter name
 
 
 def test_a_nano_overflow_stays_nano_and_the_retry_carries_the_failed_allowance(tmp_path, monkeypatch):
@@ -177,3 +184,483 @@ def test_a_reprepare_inside_one_call_rebinds_the_context_of_its_later_attempts(t
         assert msg["content"] == "ok"
         assert bound == [("route-a", 4_096), ("route-b", 8_192) if rebind else ("route-a", 4_096)]
         assert loop_llm_call.REBOUND_SEND_KEY not in usage
+
+
+# --- the road out of a Nano my human did not choose (owner, 23.12.2026) --------------------------------------------
+
+STORY = "Story. "  # the fixture's one page of my story, said over and over: its words stand only where it is shown whole
+
+
+def _on_window(tmp_path, monkeypatch, plan, rows, window, mode, name, **kwargs):
+    """``rows`` rebound in place on another model of ``window`` tokens, a total that holds the reply too."""
+    from tests._context_fit_fixtures import _rebind
+
+    return _rebind(monkeypatch, tmp_path / name, plan, rows, window=window, holds_reply=True, start_mode=mode, **kwargs)[:2]
+
+
+def _started(tmp_path, monkeypatch, preferred="max", words=60_000):
+    from tests._context_fit_fixtures import _built
+
+    _core, plan_on = _built(tmp_path / "w", monkeypatch, ratio=1.0, page_chars=120_000)
+    start = plan_on(1_000_000, preferred=preferred)
+    return start, [*start.messages_for(start.initial_mode), {"role": "user", "content": "word " * words}]
+
+
+@pytest.mark.parametrize("preferred", ["max", "low"])
+def test_a_work_leaves_a_windows_nano_in_a_real_low_view_on_the_first_route_that_holds_its_low_start(
+        tmp_path, monkeypatch, preferred):
+    """A fallback of 80,000 tokens cannot hold Low and runs the work in Nano, as before, and is not asked twice. The next
+    route holds a Low start of it: the work goes on there in a Low view drawn as a start draws one, with its own note and
+    fact and my memory whole again where it fits, never Nano's text under another name. A Nano my human chose stays."""
+    from ouroboros.window_learning import low_unasked
+
+    start, rows = _started(tmp_path, monkeypatch, preferred)
+    narrow, mode = _on_window(tmp_path, monkeypatch, start, rows, 80_000, start.initial_mode, "narrow")
+    assert (mode, narrow.low_start) == ("nano", False) and not low_unasked(narrow, {}, rows)
+    assert "this task runs in Nano" in json.dumps(rows[0]) and STORY * 3 not in json.dumps(rows)
+    wide, mode = _on_window(tmp_path, monkeypatch, narrow, rows, 1_000_000, "nano", "wide")
+    fact = wide.projection("low").memory_facts["floor"]
+    assert (mode, wide.initial_mode, wide.low_start, fact["mode"]) == ("low", "low", True, "low")
+    assert "Nano" not in json.dumps(rows[0]) and STORY * 3 in json.dumps(rows) and not fact["steps"]
+    assert ("Low, temporarily, for the window; my human's mode is Max." in json.dumps(rows[0])) is (preferred == "max")
+    chosen = replace(narrow, preferred_mode="nano")
+    assert _on_window(tmp_path, monkeypatch, chosen, rows, 1_000_000, "nano", "chosen")[1] == "nano"
+
+
+def test_the_return_is_judged_as_a_start_with_its_room_for_work_and_never_by_the_transcript(tmp_path, monkeypatch):
+    """The edge, to the token: the smallest window that holds my shortest Low start beside the whole reply reserve and the
+    room a start is promised. One token less and the work stays in Nano although Low itself would still go in, so it does
+    not come back only to meet the wall. The answer is the same for a short and a long transcript: nothing flaps."""
+    import math
+
+    from ouroboros.context_budget import RECLAIM_LOW_WATER_DIVISOR
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.window_learning import holds_low_start
+
+    start, rows = _started(tmp_path, monkeypatch)
+    narrow, mode = _on_window(tmp_path, monkeypatch, start, rows, 80_000, "max", "narrow")
+    assert mode == "nano"
+
+    def holds(window, plan=narrow):
+        limit = WindowLimit(window, "total", "local_health", "2026-12-23T00:00:00+00:00")
+        return holds_low_start(plan, WindowRecord("r", total=limit, reserve=65_536, declared=(limit,)), window, ratio=1.0,
+                               output_reserve=65_536, tool_schemas=[])
+
+    low, high = 80_000, 1_000_000
+    while high - low > 1:
+        low, high = (low, middle) if holds(middle := (low + high) // 2) else (middle, high)
+    assert _on_window(tmp_path, monkeypatch, narrow, list(rows), high, "nano", "holds")[1] == "low"
+    assert _on_window(tmp_path, monkeypatch, narrow, list(rows), high - 1, "nano", "short")[1] == "nano"
+    room = math.ceil(high / RECLAIM_LOW_WATER_DIVISOR) * narrow.core.memory_view.spec.work_room_levels
+    bare = narrow.reproject_for_route(window_tokens=high - room, known_window=True, ratio=1.0, output_reserve=65_536,
+                                      tool_schemas=[], start_mode="low", current_messages=rows[:2])
+    assert bare.initial_mode == "low"  # a window a whole work room smaller still takes Low's own start
+    long = replace(narrow, low_projection=replace(narrow.low_projection, continuation_messages_json=json.dumps(
+        [{"role": "user", "content": "word " * 2_000_000}])))
+    assert (holds(high, long), holds(high - 1, long)) == (True, False)
+
+
+def test_a_running_root_keeps_low_beside_one_eighth_and_comes_back_only_to_the_two_a_start_is_promised(tmp_path, monkeypatch):
+    """The two directions ask different room of one window. A root's start is promised two eighths; a running view at its
+    wall is given one back by its passes. Where a window leaves this work's Low start between the two, a work that runs in
+    Low there stays in Low, however long it grew (a 706K start on 1M, chosen reads: it had 228K left, and Nano would have
+    given it 57K more), and one that stands in Nano there does not come back. Below one eighth both are Nano, as before."""
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.window_learning import holds_low_start
+
+    start, rows = _started(tmp_path, monkeypatch, words=400_000)
+    narrow, mode = _on_window(tmp_path, monkeypatch, start, list(rows[:2]), 80_000, "max", "narrow")
+    assert mode == "nano" and start.core.memory_view.spec.work_room_levels == 2
+
+    def least(running):  # the smallest window that says yes
+        def holds(window):
+            limit = WindowLimit(window, "total", "local_health", "2026-12-23T00:00:00+00:00")
+            return holds_low_start(narrow, WindowRecord("r", total=limit, reserve=65_536, declared=(limit,)), window, ratio=1.0,
+                                   output_reserve=65_536, running=running, tool_schemas=[])
+        low, high = 80_000, 1_000_000
+        while high - low > 1:
+            low, high = (low, middle) if holds(middle := (low + high) // 2) else (middle, high)
+        return high
+
+    going, coming = least(True), least(False)
+    assert going < coming
+    for window, stays, back in ((going - 1, "nano", "nano"), (going, "low", "nano"), (coming - 1, "low", "nano"), (coming, "low", "low")):
+        assert _on_window(tmp_path, monkeypatch, start, list(rows), window, "max", f"stays-{window}")[1] == stays, window
+        assert _on_window(tmp_path, monkeypatch, narrow, list(rows[:2]), window, "nano", f"back-{window}")[1] == back, window
+
+
+def test_a_work_only_its_length_took_to_nano_comes_back_when_that_length_fits(tmp_path, monkeypatch):
+    """A route that holds a Low start keeps a work too long for it in Low: its own rows are what yields. Only the last
+    try of a walk (``long_to_nano``) stands it in Nano for its length, and then a return waits for that length: the same
+    transcript or a longer one is not asked about, a shorter one that still leaves no start's room stays with its new
+    length on record, and one that does goes on in Low. The work never loses the one form it is answered in."""
+    from ouroboros.loop_model_call import _rebind_context_fit_plan
+    from ouroboros.tools.registry import ToolRegistry
+    from ouroboros.window_learning import low_unasked
+
+    start, rows = _started(tmp_path, monkeypatch, words=200_000)  # 250,000 tokens of words nothing may take away
+    kept, mode = _on_window(tmp_path, monkeypatch, start, list(rows), 300_000, "max", "kept")
+    assert (mode, kept.low_start) == ("low", True)
+    registry = ToolRegistry(repo_dir=tmp_path / "last", drive_root=tmp_path / "last")
+
+    def again(plan, transcript, mode, **kwargs):  # the same route once more
+        return _rebind_context_fit_plan(plan, registry, transcript, model="m2", use_local=False, start_mode=mode,
+                                        tool_schemas=[], **kwargs)
+
+    alone, mode = again(start, rows, "max", long_to_nano=True)
+    assert (mode, alone.low_start) == ("nano", True)
+    assert not low_unasked(alone, {}, rows) and not low_unasked(alone, {}, [*rows, {"role": "user", "content": "more"}])
+    shorter = [rows[0], {"role": "user", "content": "word " * 170_000}]
+    assert low_unasked(alone, {}, shorter)
+    stays, mode = again(alone, shorter, "nano")
+    assert (mode, stays.low_start) == ("nano", True) and stays.low_room > alone.low_room and not low_unasked(stays, {}, shorter)
+    short = [shorter[0], {"role": "user", "content": "word " * 40_000}]
+    assert low_unasked(stays, {}, short)
+    back, mode = again(stays, short, "nano")
+    assert (mode, back.low_start, back.low_room) == ("low", True, None) and back.projection("low").memory_facts["floor"]["mode"] == "low"
+
+
+@pytest.mark.parametrize("yields", [True, False], ids=["they-have-a-first-sentence", "nothing-in-them-may-yield"])
+def test_a_wake_on_a_grown_memory_is_judged_by_the_shortest_forms_its_tellings_have(monkeypatch, yields):
+    """The shape of a wake of 23.12.2026, 18:25 MSK: 872,000 tokens at 1.21 a token of mine, a core of 390,000 and 88 texts
+    told across rooms, 300,000 together. Where such a text may go to its first sentence the wake starts above Nano, and the
+    judge of a route prices it so too: this window holds a Low start of it. Where nothing in them may yield (the same
+    weight, each a single sentence, as they stood when no window could shorten them) the wake starts in Nano for its
+    memory, the judge says the same, and the wake is not asked again while its route has no more room than then."""
+    from ouroboros import context_fit as cf
+    from ouroboros.memory_view_job import canonical_view
+    from ouroboros.window_learning import holds_low_start, low_unasked
+    from tests import _memory_view_synthetic as syn
+
+    monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.21)
+    body = "one settled matter of many rooms told in its own words " * 248
+    story = [{"kind": "telling", "id": f"telling-{n:03d}", "room_id": "1", "label": "My telling across rooms", "scope": "across",
+              "period": f"p{n}", "text": f"Matter {n} is settled{'. ' if yields else ', '}{body.strip()}.", "status": "", "stamp": "",
+              "fixes": [], "quotes": [], "holds": {"rows": 9, "notes": 0, "rooms": 2, "records": 1}, "lead_rule": 1,
+              "floor_order": [1_000 + n, 100 + n]} for n in range(88)]
+    core = cf.ContextCore("Core " * 312_000, "BIBLE", "", "", "Identity", "Facts", '"Assignment"',
+                          memory_view=canonical_view(syn.snapshot(role="consciousness", story=story)))
+    evidence = SimpleNamespace(route_fp="codex", status="confirmed", stale=False, window_tokens=872_000, source="local_health",
+                               ts="2026-12-23T15:25:00+00:00")
+    plan = cf.build_context_fit_plan(None, core, {"id": "wake", "type": "consciousness", "chat_id": 1, "model": "m"}, preferred_mode="max",
+                                     tool_schemas=[], reasoning_effort="none",
+                                     route_resolver=lambda *_a, **_kw: ({"model": "m", "provider": "p"}, evidence))
+    assert core.memory_view.spec.work_room_levels == 1 and plan.start[0] == plan.initial_mode
+    assert (plan.initial_mode != "nano", holds_low_start(plan, plan.window_record, 872_000, ratio=1.21, output_reserve=65_536,
+                                                         tool_schemas=[])) == (yields, yields)
+    if not yields:
+        assert plan.start == ("nano", "memory") and not low_unasked(plan, {}, plan.messages_for("nano"))
+
+
+# The same promises in the real loop, tool boundary and materializer (``tests.test_max_return.work``).
+
+READ = 220_000  # characters of one reading: with its line numbers about 65,000 tokens
+WORDS = "Use last week's numbers for the west region"
+
+
+@pytest.fixture
+def long_work(work, monkeypatch):
+    """``begin(window)`` starts the task on a primary of ``window`` tokens that hold the reply too, nothing read yet, in the
+    mode its start chose or in ``mode``, as a work restored in it; ``readings(n)`` are ``n`` turns that each read one more
+    file, a range each (a read I chose) unless ``chosen=False``; ``live(turn, *replies)`` runs the loop on a provider that
+    answers with ``replies`` in order, asking ``turn(size, kwargs)`` first about every request: it may refuse one, which
+    spends no reply. The work has lived when every reply was given."""
+    from ouroboros import config, context, context_fit
+    from ouroboros.context_measurement import estimate_context_prompt_tokens
+
+    monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "40")
+    routed = context._context_fit_route
+
+    def begin(window, preferred="max", fallbacks=(), words=0, provider="openrouter", mode=None):
+        monkeypatch.setenv("OUROBOROS_CONTEXT_MODE", preferred)
+        monkeypatch.setitem(loop_world.WINDOWS, "primary", window)
+        monkeypatch.setattr(config, "fallback_candidate_targets",
+                            lambda **_kw: [SimpleNamespace(model_id=name) for name in fallbacks])
+        monkeypatch.setattr(context, "_context_fit_route", lambda task, **kw: (
+            {**(answer := routed(task, **kw))[0], "provider": provider}, answer[1]))
+        plan = context_fit.build_context_fit_plan(
+            None, work.plan_on("primary", preferred).core, {"id": loop_world.TASK, "chat_id": 1}, preferred_mode=preferred,
+            tool_schemas=[], reasoning_effort="medium", route_resolver=lambda *_a, **_kw: context._context_fit_route({"model": "primary"}))
+        work.plan = work.ctx.context_fit_plan = replace(plan, initial_mode=mode or plan.initial_mode)
+        work.messages = [*work.plan.messages_for(work.plan.initial_mode),
+                         *([{"role": "user", "content": "word " * words}] if words else [])]
+        return work
+
+    def readings(count, chosen=True):
+        for n in range(count):
+            line = f"part {n}: one ordinary measured line of a long module\n"
+            (work.ctx.repo_dir / f"part{n}.txt").write_text(line * (READ // len(line)), encoding="utf-8")
+        scope = {"start_line": 1, "max_lines": 9_000} if chosen else {}
+        return [loop_world.call("read_file", {"path": f"part{n}.txt", **scope}, f"read-{n}") for n in range(count)]
+
+    def live(turn, *replies):
+        left = list(replies)
+
+        def answer(kwargs):
+            turn(estimate_context_prompt_tokens(kwargs["messages"], kwargs["tools"], provider="openrouter",
+                                                reasoning_effort="medium"), kwargs)
+            return left.pop(0)
+
+        sent = work.sends(*[answer] * 40)
+        assert not left, f"the work ended with {len(left)} replies never asked for"
+        return sent
+
+    work.begin, work.readings, work.live = begin, readings, live
+    return work
+
+
+def _refuse(status, code, message):
+    """An HTTP refusal as a Chat provider sends it, no Retry-After beside it."""
+    import httpx
+
+    raise httpx.HTTPStatusError(message, request=httpx.Request("POST", "https://fixture.invalid"),
+                                response=httpx.Response(status, json={"error": {"code": code, "message": message}}))
+
+
+def _too_long():
+    _refuse(400, "context_length_exceeded", "Your input exceeds the context window of this model.")
+
+
+@pytest.mark.parametrize("preferred", ["max", "low"])
+def test_a_work_found_in_nano_is_in_low_at_its_very_next_request_and_can_ask_for_max_there(long_work, preferred):
+    """A work an earlier body left in Nano on a wide window, as an update finds it: nobody has asked yet whether this route
+    holds a Low start of it, so the first request does, and goes out in Low. From a Low the window took of my human's Max,
+    I can ask for that Max again, and get it where it holds."""
+    work = long_work.begin(1_000_000, preferred=preferred, mode="nano")
+    sent = work.live(lambda *_a: None, loop_world._view("ask", view_address=[loop_world.MAX_RETURN]), loop_world.DONE)
+    assert [row.mode for row in sent] == ["low", "max" if preferred == "max" else "low"]
+    assert "this task runs in Nano" not in json.dumps(sent[0].rows)
+    if preferred == "low":
+        assert "my human's mode is Low" in loop_world._result(sent[1].rows, "ask")
+
+
+@pytest.mark.parametrize("reads,provider", [("chosen", "answers"), ("chosen", "refuses"), ("unasked", "refuses")])
+def test_a_long_work_lives_past_the_wall_of_its_window_in_low(long_work, reads, provider):
+    """300,000 tokens that hold the reply too, 65,000 more a round (an unasked page 37,000). Unasked bodies I have read
+    yield on this host's own estimate and nothing goes past it. A body I chose never does (owner 2A): with nothing else
+    left the request goes to the provider once as it is. An answer proves the number wrong, and every reading stays whole;
+    a refusal is the fact 2A asks for, one a wall, and only then do shown readings go to their addresses. The work never
+    stands in Nano and never ends (on 23.12.2026 such a work fell to Nano at the wall and ended three rounds later)."""
+    past, whole, count = [], [], 5 if reads == "chosen" else 8
+
+    def turn(size, kwargs):
+        text = json.dumps(kwargs["messages"][1:], ensure_ascii=False)
+        whole.append([n for n in range(count) if text.count(f"part {n}: one ordinary measured line") > 1_000])
+        if size > 245_000:  # clear of the host's own line, 234,464, and of what the two estimates differ by
+            past.append(len(whole))
+            if provider == "refuses":
+                _too_long()
+
+    work = long_work.begin(300_000)
+    sent = work.live(turn, *work.readings(count, chosen=reads == "chosen"), loop_world.DONE)
+    assert "nano" not in {row.mode for row in sent}
+    if reads == "unasked":
+        assert past == [] and work.refused and len(whole[-1]) < count
+    elif provider == "answers":
+        assert past and whole[-1] == list(range(count))
+    else:
+        assert past and all(len(whole[at - 1]) > len(whole[at]) for at in past)  # the very next request is the smaller one
+        assert [len(row) for row in whole[:past[0]]] == list(range(past[0]))  # and none had gone before the first refusal
+
+
+@pytest.mark.parametrize("second", ["narrow", "wide"])
+def test_each_trial_of_a_walk_makes_its_own_room_on_its_own_copy(long_work, monkeypatch, second):
+    """A Codex work that has to go to Claude, in small: 185,000 tokens of pages I have read, and a fallback of 300,000 that
+    counts my text 1.4 times. Its trial sends the oldest pages to their addresses on its own copy and goes out in Low, only
+    to be refused for its account. A second fallback as narrow finds none of its passes spent by the first and makes its
+    own room; a wide one gets every page whole, for nothing a failed trial cut leaves its copy. Neither stands in Nano."""
+    from ouroboros import capability_evidence as ce, context_fit
+
+    dense = lambda model: 1.4 if model in ("small", "narrow") else 1.0
+    monkeypatch.setitem(loop_world.WINDOWS, "narrow", 300_000)
+    monkeypatch.setitem(loop_world.WINDOWS, "wide", 1_000_000)
+    monkeypatch.setattr(context_fit, "_route_calibration_ratio", lambda _root, _fp, model, _size, **_kw: dense(model))
+    monkeypatch.setattr(ce, "resolve_main_token_density", lambda _root, _fp, model, *_a, **_kw: (dense(model), "fresh_model_usage"))
+    whole, count = {}, 5
+    work = long_work.begin(1_000_000, fallbacks=("small", second))
+
+    def turn(_size, kwargs):
+        text = json.dumps(kwargs["messages"][1:], ensure_ascii=False)
+        whole[kwargs["model"]] = [n for n in range(count) if text.count(f"part {n}: one ordinary measured line") > 1_000]
+        if kwargs["model"] == "small" or kwargs["model"] == "primary" and len(work.sent) > count:
+            _refuse(401, "invalid_api_key", "This account may not use the model.")
+
+    sent = work.live(turn, *work.readings(count, chosen=False), loop_world.DONE)
+    assert whole["primary"] == list(range(count)) and 0 < len(whole["small"]) < count
+    assert whole[second] == (whole["small"] if second == "narrow" else whole["primary"])
+    assert (sent[-1].model, sent[-1].mode) == (second, "low" if second == "narrow" else "max")
+    assert "nano" not in {row.mode for row in sent} | {refused.rendered_mode for refused in work.refused}
+
+
+def test_a_trial_makes_room_although_the_model_it_leaves_spent_the_passes_of_the_round(long_work, monkeypatch):
+    """The primary meets its own wall, sends its oldest pages to their addresses, and only then is refused for its account,
+    all in one round. The fallback counts my text 1.4 times and needs still more room. The passes are once a round for a
+    view, not for the round: its copy walks its own and goes out in Low with fewer pages, never in Nano."""
+    from ouroboros import capability_evidence as ce, context_fit
+
+    dense = lambda model: 1.4 if model == "small" else 1.0
+    monkeypatch.setitem(loop_world.WINDOWS, "small", 250_000)
+    monkeypatch.setattr(context_fit, "_route_calibration_ratio", lambda _root, _fp, model, _size, **_kw: dense(model))
+    monkeypatch.setattr(ce, "resolve_main_token_density", lambda _root, _fp, model, *_a, **_kw: (dense(model), "fresh_model_usage"))
+    whole, count = {}, 8
+    work = long_work.begin(300_000, fallbacks=("small",))
+
+    def turn(_size, kwargs):
+        text = json.dumps(kwargs["messages"][1:], ensure_ascii=False)
+        if kwargs["model"] == "primary" or "small" not in whole:  # the primary's last request and the fallback's first
+            whole[kwargs["model"]] = [n for n in range(count) if text.count(f"part {n}: one ordinary measured line") > 1_000]
+        if kwargs["model"] == "primary" and work.refused:  # this very round's first candidate met the wall
+            _refuse(401, "invalid_api_key", "This account may not use the model.")
+
+    sent = work.live(turn, *work.readings(count, chosen=False), loop_world.DONE)
+    assert (sent[-1].model, sent[-1].mode) == ("small", "low") and 0 < len(whole["small"]) < len(whole["primary"]) < count
+    assert "nano" not in {row.mode for row in sent} | {refused.rendered_mode for refused in work.refused}
+
+
+@pytest.mark.parametrize("wider", [False, True], ids=["the-only-fallback", "a-wider-one-behind-it"])
+def test_no_work_ends_because_its_fallback_is_too_small_for_it_in_low(long_work, wider):
+    """The primary fails with no Retry-After on a work whose 200,000 tokens of my human's words nothing may take away. Its
+    fallback of 300,000 tokens holds a Low start of this work, not this length: it is passed over while a wider one stands
+    behind it, which takes the work as it is. Where it is the only one it is asked last of all in Nano: the work is
+    answered there in the same round, goes on there without trying Low every round, and it neither ends nor waits."""
+    unsent = []
+    work = long_work.begin(1_000_000, fallbacks=("small", "other") if wider else ("small",), words=160_000)
+
+    def turn(size, kwargs):  # every model refuses what its own window cannot hold beside the least reply
+        if kwargs["model"] == "primary" and len(work.sent) > 1:
+            _refuse(401, "invalid_api_key", "This account may not use the model.")
+        unsent.append([refused.rendered_mode for refused in work.refused])
+        if size > loop_world.WINDOWS[kwargs["model"]] - 8_192:
+            _too_long()
+
+    look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(3)]
+    sent = work.live(turn, *look, loop_world.DONE)
+    after = [(row.model, row.mode) for row in sent if row.model != "primary"]
+    assert after == [("other", "max") if wider else ("small", "nano")] * 3
+    assert unsent[0] == [] and set(unsent[-3]) == {"low"} and unsent[-3:] == [unsent[-1]] * 3  # Low was tried in that walk alone
+
+
+def test_a_route_that_said_no_is_asked_again_once_its_answers_prove_the_text_lighter(long_work, monkeypatch):
+    """A fallback of 145,000 tokens is new here, and a cold estimate counts my text at twice its tokens: by that it holds no
+    Low start of this work, which goes on there in Nano. Its first answer reports the true count, once: now it has more
+    room for a Low start than when it said no, so the next request asks again and goes out in Low, with nobody asking."""
+    from ouroboros import capability_evidence as ce, context_fit
+    from ouroboros.context_measurement import estimate_context_prompt_tokens
+
+    dense = lambda model: 2.0 if model == "small" else 1.0
+    monkeypatch.setitem(loop_world.WINDOWS, "small", 145_000)
+    monkeypatch.setattr(context_fit, "_route_calibration_ratio", lambda _root, _fp, model, _size, **_kw: dense(model))
+    monkeypatch.setattr(ce, "resolve_main_token_density", lambda _root, _fp, model, *_a, **_kw: (dense(model), "cold_estimate"))
+    work = long_work.begin(1_000_000, fallbacks=("small",), words=20_000)
+    work.tokens = lambda kwargs: estimate_context_prompt_tokens(kwargs["messages"], kwargs["tools"], provider="openrouter")
+
+    def turn(_size, kwargs):
+        if kwargs["model"] == "primary" and len(work.sent) > 1:
+            _refuse(401, "invalid_api_key", "This account may not use the model.")
+
+    look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(3)]
+    sent = work.live(turn, *look, loop_world.DONE)
+    assert [(row.model, row.mode) for row in sent if row.model != "primary"] == [("small", "nano"), ("small", "low"), ("small", "low")]
+
+
+def test_no_work_ends_at_its_own_wall_where_nothing_can_yield_nor_renew(long_work):
+    """My human sends 230,000 tokens into a running work on a primary of 300,000, no other model configured: too long for Low
+    beside the reply, not for Nano. No pass takes my human's words, a renewal never moves the newest of them and there is no
+    chosen read to ask about, so the round would end the work. Its length takes it to Nano there instead, in that very
+    round, their message whole in it; the next request stays in it, asked about Low no more."""
+    work = long_work.begin(300_000)
+
+    def turn(size, _kwargs):
+        if len(work.sent) == 1:
+            work.incoming.put({"text": "word " * 184_000, "msg_id": "long"})
+        if size > 300_000 - 8_192:
+            _too_long()
+
+    look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(2)]
+    sent = work.live(turn, *look, loop_world.DONE)
+    assert [row.mode for row in sent] == ["max", "nano", "nano"] and "word " * 184_000 in sent[1].text
+    assert set(refused.rendered_mode for refused in work.refused) == {"max", "low"}
+
+
+@pytest.mark.parametrize("preferred", ["nano", "max", "low"])
+def test_a_small_window_runs_a_work_in_nano_as_before_and_is_not_asked_again_and_again(long_work, monkeypatch, preferred):
+    """80,000 tokens, a window no Low start of this work goes into, whatever my human chose: every request is a Nano one, as
+    before this rule, and its view is never drawn again on the route it acts on: the fit that took it there wrote down the
+    room it said no at, and nothing gave it more since."""
+    from ouroboros import loop
+
+    drawn, rebind = [], loop._rebind_context_fit_plan
+    monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda *args, **kwargs: drawn.append(1) or rebind(*args, **kwargs))
+    work = long_work.begin(80_000, preferred=preferred)
+    sent = work.live(lambda *_a: None, *[loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(3)], loop_world.DONE)
+    assert [row.mode for row in sent] == ["nano"] * 4 and drawn == [] and len({json.dumps(row.system) for row in sent}) == 1
+
+
+@pytest.mark.parametrize("preferred", ["nano", "max"])
+def test_a_read_too_long_for_a_small_window_goes_to_its_address_once_refused_instead_of_ending_the_work(long_work, preferred):
+    """80,000 tokens, Nano chosen or the window's, and one read of 65,000 I chose: it fits the window alone, not beside my
+    view. The round's passes take what they can and the ask is refused. That refused request carried every change of the
+    round, so nothing else can be the reason: the body I just chose goes to its exact address, last of all, and the work
+    goes on to read it in parts (before, the round's own earlier changes kept the body and the work ended)."""
+    work = long_work.begin(80_000, preferred=preferred)
+    look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(2)]
+    sent = work.live(lambda size, _kwargs: size <= 80_000 - 8_192 or _too_long(), look[0], *work.readings(1), look[1], loop_world.DONE)
+    assert {row.mode for row in sent} == {"nano"}
+    whole = [row.text.count("part 0: one ordinary measured line") > 1_000 for row in sent]
+    assert whole == [False, False, True, False, False]  # asked once with the body whole, then on without it
+
+
+def test_a_server_that_may_cut_in_silence_is_not_asked_and_its_work_is_back_in_low_once_shorter(long_work):
+    """A private server nobody saw refuse a size can drop the head of a history without a word and answer a request it
+    never read whole, so nothing goes past this host's estimate there. At the wall, with only reads I chose left, the work
+    stands in Nano for its length instead of ending; the very request that carries my fold of them is a Low one again."""
+    sizes = []
+    work = long_work.begin(300_000, provider="openai-compatible")
+    sent = work.live(lambda size, _kwargs: sizes.append(size), *work.readings(4), loop_world._fold(), loop_world.DONE)
+    assert [row.mode for row in sent] == ["max", "max", "max", "low", "nano", "low"]
+    assert max(sizes) < 300_000 - 8_192 and loop_world.NOTE in sent[-1].text
+
+
+@pytest.mark.parametrize("during", ["return", "renewal"])
+def test_a_word_of_my_human_that_comes_while_the_view_changes_is_in_the_next_request_and_in_its_helpers(
+        long_work, monkeypatch, during):
+    """My human writes in the middle of the work's return to Low, or of a renewal that moves my older prose aside. Neither
+    touches the words: the very next request carries them once, as my human's, and the drain that brought them has handed
+    them to the running helper, which reads them at its own next step as my human's words that reached this work."""
+    from ouroboros import context_renewal, dialogue_store, loop_model_call
+    from ouroboros.contracts.task_contract import build_task_contract
+    from ouroboros.owner_mailbox import write_owner_message
+    from ouroboros.tools import control
+    from tests import _helper_owner_words_shared as tree
+
+    monkeypatch.setattr(control, "load_settings", lambda: tree._settings(tree._api_row()))
+    monkeypatch.setenv("OUROBOROS_MAX_SUBAGENT_DEPTH", "4")
+    work = long_work.begin(1_000_000 if during == "return" else 300_000, mode="nano" if during == "return" else None)
+    root, ctx, at = work.ctx.drive_root, work.ctx, []
+    ctx.event_queue, ctx.task_metadata = work.events, {"root_task_id": loop_world.TASK}
+    ctx.task_contract = build_task_contract({"id": loop_world.TASK, "type": "task", "text": "Compare the regions"})
+    helper = tree._child(root, tree._schedule(ctx)[2])
+
+    def write(original):
+        def writing(*args, **kwargs):
+            if not at:
+                at.append(len(work.sent))
+                dialogue_store.append(root, "chat", {"chat_id": 1, "direction": "in", "ts": "2026-12-23T18:00:00+00:00", "text": WORDS,
+                                                     "client_message_id": "late"})
+                write_owner_message(root, WORDS, loop_world.TASK, msg_id="mail-late", client_message_id="late")
+            return original(*args, **kwargs)
+        return writing
+
+    module, name = (loop_model_call, "leave_nano") if during == "return" else (context_renewal, "renew_after_refusal")
+    monkeypatch.setattr(module, name, write(getattr(module, name)))
+    prose = {**loop_world.call("list_files", {"path": "."}, "list"), "content": "I weigh one more case of my own. " * 8_000}
+    replies = [prose] if during == "return" else [{**prose, "tool_calls": [{**prose["tool_calls"][0], "id": f"list-{n}"}]} for n in range(4)]
+    sent = work.live(lambda *_a: None, *replies, loop_world.DONE)
+    assert "nano" not in {row.mode for row in sent} and len(at) == 1
+    said = [[row for row in request.rows if row["role"] == "user" and WORDS in str(row["content"])] for request in sent]
+    first = at[0] + (1 if during == "return" else 0)  # the return's own request was drained before the words came
+    assert [len(rows) for rows in said[first - 1:first + 1]] == [0, 1] if first else len(said[0]) == 1
+    assert WORDS in json.dumps(ctx._owner_directives, ensure_ascii=False)
+    messages, _controls = tree._drain(helper)
+    [carried] = [str(row["content"]) for row in messages if WORDS in str(row["content"])]
+    assert "[Owner words quoted verbatim;" in carried and "(reached this work)" in carried

@@ -3,7 +3,9 @@
 A narrower configured route rewrites the memory of every book in the plan; without the hold a return keeps that
 narrowing for the rest of the task. The primary's own view is held at the first rebind that leaves it and resumed
 when a rebind returns to it; its own lowering (start fit, real overflow) and my selected forms stay, and a switch
-on the same route, or to a primary changed meanwhile, never raises the mode.
+on the same route, or to a primary changed meanwhile, never brings that view or its Max back. A Nano the narrow route's
+window made ends on every route that holds a Low start of the work (``window_learning.back_to_low``): that is no return
+of the held view, it is a Low drawn there.
 """
 
 from __future__ import annotations
@@ -100,21 +102,26 @@ def test_a_primary_changed_meanwhile_is_a_new_route(tmp_path, monkeypatch, route
     messages = plan.messages_for(plan.initial_mode)
     away, away_mode = _leave(plan, registry, messages, "reserve", "max")
     registry._ctx.primary_route = {"model": "successor", "use_local": False, "role": "main"}  # Settings changed it
+    shown = plan.messages_for("max")[0]
     _new, new_mode = _switch(away, registry, messages, "successor", away_mode)
-    assert new_mode == away_mode != "max"  # the old primary's view was never this route's own
+    assert (away_mode, new_mode) == ("nano", "low") and messages[0] != shown  # the old primary's view was never this route's own
     assert registry._ctx._primary_view is None
 
 
-def test_a_switch_on_the_same_route_never_raises_the_mode(tmp_path, monkeypatch, routes):
+def test_a_switch_on_the_same_route_never_raises_low_to_max(tmp_path, monkeypatch, routes):
     _core, build = _built(tmp_path, monkeypatch, ratio=1, page_chars=400_000)
     plan = build(WINDOWS["primary"])
     registry = _registry(tmp_path)
     narrowed = plan.reproject_for_route(window_tokens=WINDOWS["reserve"], known_window=True, ratio=1,
                                         output_reserve=65_536, tool_schemas=None, start_mode="max")
     messages = narrowed.messages_for(narrowed.initial_mode)
-    # An account rotation or a wait's reprepare rebinds the acting primary itself: D2 keeps the shown mode.
-    _same, mode = _switch(narrowed, registry, messages, "primary", narrowed.initial_mode)
-    assert mode == narrowed.initial_mode != "max"
+    # An account rotation or a wait's reprepare rebinds the acting primary itself: a window's Nano goes on in Low there, and
+    # D2 keeps that Low, byte for byte, however often it is rebound: my human's Max comes back only as I ask it back.
+    same, mode = _switch(narrowed, registry, messages, "primary", narrowed.initial_mode)
+    assert (narrowed.initial_mode, mode) == ("nano", "low")
+    low = messages[0]
+    _again, mode = _switch(same, registry, messages, "primary", mode)
+    assert mode == "low" and messages[0] == low
     assert getattr(registry._ctx, "_primary_view", None) is None
 
 
@@ -340,13 +347,13 @@ def test_a_fallback_slot_a_card_moved_off_the_primary_model_is_not_the_primary(t
     monkeypatch.setattr(model_wait, "current_model_wait", lambda: waiter)
     _windows_by(monkeypatch, "model", {primary: 1_000_000, card: 1_000_000, reserve: 65_537})
     plan, registry, messages = _primary_on(primary, tmp_path, monkeypatch)
+    shown = messages[0]
     away, mode = _leave(plan, registry, messages, reserve, "max")
-    acting_view = messages[0]
     # A slot configured with the primary's model, sent to another model by an earlier card: the walk still names it P.
     waiter.overrides["fallback:0"] = {"model": card, "use_local": False}
     _slot, slot_mode = loop._rebind_context_fit_plan(away, registry, messages, model=primary, use_local=False,
                                                      model_role="fallback:0", start_mode=mode, tool_schemas=[])
-    assert mode != "max" and slot_mode == mode and messages[0] == acting_view
+    assert (mode, slot_mode) == ("nano", "low") and messages[0] != shown  # drawn for that slot, never the primary's own view
 
 
 def test_a_card_moving_main_to_another_model_drops_the_hold(tmp_path, monkeypatch):
@@ -359,7 +366,7 @@ def test_a_card_moving_main_to_another_model_drops_the_hold(tmp_path, monkeypatc
     waiter.overrides["main"] = {"model": card, "use_local": False}  # the owner moved Main to another model
     _row, row_mode = loop._rebind_context_fit_plan(away, registry, messages, model=primary, use_local=False,
                                                    model_role="main", start_mode=mode, tool_schemas=[])
-    assert mode != "max" and row_mode == mode and registry._ctx._primary_view is None
+    assert (mode, row_mode) == ("nano", "low") and registry._ctx._primary_view is None
 
 
 def test_forms_i_select_away_hold_on_the_primary_view():

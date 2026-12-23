@@ -13,10 +13,16 @@ built-in local model refuses before sending with its own counts; neither comes h
 or a number without units (Alibaba's "Range of input length should be [1, N]"), teaches no window here: the
 existing passes size those.
 Route schema trials also price a destination's permitted tool list and ceiling notice before selecting its view.
+
+It also owns what a window means for the form a running work stands in: whether a route holds a Low start of it
+(``holds_low_start``: only a route that does not may run it in Nano, unless my human chose Nano), when such a work is back in
+Low (``leave_nano``, ``low_unasked``), what is left of a round a size estimate stopped (``past_estimate``, ``stand_in_nano``),
+and the card's checkpoint of a window's mode.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 from functools import cache
 from typing import Any
 
@@ -155,6 +161,147 @@ def route_schema_trials(tools, messages, resident, mode, model, use_local, *, re
                                  refreshed_full=rebuild and not nano)
 
     return lambda target: selected(target == "nano")
+
+
+def _work_room(plan, record, total, running=False) -> int:
+    """The room for its work beside a Low start in this window: what a start of ``plan`` is promised (its focus's eighths), or,
+    for a view already ``running``, the one eighth its passes give back at a wall."""
+    from ouroboros.context_budget import RECLAIM_LOW_WATER_DIVISOR
+
+    snapshot = plan.core.memory_view
+    return math.ceil(min(record and record.boundary or total, total) / RECLAIM_LOW_WATER_DIVISOR) * (
+        1 if running or snapshot is None else snapshot.spec.work_room_levels)
+
+
+def holds_low_start(plan, record, window_tokens, *, ratio, output_reserve, reasoning_effort="", rows=None, running=False,
+                    **tools) -> bool:
+    """Whether this route's window holds a Low START of this work: its core, its assignment, Low's tools and my memory at the
+    shortest forms it lawfully has, beside the whole reply reserve and room for the work (its required handbook too). The fit
+    itself answers, on the start's own rows and never on the transcript, so the answer is the same however long the work
+    grew. ``running``: a Low or Max view that met its wall keeps out of Nano wherever its passes can go on giving the work one
+    eighth back; a small window that cannot takes it to Nano, where that work has room. A return to Low asks a start's own
+    room instead, never less, so no work comes back only to leave again. ``rows``: the same question of this transcript, for a
+    work only its length took to Nano. ``record``: the window's stated limits, else ``window_tokens`` is the frame."""
+    total = record.total_equivalent if record is not None else window_tokens
+    start = replace(plan, low_projection=replace(plan.low_projection, continuation_messages_json=None))
+    return start.reproject_for_route(
+        window_tokens=total - _work_room(plan, record, total, running) - math.ceil(plan.core.required_book_tokens() * ratio),
+        known_window=True, ratio=ratio, output_reserve=output_reserve, start_mode="low", reasoning_effort=reasoning_effort,
+        current_messages=rows, **tools).initial_mode == "low"
+
+
+def _low_room(plan, record, ratio, rows=None) -> int:
+    """Estimator tokens this window leaves a Low start beside the reply and its work, less ``rows``, a transcript beside it."""
+    from ouroboros.context_measurement import estimate_context_prompt_tokens
+
+    total = record.total_equivalent
+    room = total - plan.output_reserve_tokens - _work_room(plan, record, total)
+    return math.floor(room / max(ratio, 0.01)) - (estimate_context_prompt_tokens(list(rows[1:]), []) if rows else 0)
+
+
+def in_nano(plan, record, ratio, rows=None):
+    """``plan`` standing in a Nano nobody chose, with why and the room its route had for Low then: no Low start of this work
+    goes in, or (``rows``) one does and only this transcript is too long for it."""
+    return replace(plan, low_start=rows is not None, low_room=_low_room(plan, record, ratio, rows))
+
+
+def asked_low(plan, asked, mode, record, ratio) -> dict:
+    """What a fit leaves on its plan of the question it put to this route (``asked``, at most once): the answer and, where a no
+    took the running view to Nano, the room Low had then."""
+    if asked is None or not asked.cache_info().currsize:
+        return {}
+    room = {"low_room": _low_room(plan, record, ratio)} if mode == "nano" and not asked() and record is not None else {}
+    return {"low_start": asked(), **room}
+
+
+def started_in_nano(record, reserve, ratio) -> dict:
+    """A start the window took to Nano: Low did not go in there even without its room for work (``context_fit``)."""
+    return {"low_start": False, "low_room": math.floor((record.total_equivalent - reserve) / max(ratio, 0.01))}
+
+
+def only_long(shown, plan) -> bool:
+    """``shown``, the plan of the view a work goes on from, stands in Nano for its length alone, on this very route."""
+    return bool(shown.low_room is not None and shown.low_start and (shown.model, shown.provider) == (plan.model, plan.provider))
+
+
+def low_unasked(plan, usage, rows) -> bool:
+    """Whether a Nano is to be asked about again: my human did not choose it, and nobody asked this route yet whether it holds
+    a Low start of this work (a restart, an update), or it has more room for one than when it said no: its answers proved
+    my text lighter or its window wider than the estimate was, or the transcript that alone was in the way is shorter."""
+    from ouroboros.context_anchor import main_input_anchor
+    from ouroboros.context_window import resolve_window
+
+    if getattr(plan, "core", None) is None or plan.preferred_mode == "nano":
+        return False
+    if plan.low_room is None:
+        return True
+    anchor, _accepted = main_input_anchor(usage, plan)
+    record = resolve_window(plan, plan.output_reserve_tokens, bound=plan.window_witness_bound)
+    ratio = (1.0 if plan.window_basis == "estimator" else anchor.density if anchor is not None
+             else plan.projection("nano").calibration_ratio)
+    return record.usable is None or _low_room(plan, record, ratio, rows if plan.low_start else None) > plan.low_room
+
+
+def drawn_again(ctx, **kwargs) -> None:
+    """The acting route's view fitted anew inside this very call, its mode and tool list with it."""
+    from ouroboros import loop
+
+    ctx.context_fit_plan, ctx.active_context_mode = loop._rebind_context_fit_plan(
+        ctx.context_fit_plan, ctx.tools, ctx.messages, model=ctx.active_model, use_local=ctx.active_use_local,
+        start_mode=ctx.active_context_mode, tool_schemas=ctx.tool_schemas,
+        model_role=ctx.model_role or getattr(ctx.context_fit_plan, "model_role", "") or "main", **kwargs)
+
+
+def leave_nano(ctx) -> None:
+    """The way out of a Nano my human did not choose, asked on the very request about to go, after this round's fold, on the
+    route the work already acts on (another route's rebind asks it by itself)."""
+    if ctx.active_context_mode == "nano" and low_unasked(ctx.context_fit_plan, ctx.accumulated_usage, ctx.messages):
+        drawn_again(ctx, publish=ctx.fallback_source is None)
+
+
+ASKED = ("past_estimate",)
+
+
+def past_estimate(ctx, failed, fit, *rounds) -> tuple:
+    """The last step of a round only this host's size estimate stopped, its passes spent, while reads I chose still stand,
+    which an estimate never cuts (BIBLE P1; owner 2A): the request as it is, sent once. An answer says the number was wrong; a
+    refusal is the fact 2A asks for, of a request that already carried all this round changed, so ``rounds`` (its passes walked,
+    its changes) forget it. A single server nobody saw refuse a size is not asked (``openai-compatible`` without a native
+    load): one that cuts its history in silence would answer a request it never read whole. An exact local count is that
+    server's own refusal: it never comes here, and the ask does not pass it (``loop_model_call._presend_context_fit``)."""
+    from ouroboros.context_compaction import context_units
+    from ouroboros.context_source_view import chosen_read_units
+
+    plan, measurement = ctx.context_fit_plan, fit.measurement
+    record = getattr(plan, "window_record", None)
+    if (ctx.past_estimate is not None or getattr(failed, "predicted_free_tokens", None) is None
+            or getattr(plan, "provider", "") == "openai-compatible" and getattr(record, "load", None) is None
+            and getattr(getattr(record, "limiting", None), "source", "") != "refusal"
+            or not chosen_read_units(ctx.messages, context_units(ctx.messages, scope="tool"), density=measurement.measurement_density,
+                                     usable_input=measurement.capacity_total_tokens - measurement.response_reserve_tokens)):
+        return ()
+    for kept in rounds:
+        kept.difference_update({key for key in kept if measurement.round_id in (key, key[0])})
+    ctx.past_estimate = True
+    return ASKED
+
+
+def stand_in_nano(ctx) -> bool:
+    """The end of the road of a round its own size refusal would end: nothing yields any more, no configured route answered
+    and no renewal helps. The acting route holds a Low start of this work, so its wall kept it in Low; for its length it goes
+    on there in Nano, as it did before that rule: no work ends because Nano was passed over (owner, 23.12.2026). True for the
+    loop's redial of this very round, each of its passes open again; a shorter transcript takes the work back (``leave_nano``)."""
+    from ouroboros import loop
+    from ouroboros.loop_model_call import CONTEXT_REFUSAL_ROUND_KEY, _context_fit_round_id
+
+    usage, plan, slot = ctx.accumulated_usage, ctx.context_fit_plan, ctx.tools._ctx
+    if (usage.get(CONTEXT_REFUSAL_ROUND_KEY) != ctx.round_idx or usage.get("_pending_transport_outcome")  # as a renewal reads it
+            or plan is None or plan is not slot.context_fit_plan or "nano" in (ctx.active_context_mode, plan.preferred_mode)):
+        return False
+    drawn_again(ctx, long_to_nano=True)
+    done = loop._context_overflow_retries(slot)
+    done.difference_update({key for key in done if key[0] == _context_fit_round_id(ctx)})
+    return ctx.active_context_mode == "nano"
 
 
 def emit_physical_mode(event_queue: Any, task_id: str, drive_logs: Any, plan: Any, mode: str) -> None:

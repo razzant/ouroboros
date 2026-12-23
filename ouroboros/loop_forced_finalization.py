@@ -531,7 +531,8 @@ def _bind_forced_route(ctx: _RoundLimitContext) -> bool:
             tool_schemas=list(getattr(ctx, "tool_schemas", None) or []), model_role=role, credential_profile_id=account,
             model_route=_conversation_account(tools_ctx, ctx.messages, role, account), route_is_preference=True,
             **({"load_window_binding": binding} if (binding := getattr(tools_ctx, "_restored_native_load_window", None)) else {}),
-            start_mode=getattr(tools_ctx, "active_context_mode", None), reasoning_effort=ctx.active_effort)
+            start_mode=getattr(tools_ctx, "active_context_mode", None), reasoning_effort=ctx.active_effort,
+            long_to_nano=True)  # a wrap-up has no pass to make room: its view goes as short as its window asks, as it always did
     except Exception:
         log.debug("Forced rail kept the restored plan of another route", exc_info=True)
         return restored
