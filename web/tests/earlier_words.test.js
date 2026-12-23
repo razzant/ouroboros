@@ -6,12 +6,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createEarlierWords } from '../modules/earlier_words.js';
+import { applyPayload } from '../modules/i18n.js';
 import { installDomDouble } from './dom_double.js';
 
 const NOTICE = 'main_notice', ENDING = 'project_completion_summary';
 const words = (task, at, fields) => ({ task, at, type: NOTICE, ...fields });
 const ending = (task, at) => ({ task, at, type: ENDING });
 const his = (at, fields) => ({ at, his: true, ...fields });
+
+/** The interface's language, without the page walk a browser gives it (the double has no document to walk). */
+function speak(payload) {
+    const { document } = globalThis;
+    globalThis.document = undefined;
+    try { applyPayload(payload); } finally { globalThis.document = document; }
+}
 
 function desk(t, { kin = {}, answering, retained } = {}) {
     const { doc, el, restore } = installDomDouble();
@@ -130,6 +138,24 @@ test('a message he may have seen folds at rest, out of sight', (t) => {
     assert.deepEqual(room.lines(), [1, 2, 5]);
 });
 
+test('a newest word heard again stays whole, and a message he opened stays open when he writes again', (t) => {
+    const room = desk(t);
+    room.page(words('a', 1), his(2));
+    room.paint();
+    room.earlier.landed(room.rows.get(1));  // the saved row of a live one
+    room.rest();
+    assert.deepEqual(room.lines(), []);
+    room.page(words('b', 3), words('b', 4));
+    room.paint();
+    room.land(his(5));
+    room.rest();
+    assert.deepEqual(room.lines(), [3]);
+    room.line(3).click();
+    room.land(his(6));
+    room.rest();
+    assert.deepEqual(room.lines(), [], 'his press outranks the rule');
+});
+
 test('rows folded together ask for the room they take together', (t) => {
     const room = desk(t);
     room.page(words('a', 1), words('a', 2), words('a', 3));
@@ -229,8 +255,12 @@ test('the line says when, which Project or place, and the first words; the butto
     line.click();
     assert.deepEqual([room.lines(), line.getAttribute('aria-expanded')], [[1, 2, 3], 'false']);
     row.querySelector('.msg-time').textContent = 'gestern, 10:01';
-    room.earlier.retranslate();
-    assert.equal(parts(1)[0], 'gestern, 10:01');
+    speak({ language: 'ru', english: false, revision: 1, entries: {
+        'code:chat.sender.ouroboros': { text: 'Уроборос', source: 'Ouroboros', provenance: 'generated' } } });
+    try {
+        room.earlier.retranslate();
+        assert.deepEqual([parts(1)[0], parts(3)[1]], ['gestern, 10:01', 'Уроборос'], 'signed as its message is');
+    } finally { speak({ language: 'en', english: true, revision: 2, entries: {} }); }
 });
 
 test('one stands open; a landing opens the message it comes to, and only a line', (t) => {

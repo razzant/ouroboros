@@ -154,11 +154,12 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
     // the room decides how the address reads (Main is chat 1) and lends a fanned column its reading owner and placement.
     // What of the feed a reader sees below: the composer is drawn over the feed's foot.
     const band = () => readBand(feed, null, composerArea);
+    // What he sees: from under the bar to above the composer.
+    const view = () => ({ top: feed.getBoundingClientRect().top + headerClearance(), bottom: band().bottom });
     // In Main a work's earlier message stands as one line (earlier_words.js); the press outside and the Escape that fold
     // a group of notes fold it too, and every landing opens it as it opens a tucked note.
     const earlier = chatId === 1 ? createEarlierWords({ feed, reading, kin, retained,
-        answering: (row) => Boolean(staged?.address) && staged.address === row.dataset.rowAddress,
-        view: () => ({ top: feed.getBoundingClientRect().top + headerClearance(), bottom: band().bottom }) }) : null;
+        answering: (row) => Boolean(staged?.address) && staged.address === row.dataset.rowAddress, view }) : null;
     const decks = createRelayDecks({ feed, chatId, present, onDomWrite, reading, clearance: headerClearance, band, place,
         beside: () => earlier?.standing() });
     const surface = (target) => { earlier?.surface(target); return decks.surface(target); };
@@ -269,7 +270,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
                 box.scrollTop += shift(top, top + box.clientHeight * scale, word.top, word.bottom, scale);
             }
         }
-        const word = first(), top = feed.getBoundingClientRect().top + headerClearance(), { bottom } = band();
+        const word = first(), { top, bottom } = view();
         feed.scrollTop += shift(top, bottom, word.top, word.bottom);
     }
 

@@ -579,7 +579,6 @@ export function createTaskEpisodes({ records, isMain = true, reanchor = () => fa
             // The predecessor isn't mounted: keep its physical edge, not a shortcut from a mounted ancestor.
             predecessors.set(successor, predecessor);
             successors.set(predecessor, successor);
-            joined(successor);
             if (!anchor) return false;  // Back holds the IDs, not cards or detail reads.
             return Boolean(((!isMain || !records.get(successor)?.root?.isConnected) && follow?.(successor, anchor)) || sync(anchor));
         },

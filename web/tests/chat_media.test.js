@@ -462,6 +462,25 @@ test('rejected clipboard writeText falls back to textarea copy', async () => {
     }
 });
 
+test('Copy from the menu of a message that stands as a line says aloud what its hidden button cannot show', async () => {
+    const fx = fixture();
+    const stack = new NodeStub('div', fx.tracker);
+    try {
+        Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard: { writeText: async () => {} } } });
+        globalThis.document.getElementById = (id) => (id === 'toast-stack' ? stack : null);
+        const bubble = new NodeStub('div', fx.tracker), button = fx.controller.attachCopyControl(bubble, 'raw message');
+        await button.click();
+        assert.equal(stack.children.length, 0, 'a drawn button shows its own tick');
+        bubble.classList.add('is-folded');
+        await button.click();
+        assert.equal(stack.children.length, 1);
+        assert.ok(stack.children[0].classList.contains('toast-ok'), stack.children[0].className);
+    } finally {
+        fx.controller.destroy();
+        fx.restore();
+    }
+});
+
 test('a write the API settled copies once and never opens the selection fallback', async () => {
     const fx = fixture();
     try {

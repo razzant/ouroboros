@@ -16,14 +16,14 @@ const word = (task_id, minute, fields = {}) => row(minute, { role: 'assistant', 
     project_id: 'page', project_name: 'Film page', text: `Word ${minute} of ${task_id}`, ...fields });
 const live = ({ history_id: _id, history_position: _at, text, ...frame }) => ({ type: 'chat', content: text, ...frame });
 
-async function openRoom(t, rows, { chatId = 1, older = null } = {}) {
+async function openRoom(t, rows, { chatId = 1, older = null, unread = null } = {}) {
     const handlers = new Map(), sent = [], priorSocket = globalThis.WebSocket;
     globalThis.WebSocket = { OPEN: 1 };
     const { prior, mount } = installDom(async (url) => ({ ok: true, json: async () => {
         if (!String(url).startsWith('/api/chat/history')) return { active_direct_turns: [] };
         const page = String(url).includes('cursor=') ? { messages: older, page_cursor: 'p1', next_cursor: null } : { messages: rows, page_cursor: 'newest', next_cursor: older ? 'p1' : null };
         return { profile_scope: PREVIEW_SCOPE, has_more: Boolean(page.next_cursor),
-            window: { complete: !page.next_cursor, truncated_by: page.next_cursor ? ['quota'] : [] }, ...page };
+            window: { complete: !page.next_cursor, truncated_by: page.next_cursor ? ['quota'] : [], ...(unread ? { latest_message: unread } : {}) }, ...page };
     } }));
     const instance = createChatInstance({
         ws: roomSocket({ ws: {}, servingProfileScope: () => PREVIEW_SCOPE, isConnected: () => true,
@@ -37,6 +37,7 @@ async function openRoom(t, rows, { chatId = 1, older = null } = {}) {
     t.after(() => { instance.destroy(); restoreDom(prior); globalThis.WebSocket = priorSocket; });
     const feed = globalThis.document.byId.get('chat-messages');
     const settle = async () => { for (let n = 0; n < 6; n += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    if (unread) void instance.showLatest({ arrive: true });
     await instance.refreshHistory({ revision: 1 });
     await settle();
     const bubbles = () => feed.children.filter((node) => node.classList.contains('chat-bubble') && !node.classList.contains('typing-bubble'));
@@ -137,6 +138,12 @@ test('what grew old while he was in another room is a line as he returns', async
     room.instance.ws.resume();
     room.instance.back();
     assert.deepEqual(room.lines(), [1], 'before any rest');
+});
+
+test('the unread opening opens a line it comes to, so its number can go', async (t) => {
+    // Written while the app was closed and answered from Telegram; the work's next word he read whole in its Project.
+    const room = await openRoom(t, [word('page', 1), said(2), word('page', 3)], { unread: { history_id: 'chat:1', out_of_order: true } });
+    assert.deepEqual(room.lines(), []);
 });
 
 test('the way back opens the message he read there, and leaves a line he was at a line', async (t) => {

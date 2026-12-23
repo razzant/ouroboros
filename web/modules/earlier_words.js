@@ -8,7 +8,7 @@
 // have seen folds at the feed's rest, out of his sight.
 import { askedWords } from './message_actions.js';
 import { historyNodeIsHeld } from './chat_history_replay.js';
-import { replyLine } from './chat_reply_quote.js';
+import { authorOf, replyLine } from './chat_reply_quote.js';
 import { compareTimelineOrder } from './chat_timeline_order.js';
 import { play, sheetTiming } from './motion.js';
 
@@ -101,7 +101,7 @@ export function createEarlierWords({ feed, reading, kin = () => [], answering = 
         const line = lines.get(row) || lineOf(row), [time, dot, name, words] = line.children;
         const project = row.querySelector('.chat-live-project-name'), place = row.querySelector('[data-contact-source]');
         time.textContent = row.querySelector('.msg-time')?.textContent.trim() || '';
-        name.textContent = (project || place)?.textContent.trim() || 'Ouroboros';
+        name.textContent = (project || place)?.textContent.trim() || authorOf('assistant');
         if (!project) dot.dataset.own = '1';
         words.textContent = replyLine(askedWords(row.querySelector('.message')).replace(/\s+/g, ' '));
         line.setAttribute('aria-label', `${time.textContent}, ${name.textContent}. ${words.textContent}`);

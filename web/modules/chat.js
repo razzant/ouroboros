@@ -2410,7 +2410,7 @@ export function createChatInstance({
             return (direction === 'latest' || result.error?.body?.reason_code === 'history_view_changed') && current() ? historyPager.latest(null, RECEIPT) : result;
         },
         present: current => historyPager.whenIdle().then(() => current() && historyPager.getState().canNewer && historyPager.latest(null, RECEIPT)),
-        land: (latest, token) => reading.land(() => newestMessageOffset(latest, newestFacts), token),
+        land: (latest, token) => reading.land(() => { replies.earlier?.surface(historyNodes(latest?.history_id)[0]); return newestMessageOffset(latest, newestFacts); }, token),
     });
 
     function reconcileSavedSends(word) {
