@@ -1104,7 +1104,7 @@ export function createChatMedia({
             button.dataset.copyOutcome = ok ? 'copied' : 'failed';
             paintCopyWords(button);
             // The button of a message that stands as a line (earlier_words.js) is not drawn: its menu's Copy says it aloud.
-            if (bubble.classList.contains('is-folded')) showToast(ok ? 'Copied.' : 'Could not copy.', ok ? 'ok' : 'error');
+            if (['chat-earlier', 'is-folded'].every((name) => bubble.classList.contains(name))) showToast(ok ? 'Copied.' : 'Could not copy.', ok ? 'ok' : 'error');
             later(() => {
                 button.innerHTML = SHELL_ICONS.copy;
                 delete button.dataset.copyOutcome;

@@ -470,8 +470,10 @@ test('Copy from the menu of a message that stands as a line says aloud what its 
         globalThis.document.getElementById = (id) => (id === 'toast-stack' ? stack : null);
         const bubble = new NodeStub('div', fx.tracker), button = fx.controller.attachCopyControl(bubble, 'raw message');
         await button.click();
+        bubble.classList.add('is-folded');  // a long answer folded to its first lines (project_answer.js) keeps its button
+        await button.click();
         assert.equal(stack.children.length, 0, 'a drawn button shows its own tick');
-        bubble.classList.add('is-folded');
+        bubble.classList.add('chat-earlier');
         await button.click();
         assert.equal(stack.children.length, 1);
         assert.ok(stack.children[0].classList.contains('toast-ok'), stack.children[0].className);
