@@ -22,10 +22,11 @@ const below = (place, other) => Boolean(place) && (!other || compareTimelineOrde
 
 /**
  * One per Main feed (chat_reply.js). `reading()` is the room's reading-position owner; `kin(id)` the other attempts the
- * page knows to be the same work (Continue); `answering(row)` whether he is answering that message now; `view()` the
- * part of the feed he sees: its top under the bar, its bottom above the composer.
+ * page knows to be the same work (Continue); `answering(row)` whether he is answering that message now; `retained()` the
+ * selection kept for him while another room is in front; `view()` the part of the feed he sees: its top under the bar,
+ * its bottom above the composer.
  */
-export function createEarlierWords({ feed, reading, kin = () => [], answering = () => false, view }) {
+export function createEarlierWords({ feed, reading, kin = () => [], answering = () => false, retained = () => null, view }) {
     const works = new Map();      // each attempt's task id → its work's account: its newest word's `place`, and that word's
                                   // `row` where it is a message that may fold one day
     const waiting = new Set();    // messages a newer word follows, still under his last message
@@ -54,18 +55,21 @@ export function createEarlierWords({ feed, reading, kin = () => [], answering = 
         if (before && below(place, before.dataset)) weigh(before);
     }
 
-    // A message a newer word follows: above his last message too, it becomes a line.
+    // A message a newer word follows: above his last message too, it becomes a line. Nobody holds what no frame has
+    // shown, and asking (the selection) would lay the page out for every row that lands.
     function weigh(row) {
         if (!below(answered, row.dataset)) { waiting.add(row); return; }
         waiting.delete(row);
+        if (unpainted.has(row) && !answering(row)) {
+            reading().mutate(() => { shut(row); return true; });
+            return;
+        }
         due.add(row);
-        if (unpainted.has(row)) tidy((other) => other === row);
-        if (due.has(row)) reading().whenResting(leave);
+        reading().whenResting(leave);
     }
 
-    // Nobody holds what no frame has shown, and asking (the selection) would lay the page out for every row that lands.
     function tidy(may = () => true) {
-        const rows = [...due].filter((row) => (unpainted.has(row) || !historyNodeIsHeld(row)) && !answering(row) && may(row));
+        const rows = [...due].filter((row) => !historyNodeIsHeld(row, undefined, retained()) && !answering(row) && may(row));
         if (rows.length) reading().mutate(() => { for (const row of rows) { due.delete(row); shut(row); } return true; });
     }
 
@@ -175,6 +179,8 @@ export function createEarlierWords({ feed, reading, kin = () => [], answering = 
             while (row && row.parentElement !== feed) row = row.parentElement;
             if (lines.has(row) && row !== open) reading().mutate(() => swap(row));
         },
+        /** Opens a message where its line stands, as a press on the line does: no landing follows to place it. */
+        unfold(row) { if (lines.has(row) && row !== open) turn(row, row); },
         /** What stands open now, for the press and the Escape that fold it (chat_relay_deck.js). */
         standing: () => (open && !answering(open) ? { row: open, fold: (keep) => turn(null, keep) } : null),
         release(row) {

@@ -410,11 +410,39 @@ def test_on_his_return_to_main_what_grew_old_meanwhile_is_a_line_at_once(room_ui
     assert _lines(page) == [*LINES, LAST]
 
 
+def test_the_words_he_left_selected_keep_their_message_whole_on_his_return(room_ui):
+    """WebKit drops the selection of a room another one covers; what is kept for his return holds its message."""
+    page, transport = _open(room_ui, [NEWEST], viewport=PHONE)
+    project = {"id": "page", "name": PAGE["project_name"], "chat_id": 9001, "lifecycle": "active"}
+    transport.projects = [project]
+    transport.refresh()
+    _to(page, LAST, 210)
+    _at(page, LAST).locator(":scope > .message").evaluate("(n) => getSelection().selectAllChildren(n)")
+    said = page.evaluate("() => String(getSelection())")
+    assert "answers from the cache" in said
+    open_project(page, project)
+    transport.send(_live(_word(213, 7, "page", "The film page is live on the main address.", **PAGE)))
+    page.wait_for_timeout(300)
+    page.keyboard.press("Escape")
+    page.wait_for_function("() => !document.querySelector('#project-panel.open')")
+    _at(page, "row:chat:2137").wait_for(state="attached")
+    page.wait_for_function("(said) => String(getSelection()).trim() === said.trim()", arg=said)
+    _settled(page)
+    assert _lines(page) == LINES
+    page.evaluate("() => getSelection().removeAllRanges()")
+    _to(page, A)
+    assert _lines(page) == [*LINES, LAST], "let go and out of his sight, it is a line"
+
+
+def _late(text: str) -> list[dict]:
+    """The newest page, ending with an earlier message of ``text`` by the composer."""
+    return [*NEWEST, _said(212, "And the copy?"), _word(212, 6, "copy", text, **CLOUD), _said(213, "Go on."),
+            _word(213, 6, "copy", "The copy is whole.", **CLOUD)]
+
+
 @pytest.mark.parametrize("text", [FIRST, TALL], ids=["fits", "tall"])
 def test_a_line_by_the_composer_opens_in_place_or_rises_and_gives_the_newest_message_back(room_ui, text):
-    late = [_said(212, "And the copy?"), _word(212, 6, "copy", text, **CLOUD), _said(213, "Go on."),
-            _word(213, 6, "copy", "The copy is whole.", **CLOUD)]
-    page, transport = _open(room_ui, [[*NEWEST, *late]], viewport=DESK)
+    page, transport = _open(room_ui, [_late(text)], viewport=DESK)
     line = _line(page, "row:chat:2126")
     composer = page.locator("#chat-input-area").bounding_box()["y"]
     before = line.bounding_box()["y"]
@@ -500,5 +528,25 @@ def test_a_finger_on_a_line_replies_and_opens_the_rows_menu(chromium_ui):
         page.set_viewport_size({"width": 1024, "height": 768})  # a wide touch screen: one row, still a finger's target
         _rest(page)
         assert _line(page, A).bounding_box()["height"] >= 44
+    finally:
+        finger.close()
+
+
+def test_select_text_on_a_line_shows_the_words_it_selects(chromium_ui):
+    """He follows the newest, and the message is taller than his phone: it opens where its line stands, from its start."""
+    page = chromium_ui["new_page"](viewport=PHONE, has_touch=True)
+    page, _ = _open({**chromium_ui, "page": page}, [_late(LONG)], viewport=PHONE)
+    finger = Finger(page)
+    try:
+        box = _line(page, "row:chat:2126").bounding_box()
+        finger.send("touchStart", box["x"] + 60, box["y"] + box["height"] / 2)
+        page.wait_for_timeout(750)
+        finger.send("touchEnd")
+        page.locator('.chat-row-menu [data-row-action="select-text"]').tap()
+        _settled(page)
+        words = page.evaluate("""() => { const range = getSelection().getRangeAt(0), { top, bottom } = range.getBoundingClientRect();
+            return { said: String(range), top, bottom, composer: document.querySelector('#chat-input-area').getBoundingClientRect().top }; }""")
+        assert words["said"] and 0 < words["top"] < words["bottom"] < words["composer"], words
+        assert "row:chat:2126" not in _lines(page)
     finally:
         finger.close()

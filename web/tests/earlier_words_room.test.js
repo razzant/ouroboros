@@ -83,12 +83,14 @@ for (const [name, tie, lines] of [
     assert.deepEqual(room.lines(), lines);
 });
 
-test('a Continue only the census names is the same work by its next word', async (t) => {
+test('a Continue only the census names is the same work as soon as it does', async (t) => {
     const room = await openRoom(t, [word('first', 1), word('next', 2), said(3)]);
     assert.deepEqual(room.lines(), []);
     const census = { activity_id: 'next', kind: 'managed_task', phase: 'working', chat_id: 1, task_attempt: 1, started_at: 1 };
     room.instance.hydrateStateSnapshot({ active_chat_activities: [census], active_chat_activities_complete: true, supervisor_ready: true,
         ...projection(1, [work(census, { work_id: 'first' })]) });
+    await room.rest();
+    assert.deepEqual(room.lines(), [1]);
     await room.emit('chat', live(word('next', 4)));
     await room.rest();
     assert.deepEqual(room.lines(), [1, 2]);

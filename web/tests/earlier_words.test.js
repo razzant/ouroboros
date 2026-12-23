@@ -13,7 +13,7 @@ const words = (task, at, fields) => ({ task, at, type: NOTICE, ...fields });
 const ending = (task, at) => ({ task, at, type: ENDING });
 const his = (at, fields) => ({ at, his: true, ...fields });
 
-function desk(t, { kin = {}, answering } = {}) {
+function desk(t, { kin = {}, answering, retained } = {}) {
     const { doc, el, restore } = installDomDouble();
     const priorFrame = globalThis.requestAnimationFrame, frames = [], tasks = new Set();
     globalThis.requestAnimationFrame = (run) => frames.push(run);
@@ -23,7 +23,7 @@ function desk(t, { kin = {}, answering } = {}) {
     const seen = new Set(), asked = [];
     const reading = { stick: false, mutate: (write) => write(), whenResting: (task) => tasks.add(task), nearBottom: () => false,
         unseen: (row, room) => { asked.push(room); return !seen.has(row); } };
-    const earlier = createEarlierWords({ feed, reading: () => reading, kin: (id) => kin[id] || [], answering,
+    const earlier = createEarlierWords({ feed, reading: () => reading, kin: (id) => kin[id] || [], answering, retained,
         view: () => ({ top: 0, bottom: 400 }) });
     const rows = new Map();
     /** A row takes its place in the feed (`at`, its minute) and is heard there. */
@@ -148,9 +148,13 @@ for (const [name, hold, free] of [
         startContainer: row, endContainer: row, commonAncestorContainer: row }), containsNode: (node) => node === row, anchorNode: row, focusNode: row }; },
     (room) => { room.doc.selection = null; }],
     ['the reply he is writing to it', (room, row) => { room.answering = row; }, (room) => { room.answering = null; }],
+    ['the words he left selected for another room', (room, row) => {
+        room.doc.createRange = () => ({ collapsed: false, setStart() {}, setEnd() {}, intersectsNode: (node) => node === row });
+        room.retained = [[row, 0, row, 1]];
+    }, (room) => { room.retained = null; }],
 ]) test(`a message is held by ${name}`, (t) => {
     let room = null;
-    room = desk(t, { answering: (row) => room?.answering === row });
+    room = desk(t, { answering: (row) => room?.answering === row, retained: () => room?.retained });
     room.page(words('a', 1), his(2));
     room.paint();
     hold(room, room.rows.get(1));
@@ -169,6 +173,15 @@ test('a page nobody has seen is folded without asking the page what he holds; th
     room.doc.getSelection = () => { asked += 1; return null; };  // a browser lays the page out to answer
     room.page(words('a', 1), words('a', 2), words('b', 3), words('b', 4), his(5));
     assert.deepEqual([room.lines(), asked], [[1], 0]);
+    // Nor is it asked again, with every line an older page brings, about a message that waits for him to look away.
+    const late = desk(t);
+    late.page(words('a', 5), his(6));
+    late.paint();
+    late.seen.add(late.rows.get(5));
+    late.land(words('a', 7));
+    late.doc.getSelection = () => { asked += 1; return null; };
+    late.page(words('b', 1), words('b', 2), words('b', 3));
+    assert.deepEqual([late.lines(), asked], [[1, 2], 0]);
 });
 
 test('on his return to Main what waited is a line before he sees it', (t) => {
@@ -264,8 +277,8 @@ test('opening a message ends the following of the newest; shut at the very end o
     const room = desk(t), { reading } = room;
     room.page(words('a', 1), words('a', 2), his(3));
     reading.stick = true;
-    room.line(1).click();
-    assert.equal(reading.stick, false);
+    room.earlier.unfold(room.rows.get(1));  // Select text on a line opens it where it stands, as a press does
+    assert.deepEqual([reading.stick, room.lines()], [false, []]);
     room.line(1).click();
     assert.equal(reading.stick, false, 'there is more below');
     room.line(1).click();

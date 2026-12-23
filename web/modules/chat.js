@@ -261,7 +261,7 @@ export function createChatInstance({
     const wsUp = () => ws.isConnected?.() !== false;
     const replies = createChatReplies({ chatId, feed: messagesDiv, input, composerArea: inputArea, key: storeKey('ouro_chat_reply'),
         reading: () => reading, onDomWrite: withStableViewport, history: () => historyReveal,
-        kin: id => [workState.episodes.get(id)?.work_id, ...episodes.chainOf(id)],
+        kin: id => [workState.episodes.get(id)?.work_id, ...episodes.chainOf(id)], retained: () => self?.keptRanges,
         onAdopt: node => rowMenu.refresh(node),
         navigate: revealQuotedSource, present: () => !destroyed && isInstanceVisible(), onDraftChange: () => composer?.invalidateDraft() });
     const chatMedia = createChatMedia({
@@ -602,6 +602,7 @@ export function createChatInstance({
         if (Array.isArray(data?.works)) settleAbsentChildren(snapshotRequestedAt);
         withStableViewport(() => applyCardWorkViews(liveCardRecords, workState));
         chatDecision.syncWorks(workState);
+        for (const [id, work] of workState.episodes) if (work.work_id !== before.episodes.get(id)?.work_id) replies.earlier?.joined(id);
         changedOffers(liveCardRecords, before, workState).filter(r => !isPortal(r)).forEach((r) => {
             syncCancelRunButton(r);
             if (r.finished) ensureLiveCardVisible(r);  // a hold keeps an ended card

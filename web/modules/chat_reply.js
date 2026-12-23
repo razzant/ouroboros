@@ -87,11 +87,12 @@ function sayReplyControl(button) {
  * of the navigation the reveal belongs to, from `navigate.claim(press)`, app.js, or a door's that opened this room;
  * `navigate.current(claim)` says whether a later one superseded it). It returns a state or null for cancellation.
  * Neither the quote's stored chat label nor its task chooses the destination.
- * `kin(id)` names the other attempts the page knows to be the work `id` belongs to (earlier_words.js, in Main).
+ * `kin(id)` names the other attempts the page knows to be the work `id` belongs to, `retained()` the selection kept while
+ * another room is in front (earlier_words.js, in Main).
  */
 export function createChatReplies({ chatId, feed, input, composerArea = null, key = '', reading, history = () => null,
     navigate = null, present = () => true, onDomWrite = (write) => write(), actions = undefined, onDraftChange = () => {},
-    onAdopt = () => {}, kin }) {
+    onAdopt = () => {}, kin, retained }) {
     // The strip is the field's first line: inside the field, right before its text row (composer.js); a bare field (a
     // test fixture) takes it itself.
     const textRow = input.closest('.chat-text-row') || input;
@@ -155,7 +156,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
     const band = () => readBand(feed, null, composerArea);
     // In Main a work's earlier message stands as one line (earlier_words.js); the press outside and the Escape that fold
     // a group of notes fold it too, and every landing opens it as it opens a tucked note.
-    const earlier = chatId === 1 ? createEarlierWords({ feed, reading, kin,
+    const earlier = chatId === 1 ? createEarlierWords({ feed, reading, kin, retained,
         answering: (row) => Boolean(staged?.address) && staged.address === row.dataset.rowAddress,
         view: () => ({ top: feed.getBoundingClientRect().top + headerClearance(), bottom: band().bottom }) }) : null;
     const decks = createRelayDecks({ feed, chatId, present, onDomWrite, reading, clearance: headerClearance, band, place,
@@ -737,7 +738,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         /** The host resolves the address; the optional citation belongs to the sender. */
         frameField: (ref = staged) => (ref ? { reply_to: ref.address, ...(ref.excerpt ? { reply_excerpt: ref.excerpt } : {}) } : {}),
         canSelect: selection.canSelect,
-        selectText(row, ...at) { earlier?.surface(row); selection.select(row, ...at); },
+        selectText(row, ...at) { earlier?.unfold(row); selection.select(row, ...at); },
         refreshSelection: selection.refreshFor,
         /** The local echo of a reply, shaped like a row so it draws the same quote (it has no row address yet). */
         echoRow: () => (staged ? { reply_to: staged } : null),
