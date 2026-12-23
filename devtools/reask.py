@@ -93,18 +93,24 @@ def recorded(path: Path) -> dict:
                    "messages": body.get("send_messages") or body["messages"], "tools": body["tools"]}
         if request["use_local"]:
             request["model_role"] = "main"  # the built-in server lets only Main's own work reason
-        if account := (usage.get("claudexor") or {}).get("requested_profile"):
-            request["model_account_override"] = account
     else:
         raise LeftOut("it is not a request made through LLMClient.chat")
     if any(said.startswith("[original omitted from this record") for _, said in texts(request["messages"])):
         raise LeftOut("it carried a picture, sound or file whose original the record does not keep")
     request = {**{key: value for key, value in request.items() if key not in MOMENT}, "tools": request.get("tools") or None}
+    # A role's model or account can be changed while its call waits: the answer says which route gave it. Without an account
+    # "" says so, since None would let the send take the one the role is pinned to today.
+    gave = usage.get("model_role_route") or {
+        "model": request["model"], "use_local": request.get("use_local"),
+        "credential_profile_id": request.get("model_account_override") or (usage.get("claudexor") or {}).get("requested_profile")}
+    request.update(model=gave["model"], use_local=bool(gave.get("use_local")), model_account_override=gave.get("credential_profile_id") or "")
     # Claude signs a thought for the exact words before it: changed words would lose the thoughts of earlier turns and
     # the recorded words keep them, two differences instead of one. Every version is asked without them.
     for message in request["messages"]:
         retire_prefix_bound_reasoning(message)
-    return {"path": path, "at": str(facts.get("created_at"))[:16], "kind": facts.get("call_type"), "model": request["model"],
+    # A round on the local model still names the cloud model its task had.
+    model = f"{usage.get('resolved_model')} (local)" if request["use_local"] else request["model"]
+    return {"path": path, "at": str(facts.get("created_at"))[:16], "kind": facts.get("call_type"), "model": model,
             "request": request, "message": then.get("message") or {}, "usage": usage, "masked": (facts.get("redaction") or {}).get("count") or 0,
             "web": bool(body.get("allow_server_web_search") or (body.get("kwargs") or {}).get("allow_server_web_search"))}
 
@@ -124,17 +130,17 @@ def recorded_binding(root: Path, usage: dict) -> dict:
         return {}
 
 
-def rerouted(request: dict, model: str) -> dict:
+def rerouted(case: dict, model: str) -> dict:
     """The recorded request as another route of the same model gets it: without the account that answered and without
     the thoughts that only the recorded route can read."""
     from ouroboros.llm import LLMClient
     from ouroboros.provider_models import parse_model_route
 
-    then, now = (re.split("[/=]", parse_model_route(name).model)[-1].replace(".", "-") for name in (request["model"], model))
+    then, now = (re.split("[/=]", parse_model_route(name).model)[-1].replace(".", "-").lower() for name in (case["model"], model))
     if then != now:
-        raise LeftOut(f"{request['model']} answered it, and {model} is not another route of that model")
-    return {**request, "model": model, "use_local": False, "model_account_override": None,
-            "messages": LLMClient.sanitize_reasoning_on_model_switch(request["messages"], request["model"], model)}
+        raise LeftOut(f"{case['model']} answered it, and {model} is not another route of that model")
+    return {**case["request"], "model": model, "use_local": False, "model_account_override": "",
+            "messages": LLMClient.sanitize_reasoning_on_model_switch(case["request"]["messages"], case["model"], model)}
 
 
 def route(case: dict, named: bool = False) -> dict:
@@ -142,6 +148,7 @@ def route(case: dict, named: bool = False) -> dict:
     take then, ``LeftOut``, unless the person ``named`` this one: then ``moved`` says that they do."""
     from ouroboros.llm_ollama_guard import shown_address
     from ouroboros.llm_routing import resolve_target
+    from ouroboros.provider_models import parse_model_route
     from ouroboros.transport_custody import carries_add_on_charge
 
     request, usage = case["request"], case["usage"]
@@ -153,15 +160,17 @@ def route(case: dict, named: bool = False) -> dict:
         raise LeftOut(f"its route is not there today ({exc})") from None
     connection, address = str(target.get("connection") or "default"), str(target.get("base_url") or "")
     provider, then, moved = str(target["provider"]), recorded_binding(case["path"].parents[3], usage), ""
-    source = request["model"].partition("::")[2].partition("=")[0] if provider == "claudexor" else ""  # whose subscription
-    if usage.get("provider") != provider or (usage.get("connection") or connection) != connection or source and f"::{source}=" not in case["model"]:
-        moved = (f"it went to {usage.get('provider')}/{usage.get('connection') or 'default'}; today it would go to "
-                 f"{provider}/{connection}")
-    elif (was := str(then.get("endpoint") or "")) and address and was.rstrip("/") != address.rstrip("/"):
-        moved = f"it went to {shown_address(was)}; today that connection is {shown_address(address)}"
+    was, now = parse_model_route(case["model"]), parse_model_route(request["model"])
+    went, source = usage.get("connection") or was.connection or "default", ""
+    if provider == "claudexor":
+        source = now.model.partition("=")[0]  # whose subscription
+    if usage.get("provider") != provider or went != connection or source and source != was.model.partition("=")[0]:
+        moved = f"it went to {usage.get('provider')}/{went}; today it would go to {provider}/{connection}"
+    elif then.get("endpoint") and address and then["endpoint"].rstrip("/") != address.rstrip("/"):
+        moved = f"it went to {shown_address(then['endpoint'])}; today that connection is {shown_address(address)}"
     if moved and not named:
         raise LeftOut(moved)
-    unsure = "" if moved or then.get("endpoint") or provider != "openai-compatible" else " (nothing recorded says which server it went to)"
+    unsure = "" if moved or then.get("endpoint") or provider != "openai-compatible" else " (nothing beside this record says which server it went to)"
     if provider == "claudexor":
         account = request.get("model_account_override")
         payer = f"subscription account {account}" if account else "a subscription account its engine picks"
@@ -171,7 +180,8 @@ def route(case: dict, named: bool = False) -> dict:
         key = hashlib.sha256(str(target.get("api_key") or "").encode("utf-8")).hexdigest()
         payer += ", not the key that paid then" if then.get("credential_sha256") not in (None, key) else ""
         place = (shown_address(address) if address else "this computer") + unsure
-    return {"moved": moved, "provider": provider, "address": place,
+    server = hashlib.sha256((source or address).encode("utf-8")).hexdigest()  # the whole address may hold a password
+    return {"moved": moved, "provider": provider, "address": place, "server": server,
             "payer": "nobody, it runs here" if provider == "local" else payer}
 
 
@@ -320,9 +330,9 @@ def price(case: dict, request: dict) -> float | None:
     return max((value for value in known if value is not None), default=None)
 
 
-def plan(case: dict, printed: list[str]) -> str:
+def plan(case: dict, seen: dict) -> str:
     """What would be asked, where, for how much; what the record cannot give back; what differs, in full for the first
-    of many calls (``printed``); what was answered."""
+    of many calls (``seen``: each difference with the first call that has it); what was answered."""
     usage, most = case["usage"], case["most"]
     then = "" if usage.get("cost") is None else f" (it cost {usd(usage['cost'])} then)"
     facts = [f"its words go to {case['address']} ({case['request']['model']}), a route they did not take then"] if case["moved"] else []
@@ -335,10 +345,11 @@ def plan(case: dict, printed: list[str]) -> str:
     if turns and not any(row.get("reasoning_details") or row.get("reasoning_content") for row in turns):
         facts.append("the hidden reasoning of its earlier turns is in no version")
     changes = [row for _, request in case["versions"][1:] for row in difference(case["request"], request)]
-    if changes and printed:
-        alike = "it differs as the first call does"
-        facts, changes = [*facts, alike if changes == printed else f"it differs in {len(changes)} lines of its own; name it alone to read them"], []
-    printed[:] = printed or changes
+    first, twin = not seen, seen.setdefault(tuple(changes), case["path"].name)
+    if changes and not first:
+        facts.append(f"it differs as {twin} does" if twin != case["path"].name else
+                     f"it differs in its own way, {len(changes)} lines; name it alone to read them")
+        changes = []
     head = (f"{case['path'].name}  {case['at']}  {case['kind']}  {usage.get('prompt_tokens') or 'unknown'} tokens read by "
             f"{case['model']}" + ("" if case["moved"] else f" at {case['address']}"))
     return "\n".join([head, *("   " + fact for fact in facts), *changes, "then: " + words(shown(case["message"])), ""])
@@ -348,9 +359,9 @@ def plan(case: dict, printed: list[str]) -> str:
 
 def ask(client, request: dict, provider: str) -> tuple[dict, dict]:
     extra = {"bypass_response_cache": True} if provider not in ("local", "claudexor") else {}  # repeats are new answers
-    try:
-        message, usage = client.chat(**request, **extra, allow_server_web_search=False, wait_for_resources=False,
-                                     cache_affinity="reask")
+    try:  # the ordinary speed, whose price the plan names, not the one the role has today
+        message, usage = client.chat(**request, **extra, processing_preference="", allow_server_web_search=False,
+                                     wait_for_resources=False, cache_affinity="reask")
     except Exception as exc:  # a refusal is a fact to show; an unusable reply keeps what the model gave
         error = masked(f"{type(exc).__name__}: {exc}")
         return {**shown(getattr(exc, "reply_message", None) or {}), "error": error}, getattr(exc, "usage", None) or {}
@@ -367,8 +378,9 @@ def lacking(case: dict, times: int):
                 yield name, number + 1, request
 
 
-def fingerprint(request: dict) -> str:
-    return hashlib.sha256(json.dumps(request, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+def fingerprint(case: dict, request: dict) -> str:
+    """What was asked and where, so that a kept answer stands for nothing else."""
+    return hashlib.sha256(json.dumps([case["server"], request], sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
 
 
 def kept(file: Path | None) -> dict:
@@ -387,29 +399,31 @@ def bill(sent: list, spent: list) -> str:
     return f"Spent {usd(sum(filter(None, spent)))}{unknown}{under_way}. This is not in the installation's Costs."
 
 
-def ask_all(cases: list[dict], args: argparse.Namespace, sent: list, spent: list, speaking: threading.Lock, save) -> None:
+def ask_all(cases: list[dict], args: argparse.Namespace, sent: list, spent: list, counting: threading.Lock, save) -> None:
     """Every answer that is still missing. Different calls go side by side; the answers to one follow each other, since
-    each is read from the last one's cache."""
+    each is read from the last one's cache. An answer is counted and kept before it is printed: it is paid for, and
+    whoever reads the output may be slow or gone."""
     from ouroboros.llm import LLMClient
 
-    client = LLMClient()
+    client, speaking = LLMClient(), threading.Lock()
 
     def one(case: dict) -> None:
         for name, number, request in lacking(case, args.times):
             sent.append(name)
             answer, usage = ask(client, request, case["provider"])
             account, cost = ((usage.get("claudexor") or {}).get("route") or {}).get("credentialProfileId"), usage.get("cost")
-            with speaking:
-                spent.append(cost)
-                case["got"][name, number] = answer
-                paid = ", ".join(filter(None, [account, "" if cost is None else usd(cost)]))
-                try:  # it is paid for: kept when nobody reads the output any more, shown when the file takes no more
+            paid = ", ".join(filter(None, [account, "" if cost is None else usd(cost)]))
+            try:
+                with counting:
+                    spent.append(cost)
+                    case["got"][name, number] = answer
                     if save:
                         save.write(json.dumps({
-                            "call": str(case["path"]), "version": name, "number": number, "request": fingerprint(request), **answer,
+                            "call": str(case["path"]), "version": name, "number": number, "request": fingerprint(case, request), **answer,
                             "cost": cost, "route": request["model"], "address": case["address"], "account": account,
                             "served_by": usage.get("response_provider"), "model": usage.get("resolved_model")}, ensure_ascii=False) + "\n")
-                finally:
+            finally:
+                with speaking:
                     print(f"\n=== {case['path'].name}: {name}, {number}" + (f" ({paid})" if paid else "") + f"\n{words(answer)}")
             if answer.get("error") and not (answer["content"] or answer["calls"] or usage):
                 return  # refused before the model read it: the next would be too
@@ -462,18 +476,19 @@ def main(argv: list[str] | None = None) -> int:
     own = Path(tempfile.mkdtemp(prefix="ouroboros-reask-"))
     atexit.register(shutil.rmtree, own, ignore_errors=True)
 
-    sent, spent, speaking = [], [], threading.Lock()
+    sent, spent, counting = [], [], threading.Lock()
 
-    def stopped(*_):  # at once, not after the answers under way; every one that came is printed and saved
+    def stopped(*_):  # at once, not after the answers under way; every one that came is counted and kept
         try:
-            if sent and speaking.acquire(timeout=1):  # not taken in a second: nobody reads what is printed
-                print(f"\nStopped. {bill(sent, spent)}")
+            if sent and counting.acquire(timeout=1):
+                last = threading.Thread(target=print, args=(f"\nStopped. {bill(sent, spent)}",), kwargs={"file": sys.stderr}, daemon=True)
+                last.start(), last.join(1)  # and no longer, if nobody reads it
         finally:
             for _ in range(20):  # an ask that was just going out may still be writing there
                 if own.exists():
                     shutil.rmtree(own, ignore_errors=True)
             os._exit(1)
-    for sign in (signal.SIGINT, signal.SIGTERM):
+    for sign in {signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", signal.SIGTERM)}:  # a closed terminal hangs up
         signal.signal(sign, stopped)
     engine = args.up_to is not None and any(str(args.through or kinds[path].get("model")).startswith("claudexor") for path in paths)
     try:
@@ -495,27 +510,27 @@ def main(argv: list[str] | None = None) -> int:
             (" + ".join(map(str, files)), [standing_in(path.resolve()) for path in files]) for files in args.files]
     except KeyError:
         parser.error("a Python file after --with has edit(request) or is a tool module with get_tools()")
-    cases, printed = [], []
+    cases, seen = [], {}
     for path in paths:
         try:
             case = recorded(path)
             if listing:
                 print(f"{path}\n   {case['at']}  {case['kind']}  {case['usage'].get('prompt_tokens') or 'unknown'} tokens read by "
-                      f"{case['request']['model']}  → {glance(shown(case['message']))}")
+                      f"{case['model']}  → {glance(shown(case['message']))}")
                 continue
             if args.through:
-                case["request"] = rerouted(case["request"], args.through)
+                case["request"] = rerouted(case, args.through)
             case.update(route(case, bool(args.through)))
             case["versions"] = [("same words", case["request"]), *((name, version(case["request"], steps)) for name, steps in edits)]
             case["got"] = {(name, number): earlier[key] for name, request in case["versions"] for number in range(1, args.times + 1)
-                           if (key := (str(path), fingerprint(request), number)) in earlier}
+                           if (key := (str(path), fingerprint(case, request), number)) in earlier}
             most = {name: price(case, request) for name, request in case["versions"]}
             case["most"] = [most[name] for name, _, _ in lacking(case, args.times)]
         except LeftOut as why:
             print(masked(f"left out: {path.name}: {why}\n"), file=sys.stderr)
             continue
         cases.append(case)
-        print(plan(case, printed))
+        print(plan(case, seen))
     if listing or not cases:
         return 0 if listing else 2
 
@@ -534,7 +549,7 @@ def main(argv: list[str] | None = None) -> int:
                                    errors="backslashreplace", buffering=1)
 
     try:
-        ask_all(cases, args, sent, spent, speaking, save)
+        ask_all(cases, args, sent, spent, counting, save)
     except OSError as exc:  # the file or whoever reads the output is gone
         print(f"\nStopped: {exc}. {bill(sent, spent)}", file=sys.stderr)
         return 1

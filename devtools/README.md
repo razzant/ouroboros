@@ -102,7 +102,7 @@ installation's own memory often does.
 **Many calls.** `--save FILE` keeps each answer as it comes, and the same command again asks only what the file does not
 hold: after a stop, after a failure, or with a larger `--times`. Changed words are another question and are asked anew.
 `--at-once 8` asks eight calls at a time. The answers to one call still follow each other, because each repeat is read from
-the provider's cache.
+the provider's cache; rounds of one task share most of their text too, and cost less in turn.
 
 **What can differ.** Exact words; a prompt file or a tool module as it stands in your checkout (`--with prompts/SYSTEM.md`,
 `--with ouroboros/tools/control.py`); or anything else, such as another order, through a Python file:
@@ -122,7 +122,8 @@ other people's changes along.
 body switch. Ouroboros starts the script of its private copy from a folder outside that copy (a command inside gets neither
 records nor keys) and with a long `timeout_sec`, since one answer can take minutes. The keys and the engine are those of the
 installation that holds the records; `OUROBOROS_DATA_DIR` names it when the records are a copy of its folder. Its records,
-settings and Costs stay as they are: the run keeps its own ledger, prints what it spent and removes it.
+settings and Costs stay as they are: the run keeps its own ledger in a temporary folder, prints what it spent and removes
+it. Only a process killed outright (on Windows any stop from outside) says nothing and leaves that folder.
 
 **Money.** The plan names who pays: a connection, the installation's default key (and when it is not the key that paid then),
 or a subscription account. `--up-to` has to cover every answer before the first is asked, each at the provider's public price
@@ -130,11 +131,12 @@ as if nothing were cached and it were as long as the recorded one. A repeat cost
 request; of a Safety check on Claude only the instruction is cached. A subscription, or a route without a known price, is
 bounded only by the number of answers. Each answer's cost stands beside it, and a stopped run says what it has spent.
 
-**Where the words go.** Only to the provider, connection, address and pinned account the call went to. The address is in the
-installation's usage ledger; where that has none, the plan says so beside today's. When that route is too slow or down,
-`--through MODEL` names another route of the same model, such as `openai/gpt-x` for a call that `claudexor::codex=gpt-x`
-answered. The recorded words, private ones too, then go to a provider that may not have had them: the plan names it before
-anything is sent, and each kept answer names the route it came by.
+**Where the words go.** Only to the provider, connection, address and pinned account that gave the answer. The address is in
+the installation's usage ledger; where that has none, as beside a copy of the records, the plan says so of a compatible
+server and names today's. When the route is too slow or down, `--through MODEL` names another one of the same model, such as
+`openai/gpt-x` for a call that `claudexor::codex=gpt-x` answered. The recorded words, private ones too, then go to a
+provider that may not have had them: the plan names it before anything is sent, and each kept answer names the route it
+came by.
 
 **What it cannot do.** One answer is not what happens ten steps later, and other facts in the request need the request built
 anew (issue #3160). An agent session, a reviewer that worked with tools and a call with an attached original are not

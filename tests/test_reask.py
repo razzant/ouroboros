@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -36,13 +37,14 @@ class Provider(BaseHTTPRequestHandler):
     called = {"role": "assistant", "content": None, "tool_calls": [
         {"id": "1", "type": "function", "function": {"name": "send", "arguments": json.dumps({"text": f"Hello {KEY}"})}}]}
     status = 200
+    padding = ""
     held = staticmethod(lambda number: None)  # what an answer waits for, by its number
 
     def do_POST(self):
         sent = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.asked.append(sent)
         self.held(len(self.asked))
-        reply = self.called if sent.get("tools") else {"role": "assistant", "content": f"SAFE, {KEY}"}
+        reply = self.called if sent.get("tools") else {"role": "assistant", "content": f"SAFE, {KEY}{self.padding}"}
         body = {"id": f"r{len(self.asked)}", "object": "chat.completion", "created": 1, "model": "stub",
                 "choices": [{"index": 0, "finish_reason": "tool_calls" if reply is self.called else "stop", "message": reply}],
                 "usage": {"prompt_tokens": 1000, "completion_tokens": 100, "total_tokens": 1100}}
@@ -68,7 +70,7 @@ class Provider(BaseHTTPRequestHandler):
 @pytest.fixture
 def install(tmp_path):
     """A data folder with one recorded Safety-shaped call, one Main round and a provider on this computer."""
-    Provider.asked, Provider.status, Provider.held = [], 200, staticmethod(lambda number: None)
+    Provider.asked, Provider.status, Provider.padding, Provider.held = [], 200, "", staticmethod(lambda number: None)
     server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     data = tmp_path / "data"
@@ -97,13 +99,13 @@ def record_observed(data: pathlib.Path, name: str, *, system: str = SYSTEM, usag
                   processing_preference="fast", **more)
 
 
-def record_main(data: pathlib.Path, name: str, sent: list[dict]):
+def record_main(data: pathlib.Path, name: str, sent: list[dict], *, model: str = MODEL, local: bool = False, usage: dict = ANSWERED):
     """What the task loop saves for a round of its own: what was sent beside the shorter canonical transcript."""
-    record_main_request(data, task_id="t1", llm_call_id=name, messages=sent[:1], send_messages=sent, tools=[TOOL], model=MODEL,
-                        effort="high", max_tokens=4000, use_local=False, allow_server_web_search=True, accumulated_usage={},
+    record_main_request(data, task_id="t1", llm_call_id=name, messages=sent[:1], send_messages=sent, tools=[TOOL], model=model,
+                        effort="high", max_tokens=4000, use_local=local, allow_server_web_search=True, accumulated_usage={},
                         response_cache_bypass_requested=False, call_ids={}, context_fit_event_fields={})
     persist_call(data, task_id="t1", call_id=f"{name}_response", call_type="llm_response",
-                 payload={"message": {"role": "assistant", "content": "Done."}, "usage": ANSWERED})
+                 payload={"message": {"role": "assistant", "content": "Done."}, "usage": usage})
 
 
 def call(data: pathlib.Path, task: str) -> str:
@@ -116,8 +118,9 @@ def said(message: dict) -> str:
     return content if isinstance(content, str) else "".join(part["text"] for part in content)
 
 
-def reask(data: pathlib.Path, *arguments: str, stop_when=None):
-    """Runs the script to its end, or stops it as a time limit does once ``stop_when`` (an event) is set."""
+def reask(data: pathlib.Path, *arguments: str, stop_when=None, sign: str = "SIGTERM"):
+    """Runs the script to its end, or stops it with ``sign`` once ``stop_when()`` is true; nobody reads its output before
+    that."""
     temp = data.parent / "tmp"
     temp.mkdir(exist_ok=True)
     # A person's own process beside this installation: the test harness would name another data folder for a child.
@@ -129,8 +132,8 @@ def reask(data: pathlib.Path, *arguments: str, stop_when=None):
                           env={**env, "TMPDIR": str(temp), "TEMP": str(temp), "TMP": str(temp)}) as run:
         try:
             if stop_when:
-                assert stop_when.wait(60)
-                run.send_signal(signal.SIGTERM)
+                assert stop_when()
+                run.send_signal(getattr(signal, sign))
             out, err = run.communicate(timeout=100)
         finally:
             run.kill()
@@ -223,7 +226,8 @@ def test_a_route_is_the_recorded_one_or_the_call_is_left_out(monkeypatch, usage,
 
     monkeypatch.setattr("ouroboros.llm_routing.resolve_target", resolve)
     monkeypatch.setattr(command, "recorded_binding", lambda root, usage: usage.get("then", {}))
-    case = {"path": pathlib.Path("/data/observability/calls/t/c.json"), "request": {"model": model, "messages": []}, "usage": usage}
+    case = {"path": pathlib.Path("/data/observability/calls/t/c.json"), "model": model, "request": {"model": model, "messages": []},
+            "usage": usage}
     if left_out:
         with pytest.raises(command.LeftOut, match=left_out):
             command.route(case)
@@ -233,13 +237,40 @@ def test_a_route_is_the_recorded_one_or_the_call_is_left_out(monkeypatch, usage,
         assert goes["payer"] == "connection work, not the key that paid then"
 
 
-def test_another_subscription_of_the_engine_is_another_place(monkeypatch):
-    monkeypatch.setattr("ouroboros.llm_routing.resolve_target", lambda name: {"provider": "claudexor", "base_url": "http://127.0.0.1:1"})
+@pytest.mark.parametrize("model, connection, place", [
+    ("claudexor::cursor=m", "", "cursor, through the installation's engine"),
+    ("claudexor@lab::codex=m", "lab", "codex, through engine lab"),
+])
+def test_another_subscription_or_engine_is_another_place(monkeypatch, model, connection, place):
+    """A subscription's usage names no connection: only the route itself says whose it is and on which computer."""
+    monkeypatch.setattr("ouroboros.llm_routing.resolve_target", lambda name: {
+        "provider": "claudexor", "base_url": "http://127.0.0.1:1", "connection": connection if name == model else ""})
     case = {"path": pathlib.Path("/data/observability/calls/t/c.json"), "model": "claudexor::codex=m", "usage": {"provider": "claudexor"},
-            "request": {"model": "claudexor::cursor=m", "messages": []}}
+            "request": {"model": model, "messages": []}}
     goes = command.route(case, named=True)
-    assert goes["moved"] and goes["address"] == "cursor, through the installation's engine"
+    assert goes["moved"] and goes["address"] == place
     assert not command.route({**case, "request": {"model": "claudexor::codex=m", "messages": []}})["moved"]
+
+
+def test_the_route_that_answered_is_asked_not_the_one_the_request_names(install):
+    """The owner can change a role's model or account while its call waits, and the account it is pinned to after that."""
+    route = {"role": "safety", "model": "claudexor::cursor=m", "use_local": False, "credential_profile_id": "team"}
+    for name, went, then in (("switched", {"model_role_route": route}, ("claudexor::cursor=m", "team")),
+                             ("inherited", {"claudexor": {"requested_profile": "work"}}, ("claudexor::codex=m", "work")),
+                             ("auto", {}, ("claudexor::codex=m", ""))):
+        record_observed(install, name, model="claudexor::codex=m", usage={**ANSWERED, "provider": "claudexor", **went})
+        request = command.recorded(pathlib.Path(call(install, name)))["request"]
+        assert (request["model"], request["model_account_override"]) == then
+
+
+def test_a_local_answer_is_not_taken_for_the_model_its_task_names(install):
+    record_main(install, "llm_3", [{"role": "user", "content": "Next?"}], model="claudexor::codex=m", local=True,
+                usage={**ANSWERED, "provider": "local", "resolved_model": "own-8b"})
+    case = command.recorded(install / "observability" / "calls" / "t1" / "llm_3_request.json")
+    assert case["model"] == "own-8b (local)" and command.route(case)["address"] == "this computer"
+    with pytest.raises(command.LeftOut, match="own-8b .local. answered it"):
+        command.rerouted(case, "openai::m")
+    assert command.rerouted(case, "openai-compatible::lab/Own-8B")["use_local"] is False
 
 
 def test_a_server_that_moved_since_does_not_get_the_old_words(install):
@@ -309,10 +340,26 @@ def test_a_stopped_run_says_what_it_has_spent(install, tmp_path):
     second, never = threading.Event(), threading.Event()
     Provider.held = staticmethod(lambda number: number == 2 and (second.set(), never.wait(60)))
     ask = (call(install, "safe"), "--up-to", "9", "--save", str(tmp_path / "answers.jsonl"))
-    done = reask(install, *ask, stop_when=second)
+    done = reask(install, *ask, stop_when=lambda: second.wait(60))
     never.set()
-    assert done.returncode == 1 and "Stopped. Spent $1.10; 1 more were under way and may be billed too" in done.stdout, done.stdout + done.stderr
+    assert done.returncode == 1 and "Stopped. Spent $1.10; 1 more were under way and may be billed too" in done.stderr, done.stdout + done.stderr
     assert "2 answers beside the 1 in" in reask(install, *ask).stdout and len(Provider.asked) == 4, "the answer that came is asked again"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows ends a process without telling it")
+def test_a_paid_answer_is_kept_and_counted_while_nobody_reads_the_output(install, tmp_path):
+    record_observed(install, "other", system="Say SAFE or DANGEROUS, briefly.")
+    file, Provider.padding = tmp_path / "answers.jsonl", " more" * 40_000  # more than a pipe holds
+
+    def both_kept():
+        end = time.monotonic() + 60
+        while not (kept := file.exists() and file.read_text(encoding="utf-8").count("\n") == 2) and time.monotonic() < end:
+            time.sleep(0.05)
+        return kept
+
+    done = reask(install, call(install, "safe"), call(install, "other"), "--times", "2", "--at-once", "2", "--up-to", "9", "--save", str(file),
+                 stop_when=both_kept, sign="SIGHUP")
+    assert "Stopped. Spent $2.20. This is not in the installation's Costs." in done.stderr, done.stderr
 
 
 def test_different_calls_are_asked_at_once_and_the_answers_to_one_in_turn(install):
