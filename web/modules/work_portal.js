@@ -23,7 +23,7 @@
 import { apiClient, fetchTaskDetailStrict } from './api_client.js';
 import { tr } from './i18n.js';
 import { showToast } from './toast.js';
-import { isTerminalTaskDetail, lateOutcomeIsCurrent, normalizeLogTs, taskPresentation, toldNobody } from './log_events.js';
+import { isTerminalTaskDetail, lateOutcomeIsCurrent, normalizeLogTs, taskPresentation, taskTerminalPhase, toldNobody } from './log_events.js';
 import { censusTaskFacts, liveCardLabel, syncParkedPhase } from './task_phase_chip.js';
 import { boundActivityPreview, noteObservedEnding, observedCauseOf, refitCollapsedActivity, renderCollapsedActivity, taskCostProjection } from './chat_activity.js';
 import { DURABLE_RECEIPTS, receiptNotice } from './project_handoff.js';
@@ -204,9 +204,10 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
     }
 
     function phaseFacts(record, row, finalizing, outcome) {
-        // Only a census outcome of the same lifecycle can enrich the work's bare word (`cancelled` for a failed one that was cut off).
+        // A settled census row that says the work's word by its own fold gives its cause too; a running one lends nothing.
         const status = row?.outcome_axes?.lifecycle?.status || row?.task_terminal_status || row?.status;
-        const same = !outcome || outcome === status || (outcome === 'cancelled' && status === 'failed');
+        const same = !outcome || outcome === status || (isTerminalTaskDetail({ status })
+            && taskTerminalPhase(row) === taskTerminalPhase(shownOutcome(outcome)));
         const source = same ? row : shownOutcome(outcome);
         const facts = censusTaskFacts(finalizing ? { ...source, phase: 'finalizing' } : source);
         return { ...facts, outcome: observePortalOutcome(record, source, facts.outcome) };

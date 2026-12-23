@@ -16,6 +16,7 @@ import { socketListeners } from './helpers/socket_listeners.js';
 import { projection, room as serverRoom, SERVER_CASES, SERVER_NAMING_REFUSALS, work as fixtureWork } from './work_fixture.js';
 import { CODE_PREFIX, applyPayload, flushMisses, pendingMisses, setMissTransport } from '../modules/i18n.js';
 import { TASK_CAUSE_PHRASES } from '../modules/task_reason_words.js';
+import { taskReasonDetail } from '../modules/log_events.js';
 
 const originalQuery = ElementStub.prototype.querySelector;
 after(() => { ElementStub.prototype.querySelector = originalQuery; });
@@ -277,8 +278,20 @@ test('a portal says why its work was cut off while the wrap-up runs; an answered
         assert.deepEqual(said(), ['Stopped', 'dot', 'Finalizing…', TASK_CAUSE_PHRASES.provider_unavailable]);
         census('completed', { status: 'completed', outcome_axes: { lifecycle: { status: 'completed' } } });
         assert.deepEqual(said(), ['Done', 'dot', 'Finalizing…', step], 'the cause left with its outcome');
+        census('completed', cut);
+        assert.deepEqual(said(), ['Done', 'dot', 'Finalizing…', step], 'a row that says another ending does not speak for the word');
         census('cancelled', { ...cut, status: 'running', outcome_axes: { lifecycle: { status: 'running' } } });
         assert.equal(said()[3], step, 'a row still running says nothing of an ending');
+        // Two endings of a completed run: its author stopped it, and its reviewers did not accept it.
+        const ended = (axes) => ({ status: 'completed', reason_code: 'final_message', outcome_axes: { lifecycle: { status: 'completed' }, ...axes } });
+        const stopped = ended({ execution: { status: 'ok', task_completion: { action: 'stop', rationale: 'Two checks remain.' } },
+            objective: { status: 'fail', source: 'task_completion', reason: 'author_stop' } });
+        const rejected = ended({ review: { status: 'fail', acceptance_decision: { status: 'finalized_unaccepted', reason: 'review_failed' } } });
+        for (const [word, row, heading, why] of [['cancelled', stopped, 'Stopped', /Two checks remain/], ['failed', rejected, 'Failed', /\w/]]) {
+            census(word, row);
+            assert.deepEqual(said(), [heading, 'dot', 'Finalizing…', taskReasonDetail(row)]);
+            assert.match(taskReasonDetail(row), why);
+        }
     } finally { f.close(); }
 });
 
