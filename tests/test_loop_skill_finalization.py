@@ -152,7 +152,7 @@ def test_a_skill_changed_during_the_work_gets_one_neutral_fact(tmp_path, monkeyp
     ctx._nanny_route_dispatched = True
     edit("edited again")
     note_enabled_skill_digests(ctx, discover_skills(drive))  # another existing catalogue read saw the change
-    messages, progress = [], []
+    messages = []
     trace = {"reasoning_notes": []}
 
     def no_scan(*_args, **_kwargs):
@@ -160,11 +160,10 @@ def test_a_skill_changed_during_the_work_gets_one_neutral_fact(tmp_path, monkeyp
 
     with monkeypatch.context() as patch:
         patch.setattr("ouroboros.skill_loader.discover_skills", no_scan)
-        assert _maybe_inject_finalization_nudges(SimpleNamespace(_ctx=ctx), drive, "t1", trace, "Done", messages,
-                                                 progress.append)
+        assert _maybe_inject_finalization_nudges(SimpleNamespace(_ctx=ctx), drive, "t1", trace, "Done", messages)
     message = messages[-1]["content"]
     assert ctx._completion_hold_cause == "pre_delivery_notice"
-    assert not progress and trace["reasoning_notes"], "a nanny retains the observation but sends no progress row"
+    assert trace["reasoning_notes"], "the observation stays in the work's trail"
     assert "author not established" in message and "SKILL_NOT_FINALIZED" not in message
     assert "missing_grants" in message and "FIXTURE_KEY and notify_owner were granted to an earlier version" in message
     assert "Settings values stay saved." in message and "still work" not in message

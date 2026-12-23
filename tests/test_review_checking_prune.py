@@ -1145,6 +1145,8 @@ def test_an_ended_tasks_copy_its_capture_refuses_stays_whole(tmp_path, monkeypat
         (area / ".git").unlink()
         (area / ".git").write_text(pointer, encoding="utf-8")
     elif obstacle == "nested_repository":
+        for path in (area / "fixture.log").rglob("*"):
+            path.chmod(0o700)  # Git writes its objects read-only, and Windows removes no such file
         shutil.rmtree(area / "fixture.log")
     assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
     assert _saved(root, rc._receipt(root, TASK, operation))[0]["note.txt"] == b"a new file\n"

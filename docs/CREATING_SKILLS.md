@@ -1136,6 +1136,12 @@ is unknown, not definitely undelivered.
 
 ### Declaring a place, tool effects and an icon
 
+Any skill with tools says in `tools:` which of them only read. A tool without a row reads as a `write`: the Safety
+Supervisor, while it is on, checks its calls, and Advises refuses them. Give `effect: read` to a tool that changes no
+data, the skill's own store included; its own answer's files (a report, the frames asked for) and its own record of the
+read (a cache, a queued request) are no change. One that sometimes changes something is a `write`, and a false `read`
+fails the review.
+
 A connector skill (it connects a place: a Slack workspace, a Telegram group, an inbox) declares three facts in its
 manifest; core reads them from the reviewed, published release:
 

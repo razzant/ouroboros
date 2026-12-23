@@ -2,9 +2,10 @@
 
 Admission. A room, or the Main chat, whose saved choice is the rules (``composer_cognition``: ``{"kind": "rules",
 "fallback"}``) admits its work on the carrier its ordinary choice stamps, exactly as that choice alone would (a copied
-fallback stays a copy), and adds the work's intent (``INTENT_KEY``): the policy revision or proven absence at
-acceptance, the destination room and whether the saved rules keep it on this computer (every option runs here), all
-from the settings that acceptance read (``admission_carriers``; a Send's ``new_work_choice`` stamps them). Nothing else
+fallback stays a copy), and adds the work's intent (``INTENT_KEY``; a place's own start takes the carrier alone,
+``route_choice.capture_lead``): the policy revision or proven absence at acceptance, the destination room and whether
+the saved rules keep it on this computer (every option runs here), all from the settings that acceptance read
+(``admission_carriers``; a Send's ``new_work_choice`` stamps them). Nothing else
 is read there: under Q only the saved profile of the settings the door read before Q
 (``routing_policy.policy_revision``), else nothing, and the worker checks the rules live. ``start_task`` from work that
 carries an intent gives the work it starts one of its own, for that work alone, unless the destination binds a model of

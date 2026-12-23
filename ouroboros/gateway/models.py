@@ -45,6 +45,7 @@ from ouroboros.provider_models import (
 )
 from ouroboros import kimi_code, kimi_payg, qwencloud
 from ouroboros.compatible_profiles import key_move_profile, profile_address, profile_error, profile_of, row_error
+from ouroboros.server_window import models_item_window
 from ouroboros.settings_integrity import skill_settings
 
 log = logging.getLogger(__name__)
@@ -201,14 +202,16 @@ async def _fetch_openai_compatible_model_catalog(
         # exact id typed by hand still goes wherever that surface accepts it.
         if provider_id == "aimlapi" and item.get("type") != "openai/chat-completions":
             continue
-        models.append(
-            _build_model_catalog_entry(
+        models.append({
+            **_build_model_catalog_entry(
                 provider_id,
                 provider_label,
                 model_id,
                 str(item.get("name", "") or "").strip() or model_id,
-            )
-        )
+            ),
+            # The window the server states of it, in the runtime's own reading (``server_window``); none stated is unknown.
+            **({"context_window": window} if (window := models_item_window(item)[0]) else {}),
+        })
     if provider_id == "deepseek":  # what its published entry prices only under a condition, never a figure
         from ouroboros.pricing_catalog import price_condition
 
@@ -1061,8 +1064,9 @@ async def api_openai_compatible_models(request: Request) -> JSONResponse:
             models = await _fetch_openai_compatible_model_catalog(
                 client, "openai-compatible", "OpenAI-compatible", api_key, base_url, **({"target": target} if target else {})
             )
-        model_ids = [parse_model_route(m["value"]).model for m in models if m.get("value")]
-        return JSONResponse({"models": model_ids})
+        named = [(parse_model_route(m["value"]).model, m.get("context_window")) for m in models if m.get("value")]
+        windows = {name: window for name, window in reversed(named) if window}  # of a name listed twice, the first (``server_window``)
+        return JSONResponse({"models": [name for name, _ in named], **({"windows": windows} if windows else {})})
     except httpx.HTTPStatusError as e:
         return JSONResponse({"error": f"HTTP {e.response.status_code}"}, status_code=502)
     except Exception as e:

@@ -334,6 +334,12 @@ def _declared_send(row: Mapping[str, Any], args: Any) -> bool:
     return True
 
 
+def delivers_words(name: str) -> bool:
+    """Whether the tool's published declaration lets a call of it deliver words: a ``message``, or one its ``sends`` selects."""
+    row, _api = _published_declaration(name, None)
+    return row.get("effect") == EFFECT_MESSAGE or isinstance(row.get("sends"), Mapping)
+
+
 def effect_of(name: str, *, ext_tool: Any = None, is_mcp: bool = False, ctx: Any = None, args: Any = None) -> ToolEffect:
     """Resolve the published declaration; defaults never relax a call's policy. With ``args``, a call the row
     declares as one that delivers words (``sends.when``) is a ``message`` with that declaration's targets and
