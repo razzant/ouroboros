@@ -580,6 +580,8 @@ def test_a_helpers_telling_i_accepted_keeps_its_drafter_and_a_bad_ending_beside_
         assert (ending in short) is (status == "failed") and short.count("Later terminal rows") == (status == "failed")
     mine = dict(entry_of(snapshot, told["completed"]), status="final")
     assert "drafted by" not in mv._page_short(mine, lead=True)
+    reworded = "- Later rows of that work: it broke off"  # an ending this cannot read is no plain success: it stays
+    assert tellings.ending_lines(dict(mine, terminal_links=[*mine["terminal_links"], reworded])) == [reworded]
 
 
 def test_a_record_of_one_sentence_has_no_first_sentence_form_and_stays_read(tmp_path):

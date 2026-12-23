@@ -193,9 +193,9 @@ def _n(count: int, word: str) -> str:
 def ending_lines(entry: Mapping[str, Any]) -> List[str]:
     """What stands beside the first sentence of a record that goes no lower (``keeps_lead``) of how its writer's work ended:
     the linked terminal rows (``memory_sealing._terminal_line``: ``host summary (failed, final=true)``) that name anything
-    but a completed work. A sentence that reads well must not stand without them."""
+    but a completed work, or no ending this reads. A sentence that reads well must not stand without them."""
     return [line for line in entry.get("terminal_links") or () if keeps_lead(entry) and set(re.findall(
-        r"(?:host summary|task final report) \(([^,)]*)", line)) - {"completed", "status not recorded"}]
+        r"(?:host summary|task final report) \(([^,)]*)", line) or ["not read"]) - {"completed", "status not recorded"}]
 
 
 def lines(entry: Mapping[str, Any]) -> List[str]:
