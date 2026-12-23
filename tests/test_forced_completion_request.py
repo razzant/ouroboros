@@ -215,7 +215,7 @@ def test_forced_native_and_text_completion_select_the_same_result(at_limit, form
         if selected:
             translations[i18n_memory.key_text(kept)] = {"text": "Внутренний результат в деталях."}
             translated += " Внутренний результат в деталях."
-        monkeypatch.setattr(i18n_memory, "cached_memory", lambda _root, _tag: {"entries": translations})
+        monkeypatch.setattr(i18n_memory, "cached_memory", lambda _root, tag: {"entries": translations if tag == "ru" else {}})
         row = {**notice, **notice["progress_meta"]}
         assert notice_line(row, "ru", drive_root=turn.root) == translated
         assert notice_line(row, "en", drive_root=turn.root) == expected
