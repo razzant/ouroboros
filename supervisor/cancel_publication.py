@@ -1198,6 +1198,11 @@ def _copy_back_on_miss(q, task_id, current, intent, stamp, *, verify_only=False)
         return None  # the producer is gone and its exact source has no current terminal
     if source_recovery == "absent_only":
         raise MissCopybackPending("retry handoff proves no physical attempt and source absence is unconfirmed")
+    if ended and prepared["terminal_source_present"] is False:
+        # The read found no ending of this attempt and its producer is gone, so a later pass would find the same. The
+        # drive keeps its own debt; this Stop still reaches the runs the gone author left.
+        _stop_bound_runs_after_copyback_failure(q, task_id, intent)
+        return current
     if prepared["error"] or not terminal_task_files_ready(root, task, prepared["result"]):
         raise MissCopybackPending("terminal source or file receipt still unconfirmed")
     return prepared["result"]
@@ -1209,7 +1214,7 @@ def _settled_retry_files_ready(q, physical) -> bool:
     current, stamp = load_task_result(q.DRIVE_ROOT, physical, strict=True, signed=True)
     if not task_result_ended(current):
         return False
-    _copy_back_on_miss(q, physical, current, {}, stamp)  # returns only after proving readiness or raises
+    _copy_back_on_miss(q, physical, current, {}, stamp)  # raises unless the files are ready or no ending was left
     return True
 
 
