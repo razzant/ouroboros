@@ -11,7 +11,6 @@ from __future__ import annotations
 
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, completed_local_read, publish_no_effect
 
-import functools
 import inspect
 import logging
 
@@ -1243,7 +1242,7 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
     requested_effort = str(effort or "").strip().lower()
     if requested_effort and requested_effort not in EFFORT_SCALE:
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(f"⚠️ Unknown effort: {effort}. Valid: {', '.join(EFFORT_SCALE)}")))
-    from ouroboros.tools.control_models import cited_switch_outcome, refuse, tactical_switch_refusal
+    from ouroboros.tools.control_models import cited_switch_outcome, own_switch_outcome, refuse, tactical_switch_refusal
 
     if ro_arg_err := switch_model_route_options_args_error(route_options, route_scope, route):
         return refuse(ctx, ro_arg_err)
@@ -1253,10 +1252,9 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
         return refuse(ctx, "primary acts on this work; omit owner_words, scope and project_id.")
     ro_kw = dict(route_options=route_options, route_scope=route_scope, route=route, why=why)
     requested_primary = str(primary or "").strip().lower()
-    if own := requested_primary == "set" and bool(model):  # this work's primary by my own decision
-        cited_switch_outcome = functools.partial(cited_switch_outcome, own=True)
+    own = requested_primary == "set" and bool(model)  # this work's primary by my own decision
     if owner_words or scope != "work" or own:
-        return run_cited_switch_with_route_options(ctx, cited_switch=cited_switch_outcome, refuse=refuse, model=model, owner_words=owner_words, scope=scope, project_id=project_id, effort=requested_effort, model_as_typed=model_as_typed, ro_kw=ro_kw, match_model=match_model)
+        return run_cited_switch_with_route_options(ctx, cited_switch=own_switch_outcome if own else cited_switch_outcome, refuse=refuse, model=model, owner_words=owner_words, scope=scope, project_id=project_id, effort=requested_effort, model_as_typed=model_as_typed, ro_kw=ro_kw, match_model=match_model)
     route_rec = getattr(ctx, "primary_route", None)
     if requested_primary and (requested_primary not in ("return", "wait") or model):
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=("⚠️ primary must be 'return' or 'wait' without model, or 'set' with one.")))

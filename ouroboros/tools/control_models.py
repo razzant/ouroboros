@@ -339,6 +339,11 @@ def cited_switch(ctx, *, model: str, owner_words: str, scope: str, project_id: o
                                 effort=effort, model_as_typed=model_as_typed, match_model=match_model).text
 
 
+def own_switch_outcome(ctx, **asked) -> SwitchOutcome:
+    """``switch_model(model=…, primary="set")``: this work's primary by my own decision, through the cited choice's writer."""
+    return cited_switch_outcome(ctx, **asked, own=True)
+
+
 def cited_switch_outcome(ctx, *, model: str, owner_words: str, scope: str, project_id: object, effort: str = "",
                          model_as_typed: bool = False, match_model: str = "", own: bool = False) -> SwitchOutcome:
     """Only an integrating focus can carry the owner's room, new-work or Main choice.
