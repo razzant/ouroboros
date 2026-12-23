@@ -269,16 +269,17 @@ def _ended_work_facts(row: Dict[str, Any], task_id: str) -> Dict[str, Any]:
     projection no longer holds; a row these facts cannot be read from is unknown, never ``author_finished``."""
     try:
         from ouroboros.outcome_ending import stopped_by
-        from ouroboros.outcomes import normalize_outcome_axes, recorded_cause
+        from ouroboros.outcomes import normalize_outcome_axes
         from ouroboros.owner_continue import offer_view
         from ouroboros.project_dialogue import OUTCOME_PHASE_HEADLINE, outcome_phase
         from ouroboros.review_records import recorded_stop_rationale
+        from ouroboros.task_finalization import typed_cause
         from ouroboros.terminal_time import terminal_time_fact
 
         ended = {**row, "root_phase_checkpoint": {}}  # an open post-task synthesis is not how the work ended
         facts: Dict[str, Any] = {
             "outcome": "Interrupted" if row.get("status") == "interrupted" else OUTCOME_PHASE_HEADLINE[outcome_phase(ended, {})],
-            "cause": recorded_cause(row), "ended_at": terminal_time_fact(row).get("occurred_at")}
+            "cause": typed_cause(row), "ended_at": terminal_time_fact(row).get("occurred_at")}
         origin = row.get("cancel_origin") if isinstance(row.get("cancel_origin"), dict) else {}
         if row.get("status") == "cancelled":
             execution = normalize_outcome_axes(row)["execution"]

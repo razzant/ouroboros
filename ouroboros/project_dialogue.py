@@ -787,6 +787,14 @@ TASK_CAUSE_PHRASES = {
     "subagent_inputs_unprepared": "No start sent: input files not prepared; nothing was spent",
     "delegate_tools_invisible": "This subagent could not start because the tools that run its session are hidden from it; it spent nothing",
     "delegate_visibility_unverified": "This subagent could not start because its tools could not be checked; it spent nothing",
+    # Work the host refused or lost before admitting it (task_admission, workspace_preparation, control_delegation, queue).
+    "request_lost_with_server": "This subagent could not start because the server ended before admitting it; it is not retried by itself",
+    "preparation_interrupted_by_restart": "This subagent could not start because the server stopped while its working folder was being prepared; it is not retried by itself",
+    "preparation_interrupted_by_generation_exit": "This subagent could not start because the preparation of its working folder was interrupted; it is not retried by itself",
+    "root_owner_paused": "This subagent could not start because its work is paused; that work takes no new subagents until it is resumed",
+    "delegation_rights_may_fan_out": "This subagent could not start because its parent may have only one",
+    "project_routing_fence_changed": "This work could not start because its Project changed while it was being prepared",
+    "consciousness_task_limit": "This task could not start because the limit on tasks Ouroboros runs on its own initiative was reached",
     # #869: the provider-death rail's terminal words; the amount of retained text is
     # said by the notice, this clause only names why the task ended.
     "provider_unavailable": "The task could not get a usable model answer, so it could not finish",
@@ -1220,7 +1228,9 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
     custody = WARN_DELEGATED_CUSTODY_UNRECONCILED if current_custody_debt(result, event) else ""
     earlier = execution.get("earlier_stop") if ending == "stop" else None
     if ((reason in {REASON_FINAL_MESSAGE, ""} and typed != WARN_DELEGATED_CUSTODY_UNRECONCILED)
-            or (typed == "cancelled" and reason == earlier)):
+            or (typed == "cancelled" and reason == earlier)
+            # A pre-start control's code says which control it was; its typed cause, why (``task_finalization.typed_cause``).
+            or (reason in {"cancelled", "finalize_requested"} and review.get("trigger") == "before_task_start")):
         reason = typed or reason
     author_stop = completion.get("action") == "stop" and execution.get("status") != "cancelled" and not origin
     review_cause = (cause if status and (status != ACCEPTANCE_ACCEPTED or cause in TASK_CAUSE_PHRASES)

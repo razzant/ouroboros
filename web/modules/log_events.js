@@ -477,7 +477,9 @@ function taskReasonView(evt, codes, { includeDetails = true, leftoverFiles = tru
     const typedReason = typeof execution?.reason_code === 'string' ? execution.reason_code : '';
     const earlier = stop ? execution?.earlier_stop : null;
     const reason = ((['', 'final_message'].includes(storedReason) && typedReason !== CUSTODY_DEBT_REASON)
-        || (typedReason === 'cancelled' && storedReason === earlier)) ? (typedReason || storedReason) : storedReason;
+        || (typedReason === 'cancelled' && storedReason === earlier)  // a pre-start control's code yields to its typed cause:
+        || (['cancelled', 'finalize_requested'].includes(storedReason) && canonicalReview?.trigger === 'before_task_start'))
+        ? (typedReason || storedReason) : storedReason;
     const origin = record.cancel_origin;
     const held = severity === 'error' && String(objective?.source || '').startsWith('plan_review_');
     const authorStop = completion?.action === 'stop' && record.outcome_axes?.execution?.status !== 'cancelled' && !Object.keys(origin || {}).length;

@@ -66,9 +66,8 @@ def outcome_ending(result: Dict[str, Any], event: Dict[str, Any]) -> str:
 def stopped_by(row: Dict[str, Any]) -> str:
     """Who ended a stored work that reads Stopped, for the mind, whose lines say it beside the word: alone the word could
     sound like my human's wish to leave the work. ``""`` for every other ending."""
-    from ouroboros.outcomes import recorded_cause
     from ouroboros.owner_continue import HARD_LIMIT_REASON_CODES, TECHNICAL_REASON_CODES
-    from ouroboros.task_finalization import owner_ended
+    from ouroboros.task_finalization import owner_ended, typed_cause
 
     ending = outcome_ending(row, {})
     if ending not in DISPLAY_PHASE:
@@ -83,7 +82,7 @@ def stopped_by(row: Dict[str, Any]) -> str:
         return f"cancelled by {source}"
     if ending == "stop" and (axes.get("objective") or {}).get("reason") == "author_stop":
         return "by its own author"
-    if ending == "cut" or recorded_cause(row) in TECHNICAL_REASON_CODES | HARD_LIMIT_REASON_CODES:
+    if ending == "cut" or typed_cause(row) in TECHNICAL_REASON_CODES | HARD_LIMIT_REASON_CODES:
         return "cut off, nobody stopped it"  # a limit that ended it as cancelled, too
     return "who stopped it is not recorded"
 

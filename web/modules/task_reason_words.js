@@ -82,6 +82,14 @@ export const TASK_CAUSE_PHRASES = {
     subagent_inputs_unprepared: "No start sent: input files not prepared; nothing was spent",
     delegate_tools_invisible: "This subagent could not start because the tools that run its session are hidden from it; it spent nothing",
     delegate_visibility_unverified: "This subagent could not start because its tools could not be checked; it spent nothing",
+    // Work the host refused or lost before admitting it.
+    request_lost_with_server: "This subagent could not start because the server ended before admitting it; it is not retried by itself",
+    preparation_interrupted_by_restart: "This subagent could not start because the server stopped while its working folder was being prepared; it is not retried by itself",
+    preparation_interrupted_by_generation_exit: "This subagent could not start because the preparation of its working folder was interrupted; it is not retried by itself",
+    root_owner_paused: "This subagent could not start because its work is paused; that work takes no new subagents until it is resumed",
+    delegation_rights_may_fan_out: "This subagent could not start because its parent may have only one",
+    project_routing_fence_changed: "This work could not start because its Project changed while it was being prepared",
+    consciousness_task_limit: "This task could not start because the limit on tasks Ouroboros runs on its own initiative was reached",
     // #869: the provider-death rail's terminal words (twin of project_dialogue.TASK_CAUSE_PHRASES).
     provider_unavailable: "The task could not get a usable model answer, so it could not finish",
     resource_refusal_no_resend: "Model access did not become available, so the task could not finish.",

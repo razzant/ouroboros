@@ -213,6 +213,11 @@ def test_a_pre_start_hosts_bound_names_its_typed_cause_on_its_standing_line(tmp_
     line = standing.fallen_line({"task_id": "fell", "title": "Synthetic report", **row}, project="Fixture project",
                                 now=T0, named_above=False)
     assert "; cause deadline; " in line and "finalize_requested" not in line
+    # The router's facts and who ended it say the same: a bound of the host's, no person's decision.
+    from ouroboros.outcome_ending import stopped_by
+    from ouroboros.server_routing_context import _ended_work_facts
+
+    assert _ended_work_facts(row, "fell")["cause"] == "deadline" and stopped_by(row) == "cut off, nobody stopped it"
 
 
 def test_work_a_wake_started_is_listed_it_is_not_the_wake(tmp_path):
