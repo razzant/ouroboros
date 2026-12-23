@@ -448,7 +448,12 @@ def test_owner_pause_is_never_released_by_abort(tmp_path, monkeypatch, when):
 
     system = _system(tmp_path, monkeypatch)
     system.saved()
-    _abort(system, monkeypatch, when, lambda: request_owner_pause("saved", request_id="pause-press")["ok"])
+
+    def pause():
+        answer = request_owner_pause("saved", request_id="pause-press")
+        assert answer["ok"] is True, answer
+
+    _abort(system, monkeypatch, when, pause)
     system.workers.assign_tasks()
     assert all(commands.empty() for commands in system.launches)
     assert "saved" not in system.workers.RUNNING
