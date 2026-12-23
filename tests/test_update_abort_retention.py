@@ -233,7 +233,7 @@ def test_assisted_abort_doors_return_saved_work(tmp_path, monkeypatch, door):
     assert system.launches[0].empty()
 
 
-_ALIVE = "custody_service:4242 (service:web): still running"
+_ALIVE = "custody_service:4242 (service:web): did not end"
 
 
 def _a_service_survives(monkeypatch, meanwhile=lambda: None):

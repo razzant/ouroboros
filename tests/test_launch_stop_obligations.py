@@ -651,17 +651,21 @@ def _busy_ledger(tmp_path, monkeypatch, calls, *, meanwhile=lambda: None):
 
 @pytest.mark.parametrize("found,why", [
     ("nothing owed", ""), ("a torn ledger", "custody unavailable"), ("an unreadable set", "custody unavailable"),
-    ("a child to discharge", "custody unavailable"), ("a denied signal", "signal_denied, custody unavailable")])
+    ("a child to discharge", "custody unavailable"), ("a denied signal", "signal_denied, custody unavailable"),
+    ("a table lost after the signals", "census_failed")])
 def test_a_launch_custody_already_calls_ended_passes_the_update_door_under_anothers_lock(
         tmp_path, monkeypatch, found, why):
     """The runner ended and both stores, read whole, owe nothing: there is nothing to write, so another writer's hold
     on the ledger proves nothing about a process and refuses no update (#5858). A ledger or a set that cannot be read
     is no such answer, a debt the pass discharged still needs its write, and a process that did not end blocks. The
     refusal names the service and what its stop recorded."""
-    from ouroboros import owned_shutdown, process_census, process_custody
+    from ouroboros import owned_shutdown, process_census, process_custody, process_scope
 
     rows = {_PID: process_census._Row(_PID, 2, _PID, _OLD_BIRTH, 123.0, "alive", {_MARK_A})}
     world = _controlled(tmp_path, monkeypatch, rows)
+    if found == "a table lost after the signals":
+        tables = iter([dict(rows)])
+        monkeypatch.setattr(process_scope, "census", lambda *_a, **_k: next(tables, None))
     owed = {"known_members": [{"pid": _CHILD, "birth": _OLD_BIRTH}]} if found == "a child to discharge" else {}
     world.spawned({**_launch_row("t-a", purpose="service:web"), **owed})
     if found == "a denied signal":

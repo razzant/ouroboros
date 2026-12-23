@@ -233,12 +233,12 @@ test('after teardown or a restart the attempt never claims it stopped nobody', (
 
 test('a refused stop is told once: its own sentence says what became of the work and whether to restart', () => {
     const error = 'Nothing was applied. Work is held. Restart Ouroboros to continue; the blockers name what did not settle.';
-    const refused = { ...refusal, error, blockers: ['custody_service:4242 (service:web): still running'],
+    const refused = { ...refusal, error, blockers: ['custody_service:4242 (service:web): did not end'],
         work_stop: 'invoked', restart_required: true };
     const view = updateAttemptView(refused);
     assert.equal(view.text, error);
     assert.deepEqual(view.details.find((row) => row.label === 'Blocked by'),
-        { label: 'Blocked by', value: 'custody_service:4242 (service:web): still running' });
+        { label: 'Blocked by', value: 'custody_service:4242 (service:web): did not end' });
     // Without that sentence the general words are all the person has.
     assert.equal(updateAttemptView({ ...refused, error: '' }).text,
         'Running work may have been interrupted. Ouroboros needs a restart before updates can continue.');

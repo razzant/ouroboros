@@ -1363,11 +1363,12 @@ def quiesce_custodied_services(
         if (outcome is not None and not outcome["exit_confirmed"]) or alive(entry):
             survivors.append(entry)
             facts = outcome or {}
-            said = [*(["still running"] if facts.get("survivors") else []),
+            said = [*(["did not end"] if facts.get("survivors") else []),
+                    *(["census_failed"] if facts.get("census_failed") else []),
                     *sorted({item["reason"] for item in facts.get("unverified") or []}),
                     *([f"custody {facts['custody']}"] if facts.get("custody") else [])]
             blockers.append(f"custody_service:{int(entry.get('pid') or 0)} ({entry.get('purpose')}): "
-                            + (", ".join(said) or "still running, or its end could not be read"))
+                            + (", ".join(said) or "did not end, or its end could not be read"))
             continue
         mismatch = measured_identity_mismatch(entry) if outcome is not None else {}
         if mismatch and not record_not_ours(drive_root, entry, mismatch):

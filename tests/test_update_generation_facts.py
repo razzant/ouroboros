@@ -525,7 +525,7 @@ def test_the_last_update_says_why_it_did_not_land_and_asks_a_restart_of_its_own_
 
     from ouroboros.context_runtime_facts import _last_update
 
-    blocker = "custody_service:4242 (service:web): still running"
+    blocker = "custody_service:4242 (service:web): did not end"
     progress.begin(base_sha="a" * 40, target_sha="b" * 40)
     progress._finish(JSONResponse({"error": "Nothing was applied.", "reason": "update_writer_fence_blocked",
                                    "blockers": [blocker], "restart_required": held}, status_code=409), None)
