@@ -968,6 +968,7 @@ def current_previous_turn(drive_root: Path, conversation_key: str, *,
     if not previous_turn:
         return None, []
     from ouroboros.presence_continuation import continuation_status
+    from ouroboros.promotion_intent import start_held
 
     # Authors that yielded this conversation while their result awaits review: refs whose
     # facts are read from their own canonical rows, never copied into the pointer.
@@ -982,7 +983,7 @@ def current_previous_turn(drive_root: Path, conversation_key: str, *,
     if previous_turn.get("work_ref"):   # the deferred child's fate is read from its canonical row, never stored
         work_ref = str(previous_turn["work_ref"])
         child = load_task_result(drive_root, work_ref) or {}
-        status = str(child.get("status") or "")
+        status = "unknown" if start_held(child) else str(child.get("status") or "")
         answered = presence_result_from_stored(child, work_ref).text if status == STATUS_COMPLETED else ""
         record = str(child.get("result") or "") if status == STATUS_COMPLETED and not answered else ""
         previous_turn = {**previous_turn, "work_status": status or "absent", "work_result": answered,

@@ -672,6 +672,32 @@ def test_a_places_queued_start_is_its_deferred_work_until_it_is_refused(desk):
     assert _handoff_ref(ctx) == ""
 
 
+@pytest.mark.parametrize("held", [False, True], ids=["still_prepared", "held_by_the_boot"])
+def test_a_connector_waits_for_a_start_only_while_somebody_prepares_it(desk, held):
+    """A restart cut its admission: nobody will change that record, so the poll ends as an unknown outcome."""
+    from ouroboros.presence_context import _previous_turn_line
+    from ouroboros.presence_recovery import retained_work_view
+    from ouroboros.presence_runner import _write_previous_turn, current_previous_turn
+
+    event = {"type": "promote_chat_to_task", "task_id": TARGET, "routing_token": "start", "objective": "Study.",
+             "presence": {"binding_id": "example-place"}}
+    prepare_promotion_intent(desk.root, event)
+    claim_promotion_intent(desk.root, event)
+    if held:
+        assert reconcile_promotion_intents(desk.root, protected=set())["held"] == [TARGET]
+    code, view = retained_work_view(load_task_result(desk.root, TARGET), TARGET, desk.root)
+    _write_previous_turn(desk.root, "conversation", "turn", outcome="deferred", message="I will look.", sends=[],
+                         work_ref=TARGET, finished_at="2031-05-04T10:00:00+00:00", delivery="unknown")
+    line = _previous_turn_line(current_previous_turn(desk.root, "conversation")[0])
+    if not held:
+        assert (code, view["status"]) == (202, "pending") and f"Work continues as task {TARGET}" in line
+        return
+    assert (code, view["status"], view["outcome"], view["text"], view["output_ref"]) == (200, "failed", "silent", "", "")
+    assert (view["code"], view["reason_code"]) == ("presence_attempt_outcome_unknown", "promotion_admission_unknown")
+    assert f"Whether its deferred work (task {TARGET}) started is unknown" in line and "Work continues" not in line
+    assert desk.lane == [] and desk.pending == [], "and nothing is sent again"
+
+
 # --- 9. the tool's own claim ----------------------------------------------------------------------------------------
 
 

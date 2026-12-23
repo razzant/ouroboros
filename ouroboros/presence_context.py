@@ -111,6 +111,8 @@ def _previous_turn_line(previous: Mapping[str, Any]) -> str:
                 f"; its record: {json.dumps(record, ensure_ascii=False)}." if record else ".")
         elif status in {"failed", "cancelled", "rejected_duplicate"}:
             work = f" Its deferred work (task {ref}) ended {status}."
+        elif status == "unknown":  # ``promotion_intent.start_held``
+            work = f" Whether its deferred work (task {ref}) started is unknown; nothing starts it again by itself."
         elif status == "absent":
             work = f" Its deferred work (task {ref}) has no task row."
         else:

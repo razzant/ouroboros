@@ -42,6 +42,14 @@ def promotion_intent_notice(task_id: str, result: dict) -> str:
             "elapsed time alone cannot prove this work was not started. A new start_task creates a NEW task id.")
 
 
+def start_held(record: dict) -> bool:
+    """Whether the boot found this start cut in the middle of its admission: nobody admits it any more, nothing sends it
+    again and nobody can tell what began. A start the running program still prepares is not held."""
+    admission = record.get("promotion_admission") or {}
+    return (record.get("status") == "requested" and admission.get("status") == "unconfirmed"
+            and bool(admission.get("reconciled_at")))
+
+
 def refusal_words(reason: Any, detail: Any = "", *, mine: bool = False) -> str:
     """``": <cause>[: <detail>][. <what own work may do instead>]"`` of a refused start: the words the owner's receipts
     read for its code (``project_dialogue.ROUTING_REFUSAL_CAUSES``), or the code itself where that table has none."""
