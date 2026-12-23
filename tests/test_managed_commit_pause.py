@@ -57,7 +57,7 @@ def managed_commit(tmp_path, monkeypatch):
     def tests(*_a, **_kw):
         effects.append("tests")
         if mode["pause"] == "tests":
-            owner_pause.install_fence(drive, "resolver", request_id="after-tests")
+            owner_pause.install_fence(drive, "resolver", request_id=f"after-tests-{len(effects)}")  # each press its own
         return "red tests" if mode["red"] == "tests" else None
 
     def smoke():
