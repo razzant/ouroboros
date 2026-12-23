@@ -1364,6 +1364,9 @@ def test_the_texts_a_model_reads_about_the_kinds_say_what_the_writers_and_reader
     import json
 
     from ouroboros import memory_floor as mf, memory_form_facts as forms
+    from ouroboros.chronicle_lead import LEAD_RULE
+    from ouroboros.chronicle_store import KINDS
+    from ouroboros.memory_fold_receipt import unmarked_fact
     from ouroboros.tools.chronicle import _chronicle_write, _memory_read, chronicle_tools
     from tests.test_memory_reading_follows_delivery import read
 
@@ -1384,6 +1387,10 @@ def test_the_texts_a_model_reads_about_the_kinds_say_what_the_writers_and_reader
     told = tell(ctx, text="A telling.", over=[span(rows[1], rows[1])])["node_id"]
     account = json.loads(_chronicle_write(ctx, kind="account", text="An account.", sources=[page, told]))
     assert account["ok"] and [src["revision"] for src in store.get(account["node_id"])["sources"]] == [page, told] != [fixed, told]
+    # The lead rule names each kind that can stand by its first sentence, all of them in one sentence and no other.
+    can = {kind for kind in KINDS if unmarked_fact({"kind": kind})}
+    assert {kind for kind in KINDS if f"{kind}'s" in LEAD_RULE} == can >= {"telling", "account"}
+    assert tools["chronicle_write"]["description"].count("first sentence is its lead") == 1
     # kind: a record is said anew by a telling over it (a part refuses a telling and an account).
     assert "fold it into a part over it" not in write["kind"]["description"] and "a telling over it" in write["kind"]["description"]
     # story=true lists tellings, and says so.
