@@ -24,9 +24,16 @@ class ModelActRefused(ValueError):
 
 
 _PRIMARY_CHOICES = {"set", "follow", "keep"}
+_WORK_SOURCES = ("owner", *route_choice.CITED_LEAD_SOURCES)
 _MODEL_METADATA_KEYS = ("lead", "started_recipient")
 _ADDITIVE_IDENTITY_KEYS = ("model_role", "model", "use_local_model")
 _PROCESSING_METADATA_KEYS = (route_choice.PROCESSING_KEY,)
+
+
+def work_choice(lead: Mapping | None) -> bool:
+    """A lead my human chose for this very work: their model, one their words or press chose, or their own Follow of
+    Main. Only their next act changes it. A room's or Main's model the work merely inherited is none."""
+    return bool(lead) and (lead.get("source") in _WORK_SOURCES or lead.get("chosen") is True)
 
 
 def primary_choice_id(control: Mapping) -> str:
@@ -197,7 +204,7 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
     decision returns its original answer without rewriting either carrier.
     """
     mine = source == "mind"  # my own choice in Cyber Pro (``switch_model(primary="set")``): it answers for nobody's words
-    if source not in ("owner", *route_choice.CITED_LEAD_SOURCES) and not mine:
+    if source not in _WORK_SOURCES and not mine:
         raise ValueError("A work model act requires an owner source or my own choice")
     from ouroboros.lead_fact import project_lead
     from ouroboros.route_rules import APPROVAL_KEY, INTENT_KEY, LOCAL_KEY, owner_chose
@@ -333,7 +340,7 @@ def _own_act_refusal(row: Mapping, carrier: Any, body: Mapping) -> str:
     computer."""
     from types import SimpleNamespace
 
-    from ouroboros.route_rules import keeps_local, work_choice
+    from ouroboros.route_rules import keeps_local
     from ouroboros.tools.control_models import cyber_pro
 
     work = SimpleNamespace(task_metadata=row.get("metadata") or {})

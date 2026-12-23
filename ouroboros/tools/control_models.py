@@ -169,8 +169,8 @@ def own_choice_refusal(ctx) -> str:
     """Why this work may not take a model by my own decision (``switch_model(primary="set")``), "" where it may: in
     Cyber Pro alone, marked as mine on its card (the owner's decision of 21 December 2026), and never over the model my
     human chose for this very work."""
+    from ouroboros.owner_model import work_choice
     from ouroboros.route_choice import BINDING_REFUSAL, lead_snapshot
-    from ouroboros.route_rules import work_choice
 
     if not cyber_pro(ctx):
         return ("primary='set' is my own choice of this work's model, and only Cyber Pro allows it. Here cite your human's "

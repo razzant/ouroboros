@@ -371,7 +371,7 @@ def _switch_model_entry() -> ToolEntry:
     return ToolEntry("switch_model", {
         "name": "switch_model",
         "description": (
-            "Switch model or effort next round. No args lists models. After host fallback, primary='return'|'wait' goes back. "
+            "Switch model or effort next round. No args lists models. "
             "Models beyond Main/Light need your human's word (owner_words, scope) or, in Cyber Pro, primary='set': "
             "this work's own by your decision, named on its card."
         ),
@@ -389,7 +389,7 @@ def _switch_model_entry() -> ToolEntry:
                        "description": "Next-round effort inside human's range. Main keeps its level outside Cyber Pro (delegate deeper thinking via schedule_subagent(effort=…)); child/evolution/wake moves in range; pinned/model-named focus keeps its level. Empty keeps current."},
             "primary": {"type": "string", "enum": ["return", "wait", "set"],
                         "description": (
-                            "'return'|'wait': back to this turn's primary route (model, role, account policy; Auto stays Auto; "
+                            "After host fallback, 'return'|'wait': back to this turn's primary route (model, role, account policy, "
                             "owner wait choice); effort stays; no model. If it refuses, 'return' retries configured routes, 'wait' waits "
                             "where allowed instead of paid fallbacks (after content-filter stop, ends interrupted). Next real send tests it. "
                             "'set' with model, Cyber Pro: lasting, never over your human's own choice."

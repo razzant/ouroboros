@@ -561,12 +561,6 @@ def _lead(row: Optional[Mapping]) -> Optional[dict]:
     return route_choice.lead_snapshot(((row or {}).get("metadata") or {}).get(route_choice.LEAD_KEY))
 
 
-def work_choice(lead: Optional[Mapping]) -> bool:
-    """A lead my human chose for this very work: their model, one their words or press chose, or their own Follow of
-    Main. Only their next act changes it. A room's or Main's model the work merely inherited is none."""
-    return bool(lead) and (lead.get("source") in _OWNER_ACTS or lead.get("chosen") is True)
-
-
 def owner_act(row: Optional[Mapping]) -> bool:
     """My human chose this work's model (``owner_model``: the act's receipt is durable on the document, and its lead
     is theirs: their own model, one their cited words chose, or an explicit Follow of Main; never my own choice,
