@@ -513,7 +513,7 @@ export function createChatInstance({
     const catchUp = createCatchUp(() => { syncChatStatus(); if (!historyUpdating() && isInstanceVisible()) updateScrollButton(); }, 300, pendingSubmissions,
         () => ({ chatId, sessionId: chatSessionId, localOwnerRow: ownerSends.local }));
     const roomReturn = createRoomHistoryReturn({ ws, connected: wsUp, isHidden: () => document.hidden, catchUp,
-        toolGaps, profile: roomProfile, visit: roomVisit, inFlight: () => historySyncPromise,
+        toolGaps, profile: roomProfile, visit: roomVisit, succeeded: () => lastHistorySyncSucceeded, inFlight: () => historySyncPromise,
         read: args => historyPager.read(args), whenIdle: () => historyPager.whenIdle() });
     const { unopened, canRead: canReadLive } = roomReturn;
     let pendingRestartNotice = '';
@@ -1461,7 +1461,7 @@ export function createChatInstance({
         return () => at === visit && hide === cardHide && !foreignProfile() && (unopened() || socket === ws.ws && wsUp()) && canRefreshRoom();
     }
     const looks = createLookAway({ look: () => { chatDecision.look(); readReceipt.attentionChanged(); }, back: () => {
-        roomReturn.back(); historyResyncScheduler.cancel();
+        if (roomReturn.back()) { historyResyncScheduler.cancel(); asked = null; } else if (asked) scheduleHistorySync(asked.reason);
     } });
     const offerExposedRead = () => readReceipt.note({ discrete: true });
     const hasPaintedHistory = () => lastHistorySyncSucceeded;
@@ -1516,18 +1516,24 @@ export function createChatInstance({
         }
     }
 
-    // A hidden window asks for none: shown again, it reads the whole newest page once (`present`).
-    function scheduleHistorySync(reason, tags = {}) {
-        if (destroyed || leaving || document.hidden) return;
-        historyResyncScheduler.schedule(liveCardBound.isArmed(), { reason, ...tags });
+    // A quiet read asked for and not landed: a room hidden or left sends none, its return asks again.
+    let asked = null;
+    function scheduleHistorySync(reason) {
+        if (destroyed || isReplayActive()) return;
+        asked = { reason };
+        if (!leaving && !document.hidden) historyResyncScheduler.schedule(liveCardBound.isArmed(), asked);
     }
 
     const historyResyncScheduler = createHistoryResyncScheduler({
         isReplayActive,
         // Re-arm if the joined sync fetched its window before the arm.
-        run: tags => historyPager.read({ ...tags, current: canReadLive }).catch(() => {}).then(() => {
-            if (!destroyed && !leaving && lastHistorySyncSucceeded && liveCardBound.isArmed()) scheduleHistorySync('bound_recheck');
-        }),
+        run: tags => {
+            const sent = asked;
+            historyPager.read({ ...tags, current: canReadLive }).catch(() => false).then(landed => {
+                if (landed && asked === sent) asked = null;
+                if (!destroyed && !leaving && lastHistorySyncSucceeded && liveCardBound.isArmed()) scheduleHistorySync('bound_recheck');
+            });
+        },
     });
 
     function applyLiveCardState(summary, groupId, rawTs) {
@@ -3315,7 +3321,8 @@ export function createChatInstance({
             // Leaving during an outage can miss the readiness reset. Keep the boot read before the first open.
             if (!wsUp() && ws.previouslyConnected?.()) hostStart.forget();
             roomWork?.leave(); keepPlace(); leaving = true; looks.wake(); held.owed(); chatDecision.look(true); looks.reset(); visit += 1; historyControls.hideNotice();
-            readReceipt.cancel(); historyReadAbort?.abort(); historyPager.suspend(); historyResyncScheduler.cancel();
+            readReceipt.cancel(); historyReadAbort?.abort(); historyResyncScheduler.cancel();
+            if (historyPager.suspend() || historySyncPromise) asked ||= { reason: 'resume' };
             if (isMain) rowSleep.suspend(); else rowSleep.destroy();
             chatResizeObserver?.disconnect(); reviewHydrator.suspend(); replies.search.close(); taskMaps.closeLists();
             reading.suspend();

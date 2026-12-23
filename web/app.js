@@ -327,16 +327,15 @@ function observeMainRevision(revision, reconcile = true) {
 // the app's start, Main pressed again while shown) lands an unread Main on its newest arrival; a notification leads to
 // the present, unread on that arrival. A return (from another page, a Project closed over it, a window shown again) is
 // chat.js `resume`: left following, that same landing; left in older history, its place, ↓ marked and unread.
-function enterMain(how = 'return', offerRead = true) {
+function enterMain(how = 'return') {
     const shown = mainOnScreen(), unread = shown && mainUnreadCount() > 0;
     // A return keeps its place (owner, 7 Nov 2026): `|| (how === 'return' && unread)` appended here would land every
     // unread return instead, as #2911 alone did; a window shown again keeps its place either way.
     const lands = how === 'land' || how === 'notification';
     if (!lands) void mainChat?.resume?.(unread);
     else if (unread || how === 'notification') void mainChat?.showLatest?.({ arrive: unread, automatic: true });
-    // Its read is offered only while Main is the room on screen. Back from away, its return read is still out: a paint
-    // now would decide before what came is drawn, so the read waits for its reader at the newest message (chat.js).
-    if (shown && offerRead) void acknowledgeMainAfterPaint();
+    // Its read is offered only while Main is the room on screen.
+    if (shown) void acknowledgeMainAfterPaint();
 }
 
 // The shared cursor only moves forward here (a stale answer never revives a read number). Only an answer that
@@ -744,7 +743,7 @@ function syncMainLifetime(how = 'return', showEvent) {
     if (state.activePage !== 'chat' || (navState.activeProjectId && roomCoversMain())) rooms.suspend(mainChat);
     else if (!document.hidden && mainChat.ws.paused) {
         rooms.restore(mainChat, showEvent);
-        enterMain(how, false);
+        enterMain(how);
     }
 }
 document.addEventListener('visibilitychange', (event) => {
@@ -772,9 +771,8 @@ function closeProjectPanel({ sync = true, reveal = false } = {}) {
     // Leaving a Project for Main is a return (enterMain), made here beside it; covered, it is Main's coming back
     // (syncMainLifetime, in the sync above or here). A reveal keeps its anchor.
     if (!activeId || state.activePage !== 'chat' || reveal) return;
-    if (beside) { enterMain(); return; }
-    if (!sync) syncMainLifetime();
-    void acknowledgeMainAfterPaint();  // Main is the room on screen again: what came while it was covered is read now
+    if (beside) enterMain();
+    else if (!sync) syncMainLifetime();
 }
 
 async function openProjectPanel(project, { closeDrawer = true, openOnly = false, taskId = '', quizId = '', sourceReveal = null, answer = null, pointer = false, latest = false, map = false } = {}) {

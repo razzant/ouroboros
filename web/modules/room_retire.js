@@ -12,8 +12,8 @@
  * for its return, the rows the host showed before writing them and their receipts (chat.js `keeps`), no state
  * snapshot reaches it (chat.js), its reads have stopped and no late read is drawn (chat.js), while its DOM, draft,
  * staged files, disclosures and place stay. Main, the room returned to most, also keeps undrawn what it would draw
- * (`keeps`, as in a hidden window): back, it draws that at once, before any read, then reads once quietly, as a
- * catch-up only for what it could not keep or still owed (chat.js `back`). A Project room another place replaces
+ * (`keeps`, as in a hidden window): back, it draws that at once and reads only what it could not keep, what failed or
+ * what it still owed (chat.js `back`). A Project room another place replaces
  * (`retire`, `putAway`) also closes the
  * reader or file dialog it opened and pauses what it plays, as when such rooms were destroyed; a room merely suspended
  * (`suspend`: Main behind another page or a Project) keeps both, its caller closing what would cover the next place. A
@@ -463,8 +463,8 @@ export function createCatchUp(changed, bound = 300, pending = null, owner = null
     };
 }
 
-/** History at a connection or look boundary. A return tracks one canonical read even when it owes no recovery. */
-export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, toolGaps, profile, visit, inFlight, read, whenIdle }) {
+/** History at a connection or look boundary: what a room asks for then, one canonical read at most. */
+export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, toolGaps, profile, visit, succeeded, inFlight, read, whenIdle }) {
     let heardOpen = false, seenSocket = connected(), closed = false, deferredOpen = null;
     // An absence before the first socket cannot be settled by HTTP alone. Keep the obligation on the first
     // open, separate from ordinary catch-up debt so restoring scroll cannot start a duplicate newest read.
@@ -554,18 +554,22 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, tool
             toolGaps.open(deliveryGap || event?.failedSetup === true, recover || !before ? null : cover);
             return { first, reconnect, reopened, flight, current };
         },
+        // Whether a whole newest page answers this return: one it starts, or one still to come.
         back() {
-            if (!catchUp.newestRequest) return;  // the first snapshot itself will be new enough
+            if (!catchUp.newestRequest) return true;  // the first snapshot itself will be new enough
             // A return during connection setup leaves its debt for the first open. One already deferred from
             // replay or before focus has not asked for bytes yet and can cover the updated boundary itself.
-            if (unopened()) { missedBeforeOpen = true; return; }
-            if (deferredOpen && catchUp.reading === deferredOpen) return catchUp.owe();
-            if (!canRead()) return;
-            const gap = catchUp.owed;
-            claim();  // a quiet read not yet sent goes as this one, and stays quiet
+            if (unopened()) { missedBeforeOpen = true; return true; }
+            if (deferredOpen && catchUp.reading === deferredOpen) { catchUp.owe(); return true; }
+            if (!canRead()) return false;
+            const gap = catchUp.owed, proof = claim();  // a quiet read not yet sent goes as this one, and stays quiet
+            // Kept frames are the present, as in a room that stayed on screen: only what was missed or failed is read. A
+            // newest page still on its way answers for itself.
+            if (!gap && !proof && (succeeded() || inFlight())) return false;
             const reason = catchUp.reconnectOwed ? 'reconnect' : 'resume';
             // Older physical work may finish painting, but only its successor can pay for this return.
             start(current => check(reason, current), visit(), gap ? reason : '');
+            return true;
         },
     };
 }
@@ -704,7 +708,7 @@ export function createHeldAdmission({ feed, chatId = 1, thread, log, showsQuesti
 
 /** A window's look-aways (chat.js), from its own events (`watch`, heard while the room is not away: `left`). A hide,
  * show, blur or focus ends a look (`look`, chat_decision). A hide, or a blur out of the page (not into a frame of it),
- * starts a look-away; the show or the focus that ends it reads once (`back`, told whether the kept frames gave an open):
+ * starts a look-away; the show or the focus that ends it is one return (`back`, told whether the kept frames gave an open):
  * a focus after a show, or a hide after a blur, adds none. The room's own steps follow a hide (`hidden`) and make a show
  * (`shown`, which ends with `show`); a read the hidden window holds back waits for that show or for the room's leaving
  * (`whenShown`, `wake`). */

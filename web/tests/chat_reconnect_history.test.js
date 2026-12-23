@@ -456,11 +456,11 @@ test('close aborts in-flight reads, wakes waiting receipt/showLatest immediately
 
 // Owner 2026-12-10 (option 1): a window hidden on a live connection leaves the room shown in it live. What the socket
 // brings while hidden is kept undrawn, asks no read and earns no credit; the moment the window is shown it is drawn,
-// readable and copyable before any HTTP; the return then reconciles once with the whole newest page, quietly, never
-// saying Updating…, and saved rows that echo the live ones keep one node each. A disconnect meanwhile is a real gap:
-// once shown, its reconnect reads whole and says so.
+// readable and copyable. Nothing was missed, so the return asks history for nothing, as a room that stayed on screen;
+// the read of the new revision then takes the saved rows, which keep one node each with the live ones they echo. A
+// disconnect meanwhile is a real gap: once shown, its reconnect reads whole and says so.
 for (const room of ['Main', 'Project']) {
-    test(`a hidden window leaves ${room} live and its return reconciles quietly, without duplicates`, async (t) => {
+    test(`a hidden window leaves ${room} live and a return that missed nothing asks for nothing`, async (t) => {
         const chatId = room === 'Main' ? 1 : 2;
         const r = makeReconnectRoom(t, { chatId });
         await until(() => r.reads.length === 1);
@@ -497,28 +497,24 @@ for (const room of ['Main', 'Project']) {
         assert.equal(r.credits(), creditsBefore, 'nothing counts as read while hidden');
         for (const word of words) assert.equal(holding(word).length, 0, `${word}: kept, not drawn while hidden`);
 
-        // The host saved the same rows; the return's read brings them, and history adopts them in place.
+        // The host saved the same rows; the read of their revision brings them, and history adopts them in place.
         frames.forEach((frame, i) => r.rows.push({ ...frame, text: frame.content, history_id: `chat:${i + 2}`,
             history_position: { source: 'chat', offset: i + 2 }, ...(frame.role === 'user'
                 ? { ingress_accepted: true, ingress_dispatched: true } : {}) }));
-        const release = r.hold('newest');
         r.setHidden(false);
         for (const word of words) {
             const [bubble] = holding(word);
             assert.ok(bubble, `${word}: readable at once on return`);
             assert.ok(bubble.querySelector('.chat-message-copy'), `${word}: Copy is there before any read`);
         }
-        await new Promise(resolve => setTimeout(resolve, 1100));  // its 700 ms debounce, then past the 300 ms bound
-        assert.equal(r.reads.length, 2);
+        await new Promise(resolve => setTimeout(resolve, 1100));  // the history resync's debounce, then the 300 ms bound
+        assert.equal(r.reads.length, 1, 'every frame was kept: the return asks history for nothing');
         assert.ok(r.stateReads() > stateBefore, 'shown again, the state its frames asked for is read');
-        assert.deepEqual([r.reads[1].mode, r.reads[1].reason, r.reads[1].decision], ['newest', 'resume', 'explicit_whole'],
-            'one whole read of the newest page');
-        assert.notEqual(r.status(), 'Updating…', 'an ordinary reconciliation is quiet');
-        release();
-        await quiet();
+        assert.notEqual(r.status(), 'Updating…', 'an ordinary return is quiet');
+        await r.instance.refreshHistory({ revision: r.rows.length });  // app.js: the state names the saved revision
         for (const word of words) assert.equal(holding(word).length, 1, `${word}: one node after history`);
         assert.deepEqual(holding(words[1])[0].dataset.historyId, 'chat:3', 'the live answer took its saved row');
-        assert.equal(r.reads.length, 2);
+        assert.deepEqual(r.reads.slice(1).map(({ mode, reason }) => [mode, reason]), [['after', 'read_receipt']]);
 
         // A real gap while hidden is said: once shown, the reconnect reads the newest page whole and Updating… shows past
         // its bound. What came before the close is that gap's, not kept.
@@ -562,11 +558,9 @@ for (const follows of [false, true]) test(`a window shown again draws its kept w
     r.setHidden(true);
     r.rawWs.emit('chat', { role: 'assistant', chat_id: 1, content: 'Kept while hidden', ts: ts(50),
         row_address: `row:1@${ts(50)}#000000000050`, task_id: 'root-50', root_task_id: 'root-50' });
-    r.hold('newest');
     r.setHidden(false);
     assert.equal(feed.querySelectorAll('.chat-bubble').filter(n => n.innerHTML.includes('Kept while hidden')).length, 1,
-        'drawn at once, its whole read still held');
-    assert.equal(r.reads.at(-1).reason, 'resume');
+        'drawn at once');
     nextFrame(); nextFrame();
     if (follows) assert.equal(feed.scrollTop, feed.scrollHeight, 'the follower is at the newest message');
     else assert.equal(feed.scrollTop, before, 'the reader up keeps the place read');
@@ -590,27 +584,23 @@ test('a mouse held between the two return frames keeps the text in place until r
     assert.equal(feed.scrollTop, end());
     r.setHidden(true);
     live(50, 'Kept while away');
-    // Hold the whole-page reconciliation so only live delivery affects these frames.
-    const release = r.hold('newest');
     r.setHidden(false); nextFrame();
-    assert.equal(r.reads.at(-1).reason, 'resume');
     const [kept] = bubbles('Kept while away');
-    assert.ok(kept?.isConnected, 'the kept row is drawn before HTTP completes');
+    assert.ok(kept?.isConnected, 'the kept row is drawn at once');
     assert.equal(feed.scrollTop, end(), 'the first positioning frame reaches the kept row');
     layOut(feed);
     const before = [feed.scrollTop, kept.getBoundingClientRect().top];
     r.pointer('pointerdown', kept);
-    // Keep the after-start arrival in the live lane; the held full page already contains the first row.
     live(51, 'Arrived during press');
     assert.equal(end() - before[0], 20, 'the newer row moved the end by one row');
     nextFrame(); nextFrame(); nextFrame();
     assert.deepEqual([feed.scrollTop, kept.getBoundingClientRect().top], before, 'the held text did not move as the end grew');
     r.pointer('pointerup', kept);
     nextFrame(); nextFrame(); nextFrame();
-    assert.equal(feed.scrollTop, end(), 'release follows the new end, before HTTP can do so');
-    release(); await quiet();
+    assert.equal(feed.scrollTop, end(), 'release follows the new end');
+    await quiet();
     assert.deepEqual([bubbles('Kept while away').length, bubbles('Arrived during press').length], [1, 1]);
-    assert.equal(r.reads.length, 2, 'one quiet return read');
+    assert.equal(r.reads.length, 1, 'live delivery alone affected these frames');
 
     live(52, 'Ordinary follow');
     assert.equal(feed.scrollTop, end());
@@ -679,24 +669,21 @@ test('window return keeps a mounted live reading row before HTTP can give it a h
     r.go(row);
     assert.equal(row.getBoundingClientRect().top, 0, 'an unkeyed live row is the first readable row, above the end');
     r.writes.length = 0;
-    const credits = r.credits(), release = r.hold('newest');
-    try {
-        r.setHidden(true);
-        r.live(38, 'Kept below the passage');
-        nextFrame(); nextFrame();
-        assert.deepEqual(r.writes, [], 'the hidden feed does not scroll');
-        assert.equal(r.bubble('Kept below the passage'), undefined);
-        assert.equal(r.credits(), credits, 'a hidden frame earns no read credit');
-        r.setHidden(false);
-        assert.ok(r.bubble('Kept below the passage')?.isConnected);
-        assert.equal(r.reads.at(-1).reason, 'resume');
-        nextFrame(); nextFrame(); nextFrame();
-        assert.ok(!toastMessages(globalThis.document.body).includes('Saved position could not be restored exactly.'),
-            'showing a live feed does not attempt to restore a saved bookmark');
-        assert.equal(r.bubble('Unsaved live passage'), row);
-        assert.equal(row.getBoundingClientRect().top, 0);
-        assert.deepEqual(r.writes, []);
-    } finally { release(); }
+    const credits = r.credits();
+    r.setHidden(true);
+    r.live(38, 'Kept below the passage');
+    nextFrame(); nextFrame();
+    assert.deepEqual(r.writes, [], 'the hidden feed does not scroll');
+    assert.equal(r.bubble('Kept below the passage'), undefined);
+    assert.equal(r.credits(), credits, 'a hidden frame earns no read credit');
+    r.setHidden(false);
+    assert.ok(r.bubble('Kept below the passage')?.isConnected);
+    nextFrame(); nextFrame(); nextFrame();
+    assert.ok(!toastMessages(globalThis.document.body).includes('Saved position could not be restored exactly.'),
+        'showing a live feed does not attempt to restore a saved bookmark');
+    assert.equal(r.bubble('Unsaved live passage'), row);
+    assert.equal(row.getBoundingClientRect().top, 0);
+    assert.deepEqual(r.writes, []);
 });
 
 test('a task disclosure above held text compensates its height on the first return frame', async t => {
@@ -734,7 +721,7 @@ test('a task disclosure above held text compensates its height on the first retu
 
 for (const [growth, narrower = false] of [['after show'], ['during Hide'], ['none'], ['after show', true]]) test(
     `a history reply during Hide keeps the mounted passage with Details growth ${growth}${narrower ? ' and a narrower client box' : ''}`, async t => {
-    const r = returnWithReadingPlace(t);
+    const r = returnWithReadingPlace(t, { afterCursor: false });
     await until(() => r.instance.hasPaintedHistory());
     const card = walkCard(r.feed, 'the-card');
     card.querySelector('[data-live-disclosure]').click();
@@ -749,7 +736,7 @@ for (const [growth, narrower = false] of [['after show'], ['during Hide'], ['non
 
     const oldPage = r.hold('newest');
     r.pushAssistant(38, { content: 'Arrived only in the HTTP page' });
-    r.setFocused(false); r.setFocused(true);  // start a quiet newest read while still shown
+    void r.instance.refreshHistory({ revision: 2 });  // a quiet newest read asked while still shown
     await until(() => r.reads.length === 2);
     assert.equal(r.bubble('Arrived only in the HTTP page'), undefined);
     const credits = r.credits();
@@ -768,27 +755,22 @@ for (const [growth, narrower = false] of [['after show'], ['during Hide'], ['non
     assert.equal(r.credits(), credits, 'the pre-Hide read earns no hidden read credit');
     assert.deepEqual(r.writes, [], 'the hidden write does not scroll');
 
-    const freshPage = r.hold('newest');
-    try {
-        r.setHidden(false);  // no socket frame, disclosure click or reading gesture after showing
-        assert.equal(r.reads.length, 3);
-        assert.equal(r.reads[2].reason, 'resume');
-        assert.notEqual(r.status(), 'Updating…');
-        assert.equal(row.getBoundingClientRect().top, 0, 'the same passage is in place as soon as the window returns');
-        assert.equal(r.feed.querySelectorAll('[data-history-id]').find(n => n.dataset.historyId === 'chat:14'), row);
-        assert.equal(walkCard(r.feed, 'the-card'), card);
-        assert.equal(card.dataset.expanded, '1');
-        if (growth === 'after show') {
-            card.extraHeight = 25;
-            assert.ok(r.resize(card), 'the earlier card is observed again before the return read');
-        }
-        assert.equal(row.getBoundingClientRect().top, 0, 'asynchronous Details growth above the passage is compensated before the return read');
-        assert.deepEqual(r.writes, growth === 'none' ? [] : [top + 25]);
-        nextFrame(); nextFrame();
-        assert.equal(row.getBoundingClientRect().top, 0);
-        assert.equal(r.reads.length, 3, 'only one quiet return read');
-        assert.ok(!toastMessages(globalThis.document.body).includes('Saved position could not be restored exactly.'));
-    } finally { freshPage(); }
+    r.setHidden(false);  // no socket frame, disclosure click or reading gesture after showing
+    assert.notEqual(r.status(), 'Updating…');
+    assert.equal(row.getBoundingClientRect().top, 0, 'the same passage is in place as soon as the window returns');
+    assert.equal(r.feed.querySelectorAll('[data-history-id]').find(n => n.dataset.historyId === 'chat:14'), row);
+    assert.equal(walkCard(r.feed, 'the-card'), card);
+    assert.equal(card.dataset.expanded, '1');
+    if (growth === 'after show') {
+        card.extraHeight = 25;
+        assert.ok(r.resize(card), 'the earlier card is observed again at once');
+    }
+    assert.equal(row.getBoundingClientRect().top, 0, 'asynchronous Details growth above the passage is compensated');
+    assert.deepEqual(r.writes, growth === 'none' ? [] : [top + 25]);
+    nextFrame(); nextFrame();
+    assert.equal(row.getBoundingClientRect().top, 0);
+    assert.equal(r.reads.length, 2, 'the page that landed while hidden answered: the return asks for nothing');
+    assert.ok(!toastMessages(globalThis.document.body).includes('Saved position could not be restored exactly.'));
 });
 
 test('window return resumes a genuinely pending saved-place restoration', async t => {
@@ -815,7 +797,7 @@ test('window return resumes a genuinely pending saved-place restoration', async 
 
 // The page's one socket brings every room's frames, each also as `message` (ws.js). A room in a hidden window keeps only
 // its own, so another room's flood neither fills its bound (its own words would be lost and its return read as a gap)
-// nor is drawn; and a history read it had scheduled just before the window hid does not start while hidden.
+// nor is drawn; and a history read it had scheduled just before the window hid starts at its return, not while hidden.
 for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) test(`${room} in a hidden window keeps its own frames through another room's flood and starts no scheduled read`, async (t) => {
     const r = makeReconnectRoom(t, { chatId });
     await until(() => r.reads.length === 1);
@@ -840,16 +822,94 @@ for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) test(`${room} in a
     await new Promise(resolve => setTimeout(resolve, 800));
     assert.equal(r.reads.length, 1, 'the read it had scheduled does not start while hidden');
     assert.equal(holding('Mine while hidden').length, 0, 'nothing is drawn while hidden');
-    const release = r.hold('newest');
     r.setHidden(false);
     assert.equal(holding('Mine while hidden').length, 1, 'its own words, kept through 1 200 frames of another room, read at once');
     assert.equal(holding('Elsewhere').length, 0, 'another room\'s are not drawn here');
     await new Promise(resolve => setTimeout(resolve, 1100));
-    assert.equal(r.reads.length, 2);
-    assert.deepEqual([r.reads[1].mode, r.reads[1].reason], ['newest', 'resume'], 'one quiet reconciliation, no gap to catch up');
+    assert.deepEqual(r.reads.slice(1).map(({ mode, reason }) => [mode, reason]), [['after', 'settled']],
+        'the read the hide cut is asked once, and no gap is caught up');
     assert.notEqual(r.status(), 'Updating…');
-    release();
+});
+
+// A card that ends asks one quiet read, the only cure for what its frames lost (chat.js `asked`). It is owed until it
+// lands, whatever cut it: the return asks for it once more and the next return for nothing.
+const endCard = async (r, task = 'own-1') => {
+    const log = data => r.rawWs.emit('log', { type: 'log', chat_id: 1, data: { task_id: task, chat_id: 1, ts: ts(1), ...data } });
+    log({ type: 'tool_call', tool: 'read_file' });
     await quiet();
+    log({ type: 'task_done', status: 'completed' });
+};
+const QUIET_CUTS = {
+    'the hide stopped its timer': async (r, cover) => { await endCard(r); cover(); await pause(800); },
+    'the hide found it queued behind another read': async (r, cover) => {
+        const first = r.hold('after');
+        r.pushAssistant(2);
+        void r.instance.refreshHistory({ revision: 2 });
+        await until(() => r.reads.length === 2);
+        await endCard(r);
+        await pause(800);
+        cover(); first(); await quiet();
+    },
+    'the host refused it while hidden': async (r, cover) => {
+        const refused = r.hold('after');
+        r.setWindow({ complete: false, truncated_by: ['chat_projection_failed'] });
+        await endCard(r);
+        await pause(800);
+        r.setWindow(null);
+        cover(); refused(); await quiet();
+    },
+    'the card ended while hidden, by its own result read': async (r, cover) => {
+        const child = { chat_id: 1, role: 'assistant', is_progress: true, task_id: 'root-1', subagent_task_id: 'kid-1', parent_task_id: 'root-1',
+            root_task_id: 'root-1', delegation_role: 'subagent', subagent_role: 'scout', subagent_event: 'progress', content: 'Looking', ts: ts(1) };
+        r.rawWs.emit('chat', child);
+        await endCard(r, 'root-1');
+        await until(() => r.children.length === 1);
+        await pause(800);  // the root's own read has landed
+        cover(); r.children[0]({ task_id: 'kid-1', status: 'completed' }); await quiet();
+    },
+    'Main was left while it was out': async (r, cover) => { r.hold('after'); await endCard(r); await pause(800); cover(); await quiet(); },
+    'Main was left while the read of a new revision was out': async (r, cover) => {
+        r.hold('after');
+        r.pushAssistant(2);
+        void r.instance.refreshHistory({ revision: 2 });
+        await until(() => r.reads.length === 2);
+        cover(); await quiet();
+    },
+};
+for (const [cut, make] of Object.entries(QUIET_CUTS)) test(`a quiet read is asked again by the return: ${cut}`, async (t) => {
+    const children = [];
+    const r = makeReconnectRoom(t, { chatId: 1, detail: () => new Promise(resolve => {
+        children.push(body => resolve({ ok: true, status: 200, json: async () => body }));
+    }) });
+    await until(() => r.instance.hasPaintedHistory());
+    await quiet();
+    const nav = mainNavigation(t, r, 'Settings');
+    const [cover, uncover] = cut.startsWith('Main was left') ? [nav.away, nav.back] : [() => r.setHidden(true), () => r.setHidden(false)];
+    let hiddenAt;
+    await make(Object.assign(r, { children }), () => { cover(); hiddenAt = r.reads.length; });
+    assert.equal(r.reads.length, hiddenAt, 'nothing is asked while nobody sees it');
+    uncover();
+    await pause(1100);
+    assert.deepEqual(r.reads.slice(hiddenAt).map(({ mode, reason }) => [mode, reason]),
+        [[cut.includes('refused') ? 'newest' : 'after', cut.includes('new revision') ? 'resume' : 'settled']], 'once');
+    assert.notEqual(r.status(), 'Updating…', 'quietly');
+    cover(); uncover();
+    await pause(1100);
+    assert.equal(r.reads.length, hiddenAt + 1, 'it landed: the next return asks for nothing');
+});
+
+test('a quiet read that lands while the window is hidden is not asked again', async (t) => {
+    const r = makeReconnectRoom(t, { chatId: 1 });
+    await until(() => r.instance.hasPaintedHistory());
+    await quiet();
+    const late = r.hold('after');
+    await endCard(r);
+    await until(() => r.reads.length === 2, 2000);
+    r.pushAssistant(2);
+    r.setHidden(true); late(); await quiet();
+    r.setHidden(false);
+    await pause(1100);
+    assert.deepEqual(r.reads.map(({ mode, reason }) => [mode, reason]), [['newest', 'open'], ['after', 'settled']]);
 });
 
 // The page's own state reads go on (a reconnect, the registry's change: app.js). One landing while the window is hidden
@@ -1148,17 +1208,14 @@ test('Main: a healthy Settings return reads preferences and one census for its l
     for (let n = 0; n < 2; n++) r.rawWs.emit('typing', { chat_id: 1, client_message_id: cmid });
     mainDelivery(r, 2, 'chat', { content: 'Already delivered' });
     mainDelivery(r, 3, 'quiz', { task_id: 't-kept', quiz_id: 'q-kept', question: 'Already delivered question', options: [{ label: 'Yes' }] });
-    const release = r.holdHistory();
-    t.after(release);
     nav.back();
     assert.ok(r.messages.querySelector('.chat-quiz-option'), 'the question paints with its controls before the slow reads');
     assert.ok(r.messages.querySelectorAll('.chat-bubble').some(row => row.innerHTML.includes('Already delivered')));
+    assert.equal(r.instance.forJump(), null, 'no read is out, so a jump waits for none');
     await quiet();
-    assert.deepEqual([r.prefRequests(), r.stateFetches(), r.reads.length], counts.map(count => count + 1));
+    assert.deepEqual([r.prefRequests(), r.stateFetches(), r.reads.length], [counts[0] + 1, counts[1] + 1, counts[2]],
+        'history is asked for nothing');
     assert.notEqual(r.status(), 'Sending…', 'the linked start is settled after the shared census');
-    release();
-    await until(() => r.shown().includes('chat:2'));
-    assert.equal(r.reads.at(-1).reason, 'resume');
 });
 
 test('Main: a known unread arrival on a healthy return shows pending ↓ and then Retry if the saved source was cut', async t => {
@@ -1171,6 +1228,7 @@ test('Main: a known unread arrival on a healthy return shows pending ↓ and the
     const release = r.hold('newest');
     t.after(release);
     nav.back();
+    void r.instance.refreshHistory({ revision: 2 });  // app.js enterMain offers the known unread revision its read
     const latest = r.instance.page.querySelector('.chat-scroll-bottom-btn');
     assert.ok(latest.classList.contains('visible'), 'pending unread is visible even at the retained end');
     assert.equal(latest.getAttribute('aria-busy'), 'true');
@@ -1186,12 +1244,14 @@ test('Main: a known unread arrival on a healthy return shows pending ↓ and the
     latest.click();
     await until(() => r.shown().includes('chat:2') && latest.getAttribute('aria-busy') === 'false');
     assert.notEqual(latest.getAttribute('aria-label'), 'Retry loading latest messages');
-    assert.deepEqual(r.reads.map(read => read.mode), ['newest', 'newest', 'newest']);
+    assert.deepEqual(r.reads.map(read => read.mode), ['newest', 'after', 'newest', 'newest']);
 });
 
-for (const cancel of [false, true]) test(`Main: missing task jump ${cancel ? 'yields to focus' : 'joins the quiet return'}`, async t => {
-    const r = makeReconnectRoom(t, { chatId: 1 });
+for (const cancel of [false, true]) test(`Main: missing task jump ${cancel ? 'yields to focus' : 'joins the read a return owes'}`, async t => {
+    const r = makeReconnectRoom(t, { chatId: 1, afterCursor: false });
     await until(() => r.instance.hasPaintedHistory());
+    r.failNextHistory();
+    await r.instance.refreshHistory({ revision: 2 });
     const nav = mainNavigation(t, r, 'Settings');
     const address = 'task:update-writer';
     nav.away();
@@ -1211,10 +1271,11 @@ for (const cancel of [false, true]) test(`Main: missing task jump ${cancel ? 'yi
     release();
     assert.equal(await jump, !cancel);
     await until(() => r.instance.drawsSource(address));
-    assert.deepEqual(r.reads.map(({ mode, reason }) => [mode, reason]), [['newest', 'open'], ['newest', 'resume']]);
+    assert.deepEqual(r.reads.map(({ mode, reason }) => [mode, reason]),
+        [['newest', 'open'], ['newest', 'read_receipt'], ['newest', 'resume']]);
 });
 
-test('an expanded timeline paints a retained burst before HTTP with one scroll snapshot', async t => {
+test('an expanded timeline paints a retained burst at once with one scroll snapshot', async t => {
     const r = returnWithReadingPlace(t, { timelineText: true });
     await until(() => r.instance.hasPaintedHistory());
     const card = walkCard(r.feed, 'the-card');
@@ -1236,8 +1297,6 @@ test('an expanded timeline paints a retained burst before HTTP with one scroll s
         role: 'assistant', chat_id: 2, task_id: 'the-card', is_progress: true, narration: true,
         content: `Kept line ${n}`, ts: ts(step + 50),
     });
-    const release = r.holdHistory();
-    t.after(release);
     r.setHidden(true);
     for (let n = 1; n <= 12; n++) progress(n);
     progress(12, 13); // Ordinary root progress with the same words updates the existing line.
@@ -1245,13 +1304,12 @@ test('an expanded timeline paints a retained burst before HTTP with one scroll s
     scrollReads.length = 0;
     r.setHidden(false);
     assert.deepEqual(timeline.children.slice(before).map(row => row.querySelector('.chat-live-line-title')?.textContent.trim()),
-        Array.from({ length: 12 }, (_, i) => `Kept line ${i + 1}`), 'each distinct row is mounted in order while history is held');
+        Array.from({ length: 12 }, (_, i) => `Kept line ${i + 1}`), 'each distinct row is mounted in order at once');
     assert.deepEqual(scrollReads, [before], 'one scroll snapshot before any of the retained rows is drawn');
     assert.equal(timeline.scrollTop, 12);
     assert.equal(timeline.firstElementChild, earlier);
     assert.equal(card.querySelector('[data-live-disclosure]'), details);
     assert.equal(globalThis.document.activeElement, details);
-    assert.equal(r.reads.at(-1).reason, 'resume');
 });
 
 test('Main: showing while Settings still covers it keeps later arrivals through a near-full progress hold', async t => {
@@ -1270,18 +1328,16 @@ test('Main: showing while Settings still covers it keeps later arrivals through 
     await quiet();
     const bootReads = r.stateFetches();
     assert.deepEqual([delivered(), r.reads.length, bootReads], [0, 1, 1]);
-    const release = r.holdHistory();
-    t.after(release);
     nav.back();
-    assert.equal(delivered(), 1, 'ordinary dialogue paints before the HTTP read');
+    assert.equal(delivered(), 1, 'ordinary dialogue paints at once');
     assert.ok(r.messages.querySelector('.chat-quiz-option'), 'the retained question also paints on uncover');
-    await until(() => r.reads.length === 2);
     await quiet();
     assert.equal(r.stateFetches() - bootReads, 1, 'a burst plus a quiz and return do not buy a follow-up census');
-    release();
-    await until(() => r.shown().includes('chat:2'));
+    assert.equal(r.reads.length, 1, 'nor a history read');
+    await r.instance.refreshHistory({ revision: r.rows.length });
+    assert.ok(r.shown().includes('chat:2'));
     assert.equal(delivered(), 1, 'saved and retained arrivals keep one node');
-    assert.deepEqual(r.reads.map(read => read.mode), ['newest', 'newest']);
+    assert.deepEqual(r.reads.map(read => read.mode), ['newest', 'after']);
 });
 
 test('Main: leaving again during a real reconnect does not turn the outstanding gap into a quiet return', async (t) => {
@@ -1944,41 +2000,70 @@ for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) test(`${room}: a c
 });
 
 // The owner's own desktop: the window stays on screen behind another app's, so only its focus goes. What came meanwhile
-// was drawn live; an older row corrected meanwhile reaches it by one quiet whole read on focus. A blur and a hide of one
-// look-away read once, and focus moving into a frame of this page is no look-away.
-for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) test(`${room}: focus back on a window left on screen reads its page once, quietly`, async (t) => {
+// was drawn live, a correction in its place, so the focus asks for nothing. A newest read that failed is asked again by
+// the next return, whichever ends the look-away, once for a blur and a hide of one; focus moving into a frame of this
+// page is no look-away.
+for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) test(`${room}: focus back asks for nothing, a failed newest read for one whole page`, async (t) => {
     const first = `row:${chatId}@${ts(1)}#000000000001`;
-    const r = makeReconnectRoom(t, { chatId, initialRows: [{ role: 'assistant', chat_id: chatId, text: 'First words',
+    const r = makeReconnectRoom(t, { chatId, afterCursor: false, initialRows: [{ role: 'assistant', chat_id: chatId, text: 'First words',
         content: 'First words', ts: ts(1), history_id: 'chat:1', history_position: { source: 'chat', offset: 1 }, row_address: first,
         task_id: 'root-1', root_task_id: 'root-1' }] });
     await until(() => r.reads.length === 1);
     await quiet();
     const holding = word => r.messages.querySelectorAll('.chat-bubble').filter(node => node.querySelector('.message')?.innerHTML.includes(word));
+    const latest = r.instance.page.querySelector('.chat-scroll-bottom-btn');
+    const asked = from => r.reads.slice(from).map(({ mode, reason }) => [mode, reason]);
     r.setFocused(false);
-    r.rows.push({ role: 'assistant', chat_id: chatId, text: 'Corrected words', content: 'Corrected words', ts: ts(2),
-        history_id: 'chat:2', history_position: { source: 'chat', offset: 2 }, row_address: `row:${chatId}@${ts(2)}#000000000002`,
-        version_of: { address: first, version: 2 }, task_id: 'root-1', root_task_id: 'root-1' });
+    const corrected = { role: 'assistant', chat_id: chatId, content: 'Corrected words', ts: ts(2), row_address: `row:${chatId}@${ts(2)}#000000000002`,
+        version_of: { address: first, version: 2 }, task_id: 'root-1', root_task_id: 'root-1' };
+    r.rows.push({ ...corrected, text: corrected.content, history_id: 'chat:2', history_position: { source: 'chat', offset: 2 } });
+    r.rawWs.emit('chat', corrected);
     r.setFocused(true);
     await pause(1100);
-    assert.deepEqual(r.reads.slice(1).map(({ mode, reason }) => [mode, reason]), [['newest', 'resume']], 'one whole read');
-    assert.notEqual(r.status(), 'Updating…', 'quiet');
     assert.deepEqual([holding('Corrected words').length, holding('First words').length], [1, 0], 'the correction, in its place');
-    r.setFocused(false); r.setHidden(true); r.setHidden(false); r.setFocused(true);
-    await pause(1100);
-    assert.equal(r.reads.length, 3, 'a blur, a hide, a show and a focus: one look-away, one read');
-    globalThis.document.activeElement = { tagName: 'IFRAME' };
-    r.setFocused(false); r.setFocused(true);
-    await pause(1100);
-    assert.equal(r.reads.length, 3, 'focus into a frame of this page reads nothing');
-    r.setFocused(false);
-    await quiet();
-    r.setFocused(true);  // an app switch can leave the inner frame as the activeElement
-    await until(() => r.reads.length === 4);
-    assert.equal(r.reads.at(-1).reason, 'resume');
+    assert.equal(r.reads.length, 1, 'nothing was missed, so nothing is asked');
+
+    for (const [how, returns] of [['a blur and a hide', () => { r.setFocused(false); r.setHidden(true); r.setHidden(false); r.setFocused(true); }],
+        ['an app switch from an inner frame', () => {
+            globalThis.document.activeElement = { tagName: 'IFRAME' };
+            r.setFocused(false); r.setFocused(true);
+        }]]) {
+        r.failNextHistory();
+        const read = r.reads.length;
+        await r.instance.refreshHistory({ revision: 2 });
+        assert.deepEqual(asked(read), [['newest', 'read_receipt']], `${how}: the read that failed`);
+        returns();
+        if (how !== 'a blur and a hide') {
+            await quiet();
+            assert.equal(r.reads.length, read + 1, 'focus into a frame of this page reads nothing');
+            r.setFocused(false);
+            await quiet();
+            r.setFocused(true);
+        }
+        await pause(1100);
+        assert.deepEqual(asked(read + 1), [['newest', 'resume']], `${how}: asked again, once`);
+        assert.notEqual(r.status(), 'Updating…', 'quiet');
+        assert.notEqual(latest.getAttribute('aria-label'), 'Retry loading latest messages');
+        assert.ok(!r.mount.innerHTML.includes('Retry loading messages'), 'no Retry is left');
+    }
     globalThis.document.activeElement = null;
+    const healed = r.reads.length;
+    r.setHidden(true); r.setHidden(false);
+    await pause(1100);
+    assert.equal(r.reads.length, healed, 'healed, the next return asks for nothing');
+
+    r.failNextHistory();
+    await r.instance.refreshHistory({ revision: 2 });
+    const onItsWay = r.hold('newest');
+    r.setHidden(true); r.setHidden(false);
+    await until(() => r.reads.length === healed + 2);
+    r.setFocused(false); r.setFocused(true);
+    onItsWay();
+    await pause(1100);
+    assert.equal(r.reads.length, healed + 2, 'a return while the newest page is on its way asks for no second one');
 });
 
-test('Main return starts the whole read before a state snapshot can ask history to certify an unread revision', async (t) => {
+test('Main: after a return the state snapshot that names an unread revision asks for its one cheap read', async (t) => {
     const r = makeReconnectRoom(t, { chatId: 1 });
     await until(() => r.instance.hasPaintedHistory());
     const source = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
@@ -1991,21 +2076,21 @@ test('Main return starts the whole read before a state snapshot can ask history 
         mainUnreadCount: () => state.mainVisibleRevision - state.mainSeenRevision,
         fetchJson: async (_url, init) => { const body = JSON.parse(init.body); posts.push(body.main_seen_revision); return body; },
     });
+    r.instance.page.querySelector('.chat-page-header').getBoundingClientRect = () => ({  // clear of the newest row
+        top: -40, bottom: 0, height: 40, left: 0, right: 100, width: 100 });
     r.setHidden(true);
     r.pushAssistant(2, { row_address: `row:1@${ts(2)}#aa0000000002` });
     r.rawWs.emit('chat', { ...r.rows.at(-1), history_id: undefined, history_position: undefined });
     takeState(2);  // the server can say it was saved while this window is hidden
     assert.deepEqual(posts, []);
     const held = r.reads.length;
-    // A stale arrivals cursor is not reusable: a delta from before this return would require a whole repair.
-    r.setWindow((mode, rows) => mode === 'after' && rows.length ? { latest_message: null } : { complete: mode === 'newest' });
     r.setHidden(false);
     assert.ok(r.messages.children.some(row => row.innerHTML.includes('msg 2')), 'already drawn before state or history answers');
     takeState(2);  // the show’s /api/state answer offers the receipt independently
     await pause(850);
     assert.deepEqual(posts, [2], JSON.stringify(r.reads));
     assert.deepEqual(r.reads.slice(held).map(({ mode, reason }) => [mode, reason]),
-        [['newest', 'resume'], ['after', 'read_receipt']], 'one whole and one cheap confirmation');
+        [['after', 'read_receipt']], 'the cheap confirmation alone');
 });
 
 // An old final with no key of its own, kept while hidden and drawn on return, may come again (a redelivery): it is the
@@ -2035,8 +2120,7 @@ test('Main: re-delivering the same stored final before its text correction does 
     const stem = `row:1@${ts(2)}#`;
     const revised = { role: 'assistant', stored_history_id: 'chat:2', row_address: `${stem}aaaa00000002`, text: 'Revised reply' };
     r.pushAssistant(2, revised);
-    r.setHidden(true); r.setHidden(false);
-    await until(() => r.reads.length === 2);
+    await r.instance.refreshHistory({ revision: 2 });
     await quiet();
     const bubbles = () => r.messages.querySelectorAll('.chat-bubble').filter(n => n.dataset.rowAddress?.startsWith(stem));
     assert.deepEqual(bubbles().map(n => n.dataset.rowAddress), [revised.row_address]);
@@ -2099,7 +2183,7 @@ for (const hidden of [true, false]) test(`Main: a host notice corrected before i
     const [original] = bubbles().filter(node => node.dataset.rowAddress === notice.row_address);
     assert.ok(original, 'the unconfirmed live words are visible before HTTP');
     assert.equal(original.dataset.historyId, undefined, 'the live delivery has no read coverage');
-    await pause(1100);
+    await r.instance.refreshHistory({ revision: r.rows.length });
     await quiet();
     assert.equal(r.reads.length, 2);
     r.rawWs.emit('chat', { type: 'chat', ...notice });
@@ -3396,6 +3480,24 @@ test('Main left during the covering read of a failed first handshake asks again 
     assert.deepEqual(askedFor(r).slice(1), [['newest', 'reconnect'], ['newest', 'reconnect']]);
 });
 
+test('a covering read of a failed first handshake that a hide kept from being sent is made by the return, once', async t => {
+    const r = makeReconnectRoom(t, { chatId: 1, firstOpen: true, timelineText: true, initialRows: [evidenceRow(2, { chat_id: 1 })] });
+    await until(() => r.instance.hasPaintedHistory());
+    r.disconnect();
+    r.rows.push(evidenceRow(3, { chat_id: 1, calls: 3 }));
+    r.firstConnect();
+    r.setHidden(true);
+    await quiet();
+    assert.deepEqual(askedFor(r), [['newest', 'open']]);
+    r.setHidden(false);
+    await until(() => r.reads.length === 2);
+    await quiet();
+    bothSay(r, /(?<!≥)3 tool calls\b/);
+    r.setHidden(true); r.setHidden(false);
+    await quiet();
+    assert.deepEqual(askedFor(r).slice(1), [['newest', 'reconnect']]);
+});
+
 // A page opened on Settings leaves Main cold: it has read nothing when the first socket fails, and hears that socket's open
 // only when it is shown, before its first answer. That answer is the proof of the call no socket brought; until it comes,
 // and if it never does, the calls heard since are a minimum.
@@ -3502,7 +3604,7 @@ for (const screen of ['Settings', 'hidden window']) for (const loss of ['none', 
         }
         r.rawWs.emit('chat', { role: 'assistant', chat_id: chatId, task_id: 'agg', task_attempt: 1, ts: ts(6),
             text: 'Surviving answer', content: 'Surviving answer', task_terminal_status: 'completed' });
-        const release = r.holdHistory();
+        const release = r.holdHistory(), reads = loss === 'none' ? 1 : 2;
         t.after(release);
         if (settings) { r.instance.stay(); r.ws.resume(); r.instance.back(); }
         else r.setHidden(false);
@@ -3512,9 +3614,9 @@ for (const screen of ['Settings', 'hidden window']) for (const loss of ['none', 
         assert.match(rowTitle(toolRow(r)), expected);
         assert.match(cardMeta(r), expected);
         assert.equal(rowTitle(toolRow(r, 'finished')), finished);
-        await until(() => r.reads.length >= 2);
+        await until(() => r.reads.length >= reads);
         await quiet();
-        assert.equal(r.reads.length, 2, 'one covering history read, no second replay refresh');
+        assert.equal(r.reads.length, reads, loss === 'none' ? 'nothing was lost, nothing is covered' : 'one covering history read, no second replay refresh');
         release();
     });
 }
@@ -3758,8 +3860,8 @@ test('an unrelated cut after covering a delivery gap does not stamp it on a late
     r.setAfterCursor(false);
     r.setWindow({ complete: false, truncated_by: ['progress_projection_failed'] });
     const before = r.reads.length;
-    r.setFocused(false); r.setFocused(true);
-    await until(() => r.reads.length > before);
+    await r.instance.refreshHistory({ revision: 2 });
+    assert.ok(r.reads.length > before);
     await quiet();
     r.rawWs.emit('log', { type: 'log', chat_id: 2, data: { type: 'tool_call_started', task_id: 'new-live', task_attempt: 1,
         invocation_id: 'first', tool: 'read_file', ts: ts(4) } });
