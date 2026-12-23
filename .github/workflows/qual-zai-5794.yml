@@ -1,0 +1,56 @@
+name: Z.ai GLM #5794 qualification
+on:
+  push:
+    branches: ['qual/zai-5794-47bf327d']
+permissions:
+  contents: read
+jobs:
+  wire-and-tool-turns:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, interpreter: shipped}
+          - {os: windows-latest, interpreter: setup-python}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 26
+    defaults:
+      run:
+        shell: bash
+    env:
+      SUBJECT: '8350cee3a4b853b2f3903ecaf8422ebc0afaab7e'
+      TREE: '013435678bd70111b537a17c055d9d7fa2a16e15'
+      BASE: 'ffe3b8aae3319d57ed8f88fc2c9f5893240577b4'
+      OURO_SIZE_RATCHET_BASE_REF: 'ffe3b8aae3319d57ed8f88fc2c9f5893240577b4'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the qualified parent, then check it out
+        run: |
+          set -euo pipefail
+          git --no-pager show -s --format='%H %P %T' HEAD
+          test "$(git rev-parse HEAD^)" = "$SUBJECT"
+          test "$(git rev-parse "$SUBJECT^{tree}")" = "$TREE"
+          git merge-base --is-ancestor "$BASE" "$SUBJECT"
+          git checkout --detach "$SUBJECT"
+          test "$(git rev-parse HEAD)" = "$SUBJECT"
+          git diff --check "$BASE" "$SUBJECT"
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: ${{ matrix.interpreter }}
+          install-project: 'false'
+      - name: Keyless wire, tool-turn and neighbouring provider checks
+        run: |
+          python -m pytest -o addopts='' -q -m 'not integration' \
+            tests/test_zai_provider.py::TestPreservedThinking \
+            tests/test_zai_provider.py::test_tool_batch_needs_an_uninterrupted_reply \
+            tests/test_native_tool_round_executor.py \
+            tests/test_kimi_code_echo.py tests/test_kimi_payg_connection.py tests/test_kimi_profiles.py \
+            tests/test_cross_model_reasoning_strip.py tests/test_llm_wire_corpus.py tests/test_keyless_compatible_transport.py
+      - name: Size, book, and context budgets
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          python -m pytest -o addopts='' -q -m size_ratchet \
+            tests/test_smoke.py tests/test_reference_book_budgets.py tests/test_repo_health_smoke.py
