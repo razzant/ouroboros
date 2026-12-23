@@ -1112,9 +1112,9 @@ class TaskModelWait:
                 raise ModelWaitInterrupted(control, role=role, cause=error)
 
         try:
+            self._publish(row)  # its card first: the page that shows it keeps the notice of the same refusal inside
             if api_reason:
                 route_health.announce_api_key_wait(self, error, kwargs["model"], api_reason)
-            self._publish(row)
             while True:
                 check_control()
                 self._drain_controls()

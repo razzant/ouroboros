@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import logging
 import pathlib
-import re
 import threading
 import uuid
 from typing import Any, Dict, List, Mapping, Optional
@@ -331,9 +330,12 @@ def extract_provider_words(
     folded = " ".join(text.split()).strip()
     if not folded:
         return ""
-    if len(folded) <= limit:
-        return folded
-    return re.sub(r"\S+://\S*$", "", folded[: max(1, limit - 1)]).rstrip() + "…"  # an address cut short leads elsewhere
+    return _whole_words(folded, limit)
+
+
+def _whole_words(text: str, limit: int) -> str:
+    """``text`` within ``limit``, cut between words: these words are links on a card, and half an address leads elsewhere."""
+    return text if len(text) <= limit else text[: max(1, limit - 1)].rsplit(" ", 1)[0].rstrip() + "…"
 
 
 def extract_openrouter_attempts(
@@ -886,7 +888,7 @@ def terminal_connection_refusal_fact(
         "connection_id": cid,
         "connection_display": connection_display_for_id(parsed.kind, parsed.connection) or cid,
         "status_code": status if isinstance(status, int) else None,
-        "words": " ".join(words.split()).strip()[:200],
+        "words": _whole_words(" ".join(words.split()), 200),
         "org_fixed": is_org_fixed_connection(cid),
     }
 
