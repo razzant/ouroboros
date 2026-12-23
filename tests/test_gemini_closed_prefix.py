@@ -8,10 +8,10 @@ answer after it): paid probes of 2026-12-23, recorded at ``llm_attempt.gemini_fa
 * ``llm_openai_compatible.project_route_system`` → ``llm_messages.close_declared_system_prefix``: the copy, its
   ``wire_layout`` fact, and every shape it leaves alone.
 * ``_build_remote_kwargs``: the session key reads the work's own rows, never the host's constant one.
-* ``context_assembly_trace``, ``llm_attempt._joined_turns`` and ``local_request_pages.note_sent_form``: the record of
-  the insertion fact and of the host's rows, and its readers.
-  (The child's owner words are pinned in ``tests/test_main_authored_context.py``, wrap-up parity in
-  ``tests/test_wrapup_real_send_parity.py``.)
+* ``context_assembly_trace`` and ``llm_attempt._joined_turns``: the record of the insertion fact and of the host's rows,
+  and its reader. (The child's owner words are pinned in ``tests/test_main_authored_context.py``, wrap-up parity and
+  the seal's hand-off in ``tests/test_wrapup_real_send_parity.py``, a local server's memory of its own notices in
+  ``tests/test_local_request_pages.py``.)
 """
 
 from __future__ import annotations
@@ -194,18 +194,3 @@ def test_the_sealed_request_still_proves_the_changing_block_and_the_opening_inpu
     note = next(row for row in entries if row["family"] == "attachment_manifest")
     assert (note["status"], note["path"]) == ("carrier_located", "$.messages[4]")
     assert not any(row.get("path") in ("$.messages[1]", "$.messages[2]") for row in entries)
-
-
-def test_a_closed_cloud_copy_leaves_a_local_servers_turn_form_alone():
-    """``note_sent_form`` remembers the turns a LOCAL server got as one notice, in a list of 64: a cloud copy's notice
-    stands behind the closing turn, so it neither holds a turn's form nor pushes a local turn out."""
-    from ouroboros import local_request_pages as pages
-
-    def sent(message):
-        pages.note_sent_form(SimpleNamespace(sealed_layout={"local_notice": {"message": message, "part": "alone"}},
-                                             physical_context=SimpleNamespace(round_id=f"exec_gemini{message}:round:1", route_fp="r")))
-
-    sent(3)
-    assert "exec_gemini3|r" not in pages._ONE_NOTICE_TURNS
-    sent(1)
-    assert "exec_gemini1|r" in pages._ONE_NOTICE_TURNS
