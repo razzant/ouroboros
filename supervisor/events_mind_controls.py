@@ -22,10 +22,10 @@ def _apply(evt: dict) -> dict:
 
         if actor != task_id:
             return {"ok": False, "error": "model_actor_mismatch"}
+        source = evt.get("cited_source") if evt.get("cited_source") in ("owner_press", "mind") else "owner_words"
         try:
             return request(task_id, {"request_id": nonce, "action": "set", "model": evt["model"],
-                                     "use_local": bool(evt.get("use_local")), "cited": evt["cited"]},
-                           source="owner_press" if evt.get("cited_source") == "owner_press" else "owner_words")
+                                     "use_local": bool(evt.get("use_local")), "cited": evt["cited"]}, source=source)
         except ModelActRefused as exc:
             return {"ok": False, "error": exc.code}
     reason = str(evt.get("reason") or "")

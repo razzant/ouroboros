@@ -569,11 +569,9 @@ def _start_task(
         return refused
     model_basis, cite_error = cited_owner_basis(ctx, owner_words, call_speech=bool(model))
     owner_basis = model_basis if model_basis and model_basis["source"] != "live_call" else None
-    if cite_error and model:
-        cite_error = "The model needs verified owner_words. Cite your human's exact words or the complete label they pressed."
     if cite_error:  # the same typed argument refusal the schedule doors publish: nothing was started
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
-                                                 text=f"⚠️ OWNER_WORDS_UNVERIFIED (start_task): {cite_error}"))
+                                                 text=f"⚠️ OWNER_WORDS_UNVERIFIED (start_task): {cite_error} Uncited, work from a place turn or wake is your own."))
     if owner_basis and destination == "owner":  # a private owner start names its held answer (#2795), not a place cite
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
             "⚠️ TOOL_ARG_ERROR (start_task): owner_words cites your human's words for this place's work "
