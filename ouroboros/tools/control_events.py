@@ -354,11 +354,12 @@ def _routing_status_root(ctx: ToolContext) -> Path:
     return Path(str(getattr(ctx, "budget_drive_root", "") or ctx.drive_root))
 
 
-def _remember_act(ctx: ToolContext, evt: Dict[str, Any], *, about_work: str = "", label: str = "") -> None:
+def _remember_act(ctx: ToolContext, evt: Dict[str, Any], *, about_work: str = "", label: str = "",
+                  letter: bool = False) -> None:
     """Keep the exact identity of an act whose outcome is still to come: a later round tells what became of it once
     (``routing_wait.append_sent_acts``), even for an act no owner message carries (an agent-steer id, a wake's start).
     A note keeps the room it keyed its receipt in, so that later read names one row. ``about_work``: the work a reply
-    of this owner turn may name as the one it is about."""
+    of this owner turn may name as the one it is about. ``letter``: its refusal comes back as a letter."""
     from ouroboros.routing_wait import relay_receipt_scope
 
     acts = getattr(ctx, "unconfirmed_routing_acts", None)
@@ -372,6 +373,7 @@ def _remember_act(ctx: ToolContext, evt: Dict[str, Any], *, about_work: str = ""
             **({"target_label": label} if label else {}),
             **({"by_id": True} if "presence_binding_id" in evt else {}),  # a place's note: its landing names no title
             **({"about_work": about_work} if about_work else {}),
+            **({"letter": True} if letter else {}),
         })
 
 
@@ -412,7 +414,7 @@ def send_act(ctx: ToolContext, evt: Dict[str, Any], *, about_work: str = "", lab
         if not start:
             obligations.remove(root, obligations.SENT_NOTES, token)
         return {"status": "rejected", "reason": "event_serialization_failed", "detail": "The event was not emitted"}
-    _remember_act(ctx, evt, about_work=about_work, label=label)
+    _remember_act(ctx, evt, about_work=about_work, label=label, letter=True)
     return {"status": "queued"}
 
 

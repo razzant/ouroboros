@@ -371,7 +371,8 @@ SENT_ACTS_HEADER = "[SENT_ACTS]"
 def append_sent_acts(root: Path, messages: list, sent: list[dict]) -> bool:
     """Tell this work once what became of each act it queued (``control_events.send_act``, read by its exact token even
     where no owner message carries it), then read that act no more. A refused or unknown note or start is told by its
-    letter (``supervisor.steering``), so it only leaves this list; a move has no letter and tells its refusal here."""
+    letter (``supervisor.steering``), so it only leaves this list. An act without one tells its refusal here: a move, or
+    an act in a wait saved before there were letters, unless this version's boot settled that start and wrote one."""
     told = []
     for ref in sent:
         if ref.get("told"):
@@ -390,7 +391,7 @@ def append_sent_acts(root: Path, messages: list, sent: list[dict]) -> bool:
             log.debug("a sent act's receipt was not read at this boundary", exc_info=True)
             continue
         ref["told"] = True
-        if act["status"] in {"scheduled", "delivered", "read"} or act["action"] == "ensure_project_scope":
+        if act["status"] in {"scheduled", "delivered", "read"} or not (ref.get("letter") or settled.get("reconciled_at")):
             told.append(act)
     if told:
         messages.append({"role": "user", "content": "\n".join([

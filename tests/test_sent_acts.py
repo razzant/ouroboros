@@ -625,6 +625,40 @@ def test_a_queued_act_is_a_work_this_owner_turn_may_reply_about(desk):
     assert "about_work" in completion_request(ctx, {"action": "finish", "answer": "x", "about_work": "never-sent"})[1]
 
 
+@pytest.mark.parametrize("act", ["note", "start", "start_the_boot_settled"])
+def test_an_act_in_a_wait_saved_before_letters_tells_its_refusal_once(desk, act):
+    """The version that saved the wait wrote no letter for it, so the resumed turn reads the recorded refusal itself."""
+    from ouroboros.owner_wait import continuation_state, restore_continuation_state
+    from ouroboros.project_dialogue import append_chat_annotation
+
+    desk.work(TELLER)
+    asked = desk.teller()
+    asked.unconfirmed_routing_acts = [{"action": "steer_task" if act == "note" else "promote_chat_to_task", "target": TARGET,
+                                       "client_message_id": "agent-steer:old" if act == "note" else "", "routing_token": "old"}]
+    state = json.loads(json.dumps(continuation_state(asked, [], {}, {}, 1, [], set())))
+    state["confirmed_reply_works"] = []  # that version always wrote it
+    if act == "note":
+        assert append_chat_annotation(desk.root, "agent-steer:old", source_chat_id=1, action="steer_task", target=TARGET,
+                                      status="needs_manual_target", reason="target_finished", routing_token="old")
+    elif act == "start":
+        write_task_result(desk.root, TARGET, "failed", promotion_admission={
+            "status": "rejected", "routing_token": "old", "reason": "worker_pool_unavailable"})
+    else:
+        prepare_promotion_intent(desk.root, {"type": "promote_chat_to_task", "task_id": TARGET, "routing_token": "old",
+                                             "objective": "Draw it.", "objective_author": {"task_id": TELLER}})
+        assert reconcile_promotion_intents(desk.root, protected=set())["not_started"] == [TARGET]
+    resumed = desk.teller()
+    restore_continuation_state(SimpleNamespace(_ctx=resumed), state, [], {}, {}, set())
+    shown, messages = boundary(desk, resumed)
+    desk.tick()
+    if act == "start_the_boot_settled":
+        assert not shown and len(letters(desk.mail(TELLER))) == 1, "its letter alone tells it"
+        return
+    reason = "needs_manual_target (target_finished)" if act == "note" else "rejected (worker_pool_unavailable)"
+    assert shown and f"→ {TARGET}: {reason}" in messages[0]["content"], messages
+    assert boundary(desk, resumed, messages)[0] is False and not letters(desk.mail(TELLER))
+
+
 def test_a_places_queued_start_is_its_deferred_work_until_it_is_refused(desk):
     from ouroboros.presence_continuation import _handoff_ref
 

@@ -1416,7 +1416,7 @@ def test_a_late_refusal_reaches_the_turn_that_asked_as_one_letter(
         tid, token = event["task_id"], event["routing_token"]
         assert out.startswith(f"Queued: separate task {tid} "), out
         assert ctx.unconfirmed_routing_acts == [{"action": "promote_chat_to_task", "client_message_id": event["client_message_id"],
-                                                 "routing_token": token, "target": tid, "target_label": PRIVATE_START["title"]}]
+                                                 "routing_token": token, "target": tid, "target_label": PRIVATE_START["title"], "letter": True}]
         host.RUNNING = {ctx.task_id: {"task": {"id": ctx.task_id, "root_task_id": ctx.task_id, "chat_id": 1}, "attempt": 1}}
         # Prepared and waiting: only a finished clone registers its Project, the start is still reserved, nothing started.
         continuation = prepared(tid)
