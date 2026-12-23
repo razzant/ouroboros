@@ -193,6 +193,7 @@ class HistoricalTerminal(CompletionLineFields, WorkTitleField, total=False):
     place_origin: Dict[str, Any]
     wake_silent: bool
     quiet_effective: bool
+    spoke_elsewhere: bool  # beside a quiet ending: it answered someone in another place
     schedule_report_only: bool
     convertible_to_project: bool
     main_message_sent: bool
@@ -359,6 +360,7 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     place_origin: Dict[str, Any]
     wake_silent: bool
     quiet_effective: bool
+    spoke_elsewhere: bool  # beside a quiet ending: it answered someone in another place
     convertible_to_project: bool
     main_message_sent: bool
     model_waits: Dict[str, Any]  # system_type task_model_wait: wait_id -> the wait's latest revision

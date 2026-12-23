@@ -31,7 +31,7 @@ import {
 } from './task_control_menu.js';
 
 // A known outcome keeps its word's tone, its dot beside it (status_mark.js): Done and Done with warnings succeed (the
-// word says the warnings), Stopped was someone's decision, the rest failed. An unfinished lifecycle (Finalizing…) is
+// word says the warnings), Stopped ended before a result, the rest failed. An unfinished lifecycle (Finalizing…) is
 // said beside it.
 export const OUTCOME_TONES = { done: 'done', warn: 'done', cancelled: 'stopped', error: 'failed', timeout: 'failed',
     lifecycle_error: 'failed' };

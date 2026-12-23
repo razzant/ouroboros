@@ -31,6 +31,7 @@ from ouroboros.observability import timed_phase
 from ouroboros.context_timing import timed_section
 from ouroboros.settings_integrity import copy_task_settings_context
 from ouroboros.cost_projection import cost_projection, resolve_cost_pair
+from ouroboros.delivery_facts import spoke_elsewhere
 from ouroboros.task_carrier import admitted_opening
 from ouroboros.task_results import (
     STATUS_CANCELLED,
@@ -923,6 +924,7 @@ def emit_task_results(
     if notice:
         set_terminal_host_notice(usage, str(usage.get("terminal_host_notice") or ""), notice)
     quiet, published = legacy_schedule or (usage.get("wake_silent") is True and not notice), notice or text
+    usage.update({"spoke_elsewhere": True} if quiet and not usage.get("owner_message_sent") and spoke_elsewhere(custody_root, task.get("id")) else {})
     receipt_root = pathlib.Path(str(getattr(env, "drive_root", None) or "."))
     verification_receipts = task_verification_receipts(ctx, receipt_root, task)
     # Apply FR3 once so events and the durable result share the same flagged outcome.

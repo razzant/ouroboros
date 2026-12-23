@@ -540,7 +540,7 @@ def terminal_result_fields(usage: Dict[str, Any], *, existing: Dict[str, Any] | 
     if path:
         fields["terminal_salvage_path"] = path
     # Presence silence records a conscious accepted silence with no delivered answer.
-    for key in ("wake_silent", "presence_explicit_silence", "owner_message_sent", "main_message_sent",
+    for key in ("wake_silent", "presence_explicit_silence", "spoke_elsewhere", "owner_message_sent", "main_message_sent",
                 "main_message_sent_latest", "terminal_plan_review_open"):
         if usage.get(key) is True:
             fields[key] = True

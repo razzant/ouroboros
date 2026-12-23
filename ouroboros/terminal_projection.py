@@ -760,13 +760,13 @@ def completion_event_view(root: Any, event: dict, record: dict, *, receipts=None
 def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dict | None = None,
                  sent_to: dict | None = None) -> dict:
     from ouroboros import project_dialogue as dialogue
+    from ouroboros.delivery_facts import silence_facts
     from ouroboros.project_completion_facts import ANSWER_DELIVERY_UNCONFIRMED, ANSWER_SENT
     from ouroboros.project_facts import resolve_project_id
     from ouroboros.project_naming import summary_name_word
-    from ouroboros.task_finalization import quiet_finish, schedule_report_fields, work_label
+    from ouroboros.task_finalization import schedule_report_fields, work_label
 
-    report = schedule_report_fields(row)
-    quiet = quiet_finish(row)
+    report, quiet = schedule_report_fields(row), (silence := silence_facts(row))["quiet_effective"]
     lineage = _lineage(tid, row)
     is_root = lineage["is_root_task"]
     role = str(row.get("role") or ("root" if is_root else "child"))
@@ -816,7 +816,7 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
 
     notice = completion_notice({**event, **row, "terminal_delivery": delivery})
     excerpt = "" if quiet else dialogue._completion_excerpt(row, chat_id=chat_id, salvage_only=True)
-    text = dialogue.QUIET_RUN_HEADLINE if quiet and phase == "done" else " ".join(filter(None, (text, verdict, excerpt)))
+    text = dialogue.QUIET_RUN_HEADLINE if quiet and phase == "done" and not row.get("spoke_elsewhere") else " ".join(filter(None, (text, verdict, excerpt)))
     from ouroboros.dialogue_provenance import presence_provenance_fields
     from ouroboros.project_placement import had_main_delivery
     from ouroboros.subagent_messages import initiator_meta
@@ -836,7 +836,7 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
         **({"main_message_sent": True} if had_main_delivery(row) else {}),
         "delegation_role": str(row.get("delegation_role") or ""), "role": role,
         "status": row["status"], "outcome": outcome, "outcome_phase": phase, "outcome_final": True,
-        "wake_silent": row.get("wake_silent") is True, "quiet_effective": quiet,
+        "wake_silent": row.get("wake_silent") is True, **silence,
         **({} if is_root else completed_tool_metrics(row)),
         **recorded_task_name(row),
         **{key: row[key] for key in ("wake_summary", "wake_summary_own", "fold_read", "read_spans", "schedule_name")

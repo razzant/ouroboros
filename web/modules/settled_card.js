@@ -533,7 +533,7 @@ export function selectCardAttempt(record, attempt, order) {
     Object.assign(record, { cardAttempt: attempt, attemptMetrics: {}, rounds: null, roundsRecorded: false, durationSec: null,
         toolCalls: record.portalActivity?.tool_calls ?? (observed ? journal.displayCount : null), toolErrors: journal?.errors ?? null,
         toolCallsAtLeast: observed && journal.atLeast ? journal.calls : null,
-        quietEffective: false, causeHeld: false, materialCauseHeld: undefined, mainMessageSent: false, wakeSummary: '', wakeLine: '', collapsedActivityLead: '' });
+        quietEffective: false, spokeElsewhere: false, causeHeld: false, materialCauseHeld: undefined, mainMessageSent: false, wakeSummary: '', wakeLine: '', collapsedActivityLead: '' });
 }
 
 /** A live card that missed its start (the page opened while its work ran) is told its attempt by the first live body that
@@ -990,7 +990,7 @@ export function replayedTerminalRecords(messages, cards, historicalTerminals) {
         if (ending.detail.suggested_name == null && frozen.suggested_name != null) {
             takeOwnTimeTitle(ending.detail, frozen);
         }
-        for (const key of [...ENDING_WORDS, 'quiet_effective']) {
+        for (const key of [...ENDING_WORDS, 'quiet_effective', 'spoke_elsewhere']) {
             if (frozen[key] != null && ending.detail[key] == null) ending.detail[key] = frozen[key];
         }
     }

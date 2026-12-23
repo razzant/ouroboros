@@ -23,7 +23,7 @@
 import { apiClient, fetchTaskDetailStrict } from './api_client.js';
 import { tr } from './i18n.js';
 import { showToast } from './toast.js';
-import { isTerminalTaskDetail, lateOutcomeIsCurrent, normalizeLogTs, taskPresentation } from './log_events.js';
+import { isTerminalTaskDetail, lateOutcomeIsCurrent, normalizeLogTs, taskPresentation, toldNobody } from './log_events.js';
 import { censusTaskFacts, liveCardLabel, syncParkedPhase } from './task_phase_chip.js';
 import { boundActivityPreview, refitCollapsedActivity, renderCollapsedActivity, taskCostProjection } from './chat_activity.js';
 import { DURABLE_RECEIPTS, receiptNotice } from './project_handoff.js';
@@ -234,7 +234,7 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
     function summary(record, source, view) {
         if (!isPortal(record) || !view.observedOutcome) return view;
         const observedOutcome = observePortalOutcome(record, source, view.observedOutcome);
-        return { ...view, observedOutcome, ...(view.terminal ? taskPresentation(observedOutcome, view.quietEffective) : {}) };
+        return { ...view, observedOutcome, ...(view.terminal ? taskPresentation(observedOutcome, toldNobody(view)) : {}) };
     }
 
     // Replace the live census line with the closing sentence or held cause, as on the finished card.

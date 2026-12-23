@@ -25,7 +25,8 @@ from ouroboros.project_completion_facts import recorded_task_name
 from ouroboros.project_naming import summary_name_word
 from ouroboros.subagent_messages import requested_executor_route, subagent_message_meta
 from ouroboros.task_carrier import admitted_opening
-from ouroboros.task_finalization import quiet_finish, schedule_report_fields, send_provider_death_notice, work_label
+from ouroboros.delivery_facts import silence_facts
+from ouroboros.task_finalization import schedule_report_fields, send_provider_death_notice, work_label
 from ouroboros.task_results import (
     STATUS_CANCELLED,
     STATUS_COMPLETED,
@@ -1063,7 +1064,7 @@ def _resolve_lifecycle_fault(
         **{key: stored[key] for key in ("wake_summary", "wake_summary_own", "fold_read", "read_spans", "schedule_name")
            if stored.get(key) and not (report and key.startswith("wake_summary"))},
         **({} if report else summary_name_word(stored)),
-        "quiet_effective": quiet_finish(stored),
+        **silence_facts(stored),
         "reason_code": str(stored.get("reason_code") or ""),
         "outcome_axes": normalize_outcome_axes(stored),
     }
@@ -1339,7 +1340,7 @@ def _handle_task_done(evt: Dict[str, Any], ctx: Any, *, progress_writer=None) ->
         **{key: known_result[key] for key in ("wake_summary", "wake_summary_own", "fold_read", "read_spans", "schedule_name")
            if known_result.get(key) and not (report and key.startswith("wake_summary"))},
         **({} if report else summary_name_word(known_result)),
-        "quiet_effective": quiet_finish(known_result),
+        **silence_facts(known_result),
         # The direct-turn fact rides the rebuilt terminal so the chat block keys
         # its chrome on host truth: the worker frame carries it, the durable
         # result carries it, and a reaper-delivered terminal reads the result.

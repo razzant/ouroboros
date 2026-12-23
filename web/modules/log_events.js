@@ -679,6 +679,14 @@ export function taskDoneIsTerminal(evt) {
     return isTerminalTaskDetail(record) || status === 'done' || status === 'cancel_requested';
 }
 
+/** Whether an ending's label says it told nobody anything: a silent finish (`quiet_effective`, which alone decides who is
+ *  notified and what leaves Main), unless that work answered someone in another place. Reads a frame, a view or a card. */
+export function toldNobody(facts = {}) {
+    const quiet = facts.quietEffective ?? facts.quiet_effective ?? facts.historicalTerminal?.quiet_effective;
+    const spoke = facts.spokeElsewhere ?? facts.spoke_elsewhere ?? facts.historicalTerminal?.spoke_elsewhere;
+    return quiet === true && spoke !== true;
+}
+
 // One factual phase -> presentation vocabulary for task chips and terminal
 // headlines. Technical outcome and terminality truth stay in their existing
 // reducers; this translator never inspects event payloads or infers completion.
@@ -921,7 +929,7 @@ export function summarizeLogEvent(evt) {
 
     if (t === 'task_done') {
         const terminal = taskDoneIsTerminal(evt), failed = taskFellShort(evt);
-        const presentation = taskPresentation(terminal || failed ? taskTerminalPhase(evt) : 'working', terminal && evt.quiet_effective === true);
+        const presentation = taskPresentation(terminal || failed ? taskTerminalPhase(evt) : 'working', terminal && toldNobody(evt));
         const reasonCode = evt.reason_code ? String(evt.reason_code) : '';
         const artifactStatus = evt.artifact_bundle?.status || evt.artifact_status || '';
         const reviewDetails = formatReviewProjection(evt.review_projection);
@@ -1122,7 +1130,7 @@ export function taskTerminalSummary(evt = {}) {
     const record = normalizeTaskTerminalRecord(evt);
     const knownStatus = String(record?.status || record?.outcome_axes?.lifecycle?.status || '').toLowerCase();
     const observedOutcome = OBSERVED_OUTCOME_STATUSES.has(knownStatus) ? outcome : '';
-    const quiet = terminal && evt.quiet_effective === true && outcome === 'done';  // a quiet run that ended otherwise keeps its cause
+    const quiet = terminal && toldNobody(evt) && outcome === 'done';  // a quiet run that ended otherwise keeps its cause
     const presentation = taskPresentation(terminal ? outcome : 'working', quiet);
     const codes = [], reason = !quiet && taskReasonView(evt, codes);
     const tail = reason && { prefix: taskStoppedWithSummary(evt) ? OWNER_STOP_DETAIL_MARKER : '',
@@ -1139,7 +1147,7 @@ export function taskTerminalSummary(evt = {}) {
             ...(cause ? { activityPreview: cause } : {}),
         }),
         ...(terminal || reason?.remainderReason ? { hostProjection: {
-            ...(terminal ? { terminalQuiet: evt.quiet_effective === true } : {}),
+            ...(terminal ? { terminalQuiet: toldNobody(evt) } : {}),
             ...(reason?.remainderReason ? { terminalReason: { ...reason.remainderReason, ...tail } } : {}),
         } } : {}),
         ...(terminal ? { materialCause } : {}),
@@ -1147,6 +1155,7 @@ export function taskTerminalSummary(evt = {}) {
         ...(cause && taskFellShort(evt) && record.completion_notice?.provider_incident ? { providerIncident: true } : {}),
         ...(terminal && evt.schedule_report_only === true && evt.task_id && { fullRef: String(evt.task_id), truncated: true, fullField: 'schedule_report' }),
         ...(typeof evt.quiet_effective === 'boolean' ? { quietEffective: evt.quiet_effective } : {}),
+        ...(evt.spoke_elsewhere === true ? { spokeElsewhere: true } : {}),
         ...(evt.model_execution && typeof evt.model_execution === 'object'
             ? { modelExecution: evt.model_execution } : {}),
         ...(Number.isInteger(evt.tool_calls) ? { toolCalls: evt.tool_calls } : {}),

@@ -24,8 +24,8 @@ def test_quiet_finish_and_projected_row_use_all_delivery_facts(tmp_path, silent,
 UNCLEAN_ENDINGS = {
     "warn": ({"reason_code": "tool_failure", "outcome_axes": {"lifecycle": {"status": "completed"},
               "execution": {"status": "degraded", "reason_code": "tool_failure"}}}, "Done with warnings"),
-    "error": ({"status": "failed", "reason_code": "provider_unavailable", "outcome_axes": {
-        "lifecycle": {"status": "failed"}, "execution": {"status": "failed", "reason_code": "provider_unavailable"}}}, "Failed"),
+    "cut_off": ({"status": "failed", "reason_code": "provider_unavailable", "outcome_axes": {
+        "lifecycle": {"status": "failed"}, "execution": {"status": "failed", "reason_code": "provider_unavailable"}}}, "Stopped"),
     "own_stop": ({"reason_code": "final_message", "outcome_axes": {"lifecycle": {"status": "completed"}, "execution": {
         "status": "ok", "reason_code": "final_message", "task_completion": {"action": "stop", "rationale": "Nothing left."}},
         "objective": {"status": "fail", "source": "task_completion", "reason": "author_stop"}}}, "Stopped"),
@@ -34,7 +34,7 @@ UNCLEAN_ENDINGS = {
 
 @pytest.mark.parametrize("ending", sorted(UNCLEAN_ENDINGS))
 def test_only_a_clean_quiet_finish_reads_done_no_message(tmp_path, ending):
-    """A quiet wake that ended with warnings, failed or stopped on its own keeps its outcome sentence and cause, and
+    """A quiet wake that ended with warnings, was cut off or stopped on its own keeps its outcome sentence and cause, and
     stays quiet; no quiet run quotes an excerpt (here the salvage a loud ending labels). A clean one stays quiet."""
     from ouroboros.terminal_projection import _project_row
 

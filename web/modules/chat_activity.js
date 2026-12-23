@@ -764,7 +764,7 @@ export function clearStickyCardState(record) {
     record.historicalUnconfirmed = false;
     record.historicalTerminal = null;
     record.replayedEnding = null;
-    record.cardAttempt = record.attemptMetrics = record.quietEffective = undefined;
+    record.cardAttempt = record.attemptMetrics = record.quietEffective = record.spokeElsewhere = undefined;
     record.lastLiveObservedAt = 0;
     return record;
 }

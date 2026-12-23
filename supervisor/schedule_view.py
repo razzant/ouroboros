@@ -225,7 +225,8 @@ def project_last_outcome(row, result):
                           or report_only else result.get("result")) or "").strip()
     outcome = previous if previous.get("task_id") == task_id and not report_only else {
         "task_id": task_id, "state": result["status"],
-        "quiet": not (result.get("owner_message_sent") or notice) if report_only else quiet_finish(result),
+        "quiet": not (result.get("owner_message_sent") or notice) if report_only
+        else quiet_finish(result) and result.get("spoke_elsewhere") is not True,  # the row's words alone read it
         "notice": bool(notice), "ended_at": terminal_time_fact(result)["occurred_at"],
         "line": text.splitlines()[0 if notice else -1][:160] if text else words,
     }

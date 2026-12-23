@@ -829,7 +829,7 @@ def recorded_ending_labels(row: dict) -> dict:
         labels["schedule_report_only"] = True
     if isinstance(row.get("place_origin"), dict):
         labels["place_origin"] = dict(row["place_origin"])
-    for key in ("wake_silent", "quiet_effective", "schedule_report_only", "named_by_summary",
+    for key in ("wake_silent", "quiet_effective", "spoke_elsewhere", "schedule_report_only", "named_by_summary",
                 "convertible_to_project", "main_message_sent"):
         if type(row.get(key)) is bool and (key != "named_by_summary" or "wake_summary" in labels):
             labels[key] = row[key]
