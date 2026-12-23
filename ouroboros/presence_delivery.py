@@ -143,7 +143,7 @@ def _letter_owed(root: Path, skill: str, payload: dict[str, Any], chat: int) -> 
     from ouroboros.promotion_intent import sender_name
     from ouroboros.tool_call_log import dispatch_times
 
-    sender, thread, unknown = payload["origin"]["task_id"], payload["thread_id"], payload["state"] == "uncertain"
+    sender, unknown = payload["origin"]["task_id"], payload["state"] == "uncertain"
     if not (calls := list(islice(dispatch_times(root, sender, extension_name_prefix(skill)), 2))):
         log.warning("%s: no call of it by %s is on record, so nobody hears that its message did not arrive", skill, sender)
         return {}
@@ -152,7 +152,8 @@ def _letter_owed(root: Path, skill: str, payload: dict[str, Any], chat: int) -> 
     error, words, details, name = (one_line(part) for part in (
         payload["message"].get("error"), payload["text"], _detail_words(facts, "; "),
         RoomLabelResolver(root).label({"chat_id": chat, "transport": payload}).partition(" [chat_id=")[0]))
-    address = one_line(f'{payload["provider"]} {payload["conversation_id"]}' + (f", thread {thread}" if thread else ""))
+    thread = f', thread {payload["thread_id"]}' if payload["thread_id"] not in ("", "0") else ""  # "0" is none
+    address = one_line(f'{payload["provider"]} {payload["conversation_id"]}{thread}')
     queued = f", queued {calls[0][:16].replace('T', ' ')} UTC," if len(calls) == 1 else ""
     about = f"essage from {sender_name(root, sender)} to {address}{queued}"
     why = f"{skill} reported {quote(error[:200]) if error else 'no cause'} at {now[:16].replace('T', ' ')} UTC"

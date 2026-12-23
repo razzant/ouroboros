@@ -192,7 +192,7 @@ def test_the_letter_names_a_conversation_by_its_ids_and_mains_row_by_its_name(de
      'to slack D1, thread 17.2, queued <time> UTC, was not delivered: bridge reported "file_too_large" at <time> UTC. It said: '
      '"The report is ready." Its recorded facts: "confirmed_parts 2; file_name contract.pdf; kind document"',
      'Slack · D1 · thread 17.2: "The report is ready." · Not delivered ("file_too_large")'),
-    ({"text": "", "message": {"answered": True}},
+    ({"text": "", "message": {"answered": True}, "thread_id": "0"},  # a connector's word for no thread
      "to slack D1, queued <time> UTC, was not delivered: bridge reported no cause at <time> UTC. It had no words.",
      "Slack · Example person · Not delivered")])
 def test_the_letter_ends_with_what_else_was_recorded_and_says_nothing_where_nothing_was(desk, door, monkeypatch, report, ending, row):
