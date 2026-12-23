@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import json
 import re
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
@@ -113,10 +113,12 @@ class _CallReach:
     touched: dict = field(default_factory=dict)  # TouchAddress -> the place_id it reached
     siblings: list = field(default_factory=list)
     attributable: bool = True
+    addressed: bool = True  # each place the call's own effect reached names its conversation
     problem: str = ""
 
     def reach(self, place: Any, effect: str, via: str, account: str, routes: list) -> None:
         found = self.reaches.setdefault((place.place_id, account), _Reach(place, account))
+        self.addressed = self.addressed and bool(routes or effect != self.effect.effect)
         found.effects.add(effect)
         found.via.add(via)
         found.routes.extend(route for route in routes if route not in found.routes)
@@ -366,6 +368,9 @@ def _author_refusal(ctx: Any, name: str, args: Mapping[str, Any], call: _CallRea
                         "This call sent nothing. You cannot send here until that turn releases the conversation. "
                         "Then reread it and, if a reply is still needed, write it for the latest messages.")
             keys.append(key)
+    if not (call.attributable and call.addressed):
+        with suppress(AttributeError):  # a context that takes no attributes keeps no record
+            ctx._message_address_unknown = True  # some of these words leave for a conversation the call does not name
     _note_response_call(ctx, name, args, keys, call.effect)
     return ""
 
@@ -449,6 +454,12 @@ def _note_response_call(ctx: Any, name: str, args: Mapping[str, Any], keys: list
                   **({"text": words} if isinstance(words, str) else {})})
 
 
+def message_calls(ctx: Any, conversation_key: str) -> list[Mapping[str, Any]]:
+    """This run's own dispatched ``message`` calls into that conversation, oldest first; a call proves no delivery."""
+    return [row for row in getattr(ctx, "_place_message_calls", None) or []
+            if isinstance(row, Mapping) and not row.get("gesture") and conversation_key in (row.get("conversation_keys") or ())]
+
+
 def this_turn_sends(ctx: Any, conversation_key: str) -> dict[str, Any]:
     """What this run already said in ``conversation_key``, as host facts: ``confirmed`` are the connector's receipts
     (``presence_send_facts``: delivered or accepted texts, uncertain parts, reactions, or an honest unknown);
@@ -466,11 +477,8 @@ def this_turn_sends(ctx: Any, conversation_key: str) -> dict[str, Any]:
     except Exception:
         record, confirmed = None, "unknown (receipts unreadable)"
     delivered = set(record["sent"]) if record else set()
-    calls = [row for row in getattr(ctx, "_place_message_calls", None) or []
-             if isinstance(row, Mapping) and not row.get("gesture")
-             and conversation_key in (row.get("conversation_keys") or ())]
     pending = [{key: row[key] for key in ("tool", "at", "text") if key in row}
-               for row in calls if row.get("text") is None or row["text"] not in delivered]
+               for row in message_calls(ctx, conversation_key) if row.get("text") is None or row["text"] not in delivered]
     return {"confirmed": confirmed, "calls_without_receipt": pending}
 
 
