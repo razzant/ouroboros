@@ -1305,6 +1305,7 @@ def _live_message_meta(bridge_of, chat_id, task_id, meta, *, role, system_type, 
                 DATA_DIR, meta, lambda: bridge_of().chat_transport(chat_id), task_id,
                 role=role, system_type=system_type, is_progress=is_progress)):
             meta["transport"] = carried  # live only: a room's binding stays its own
+    meta.pop("reply_wait", None)  # the address above carries it to the connector that took the question
     return local_only
 
 
