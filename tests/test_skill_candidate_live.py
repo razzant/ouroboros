@@ -199,8 +199,8 @@ def test_a_typed_refusal_reaches_the_room_row_typed_and_bare_words_stay_literal(
     assert said['role'] == 'system' and said['notice']['parts'] == row['notice']['parts']
     ru = {'Call ended:': 'Звонок завершён:', template: '{skill} заменяется. Повторите, когда замена закончится.',
           'Its transcript is in this room.': 'Расшифровка в этой комнате.'}
-    monkeypatch.setattr(i18n_memory, 'cached_memory', lambda *_: {'entries': {
-        i18n_memory.key_text(key): {'text': text} for key, text in ru.items()}})
+    monkeypatch.setattr(i18n_memory, 'cached_memory', lambda _root, tag: {'entries': {
+        i18n_memory.key_text(key): {'text': text} for key, text in ru.items()} if tag == 'ru' else {}})
     assert notice_line(said, 'ru', drive_root=root) == (
         f'Звонок завершён: {PROVIDER} заменяется. Повторите, когда замена закончится. Расшифровка в этой комнате.')
     assert notice_line(said, 'en', drive_root=root) == words

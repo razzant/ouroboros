@@ -638,7 +638,7 @@ def wake_reason(ctx: Any, chosen: Dict[str, Any], *, seen: Any = (), review_entr
         attention = entry.get("work_attention")
         attention = attention if isinstance(attention, dict) else {}
         if (entry.get("provenance") == "system"
-                and attention.get("kind") in {"silence", "deadline_expired", "child_resume_refused"}
+                and attention.get("kind") in {"silence", "deadline_expired", "child_resume_refused", "act_refused"}
                 and attention.get("task_id") == source and attention.get("episode_id")
                 and attention.get("waiting_for_task_id") in named):
             return f"work_attention:{source}"
@@ -1077,7 +1077,7 @@ def announce_resumed(ctx: Any, outcome: Any = "") -> None:
         log.debug("resume announce failed for %s", task_id, exc_info=True)
 
 
-def declare_in_slot_wait(ctx: Any, key: str, until_ts: float, *, task_ids=()) -> None:
+def declare_in_slot_wait(ctx: Any, key: str, until_ts: float, *, task_ids=(), kind: str = IN_SLOT_WAIT_KIND) -> None:
     """A tool holds this task's slot until ``until_ts`` waiting on what ``key`` names:
     ``mail:``, ``tasks:``, a delegated run (``delegate:<run_id>``) or a review panel
     (``review:<owner_id>:``). Re-declaring the same key renews it.
@@ -1086,6 +1086,9 @@ def declare_in_slot_wait(ctx: Any, key: str, until_ts: float, *, task_ids=()) ->
     (``gateway/reply_preparation.py``). The mark lives on the live context (a direct
     turn's only owner) and rides a typed ``in_slot_wait`` operation lease to the
     RUNNING row (a pooled task); both expire with the window, so a lost end outlives nothing.
+    ``kind`` names a wait for the work's own model (``connection_wait``, ``consent_wait``;
+    ``loop_transport``): it prepares no reply either, but keeps the work's place among the
+    acting (``pool_admission``), so an outage starts no further queued work.
     """
     from ouroboros.utils import emit_cognitive_operation_event
 
@@ -1099,13 +1102,13 @@ def declare_in_slot_wait(ctx: Any, key: str, until_ts: float, *, task_ids=()) ->
     waits[key] = float(until_ts)
     emit_cognitive_operation_event(
         getattr(ctx, "event_queue", None), task_id=str(getattr(ctx, "task_id", "") or ""),
-        operation_id=f"{IN_SLOT_WAIT_KIND}:{key}", phase="started", kind=IN_SLOT_WAIT_KIND,
+        operation_id=f"{IN_SLOT_WAIT_KIND}:{key}", phase="started", kind=kind,
         task_attempt=getattr(ctx, "task_attempt", None), lease_until=float(until_ts),
         wait_for_tasks=list(task_ids))
 
 
-def end_in_slot_wait(ctx: Any, key: str) -> None:
-    """The slot wait ``key`` returned: retract its mark and lease, and re-announce the task."""
+def end_in_slot_wait(ctx: Any, key: str, *, announce: bool = True) -> None:
+    """The slot wait ``key`` returned: retract its mark and lease, and re-announce the task that goes on."""
     from ouroboros.utils import emit_cognitive_operation_event
 
     waits = getattr(ctx, "_in_slot_waits", None)
@@ -1115,7 +1118,8 @@ def end_in_slot_wait(ctx: Any, key: str) -> None:
         getattr(ctx, "event_queue", None), task_id=str(getattr(ctx, "task_id", "") or ""),
         operation_id=f"{IN_SLOT_WAIT_KIND}:{key}", phase="finished", kind=IN_SLOT_WAIT_KIND,
         task_attempt=getattr(ctx, "task_attempt", None))
-    announce_resumed(ctx)
+    if announce:
+        announce_resumed(ctx)
 
 
 @contextlib.contextmanager

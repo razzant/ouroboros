@@ -718,7 +718,7 @@ def with_gateway_schema(registry: "ToolRegistry", name: str, result: Any, *, via
         return result
     from ouroboros.chronicle_lead import lead_fact
 
-    return dataclasses.replace(  # the composition rule of every host note (place_guard.with_destination_facts)
+    return dataclasses.replace(  # the composition rule of every host note (place_words.with_destination_facts)
         result, text=f"{result.text}\n\n{note}", host_annotations=(*result.host_annotations, note),
         meta={**result.meta, **lead_fact([schema["function"]])},
         producer_text=result.producer_text if result.host_annotations or result.producer_text is not None

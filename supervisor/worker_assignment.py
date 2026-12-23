@@ -164,7 +164,8 @@ def _mirror_assigned_running_status(task: Dict[str, Any], *, defer: bool = False
         from supervisor.conversation_lane import resumes_on_lane
 
         root = task.get("budget_drive_root") or _pool().DRIVE_ROOT
-        task["_execution_owner"] = ({**execution_owner_record(root, task, "direct"), "lane": LANE_CONVERSATION,
+        origin = "presence" if task.get("_presence_turn") else "direct"
+        task["_execution_owner"] = ({**execution_owner_record(root, task, origin), "lane": LANE_CONVERSATION,
                                      "executor": EXECUTOR_WORKER} if resumes_on_lane(task)
                                     else execution_owner_record(root, task, "pooled"))
         if not str(task.get("drive_root") or ""):
@@ -1030,7 +1031,7 @@ def _assign_returned_turns(queue, remaining, unresolved_invalid_id_set) -> bool:
     placement, the launch's store gates, C2 and its repair), the launch and its revalidation, without what binds the
     project pool alone: its fence, the owner's cap and the folder lane. A dispatchable turn left without an idle
     carrier is the lane's to start one for. False: the chooser blocked. The caller holds no lock."""
-    from supervisor.conversation_lane import note_returns_waiting, ready_idle_carrier, resumes_on_lane
+    from supervisor.conversation_lane import note_returns_waiting, owner_turn, ready_idle_carrier, resumes_on_lane
     from supervisor.dispatch_choice import choose
 
     waiting, refused, deferred = set(), set(), set()
@@ -1047,7 +1048,7 @@ def _assign_returned_turns(queue, remaining, unresolved_invalid_id_set) -> bool:
         with ExitStack() as off_q, queue.bindings_before_q(), _queue_lock:
             if not any(row is task for row in _pool().PENDING):
                 continue  # settled since the choice: the next look decides
-            carrier = ready_idle_carrier(for_owner=True)
+            carrier = ready_idle_carrier(for_owner=owner_turn(task))
             if carrier is None:
                 waiting.add(str(task.get("id") or ""))
                 continue
@@ -1157,13 +1158,15 @@ def _assign_before_capacity():
                     log.error("Budget pause blocked: task attempt history unavailable for %s", task_id)
                     return None
                 from supervisor.restart_retention import returned_before_body
+                from supervisor.restart_returns import its_places_alone
 
                 seed = bool((returned_before_body(task) or {}).get("seed_return"))  # D5: its given-back attempt never put
                 retry_lineage = bool(
                     int(task.get("_attempt") or 1) > 1 and not seed
                     or task.get("original_task_id") or task.get("timeout_retry_from")
                 )
-                replay_safe = (
+                ends = its_places_alone(task, _pool().DRIVE_ROOT)  # nobody could press Resume there: it ends, as at its start
+                replay_safe = not ends and (
                     (task.get("admitted_dispatch") == "none" or _unsent(task) is not None or seed)  # never put here
                     and int(cost_fields.get("total_rounds") or 0) == 0
                     and not bool(cost_fields.get("ledger_integrity_degraded"))
@@ -1172,7 +1175,7 @@ def _assign_before_capacity():
                 # Owner 4A: a row that already dispatched is HELD, nonterminal, when it carries saved work to
                 # continue (its Resume and launch revalidate that source). Holding grants no replay: a row with
                 # nothing saved keeps the honest terminal below.
-                held = not replay_safe and "_working_recovery" in task
+                held = not ends and not replay_safe and "_working_recovery" in task
                 pause = {
                     "status": "paused_before_dispatch" if replay_safe or held else "resource_limited",
                     "scope": "global",

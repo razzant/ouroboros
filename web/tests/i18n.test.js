@@ -12,7 +12,7 @@ import { externalLinkHtml } from '../modules/skill_presentation.js';
 import { mountSkillSignIn, signInEditorHtml } from '../modules/skill_sign_in.js';
 import { startFailureCause, startingStatus } from '../modules/host_starting_status.js';
 import {
-    applyPayload, createTranslator, currentPayload, englishTag, entryText, flushMisses, fmt, fmtInto,
+    applyPayload, catalogLabel, createTranslator, currentPayload, englishTag, entryText, flushMisses, fmt, fmtInto, isEnglish,
     localeDirection, lookupString, missKeyFor, pendingMisses, pluralSelectMap, setLanguage, setMissTransport, tr, translateString, tx,
     patchChromeAttribute, patchChromeText, sentence,
     CODE_PREFIX, EXCLUDE_SELECTOR, SCOPE_SEPARATOR, SKIP_ROOTS, USER_CONTENT,
@@ -1000,6 +1000,42 @@ test('a payload switch paints the document, sets <html lang>/dir, and remembers 
         assert.equal(documentElement.lang, 'en');
         assert.equal(documentElement.dir, '');
         assert.equal(stored.get('ouro.language'), '');
+    });
+});
+
+// An owner's own words under the English interface (owner 22.12.2026): a dictionary of those alone. Everything else
+// stays its source, nothing is reported as missing, and the last pin's removal leaves plain English.
+for (const language of ['', 'en-GB']) test(`a pin under English (${language || 'not chosen'}) renames its label alone, reports no miss and leaves with its unpin`, () => {
+    const root = sampleTree();
+    return withBrowser(root, async ({ deliver, observers, documentElement, stored }) => {
+        const label = root.childNodes[3].childNodes[0];
+        await setLanguage(language, { language, english: true, revision: 0, entries: {} });
+        const english = JSON.stringify(snapshot(root));
+        assert.equal(isEnglish(), true);
+        await setLanguage(language, { language, english: true, revision: 1, entries: {
+            Settings: { text: 'Workshop', provenance: 'owner' }, [CODE_PREFIX + 'task.headline.done']: { text: 'Finished', provenance: 'owner' } } });
+        assert.equal(text(label), 'Workshop');
+        assert.equal(isEnglish(), false, 'the seams read the dictionary');
+        assert.deepEqual([documentElement.lang, stored.get('ouro.language')], ['en', '']);
+        assert.deepEqual([tr('task.headline.done', 'Done'), tr('task.headline.warn', 'Done with warnings'), tx('A host sentence.'),
+            fmt('{n} files', { n: 2 }), sentence('Not pinned.')], ['Finished', 'Done with warnings', 'A host sentence.', '2 files', 'Not pinned.']);
+        await setLanguage(language, { language, english: true, revision: 1, plural_select: { map: { 1: 'one' } }, entries: Object.fromEntries(
+            [['Settings', { text: 'Workshop' }], ['A host sentence.', { text: 'Said my way.' }], ['Copy', { text: 'Take' }],
+                ['{n} files', { forms: { one: '{n} paper', other: '{n} papers' } }]].map(([key, entry]) => [key, { ...entry, provenance: 'owner' }])) });
+        assert.deepEqual([tx('A host sentence.'), sentence('A host sentence.'), fmt('{n} files', { n: 1 }), fmt('{n} files', { n: 2 }), sentence('{n} files', { n: 1 })],
+            ['Said my way.', 'Said my way.', '1 paper', '2 papers', '{n} paper']);
+        assert.equal(tr('chat.copy_code', 'Copy'), 'Take', 'a label its code writes is pinned by its words too');
+        assert.equal(catalogLabel(el('button', {}, 'Copy'), 'chat.copy_code', 'Copy', '…'), 'Take…');
+        const added = el('span', { class: 'nav-row-label' }, 'Files');
+        added.parentElement = root;
+        root.childNodes.push(added);
+        deliver([{ type: 'childList', addedNodes: [added] }]);
+        assert.equal(text(added), 'Files');
+        assert.deepEqual(pendingMisses(), []);
+        root.childNodes.pop();
+        await setLanguage(language, { language, english: true, revision: 2, entries: {} });
+        assert.equal(JSON.stringify(snapshot(root)), english);
+        assert.equal(observers.filter((o) => o.live).length, 0);
     });
 });
 

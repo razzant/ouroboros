@@ -1002,7 +1002,7 @@ def source_lending_hold(canonical_root: Any, drive: Any, *, forget: bool = False
     duties it named is still owed (``record_explicit_selection``), ``copy_source_in_use`` while a private copy's source
     repository lies in it (``workspace_copies.copy_source_hold``: the copy's checkout is linked there), else ``""``.
     Each check of a drive nobody selected from costs one indexed lookup (three for a retirement that moves it: its first
-    gate, again after Phase A, and Phase B) and a ``stat`` of the copy records (Phase B, under the queue lock, only
+    gate, again after its family's proof, and Phase B) and a ``stat`` of the copy records (Phase B, under the queue lock, only
     compares their generation with the kept complete reading, the one taken right before it or a newer one:
     ``copy_records_changed`` when they moved), the canonical root none. Under the owner's custody lock (retirement's
     Phase B) ``forget`` deletes a loan whose duties were all discharged before the move may proceed; without that lock a

@@ -364,7 +364,7 @@ def _chat_record(
             record["reply_to_relay"] = str(meta["reply_to_relay"])
         if direction == "out" and isinstance(meta.get("answers_owner_rows"), list):
             record["answers_owner_rows"] = [str(address) for address in meta["answers_owner_rows"]]
-        if (direction == "out" or direction == "system" and record_type == "restart_notice") and isinstance(
+        if (direction == "out" or direction == "system" and record_type in ("restart_notice", "model_capability_notice")) and isinstance(
                 meta.get("about_work_task_id"), str) and meta["about_work_task_id"]:
             record["about_work_task_id"] = meta["about_work_task_id"]
         if isinstance(meta.get("presence_contact"), dict):

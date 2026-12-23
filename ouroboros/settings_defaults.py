@@ -220,10 +220,11 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "OUROBOROS_SUPERVISOR_LIVENESS_DEADLINE_SEC": SUPERVISOR_LIVENESS_DEADLINE_DEFAULT_SEC,
     "OUROBOROS_TOOL_TIMEOUT_SEC": 600,
     "OUROBOROS_VISION_CAPTION_TIMEOUT_SEC": 90,
-    # Consciousness: MIN/MAX bound the wake-up interval the MODEL picks (set_next_wakeup); autonomy is what a
-    # wake may do; DAILY_USD is its rolling-24h spend ceiling (0 = may not spend), MAX_TASKS its concurrent roots (0 = none).
+    # Consciousness: MIN/MAX bound the wake-up interval the MODEL picks (set_next_wakeup), MAX only when the owner gave
+    # one (settings_scales.WAKE_MAX_KEY); autonomy is what a wake may do; DAILY_USD is its rolling-24h spend ceiling
+    # (0 = may not spend), MAX_TASKS its concurrent roots (0 = none).
     "OUROBOROS_BG_WAKEUP_MIN": 900,
-    "OUROBOROS_BG_WAKEUP_MAX": 14400,
+    "OUROBOROS_BG_WAKEUP_MAX": "",
     "OUROBOROS_CONSCIOUSNESS_AUTONOMY": "act",
     "OUROBOROS_CONSCIOUSNESS_DAILY_USD": 15.0,
     "OUROBOROS_CONSCIOUSNESS_MAX_TASKS": 2,
@@ -262,13 +263,14 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "OUROBOROS_SUBAGENTS": "",
     "OUROBOROS_SUBAGENTS_MODE": "auto",
     # INSTALL-TIME facts: the agent-preset generation this install received, and WHEN onboarding last completed
-    # and by which client attempt (recorded on EVERY completion), and "on" when its Consciousness switch was left on
-    # (a first state is born with it). Endpoint-authored and disk-only — see ENDPOINT_AUTHORED_SETTINGS.
+    # and by which client attempt (recorded on EVERY completion), "on" when its Consciousness switch was left on and
+    # the page its Start was pressed on (a first state is born with both). Endpoint-authored and disk-only — see ENDPOINT_AUTHORED_SETTINGS.
     "OUROBOROS_SUBSCRIPTION_PRESET_VERSION": "",
     "OUROBOROS_SUBAGENT_PRESET_RECEIPT": "",
     "OUROBOROS_ONBOARDING_COMPLETED_AT": "",
     "OUROBOROS_ONBOARDING_ATTEMPT_ID": "",
     "OUROBOROS_ONBOARDING_CONSCIOUSNESS": "",
+    "OUROBOROS_ONBOARDING_SURFACE": "",
     "OUROBOROS_ONBOARDING_RESET_STARTERS": "",  # the first completed setup's choice, bound to its Reset
     # Auto-grant manifest requests when recording acceptance through a grant-issuing lifecycle action.
     "OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS": "true",
@@ -595,7 +597,8 @@ _DISK_AUTHORED_SETTINGS = ("OUROBOROS_CONTEXT_MODE", "OUROBOROS_CONTEXT_MODE_AUT
 # Each trusted engine's silent period is one too: its own endpoint alone writes it (remote_session_policy).
 ENDPOINT_AUTHORED_SETTINGS = frozenset({"OUROBOROS_SUBSCRIPTION_PRESET_VERSION", "OUROBOROS_SUBAGENT_PRESET_RECEIPT",
                                         "OUROBOROS_ONBOARDING_COMPLETED_AT", "OUROBOROS_ONBOARDING_ATTEMPT_ID",
-                                        "OUROBOROS_ONBOARDING_CONSCIOUSNESS", "OUROBOROS_ONBOARDING_RESET_STARTERS",
+                                        "OUROBOROS_ONBOARDING_CONSCIOUSNESS", "OUROBOROS_ONBOARDING_SURFACE",
+                                        "OUROBOROS_ONBOARDING_RESET_STARTERS",
                                         "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING",
                                         "OUROBOROS_MAIN_CHAT_RULES", "OUROBOROS_MODEL_ROUTING",
                                         "OUROBOROS_ENGINE_SILENT_PERIODS"})
@@ -667,7 +670,7 @@ def store_explicit_blanks(document: dict, choices: set[str]) -> None:
 # carries every key the read produced, so it must not author an absent key with the value the environment
 # or the default gave it: one unrelated Settings save would otherwise freeze the operator's choice on disk.
 SAVED_CHOICE_SETTINGS = frozenset({"GITHUB_REPO", "OUROBOROS_UI_DIR", "OUROBOROS_MAX_WORKERS", "OUROBOROS_MODEL_MAX_CONCURRENCY",
-                                   "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT"})
+                                   "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT", "OUROBOROS_BG_WAKEUP_MAX"})
 
 
 def legacy_github_blank(document: dict) -> bool:

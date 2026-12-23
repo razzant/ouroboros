@@ -1102,11 +1102,11 @@ def drive_retention_facts(root: Any, task_ids: Iterable[str], *,
 
         upgrade_current_schema(root)
     with open_store(root, write=False) as txn:
-        captured = capture(txn.conn, "SELECT t.task_id, t.status, t.delegation_role, t.drive_retention_at, "
+        captured = capture(txn.conn, "SELECT t.task_id, t.root_task_id, t.status, t.delegation_role, t.drive_retention_at, "
                            "b.task_id IS NOT NULL AS body_present FROM tasks AS t "
                            "LEFT JOIN task_bodies AS b ON b.task_id=t.task_id "
                            f"WHERE t.task_id IN ({','.join('?' * len(ids))})", ids,
-                           ("task_id", "status", "delegation_role", "drive_retention_at", "body_present"))
+                           ("task_id", "root_task_id", "status", "delegation_role", "drive_retention_at", "body_present"))
     facts = {row["task_id"]: row for row in captured.rows(key=lambda row: row["task_id"])}
     classified = []
     for task_id, row in facts.items():

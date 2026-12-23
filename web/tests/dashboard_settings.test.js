@@ -161,6 +161,8 @@ test('the wake range is one row of two numbers; a first number above the second 
         OUROBOROS_CONSCIOUSNESS_AUTONOMY: AUTONOMY_LEVELS[1].note, OUROBOROS_BG_WAKEUP: 'It picks a moment between 5 minutes and 2 hours.',
         'consciousness-allowance': '$20', 'consciousness-model': '',
         'consciousness-safety': SAFETY_LEVELS.find((level) => level.value === 'light').label, 'consciousness-evolution': 'Every 3 tasks' });
+    assert.equal(cardWords({ OUROBOROS_BG_WAKEUP_MIN: 900, OUROBOROS_BG_WAKEUP_MAX: '' }).OUROBOROS_BG_WAKEUP.caption, 'It picks a moment at least 15 minutes ahead.');
+    assert.equal(cardWords({ OUROBOROS_BG_WAKEUP_MIN: 900 }).OUROBOROS_BG_WAKEUP.caption, '', 'a document without the key says nothing of it');
     assert.deepEqual(words({ OUROBOROS_BG_WAKEUP_MIN: 900, OUROBOROS_BG_WAKEUP_MAX: 900, OUROBOROS_CONSCIOUSNESS_DAILY_USD: '12.5',
         OUROBOROS_MODEL_CONSCIOUSNESS: 'anthropic::claude-test', OUROBOROS_CONSCIOUSNESS_SAFETY_MODE: 'off',
         OUROBOROS_POST_TASK_EVOLUTION: false, OUROBOROS_POST_TASK_EVOLUTION_CADENCE: 'every_n:3' }), {
@@ -375,6 +377,19 @@ test('the wake range reads in minutes while both bounds are whole minutes; secon
     await view.type('301', '7200');
     assert.deepEqual(patch(), { [MAX]: 7200 });
     assert.equal(view.line(), 'Saved · applies from the next wake · was 301 to 3600 s · Undo');
+    // No longest wait is the shipped default: an empty field that says so, in the unit of the shortest; it is typed by
+    // emptying the field, never compared as a zero, and "was" says it in words. The shortest may not be emptied.
+    view = await mount([900, '']);
+    assert.deepEqual([view.seen(), view.fields.map((input) => input.getAttribute('placeholder'))], [['15', '', 'min'], [null, 'No limit']]);
+    await view.type('30', '');
+    assert.deepEqual(patch(), { [MIN]: 1800 }, 'the shortest wait alone, with no longest one to compare');
+    await view.type('30', '240');
+    assert.deepEqual(patch(), { [MAX]: 14400 });
+    assert.equal(view.line(), 'Saved · applies from the next wake · was 30 min to no limit · Undo');
+    await view.type('30', '');
+    assert.deepEqual([patch(), view.line()], [{ [MAX]: '' }, 'Saved · applies from the next wake · was 30 to 240 min · Undo']);
+    await view.type('', '');
+    assert.equal(view.line(), 'Not saved. Enter a number, 1 or more.');
     // A decimal minute goes out as the whole second it names: 1.01 min is 60.6 s, so 61 s.
     view = await mount([300, 3600]);
     await view.type('1.01', '60');

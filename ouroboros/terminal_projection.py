@@ -631,7 +631,7 @@ def completion_notice(record: dict) -> dict:
     execution, objective = axes.get("execution") or {}, axes.get("objective") or {}
     delivery = record.get("terminal_delivery") or {}
     detail = dialogue._join_cause_clauses([
-        dialogue._completion_verdict(record, {}, include_review_details=False),
+        dialogue._completion_verdict(record, {}, include_review_details=False, leftover_files=False),
         dialogue.terminal_delivery_clause(delivery),
     ])
     full, phase = dialogue._completion_verdict(record, {}), dialogue.outcome_phase(record, {})

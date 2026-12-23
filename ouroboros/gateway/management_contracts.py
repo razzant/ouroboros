@@ -1026,9 +1026,11 @@ class OpenAICompatibleModelsRequest(TypedDict):
 
 
 class OpenAICompatibleModelsResponse(TypedDict):
-    """``POST /api/openai-compatible/models``: upstream ``data[].id`` in upstream order."""
+    """``POST /api/openai-compatible/models``: upstream ``data[].id`` in upstream order, and the context window of each
+    whose item states one."""
 
     models: List[str]
+    windows: NotRequired[Dict[str, int]]
     error: NotRequired[str]
 
 

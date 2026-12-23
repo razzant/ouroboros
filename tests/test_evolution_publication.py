@@ -18,6 +18,24 @@ from ouroboros.host_notice import mind_text
 from tests._evolution_state_shared import _patch_commit_seam
 
 
+def test_a_commit_is_not_published_over_an_unpublished_break_it_found_red(tmp_path, monkeypatch):
+    """Commit one broke a test, so its push waited; commit two found the test red before it. The push would carry both."""
+    from ouroboros import preflight_qualification, preflight_receipts
+
+    def _git(*args):
+        return subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.com", *args], cwd=tmp_path, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    _git("init", "-q", "-b", "ouroboros")
+    published, one = (_git("commit", "--allow-empty", "-qm", name) or _git("rev-parse", "HEAD") for name in ("published", "one"))
+    _git("update-ref", "refs/remotes/origin/ouroboros", published)
+    monkeypatch.setattr(preflight_qualification, "_exact_proof", lambda *a, **k: object())
+    for kept, refused in (({}, False), ({"starts": [published], "before": ["t"]}, False), ({"starts": [one], "before": ["t"]}, True)):
+        monkeypatch.setattr(preflight_receipts, "accepted_reds", lambda ctx, kept=kept: kept)
+        error = preflight_qualification.full_proof_error(SimpleNamespace(), tmp_path, "two")
+        assert bool(error) is refused and (not refused or f"already red on {one[:12]}, which is not published" in error)
+
+
 def test_evolution_orphan_ref_cannot_be_published_by_later_normal_push(
     tmp_path, monkeypatch,
 ):

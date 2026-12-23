@@ -298,10 +298,9 @@ def kept_assistant_fields(msg: dict, *, cut_calls: bool = False) -> dict:
     its whole calls does: each send's lane and a route switch (``sanitize_reasoning_on_model_switch``) decide where it
     goes, never a source view or progress. Other held replies leave it in the raw record, as before."""
     from ouroboros.anthropic_native_custody import custody_private_key
-    from ouroboros.kimi_code import ECHO_OWNER_KEY
-    from ouroboros.llm_messages import DISPLAY_KEY
+    from ouroboros.llm_messages import DISPLAY_KEY, ECHO_OWNER_KEY
     kept = ("reasoning_details", "reasoning_content", DISPLAY_KEY) + (("reasoning",) if cut_calls else ())
-    if msg.get("reasoning_content"):
+    if "reasoning_content" in msg:
         kept += (ECHO_OWNER_KEY,)  # the retained reasoning keeps the same replay binding as the received reply
     return {key: value for key, value in msg.items() if key in kept or custody_private_key(key)}
 

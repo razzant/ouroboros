@@ -26,7 +26,7 @@ from ouroboros.llm_observability import round_starts, round_window, standard_ret
 from ouroboros.tool_policy import CAPABILITY_OMISSION_HEADER, format_capability_omissions, initial_tool_schemas, list_non_core_tools  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.llm_claudexor import ModelTurnState
-from ouroboros.model_wait import ModelWaitInterrupted, pause_control_kind
+from ouroboros.model_wait import OWNER_WORDS_WAITING, ModelWaitInterrupted, pause_control_kind
 from ouroboros.loop_completion_schema import append_ordinary_tool_reply, drain_before_completion, refused_door_end, resolve_completion_selection
 from ouroboros._usage_wait import receiver_abandonable
 from ouroboros.held_note_relay import revalidate_restored
@@ -60,8 +60,9 @@ from ouroboros.loop_tool_execution import (
     reclaim_trace_refs,  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 )
 from ouroboros.loop_llm_call import TIMEOUT_REPEAT_KEY, RESTORED_UNKNOWN_ROUND_KEY, call_llm_with_retry, emit_llm_usage_event, forced_response_is_incomplete, forced_response_parts, provider_no_call_source  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
-from ouroboros.loop_llm_call import TRANSPORT_WAIT_REDIAL_KEY, timeout_repeat_blocked  # noqa: F401
-from ouroboros.failure_classification import avoid_profiles_scoped, stamp_transport_wait_redial_flags
+from ouroboros.loop_llm_call import HOST_DISPATCH_WITHHELD, TRANSPORT_WAIT_REDIAL_KEY, timeout_repeat_blocked  # noqa: F401
+from ouroboros.failure_classification import (avoid_profiles_scoped, carry_round_wait, held_acting_refusal, interrupted_retry_after,
+                                              pace_round_loss, save_round_wait, stamp_transport_wait_redial_flags)
 from ouroboros.transport_custody import legacy_resume_held, legacy_transport_round, prepare_legacy_round, round_provider_outcome_unknown
 from ouroboros.primary_route_observation import ROUND_REFUSALS_KEY, round_failure_words, terminal_display_cause
 from ouroboros.preflight_receipts import canonical_data_root
@@ -87,7 +88,7 @@ from ouroboros.loop_transport import (
     provider_terminal_fallback_text as _provider_terminal_fallback_text,
     reconcile_transport_wait as _reconcile_transport_wait,  # noqa: F401 -- resolved by loop_model_call._recover_failed_round at call time
     task_deadline_epoch as _task_deadline_epoch,  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
-    transport_wait_step as _transport_wait_step,
+    settle_wait_mark, transport_wait_step as _transport_wait_step,
 )
 from ouroboros.pricing import estimate_cost_optional  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 from ouroboros.budget_pause import load_budget_pause, resume_paused_loop
@@ -399,20 +400,24 @@ def _setup_dynamic_tools(tools_registry, tool_schemas, messages, context_mode="m
 
 def _provider_unavailable_result(
     ctx: _RoundLimitContext, *, error_kind: str = "provider_unavailable",
-    wait_cause: str = "", waited_sec: float = 0.0, interactive: bool = False,
+    wait_cause: str = "", waited_sec: float = 0.0,
     control_reason: str = "",
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """Salvage provider failure without an unsafe retry. ``wait_cause`` is the
     transport-wait episode's latched cause (survives later overwrites of the
-    mutable ``_last_llm_error_kind``); ``waited_sec``/``interactive`` keep the
-    terminal text honest for zero-wait and such turns."""
+    mutable ``_last_llm_error_kind``); ``waited_sec`` keeps the terminal text
+    honest for a zero wait."""
     from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, size_refusal_cause
+    from ouroboros.transport_custody import restore_round_loss
 
     kind = str(error_kind or "")
     # Terminal precedence is decided here alone (the text helper takes both flags as given): saved evidence of an
     # unresolved request (no usable reply since) outranks the wait terminal, which outranks the overflow salvage.
     record = legacy_transport_round(ctx.accumulated_usage) is not None
-    # Pending custody outranks later failures; its unknown cost survives every wait.
+    # Pending custody outranks later failures; its unknown cost survives every wait. A refusal the round itself ended on
+    # keeps its own cause beside the lost answers' count.
+    lost = restore_round_loss(ctx.accumulated_usage, ctx.round_idx,
+                              own_end=not (wait_cause or control_reason or kind == HOST_DISPATCH_WITHHELD))
     unknown_outcome = round_provider_outcome_unknown(ctx.accumulated_usage)
     is_transport_wait = wait_cause == "transport_unavailable" or wait_cause in PRIMARY_REFUSAL_KINDS
     # A spent timeout repeat ran no size recovery: the no-call rail below owns its terminal.
@@ -435,8 +440,8 @@ def _provider_unavailable_result(
         if str(usage.get("reason_code") or "") not in {"", "deadline_local"}:
             usage["terminal_provider_notice"] = notice = _provider_terminal_fallback_text(
                 usage, round_idx=ctx.round_idx, is_context_overflow=show_overflow, is_transport_wait=is_transport_wait,
-                waited_sec=waited_sec, interactive=interactive,
-                is_deadline_exhausted=is_deadline_exhausted, control_reason=control_reason, wait_cause=wait_cause,
+                waited_sec=waited_sec, is_deadline_exhausted=is_deadline_exhausted,
+                control_reason=control_reason, wait_cause=wait_cause,
             )
             usage.pop("terminal_provider_cause", None)
             cause = terminal_display_cause(usage, ctx.round_idx)
@@ -498,8 +503,8 @@ def _provider_unavailable_result(
 
     no_call, wall = provider_no_call_source(ctx.accumulated_usage, is_deadline_exhausted,
                                            compare_output_limit=not is_deadline_exhausted, recap_round=ctx.round_idx)
-    if not no_call and kind in PRIMARY_ACCESS_WAIT_REASONS and getattr(getattr(ctx.tools, "_ctx", None), "route_wait_on_primary", False):
-        no_call = "same_route_refusal_no_resend"  # keeping the primary does not grant a recap of its failed request
+    if not no_call and (lost or kind in PRIMARY_ACCESS_WAIT_REASONS and getattr(getattr(ctx.tools, "_ctx", None), "route_wait_on_primary", False)):
+        no_call = "same_route_refusal_no_resend"  # neither a lost answer, whatever ended the round, nor a kept primary grants a paid recap
     quota_terminal = (no_call == "resource_refusal_no_resend"
                       and ctx.accumulated_usage["resource_refusal"].get("transport_reason") == "quota"
                       and not (is_transport_wait and not record or is_deadline_exhausted or control_reason))
@@ -525,7 +530,7 @@ def _provider_unavailable_result(
         fallback = _provider_terminal_fallback_text(
             ctx.accumulated_usage, round_idx=ctx.round_idx, is_context_overflow=show_overflow,
             is_transport_wait=is_transport_wait, waited_sec=waited_sec,
-            interactive=interactive, is_deadline_exhausted=is_deadline_exhausted,
+            is_deadline_exhausted=is_deadline_exhausted,
             control_reason=control_reason, wait_cause=wait_cause,
         )
     if is_context_overflow:
@@ -572,7 +577,7 @@ def _provider_unavailable_result(
         if wall:
             _finalize_forced_services(ctx, llm_trace)
             _drain_forced_owner_directives(ctx, llm_trace)
-        if record or ctx.accumulated_usage.get("execution_status") is not None:
+        if record or lost or ctx.accumulated_usage.get("execution_status") is not None:  # an exact Pause drops the stamp, not the loss
             ctx.accumulated_usage.update(execution_status=RESULT_INFRA_FAILED, reason_code=terminal_reason)
         text, usage, llm_trace = _forced_fallback_result(
             ctx, llm_trace, fallback, reason_code=terminal_reason,
@@ -834,7 +839,7 @@ def _resume_continuation(tools: Any, carriers: tuple, messages: list, trace: dic
                 from ouroboros.loop_messages import restore_acknowledged_task_mail
                 restore_acknowledged_task_mail(tools._ctx, retry_mail_root, messages, seen)
         if carried is not None:
-            carried.reentered(tools._ctx, messages)
+            carried.reentered(tools._ctx, messages, answer_ready=bool(saved_working) and boundary == "candidate")
         revalidate_restored(tools._ctx, messages)  # before any send: held-note source rows no accepted request carried
         if saved or saved_pause or saved_working:  # a transcript saved before its opening's Reply source rode in it
             append_opening_reply(messages, tools._ctx)
@@ -899,19 +904,54 @@ def _transport_wait_after_yield(episode: Any, error: Any, ctx: _RoundLimitContex
     """A binding move ends only the released continuation, not an unknown operation's custody. So does the round's own
     typed Codex denial (owner, 15.12): the round waits for, probes and redials nothing after it, and the wait a control
     interrupt ended is not carried into the next probe. Its unknown attempt stays recorded and outstanding; a plain
-    binding move restores none (the released continuation settled it, as before)."""
+    binding move restores none (the released continuation settled it, as before). An answer lost in the very pass the
+    control cut keeps its pause, unless the owner's words or another route ask for the next request now."""
     from ouroboros.loop_routes import declined_in_round
 
     usage = ctx.accumulated_usage
     moved = episode is not None and episode is getattr(error, "released_continuation_episode", None)
-    denied = episode is not None and declined_in_round(usage, ctx.round_idx)
+    declined = declined_in_round(usage, ctx.round_idx)
+    denied = episode is not None and declined
     if moved or denied:
         if denied and episode.outcome_custody and not usage.get("_pending_transport_outcome"):
             usage["_pending_transport_outcome"] = dict(episode.outcome_custody)  # the attempt's facts stay outstanding
         _end_episode_budget(episode, ctx.drive_logs, ctx.task_id, ctx.active_model,
                             detail="continuation_route_moved" if moved else "denial_round")
         return None  # Its old route cannot own the next probe or repeat.
+    if declined or getattr(error, "control_reason", "") in {"owner_model", OWNER_WORDS_WAITING, "route_moved"}:
+        return None if getattr(episode, "ended_detail", "") else episode
+    return pace_round_loss(ctx, episode)
+
+
+def _wait_to_park(ctx: _RoundLimitContext, error: Any, episode: Any) -> Any:
+    """An exact Pause parks the round from inside its own routing: the lap it owes is armed and saved beside the usage
+    before that call, so the Resume neither sends early nor starts the pause over."""
+    if pause_control_kind(error):
+        episode = _transport_wait_after_yield(episode, error, ctx)
+        save_round_wait(ctx, episode)
     return episode
+
+
+def _wait_for_round_redial(ctx: _RoundLimitContext, episode: Any, *, mailbox_read_failed: bool = False) -> bool:
+    if mailbox_read_failed and episode.mailbox_peek.rearm_after_failed_drain():
+        return True  # retry delivery once before the clock can dispatch, leaving both retry timers intact
+    return _transport_wait_step(episode, tools=ctx.tools, drive_root=ctx.drive_root, drive_logs=ctx.drive_logs,
+                                task_id=ctx.task_id, model=ctx.active_model, emit_progress=ctx.emit_progress,
+                                incoming_messages=ctx.incoming_messages, owner_msg_seen=ctx.owner_msg_seen,
+                                error_kind=str(ctx.accumulated_usage.get("_last_llm_error_kind") or ""), round_idx=ctx.round_idx,
+                                llm=ctx.llm)
+
+
+def _forced_end(ctx: _RoundLimitContext, terminal: tuple) -> tuple:
+    """A rail's own terminal as the loop returns it: its trace beside everything the loop traced."""
+    text, usage, forced_trace = terminal
+    return text, usage, _merge_finalization_trace(ctx.llm_trace, forced_trace)
+
+
+def _end_round_with_provider_failure(ctx: _RoundLimitContext, episode: Any) -> tuple:
+    return _forced_end(ctx, _handle_provider_unavailable(
+        ctx, error_kind=str(ctx.accumulated_usage.get("_last_llm_error_kind") or "provider_unavailable"),
+        wait_cause=episode.wait_cause if episode else "", waited_sec=episode.waited_sec if episode else 0.0))
 
 
 def _seal_decision_input(limit: _RoundLimitContext, messages: list, *, opening: bool) -> None:
@@ -1019,18 +1059,16 @@ def run_llm_loop(
             restored = settle_repair(tools, limit_ctx, restored)
             if lost := _presence_conversation_lost(ctx):
                 # A Presence author stopped while it had yielded its conversation (#1536).
-                text, accumulated_usage, forced_trace = _presence_lost_terminal(limit_ctx, lost)
-                return text, accumulated_usage, _merge_finalization_trace(llm_trace, forced_trace)
+                return _forced_end(limit_ctx, _presence_lost_terminal(limit_ctx, lost))
             if MAX_ROUNDS is not None and round_idx > MAX_ROUNDS:
                 # Live hold: a paid [ROUND_LIMIT] dial would be a resend (no wake receipt) — no-call unknown terminal.
                 if _delegate_hold_close(tools, drive_logs=drive_logs, task_id=task_id,
                     detail="round_limit") == "active":
                     accumulated_usage["_last_llm_error_kind"] = "provider_outcome_unknown"
-                    text, accumulated_usage, forced_trace = _handle_provider_unavailable(limit_ctx, error_kind="provider_outcome_unknown")
-                else:
-                    text, accumulated_usage, forced_trace = _handle_round_limit(limit_ctx)
-                return text, accumulated_usage, _merge_finalization_trace(llm_trace, forced_trace)
+                    return _forced_end(limit_ctx, _handle_provider_unavailable(limit_ctx, error_kind="provider_outcome_unknown"))
+                return _forced_end(limit_ctx, _handle_round_limit(limit_ctx))
 
+            transport_wait, saved_pause = carry_round_wait(limit_ctx, transport_wait, saved_pause), {}  # before a rail can park
             # Tuple, not a sum: an APPENDED short owner message must also read as new input (final-pair fable F1).
             _pre_drain_sig = transcript_growth_signature(messages)
             _controls = drain_before_completion(tools, limit_ctx, pending_candidate=pending_candidate, drain=_drain_incoming_messages)
@@ -1045,11 +1083,12 @@ def run_llm_loop(
                 continue
             if isinstance(_held, tuple):  # the unknown no-resend terminal: zero provider calls
                 return _held
+            # An ask, Hurry, waking place or moved route can end the lap, never the same binding's Retry-After.
+            transport_wait = interrupted_retry_after(limit_ctx, transport_wait, _controls)
             _early_final = _maybe_early_finalize(
                 limit_ctx, tools, _controls, transport_episode=transport_wait, cost_ceiling=cost_ceiling)
             if _early_final is not None:
-                text, accumulated_usage, forced_trace = _early_final
-                return text, accumulated_usage, _merge_finalization_trace(llm_trace, forced_trace)
+                return _forced_end(limit_ctx, _early_final)
             cost_ceiling = _resolve_task_cost_ceiling(ctx, budget_remaining_usd)  # a warm Resume may lift it (#2566)
 
             if pending_candidate or pending_tool_budget:
@@ -1072,11 +1111,23 @@ def run_llm_loop(
 
             if (refused := refused_door_end(tools, limit_ctx)) is not None:
                 return refused
+            if transport_wait is not None and transport_wait.redial_at is not None:
+                if not _wait_for_round_redial(limit_ctx, transport_wait, mailbox_read_failed=_controls.get("mailbox_read_failed", False)):
+                    return _end_round_with_provider_failure(limit_ctx, transport_wait)
+                if transport_wait.redial_at is not None:
+                    free_redial = True  # another pending owner signal; drain again before dispatch
+                    continue
+                if transport_wait.inline:
+                    transport_wait = None  # the ordinary round goes on
+                    settle_wait_mark(ctx, transport_wait)
             model_call = None  # this round's call, once it starts: a yield before it keeps the loop's own state
             try:
                 if timeout_repeat_blocked(accumulated_usage) or legacy_resume_held(accumulated_usage, task_id, round_idx):
                     return _timeout_repeat_handover(limit_ctx, transport_wait, llm_trace)
-                if (transport_wait is not None and transport_wait.wait_cause == "provider_outcome_unknown"
+                if held := held_acting_refusal(transport_wait, ctx, accumulated_usage, active_model, round_idx):
+                    accumulated_usage.update(_last_llm_failure=held, _last_llm_error_kind=held["failure_code"])
+                    msg, cost = None, 0.0  # revisit configured alternatives without resending the refused request
+                elif (transport_wait is not None and transport_wait.wait_cause == "provider_outcome_unknown"
                         and not _continue_unknown_transport(transport_wait, llm=llm, tools=tools, messages=messages,
                             accumulated_usage=accumulated_usage, drive_logs=drive_logs, task_id=task_id,
                             model=active_model, use_local=active_use_local, emit_progress=emit_progress)):
@@ -1126,15 +1177,17 @@ def run_llm_loop(
                         limit_ctx, tools, msg, transport_wait, context_fit_plan=context_fit_plan,
                         active_context_mode=active_context_mode, emit_progress=emit_progress)
             except ModelWaitInterrupted as error:
+                transport_wait = _wait_to_park(limit_ctx, error, transport_wait)
                 controlled = _handle_model_wait_control(limit_ctx, error, transport_episode=transport_wait)
                 if controlled is not None:
-                    text, accumulated_usage, forced_trace = controlled
-                    return text, accumulated_usage, _merge_finalization_trace(llm_trace, forced_trace)
+                    return _forced_end(limit_ctx, controlled)
                 if model_call is not None:  # the redial starts from what the yielded call applied (wait card, view, low)
                     active_model, active_use_local = model_call.active_model, model_call.active_use_local
                     context_fit_plan, active_context_mode = model_call.context_fit_plan, model_call.active_context_mode
                 transport_wait, free_redial = _transport_wait_after_yield(transport_wait, error, limit_ctx), True
                 continue
+            finally:  # an answer, a leaf's hold, a moved route: whatever closed the wait, its mark goes with it
+                settle_wait_mark(ctx, transport_wait)
             # A wait-card switch can change the route within this very call.
             # Delivery/finalization in the same round must use that applied route.
             limit_ctx.active_model = ctx.active_model = active_model
@@ -1147,13 +1200,11 @@ def run_llm_loop(
                 # The episode owner persisted the facts with its informed allowance.
                 pending_no_tool_budget = True  # an unfinished no-tool round keeps the same budget tail (#1223)
                 continue
-            if msg is None and transport_wait is not None and _transport_wait_step(
-                transport_wait, tools=tools,
-                error_kind=str(accumulated_usage.get("_last_llm_error_kind") or ""),
-                drive_root=drive_root, drive_logs=drive_logs, task_id=task_id, model=active_model,
-                emit_progress=emit_progress, incoming_messages=incoming_messages, owner_msg_seen=_owner_msg_seen):
-                free_redial = True
-                continue
+            if msg is None and transport_wait is not None:
+                if _wait_for_round_redial(limit_ctx, transport_wait):
+                    free_redial = True
+                    continue
+                return _end_round_with_provider_failure(limit_ctx, transport_wait)
             from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
             from ouroboros.context_renewal import renew_after_refusal
             if msg is None and (renew_after_refusal(limit_ctx, tools) or (free_redial := model_call is not None and project_start_input(model_call, last=True))):  # owner Q1=A: the same task in a fresh view
@@ -1161,14 +1212,7 @@ def run_llm_loop(
                 free_redial = free_redial or CONTEXT_REFUSAL_ROUND_KEY not in accumulated_usage  # a renewal spent the latch on an unread Nano start's cut: this very round
                 continue
             if msg is None:
-                # Exact actor routes skip generic substitution and fail as infrastructure.
-                text, accumulated_usage, forced_trace = _handle_provider_unavailable(
-                    limit_ctx,
-                    error_kind=str(accumulated_usage.get("_last_llm_error_kind") or "provider_unavailable"),
-                    wait_cause=transport_wait.wait_cause if transport_wait is not None else "",
-                    waited_sec=transport_wait.waited_sec if transport_wait is not None else 0.0,
-                    interactive=transport_wait.interactive if transport_wait is not None else False)
-                return text, accumulated_usage, _merge_finalization_trace(llm_trace, forced_trace)
+                return _end_round_with_provider_failure(limit_ctx, transport_wait)
 
             _record_transcript_prefix(tools._ctx, messages, round_idx, accumulated_usage, event_queue, task_id, drive_logs,
                                       tool_schemas, answer=msg)
@@ -1223,6 +1267,7 @@ def run_llm_loop(
         with timed_phase("cleanup"), defer_loop_exit_audit(accumulated_usage):
             working_checkpoint.save_terminal(limit_ctx)  # a returned result's drained mail: saved, then ACKed
             _delegate_hold_close(tools, drive_logs=drive_logs, task_id=task_id, detail="loop_exit")
+            settle_wait_mark(tools._ctx, None, leaving=True)
             _cleanup_loop_resources(stateful_executor, exit_ctx)
 
 # Cohesive leaves own the implementations below. Keep the full re-export
