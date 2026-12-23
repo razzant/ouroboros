@@ -212,8 +212,8 @@ def test_the_opener_of_a_thread_and_an_earlier_message_count_once_changed_and_ar
     _in_place(tmp_path, "Shall we roll it out?", ident="50.1", minute=16, thread="", sent_at="2026-03-04T10:10:05+00:00", **changed)
     _in_place(tmp_path, "Posted by a channel, corrected.", ident="50.0", minute=17, thread="50.1", sent_at="2026-03-04T10:09:05+00:00",
               edited_at="2026-03-04T10:17:00+00:00", **changed)
-    shown, opener = shown_rows(work)
-    assert (shown["msg_id"], opener["content"]) == (first, "Roll nothing out.")
+    told, shown, opener = shown_rows(work)
+    assert (shown["msg_id"], opener["content"]) == (first, "Roll nothing out.") and told["content"].startswith("1 written or changed")
     assert opener["author"].endswith(f"an earlier one in the thread of {first}, changed since")
 
 
