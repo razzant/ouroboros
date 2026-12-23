@@ -245,6 +245,17 @@ def test_a_pass_that_failed_before_the_term_existed_does_not_hold_it_back(world,
     assert git(world.body, "config", "--local", "gc.pruneExpire").stdout == "never\n"
 
 
+def test_a_term_taken_away_during_the_pass_wakes_the_next_one(world, monkeypatch):
+    world.crowd()
+    collect = body_git_store._collect
+    monkeypatch.setattr(body_git_store, "_collect", lambda repo: (
+        collect(repo), git(repo, "config", "--unset", "gc.pruneExpire"))[0])
+    assert world.pass_() == "done" and world.due()
+    monkeypatch.setattr(body_git_store, "_collect", collect)
+    assert world.pass_() == "done" and not world.due()
+    assert git(world.body, "config", "--local", "gc.pruneExpire").stdout == "never\n"
+
+
 def test_the_row_of_a_long_pass_waits_while_others_write_the_store(world, monkeypatch):
     record, refusals = maintenance_jobs.record, ["contention", "contention"]
 

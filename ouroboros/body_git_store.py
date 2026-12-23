@@ -180,6 +180,7 @@ def run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[str, Any]:
     repo, record = _managed()
     before, incomplete, row = _seen(repo)["packs"], "", maintenance_jobs.job(root, NAME) or {}
     clock = _stop_clock(repo)
+    expires = _seen(repo)["expires"]
     _sweep(repo)
     # Only the clock or a leftover woke it: a collection that failed is not tried again, unless the last pass failed on
     # the clock and this one did not.
@@ -196,7 +197,8 @@ def run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[str, Any]:
         if brought:  # what it lacked may be why Git refused, and what came may crowd it: Git decides again
             collected, refused, needs = _collect(repo)
     _sweep(repo)  # again: what a pass ended by an update was writing may be an hour old by now
-    left, problems = {**_seen(repo), "needs": needs}, [problem for problem in (clock, incomplete, refused) if problem]
+    left = {**_seen(repo), "expires": expires, "needs": needs}  # a term taken away meanwhile wakes the next pass
+    problems = [problem for problem in (clock, incomplete, refused) if problem]
     state = "done" if collected and not (clock or incomplete) else "failed"
     released = max(0, before - left["packs"])
     until = time.monotonic() + _ROW_SEC
