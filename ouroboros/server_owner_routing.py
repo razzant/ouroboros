@@ -501,8 +501,8 @@ def _deliver_to_reader(
                 _queue_lock.acquire()
                 queue_lock_held = True
                 live_meta, task_obj = _row_as_it_stands(ctx, tid)
-                if task_obj is None:
-                    return ""  # a Stop took the row since it was chosen
+                if task_obj is None or (live_meta is not None and candidate.get("status") == "pending"):
+                    return ""  # not the row chosen: a Stop took it, or it started and may have read its last words
                 from ouroboros.extension_late_result import restricted_return
                 if restricted_return(task_obj):
                     return ""  # including an explicit follow-up in this Project: the owner gets a normal turn

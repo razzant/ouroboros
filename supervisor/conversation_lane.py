@@ -739,6 +739,7 @@ def hand_to_carrier(meta: Dict[str, Any], slot: Any) -> bool:
     it. A put that raises leaves the row awaiting the next ready carrier.
     """
     from supervisor import queue
+    from supervisor.restart_returns import note_update_carrier
 
     task = meta["task"]
     if _placement_waiting(meta):
@@ -764,6 +765,7 @@ def hand_to_carrier(meta: Dict[str, Any], slot: Any) -> bool:
         return False
     slot.busy_task_id = str(task["id"])
     meta["worker_id"] = slot.wid
+    note_update_carrier(meta, slot.proc)
     meta["dispatched_at"] = time.time()
     queue.persist_queue_snapshot(reason="conversation_turn_dispatched")
     return True
