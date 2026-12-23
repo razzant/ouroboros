@@ -980,8 +980,8 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
            "review state does not carry over")
         + ". Work after that point may be lost. Cumulative spend, rounds and elapsed time were NOT reset; prior "
         "tool results remain recorded; do not repeat completed effects. The previous browser process and "
-        "task-local services ended; their recorded results are evidence, not proof they still run. Re-read "
-        "files before building on them."
+        "task-local services ended or are out of reach; their recorded results are evidence, not proof they still "
+        "run. Re-read files before building on them."
         + (f" {len(pending)} tool call(s) of the interrupted batch have no recorded result and were NOT "
            "re-executed (host rows above); their execution state is unknown." if pending else "")
         + (f" Live-only objects ({', '.join(opaque)}) could not be saved with it." if opaque else "") + question
