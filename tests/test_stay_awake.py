@@ -138,6 +138,11 @@ def test_live_work_outside_the_queue_counts(host):
     assert rule.unfinished(host.root) == ""
     turn.parked_wait = {"reason": "sleep", "sleep": {"wake_at": _iso(600)}}
     assert rule.unfinished(host.root) == rule.COMES
+    turn.parked_wait = None
+    host.presence._LIVE_PRESENCE_TASKS.add(("root", "turn"))
+    for kind, expected in (("tool", rule.ACTS), ("connection_wait", rule.COMES), ("consent_wait", "")):
+        _run(host, "turn", leases=[{"kind": kind}])  # a turn on a server thread with a row is judged by the row
+        assert rule.unfinished(host.root) == expected, kind
 
 
 def test_a_saved_sleep_keeps_its_hour_unless_someone_stopped_it(host):
@@ -153,7 +158,7 @@ def test_a_saved_sleep_keeps_its_hour_unless_someone_stopped_it(host):
     host.queue.BUDGET_ROOT_FENCES.clear()
 
 
-def test_a_queued_work_about_to_start_is_awaited_and_a_held_one_is_not(host):
+def test_a_queued_work_about_to_start_is_awaited_and_a_held_one_is_not(host, monkeypatch):
     """At seven the one-time schedule is consumed and its work stands in the queue while a worker boots: the computer
     must not fall asleep between the two."""
     host.pending.append({"id": "queued", "root_task_id": "queued", "type": "task"})
@@ -165,6 +170,9 @@ def test_a_queued_work_about_to_start_is_awaited_and_a_held_one_is_not(host):
     assert rule.unfinished(host.root) == "", "held after its worker was chosen"
     del host.pending[0]["_owner_hold"]
     assert rule.unfinished(host.root) == rule.COMES
+    monkeypatch.setattr("ouroboros.config.get_max_active_subagents_per_root", lambda: 1)
+    host.pending[:] = [{"id": "kid", "root_task_id": "dad", "type": "task", "delegation_role": "subagent", **claim}]
+    assert rule.unfinished(host.root) == rule.COMES, "its own claim does not fill the owner's number"
     own = {"initiator": "consciousness", "work_kind": "consciousness"}
     host.pending[:] = [{"id": "own", "root_task_id": "own", "type": "task", "metadata": own}]
     assert rule.unfinished(host.root) == "", "consciousness is off: nothing starts the mind's own work"
@@ -236,8 +244,9 @@ def test_the_mind_chooses_for_a_recurring_hour_and_may_change_its_mind(tmp_path,
     assert after["keep_awake"] is True and after["next_run_at"] == before["next_run_at"]
     [listed] = [row for row in json.loads(_manage_schedules(ctx, action="list"))["tasks"] if row["id"] == briefing]
     assert listed["keeps_awake"] is True
-    shown = [row.get("keeps_awake") for row in queue.schedule_activity_projection({"tasks": [before, after]})["tasks"]]
-    assert shown == [None, True], "the owner sees which schedule holds the computer"
+    held = {**after, "hold": {"reason": "project_folder_missing"}}
+    shown = [row.get("keeps_awake") for row in queue.schedule_activity_projection({"tasks": [before, after, held]})["tasks"]]
+    assert shown == [None, True, None], "the owner sees which schedule holds the computer"
     queue.upsert_scheduled_task({"id": briefing, "name": "Renamed", "enabled": True, "trigger": before["trigger"],
                                  "task": {"type": "task", "text": "Send the briefing"}}, drive_root=root, writer_kind="owner")
     assert _rows(root)[briefing]["keep_awake"] is True, "the owner's form does not offer the choice, so it keeps it"
@@ -260,7 +269,7 @@ def test_the_request_stands_on_battery_only_while_something_acts(host, monkeypat
         return list(said)
 
     assert looks(rule.ACTS) == ["hold"]
-    assert looks("") == []  # one quiet look: the answer that just ended may still be leaving
+    assert looks("", rule.QUIET_LOOKS - 1) == []  # an answer may still be leaving, or coming to a request sent again
     assert looks("") == ["let go"]
     assert looks(rule.COMES, 2) == ["let go"] * 2  # an hour holds nothing on battery
     power[0] = None
@@ -408,6 +417,60 @@ def test_a_gnome_session_that_refuses_costs_nothing_and_keeps_the_older_request(
     assert started[1].poll() == 1 and stay_awake._refused and not withdrawn
 
 
+@pytest.mark.parametrize("phase", [0, 7, 13, 19])
+def test_two_dropped_requests_do_not_let_a_laptop_on_battery_go(host, monkeypatch, phase):
+    """The mark of a wait outlives its last redial by a minute (``loop_transport``) while the model already answers."""
+    from ouroboros.loop_transport import _TRANSIENT_BACKOFF_CAP_SEC
+
+    said, start, clock = [], NOW(), [0.0]
+    monkeypatch.setattr(stay_awake, "supported", lambda: True)
+    monkeypatch.setattr(stay_awake, "on_mains", lambda: False)
+    monkeypatch.setattr(stay_awake, "hold", lambda: said.append("hold"))
+    monkeypatch.setattr(stay_awake, "let_go", lambda: said.append("let go"))
+    monkeypatch.setattr(rule, "time", SimpleNamespace(time=lambda: start + clock[0]))
+    _run(host, leases=[{"kind": "connection_wait", "until_ts": start + 4 + 8 + _TRANSIENT_BACKOFF_CAP_SEC}])
+    for clock[0] in range(phase, 200, 20):
+        rule.look(host.root)
+    assert "let go" not in said and said[-1] == "hold"
+
+
+def test_an_accepted_panic_or_quit_asks_for_nothing_more(host, monkeypatch):
+    """Pressed while the duty looks: on a GNOME desktop a request is a helper process of its own."""
+    from ouroboros import server_maintenance as sm
+
+    said, pressed = [], []
+    monkeypatch.setattr(stay_awake, "supported", lambda: True)
+    monkeypatch.setattr(stay_awake, "hold", lambda: said.append("hold"))
+    monkeypatch.setattr(sm.server_control, "panic_termination_requested", lambda: bool(pressed))
+    _run(host)
+
+    def duty():
+        latch = threading.Lock()
+        latch.acquire()
+        sm._run_terminal_duty(host.root, "stay_awake", latch)
+        return list(said)
+
+    assert duty() == ["hold"]
+    look = rule.unfinished
+    monkeypatch.setattr(rule, "unfinished", lambda root: (pressed.append("panic"), look(root))[1])
+    assert duty() == ["hold"], "accepted during the look"
+
+
+def test_a_request_nothing_would_end_is_not_kept(monkeypatch):
+    said = []
+    monkeypatch.setattr(stay_awake, "supported", lambda: True)
+    monkeypatch.setattr(stay_awake, "_held", None)
+    monkeypatch.setattr(stay_awake, "_refused", True)
+    monkeypatch.setattr(stay_awake, "_ask", lambda: lambda: said.append("withdrawn"))
+
+    def no_thread(_timer):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Timer, "start", no_thread)
+    stay_awake.hold()
+    assert said == ["withdrawn"] and stay_awake._held is None
+
+
 def test_the_mind_reads_what_unattended_work_meets_here(monkeypatch):
     monkeypatch.setattr(stay_awake, "supported", lambda: True)
     for power, word in ((True, "mains"), (False, "battery"), (None, "unknown")):
@@ -462,3 +525,16 @@ def test_the_launcher_holds_through_a_restart_and_never_after_quit_or_panic(monk
     monkeypatch.setattr(launcher, "stop_agent", lambda: None)
     launcher.agent_lifecycle_loop(1, {})
     assert said == []
+
+    launcher._shutdown_event.clear()  # an old server nobody can confirm stopped: asked once, not at every retry
+    retries = [[7], [7], [7]]
+
+    def cleanup():
+        if len(retries) == 1:
+            launcher._shutdown_event.set()
+        return retries.pop()
+
+    monkeypatch.setattr(launcher, "standing_panic", lambda *_a: None)
+    monkeypatch.setattr(launcher, "_pre_generation_cleanup", cleanup)
+    launcher.agent_lifecycle_loop(1, {})
+    assert said == ["hold"] and not retries

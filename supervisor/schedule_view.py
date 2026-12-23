@@ -129,7 +129,7 @@ def decorate(row: dict[str, Any], now: datetime.datetime) -> dict[str, Any]:
     if str(trigger.get("type") or "cron") == "cron" and (cadence := cadence_words(trigger.get("expr"))):
         out["cadence"] = cadence
     out.pop("keeps_awake", None)
-    if keeps_awake(row) and supported():
+    if keeps_awake(row) and supported() and not row.get("hold"):  # a held run's hour is not waited for (``note_pass``)
         out["keeps_awake"] = True
     # A switched-off one-shot whose moment has passed: it fires again only if someone turns it back on.
     if str(trigger.get("type") or "") == "once" and not row.get("enabled", True) and not row.get("completed_at"):

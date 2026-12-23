@@ -90,7 +90,11 @@ def _expiring(release: Callable[[], None]) -> Callable[[], None]:
 
     timer = threading.Timer(TERM_SEC, end)
     timer.daemon = True
-    timer.start()
+    try:
+        timer.start()
+    except RuntimeError:  # no thread to be had: a request nothing would end is not kept
+        end()
+        raise
     return end
 
 
@@ -172,4 +176,4 @@ def unattended_fact() -> str:
     power = {True: "mains", False: "battery"}.get(on_mains(), "unknown")
     return ("This computer stays awake while work runs; for a one-time hour or keep_awake schedule, only on mains "
             f"(now: {power}). A closed lid, Sleep or reboot stops it; after a reboot I start only with autostart on."
-            + (" On battery some Windows laptops sleep anyway." if sys.platform == "win32" and power != "mains" else ""))
+            + (" On battery some Windows laptops sleep anyway." if sys.platform == "win32" else ""))

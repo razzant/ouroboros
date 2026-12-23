@@ -11,15 +11,17 @@ its review seat do.
 from __future__ import annotations
 
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 ACTS, COMES = "acts", "comes"
+QUIET_LOOKS = 5  # 100 s: past the minute a wait's mark outlives its redial (``loop_transport``), whose answer may be coming
 _quiet_looks = 0
 
 
-def look(root: Any) -> None:
-    """One pass of the ``stay_awake`` duty. The second quiet look in a row lets go: what just ended still delivers its
-    answer or wakes who waited for it. A session nobody could observe now neither renews nor ends the request."""
+def look(root: Any, serving: Callable[[], bool] = lambda: True) -> None:
+    """One pass of the ``stay_awake`` duty. ``QUIET_LOOKS`` in a row let go: what just ended still delivers its answer or
+    wakes who waited for it. A session nobody could observe now neither renews nor ends the request. ``serving``: a
+    Panic, a Quit or a restart accepted during the look asks for nothing more."""
     global _quiet_looks
     from ouroboros import stay_awake
 
@@ -30,10 +32,11 @@ def look(root: Any) -> None:
         left = ""
     if left:
         _quiet_looks = 0
-        stay_awake.hold()
+        if serving():
+            stay_awake.hold()
     elif left is not None:
         _quiet_looks += 1
-        if _quiet_looks > 1:
+        if _quiet_looks >= QUIET_LOOKS:
             stay_awake.let_go()
 
 
@@ -49,17 +52,18 @@ def unfinished(root: Any) -> Optional[str]:
     from supervisor.consciousness_carriers import is_autonomous_work, own_time_enabled
     from supervisor.silence_attention import current_park
 
-    parked = [entry.parked_wait for entry in get_direct_activity_registry().actors()]
-    if (None in parked  # a turn on a server thread that has not parked
-            or live_conversation.calls_open() or presence_runner.snapshot_local_presence_tasks()
-            or workspace_preparation._LIVE):  # a helper's folder is being copied: no row acts yet
+    turns = get_direct_activity_registry().actors()
+    parked = [turn.parked_wait for turn in turns if turn.parked_wait is not None]
+    threads = {turn.activity_id for turn in turns if turn.parked_wait is None} | {
+        task_id for _root, task_id in presence_runner.snapshot_local_presence_tasks()}
+    if live_conversation.calls_open() or workspace_preparation._LIVE:  # a helper's folder is being copied: no row acts yet
         return ACTS
     now, own = time.time(), own_time_enabled(root)  # what the mind began itself waits while consciousness is off
     with queue._queue_lock:
         fences = {"budget": queue.BUDGET_ROOT_FENCES}  # a Pause or a Stop: no hour starts what one holds
         rows = [left for meta in queue.RUNNING.values() if isinstance(meta, dict)
                 and ((left := _running(meta, now)) == ACTS or not current_stop(meta.get("task"), fences))]
-        if ACTS in rows:
+        if ACTS in rows or threads - queue.RUNNING.keys():  # a turn on a server thread is judged by its row, if it has one
             return ACTS
         queued = [task for task in queue.PENDING if not current_stop(task, fences)
                   and (own or not is_autonomous_work(task.get("metadata") or {}))]

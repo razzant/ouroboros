@@ -241,7 +241,7 @@ def _run_terminal_duty(drive_root: pathlib.Path, step: str, latch: Any,
             child.request(lane="checkpoint")
         elif step == "stay_awake":
             from supervisor import unfinished_work
-            unfinished_work.look(drive_root)
+            unfinished_work.look(drive_root, lambda: _serving_generation(stop_event))
         elif step == "copy-retirement":  # in order; last, the engine's own pass as a row for the mind's fact
             for retire in (lambda: _prune_worktrees(stop_event), lambda: _prune_delegated_snapshots(stop_event),
                            _prune_engine_runtimes, lambda: _release_finished_scratch(stop_event), _record_engine_pass):

@@ -749,7 +749,7 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] 
     """Start/monitor agent; restart on code 42 or bounded crashes. ``carried``: a handed Panic mark (#5015)."""
     global _external_host_result, _generation_port, _generation_binding, _start_output
     crash_times: list[float] = []
-    served = False  # a generation of this launcher proved healthy (#5185)
+    served = unresolved = False  # served: a generation of this launcher proved healthy (#5185)
     renderer = getattr(_background, "renderer", None)
     stopping = _shutdown_event.is_set  # a Quit or this launcher's own Panic owns the exit: no gate reads then
     while not _shutdown_event.is_set():
@@ -757,7 +757,7 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] 
         first = carried is None  # a later or handed start checks Panic before its cleanup, on every retry too
         if not first and (standing := standing_panic(DATA_DIR, carried, log, stopping)):
             _panic_exit(standing == "panic")  # as after the last generation: this launcher's own Panic latched first
-        if not first and not stopping():  # a restart, a handed one too: the server asks for itself once it serves
+        if not first and not unresolved and not stopping():  # a restart, not its retries: the server then asks for itself
             hold_computer_awake()
         unresolved = _pre_generation_cleanup()
         if unresolved:

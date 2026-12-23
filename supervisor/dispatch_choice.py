@@ -551,10 +551,15 @@ def startable(rows: List[Dict[str, Any]]) -> bool:
     if not rows:
         return False
     wa = _assignment()
-    started = wa._started_projection()
+    running, started = list(_pool().RUNNING.values()), wa._started_projection()
     holders = lane_holders(started, _pool().PENDING)
-    return any(not wa._candidate_ineligible(queue, row, float("inf"), started, holders=holders, stat=False,
-                                            own_claim=(row.get(wa._LAUNCH_CLAIM) or {}).get("token") or "") for row in rows)
+
+    def taken(row: Dict[str, Any]) -> bool:  # a claimed row as its own launch rechecks it: beside RUNNING, never beside itself
+        token = (row.get(wa._LAUNCH_CLAIM) or {}).get("token") or ""
+        return not wa._candidate_ineligible(queue, row, float("inf"), running if token else started,
+                                            holders=None if token else holders, stat=False, own_claim=token)
+
+    return any(taken(row) for row in rows)
 
 
 def _decide(queue: Any, rows: List[Dict[str, Any]], undecided: List[Dict[str, Any]], screened: Dict[str, Any],
