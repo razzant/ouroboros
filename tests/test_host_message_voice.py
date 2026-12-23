@@ -199,7 +199,7 @@ PROGRESS_SITES = {
     "ouroboros/loop_model_call.py": (6, "fallback and unsent route notes, frozen str with route names and refusal reasons"),
     "ouroboros/loop_output_exhaustion.py": (1, "the output-exhaustion notice"),
     "ouroboros/loop_round_limits.py": (4, "context-view-kept notes, frozen str"),
-    "ouroboros/loop_transport.py": (16, "connection/redial/wait and lost-answer notes, frozen str with dynamic times and counts"),
+    "ouroboros/loop_transport.py": (14, "connection/redial/wait and lost-answer notes, frozen str with dynamic times and counts"),
     "ouroboros/peer_letters.py": (2, "a warning without the Safety audit and a refusal when the place holds delivery"),
     "ouroboros/place_projection.py": (1, "thread card's delivery and custody facts; line for text-only readers"),
     "ouroboros/preflight_runner.py": (2, "preflight admission wait for the task that asked, with caller-specific observations; the repeats of red tests, why the gate takes longer, frozen str"),

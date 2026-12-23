@@ -53,8 +53,7 @@ EARLY_CONTINUATION_VERSION = 2
 CONTINUATION_VERSIONS = (CONTINUATION_VERSION, EARLY_CONTINUATION_VERSION)
 # Controls that end a parked author without another model or tool step. A graceful
 # finalize request reacquires: its bounded wrap-up still speaks under the conversation.
-HARD_STOPS = frozenset({"cancelled", "task_ended", "deadline", "execution_deadline",
-                        "absolute_ceiling", "accounting_wait_expired"})
+HARD_STOPS = frozenset({"cancelled", "task_ended", "deadline", "execution_deadline", "absolute_ceiling"})
 # Reentry carries at most this many matching dialogue bytes; foreign rooms consume no budget.
 _REENTRY_SCAN_BYTES = 8_000_000
 # Whole facts up to this size travel in the note; the exact snapshot stays actor-readable.

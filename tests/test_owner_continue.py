@@ -28,7 +28,7 @@ def _owner_mail(tmp_path, task_id="pred-1"):
     write_owner_message(tmp_path, "peer says hi", task_id, msg_id="peer-1", kind=KIND_TASK_MESSAGE)
 
 
-# ``accounting_wait_expired``: a running direct turn whose accounting wait outlived its idle window.
+# ``accounting_wait_expired``: an earlier version's direct turn whose accounting wait outlived its idle window.
 @pytest.mark.parametrize("reason_code", ["", "accounting_wait_expired"], ids=["restart", "accounting_expiry"])
 def test_continue_admits_a_new_root_with_exact_owner_sources_and_replays_it_forever(tmp_path, monkeypatch, reason_code):
     from ouroboros.task_results import load_task_result, write_task_result

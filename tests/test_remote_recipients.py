@@ -1212,7 +1212,7 @@ def test_a_work_moved_into_a_new_room_waits_saying_where_to_confirm_its_server_e
     assert loop_transport.consent_unconfirmed(usage) and not loop_transport.engine_unanswered(usage)
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda _sec, _wake: False)
     now = time.monotonic()
-    episode = loop_transport.TransportWaitEpisode(started_monotonic=now - 180, last_note_monotonic=now - 10_000.0,
+    episode = loop_transport.TransportWaitEpisode(started_monotonic=now - 180, note_due=True,
                                                   redials=4)
     episode.note_unsent(usage)
     assert loop_transport.transport_wait_step(
@@ -1224,7 +1224,7 @@ def test_a_work_moved_into_a_new_room_waits_saying_where_to_confirm_its_server_e
     words = dict(is_context_overflow=False, is_transport_wait=True, waited_sec=120.0, is_deadline_exhausted=False)
     assert loop_transport.provider_terminal_fallback_text(usage, **words).startswith(
         "⚠️ Sending to this work's server engine was not confirmed where the work runs now, or could not be checked: "
-        "the last request was not sent ($0 for it), and the task ended after 2.0 min of waiting without completing.")
+        "the last request was not sent ($0 for it), and the work ended after 2.0 min of waiting without completing.")
     assert loop_transport.provider_terminal_fallback_text(
         usage, control_reason=REASON_OWNER_STOPPED_DIRECT_TURN, wait_cause="transport_unavailable", **words
     ).startswith("⚠️ The owner requested Stop while sending to its server engine was not confirmed or could not be checked.")
@@ -1272,7 +1272,7 @@ def test_the_consent_wait_is_said_where_it_begins_and_claims_no_known_absence(
             episode, ctx, msg_present=False, error_kind="transport_unavailable", **say) is episode
     assert episode.consent_unconfirmed and notes[1:] == [loop_transport.CONSENT_WAIT_WORDS]
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda _sec, _wake: False)
-    episode.last_note_monotonic = time.monotonic() - 10_000.0  # its next note is due, whatever the host's uptime
+    episode.note_due = True  # its next note is due
     assert loop_transport.transport_wait_step(
         episode, tools=SimpleNamespace(_ctx=SimpleNamespace(task_metadata={}, _accumulated_usage=usage, task_attempt=1)),
         error_kind="transport_unavailable", drive_root=None, drive_logs=tmp_path, task_id="t-cw", model=THERE,

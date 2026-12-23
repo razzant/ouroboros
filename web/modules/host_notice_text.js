@@ -73,7 +73,7 @@ export const HOST_NOTICE_PREFIXES = new Map(Object.entries({
         '🌐 Provider connection ', '🌐 The primary provider temporarily refused ', '🌐 This request is waiting in the model queue ',
         '🌐 The model queue could not start ',
         '🌐 The local Claudexor engine ', '🌐 The request did not reach the provider ', '🌐 Primary provider answered after ',
-        '🌐 Model response received after ', '🌐 Stopped waiting for ', '🌐 Still waiting for ', '⚡ Fallback: ',
+        '🌐 Model response received after ', '🌐 Still waiting for ', '⚡ Fallback: ',
         '📐 Plan: ', '✅ PR #', '⚠️ PR #',
         // web_search legs (`tools/search.py`) and a declared-output baseline (`tools/shell_outputs.py`).
         '🔍 Trying ', '↪ Trying ', '🔍 Searching: ', '🔍 Answer from ', '⚠️ Web search ', '⚠️ Output baseline unavailable: '],
@@ -109,7 +109,8 @@ export const RETIRED_HOST_NOTICE_PREFIXES = new Map(Object.entries({
     evolution_notice: ['🛑 Cancelled evolution task(s): ', '🧬⚠️ Evolution paused: ', '💸 Evolution stopped: ',
         '🧬 Evolution paused: '],
     host_progress: ['🌐 Connection restored ', '🌐 Could not establish a provider connection ', '📐 Plan review:', '📐 Plan review so far:',
-        '🌐 The local Claudexor engine answered again after ', '🌐 No local model slot was free', '🌐 No local model slot is free'],
+        '🌐 The local Claudexor engine answered again after ', '🌐 No local model slot was free', '🌐 No local model slot is free',
+        '🌐 Stopped waiting for '],
 }));
 
 const prefixFor = (text, type) => [...(HOST_NOTICE_PREFIXES.get(String(type || '')) || []),
