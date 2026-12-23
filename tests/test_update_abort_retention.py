@@ -299,6 +299,7 @@ def test_a_service_that_did_not_end_forbids_the_checkout_and_returns_the_work_on
     assert len(told) == 1 and (told[0].startswith(why) if door in ("smart", "replace") else not told[0]), told
     assert (status, body["reason"], body["blockers"]) == (409, "update_writer_fence_blocked", [_ALIVE])
     assert body["restart_required"] is False and "Work goes on" in body["error"], body
+    assert "may have been interrupted" in body["error"], "an idle pool stops no task: nothing here saw one"
     assert not system.workers.repo_writer_gate_held() and system.workers.WORKERS
     if door in ("smart", "replace"):
         handoff = dict(_assert_returned(system, tmp_path)["_working_recovery"])

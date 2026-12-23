@@ -810,7 +810,7 @@ def _fence_failure(blockers: list[str], stash_note: str = "", *, returned: bool 
         )
     elif returned:
         error = (f"Nothing was applied.{files} Work goes on: saved tasks are back in the queue or wait for Resume. A "
-                 "task with nothing saved was interrupted, and services that were stopped stay stopped. The blockers "
+                 "task with nothing saved may have been interrupted, and services that were stopped stay stopped. The blockers "
                  "name what may still be running.")
     else:
         error = ("Nothing was applied: background maintenance or a handoff had not settled. This attempt stopped "
