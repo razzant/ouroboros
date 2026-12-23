@@ -420,6 +420,39 @@ def _deliver(root, monkeypatch, chat_id, text, *, ts, task_id="root-project", de
     return format_address(row_address(next(row for row in dialogue_test.chat_rows(root) if row.get("ts") == ts)))
 
 
+def test_a_done_row_leaves_what_asks_nothing_of_its_reader_to_the_works_card(tmp_path, monkeypatch):
+    """A red check, a result nothing examined, undecided helpers and leftover files keep a work Done (owner, 9 Nov
+    2026), yet a person read them under 116 of 293 Done rows of one week. The canonical text and the card keep them;
+    a real limitation and a scan that failed still reach Main."""
+    from ouroboros.project_dialogue import TASK_CAUSE_PHRASES, _completion_verdict
+
+    quiet, limited, unknown = tmp_path / "quiet", tmp_path / "limited", tmp_path / "unknown"
+    for root in (quiet, limited, unknown):
+        root.mkdir()
+        dialogue_test.confirm_first_use(root)
+    axes = {"lifecycle": {"status": "completed"},
+            "execution": {"status": "ok", "mutation_attribution": {"uncommitted_remainder": {"state": "known", "count": 2}}},
+            "objective": {"status": "pass", "warnings": ["verification_red_unreconciled", "receipt_absent", "children_undecided"]}}
+    result = _result(outcome_axes=axes)
+    event = _enqueue_row(quiet, monkeypatch, result)
+    notice = event["progress_meta"]["completion_notice"]
+    assert (notice["cause"], notice["detail"], notice["neutral"]) == ("", "", True)
+    assert "completion_reason" not in event["progress_meta"], "a row without a cause falls back to its reason"
+    card = _completion_verdict(result, {})
+    assert "2 uncommitted files" in card and TASK_CAUSE_PHRASES["receipt_absent"].rstrip(".") in card
+    assert event["text"] == f"Launch › Ship release · Done\n{card}", "my own history reads the whole record"
+
+    axes["execution"]["plan_review"] = "awaiting"
+    said = TASK_CAUSE_PHRASES["plan_review_awaiting"].rstrip(".")
+    meta = _enqueue_row(limited, monkeypatch, _result(outcome_axes=axes))["progress_meta"]
+    assert meta["completion_notice"]["cause"].rstrip(".") == meta["completion_reason"].rstrip(".") == said
+
+    del axes["execution"]["plan_review"]
+    axes["execution"]["mutation_attribution"]["uncommitted_remainder"] = {"state": "unknown"}
+    meta = _enqueue_row(unknown, monkeypatch, _result(outcome_axes=axes))["progress_meta"]
+    assert meta["completion_notice"]["cause"] == "Uncommitted files in the saved candidate could not be checked."
+
+
 @pytest.mark.parametrize("deliveries", [1, 0, 2])
 def test_the_copy_names_the_one_row_that_delivered_its_answer(tmp_path, monkeypatch, deliveries):
     """Its Project reference lands on the answer's own row (DESIGN "Project completion mirror"): the row whose delivery

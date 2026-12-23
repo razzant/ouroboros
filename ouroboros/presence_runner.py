@@ -1343,6 +1343,10 @@ def run_presence_turn(
             retained_manifest=next((resolve_attachment_manifest(drive_root, task_id, r) for r in prior_rows
                                     if r.get("direction") == "in"), None),
         )
+        captured = _task_id(admission, event)  # a quota successor answers the message its first id captured
+        arrival = prior_rows if task_id == captured else _live_task_rows(Path(drive_root), captured, event.conversation_key)
+        if arrived := next((str(row.get("ts") or "") for row in arrival if row.get("direction") == "in"), ""):
+            task["metadata"]["presence"]["recorded_at"] = arrived  # when this message reached me, for my round clock
         if request_waits is not None:
             task["metadata"]["presence_request_waits"] = bool(request_waits)
         if live_turn is not None:

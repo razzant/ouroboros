@@ -899,8 +899,9 @@ def announce_api_connection_refusal(
     task: Any = None,
     waits: bool = False,
 ) -> bool:
-    """Emit one episode-deduplicated Main System notice when an API connection refused and work could not continue
-    (``waits``: the work holds on that refusal, and its own card says so where it is shown).
+    """Emit one episode-deduplicated Main System notice when an API connection refused and work could not continue:
+    its key, its money or the connection itself (``route_health.names_the_key``), never one refused request.
+    ``waits``: the work holds on that refusal, and its own card says so where it is shown.
 
     Funnels through ``_enqueue_owner_route_notice`` (keeping ``model_capability_notice`` as the single producer)
     and ``host_notice.phrase``, placing ``connection_display`` and a bounded 1-line provider reason in the
@@ -939,6 +940,10 @@ def announce_api_connection_refusal(
         is_in_flight_budget=(code.lower() == "openrouter_in_flight_budget"),
     ):
         return False
+    # A cited episode is judged by its own code; a refusal of this send also by the cause its row typed.
+    typed, kind = (code, "") if from_episode else (code or str(fail.get("resource_refusal") or ""), err_kind)
+    if not route_health.names_the_key(status, typed, kind, words):
+        return False  # one refused request: its own work's card says so, the connection answers others
     conn_disp = route_health.connection_display_for_id(parsed.kind, parsed.connection) or cid
     words = " ".join(words.split())  # whole, as ``extract_provider_words`` bounds them: a link cut short leads nowhere
     status_tag = f"HTTP {status}" if isinstance(status, int) else (

@@ -8,7 +8,8 @@ import uuid
 from typing import NamedTuple
 
 from ouroboros.composer_cognition import (
-    main_chat_choice, model_choice_binds, normalize_model_choice, project_model_choice, read_room,
+    main_chat_choice, model_choice_binds, new_room_choice, normalize_model_choice, ordinary_model_choice,
+    project_model_choice, read_room,
 )
 from ouroboros.model_slots import local_lane_label
 from ouroboros.tool_access_paths import canonical_data_root
@@ -209,11 +210,22 @@ def start_choice(ctx, model: str, basis: dict | None, project_id: str, *, model_
     if not model and not place:  # routing rules for owner work do not pass to the mind's own starts
         from ouroboros.route_rules import start_intent
         return ({}, "") if is_cons else start_intent(ctx, project_id)
-    if not model:  # it follows Main, wherever Main runs now
-        if refusal := work_choice_refusal(canonical_data_root(ctx), "", *following_route("main"), project_id=eff_pid,
-                                          consciousness=is_cons, place=True):
+    if not model:  # its Project's ordinary model (a new one's, as it will begin), else Main's, wherever Main runs now
+        def refused(model, use_local):
+            return work_choice_refusal(canonical_data_root(ctx), "", model, use_local, project_id=eff_pid,
+                                       consciousness=is_cons, place=True)
+        try:
+            room = read_room(canonical_data_root(ctx), eff_pid, unregistered=True)
+        except (OSError, ValueError):
+            room = None  # closed or unread: admission answers for it
+        choice = ordinary_model_choice(project_model_choice(room or new_room_choice())) if room is not None else {}
+        own = choice.get("kind") == "model"
+        if own and not refused(choice["model"], choice["use_local"]):
+            return {}, ""
+        if refusal := refused(*following_route("main")):
             raise ValueError(refusal)
-        return {}, ""
+        return ({"lead": {"source": "main"}}, "That Project's model runs on a server engine not confirmed or not available for work "
+                "from a messenger: this work runs on Main's model.") if own else ({}, "")
     if not basis and not cyber_pro(ctx):
         raise ValueError("A model requires your human's verified owner_words. Cite their exact words or the complete label they pressed.")
     choice, note = resolve_model(model, model_as_typed=model_as_typed)
