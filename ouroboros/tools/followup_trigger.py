@@ -70,7 +70,7 @@ def schedule_owner_basis(ctx: Any, words: Any, choice: Any, *, watch: bool) -> t
     if not watch:
         return None, "owner_choice applies only when setting or updating watch."
     if not isinstance(words, str) or not words.strip():
-        return None, "With owner_choice, give the complete pressed label in owner_words."
+        return None, "With owner_choice, give the complete pressed label in owner_words, or that press's row address."
     kind, _, key = choice.partition(":") if isinstance(choice, str) else ("", "", "")
     if kind not in {"quiz", "submission"} or not key.strip():
         return None, "Use owner_choice='quiz:<quiz_id>' or 'submission:<key>' from a held answer."
@@ -295,10 +295,10 @@ def watch_patch(ctx: Any, row: Optional[dict], schedule_id: str, watch: Any, own
     return {"trigger": wanted["trigger"], "watch": {"basis": edit_basis(row), "private": private}}, ""
 
 
-def awake_words(stored: Dict[str, Any]) -> str:
+def awake_words(stored: Dict[str, Any], *, off: bool = False) -> str:
     """What a receipt says of this computer sleeping at the schedule's hour; where it cannot be asked, only that the
-    choice changes nothing."""
-    from ouroboros.stay_awake import supported
+    choice changes nothing. ``off``: the mind's own schedule waits for Consciousness, and so does this request."""
+    from ouroboros.stay_awake import UNTIL_THEN, supported
     from supervisor.schedule_time import keeps_awake
 
     if not supported():
@@ -306,10 +306,10 @@ def awake_words(stored: Dict[str, Any]) -> str:
     kind = (stored.get("trigger") or {}).get("type")
     if kind == "watch":
         return " A watch has no hour of its own: this computer is not kept awake for it." if stored.get("keep_awake") else ""
-    if keeps_awake(stored):  # a recurring hour is always ahead, so its human hears of it (owner, 23.12.2026)
-        return ((" On mains power this computer is asked not to fall asleep until then." if kind == "once" else
-                 " While it is on, this computer on mains power is asked never to fall asleep by itself: tell your human so.")
-                + " A closed lid still puts it to sleep; keep_awake=false lets it sleep.")
+    if keeps_awake(stored):  # a recurring hour is always ahead, so its human always hears of it (owner, 23.12.2026)
+        return (" Once it is on:" if off else "") + (UNTIL_THEN if kind == "once" else
+            " While this schedule is on, this computer on mains power is asked never to fall asleep by itself: tell your "
+            "human so. A closed lid still puts it to sleep; keep_awake=false lets it sleep.")
     return (" If this computer has fallen asleep by then, the run starts when it wakes; keep_awake=true keeps it awake for "
             "this hour on mains power.")
 

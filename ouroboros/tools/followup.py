@@ -167,7 +167,7 @@ def _manage_schedules(
             owner_basis, cite_error = schedule_owner_basis(ctx, owner_words, owner_choice, watch=watch is not None)
             if cite_error:
                 return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
-                                                         text=f"⚠️ OWNER_WORDS_UNVERIFIED (manage_schedules): {cite_error}"))
+                                                         text=f"⚠️ OWNER_WORDS_UNVERIFIED (manage_schedules): {cite_error} Uncited, work from a place turn or wake is your own."))
             return _update_schedule(ctx, root, schedule_id, reason, {
                 "name": name, "objective": objective, "context": context, "run_at": run_at,
                 "cron": cron, "timezone": timezone, "reasoning_effort": reasoning_effort}, owner_basis=owner_basis,
@@ -298,8 +298,10 @@ def _own_time_sentence(status: str | None) -> str:
     return future
 
 
-def _own_time_note(root: Any, row: Any, requires_own_time: bool | None = None) -> str:
-    return _own_time_sentence(_own_time_status(root, row, requires_own_time))
+def _hour_notes(root: Any, row: Any) -> str:
+    """What the hour waits for besides its coming, then what this computer is asked until it comes."""
+    status = _own_time_status(root, row)
+    return _own_time_sentence(status) + awake_words(row, off=status == "off")
 
 
 def _mine_error(tool: str, mine: Any, owner_words: Any, *, other: bool = False, other_words: str = "") -> str:
@@ -407,7 +409,7 @@ def _update_schedule(ctx: ToolContext, root: Any, schedule_id: str, reason: str,
             "peer": "future runs follow a linked Ouroboros's letter",
         }.get(schedule_author(row), "the replacement no longer has a confirmed assignment author")
     if patch.keys() & {"keep_awake", "trigger"}:
-        notes += awake_words(row)
+        notes += awake_words(row, off=own_time == "off")
     if notes:
         facts["argument_note"] = notes.strip()
     if watch is not None and row["trigger"]["mode"] == "windows":
@@ -573,7 +575,7 @@ def get_tools() -> List[ToolEntry]:
                 "offset": {"type": "integer", "minimum": 0, "description": "Zero-based list offset."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Rows per list page (max 20; responses stay bounded)."},
                 "owner_words": {"type": "string", "description": (
-                    "Update: read the whole message; cite verbatim words or the complete pressed label for a new "
+                    "Update: read the whole message; cite verbatim words, the complete pressed label or its row address for a new "
                     "assignment or watch change. A message can give two requests. A spent press cannot authorize "
                     "a new assignment. Ordinary edits keep the author; independent owner work does not wait for Consciousness.")},
                 "owner_choice": owner_choice,
@@ -694,7 +696,7 @@ def _handle_schedule_followup(ctx: ToolContext, **params) -> str:
                                                   params.get("owner_choice", NO_OWNER_CHOICE), watch=timing["watch"] is not None)
     if cite_error:
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
-                                                 text=f"⚠️ OWNER_WORDS_UNVERIFIED (schedule_followup): {cite_error}"))
+                                                 text=f"⚠️ OWNER_WORDS_UNVERIFIED (schedule_followup): {cite_error} Uncited, work from a place turn or wake is your own."))
     origin = {"task_id": task_id, "root_task_id": str(getattr(ctx, "root_task_id", "") or
               (getattr(ctx, "task_metadata", None) or {}).get("root_task_id") or task_id)}
     if notify and str(params.get("relation") or "") == "related":
@@ -834,7 +836,7 @@ def _register_note(ctx: ToolContext, task_id: str, drive_root: Any, objective: s
         "your objective verbatim in the owner's chat as a System row signed with when you wrote it and when "
         "it was due (after downtime, at the next start with both times). Pending follow-ups for this task: "
         f"{len(pending) + 1}; the owner can disable or delete it from the Schedules "
-        f"surface.{_audit_note(stored)}{notes}{awake_words(stored)}{_own_time_note(drive_root, stored)}"
+        f"surface.{_audit_note(stored)}{notes}{_hour_notes(drive_root, stored)}"
     )
 
 
@@ -957,5 +959,5 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
         f"record is durable in state/scheduled_tasks.json and {lifecycle}; the owner can "
         f"disable or delete it from the Schedules surface. Relationship: {relation['kind']}; "
         f"hold: {stored.get('followup_hold') or 'none'}; wait: {stored.get('followup_wait') or 'none'}."
-        f"{_audit_note(stored)}{timezone_note}{awake_words(stored)}{_own_time_note(drive_root, stored)}"
+        f"{_audit_note(stored)}{timezone_note}{_hour_notes(drive_root, stored)}"
     )

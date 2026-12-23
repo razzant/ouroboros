@@ -147,7 +147,8 @@ def checked_call_evidence(ctx, messages, binding, *, tool_name=""):
     rows = owner_words.safety_sources(ctx, cites=cited or "")
     if opening := initial_api_occasion(ctx):
         rows = api_opening_rows(opening, rows, metadata=getattr(ctx, "task_metadata", None) or {})
-    rows.extend({k: v for k, v in row.items() if k != "row_sha256"} for row in post_answer_context(ctx))
+    rows.extend({k: v for k, v in row.items() if k != "row_sha256"} for row in (
+        *post_answer_context(ctx), *getattr(ctx, "shown_owner_rows", ())))
     rows.extend(getattr(ctx, "_call_observations", ()))
     rows.extend(program_opening_source(ctx))
     return rows, target
@@ -512,12 +513,15 @@ def with_author(row: Any, metadata: Mapping[str, Any]) -> dict[str, Any]:
     (``MAIL_UNKINDED``). A carried copy replaces only a label asserting opening or delivery here (``CARRIED_WORDS``),
     without changing the row's source or reply facts. Unknown labels are unattributed."""
     from ouroboros.answer_facts import AFTER_ANSWER, OWNER_PRESS, has_form_values
+    from ouroboros.owner_citation import SHOWN
     from ouroboros.owner_mailbox import KIND_CARD_INPUT, KIND_OWNER_TEXT
 
     row = dict(row) if isinstance(row, Mapping) else {"content": row}
     if isinstance(row.get("delivered"), Mapping):  # the room and time a delivered copy verified; never its client id or digest
         row["delivered"] = {key: row["delivered"][key] for key in ("chat_id", "ts") if key in row["delivered"]}
     source = row.get("source")
+    if source == SHOWN:
+        return row  # its reader names the author with the room it was said in
     if source == AFTER_ANSWER:
         return {**row, "author": "the owner in the card room, verified answer chat or linked Reply while this work waited; "
                                  "context for limits on that answer, not a new permission or an address to this work"}
@@ -619,13 +623,14 @@ def same_words_once(render, sources: list, *, compact: bool = False) -> list:
     """The sources as the Supervisor reads them: a row whose ``content`` is byte for byte an earlier listed row's
     carries ``GIVEN_ONCE`` where ``content`` stood, naming the first row holding those words (``{"content":
     "occasion.sources[<k>].content"}``), wherever the row then renders shorter in this form; a short answer is simply
-    repeated. A row of my human's (a label ``owner_words.safety_owner_ids`` counts as theirs) names only the first row
-    of theirs holding the words, else keeps them: their words never stand only in a row not counted as theirs. Every
+    repeated. A row of my human's (a label ``owner_words.safety_owner_ids`` counts as theirs, or ``SHOWN``) names only the first
+    row of theirs holding the words, else keeps them: their words never stand only in a row not counted as theirs. Every
     row keeps its place and every other fact, a named row keeps its words, and a row never names a later one; whether
     two rows are one message stays ``owner_words.source_refs``'s to decide. Rows are copied only where they change."""
+    from ouroboros.owner_citation import SHOWN
     from ouroboros.owner_words import OWNER_SOURCES, PLACE_CONFIRMED
 
-    out, first, theirs, mine = list(sources), {}, {}, OWNER_SOURCES | {PLACE_CONFIRMED}
+    out, first, theirs, mine = list(sources), {}, {}, OWNER_SOURCES | {PLACE_CONFIRMED, SHOWN}
     for index, row in enumerate(sources):
         if not isinstance(row, Mapping) or row.get("content") is None:
             continue

@@ -2973,28 +2973,31 @@ inside a block that exists for other reasons but is never content the block
 stands on, and the evidence row of a turn whose calls were all addressing calls,
 without error, is a receipt row too (live from the stamped frames, on reload
 from `routing_tool_calls`). So a turn that only addressed work («turn this into
-a project») draws no block, live or on reload: the annotation on the owner
+a project») draws no block: the annotation on the owner
 message and the managed root's own card are its whole record (owner decision
 11.09). Successful local completion acts get the same receipt semantics through
 the host's `completion_control` fact and `completion_tool_calls` aggregate,
-keeping their actual call count without manufacturing work; failed completion
-calls keep their error. A failed addressing call is an error row and therefore
-content, as is any recorded tool error. A REFUSED addressing act is told where
+keeping their actual call count without manufacturing work. A failed completion
+or addressing call is an error row and therefore content, as is any recorded
+tool error. A REFUSED addressing act is told where
 the work lives and never in Ouroboros's voice (owner 16.09): the receipt line
 states the cause in the owner's words. A call refused before it was sent stays
 the error row inside the block, its result carrying the typed reason; a start or
 note refused after it was queued comes back to the work that sent it; once that
 is over, to a turn in its room if it was my human's own and ended normally, else
-to the unread mail in its result. The cause (and repair where the producer holds
-one) comes along, so the model narrates; no
-host bubble interrupts a narrating turn. When the host itself issued the act (a
-skill-card repair, a picker click), or a refused steer of my human's words
+to the unread mail in its result. The cause (and any repair the producer holds)
+comes along, so the model narrates; no host bubble interrupts it. When the host
+itself issued the act (a skill-card repair, a picker click), a turn that such a
+refusal opened did (it opens no other), or a refused steer of my human's words
 carries no owner-message receipt, the host states the refusal as ONE typed
 System row (`task_not_started`, `task_start_unconfirmed` for unconfirmed
 admission, or `steer_not_delivered` for steering) in the issuing chat, keyed to
-the named target. The Project start row is announced only once the task is
-really queued. A refusal receipt with neither options nor a cause sentence reads
-«Not routed», never «Choose a target». No client list of tool names decides
+the named target; for a start of a place's ended turn it stands in Main, led by
+the conversation where it may have been promised (my human's private work is
+named alone). The Project start row
+appears once the task is really queued. A refusal receipt with neither options
+nor a cause sentence reads «Not routed», never «Choose a target». No client list
+of tool names decides
 presence (`docs/development/02-naming-and-boundaries.md`, "an open default
 behind a closed exception list"), and no client reading of a note's text decides
 whether it is narration. A change that draws one row or line per event is judged

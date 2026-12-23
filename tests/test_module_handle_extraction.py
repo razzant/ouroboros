@@ -142,6 +142,8 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "repo_writer_task_allowed",
         # A moved work's new folder is checked while screening, before the launch claim.
         "REPO_DIR",
+        # ``startable``: whether a queued work could start beside what runs now (``supervisor/unfinished_work.py``).
+        "RUNNING",
     })),
     "supervisor/worker_health.py": ("supervisor/workers.py", "_pool", frozenset({
         # Runtime707: health hands off recovery; the reaper owns the respawn.

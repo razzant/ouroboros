@@ -499,7 +499,7 @@ def _exercise_late_owner(r, task, monkeypatch):
     assert presence_related_work(r.admission.binding_id, child)
     assert "presence" not in child["metadata"]
     assert presence_caller_binding(ctx) is None, "starting related work cannot narrow its owner"
-    _exercise_related_root(r, ctx, child, host, monkeypatch, task["metadata"]["late_answer"]["task_id"])
+    _exercise_related_root(r, ctx, child, host, monkeypatch)
 
 
 def _pooled_metadata(row):
@@ -509,7 +509,7 @@ def _pooled_metadata(row):
     return {**row["metadata"], **{key: row[key] for key in carried if row.get(key) not in (None, "")}}
 
 
-def _exercise_related_root(r, owner, root, host, monkeypatch, source_task):
+def _exercise_related_root(r, owner, root, host, monkeypatch):
     """#2482: the root the owner's private late answer started is the owner's ordinary work.
 
     It writes to Main, may ask the owner for a secret, answers a relay, keeps its own words, publishes
@@ -587,8 +587,7 @@ def _exercise_related_root(r, owner, root, host, monkeypatch, source_task):
     assert answered.startswith("OK: answer to relay"), answered
 
     # Focus, peers, the owner's schedule table and tells to the owner's other work.
-    focused = tools.execute("update_focus", {"text": "Reading the source conversation",
-                                             "source_ref": {"reader": "get_task_result", "task_id": source_task}})
+    focused = tools.execute("update_focus", {"text": "Reading the source conversation"})
     assert focused.startswith("OK: focus["), focused
     notes = []
     assert maybe_append_roster_note(ctx, notes, r.root) and peer["id"] in str(notes)
