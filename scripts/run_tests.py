@@ -472,20 +472,24 @@ def _change_passes(args, named, root) -> tuple:
     from ouroboros.preflight_inventory import repeat_pass, selection_passes
     from ouroboros.preflight_node import candidate_node_tests
     from ouroboros.preflight_probe import write_worker_probe
-    from ouroboros.test_selection import TestSelection, _git, policy_digest, select_tests
+    from ouroboros.test_selection import TestSelection, _git, policy_digest, select_from_paths, select_tests
 
     if missing := [path for path in named if not (REPO / path.split("::", 1)[0]).is_file()]:
         raise ValueError("this checkout has no " + ", ".join(missing))
     probe, notes = write_worker_probe(root), []
+    base = _git(REPO, "merge-base", args.base or "HEAD", "HEAD").decode().strip()  # a branch means where this one left it
     if not named and not args.screens:
-        selection = select_tests(REPO, base=args.base or "HEAD", extra_tests=args.extra_test, full_tests=args.full_tests,
+        selection = select_tests(REPO, base=base, extra_tests=args.extra_test, full_tests=args.full_tests,
                                  test_reason=args.test_reason, whole_node=args.defer_full)
         if args.defer_full and selection.tier == "full":
-            selection = _defer_full(selection, notes=notes)
+            notes.append("the whole suite, which the check after the merge runs ("
+                         + "; ".join(f"{path}: {reason}" for path, reason in selection.reasons if _escalates(reason)) + ")")
+            selection = select_from_paths(REPO, selection.changed, base=base, extra_tests=selection.extra_tests,
+                                          test_reason=selection.test_reason, whole_node=True, escalate=False)
         return (selection, selection_passes(selection, probe_module=probe, temp_root=root),
                 candidate_node_tests(REPO) if selection.node_tests is None else list(selection.node_tests), notes)
-    base = _git(REPO, "rev-parse", "--verify", f"{args.base or 'HEAD'}^{{commit}}").decode().strip()
-    tests, web = [path for path in named if not path.startswith("web/")], [path for path in named if path.startswith("web/")]
+    tests = [path for path in named if not path.startswith("web/")]
+    web = sorted({path.split("::", 1)[0].removeprefix("web/") for path in named if path.startswith("web/") and not args.screens})
     if args.screens and not named:
         from scripts import browser_select
 
@@ -496,7 +500,7 @@ def _change_passes(args, named, root) -> tuple:
                "--tb=short", "-p", ""]
     specs = [gate._make_pass("screens", screens)] if args.screens else selection_passes(selection, probe_module=probe)
     return selection, [repeat_pass(spec, tests, spec.label, alone=False, temp_root=root, inventory_dir=root)
-                       for spec in specs if tests], [] if args.screens else [path.removeprefix("web/") for path in web], notes
+                       for spec in specs if tests], web, notes
 
 
 def _whose(args, evidence, named) -> int:
@@ -508,11 +512,12 @@ def _whose(args, evidence, named) -> int:
     """
     from ouroboros import preflight_whose as whose
     from ouroboros.preflight_inventory import inventory_problem, launch_args, read_inventory
-    from ouroboros.preflight_lanes import Lanes, Leaked
+    from ouroboros.preflight_lanes import Lanes, Stopped
     from ouroboros.preflight_node import run_node_tests
     from ouroboros.preflight_probe import probe_dir, record_admission
     from ouroboros.test_evidence import EVIDENCE_POINTER, TEST_DURATIONS_ENV
     from ouroboros.test_parallelism import reserve
+    from ouroboros.test_selection import _release_versions, _version_only_change
 
     for stream in (sys.stdout, sys.stderr):  # a Windows console's encoding lacks what a test may say
         if hasattr(stream, "reconfigure"):
@@ -528,10 +533,14 @@ def _whose(args, evidence, named) -> int:
         print(f"nothing ran: {exc}", file=sys.stderr)
         return 2
     print(f"=== whose: {len(selection.files)} Python modules, {len(web)} web test files; base {selection.base}", flush=True)
+    unfinished: list = []
 
     def run_pytest(spec, _left, *node):
         command = [sys.executable, "-m", "pytest", *launch_args(spec.args), "--ci-evidence-dir", str(root / spec.label)]
-        return _run(spec.label, lambda admitted: record_admission(root, admitted) or command, lanes.worktree, *node), "", ""
+        code = _run(spec.label, lambda admitted: record_admission(root, admitted) or command, lanes.worktree, *node)
+        if code not in (0, 1, _PYTEST_EXIT_NO_TESTS):  # a repeat too: it was cut, or left a process behind
+            unfinished.append(f"{spec.label} ended with {code}")
+        return code, "", ""
 
     def run_web(_left, files, alone=False):
         admitted, lease = reserve("run_tests.py node", _cpu_default(), slots=lambda found: 1 if alone else found.workers,
@@ -546,8 +555,9 @@ def _whose(args, evidence, named) -> int:
 
     class Beside(Lanes):
         def _set_to(self, commit):  # the base stands beside the author's checkout, which stays as it is
-            if subprocess.run(["git", "diff", "--quiet", commit, "--", "uv.lock"], cwd=str(REPO)).returncode:
-                return "the change moves uv.lock, and only one set of packages is installed here"
+            if subprocess.run(["git", "diff", "--quiet", commit, "--", "uv.lock"], cwd=str(REPO)).returncode and (
+                    not _version_only_change(REPO, commit, "uv.lock", _release_versions(REPO, commit))):
+                return "the change moves the packages of uv.lock, and only one set of them is installed here"
             if problem := self._forget_built():
                 return problem
             self.worktree = scratch / "base"
@@ -559,8 +569,8 @@ def _whose(args, evidence, named) -> int:
     lanes = Beside({"path": root}, REPO, root, None, 20_000, run_pytest=run_pytest, run_web=run_web, run_git=None)
     lanes.shared = pathlib.Path(os.environ.get("OUROBOROS_TEST_TEMP_ROOT") or root)
     outer = {key: os.environ.get(key) for key in ("PYTHONPATH", "OUROBOROS_REPO_DIR")}
-    red, unfinished, inventory, record, node = [], [], {}, None, {}
-    ran = skipped = 0
+    red, inventory, record, node = [], {}, None, {}
+    ran, skipped, met = 0, 0, set()
     os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(probe_dir(root)), outer["PYTHONPATH"])))
     try:
         if web:
@@ -578,23 +588,26 @@ def _whose(args, evidence, named) -> int:
             journal = root / f"inventory-{spec.label}.jsonl"
             session, (inventory[spec.label], problem) = whose.read_session(journal, code), read_inventory(root, spec.label)
             ran, skipped = ran + len(session.finished - session.skipped), skipped + len(session.skipped)
-            if found := whose.red_session(code, journal):
-                red.append((spec, found))
-            elif problem or not session.whole:
+            met |= session.expected | session.failures.keys()
+            if code == 1 and session.whole:
+                red.append((spec, session))
+            elif (problem or not session.whole) and code in (0, 1, _PYTEST_EXIT_NO_TESTS):
                 unfinished.append(f"{spec.label} ended with {code}: {problem or 'its record says otherwise'}")
         if red:
             record = lanes.without_change(lanes.with_change(red), [selection.base])
         if not named and not args.screens and (problem := inventory_problem(selection, inventory, record)):
             unfinished.append(problem)
-    except Leaked as leaked:
-        unfinished.append(str(leaked))
+    except Stopped as stopped:
+        unfinished.append(str(stopped))
     finally:
         for key, value in outer.items():
             os.environ.pop(key, None) if value is None else os.environ.update({key: value})
         subprocess.run(["git", "worktree", "remove", "--force", str(scratch / "base")], cwd=str(REPO), capture_output=True)
         shutil.rmtree(scratch, ignore_errors=True)  # else the run's own root is kept for what this left in it
-    if not ran and not node.get("ran"):
+    if not ran and not node.get("ran") and not record:
         unfinished.append("no test ran")
+    notes += [f"{name}: this job has no such test" for name in named if not name.startswith("web/") and not (
+        {name, name.split("::", 1)[0]} & met or any(node.startswith((name + "::", name + "[")) for node in met))]
     count = {key: len((record or {}).get(key, ())) for key in ("broken", "before", "flaky", "unsettled")}
     text = "\n".join([*([whose.render(record, 200_000)] if record else []), *(f"DID NOT FINISH: {why}" for why in unfinished),
                       *(f"NOT RUN HERE: {note}" for note in notes),
@@ -610,7 +623,11 @@ def _whose(args, evidence, named) -> int:
     return int(bool(unfinished or record and whose.stops(record)))
 
 
-def _defer_full(selection, fell_back=None, *, notes=None):
+def _escalates(reason: str) -> bool:
+    return reason in ("verification apparatus changed", "body cutover/recovery changed") or reason.startswith("author requested full")
+
+
+def _defer_full(selection, fell_back=None):
     """A full escalation this leg leaves to the landed matrix, which runs full on Windows in eight shards.
 
     The leg still runs the contract floor, the Node lane, the author's extra tests and what the changes that did
@@ -619,19 +636,14 @@ def _defer_full(selection, fell_back=None, *, notes=None):
     nothing imports) only while nothing else already forces full, so an answer that is still full is read for
     the causes it names, those changes are set aside and the selector is asked again; an answer that names none
     leaves only the floor and the extra tests. That fallback is no selection: with a list as ``fell_back`` it gets
-    ``_DEFER_FALLBACK``, which the caller records in selection.json as ``selection_problem``. A change that checks itself
-    before its merge (``--whose``, whose answer takes the note into ``notes``) also runs what imports the files set aside:
-    nothing else has run the tests of what it changed.
+    ``_DEFER_FALLBACK``, which the caller records in selection.json as ``selection_problem``.
     """
     import dataclasses
 
-    from ouroboros.test_selection import FLOOR_TESTS, _bound, _imports_of, _module, is_test_module, select_from_paths
-
-    escalating = ("verification apparatus changed", "body cutover/recovery changed")
+    from ouroboros.test_selection import FLOOR_TESTS, select_from_paths
 
     def forcing(reasons):  # the (changed path, reason) pairs the selector recorded as forcing full
-        return [(path, reason) for path, reason in reasons
-                if reason in escalating or reason.startswith("author requested full")]
+        return [(path, reason) for path, reason in reasons if _escalates(reason)]
 
     named, problems, files = forcing(selection.reasons), [], ()
     aside = {path for path, _reason in named}
@@ -652,23 +664,13 @@ def _defer_full(selection, fell_back=None, *, notes=None):
             rest = [path for path in rest if path not in aside]
     except (ValueError, OSError, subprocess.SubprocessError) as exc:  # the floor and the extra tests still run
         problems.append(f"the other changes could not be selected: {exc}")
-    if notes is not None:
-        names = {_module(path) for path in aside if path.endswith(".py")}
-        modules = (path.relative_to(REPO).as_posix() for path in sorted((REPO / "tests").rglob("test_*.py")))
-        files = {*files, *(path for path in modules if is_test_module(path) and (
-            path in aside or _bound(_imports_of(REPO, path), names)))}
     why = "; ".join([*(f"{path}: {reason}" for path, reason in named), *problems])
     extra = set(selection.extra_tests) - set(FLOOR_TESTS)  # the author's widening is kept whatever else was chosen
     widened = f", plus {len(extra)} extra test module(s) named by the author" if extra else ""
-    chosen = len(set(files) - set(FLOOR_TESTS) - extra)
     note = (f"full scope deferred to the landed matrix; this leg runs the contract floor, the Node lane and "
-            f"{chosen} module(s) the other changes select{widened} ({why})")
-    if notes is not None:
-        notes.append(f"the whole suite, which the check after the merge runs; here run the contract floor, every web test "
-                     f"and {chosen} module(s) that test what changed{widened} ({why})")
-    else:
-        print(f"=== {note}", flush=True)
-    if notes is None and (destination := os.environ.get("GITHUB_STEP_SUMMARY")):
+            f"{len(set(files) - set(FLOOR_TESTS) - extra)} module(s) the other changes select{widened} ({why})")
+    print(f"=== {note}", flush=True)
+    if destination := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(destination, "a", encoding="utf-8") as stream:
             stream.write(f"**{note}**\n")
     if fell_back is not None and problems:  # the scan failed or the escalation went unnamed: only the floor and the extras run

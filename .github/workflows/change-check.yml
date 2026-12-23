@@ -69,12 +69,13 @@ jobs:
           set -euo pipefail
           BASE="${BASE:-$(git merge-base origin/ouroboros HEAD)}"
           base="$(git rev-parse --verify --quiet "$BASE^{commit}" || git rev-parse --verify "origin/$BASE^{commit}")"
+          base="$(git merge-base "$base" HEAD)"
           if [[ "$base" == "$GITHUB_SHA" ]]; then
             echo "::error::$base is the tip of $GITHUB_REF_NAME: there is no change to check; name its base"
             exit 1
           fi
           echo "base=$base" | tee -a "$GITHUB_OUTPUT"
-          python3 -I -S scripts/browser_select.py legs --base "$base" --systems "$SYSTEMS" --tests="$TESTS" \
+          python3 -I -S scripts/browser_select.py --base "$base" --systems "$SYSTEMS" --tests="$TESTS" \
             | tee -a "$GITHUB_OUTPUT"
 
   check:

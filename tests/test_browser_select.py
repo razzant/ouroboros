@@ -8,6 +8,7 @@ import sys
 
 import pytest
 
+from ouroboros.preflight_runner import LANE_EXCLUSION_EXPR
 from scripts import browser_select as sel
 from tests.test_preflight_runner import _make_repo
 
@@ -44,13 +45,16 @@ def test_a_browser_test_is_one_whose_code_carries_the_marker():
         "its own": "@pytest.mark.ui_browser\ndef test_x(): pass\n", "called": "@marks.ui_browser()\ndef test_x(): pass\n",
         "its class": "@pytest.mark.ui_browser\nclass TestK:\n    def test_x(self): pass\n",
         "a class attribute": "class TestK:\n    pytestmark = mark.ui_browser\n    def test_x(self): pass\n",
-        "a parameter": "@pytest.mark.parametrize('e', [pytest.param(1, marks=pytest.mark.ui_browser)])\ndef test_x(e): pass\n"}
+        "beside parameters": "pytestmark = [mark.ui_browser, mark.parametrize('e', ENGINES)]\ndef test_x(e): pass\n"}
     for how, text in kept.items():
-        assert list(sel.lane_tests(text).values()) == [True], how
-    for text in ('UI = "pytestmark = [pytest.mark.ui_browser]"\ndef test_x(): pass\n', "# pytest.mark.ui_browser\ndef test_x(): pass\n",
-                 "pytestmark = [pytest.mark.ui_browser_docker]\ndef test_x(): pass\n"):
-        assert list(sel.lane_tests(text).values()) == [False], text
+        assert list(sel.lane_tests(text).values()) == [{"screens"}], how
+    for text in ('UI = "pytestmark = [pytest.mark.ui_browser]"\ndef test_x(): pass\n', "# pytest.mark.ui_browser\ndef test_x(): pass\n"):
+        assert list(sel.lane_tests(text).values()) == [{"systems"}], text
+    one = "@pytest.mark.parametrize('e', [0, pytest.param(1, marks=pytest.mark.ui_browser)])\ndef test_x(e): pass\n"
+    assert sel.lane_tests(one) == {"test_x": {"screens", "systems"}}  # its other parameters run where the rest does
+    assert sel.lane_tests("@pytest.mark.ui_browser_docker\ndef test_x(): pass\n") == {"test_x": set()}  # in neither job
     assert sel.lane_tests("@pytest.mark.ui_browser\ndef helper(): pass\n") == {} and sel.lane_tests("def test_x(:") is None
+    assert LANE_EXCLUSION_EXPR == " and ".join(f"not {mark}" for mark in ("integration", "browser", "ui_browser", *sel.ELSEWHERE[2:]))
 
 
 def test_a_change_runs_the_screens_it_names_and_what_names_it(change):
@@ -66,6 +70,9 @@ def test_a_change_runs_the_screens_it_names_and_what_names_it(change):
 def test_a_name_too_many_modules_hold_selects_none_of_them_and_says_so(change):
     chosen, (note,) = change(**{"web/style.css": "b {}\n"})
     assert chosen == [f"{CARDS}::test_cards"] and note.startswith(f"{sel.WIDE + 1} browser modules name web/style.css")
+    chosen, _notes = change(**{"tests/common.py": "x = 1\n", **{
+        f"tests/test_hub_{n}_browser.py": UI + "import tests.common\ndef test_x(): pass\n" for n in range(sel.WIDE + 1)}})
+    assert f"{CARDS}::test_cards" in chosen  # a helper too common to say which test it touches still asks for the screens
     chosen, _notes = change(**{"web/hub_3.css": "b {}\n", "tests/test_hub_3_browser.py": UI + "# hub_3.css, style.css\ndef test_x(): pass\n"})
     assert "tests/test_hub_3_browser.py" in chosen
 
@@ -90,10 +97,10 @@ def test_named_tests_go_where_each_of_them_runs(change, named, jobs):
 def test_the_sentinels_are_tests_of_this_repository():
     for sentinel in sel.SENTINELS:
         module, _, test = sentinel.partition("::")
-        assert sel.lane_tests((ROOT / module).read_text(encoding="utf-8"))[test] is True
+        assert sel.lane_tests((ROOT / module).read_text(encoding="utf-8"))[test] == {"screens"}
 
 
 def test_the_workflow_asks_for_its_jobs_on_a_bare_interpreter():
-    done = subprocess.run([sys.executable, "-I", "-S", str(ROOT / "scripts/browser_select.py"), "legs", "--base", "HEAD",
+    done = subprocess.run([sys.executable, "-I", "-S", str(ROOT / "scripts/browser_select.py"), "--base", "HEAD",
                            "--systems", "linux", "--tests=" + PLAIN], cwd=ROOT, capture_output=True, text=True, timeout=120)
     assert (done.returncode, done.stdout) == (0, 'legs=["linux"]\n'), done.stderr

@@ -46,6 +46,7 @@ def cli(tmp_path, monkeypatch):
             "@pytest.mark.parametrize('engine', ['chromium', 'webkit'])\ndef test_page(engine):\n"
             "    css = (pathlib.Path(__file__).parents[1] / 'web/page.css').read_text()\n"
             "    assert css == 'a {}\\n' or engine == 'chromium'\n"),
+        "tests/test_group.py": "class TestGroup:\n    def test_in_it(self): assert __import__('leaf').value == 1\n",
         "tests/test_torn_browser.py": (
             "import a_module_this_computer_lacks, pytest\npytestmark = pytest.mark.ui_browser\n# page.css\ndef test_x(): pass\n"),
     })
@@ -56,6 +57,7 @@ def cli(tmp_path, monkeypatch):
     monkeypatch.setattr(test_selection, "FLOOR_TESTS", {"tests/test_floor.py": "minimal witness"})
     monkeypatch.setattr(browser_select, "SENTINELS", ())
     monkeypatch.setenv("OUROBOROS_REPO_DIR", str(repo))  # as safe_test names the author's checkout to the command
+    monkeypatch.setenv("OUROBOROS_TEST_TEMP_ROOT", str(tmp_path))
     monkeypatch.setenv("OUROBOROS_PREFLIGHT_TEST_WORKERS", "2")
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
     monkeypatch.delenv("OUROBOROS_PREFLIGHT_SERIAL", raising=False)
@@ -101,17 +103,67 @@ def test_a_sound_change_passes_beside_what_was_red_before_it(cli, capsys):
     assert kept.read_bytes() == first and list(cli.evidence.glob("inventory-again-1.previous-*.jsonl"))
 
 
-def test_a_change_of_the_locked_packages_is_never_excused_by_a_start_that_ran_with_them(cli, capsys):
-    (cli.REPO / "uv.lock").write_text("version = 2\n", encoding="utf-8")
-    subprocess.run(["git", "add", "-N", "uv.lock"], cwd=cli.REPO, check=True)
+def _commit(repo, message, **files):
+    for path, text in files.items():
+        (repo / path).write_text(text, encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", message], cwd=repo, check=True)
+
+
+LOCK = '[[package]]\nname = "ouroboros"\nversion = "{}"\n\n[[package]]\nname = "leaf"\nversion = "{}"\n'
+
+
+@pytest.mark.parametrize("project,package,asked", [("1.0.1", "1", True), ("1.0.1", "2", False)])
+def test_a_start_is_asked_over_a_version_bump_but_never_with_the_changes_own_packages(cli, capsys, project, package, asked):
+    _commit(cli.REPO, "a release", **{"VERSION": "1.0.0\n", "uv.lock": LOCK.format("1.0.0", "1")})
+    (cli.REPO / "VERSION").write_text(f"{project}\n", encoding="utf-8")
+    (cli.REPO / "uv.lock").write_text(LOCK.format(project, package), encoding="utf-8")
     code, reds, said = _ask(cli, capsys, "--base", "HEAD", FLOOR)
-    assert code == 1 and reds["unsettled"] == [FLOOR] and "only one set of packages is installed here" in said
+    assert (code, reds["before" if asked else "unsettled"]) == (0 if asked else 1, [FLOOR]), said
+    assert ("only one set of them is installed here" in said) is not asked and "ask again by repeating" not in said
+
+
+def test_a_base_named_as_a_branch_is_the_commit_this_one_left_it_at(cli, capsys):
+    subprocess.run(["git", "checkout", "-qb", "mine"], cwd=cli.REPO, check=True)
+    _commit(cli.REPO, "mine", **{"mine.md": "mine\n"})
+    subprocess.run(["git", "checkout", "-q", "-"], cwd=cli.REPO, check=True)
+    _commit(cli.REPO, "somebody repaired the floor since", **{"tests/test_floor.py": "def test_floor(): pass\n"})
+    line = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=cli.REPO, capture_output=True, text=True, check=True).stdout.strip()
+    subprocess.run(["git", "checkout", "-q", "mine"], cwd=cli.REPO, check=True)
+    code, reds, _said = _ask(cli, capsys, "--base", line, FLOOR)
+    assert code == 0 and reds["before"] == [FLOOR]
+
+
+def test_modules_that_never_import_here_are_an_answer_too(cli, capsys):
+    code, reds, said = _ask(cli, capsys, "--screens", "--base", "HEAD", "tests/test_torn_browser.py")
+    assert code == 0 and reds["before"] == ["tests/test_torn_browser.py"] and "0 Python tests ran" in said
+
+
+@pytest.mark.parametrize("end", ["red", "left"])
+def test_a_repeat_that_ends_badly_leaves_the_check_unfinished(cli, monkeypatch, capsys, end):
+    """The repeat alone leaves a file the whole session is red for, or a process its launcher had to stop."""
+    if end == "red":
+        with (cli.REPO / "tests/conftest.py").open("a", encoding="utf-8") as stream:
+            stream.write("def pytest_sessionfinish(session):\n    import pathlib\n    if (pathlib.Path(__file__).parent / 'left').exists():\n"
+                         "        session.exitstatus = 1\n")
+        (cli.REPO / "tests/test_floor.py").write_text(
+            "import pathlib\nLEFT = pathlib.Path(__file__).with_name('left')\nONCE = LEFT.with_name('once')\n"
+            "def test_floor():\n    LEFT.touch() if ONCE.exists() else ONCE.touch()\n    assert 0, 'red on this computer'\n", encoding="utf-8")
+    else:
+        run = cli._run
+        monkeypatch.setattr(cli, "_run", lambda label, *args: 2 if (code := run(label, *args)) == 1 and label.startswith("again") else code)
+    code, _reds, said = _ask(cli, capsys, "--base", "HEAD", FLOOR)
+    assert code == 1 and "DID NOT FINISH: " + ("⚠️ PRE_PUSH_TEST_ERROR: a repeat of the red tests failed as a session" if end == "red"
+                                               else "again-1 ended with 2") in said
 
 
 def test_named_tests_run_alone_and_an_unknown_name_runs_nothing(cli, capsys):
     (cli.REPO / "leaf.py").write_text("value = 2\n", encoding="utf-8")
     code, reds, said = _ask(cli, capsys, "--base", "HEAD", LEAF)
     assert code == 1 and reds["broken"] == [LEAF] and FLOOR not in said and "; 1 Python tests ran." in said
+    code, reds, said = _ask(cli, capsys, "--base", "HEAD", "tests/test_group.py::TestGroup", "tests/test_leaf.py::test_gone")
+    assert code == 1 and reds["broken"] == ["tests/test_group.py::TestGroup::test_in_it"]
+    assert "NOT RUN HERE: tests/test_leaf.py::test_gone: this job has no such test" in said
     assert cli.main(["--whose", "tests/test_gone.py"]) == 2
     assert "nothing ran: this checkout has no tests/test_gone.py" in capsys.readouterr().err
 
@@ -195,4 +247,4 @@ def test_its_machines_are_set_up_as_the_ones_that_check_the_same_tests_after_the
 def test_every_leg_asks_whose_a_red_is_against_the_same_base():
     runs = [step["run"] for step in STEPS["check"].values() if "run_tests.py" in step.get("run", "")]
     assert len(runs) == 2 and all('--whose' in run and '--base "$BASE"' in run and "$TESTS" in run for run in runs)
-    assert "browser_select.py legs" in STEPS["plan"]["Name the starting commit and what to run"]["run"]
+    assert "browser_select.py --base" in STEPS["plan"]["Name the starting commit and what to run"]["run"]
