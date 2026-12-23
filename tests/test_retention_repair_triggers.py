@@ -1,7 +1,9 @@
 """Immutable input custody and cheap retries of unchanged unavailable sources."""
 import gzip
+import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -151,6 +153,138 @@ def _parent_reads_every_body(parent, task, payloads):
     for call_id, payload in payloads.items():
         manifest = json.loads((parent / "observability/calls" / task / f"{call_id}.json").read_text(encoding="utf-8"))
         assert observability.read_blob_ref(parent, manifest["full_payload_ref"]) == payload, call_id
+
+
+def test_a_carried_file_that_went_is_copied_again_or_lost_never_owed(tmp_path):
+    """The child still has its copy of a file that was carried and is gone: it stands there again, its row whole. One that
+    stood on the canonical side alone no walk of the child's folder brings back: the row says so, the member leaves the
+    set, and its folder goes. A later walk looks at it again, so a file put back by hand reads as itself."""
+    from ouroboros.obligations import members
+
+    parent, task = tmp_path / "canonical", "cleaned-by-hand"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    source = child / "report.txt"
+    source.write_text("the answer's file", encoding="utf-8")
+    record = artifacts.copy_file_to_task_artifacts(SimpleNamespace(drive_root=child, task_id=task), source)
+    write_task_result(child, task, "completed", result="answer", artifact_status="ready", artifacts=[record])
+    write_task_result(parent, task, "running", headless_child_drive_root=str(child))
+    copied = headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
+    carried = Path(copied["artifacts"][0]["path"])
+    capture = carried.parent / "captures" / ("0" * 32) / "workspace_patch.json"
+    content = b"{}\n"
+    write_task_result(parent, task, "completed", artifacts=[*copied["artifacts"], {
+        "kind": "workspace_patch_manifest", "name": capture.name, "path": str(capture), "size": len(content),
+        "sha256": hashlib.sha256(content).hexdigest()}])
+    carried.unlink()
+
+    assert observability.retry_pending_child_ref_promotions(parent)["completed"] == [task]
+    row = load_task_result(parent, task)
+    assert carried.read_text(encoding="utf-8") == "the answer's file"
+    assert [item.get("copy_status") for item in row["artifacts"]] == [None, "failed"]
+    assert [fact["path"] for fact in row["child_ref_promotion"]["unavailable_refs"]] == [str(capture)]
+    assert task not in members(parent, "promotions")
+
+    capture.parent.mkdir(parents=True)
+    capture.write_bytes(content)
+    owed = {**row["child_ref_promotion"], "status": "incomplete", "pending_refs": [{"kind": "call_inventory"}]}
+    write_task_result(parent, task, "completed", child_ref_promotion=owed)
+    healed = headless.retry_child_task_refs(parent, child, task)
+    assert not any("copy_status" in item for item in healed["artifacts"])
+    assert not healed["child_ref_promotion"]["unavailable_refs"]
+    gone = headless.prune_headless_task_drives(parent, retention_days=1, now=4_000_000_000, live=lambda _task: False)
+    assert [item["task_id"] for item in gone["pruned"]] == [task], gone
+
+
+@pytest.mark.parametrize("why", ["other bytes", "linked folder", "linked inside"])
+def test_only_the_very_file_that_was_carried_comes_back(tmp_path, why):
+    """The row names the bytes that were carried. What else stands at that name in the child's folder, or is reached there
+    through a link, is not that file: it is lost, and the child's own stays for the removal of its folder to publish."""
+    parent, task = tmp_path / "canonical", "changed-since"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    source = child / "report.txt"
+    source.write_text("the answer's file", encoding="utf-8")
+    record = artifacts.copy_file_to_task_artifacts(SimpleNamespace(drive_root=child, task_id=task), source)
+    write_task_result(child, task, "completed", result="answer", artifact_status="ready", artifacts=[record])
+    write_task_result(parent, task, "running", headless_child_drive_root=str(child))
+    copied = headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
+    carried, own = Path(copied["artifacts"][0]["path"]), Path(record["path"])
+    carried.unlink()
+    if why == "other bytes":
+        own.write_text("a later draft", encoding="utf-8")
+    else:
+        folder = own.parent.rename((child if why == "linked inside" else tmp_path) / "elsewhere")
+        own.parent.symlink_to(folder, target_is_directory=True)
+
+    observability.retry_pending_child_ref_promotions(parent)
+    row = load_task_result(parent, task)
+    assert not carried.exists() and row["artifacts"][0]["copy_status"] == "failed"
+    assert row["artifacts"][0]["sha256"] == copied["artifacts"][0]["sha256"]
+    assert str(carried) in {fact["path"] for fact in row["child_ref_promotion"]["unavailable_refs"]}
+
+
+@pytest.mark.parametrize("failure, lost", [
+    (FileNotFoundError(2, "gone"), True), (OSError("payload_release_pending"), False), (PermissionError(13, "denied"), False)])
+def test_only_a_file_that_is_gone_is_lost_every_other_failure_stays_owed(tmp_path, failure, lost):
+    from ouroboros.history_retention import record_failed_copy
+
+    canonical = tmp_path / "report.txt"
+    for stands in (False, True):
+        if stands:
+            canonical.write_text("here", encoding="utf-8")
+        promotion = {"pending_refs": [], "unavailable_refs": []}
+        record_failed_copy(promotion, {"copy_error": "why"}, failure, source=canonical, dest=canonical, canonical=canonical, mismatch=False)
+        kept = "unavailable_refs" if lost and not stands else "pending_refs"
+        assert {key for key, facts in promotion.items() if facts} == {kept}
+
+
+def test_a_lost_file_is_remembered_beside_another_refusal_until_it_returns(tmp_path):
+    parent, _child, task, _blob, _exact = _inventory(tmp_path, "missing")
+    capture = parent / "task_results" / "artifacts" / task / "captures" / ("0" * 32) / "workspace_patch.json"
+    content = b"{}\n"
+    write_task_result(parent, task, "completed", artifacts=[{
+        "kind": "workspace_patch_manifest", "name": capture.name, "path": str(capture), "size": len(content),
+        "sha256": hashlib.sha256(content).hexdigest()}])
+    assert observability.retry_pending_child_ref_promotions(parent)["pending"] == [task]
+    assert observability.retry_pending_child_ref_promotions(parent)["unchanged"] == [task], "no second walk for either"
+    capture.parent.mkdir(parents=True)
+    capture.write_bytes(content)
+    assert observability.retry_pending_child_ref_promotions(parent)["retried"] == [task]
+    assert "copy_status" not in load_task_result(parent, task)["artifacts"][0]
+
+
+def test_a_run_takes_untried_helpers_first_the_shortest_history_ahead(tmp_path, monkeypatch):
+    """Every restart cuts a run and the next begins anew: by id, or behind one long history, the rest would never come."""
+    parent = tmp_path / "canonical"
+    for task, calls in (("a-long", 3), ("b-tried", 0), ("c-shorter", 2), ("d-shortest", 1)):
+        child = headless.prepare_task_drive(parent, task, "empty")
+        for number in range(calls):
+            observability.persist_call(child, task_id=task, call_id=f"call-{number}", call_type="tool_call", payload={"n": number})
+        write_task_result(child, task, "completed", result="answer", artifact_status="ready")
+        headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
+    maintenance_jobs.record(parent, source_retention.MEMO_JOB, logged={"b-tried": "an earlier run's fact"})
+    met, real = [], child_promotion_retry._retry_pending_child_ref_promotion
+    monkeypatch.setattr(child_promotion_retry, "_retry_pending_child_ref_promotion",
+                        lambda parent_, child_, task_id, result, **kw: met.append(task_id) or real(parent_, child_, task_id, result, **kw))
+    cut = observability.retry_pending_child_ref_promotions(parent, stop=lambda: "c-shorter" in met)
+    assert met == ["d-shortest", "c-shorter"] and cut["completed"] == ["d-shortest"], cut
+    whole = observability.retry_pending_child_ref_promotions(parent)
+    assert met[2:] == whole["completed"] == ["c-shorter", "a-long", "b-tried"]
+
+
+def test_a_carried_manifest_is_written_once_and_published_by_one_rename(tmp_path, monkeypatch):
+    from ouroboros import utils
+
+    def second_rename(*_args, **_kwargs):
+        raise AssertionError("the staged manifest replaced nothing")
+
+    monkeypatch.setattr(utils, "replace_atomic", second_rename)
+    published = observability.write_call_manifest(tmp_path, task_id="task", call_id="call", manifest={"call_type": "tool_call"},
+                                                  create_only=True)
+    path = Path(published["path"])
+    assert json.loads(path.read_text(encoding="utf-8"))["call_id"] == "call" and path.read_bytes().endswith(b"}\n")
+    assert [entry.name for entry in path.parent.iterdir()] == ["call.json"]
+    if observability.posix_private_modes_supported():
+        assert path.stat().st_mode & 0o777 == 0o600
 
 
 @pytest.mark.parametrize("layout", ["container", "loose", "mixed"])
