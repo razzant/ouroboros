@@ -18,7 +18,7 @@ from ouroboros.chat_references import reference_from_row
 from tests import test_room_work_browser as room_work
 from tests._store_shared import seed_result
 from tests._task_map_shared import pick_on_map
-from tests.test_room_work_browser import Transport, open_app, settle_frames
+from tests.test_room_work_browser import Transport, activity, open_app, quiz_detail, settle_frames, trigger, waited
 from tests.test_room_work_browser import room_ui as room_ui, subscription_ui as subscription_ui  # fixtures
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
 
@@ -258,6 +258,30 @@ def test_a_break_continued_stands_with_its_silent_outcome_where_it_broke(room_ui
     lines = page.locator(f'{FEED} > .chat-live-card[data-task-id="next"] [data-live-episodes]').inner_text()
     assert "Episode 1" in lines and "Failed" in lines and "Episode 2" in lines, lines
     _shot(page, room_ui["engine"], "08-continued")
+
+
+# He came by a door: the message above still shows a line of itself, or he moved the card to the very top.
+@pytest.mark.parametrize("lift", [0, 30])
+def test_back_from_a_question_finds_the_silent_card_where_he_left_it_and_reads_nothing(room_ui, lift):
+    page, transport = _open(room_ui, [NEWEST])
+    transport.details["asks"] = quiz_detail("asks", "q-1", "Which archive goes first?", chat_id=1)
+    transport.activities.append(activity("asks", **waited("q-1")))
+    transport.refresh()
+    page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:open-task', { detail: { task_id: 'wake', chat_id: 1 } }))")
+    card = page.locator(f'{FEED} > .chat-live-card[data-task-id="wake"]')
+    card.wait_for(state="visible")
+    _wheel(page, lift)
+    top, reads = card.bounding_box()["y"], list(transport.reads)
+    trigger(page).click()
+    page.locator("#page-chat .rw-row[data-id='asks'] .rw-pill-question").click()
+    page.wait_for_function("() => document.activeElement?.classList.contains('chat-quiz-question')")
+    card.wait_for(state="detached")  # out of sight and at rest it leaves
+    page.locator("#page-chat .rw-back").click()
+    card.wait_for(state="visible")
+    _rest(page)
+    assert abs(card.bounding_box()["y"] - top) <= 2, (card.bounding_box(), top)
+    assert transport.reads == reads, transport.reads
+    _shot(page, room_ui["engine"], f"09-back-{lift}")
 
 
 def test_a_silent_wake_that_ends_on_the_screen_stays_until_it_is_out_of_sight_and_a_late_warning_brings_it_back(room_ui):

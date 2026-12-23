@@ -383,6 +383,7 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
             const wanted = () => current() && present();
             if (!wanted()) return null;
             const owner = anchorTaskId(anchor), record = stand(records.get(owner))[0];
+            for (const { node } of anchor.fallbacks || []) stand(records.get(node?.dataset.taskId));  // and the cards he had below it
             const body = (anchor.lineKey ? record?.timelineEl : anchor.reviewKey ? record?.reviewsHostEl : null) || record?.root;
             if (!body?.isConnected || body.closest?.('[data-origin-projected="1"]') || !historyNodeInRoom(body)) {
                 return !anchor.lineKey && !anchor.reviewKey;

@@ -593,7 +593,8 @@ test('an earlier attempt and its helper land without a read: the look moves noth
 });
 
 // Main keeps no card of silent work (task_origin.js createQuietCards), only its record: whoever comes to the card, to a
-// line or a helper in it, to its earlier attempt or back to where he read it finds it standing; a look asks for nothing.
+// line or a helper in it, to its earlier attempt or back to where he read it, or had it below the line he read, finds it
+// standing; a look asks for nothing.
 test('a card out of the feed stands again for every landing in it, asked of the outermost one, and for no look', async () => {
     const env = installDomDouble();
     try {
@@ -626,6 +627,7 @@ test('a card out of the feed stands again for every landing in it, asked of the 
         await lands(() => reveal.exact(line), helper);
         await lands(async () => (await reveal.task('w', () => true)).target, wake);
         await lands(() => reveal.prepareReturn({ anchor: { cardChain: [{ taskId: 'w' }] } }, () => true), true);
+        await lands(() => reveal.prepareReturn({ anchor: { cardChain: [], fallbacks: [{ node: { dataset: { taskId: 'w' } } }] } }, () => true), true);  // by its work: a page read again draws a new node
     } finally { env.restore(); }
 });
 
