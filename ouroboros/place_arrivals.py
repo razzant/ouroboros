@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from ouroboros import chat_chain, dialogue_store, store
-from ouroboros.dialogue_provenance import MACHINE_ORIGIN, reaction_fact
+from ouroboros.dialogue_provenance import MACHINE_ORIGIN, reaction_fact, row_provenance
 
 _PLACE = "json_extract(body, '$.place_id')"
 _ARRIVAL = "stream='chat' AND kind='place_arrival'"
@@ -162,16 +162,16 @@ class Told(NamedTuple):
 def thread_since(root, row, seq, authors=()):
     """The thread of the place row at ``seq`` since its message was sent: ``(mine, others)``. ``mine``: that message, a
     ``Told``; ``others``: those written or changed there after it was sent, oldest first, deleted ones left out. Every
-    message with an event by ``authors`` (sender ids) is among them; whose words they are is the caller's to judge.
-    ``(None, [])`` for a row of no place.
+    message with an event by ``authors`` (sender ids), or changed by nobody the connector named, is among them; whose
+    words they are is the caller's to judge. ``(None, [])`` for a row of no place.
 
     An event names its message by the provider's id, or by the earlier event it revises (``previous_source_event_id``).
     Whatever order they came in, a deletion stands, else the change written last (its ``edited_at``, else its arrival),
-    else the original. No version: a gesture, a change of state without words, and an undated change to words the message
-    already had (a link's preview). The thread is this row's, the one its message opens, and the message that opened it,
-    which a direct chat keeps in its flow; a change that lost its thread is looked for there and under its message's id.
-    Where ``authors`` changed an earlier message, what it was before is read too: it tells whose the message is, and
-    whether its words changed at all."""
+    else the original. No version: a gesture, a change of state without words, and an undated change to words the original
+    or a dated change had (a link's preview). The thread is this row's, the one its message opens, and the message that
+    opened it, which a direct chat keeps in its flow; a change that lost its thread is looked for there and under its
+    message's id. What such an author changed is read from its sending on, whoever sent it: that tells whose the message
+    is, and whether its words changed at all."""
     from ouroboros.held_note_sources import room_of
     from ouroboros.place_intake import observed_change
     from ouroboros.presence_history import instant
@@ -179,7 +179,7 @@ def thread_since(root, row, seq, authors=()):
 
     def told(event):
         """``(conversation, thread, message, its id)`` as an event tells them; no conversation for a row of no place."""
-        sent = event.get('transport') if isinstance(event.get('transport'), dict) else {}
+        sent = event.get('transport') if row_provenance(event) == 'place' and isinstance(event.get('transport'), dict) else {}
         *where, thread = exact_route(sent) or ('',)
         message = sent.get('message') or {}
         return where, thread, message, str(message.get('message_id') or '').strip()
@@ -187,26 +187,26 @@ def thread_since(root, row, seq, authors=()):
     here, thread, _, ident = told(row)
     if not here:
         return None, []
-    authors, threads = set(map(str, authors)), {thread, ident or thread}
+    authors, threads = {'', *map(str, authors)}, {thread, ident or thread}
     since = min(reading_key(row, seq)[0], dialogue_store.facts(row)['ts'])
 
     def changes(message):
         return rewrites(message) or bool(message.get('previous_source_event_id'))
 
     def theirs(event):
-        return str((event['transport'].get('actor') or {}).get('platform_actor_id') or '') in authors
+        actor = event['transport'].get('actor') or {}
+        return str(actor.get('platform_actor_id') or actor.get('id') or '').strip() in authors
 
-    def heard(names, since):
-        """What bears on ``authors``' words in these threads: their own events, every change, and this message's events."""
+    def heard(names, since, ids):
+        """What bears on ``authors``' words in these threads: their own events, every change, and the messages ``ids``."""
         rooms = {room_of({**row['transport'], 'thread_id': name}) for name in names}
         return {at: event for at, event in _inbound_since(root, rooms, since) if (found := told(event))[0] == here
-                and (theirs(event) or changes(found[2]) or found[3] == ident != '')}
+                and (theirs(event) or changes(found[2]) or found[3] in ids)}
 
-    events = {**heard(threads | {''}, since), seq: row}
-    events |= heard({told(event)[3] for event in events.values() if told(event)[1] in threads} - threads - {''}, since)
-    if earlier := [sent for at, event in events.items() if theirs(event) and changes(told(event)[2])
-                   and (sent := reading_key(event, at)[0]) < since]:
-        events |= heard(threads | {''}, min(earlier))
+    events = {**heard(threads | {''}, since, {ident}), seq: row}
+    events |= heard({told(event)[3] for event in events.values() if told(event)[1] in threads} - threads - {''}, since, {ident})
+    if changed := {told(event)[3]: reading_key(event, at)[0] for at, event in events.items() if theirs(event) and changes(told(event)[2])}:
+        events |= heard(threads | {''}, min(changed.values()), set(changed))
 
     def moment(text):
         return instant(text) or datetime.min.replace(tzinfo=timezone.utc)
@@ -223,19 +223,19 @@ def thread_since(root, row, seq, authors=()):
         mine = of if at == seq else mine
         if place in threads or own and own == thread:
             inside.add(of)
-        rank = 2 if deletes(message) else int(changes(message))
-        words, edited, held = None if rank == 2 else words, instant(message.get('edited_at')), versions.setdefault(of, [])
-        if rank == 1 and not edited and words in [version[2] for version in held]:
-            continue
+        rank, edited = 2 if deletes(message) else int(changes(message)), instant(message.get('edited_at'))
         time, order, _ = reading_key(event, at)
-        sent, when = (moment(time), order, at), edited or moment(dialogue_store.facts(event)['ts'])
-        # A change told to the second may be anywhere in it.
-        written = (when.replace(microsecond=when.microsecond or 999999), float('inf'), at) if rank else sent
-        held.append((rank, written, words, sent, event))
+        sent = moment(time), order, at
+        # A change is never older than its message, whatever its clock says.
+        written = (max(edited or moment(dialogue_store.facts(event)['ts']), sent[0]), float('inf'), at) if rank else sent
+        versions.setdefault(of, []).append((rank, written, None if rank == 2 else words, sent, event, rank != 1 or bool(edited)))
 
     def stands(held):
-        held.sort(key=itemgetter(0, 1))
-        _, written, words, _, now = [next(run) for _, run in groupby(held, itemgetter(2))][-1]  # who wrote these words first
+        had = {words for _, _, words, _, _, dated in held if dated}
+        held = sorted((version for version in held if version[5] or version[2] not in had), key=itemgetter(0, 1))
+        rank, written, words, _, now, _ = [next(run) for _, run in groupby(held, itemgetter(2))][-1]  # who wrote these words first
+        if rank and not written[0].microsecond:  # a change told to the second may be anywhere in it
+            written = (written[0].replace(microsecond=999999), *written[1:])
         return Told(now, words, written, min(version[3] for version in held), held[0][4] if held[0][0] == 0 else None)
 
     if mine is None:
