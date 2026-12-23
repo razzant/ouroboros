@@ -836,6 +836,9 @@ def _promote_chat_to_task_outcome(evt: Dict[str, Any], ctx: Any) -> Dict[str, An
             admission = stored.get("promotion_admission") or {}
             if admission.get("routing_token") == routing_token and admission.get("status") == "scheduled":
                 return {"status": "scheduled", "task_id": task_id, "replayed": True}
+            if admission.get("routing_token") == routing_token and admission.get("status") == "rejected":
+                return {"status": "needs_manual_target", "task_id": task_id,
+                        **{key: admission.get(key) for key in ("reason", "detail", "worker_pool_disabled_reason")}}
         except Exception:
             log.warning("Promotion receipt readback unavailable for %s", task_id, exc_info=True)
         failed_outcome = {

@@ -308,9 +308,11 @@ def test_the_attachment_refusal_without_a_stub_still_writes_no_result(swarm_host
 
 
 def test_the_pending_sentence_never_forbids_a_new_promote_for_ever(tmp_path, _own_data):
-    """The row proves one thing: queued, no receipt yet. A source can take minutes to
-    prepare; so the sentence gives the facts and hands the decision back, with neither
-    a standing ban nor an invented cause."""
+    """The row proves one thing: queued, and later taken up, with no receipt yet. A source can take
+    minutes to prepare and an admission can end without a word, and the row cannot tell the two apart;
+    so the sentence gives the facts and hands the decision back, with neither a standing ban nor an
+    invented cause."""
+    from ouroboros.promotion_intent import claim_promotion_intent
     from ouroboros.tools.control_routing import _start_task
     from ouroboros.tools.control_task_results import _get_task_result
 
@@ -322,6 +324,11 @@ def test_the_pending_sentence_never_forbids_a_new_promote_for_ever(tmp_path, _ow
     read = _get_task_result(ctx, task_id)
     assert "queued since" in read and "not started yet" in read
     assert "do not promote the same work a second time" not in read
-    # Facts only: what is saved, who hears a refusal, and what a new start would be; no promise of a time.
+    # Facts only: what is saved and what a new start would be; no promise of a time.
     assert "did not land" not in read and "within seconds" not in read
-    assert "comes back to the work that started it" in read and "NEW task id" in read
+    assert "Its whole assignment is saved." in read and "NEW task id" in read
+
+    claim_promotion_intent(tmp_path, ctx.event_queue.events[0])  # its admission began: "queued" is no longer true
+    read = _get_task_result(ctx, task_id)
+    assert "admission pending since" in read and f"get_task_result({task_id})" in read and "queued since" not in read
+    assert "elapsed time alone cannot prove" in read and "NEW task id" in read

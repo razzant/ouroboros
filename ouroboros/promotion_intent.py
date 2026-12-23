@@ -33,12 +33,13 @@ def promotion_intent_notice(task_id: str, result: dict) -> str:
     if result.get("status") != "requested" or status not in {"emitted", "unconfirmed"}:
         return ""
     since = admission.get("prepared_at") or admission.get("emitted_at") or "unknown time"
-    saved = "Its whole assignment is saved. " if result.get("promotion_intent") else "This is a legacy receipt. "
-    if status == "emitted":
-        return (f"Task {task_id}: queued since {since}, not started yet. {saved}If it is refused, that comes back to the "
-                "work that started it. A new start_task creates a NEW task id.")
-    return (f"Task {task_id}: admission pending since {since}. {saved}Admission is held for reconciliation. "
-            f"Read get_task_result({task_id}) for its recorded outcome before an explicit retry; "
+    if status == "emitted" and admission.get("phase") == "prepared":  # nobody has taken it up
+        return (f"Task {task_id}: queued since {since}, not started yet. Its whole assignment is saved. "
+                "A new start_task creates a NEW task id.")
+    return (f"Task {task_id}: admission pending since {since}. "
+            + ("The complete intent is durable. " if result.get("promotion_intent") else "This is a legacy receipt. ")
+            + ("Admission is held for reconciliation. " if status == "unconfirmed" else "No settled admission receipt exists yet. ")
+            + f"Read get_task_result({task_id}) for its recorded outcome before an explicit retry; "
             "elapsed time alone cannot prove this work was not started. A new start_task creates a NEW task id.")
 
 
@@ -154,20 +155,25 @@ def claim_promotion_intent(root: Any, event: dict) -> None:
         raise RuntimeError("The new-work admission claim was not persisted")
 
 
-def reconcile_promotion_intents(root: Any, *, protected: set[str], debt: str = "") -> dict:
+def reconcile_promotion_intents(root: Any, *, protected: set[str], debt: str = "", given_up: tuple = ()) -> dict:
     """At boot with prior workers proved gone: settle only proven unadmitted intent. ``debt``: an obligation set that
     gets, in the same transaction, a row for each ``not_started`` picker intent (its claim id, empty if prepared before).
-    A start another work sent owes that work a letter, written with the verdict as well (``obligations.SENT_NOTES``)."""
+    A start another work sent owes that work a letter, written with the verdict as well (``obligations.SENT_NOTES``).
+    ``given_up``: the id, token, reason and detail of the one start the running supervisor's handler has left; only a
+    record that still proves its admission never began settles it, with that cause."""
     from ouroboros.task_results import list_task_results
 
     report = {"not_started": [], "held": []}
-    for row in list_task_results(root, statuses=["requested"], strict=True):
+    only, its_token, *cause = given_up or ("", "", "the program restarted before it was admitted")
+    for row in ([load_task_result(root, only, strict=True) or {}] if only else
+                list_task_results(root, statuses=["requested"], strict=True)):
         tid = str(row.get("task_id") or row.get("id") or "")
         admission = row.get("promotion_admission") or {}
-        if not tid or tid in protected or admission.get("status") != "emitted":
+        if (not tid or tid in protected or admission.get("status") != "emitted"
+                or only and admission.get("routing_token") != its_token):
             continue
         token, intent = admission.get("routing_token"), row.get("promotion_intent") or {}
-        letters = {"not_started": start_letter(root, intent, "the program restarted before it was admitted"),
+        letters = {"not_started": start_letter(root, intent, *cause),
                    "unconfirmed": start_letter(root, intent, unknown="it stopped in the middle of admitting it"),
                    } if start_sender(intent) else {}
 
@@ -179,6 +185,8 @@ def reconcile_promotion_intents(root: Any, *, protected: set[str], debt: str = "
             unadmitted = (actual.get("phase") == "prepared" and bool(current.get("promotion_intent"))
                           and not any(current.get(key) for key in (
                               "admitted_dispatch", "admitted_dispatch_mark", "execution_owner", "started_at")))
+            if only and not unadmitted:
+                return None  # it may still land: only a boot, with every worker gone, may hold it
             status = "not_started" if unadmitted else "unconfirmed"
             text = ("This work was not started. Retry explicitly with start_task using the saved promotion_intent."
                     if unadmitted else "Admission may have started. This intent is held for reconciliation; no automatic retry.")

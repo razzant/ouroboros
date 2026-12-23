@@ -731,16 +731,22 @@ def _pay(ctx: Any, token: str) -> None:
     before), then to somebody. What meets a busy store or mailbox is tried again at the next tick."""
     from ouroboros import store
     from ouroboros.obligations import SENT_NOTES
+    from ouroboros.promotion_intent import reconcile_promotion_intents
 
     debt = _owed(ctx)[token]
     try:
         with store.acquisition_budget(0):
             if debt["teller"] and not debt.get("kept"):
+                if debt.get("start") and not debt.get("failed"):  # its handler may have left it as it was: then it never began
+                    reconcile_promotion_intents(ctx.DRIVE_ROOT, protected=set(), given_up=(
+                        debt["target"], token, debt["reason"], debt["detail"]))
                 debt["letter"] = debt.get("letter") or _letter(ctx, debt)
                 with store.open_store(ctx.DRIVE_ROOT, write=True) as txn:
-                    if "event" in debt and not debt["start"] and txn.get_row(SENT_NOTES, token) is None:
+                    row = txn.get_row(SENT_NOTES, token)
+                    if row is None and not debt.get("start"):
                         del _owed(ctx)[token]
                         return
+                    debt["letter"] = (row or {}).get("letter") or debt["letter"]  # the one written with that verdict
                     txn.put_row(SENT_NOTES, token, {key: debt[key] for key in ("teller", "target", "letter")})
                 debt["kept"] = True
         if not debt["teller"] or _hand_over(ctx, token, debt):  # an act without a sender has nobody to tell

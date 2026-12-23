@@ -432,6 +432,50 @@ def test_a_start_the_restart_cut_is_told_and_never_started(desk, claimed):
     assert desk.lane == [] and desk.pending == [] and desk.owed() == {}
 
 
+@pytest.mark.parametrize("began", [False, True], ids=["never_claimed", "claimed"])
+def test_a_start_its_handler_gave_up_is_settled_as_soon_as_the_store_allows(desk, monkeypatch, began):
+    """Unclaimed, its record proves that it never began, so nobody sleeps on it until the next restart; claimed, only a
+    restart may judge it."""
+    from ouroboros import promotion_intent
+    from ouroboros.model_sleep import wake_reason
+    from ouroboros.tools.control_task_results import _get_task_result
+
+    desk.work(TELLER)
+    ctx = desk.teller()
+    _start_task(ctx, "Draw the east case.", title="East case")
+    tid, opened, busy = desk.lane[0]["task_id"], store.open_store, [True]
+
+    def contended(root, *args, **kwargs):
+        if busy[0] and store_access._WAIT_BUDGET.get() == 0:
+            raise store.StoreBusy("another writer", reason="contention")
+        return opened(root, *args, **kwargs)
+
+    def claim(root, event):
+        if began:
+            claim_promotion_intent(root, event)
+        raise store.StoreBusy("another writer", reason="contention")
+
+    monkeypatch.setattr(store, "open_store", contended)
+    monkeypatch.setattr(promotion_intent, "claim_promotion_intent", claim)
+    desk.catch_up()
+    desk.tick()
+    assert not letters(desk.mail(TELLER)), "nothing waited on the loop, nothing was told"
+    busy[0] = False
+    desk.tick()
+    desk.tick()
+    [letter] = letters(desk.mail(TELLER))
+    read = _get_task_result(ctx, tid)
+    why = "the task record could not be saved: StoreBusy: another writer"
+    assert desk.owed() == {}
+    if began:
+        assert f"started: its admission could not be confirmed: {why}. get_task_result(" in letter["text"], letter["text"]
+        assert "elapsed time alone cannot prove this work was not started" in read and "queued since" not in read
+        return
+    assert f"did not start: {why}. Its whole assignment is kept" in letter["text"], letter["text"]
+    assert f"Task {tid}: not_started." in read and '"objective": "Draw the east case."' in read
+    assert wake_reason(ctx, {"tasks": [tid]}, seen={letter["msg_id"]}), "a second wait on it ends at once"
+
+
 def test_after_a_panic_nothing_is_sent_again_and_no_turn_opens(desk, monkeypatch):
     from ouroboros import installation_stop
 
