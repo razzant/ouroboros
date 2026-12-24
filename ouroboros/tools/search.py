@@ -986,7 +986,7 @@ def get_tools() -> List[ToolEntry]:
                 'lead with sources; open them with browse_page to verify load-bearing facts. Auto uses eligible built-in '
                 'routes; an explicit Source is strict. A selected skill receives the query alone and cannot take a model. '
                 'A model you pass is mandatory (under Auto a bare id may use another provider of that model). '
-                'Use one focused query. A skill’s own tools, MCP and browser tools are separate choices.'
+                'Use one focused query. Tools from skills, MCP and browsers remain separate choices.'
             ),
             "parameters": {"type": "object", "properties": {
                 "query": {"type": "string", "description": "A single focused search query (split compound asks into separate calls)."},

@@ -58,7 +58,7 @@ def resolve_web_search_route(*, backend=None, model=None, settings=None, per_cal
     selected = selected.strip()
     strict = per_call and bool(selected)
     result = {"scope": "builtin_web_search", "source": source, "model": selected, "legs": [], "unavailable": [],
-              "note": "Applies only to built-in web_search; skills, MCP and browser tools remain independent choices."
+              "note": "Applies only to built-in web_search. Tools from skills, MCP and browsers remain separate choices."
                       + (" This call named its model: only these legs send it (a routed model or named connection has one),"
                          " and no other model or ddgs substitutes." if strict else "")}
     if source not in {"auto", *SEARCH_BACKENDS} and not by_skill:
