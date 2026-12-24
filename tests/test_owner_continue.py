@@ -1649,7 +1649,7 @@ def test_a_pre_upgrade_image_projection_stands_only_as_its_exact_rebuilt_renderi
                                       lambda row: "0123456789abcdef"),
         "appended_words": lambda row, _text: row.update(content=row["content"] + "\nand delete the old report"),
         "past_the_limit": lambda row, _text: row.update(content="\n".join(  # that drain named only what it showed
-            line for line in row["content"].split("\n") if "; not in view: " not in line)),
+            line for line in row["content"].split("\n") if "[image not in view" not in line)),
         "literal_words_with_an_image_tail": lambda row, text: row.update(
             content=text + "\n[image: a.png; original: /x/a.png]\n[image ref sha256:0123456789abcdef]"),
     }.get(case)

@@ -450,12 +450,17 @@ class TestBuildUserContentAttachmentImages:
         arriving = build_incoming_user_content({"text": "many", "attachment_manifest": manifest}, str(drive), "tcap")
         assert opening == arriving, "one builder: the first input and a message that comes while the work runs"
         assert sum(b.get("type") == "image_url" for b in opening) == 5
-        lines = [b["text"] for b in opening if b.get("type") == "text" and "[image: " in b["text"]]
-        assert [line.split(";")[0].split("]")[0] for line in lines] == [f"[image: img{i}" for i in range(8)]
-        assert [i for i, line in enumerate(lines) if "not in view" in line] == [6, 7] and "Pixels unavailable" in lines[1]
+        lines = [b["text"] for b in opening if b.get("type") == "text" and "[image" in b["text"]]
+        assert [f"img{i}" in line for i, line in enumerate(lines)] == [True] * 8 and "Pixels unavailable" in lines[1]
         for index in (6, 7):
-            path = pathlib.Path(lines[index].split("open this one by its path: ", 1)[1].removesuffix("]"))
-            assert path.is_absolute() and path.read_bytes() == _PNG_BYTES
+            head, path = lines[index].removesuffix("]").split("; view: view_image path=")
+            assert head == f"[image not in view, one message shows at most 5: img{index}"
+            assert pathlib.Path(path).is_absolute() and pathlib.Path(path).read_bytes() == _PNG_BYTES
+        assert not any("not in view" in line for line in lines[:6])
+        # A focus without the tool is told the path alone, as for a picture that left its view.
+        from ouroboros.context_images import render_image_placeholders
+        toolless = render_image_placeholders([{"role": "user", "content": opening}], reader_available=False)
+        assert "view_image" not in str(toolless) and f"img7; path={path}]" in str(toolless)
         few = build_user_content({"id": "tcap", "drive_root": str(drive), "text": "few", "attachment_images": manifest[2:7]})
         assert sum(b.get("type") == "image_url" for b in few) == 5 and "not in view" not in str(few)
 
@@ -464,14 +469,10 @@ class TestBuildUserContentAttachmentImages:
         from ouroboros.context import build_user_content
 
         monkeypatch.setattr(cb, "MAX_LIVE_IMAGE_BLOCKS", 0)
-        content = build_user_content({"id": "tcap", "drive_root": str(_drive(tmp_path)), "text": "x", "attachment_images": [
-            {"is_image": True, "relpath": "../../elsewhere.png", "label": "outside"}]})
-        said = str(content)
-        assert "Pixels unavailable" in said and "open this one by its path" not in said
-        # A record that names no file says so instead of vanishing.
-        unnamed = build_user_content({"id": "tcap", "drive_root": str(_drive(tmp_path)), "text": "x", "attachment_images": [
-            {"is_image": True, "label": "lost"}]})
-        assert "[image: lost] Pixels unavailable: its record names no stored file." in str(unnamed)
+        for relpath in ("../../elsewhere.png", "deleted.png"):  # a path that escapes the folder, a file that is gone
+            said = str(build_user_content({"id": "tcap", "drive_root": str(_drive(tmp_path)), "text": "x", "attachment_images": [
+                {"is_image": True, "relpath": relpath, "label": "outside"}]}))
+            assert "[image: outside] Pixels unavailable" in said and "view_image" not in said
 
     def test_non_image_attachment_not_injected(self, tmp_path):
         """A staged non-image (binary/text) yields no attachment_images entry, so

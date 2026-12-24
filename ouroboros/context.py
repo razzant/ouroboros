@@ -232,6 +232,7 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
     from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.context_assembly_trace import AttachmentSelection
     from ouroboros.context_budget import MAX_LIVE_IMAGE_BLOCKS
+    from ouroboros.context_images import PAST_LIMIT, image_placeholder
 
     selection = AttachmentSelection(facts)
     try:
@@ -251,8 +252,6 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
         relpath = str(entry.get("relpath") or "").strip()
         if not relpath:
             selection.record(index, "missing_source")
-            blocks.append({"type": "text", "text": f"[image: {entry.get('label') or 'unnamed'}] Pixels unavailable: "
-                                                   "its record names no stored file."})
             continue
         label = str(entry.get("label") or pathlib.Path(relpath).name).strip()
         failure = "unreadable_source"
@@ -261,15 +260,14 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
             if not img_path.is_relative_to(artifact_dir.resolve()) or (artifact_dir / relpath).is_symlink():
                 failure = "invalid_source"
                 raise ValueError("image path escapes its staged artifact owner")
+            size = img_path.stat().st_size  # a file that is gone is told below, never promised
             if injected >= MAX_LIVE_IMAGE_BLOCKS:
                 selection.record(index, "image_count_limit")
-                blocks.append({"type": "text", "_source_path": str(img_path), "text":
-                               f"[image: {label}; not in view: one message shows at most {MAX_LIVE_IMAGE_BLOCKS} "
-                               f"pictures; open this one by its path: {img_path}]"})
+                blocks.append(image_placeholder({"_caption": label, "_source_path": str(img_path), "_evicted_image": PAST_LIMIT}))
                 continue
             # Keep the existing admission budget; exceeding it is visible while
             # the complete original remains accessible through the manifest.
-            if img_path.stat().st_size > 8 * 1024 * 1024:
+            if size > 8 * 1024 * 1024:
                 failure = "image_byte_limit"
                 raise ValueError("image exceeds the 8 MiB automatic attachment read budget")
             raw = img_path.read_bytes()
