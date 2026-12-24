@@ -1,0 +1,172 @@
+"""Which parts of the reference books speak about a set of files: exact names, no judgment and no model call.
+
+A reader that cannot open the books (a packet reviewer of a change, a council seat without tools) is sent the parts that
+name its files (``governance_context``, ``plan_body_pack``). The books are long, so a part is small: the smallest headed
+section that names a file, and not its chapter. Three things keep a small part from misleading its reader:
+
+* the words that open the sections it stands in come before it, because a part of a rule is read with what introduces it;
+* a handbook section that names a file in its own words brings its subsections, which those words announce;
+* a section that a selected one names by its title, in quotes, comes too (``cited_units``): "see "Paying down a size cap"".
+
+A rule that names no file is found by none of these. Where there is room the rest of a matched handbook chapter carries it
+(``rest_units``), after everything that was matched.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Iterable, Optional
+
+LISTING = " (excerpt: its lines naming a touched file)"
+
+
+def normalize(path: Any) -> str:
+    return str(path or "").replace("\\", "/").lstrip("./")
+
+
+def touched_names(touched_paths: Optional[Iterable[Any]]) -> tuple[tuple[re.Pattern, ...], ...]:
+    """One group per touched file: its repo-relative path, its basename and a Python module's member as the books write
+    it, each compiled once as a token matcher (a broad change matches hundreds of names against every candidate text).
+
+    Directory prefixes are deliberately absent — ``web/`` or ``ouroboros/``
+    would match nearly every chapter and so select nothing."""
+    groups: list[tuple[str, ...]] = []
+    seen: set[str] = set()
+    for raw in touched_paths or ():
+        rel = normalize(raw)
+        if not rel or rel.endswith("/") or rel in seen:
+            continue
+        seen.add(rel)
+        base = rel.rsplit("/", 1)[-1]
+        stem, _dot, suffix = base.rpartition(".")  # a stem of one word is a common word: ``owner_hurry.gate``, never ``loop.x``
+        member = [rf"{re.escape(stem)}\.(?!py\b)[A-Za-z_]\w*"] if suffix == "py" and "_" in stem.strip("_") else []
+        groups.append(tuple(re.compile(rf"(?<![A-Za-z0-9_-])(?:{name})(?![A-Za-z0-9_-])")
+                            for name in (*dict.fromkeys((re.escape(rel), re.escape(base))), *member)))
+    return tuple(groups)
+
+
+def mentions(text: str, groups: Iterable[tuple[re.Pattern, ...]]) -> tuple[int, int]:
+    """``(touched files mentioned, mentions)`` of those files in ``text``.
+
+    A name matches only as its own token: ``git.py`` inside ``review_git.py`` is
+    not a mention, while ``ouroboros/git.py`` is one (a path separator may
+    precede a basename). The largest per-spelling count wins, so a full path
+    beside its own basename is one mention, not two."""
+    files = count = 0
+    for group in groups:
+        found = max(len(pattern.findall(text)) for pattern in group)
+        if found:
+            files += 1
+            count += found
+    return files, count
+
+
+def sections(source) -> list:
+    """``(start_byte, title, text, above)`` of each headed section: its own text up to the next heading, its title after
+    the titles above it, and the starts of the sections above it that say something before their first subheading."""
+    out, above, heads = [], [], [heading for heading in source.headings if heading.level > 1]
+    for heading, following in zip(heads, [*heads[1:], None]):
+        above = [item for item in above if item[0].level < heading.level]
+        start, end = heading.span.start_byte, following.span.start_byte if following else len(source.raw)
+        text = source.raw[start:end].decode("utf-8").strip()
+        out.append((start, " › ".join(item.title for item in (*(up for up, _says in above), heading)), text,
+                    tuple(up.span.start_byte for up, says in above if says)))
+        above.append((heading, "\n" in text))
+    return out
+
+
+def opening_units(source) -> list:
+    """Everything between a chapter's H1 and its first subheading (all of a chapter without one) as selectable
+    ``(start_byte, text, is_code)`` units: each outermost paragraph, list and code block, and any other text
+    between them (a table), so nothing a chapter says before its first subheading is beyond selection."""
+    heads = source.headings
+    start = heads[0].span.end_byte if heads and heads[0].level == 1 else 0
+    end = next((heading.span.start_byte for heading in heads if heading.level > 1), len(source.raw))
+    code = {(span.start_byte, span.end_byte) for span in source.code_blocks}
+    units, at = [], start
+    for span in sorted((*source.paragraphs, *source.lists, *source.code_blocks),
+                       key=lambda span: (span.start_byte, -span.end_byte)):
+        if span.start_byte < at or span.end_byte > end:  # nested in a unit already taken, or past the opening
+            continue
+        units.append((at, source.raw[at:span.start_byte].decode("utf-8"), False))
+        units.append((span.start_byte, source.text_at(span), (span.start_byte, span.end_byte) in code))
+        at = span.end_byte
+    units.append((at, source.raw[at:end].decode("utf-8"), False))
+    # A code block's span is its content: its fence lines fall in the text between units and are no unit.
+    units = [(offset, text if is_code else "\n".join(line for line in text.splitlines()
+                                                     if not re.match(r"\s*(```|~~~)", line)), is_code)
+             for offset, text, is_code in units]
+    return [(offset, text.strip(), is_code) for offset, text, is_code in units if text.strip()]
+
+
+def book_units(chapters, names, *, resident_selectable: bool, parts: bool = False) -> tuple[list, bool]:
+    """The matched units in the order a share considers them, ``(order, "<chapter>#<title>", text, reason)``: headed
+    sections and opening blocks whose text names a touched file, each after the opening words of the sections above it
+    and, with ``parts``, before its own subsections. A listing (the module directory) gives only its lines that name one,
+    and comes after the authored prose: by count alone its lines would displace the sections that explain those files. An
+    opening the packet navigation carries anyway (the chapter's preamble) is skipped unless ``resident_selectable``; the
+    flag returned says a skipped one named a touched file."""
+    from ouroboros.reference_books import _preamble
+
+    any_name = re.compile("|".join(pattern.pattern for group in names for pattern in group))
+    units, skipped_resident = [], False
+    for chapter in chapters if names else ():
+        headed = {start: (title, text, above) for start, title, text, above in sections(chapter)}
+        found = [(start, f"opening block {number}", text, is_code)
+                 for number, (start, text, is_code) in enumerate(opening_units(chapter), 1)]
+        found += [(start, title, text, False) for start, (title, text, _above) in headed.items()]
+        resident = chapter.text_at(_preamble(chapter)).strip()
+        matched: dict = {}  # start: (is_listing, rank, title, text, reason)
+        for start, title, body, is_code in found:
+            if not is_code and body.strip() == resident and not resident_selectable:
+                skipped_resident = skipped_resident or bool(mentions(body, names)[0])
+                continue
+            if is_code:
+                body, title = "\n".join(line for line in body.splitlines() if any_name.search(line)), title + LISTING
+            files, count = mentions(body, names)
+            if files:
+                matched[start] = (is_code, -files * 1000 - count, title, body, f"mentions {files} touched file(s), {count} time(s)")
+        around: dict = {}  # a parent or a part takes the rank of the best section it goes with, and the sort keeps their order
+        for start, (_title, _text, above) in headed.items():
+            if start in matched:
+                for up in above:
+                    around.setdefault(up, []).append((matched[start][1], "opens the section a matched one stands in"))
+            for up in above if parts else ():
+                if up in matched:
+                    around.setdefault(start, []).append((matched[up][1], "a part of a section that names a touched file"))
+        for start, reasons in around.items():
+            rank, reason = min(reasons)
+            own = matched.get(start)
+            matched[start] = (False, min(rank, own[1]), *own[2:]) if own else (False, rank, *headed[start][:2], reason)
+        units += [((listing, rank, chapter.source_path, start), f"{chapter.source_path}#{title}", text, reason)
+                  for start, (listing, rank, title, text, reason) in matched.items()]
+    return sorted(units), skipped_resident
+
+
+def cited_units(chapters, units: Iterable[tuple]) -> list:
+    """``(address, text, reason)`` of the sections that a selected unit names by title, in quotes, in its own chapter."""
+    units = list(units)
+    selected, out = {address for _order, address, _text, _reason in units}, {}
+    by_title = {(chapter.source_path, title.rsplit(" › ", 1)[-1]): (f"{chapter.source_path}#{title}", text)
+                for chapter in chapters for _start, title, text, _above in sections(chapter)}
+    for _order, address, text, _reason in units:
+        path = address.split("#", 1)[0]
+        for title in re.findall(r"[\"“]([^\"“”\n]{4,90}?)[.,;]?[\"”]", text):
+            cited = by_title.get((path, title))
+            if cited and cited[0] not in selected:
+                out.setdefault(cited[0], (*cited, f"`{address.split('#', 1)[1]}` refers to it by its title"))
+    return list(out.values())
+
+
+def rest_units(chapters, units: Iterable[tuple], carried: Iterable[str]) -> list:
+    """``(address, text)`` of what a matched chapter says beyond the units already carried, the best matched chapter
+    first and then in the chapter's own order: rules that hold for every change and so name no file."""
+    ranks: dict = {}
+    for (listing, rank, path, _start), _address, _text, _reason in units:
+        if not listing:
+            ranks[path] = min(rank, ranks.get(path, 0))
+    carried = set(carried)
+    return [(address, text) for chapter in sorted(chapters, key=lambda chapter: ranks.get(chapter.source_path, 0))
+            if chapter.source_path in ranks
+            for _start, title, text, _above in sections(chapter)
+            for address in [f"{chapter.source_path}#{title}"] if address not in carried and "\n" in text]

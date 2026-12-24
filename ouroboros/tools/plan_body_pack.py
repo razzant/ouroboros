@@ -19,12 +19,8 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Optional
 
-from ouroboros.tools.governance_context import (
-    BODY_INVARIANTS_CHAPTER,
-    _book_units,
-    _mentions,
-    _touched_names,
-)
+from ouroboros.tools.book_matches import book_units, mentions, touched_names
+from ouroboros.tools.governance_context import BODY_INVARIANTS_CHAPTER
 
 CONTRACT_CHAPTERS = (BODY_INVARIANTS_CHAPTER, "docs/architecture/11-frozen-contracts-v1.md")
 HANDBOOK_FOLDER = "docs/development/"
@@ -84,7 +80,7 @@ def plan_sources(root: pathlib.Path, architecture: Any, handbook: Any, manifest:
     The chapters that own a file come first, whole. A declared chapter owns itself; any other path has the manuals that
     ``ouroboros/domains.toml`` ``[references]`` names for it, the first of them before the others. Then come the sections
     of other Architecture chapters that name a declared file, the match a packet reviewer of a change gets
-    (``governance_context._book_units``). A book of one physical file is the floor itself: nothing to choose."""
+    (``book_matches.book_units``). A book of one physical file is the floor itself: nothing to choose."""
     from ouroboros.code_shape_facts import is_test_source
 
     if architecture.legacy:
@@ -99,8 +95,8 @@ def plan_sources(root: pathlib.Path, architecture: Any, handbook: Any, manifest:
     paths = [path for path in dict.fromkeys(_body_path(root, raw) for raw in affected_paths or ()) if path]
     owners = {path: [path] if path in chapters else [manual for manual in (manifest.manuals_for(path) if manifest else ())
                                                      if manual in chapters] for path in paths}
-    names = {path: _touched_names([path]) for path in paths}  # none for a folder, whose name is a common word
-    units, _skipped = _book_units(architecture.chapters, [group for found in names.values() for group in found],
+    names = {path: touched_names([path]) for path in paths}  # none for a folder, whose name is a common word
+    units, _skipped = book_units(architecture.chapters, [group for found in names.values() for group in found],
                                           resident_selectable=False)
     sections = [source(path, text, why, section="" if listing else title, excerpt=bool(listing))
                 for (listing, *_order), address, text, why in units for path, title in [address.split("#", 1)]]
@@ -119,7 +115,7 @@ def plan_sources(root: pathlib.Path, architecture: Any, handbook: Any, manifest:
 
     gaps = [f"This body's Architecture holds no `{path}`." for path in CONTRACT_CHAPTERS if path not in chapters]
     unknown = [path for path in paths if not owners[path] and not is_test_source(path)
-               and not any(_mentions(part.text, names[path])[0] for part in sections)]
+               and not any(mentions(part.text, names[path])[0] for part in sections)]
     beside = dict.fromkeys(manual for path in paths if path not in chapters and manifest
                            for manual in manifest.manuals_for(path) if manual not in chapters)
     if unknown:

@@ -19,15 +19,17 @@ carry inline and which it reaches through a navigation map. Three tiers:
    principles alone where the share cannot hold the whole bible. Body packets with frozen frames also
    fit the whole screen-building section, since a packet seat cannot open its source while judging pixels;
    the review-and-commit protocol chapter always; and
-   every DEVELOPMENT chapter whose text mentions a touched file NAME. Bounded by
+   the DEVELOPMENT sections that name a touched file, with those they refer to by
+   title (``book_matches``); for a packet, also the rest of those chapters while the
+   share has room, because a rule that names no file has no match. Bounded by
    :data:`~ouroboros.runtime_limits.REVIEW_GOVERNANCE_INLINE_SHARE` of the
    reviewer's usable window, largest-relevance-first. Whenever DESIGN is not
    inlined, every body reviewer receives its generated heading map.
 3. **Map, never whole.** ``docs/ARCHITECTURE.md`` arrives as book navigation for
    every delivery. A PACKET reviewer (a row with no tools of its own)
-   additionally receives, from the same budget, the top-level sections and the
+   additionally receives, from the same budget, the smallest headed sections and the
    opening blocks (text before a chapter's first subheading; of a code listing,
-   only its lines) whose text mentions a touched file name; a RETRIEVING row gets
+   only its lines) whose text names a touched file; a RETRIEVING row gets
    the navigation and reads what it needs with its own ``read_file``.
 
 Every document that is not inlined is NAMED in the returned manifest and in the
@@ -80,6 +82,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from ouroboros.runtime_limits import REVIEW_GOVERNANCE_INLINE_SHARE
+from ouroboros.tools.book_matches import book_units, cited_units, normalize, rest_units, touched_names
 from ouroboros.utils import estimate_tokens
 
 BIBLE_PATH = "BIBLE.md"
@@ -101,6 +104,7 @@ _DESIGN_REVIEW_MAP = {
 }
 DEVELOPMENT_BOOK_ID = "development"
 ARCHITECTURE_BOOK_ID = "architecture"
+DEVELOPMENT_FOLDER = "docs/development/"
 # Always relevant: it is the protocol the reviewer is executing right now.
 REVIEW_PROTOCOL_CHAPTER = "docs/development/05-review-and-commit-protocol.md"
 # The body's cross-cutting invariants: one numbered list before the chapter's first subheading, so a section
@@ -157,7 +161,8 @@ NAVIGATION_WORDS = {
     BODY_LAYER: {
         PACKET_DELIVERY: (
             "## Governance navigation (index of sources not inlined)",
-            "This packet delivers the supplied rules and selected sections as governance evidence. This row has no "
+            "This packet delivers the supplied rules and selected sections as governance evidence. A chapter is carried by "
+            "section, so what a section calls above or below may be indexed only. This row has no "
             "repository tools: indexed-only ranges were NOT delivered as governance. State any remaining uncertainty."),
         RETRIEVING_DELIVERY: (
             "## Governance navigation (read on demand)",
@@ -230,47 +235,6 @@ class GovernanceContext:
     without_full_files: Any = field(default=None, compare=False, repr=False)
 
 
-def _normalize(path: Any) -> str:
-    return str(path or "").replace("\\", "/").lstrip("./")
-
-
-def _touched_names(touched_paths: Optional[Iterable[Any]]) -> tuple[tuple[re.Pattern, ...], ...]:
-    """One group per touched file: its repo-relative path, its basename and a Python module's member as the books write
-    it, each compiled once as a token matcher (a broad change matches hundreds of names against every candidate text).
-
-    Directory prefixes are deliberately absent — ``web/`` or ``ouroboros/``
-    would match nearly every chapter and so select nothing."""
-    groups: list[tuple[str, ...]] = []
-    seen: set[str] = set()
-    for raw in touched_paths or ():
-        rel = _normalize(raw)
-        if not rel or rel.endswith("/") or rel in seen:
-            continue
-        seen.add(rel)
-        base = rel.rsplit("/", 1)[-1]
-        stem, _dot, suffix = base.rpartition(".")  # a stem of one word is a common word: ``owner_hurry.gate``, never ``loop.x``
-        member = [rf"{re.escape(stem)}\.(?!py\b)[A-Za-z_]\w*"] if suffix == "py" and "_" in stem.strip("_") else []
-        groups.append(tuple(re.compile(rf"(?<![A-Za-z0-9_-])(?:{name})(?![A-Za-z0-9_-])")
-                            for name in (*dict.fromkeys((re.escape(rel), re.escape(base))), *member)))
-    return tuple(groups)
-
-
-def _mentions(text: str, groups: Iterable[tuple[re.Pattern, ...]]) -> tuple[int, int]:
-    """``(touched files mentioned, mentions)`` of those files in ``text``.
-
-    A name matches only as its own token: ``git.py`` inside ``review_git.py`` is
-    not a mention, while ``ouroboros/git.py`` is one (a path separator may
-    precede a basename). The largest per-spelling count wins, so a full path
-    beside its own basename is one mention, not two."""
-    files = mentions = 0
-    for group in groups:
-        found = max(len(pattern.findall(text)) for pattern in group)
-        if found:
-            files += 1
-            mentions += found
-    return files, mentions
-
-
 def _carried_reasons(already_inline: Any) -> dict:
     """``{path: reason}`` for the documents the CALLER's delivery already carries.
 
@@ -278,9 +242,9 @@ def _carried_reasons(already_inline: Any) -> dict:
     caller state the existing inline location, such as a constitutional head.
     A pointer or an instruction to read later is not inline delivery."""
     if isinstance(already_inline, Mapping):
-        return {_normalize(path): str(reason or _CARRIED_REASON) or _CARRIED_REASON
+        return {normalize(path): str(reason or _CARRIED_REASON) or _CARRIED_REASON
                 for path, reason in already_inline.items()}
-    return {_normalize(path): _CARRIED_REASON for path in already_inline or ()}
+    return {normalize(path): _CARRIED_REASON for path in already_inline or ()}
 
 
 def _design_excerpts(design_text: str, chapter_text: dict) -> tuple[Optional[str], Optional[str]]:
@@ -327,84 +291,6 @@ def _load_book(repo_dir: Path, book_id: str):
 def _book_sources(book) -> tuple:
     """A chaptered book's chapters; a legacy revision has none to select from."""
     return () if book is None or book.legacy else tuple(book.chapters)
-
-
-def _sections(source) -> list:
-    """``(start_byte, title, text, above)`` of each headed section: its own text up to the next heading, its title after
-    the titles above it, and the starts of the sections above it that say something before their first subheading."""
-    out, above, heads = [], [], [heading for heading in source.headings if heading.level > 1]
-    for heading, following in zip(heads, [*heads[1:], None]):
-        above = [item for item in above if item[0].level < heading.level]
-        start, end = heading.span.start_byte, following.span.start_byte if following else len(source.raw)
-        text = source.raw[start:end].decode("utf-8").strip()
-        out.append((start, " › ".join(item.title for item in (*(up for up, _says in above), heading)), text,
-                    tuple(up.span.start_byte for up, says in above if says)))
-        above.append((heading, "\n" in text))
-    return out
-
-
-def _opening_units(source) -> list:
-    """Everything between a chapter's H1 and its first subheading (all of a chapter without one) as selectable
-    ``(start_byte, text, is_code)`` units: each outermost paragraph, list and code block, and any other text
-    between them (a table), so nothing a chapter says before its first subheading is beyond selection."""
-    heads = source.headings
-    start = heads[0].span.end_byte if heads and heads[0].level == 1 else 0
-    end = next((heading.span.start_byte for heading in heads if heading.level > 1), len(source.raw))
-    code = {(span.start_byte, span.end_byte) for span in source.code_blocks}
-    units, at = [], start
-    for span in sorted((*source.paragraphs, *source.lists, *source.code_blocks),
-                       key=lambda span: (span.start_byte, -span.end_byte)):
-        if span.start_byte < at or span.end_byte > end:  # nested in a unit already taken, or past the opening
-            continue
-        units.append((at, source.raw[at:span.start_byte].decode("utf-8"), False))
-        units.append((span.start_byte, source.text_at(span), (span.start_byte, span.end_byte) in code))
-        at = span.end_byte
-    units.append((at, source.raw[at:end].decode("utf-8"), False))
-    # A code block's span is its content: its fence lines fall in the text between units and are no unit.
-    units = [(offset, text if is_code else "\n".join(line for line in text.splitlines()
-                                                     if not re.match(r"\s*(```|~~~)", line)), is_code)
-             for offset, text, is_code in units]
-    return [(offset, text.strip(), is_code) for offset, text, is_code in units if text.strip()]
-
-
-def _book_units(chapters, names, *, resident_selectable: bool) -> tuple[list, bool]:
-    """The matched units of a book in the order the share considers them, ``(order, "<chapter>#<title>", text, reason)``:
-    the smallest headed sections and the opening blocks whose text names a touched file, each section after the words
-    that open the sections it stands in, because a part of a rule is read with what introduces it. A listing (the module
-    directory) gives only its lines that name one, and comes after the authored prose: by count alone its lines would
-    displace the sections that explain those files. An opening the packet navigation carries anyway (the chapter's
-    preamble) is skipped unless ``resident_selectable``; the flag returned says a skipped one named a touched file."""
-    from ouroboros.reference_books import _preamble
-
-    any_name = re.compile("|".join(pattern.pattern for group in names for pattern in group))
-    units, skipped_resident = [], False
-    for chapter in chapters if names else ():
-        if chapter.source_path == BODY_INVARIANTS_CHAPTER:  # tier 1, whole
-            continue
-        sections = {start: (title, text, above) for start, title, text, above in _sections(chapter)}
-        found = [(start, f"opening block {number}", text, is_code, ())
-                 for number, (start, text, is_code) in enumerate(_opening_units(chapter), 1)]
-        found += [(start, title, text, False, above) for start, (title, text, above) in sections.items()]
-        resident = chapter.text_at(_preamble(chapter)).strip()
-        matched: dict = {}  # start: [is_listing, rank, title, text, reason]
-        for start, title, body, is_code, above in found:
-            if not is_code and body.strip() == resident and not resident_selectable:
-                skipped_resident = skipped_resident or bool(_mentions(body, names)[0])
-                continue
-            if is_code:
-                body = "\n".join(line for line in body.splitlines() if any_name.search(line))
-                title += " (excerpt: its lines naming a touched file)"
-            files, mentions = _mentions(body, names)
-            if files:
-                rank = -files * 1000 - mentions
-                own = [is_code, rank, title, body, f"mentions {files} touched file(s), {mentions} time(s)"]
-                matched[start] = own if start not in matched else [is_code, min(rank, matched[start][1]), *own[2:]]
-                for up in above:  # not yet read: a parent stands before its parts
-                    matched.setdefault(up, [False, rank, *sections[up][:2], "opens the section a matched one stands in"])
-                    matched[up][1] = min(matched[up][1], rank)
-        units += [((listing, rank, chapter.source_path, start), f"{chapter.source_path}#{title}", text, reason)
-                  for start, (listing, rank, title, text, reason) in matched.items()]
-    return sorted(units), skipped_resident
 
 
 def _book_navigation(repo_dir: Path, book_id: str, book, load_doc, *, instructions: bool = True,
@@ -555,7 +441,7 @@ def _core_layer_context(*, surface: str, touched_paths: Optional[Iterable[Any]],
         rows.append(_row(path, tier, NOT_APPLICABLE_DISPOSITION, 0, _CORE_NOT_APPLICABLE))
     subject_nav, subject_rows = _subject_navigation(subject_root, packet=packet)
     rows.extend(subject_rows)
-    pairs = [("M", _normalize(path)) for path in (touched_paths or ()) if _normalize(path)]
+    pairs = [("M", normalize(path)) for path in (touched_paths or ()) if normalize(path)]
     # The scope brief states its own required-source manifest (with its identity)
     # in its tail; every other surface receives the layer's statement here.
     required = (scope_required_sources(subject_root, pairs, layer=CORE_LAYER)
@@ -721,9 +607,9 @@ def governance_context(
                                     checklist_section_text=checklist_section_text, manifest_facts=manifest_facts)
 
     root = Path(repo_dir)
-    names = _touched_names(touched_paths)
+    names = touched_names(touched_paths)
     carried = _carried_reasons(already_inline)
-    touched = {_normalize(path) for path in (touched_paths or ())}
+    touched = {normalize(path) for path in (touched_paths or ())}
     rows: list[dict] = []
     tier1: list[tuple[str, str]] = []
     selected: list[tuple[str, str]] = []
@@ -828,8 +714,8 @@ def governance_context(
                      else dev_problem or "no chaptered membership: navigation only"))
 
     candidates: list[tuple[tuple, str, str, str]] = []  # (order, path, title, reason)
-    dev_units, dev_skipped = _book_units([chapter for chapter in dev_chapters if chapter.source_path != REVIEW_PROTOCOL_CHAPTER],
-                                         names, resident_selectable=resident_openings_selectable)
+    dev_parts = [chapter for chapter in dev_chapters if chapter.source_path != REVIEW_PROTOCOL_CHAPTER]
+    dev_units, dev_skipped = book_units(dev_parts, names, resident_selectable=resident_openings_selectable, parts=True)
     candidates += [((2, *order), address, address, reason) for order, address, _text, reason in dev_units]
     in_parts = {address.split("#", 1)[0] for _order, address, _text, _reason in dev_units}
     for path in (chapter.source_path for chapter in dev_chapters):
@@ -906,11 +792,21 @@ def governance_context(
                      else arch_problem or "no chaptered membership: navigation only"))
     rows.extend(_row(chapter.source_path, 3, "navigation", len(chapter.text), "the map is never inlined whole; "
                      "chapter navigation above") for chapter in arch_chapters if chapter.source_path != BODY_INVARIANTS_CHAPTER)
-    units, skipped_resident = _book_units(arch_chapters if packet else (), names, resident_selectable=resident_openings_selectable)
+    arch_parts = [chapter for chapter in arch_chapters if packet and chapter.source_path != BODY_INVARIANTS_CHAPTER]
+    units, skipped_resident = book_units(arch_parts, names, resident_selectable=resident_openings_selectable)
     skipped_resident = skipped_resident or (packet and dev_skipped)
     chapter_text.update((chapter.source_path, chapter.text) for chapter in arch_chapters)  # a section's document
     for _order, path, body, reason in units:
         _admit(path, path, body, 3, reason)
+    matched = [*dev_units, *units]
+    for path, body, reason in cited_units([*dev_parts, *arch_parts], matched):
+        _admit(path, path, body, 2 if path.startswith(DEVELOPMENT_FOLDER) else 3, reason)
+    # A rule of the handbook that names no file has no match: what a matched chapter says beside its matched sections rides
+    # while the share has room. It pushes nothing away and is never named as left out; a reader with tools opens it itself.
+    for path, body in rest_units(dev_parts, dev_units, {row["path"] for row in rows}) if packet and not settled else ():
+        title = f"{path} (the rest of a chapter named above)"
+        if estimate_tokens(_render(title, body)) <= remaining:
+            _admit(path, title, body, 2, "the rest of a matched chapter, for the room that was left")
 
     # --- navigation -------------------------------------------------------
     pointers = [_checklist_pointer(bool(checklist_text.strip()), shared_inline), invariants_pointer, screen_gap]
