@@ -220,7 +220,7 @@ def _note_limit_failure(problem: Any) -> None:
     note_limit_failure(problem.get("code") if isinstance(problem, dict) else None, problem)
 
 
-# The own daemon did not answer before any model create, or a peer still installs it (no status: not a received refusal).
+# The daemon manager's own words before any model create, no refusal of an engine: it did not answer yet, a peer installs it.
 DAEMON_UNANSWERED_CODES = frozenset({"daemon_unreachable", "daemon_not_answering", "daemon_starting",
                                      "daemon_descriptor_changed", "runtime_install_in_progress"})
 
