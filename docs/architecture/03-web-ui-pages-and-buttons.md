@@ -132,7 +132,6 @@ Projects are listed in the sidebar, the one `<nav>` that leads between places (`
 - `status_mark.js`: the marks that show what a work or a room is doing.
 - `row_menu_gesture.js`: a long press, a right-click or a key that opens the menu of a row, such as a Project's.
 - `gesture_tail.js`: swallows the click that a browser may still send after a swipe, a drag or a long press (DESIGN §10).
-- 
 - `toast.js`: short notices (DESIGN §4).
 
 *Calls, host and skills:*
@@ -140,7 +139,6 @@ Projects are listed in the sidebar, the one `<nav>` that leads between places (`
 - `api_types.js`, `place_contract_types.js`, `task_activity_types.js`: the types that only the client describes, in JSDoc (§11.1).
 - `ui_primitives.js`: safe form fields, escaping, and helpers for tones and statuses.
 - `ui_helpers.js`: action rows under System messages, the clipboard, finding the bridge to the desktop app (`OnboardingHostApi`), and fallbacks for a desktop app that is too old to have a method (§2).
-- 
 - `desktop_shell.js`: what the desktop app says of itself in `shell_info()`. It keeps the installed version apart from the loaded one, and a failed read never means that something is unsupported.
 - `interface_size.js`: the size of the interface, through `ouroInterfaceSize` and, on a touch screen, `ouroViewportScale`.
 - `client_surface.js`: raw facts about the window a message was sent from. It names no device type.
@@ -248,6 +246,6 @@ Pressing the version in the sidebar checks for updates. While there is something
 
 `update_letter_view.js` marks unfinished text in the panel and at the confirmation shows only text that belongs to exactly this update. The panel and the confirmation both show the review history in the details, and the confirmation also shows the receipts ([CLIENT_CONTRACT §15](../CLIENT_CONTRACT.md#15-updates-and-core-control)). Apply either restarts at once or starts a reviewed task that resolves conflicts. What the reviews and GitHub say about the range is read without changing anything (`update_qualification.preflight_description`): Four things are kept apart: a missing receipt, a declaration, a verdict's state and GitHub's results. What is unavailable never counts as passed. A review counts as skipped only if the skip covers the whole range of commits. Incoming and local work are shown separately.
 
-**While it is applied.** `ouroboros/gateway/update_progress.py` keeps the attempt in `state.json`, and `update_generation_facts.py` gives the page and me the same facts, retrying a failed write once. After the reconnect the panel stops showing "Restarting" once it has its own read or a newer shared status from that connection, even if my checkout is refused. §4 "Reconnect and recovery" covers when the page reloads.
+**While it is applied.** `ouroboros/gateway/update_progress.py` keeps the attempt in `state.json`, and `update_generation_facts.py` gives the page and me the same facts, retrying a failed write once. After the reconnect the panel stops showing "Restarting" once it has its own read or a newer shared status from that connection, even if my checkout is refused. §4.1 "Reconnect and recovery" covers when the page reloads.
 
 **Going back.** Restore on the card returns to the base of the last applied update; from the list of versions my human can restore any version. A recovery point is saved as `ouroboros-stable` (§8). An installation managed by an administrator offers only Restart. Git is read through `git_observation.py`.
