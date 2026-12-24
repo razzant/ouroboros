@@ -1399,7 +1399,7 @@ def test_a_helper_conversation_page_over_a_note_it_read_alone_is_accepted(tmp_pa
 def test_a_fallback_page_never_seals_a_row_of_running_work(tmp_path):
     """F19 through the fallback's real input: a running work's row stays out of the covers; a finished task's row is
     given through its task's stamp line and sealed as before; my human's message is the mind's to tell and stays open."""
-    from ouroboros import memory_fallback as mf
+    from ouroboros import memory_fallback as mf, memory_inventory
 
     _install(tmp_path)
     seed_result(tmp_path, "run1", {"status": "running"})
@@ -1411,10 +1411,13 @@ def test_a_fallback_page_never_seals_a_row_of_running_work(tmp_path):
     entries = [(chat_chain.row_address(row), row, chat_chain.stream_position_of(tmp_path, chat_chain.row_address(row)))
                for row in (owner, summary, live)]
     segment = SimpleNamespace(from_addr=entries[0][0], to_addr=entries[-1][0], rows=entries)
-    draft = mf.build_writer_input(tmp_path, ChronicleStore(tmp_path), mf.FallbackUnit("page", "1", "open:1",
-                                                                                      segment=segment),
-                                  budget_tokens=None)
-    assert draft.covers["rows"] == [entries[1][0]["row_sha256"]] and draft.told["open"]["1"]["count"] == 1
+    store, unit = ChronicleStore(tmp_path), mf.FallbackUnit("page", "1", "open:1", segment=segment)
+    draft = mf.build_writer_input(tmp_path, store, unit, budget_tokens=None)
+    his, told, running = (address["row_sha256"] for address, _row, _pos in entries)
+    assert draft.covers["rows"] == [told] and owner["text"] not in draft.prompt
+    assert mf._publish(tmp_path, store, unit, draft, {"text": "A report came.", "quotes": []}, {}, {}).ok
+    opened = {address["row_sha256"] for address, _row, _pos in memory_inventory.open_room_rows(tmp_path, "1")}
+    assert {his, running} <= opened and told not in opened
 
 
 def test_owner_rows_whole_in_a_childs_view_count_as_received(tmp_path):
