@@ -303,7 +303,7 @@ def _collect_review_findings(ctx: ToolContext, model_results: list, row_plan: Op
     packet seat, contract B for a seat asked ``coupling``) and sort the FAIL
     items into critical/advisory findings. Returns ``(critical_fails,
     advisory_warns, errored_models, triad_raw_results)``."""
-    from ouroboros.triad_review import emit_review_model_error_events, parse_seat_answers
+    from ouroboros.triad_review import emit_review_model_error_events, parse_seat_answers, uncounted_row
 
     plan = row_plan or {}
     row_parts = {str(slot): tuple(parts) for slot, parts in zip(plan.get("slot_ids") or [], plan.get("parts") or [])}
@@ -360,8 +360,7 @@ def _collect_review_findings(ctx: ToolContext, model_results: list, row_plan: Op
                         reason=f"Part '{part}' unanswered: {error}", model=record.model_id))
             # What the seat wrote and the gate could not count stays visible, its own weight named in the text.
             for item in answer.get("discarded") or []:
-                reason = (f"not counted; the seat's {item.get('severity') or 'unweighted'} {item.get('verdict') or 'row'} "
-                          f"said: {item.get('reason', '')}")
+                reason = uncounted_row(part, answer, item)
                 structured_advisory.append(_review_entry(
                     severity="advisory", item=str(item.get("item") or "?"), reason=reason, model=record.model_id))
                 advisory_warns.append(f"[{record.model_id}] {item.get('item') or '?'}: {reason}")

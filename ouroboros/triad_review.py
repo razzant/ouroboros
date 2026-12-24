@@ -398,6 +398,15 @@ def _list_answer(part: str, entries: Sequence[Any], *, model_label: str, slot_id
             "items": rows, **({"findings_incomplete": True, "error": lost, "discarded": [*unweighed, *unread]} if lost else {})}
 
 
+def uncounted_row(part: str, answer: Dict[str, Any], row: Dict[str, Any]) -> str:
+    """One row the gate could not count, as its author reads it: the gate writes this line into the record, and the
+    history reader recognizes it there (``review_history.review_decision_aliases``)."""
+    error = str(answer.get("error") or "invalid")
+    why = error if answer.get("status") == "responded" else f"{part} answer unanswered: {error}"
+    return (f"not counted ({why}); the seat's {row.get('severity') or 'unweighted'} {row.get('verdict') or 'row'} "
+            f"said: {row.get('reason', '')}")
+
+
 def _unanswered(part: str, error: str = "") -> Dict[str, Any]:
     answer = {"status": "unanswered", "verdict": "", "findings": [], "critical": 0,
               "coverage": "missing" if part == "coupling" else "n/a"}
