@@ -121,8 +121,9 @@ def test_actual_reader_waits_out_a_held_queue_in_the_child(isolated_runtime, rea
     root = isolated_runtime.resolve()
     confirm_first_use(root)
     import_all(root)
-    dialogue_store.append(root, "chat", {"direction": "in", "text": "kept", "chat_id": 1,
-                                         "ts": "2026-11-25T19:00:00Z"})
+    for text, second in (("kept", 0), ("later", 1)):
+        dialogue_store.append(root, "chat", {"direction": "in", "text": text, "chat_id": 1,
+                                             "ts": f"2026-11-25T19:00:0{second}Z"})
     monkeypatch.setattr(queue_snapshot, "saved_queue_decision", lambda: False)
     endpoint = make_chat_history_endpoint(root)
     lock, long_hold = queue._queue_lock, 0.8  # seconds
@@ -140,8 +141,11 @@ def test_actual_reader_waits_out_a_held_queue_in_the_child(isolated_runtime, rea
     async def exercise():
         newest = await get("server")
         assert b"kept" in newest
-        anchor = {"around": json.loads(newest)["messages"][0]["row_address"]}
-        around = await get("server", **anchor)
+        first = json.loads(await get("server", n_human="1"))
+        assert [row["text"] for row in first["messages"]] == ["later"]
+        elsewhere = [{"around": json.loads(newest)["messages"][0]["row_address"]}, {"cursor": first["next_cursor"]}]
+        expected = [await get("server", **params) for params in elsewhere]
+        assert all(b"kept" in body for body in expected)
         reader.start(root, Path(__file__).resolve().parents[1])
         assert await asyncio.to_thread(reader.ready.wait, 8), reader._failure
         lock.drain()
@@ -152,11 +156,12 @@ def test_actual_reader_waits_out_a_held_queue_in_the_child(isolated_runtime, rea
             assert sites.get(site, {}).get("count") == 1, sites
 
         caplog.clear()
-        with lock:  # held before either page's first sample, the custody a jump to a row copies too
-            waiting = [asyncio.create_task(get("child")), asyncio.create_task(get("child", **anchor))]
+        with lock:  # held before the first sample: the newest page waits, a jump to a row and an older page never do
+            waiting = asyncio.create_task(get("child"))
+            assert [await asyncio.wait_for(get("child", **params), 5) for params in elsewhere] == expected
             await asyncio.sleep(long_hold)
-            assert not any(task.done() for task in waiting)
-        assert await asyncio.gather(*waiting) == [newest, around]
+            assert not waiting.done()
+        assert await waiting == newest
 
         # Held only once the custody was copied: the owner census is a second sample of Q.
         loop, asked, held, census = asyncio.get_running_loop(), asyncio.Event(), threading.Event(), state.copy_activity_inputs
@@ -1037,8 +1042,8 @@ def test_anchored_read_copies_saved_custody_without_touching_unneeded_live_censu
     assert copied_queue_row(root, "unlisted", live["custody_root"], live["queue_custody"]) == ""
 
 
-def test_live_custody_waits_for_the_queue_and_copies_what_its_holder_left(isolated_runtime, monkeypatch):  # noqa: F811
-    from ouroboros.presence_recovery import copy_queue_custody_inputs
+def test_live_custody_waits_out_a_held_queue_or_is_unknown_never_an_empty_queue(isolated_runtime, monkeypatch):  # noqa: F811
+    from ouroboros.presence_recovery import copied_queue_row, copy_queue_custody_inputs
     from supervisor import queue, queue_snapshot
 
     root = isolated_runtime
@@ -1047,11 +1052,14 @@ def test_live_custody_waits_for_the_queue_and_copies_what_its_holder_left(isolat
     monkeypatch.setattr(queue_snapshot, "saved_queue_decision", lambda: False)
     with ThreadPoolExecutor(1) as pool:
         with queue._queue_lock:
-            copied = pool.submit(copy_queue_custody_inputs, root)
+            unknown = pool.submit(copy_queue_custody_inputs, root, wait=False).result(timeout=5)
+            assert copied_queue_row(root, "any-turn", str(root.resolve()), unknown) is None
+            copied = pool.submit(copy_queue_custody_inputs, root, wait=True)
             with pytest.raises(FutureTimeout):
                 copied.result(timeout=0.2)
             queue.PENDING.append({"id": "admitted-meanwhile"})
         assert copied.result(timeout=5)["live"] == {"admitted-meanwhile": "pending"}
+        assert pool.submit(copy_queue_custody_inputs, root, wait=False).result(timeout=5) == copied.result()
 
 
 def test_handoff_disallows_new_inline_reads_and_refusal_cannot_undo_shutdown(tmp_path, reader, monkeypatch):
