@@ -433,11 +433,12 @@ def look_up_ended_review_starts(drive_root: Any, live: Callable[[str], Any], adm
     (``_review_over``; ``live``: the supervisor's probe), and its start would stay open for good, holding every copy a run
     could still be bound into (``review_checking_prune``, whose pass asks here first). Each start is read as Reset reads
     it (``_observe_pending_invocation``): at the engine it was recorded for, attached to and never started, under its own
-    key, never sent again. An accepted run is bound and settled by the sweep like any other; only the engine's own refusal
-    of a saved claim closes a start. An answer that leaves it unknown is kept on its row (``START_LOOKED_UP``) with the
-    store and engine release that gave it, and that start is asked for again only once another store or release serves: a
-    request body can be tens of megabytes. The lightest go first, so one the engine cannot answer in time keeps no other
-    waiting. ``admitted()`` is asked before each start. Returns the starts this pass bound or closed."""
+    key, never sent again. An accepted run is bound and settled by the sweep like any other; a start is closed only by its
+    own claim, which the engine refused or which was never issued (``settle_saved``). An answer that leaves it unknown is
+    kept on its row (``START_LOOKED_UP``) with the store and engine release that gave it, and that start is asked for
+    again only once another store or release serves: a request body can be tens of megabytes. The lightest go first, so
+    one the engine cannot answer in time keeps no other waiting. ``admitted()`` is asked before each start. Returns the
+    starts this pass bound or closed."""
     from ouroboros.delegate_pending import START_LOOKED_UP
     from ouroboros.execution_domain import engine_factory, engine_groups
     from ouroboros.gateways.claudexor import ClaudexorUnavailable

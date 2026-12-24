@@ -12,7 +12,8 @@ workers also take to prepare, refresh, hand on and capture it, so a pass never r
 in the middle of these; the custody row of a review's start is written after them, outside
 that lock. Threads live with their task. A held one-shot copy stays for a live author or the
 Skills continuation door, within recorded run limits. Failed captures retry; what no proof and
-no save covers stays regardless of age, with its typed reason. Only unmarked materialization
+no save covers stays regardless of age, with its typed reason, one of its own where the engine
+was asked and cannot say what became of the run (``run_fate_unknown``). Only unmarked materialization
 leftovers expire; a refresh's staging goes once its seat's lock is free, and an older body's
 staging inside a seat at once (a pristine copy). Evidence, markers and the frozen views needed
 by uncaptured copies stay.

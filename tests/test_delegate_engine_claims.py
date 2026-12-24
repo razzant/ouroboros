@@ -2191,23 +2191,25 @@ def test_reset_only_retires_an_empty_review_reservation_after_its_sender_died(tm
     assert not engine.claim_requests and len(transport._rows(tmp_path, custody.START_UNSENT)) == 1
 
 
-@pytest.mark.parametrize("sender, accepted, state", [
-    ("dead", False, "failed_definite"), ("dead", True, "started"), ("alive", False, "pending")],
-    ids=["refused", "accepted", "still-sending"])
-def test_an_ended_reviews_lost_claim_ends_by_its_engines_own_decision(tmp_path, monkeypatch, sender, accepted, state):
-    """A start saved with its claim is never left unknown once its sender is proven gone: the engine seals its refusal,
-    which closes the start, or names the run it accepted. A sender that may still create is only watched."""
+@pytest.mark.parametrize("sender, claim, state", [
+    ("dead", "open", "failed_definite"), ("dead", "consumed", "started"), ("dead", "", "failed_definite"),
+    ("alive", "open", "pending")], ids=["refused", "accepted", "never-issued", "still-sending"])
+def test_an_ended_reviews_lost_claim_ends_by_its_own_decision(tmp_path, monkeypatch, sender, claim, state):
+    """A start that creates only through a claim is never left unknown once its sender is proven gone: the engine seals
+    its refusal, which closes the start, or names the run it accepted; a claim never issued closes it with no engine
+    asked. A sender that may still create is only watched."""
     from ouroboros import delegate_custody_reconcile, review_operation
     from ouroboros.task_results import write_task_result
 
     engine = ClaimEngine(tmp_path)
     body = _pending(tmp_path, engine, scope="plan_review")["request"]
     write_task_result(tmp_path, "t-owner", "completed", result="done")
-    with engine.gateway() as gateway:
-        issued = wire.issue(gateway, wire.TURN, "th-1", body, "pending")
-    assert custody.emit(tmp_path, custody.ENGINE_CLAIM, {"invocation_id": "pending", "task_id": "t-owner",
-        inv.CLAIM: {name: value for name, value in issued.items() if name != "state"}})
-    if accepted:
+    if claim:
+        with engine.gateway() as gateway:
+            issued = wire.issue(gateway, wire.TURN, "th-1", body, "pending")
+        assert custody.emit(tmp_path, custody.ENGINE_CLAIM, {"invocation_id": "pending", "task_id": "t-owner",
+            inv.CLAIM: {name: value for name, value in issued.items() if name != "state"}})
+    if claim == "consumed":
         engine.pending["pending"]["job"] = engine.accept("pending", body, state="succeeded")
     monkeypatch.setattr(delegate_custody_reconcile, "attach_only_gateway", engine.gateway)
     server = dict(review_operation.controller_identity(), pid=99999)  # not the process that recorded this start
@@ -2218,7 +2220,7 @@ def test_an_ended_reviews_lost_claim_ends_by_its_engines_own_decision(tmp_path, 
     assert [row["action"] for row in outcomes] == {
         "failed_definite": ["invocation_closed"], "started": ["accepted_start_bound"], "pending": []}[state]
     assert c_record(tmp_path, "pending")["state"] == state and not engine.creates and not engine.lookups
-    assert engine.settle_requests == [("pending", True if sender == "alive" else None)]
+    assert engine.settle_requests == ([("pending", True if sender == "alive" else None)] if claim else [])
     assert all("start_lookup" not in row for row in custody.pending_invocations(tmp_path))
 
 
