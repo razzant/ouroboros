@@ -490,7 +490,8 @@ def _recover_failed_round(limit_ctx: Any, tools: ToolRegistry, msg: Any, episode
         if withheld and episode is not None:
             reconcile(episode)  # the veto closes it; give the round's own unknown attempt first claim on custody
         return msg, model, use_local, context_fit_plan, active_context_mode, None  # a denial never opens a new wait
-    return msg, model, use_local, context_fit_plan, active_context_mode, reconcile(episode, after_walk=True)
+    return msg, model, use_local, context_fit_plan, active_context_mode, (  # a renewed view goes out at once: nothing is left to wait for
+        None if getattr(limit_ctx, "renewed", False) else reconcile(episode, after_walk=True))
 
 
 from ouroboros.loop_routes import (_FirstContactHint, adopt_ordinary_first_contact, asked_max,  # noqa: E402

@@ -10,6 +10,7 @@ import json
 from dataclasses import replace
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from tests import test_max_return as loop_world
@@ -454,14 +455,18 @@ def long_work(work, monkeypatch):
 
 def _refuse(status, code, message):
     """An HTTP refusal as a Chat provider sends it, no Retry-After beside it."""
-    import httpx
-
     raise httpx.HTTPStatusError(message, request=httpx.Request("POST", "https://fixture.invalid"),
                                 response=httpx.Response(status, json={"error": {"code": code, "message": message}}))
 
 
 def _too_long():
     _refuse(400, "context_length_exceeded", "Your input exceeds the context window of this model.")
+
+
+def _no_money():
+    error = RuntimeError("Payment required: this key has no credit left.")
+    error.status_code, error.task_resource_wait_reason = 402, "api_key_billing"
+    raise error
 
 
 def _cut_off(error, state):
@@ -803,8 +808,6 @@ def test_the_last_steps_request_waits_and_repeats_like_any_request_of_the_round(
     """The round's last step asks the model the work runs on in Nano, for two long messages of my human that fit there alone,
     and that request meets a fault that says nothing of its size. It is this round's own request: repeated in its call, or
     waited for, as any other, and never the reason to cut their words for a Low view or to end the work."""
-    import httpx
-
     faults = {"the-network-is-away": lambda: _cut_off(httpx.ConnectError("All connection attempts failed"), "released"),
               "the-answer-is-lost": lambda: _cut_off(httpx.ReadError("the socket died after dispatch"), "unresolved"),
               "the-server-is-busy": lambda: _refuse(503, "overloaded", "The server is overloaded, try again."),
@@ -824,6 +827,35 @@ def test_the_last_steps_request_waits_and_repeats_like_any_request_of_the_round(
     look = [{**loop_world.call("list_files", {"path": "."}, f"list-{n}"), "content": f"Step {n}: I look further."} for n in range(2)]
     sent = work.live(turn, *look, loop_world.DONE)
     assert met and {row.mode for row in sent[2:]} == {"nano"} and all(first in row.text and second in row.text for row in sent[2:])
+
+
+def test_a_renewed_work_waits_for_no_spare_the_network_could_not_reach(long_work, monkeypatch, no_sleep):
+    """My own prose fills the window of the model the work runs on, and its fallback is out of reach. The renewal moves my prose
+    aside, so nothing is left to wait for: the model the work runs on was never away, and is asked at once, whatever end the
+    walk left last (here that of a fallback that refused the size and could not be reached with less)."""
+    from ouroboros import loop, loop_transport
+
+    monkeypatch.setitem(loop_world.WINDOWS, "small", 1_000_000)
+    waited, walk, renewed = [], loop._run_cross_model_fallback_chain, []
+
+    def walked(**kwargs):
+        ended = walk(**kwargs)
+        renewed.append(kwargs["sized"] and ended[0] is None)
+        kwargs["accumulated_usage"]["_last_llm_error_kind"] = "transport_unavailable"
+        return ended
+
+    monkeypatch.setattr(loop, "_run_cross_model_fallback_chain", walked)
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda seconds, *_a, **_kw: waited.append(seconds) or False)
+    work = long_work.begin(300_000, fallbacks=("small",))
+
+    def turn(size, kwargs):
+        assert size <= loop_world.WINDOWS[kwargs["model"]] - 8_192
+        if kwargs["model"] == "small":
+            _cut_off(httpx.ConnectError("All connection attempts failed"), "released")
+
+    prose = [{**loop_world.call("list_files", {"path": "."}, f"list-{n}"), "content": "I weigh one more case of my own. " * 8_000} for n in range(4)]
+    sent = work.live(turn, *prose, loop_world.DONE)
+    assert renewed and all(renewed) and waited == [] and (sent[-1].model, sent[-1].mode) == ("primary", "low")
 
 
 @pytest.mark.parametrize("ends", ["a-short-failure", "a-word-about-the-reply-alone"])
@@ -941,9 +973,7 @@ def test_a_card_after_the_walk_asks_the_last_step_once_more(long_work, cards, mo
         if kwargs["model"] == "narrow" or kwargs["model"] == "primary" and len(work.sent) > 1:
             _refuse(401, "invalid_api_key", "This account may not use the model.")
         if kwargs["model"] == "small" and not cards:
-            error = RuntimeError("Payment required: this key has no credit left.")
-            error.status_code, error.task_resource_wait_reason = 402, "api_key_billing"
-            raise error
+            _no_money()
 
     sent = work.live(turn, loop_world.call("list_files", {"path": "."}, "list"), loop_world.DONE)
     assert cards == ["small"] and [(row.model, row.mode) for row in sent[2:]] == [("small", "nano"), ("narrow", "nano"), ("small", "nano")]
