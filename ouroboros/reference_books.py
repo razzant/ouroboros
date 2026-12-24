@@ -491,7 +491,6 @@ _TEXT_NAMES = {
     BODY_MAP_TEXT: "Body Map",
     "first_request_low": "Assembled first request (Low)",
     "first_request_max": "Assembled first request (Max)",
-    "first_request_low_max": "Assembled first request (Low/Max)",
     "first_request_nano": "Assembled first request (Nano)",
 }
 # Everything a balance reads in a Git revision: one listing and one blob batch cover it.

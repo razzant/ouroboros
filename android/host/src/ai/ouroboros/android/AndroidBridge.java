@@ -357,7 +357,7 @@ final class AndroidBridge implements Closeable {
                 .put("typed_values", "null,string,boolean,int,long,float,double,uri,bytes,string[],int[],long[],bundle")
                 .put("provider_authority", "host_app_uid; root caller does not bypass Android provider permissions")
                 .put("root_commands", "android-exec").put("source_total_known", false)
-                .put("request_max_bytes", MAX_REQUEST_BYTES);
+                .put("request_max_bytes", MAX_REQUEST_BYTES).put("content_read_max_bytes", StreamPage.MAX_BYTES);
     }
 
     /** Return provider and permission state without exposing coordinates. */
@@ -564,23 +564,12 @@ final class AndroidBridge implements Closeable {
             case "content.delete": return result.put("affected_rows", resolver.delete(uri,
                     string(p, "selection"), strings(array(p, "selection_args"))));
             case "content.read": {
-                int offset = nonnegative(p, "offset", 0), length = positive(p, "length", 65536);
                 try (InputStream input = resolver.openInputStream(uri)) {
                     if (input == null) throw new IOException("Provider returned no input stream");
-                    long skipped = 0;
-                    while (skipped < offset) {
-                        long count = input.skip(offset - skipped);
-                        if (count == 0) { if (input.read() == -1) break; count = 1; }
-                        skipped += count;
-                    }
-                    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-                    byte[] buffer = new byte[Math.min(length, 65536)]; int count;
-                    while (bytes.size() < length && (count = input.read(buffer, 0, Math.min(buffer.length, length - bytes.size()))) != -1)
-                        bytes.write(buffer, 0, count);
-                    boolean more = input.read() != -1;
-                    return result.put("data_base64", Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP))
-                            .put("offset", skipped).put("count", bytes.size()).put("truncated", more)
-                            .put("next_offset", more ? skipped + bytes.size() : JSONObject.NULL);
+                    StreamPage page = StreamPage.read(input, p.optString("offset", "0"), p.optString("length", "65536"));
+                    return result.put("data_base64", Base64.encodeToString(page.bytes, Base64.NO_WRAP))
+                            .put("offset", page.offset).put("count", page.bytes.length).put("truncated", page.more)
+                            .put("next_offset", page.more ? page.next() : JSONObject.NULL);
                 }
             }
             case "content.write": {

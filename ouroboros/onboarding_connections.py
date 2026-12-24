@@ -50,6 +50,7 @@ import urllib.request
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from ouroboros.loopback_http import open_url
 from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -797,10 +798,9 @@ def _loopback_post(path: str, body: Dict[str, str], chosen: Dict[str, str]) -> A
     guard reads the owner's local session. Nothing reaches this but ``settle``, from a consent the owner gave at a
     Finish the Mini App could not send; no route lets a caller choose what it posts. It is sent only while the live
     publication of the card's skill was loaded from the ``chosen`` installation (its token, bound to the generation at
-    load) and that installation's folder at its release, and names
-    that publication's generation, which the dispatcher matches against the route it calls
-    (``EXPECTED_GENERATION_HEADER``): another publication answers 409, as a route not serving yet. Call it off the
-    event loop."""
+    load) and that installation's folder at its release, and names that publication's generation, which the dispatcher
+    matches against the route it calls (``EXPECTED_GENERATION_HEADER``): another publication answers 409, as a route
+    not serving yet. Call it off the event loop."""
     from ouroboros.extension_registry_state import EXPECTED_GENERATION_HEADER, live_publication
 
     live = live_publication(chosen.get("skill", ""))
@@ -812,7 +812,7 @@ def _loopback_post(path: str, body: Dict[str, str], chosen: Dict[str, str]) -> A
                                      method="POST", headers={"Content-Type": "application/json",
                                                              EXPECTED_GENERATION_HEADER: live["generation"]})
     try:
-        with urllib.request.urlopen(request, timeout=30) as answer:
+        with open_url(request, timeout=30) as answer:
             status, raw = int(answer.status), answer.read(65536)
     except urllib.error.HTTPError as answer:
         return int(answer.code), {}
