@@ -110,8 +110,6 @@ def _catalog_omissions(
             item = {**item, "tools": allowed}
             if len(allowed) != len(selected_names):
                 item["resource"] = f"{len(selected_names) - len(allowed)} withheld tools (names not callable)"
-            if not allowed and not item.get("resource"):
-                continue
         if namespace:
             if namespace.startswith("mcp_"):
                 if item.get("surface") != "mcp" and item.get("reason") not in {"disabled_by_contract", "missing_credential"}:

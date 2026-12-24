@@ -1483,15 +1483,13 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         if (network_error := _network_settings_error(request, current, old_settings, document=document, proposed=landing)) is not None:
             return network_error
         approved = search_sources.approval_for_save(old_settings, current, search_answer, lambda: settings_in_place_of(landing))
-        written.update(approved)
-        if code_local:
-            written.update(local_code_fields())
+        code_fields = local_code_fields() if code_local else {}
         receipt_choices = tuple(key for key in SUPERVISOR_AXES if key in body) if current_runtime_mode == "cyber_pro" else ()
         if catalog_saved:
             dropped.add(REVIEW_LANES_KEY)
         if fallback_edited and LOCAL_FALLBACK_ONLY_KEY not in fallback:
             dropped.add(LOCAL_FALLBACK_ONLY_KEY)
-        changes = _owner_write_settings(DecidedSettings(written, dropped), boundary=boundary,
+        changes = _owner_write_settings(DecidedSettings({**written, **approved, **code_fields}, dropped), boundary=boundary,
                                         expected_digest=digest, if_unchanged=body.get("if_unchanged"), unset=unset,
                                         **({"role_options": role_options} if role_options else {}),
                                         **({"receipt_choices": receipt_choices} if receipt_choices else {}),

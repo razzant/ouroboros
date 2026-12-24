@@ -1267,7 +1267,6 @@ class ToolRegistry:
         )
         if _gate is not None:
             return _gate
-        workspace_block_reason = ""
         try:
             workspace_block_reason = workspace_mode_block_reason(self._ctx)
         except Exception as exc:

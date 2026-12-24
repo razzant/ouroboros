@@ -982,11 +982,11 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("web_search", {
             "name": "web_search",
             "description": (
-                'Search with the configured Source and Model (a blank Model is the recommended one). Returns a summary '
-                'lead with sources; open them with browse_page to verify load-bearing facts. Auto uses eligible built-in '
-                'routes; an explicit Source is strict. A selected skill receives the query alone and cannot take a model. '
-                'A model you pass is mandatory (under Auto a bare id may use another provider of that model). '
-                'Use one focused query. Tools from skills, MCP and browsers remain separate choices.'
+                'Search with the configured Source and Model (a blank Model uses the recommended one). Verify key facts '
+                'in the summary by opening its sources with browse_page. Auto uses eligible built-in routes; an '
+                'explicit Source is strict. A skill Source receives only the query and takes no model. A supplied model '
+                'is mandatory; under Auto a bare id may use another provider of that model. Tools from skills, '
+                'MCP and browsers are separate choices.'
             ),
             "parameters": {"type": "object", "properties": {
                 "query": {"type": "string", "description": "A single focused search query (split compound asks into separate calls)."},
