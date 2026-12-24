@@ -176,6 +176,14 @@ def test_an_event_nothing_proves_lends_no_work_my_humans_name(desk):  # noqa: F8
     assert "opener" not in card_sender(desk.root, child.task_id, note_sender(child))
 
 
+@pytest.mark.parametrize("actor,who", [(MINE, MINE_SAID), (KATE, KATE_SAID)], ids=["my-human", "a-visitor"])
+def test_a_places_timer_somebody_else_edited_is_signed_by_who_set_it(desk, actor, who):  # noqa: F811
+    door.place(desk.root)
+    turn = door.place_turn(desk, actor)
+    for editor in (door.owner_turn(desk), door.own_wake(desk)):
+        assert _said(door.fired(desk, turn, editor=editor)) == f"begun by a schedule set in a turn opened by {who}"
+
+
 def test_an_account_confirmed_after_the_turn_began_is_my_humans_now(desk):  # noqa: F811
     from ouroboros import places
 
@@ -212,8 +220,9 @@ def test_what_comes_through_my_humans_door_is_theirs_only_where_they_wrote_it(de
     assert _said(door.started(desk, wake), room=main) == "begun on my own time"
     assert _said(door.fired(desk, wake), room=main) == "begun by a schedule set on my own time"
     assert _said(door.fired(desk, doors["main"][0]), room=main) == "begun by a schedule set in a turn opened by my human's message"
-    edited = door.fired(desk, doors["calendar"][0], editor=doors["main"][0])
-    assert _said(edited, room=main) == 'begun by a schedule set in a turn opened by a message a skill brought through my human\'s door: "calendar"'
+    for editor in (doors["main"][0], wake):
+        edited = door.fired(desk, doors["calendar"][0], editor=editor)
+        assert _said(edited, room=main) == 'begun by a schedule set in a turn opened by a message a skill brought through my human\'s door: "calendar"'
 
 
 def test_my_humans_private_answer_in_a_place_begins_their_work_as_new_and_old_records_say(desk):  # noqa: F811
@@ -303,10 +312,12 @@ def test_a_places_bare_note_opens_no_way_back_into_that_chat(desk):  # noqa: F81
         assert "asks for the price" in _heard(desk, receiver) and receiver._open_relays == {}
         named = _send_user_message(receiver, "The price is ready.", reply_to_relay="r")
         assert "RELAY_RETURN_UNRESOLVED" in named and "tell_task" in named, named
+    write_relay(desk.root, receiver.task_id, relay_id="hidden", note="The report is ready.", quotes=[], chat_id=0, teller_task_id="t")
+    assert "The report is ready." in _heard(desk, receiver) and list(receiver._open_relays) == ["hidden"], "it is answered by its id"
     assert _send_user_message(receiver, "The price is ready.", reply_to_relay="").startswith("OK")
     assert [(event["chat_id"], event["system_type"]) for event in sent if event["type"] == "send_message"] == [(1, "proactive_message")]
     _send(desk, door.started(desk, door.owner_turn(desk), "Another"), "tell_task", receiver.task_id, "The stand is free.")
-    assert "The stand is free." in _heard(desk, receiver) and len(receiver._open_relays) == 1
+    assert "The stand is free." in _heard(desk, receiver) and len(receiver._open_relays) == 2
 
 
 def test_a_notes_card_is_no_answer_to_a_program_waiting_in_that_chat(desk):  # noqa: F811

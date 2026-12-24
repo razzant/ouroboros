@@ -56,7 +56,7 @@ def _author(actor: Mapping[str, Any]) -> tuple[str, Any, Any]:
     """``(kind, name, id)`` of a place event's author as its admission recorded them. Never my human: their flag alone,
     without an event the host can prove, names nobody."""
     name, uid = actor.get("display_name"), actor.get("platform_actor_id")
-    if actor.get("owner_confirmed") is True or not (name or uid or actor.get("kind") or actor.get("origin")):
+    if actor.get("owner_confirmed") is True or not (name or uid or actor.get("kind") or actor.get("origin") or actor.get("is_bot")):
         return "unknown", "", ""
     return ("ouroboros" if actor.get("kind") == "ouroboros" else "program" if actor.get("origin") == "machine"
             else "bot" if actor.get("is_bot") is True else "account"), name, uid
@@ -68,13 +68,15 @@ def _in_place(root: Any, metadata: Mapping[str, Any]) -> tuple[str, Any, Any] | 
     from ouroboros.places import owner_event_now
     from ouroboros.presence_message_facts import unverified_place_capture
 
-    focus, event = _mapping(metadata.get("focus")), _mapping(_mapping(metadata.get("presence")).get("event"))
-    actor = _mapping(focus.get("actor") or event.get("actor"))
-    if not event:
+    focus, presence = _mapping(metadata.get("focus")), _mapping(metadata.get("presence"))
+    if not (event := _mapping(presence.get("event"))):
         return None
+    actor, wrote = _mapping(focus.get("actor")), _mapping(event.get("actor"))
+    if wrote and actor.get("platform_actor_id") != wrote.get("platform_actor_id"):
+        actor = wrote  # the focus of a timer is its last editor's, the event is the setter's
     if unverified_place_capture(metadata):
         return _author(actor)
-    if owner_event_now(root, str(focus.get("place_id") or ""), event):
+    if owner_event_now(root, str(presence.get("place_id") or focus.get("place_id") or ""), event):
         return "my_account", "", ""
     return _author({**actor, "owner_confirmed": False})
 
@@ -105,28 +107,29 @@ def _opened(root: Any, ctx: Any, record: Mapping[str, Any]) -> dict[str, Any]:
     """Who opened the turn this work comes from: by its own record, else by that of the work it came from (a helper's
     root, the work a Continue continues, the turn that started or scheduled it)."""
     from ouroboros.dialogue_provenance import presence_caller_binding
+    from ouroboros.presence_runner import presence_chat_id
     from ouroboros.schedule_contract import scheduled_run
 
-    facts, seen, placed = {}, set(), presence_caller_binding(ctx) is not None
+    facts, found, placed = {}, None, presence_caller_binding(ctx) is not None
     inherited = _mapping(_mapping(_mapping(record.get("metadata")).get("focus")).get("actor"))
-    while record and len(seen) < _ORIGIN_HOPS:
+    for _hop in range(_ORIGIN_HOPS):
         metadata = _mapping(record.get("metadata"))
-        focus, author = _mapping(metadata.get("focus")), _mapping(metadata.get("objective_author"))
+        focus, author, setter = _mapping(metadata.get("focus")), _mapping(metadata.get("objective_author")), metadata.get("origin_task_id")
+        key = _mapping(_mapping(metadata.get("presence")).get("event")).get("conversation_key")
         placed = placed or bool(focus.get("place_id"))
-        facts.setdefault("home_chat_id", focus.get("room_chat_id"))
+        if home := focus.get("room_chat_id") or key and presence_chat_id(key):
+            facts.setdefault("home_chat_id", home)
         if scheduled_run(metadata):
             facts["scheduled"] = "1"
-        if found := _in_place(root, metadata) if placed else _own_room(record, metadata):
-            break
-        seen.add(str(record.get("task_id") or ""))
+        # A fired timer carries its last editor's stamps; the work that set it (``origin_task_id``) is its origin.
+        if placed or not (metadata.get("schedule_id") and setter):
+            found = _in_place(root, metadata) if placed else _own_room(record, metadata)
         helper = "subagent" in (record.get("delegation_role"), metadata.get("delegation_role"))
-        # A timer's text may have a later editor (``objective_author``); the work that set it stays its origin.
-        earlier = str((record.get("root_task_id") or metadata.get("root_task_id") if helper else
-                       author.get("predecessor_task_id") or metadata.get("origin_task_id") or author.get("task_id")) or "")
-        record = {} if not earlier or earlier in seen else _record(root, earlier)
-    else:
-        found = _author(inherited) if placed else ("", "", "")
-    return {**facts, **dict(zip(("opened", "opened_name", "opened_id"), found))}
+        earlier = (record.get("root_task_id") or metadata.get("root_task_id") if helper
+                   else author.get("predecessor_task_id") or setter or author.get("task_id"))
+        if found or not earlier or not (record := _record(root, earlier)):
+            break
+    return {**facts, **dict(zip(("opened", "opened_name", "opened_id"), found or (_author(inherited) if placed else ("", "", ""))))}
 
 
 def _room_name(rooms: Any, row: Mapping[str, Any]) -> str:
@@ -162,8 +165,9 @@ def note_sender(ctx: Any) -> dict[str, str]:
         facts.update(_opened(root, ctx, {**live, **door, **record, "metadata": metadata}))
         home = facts.pop("home_chat_id", None)
         rooms, room = RoomLabelResolver(root), _teller_room(ctx)
-        event = _mapping(_mapping(metadata.get("presence")).get("event"))
-        own = {"transport": {**event, "place_id": _mapping(metadata.get("focus")).get("place_id")}} if event else {}
+        place, focus = _mapping(metadata.get("presence")), _mapping(metadata.get("focus"))
+        event = _mapping(place.get("event"))
+        own = {"transport": {**event, "place_id": place.get("place_id") or focus.get("place_id")}} if event else {}
         for key, chat in (("room", room), ("home", None if home == room else home)):
             if chat is not None:
                 facts.update({key: _room_name(rooms, {"chat_id": chat, **(own if chat == (home or room) else {})}),
