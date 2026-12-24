@@ -1312,10 +1312,11 @@ def get_tools() -> List[ToolEntry]:
                 "description": (
                     "Puts a note of mine in place of finished steps to make room: compact_context(working_note=..., "
                     "keep_last_n=N) keeps my newest N tool turns and folds what can fold before them. Without "
-                    "keep_last_n, fold_last_n or keep_unit_ids no step folds and the note just stays. The assignment, "
-                    "my human's words with what they cite and messages I sent them stay whole; so do my earlier notes "
-                    "until replace_note_ids names them. Raw evidence remains retrievable: it is saved first. My next "
-                    "request is read without cache from the earliest change on and loses my signed reasoning after it."
+                    "keep_last_n, fold_last_n or keep_unit_ids no step folds and the note just stays. No helper "
+                    "summarizes for me. The assignment, my human's words with what they cite and messages I sent them "
+                    "stay whole; so do my earlier notes until replace_note_ids names them. Raw evidence remains "
+                    "retrievable: it is saved first. My next request is read without cache from the earliest change "
+                    "on and loses my signed reasoning after it."
                 ),
                 "parameters": {
                     "type": "object",
@@ -1343,15 +1344,15 @@ def get_tools() -> List[ToolEntry]:
                             "checkpoint_ref": {"type": "object"}, "unit_id": {"type": "string"}, "raw_sha256": {"type": "string"}},
                             "required": ["checkpoint_ref", "unit_id", "raw_sha256"]}, "description": (
                             "Folded parts to show again as text; nothing runs again. checkpoint_ref: "
-                            "restore_checkpoint from an earlier inspect, or read in the file receipt_source names. "
+                            "restore_checkpoint from an earlier inspect, or in the file receipt_source names. "
                             "Alone it needs no note.")},
                         "inspect": {"type": "boolean", "description": (
                             "Only list my view: its parts with unit_id, size and whether they can fold, my notes, my "
                             "memory by room and its forms.")},
                         "offset": {"type": "integer", "minimum": 0, "description": (
-                            "With inspect: first row; next_offset continues.")},
+                            "With inspect: the first row to list.")},
                         "expected_view_revision": {"type": "string", "description": (
-                            "The view_revision this choice is about; omitted: the view this call was made from.")},
+                            "The view_revision this choice is about; omitted: this call's own view.")},
                         "view_address": {"type": "array", "items": {"type": "string"}, "description": (
                             "Forms of my resident memory that inspect lists: a part in its short form, a note whole "
                             "again, or mode:max, my human's Max after the window chose Low.")},
@@ -1362,8 +1363,7 @@ def get_tools() -> List[ToolEntry]:
                             "bound_decisions": {"type": "array", "items": {"anyOf": [{"type": "object"}, {"type": "string"}]}},
                             "remark": {"type": "string"}, "reason": {"type": "string"}},
                             "required": ["remark", "reason"], "additionalProperties": False}, "description": (
-                            "With working_note: short accounts of review decisions inspect lists, by the rule it "
-                            "gives.")},
+                            "With working_note: short accounts of review decisions inspect lists, by its rule.")},
                         "review_transfers": {"type": "array", "items": {"type": "object", "properties": {
                             "source": {"type": "object"}, "operative_spec_sha256": {"type": "string"},
                             "decision_ids": {"type": "array", "items": {"type": "string"}}},
