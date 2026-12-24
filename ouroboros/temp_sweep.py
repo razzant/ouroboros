@@ -22,7 +22,7 @@ from typing import Iterator
 # deleted, maybe right now). Never ``observability/``, and never the Project shelves an owner
 # Reset set aside (``projects/.before-reset-*``): they are the owner's record now, no writer
 # of ours works there and nothing automatic removes from them.
-ATOMIC_TEMP_DIRS = ("state", "logs", "memory", "projects", "task_results")
+ATOMIC_TEMP_DIRS = ("state", "logs", "memory", "projects", "task_results", "opened_files")
 _ATOMIC_TEMP_PRUNED = (("state", "headless_tasks"), ("state", "review_checkouts"), ("state", "cx"),
                        ("state", "custody_trash"))
 

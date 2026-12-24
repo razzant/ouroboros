@@ -228,6 +228,39 @@ test('Show more draws the next rows and moves the focus to the first of them', a
     storage.destroy();
 });
 
+test('the files a person opened from chat say when they go; the desktop app that keeps them shows their folder, counted or not', async (t) => {
+    const shown = [];
+    const api = { show_file: async (...args) => { shown.push(args); return { ok: true }; } };
+    const counted = [{ id: 'opened_files', group: 'work', roots: ['/data/opened_files'], present: true, same_volume: true, bytes: 3e6,
+        logical_bytes: 3e6, files: 1, unreadable: 0, parts: [{ name: 'report-0123456789ab', bytes: 3e6, files: 1 }], rest: { count: 0, bytes: 0 } }];
+    const row = async (places, bridge) => {
+        const saved = { ...savedCount('2026-11-01T16:12:00Z', []), retention_days: 1 };
+        saved.count.places = places;
+        const { mount, window, storage } = mounted(t, saved);
+        window.pywebview = bridge && { api: bridge };
+        void storage.refresh();
+        await tick();
+        const drawn = mount.querySelector('[data-storage-place="opened_files"]');
+        const button = drawn?.querySelector('[data-opened-files]');
+        if (button) await mount.querySelector('[data-storage-places]').fire('click', { target: button });
+        storage.destroy();
+        return [drawn?.textContent, Boolean(button)];
+    };
+    for (const bridge of [null, api]) {
+        const [text, button] = await row(counted, bridge);
+        assert.match(text, /Opened files/);
+        assert.match(text, /A copy you changed stays until you delete it\. An unchanged one is removed 1 day after you last opened it\./);
+        assert.match(text, /Largest partsreport3\.0 MB/, 'the document\'s name, without the digest its folder ends in');
+        assert.equal(button, Boolean(bridge), 'a browser has no folder to show');
+    }
+    // Opened since the last count: the app that keeps the copies says so and leads there; elsewhere nothing is known of them.
+    const [text, button] = await row([], api);
+    assert.match(text, /unknown[\s\S]*An unchanged one is removed 1 day after you last opened it\. · Not measured yet\./);
+    assert.equal(button, true);
+    assert.deepEqual(await row([], null), [undefined, false]);
+    assert.deepEqual(shown, [[''], ['']], 'the folder of them all');
+});
+
 test('a row is keyed by its folder, spelled so a quoted selector keeps it whole', () => {
     const markup = html(counted([folder('C:\\Users\\a"b%', 'Example: odd', GB, { parts: [{ name: 'x', bytes: GB }] })]));
     for (const key of ['deleted-row:', 'deleted-parts:', 'deleted-parts-open:']) assert.match(markup, new RegExp(`data-key="${key}C:%5cUsers%5ca%22b%25"`));

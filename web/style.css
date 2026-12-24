@@ -8218,6 +8218,7 @@ details.storage-folder-fold > summary { display:grid; grid-template-columns:var(
 .storage-folder-fold > summary > .storage-place-delta { grid-column:5; }
 .storage-folder-open { display:grid; gap:2px; padding-block-end:var(--space-2); padding-inline:calc(var(--space-3) + 8px + 3 * var(--space-2)) var(--space-2); }
 .storage-folder-open > * { grid-column:1 / -1; }
+.storage-folder-open > .btn { justify-self:start; margin-top:var(--space-1); }
 .storage-disk { margin-top:var(--space-3); }
 .storage-cleanup .storage-tray { margin-top:var(--space-3); padding-top:0; border:0; }
 .storage-cleanup-figures { display:grid; grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) auto; align-items:center; gap:var(--space-2) var(--space-5); }

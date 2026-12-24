@@ -991,7 +991,7 @@ test('a delivered photo tile previews in the chat; Open stays explicit; the tile
     const outside = [];
     globalThis.window = {
         open: (...args) => outside.push(['window.open', ...args]),
-        pywebview: { api: { open_file_with_default_app: async (url, name) => { outside.push(['bridge', url, name]); return { ok: true }; } } },
+        pywebview: { api: { show_file() {}, open_file_with_default_app: async (url, name) => { outside.push(['bridge', url, name]); return { ok: true }; } } },
     };
     try {
         const photo = (second, extra = {}) => ({ type: 'photo', role: 'assistant', task_id: 'task-p', mime: 'image/png',

@@ -794,8 +794,8 @@ export function createDocumentReader({ actions = {}, formatSize = (bytes) => `${
         // The page behind a modal is inert, so what an action answers is this dialog's own notice and leaves with it. An
         // answer that outlives this opening (a native close included, its event still queued) is the page's, never a
         // later reader's.
-        const notice = (message, tone) => showToast(message, tone,
-            session === current && dialog.open ? { host: dialog } : {});
+        const notice = (message, tone, options = {}) => showToast(message, tone,
+            { ...options, ...(session === current && dialog.open ? { host: dialog } : {}) });
         current.disposers.push(() => disposeNotices(dialog));
         listen(doc.defaultView, 'resize', () => {
             if (current.kind !== 'image') return;

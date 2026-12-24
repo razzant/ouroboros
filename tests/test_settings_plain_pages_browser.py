@@ -253,7 +253,7 @@ def test_reset_request_and_successor_receipt_are_shown_separately(subscription_u
     # What happens to earlier Project notes is said before anything is deleted, in plain words.
     expect(dialog).to_contain_text("Earlier Project notes (knowledge, workpads and journals) are set aside in a separate "
                                    "folder inside the data folder. New Projects start empty, even with the same name.")
-    expect(dialog).to_contain_text("Your code repository and working folders are not touched.")
+    expect(dialog).to_contain_text("Your code repository, working folders and the files you opened from chat are not touched.")
     expect(dialog).to_contain_text("Ouroboros restarts first: nothing is cleared until its running work has stopped.")
     fits(dialog)
     setup_browser.capture(page, f"reset-confirmation-{width}x{height}-{theme}")

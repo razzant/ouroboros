@@ -89,6 +89,7 @@ PLACES: Tuple[Tuple[str, str, Any], ...] = (
     ("memory_skills", "work", (("memory",), ("projects",), ("skills",), ("state", "skills"))),
     ("project_folders", "work", "get_subagent_projects_root"),
     ("deliverables", "work", "get_deliverables_root"),
+    ("opened_files", "work", (("opened_files",),)),  # desktop_files: chat documents opened in other programs
     ("work_folders", "temporary", (("task_drives",), ("state", "headless_tasks"))),
     ("working_copies", "temporary", "get_subagent_worktree_root"),
     ("session_scratch", "temporary", "ouroboros.session_scratch.recorded_scratch_roots"),  # the folders its records name

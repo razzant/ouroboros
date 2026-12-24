@@ -37,6 +37,7 @@ PLACE_REMOVERS: Dict[str, tuple] = {
     "engine": ("engine",),
     "task_results": ("record_compression", "runtime_retirement", "saved_states"),
     "archives": ("record_compression",),
+    "opened_files": ("runtime_retirement",),
     "work_folders": ("drive_settlement", "custody_trash"),
     "working_copies": ("copy_retirement",),
     "session_scratch": ("session_scratch_release", "custody_trash"),

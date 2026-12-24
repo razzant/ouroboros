@@ -737,14 +737,22 @@ test('live gallery items adopt separate history identities and older photos do n
     }
 });
 
-test('media host-bridge calls prefer the compat URL while the browser keeps the canonical one', async () => {
+// The page's notices of one media fixture: a stack its document finds.
+function noticesOf(fx) {
+    const stack = new NodeStub('div', fx.tracker);
+    globalThis.document.getElementById = (id) => (id === 'toast-stack' ? stack : null);
+    return () => stack.children.map((toast) => toast.querySelector('.toast-words').textContent);
+}
+
+test('media host-bridge calls prefer the compat URL while the browser keeps the canonical one; the app says what it saved', async () => {
     const fx = fixture();
+    const notices = noticesOf(fx);
     const bridged = [];
     globalThis.window.pywebview = {
         api: {
             download_file_to_downloads: async (url, name, external) => {
                 bridged.push([url, name, external]);
-                return { ok: true };
+                return { ok: true, path: '/home/o/Downloads/image-1.png' };
             },
         },
     };
@@ -763,6 +771,7 @@ test('media host-bridge calls prefer the compat URL while the browser keeps the 
         assert.ok(photo.innerHTML.includes(`src="${canonical}"`), photo.innerHTML);
         await photo.querySelector('[data-photo-action="download"]').click();
         assert.deepEqual(bridged, [[compat, 'image.png', false]]);
+        assert.deepEqual(notices(), ['Saved to Downloads: image-1.png'], 'by the name the file took');
     } finally {
         fx.controller.destroy();
         fx.restore();
@@ -771,6 +780,7 @@ test('media host-bridge calls prefer the compat URL while the browser keeps the 
 
 test('a media frame without a compat URL still reaches the bridge on the canonical route', async () => {
     const fx = fixture();
+    noticesOf(fx);
     const bridged = [];
     globalThis.window.pywebview = {
         api: {
@@ -792,6 +802,7 @@ test('a media frame without a compat URL still reaches the bridge on the canonic
 
 test('a compat URL that is not the files-download form is rejected, not trusted', async () => {
     const fx = fixture();
+    noticesOf(fx);
     const bridged = [];
     globalThis.window.pywebview = {
         api: {
