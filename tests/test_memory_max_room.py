@@ -710,7 +710,7 @@ def test_a_works_line_that_names_no_room_belongs_to_its_conversation_only_where_
 
 
 def test_a_gap_and_a_visitors_quotation_are_neither_a_record_to_open_first_nor_my_humans_words():
-    """A gap is named as one by the story alone: this room's page draws its text as it draws an old retelling."""
+    """A gap is no record to open first, whether the story names it or this room's page alone draws it (a view without story)."""
     gap = {**syn.pointers(1, 1)[0], "gap": "the old writer kept no rows of this period"}
     mine = {**gap, "id": "gap-here", "room_id": "1", "label": "Main"}
     here = syn.room("1", legacy=1, legacy_chars=100)
@@ -720,6 +720,9 @@ def test_a_gap_and_a_visitors_quotation_are_neither_a_record_to_open_first_nor_m
     rooms = _rooms(syn.snapshot(room_facts=here, story=[gap, mine, page]))
     assert rooms["1000"]["kinds"] == {"old story": rooms["1000"]["estimated_tokens"]} and "heaviest_record" not in rooms["1000"]
     assert rooms["1"]["heaviest_record"]["id"] == here["legacy"][0]["id"]
+    for named in (gap["gap"], ""):  # with no story the page's own mark says it; without the mark the longest text is a record
+        here["legacy"][1]["gap"] = named
+        assert _rooms(syn.snapshot(room_facts=here))["1"]["heaviest_record"]["id"] == here["legacy"][0 if named else 1]["id"]
     assert _his(rooms["3001"]) == 0 and rooms["3001"]["heaviest_record"]["id"] == page["id"]
     assert rooms["3001"]["estimated_tokens"] > mf.tokens_of(len(page["quotes"][0]["text"]))  # the quotation stands in its record
 

@@ -842,7 +842,7 @@ def kind_chars(snapshot: mv.MemoryViewSnapshot, key: Any = None) -> Optional[Tup
     except ValueError:  # the parts do not cover the renderer's text: no itemized measure, never a guessed one
         return None
     ledger, records = ({}, {}), {}  # each block's characters by kind and room; each room's heaviest standing record
-    gaps = {entry["id"] for entry in snapshot.story if entry.get("gap")}  # named as such there, not on a room's page
+    gaps = {entry["id"] for entry in (*snapshot.story, *(snapshot.room or {}).get("legacy", ())) if entry.get("gap")}
     for kinds, block, last in zip(ledger, (blocks["story"], blocks["room"]), ("", "this room's headings and facts")):
         for row in block["parts"]:
             home, sources = None, row.get("sources") or ()
