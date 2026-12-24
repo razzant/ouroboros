@@ -47,6 +47,32 @@ test('Sources keeps a door focused during a pending return read, without taking 
     view.destroy();
 });
 
+test('a saved source this version cannot use stands in the list with its reason, and its one act takes it out', async (t) => {
+    const { mount, document } = setup(t);
+    const unusable = [{ id: '#list', name: 'Saved list of sources', kind: '', error: 'It is <not> a list.' }];
+    const removed = [];
+    const view = createSkillSources({ pane: mount, api: { remove: async (id) => { removed.push(id); } }, host: {
+        sources: async () => SOURCES, sourceSnapshot: () => ({ rows: SOURCES, problem: 'Not all of it is in use.', unusable }),
+        catalog: async () => CATALOG, installedSkills: () => [], reloadAll: async () => {}, toast: () => {} } });
+    try {
+        await view.show({});
+        const row = mount.querySelector('[data-source-row="#list"]');
+        assert.equal(row.querySelector('strong').textContent, 'Saved list of sources');
+        assert.equal(row.querySelector('.skills-source-about').textContent, 'It is &lt;not&gt; a list.');  // the stub keeps it escaped
+        const [remove, ...others] = row.querySelectorAll('button');
+        assert.equal(others.length, 0, 'nothing else can be done with it');
+        const pending = mount.fire('click', { target: remove });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const ok = document.body.querySelector('[data-confirm-ok]');
+        assert.match(ok.closest('[role="dialog"]').textContent, /default sources come back, and what the saved list says now is deleted/);
+        await ok.closest('[role="dialog"]').parentElement.fire('click', { target: ok });
+        await pending;
+        assert.deepEqual(removed, ['#list']);
+    } finally {
+        view.destroy();
+    }
+});
+
 // Where each footer door leads (#4373 item 8): Made here and the skills folder's own page stay in Extensions (the
 // chevron), Permissions and checks leaves for Settings (↗).
 test("Sources' footer doors say where each leads: two stay in Extensions, Permissions leaves", async (t) => {

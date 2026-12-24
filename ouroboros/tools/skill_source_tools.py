@@ -83,12 +83,13 @@ def _handle_skill_sources(ctx: ToolContext, action: str = "list", url: str = "",
     from ouroboros.skill_sources import (
         LOCAL_ID,
         SkillSourceError,
+        change_sources,
         load_sources,
-        save_sources,
         source_suggestions,
+        sources_problem,
+        unusable_sources,
         with_added_source,
         with_changed_source,
-        without_source,
     )
 
     drive = _drive(ctx)
@@ -101,33 +102,33 @@ def _handle_skill_sources(ctx: ToolContext, action: str = "list", url: str = "",
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ERROR",
                 text=f"⚠️ SKILL_SOURCES_REFUSED: {problem}."))
         try:
-            rows = load_sources()
             if action == "add":
                 location = {"url": url, "path": path, "revision": revision, "subfolder": subfolder}
                 probe = probe_source(drive, **location)
                 if probe.get("error"):
                     return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ERROR",
                         text=f"⚠️ SKILL_SOURCES_ERROR: {probe['error']}"))
-                rows, _row = with_added_source(rows, kind=str(probe["kind"]), **location,
-                                               name=name or str(probe.get("suggested_name") or "source"),
-                                               trust=trust or "review")
+                change_sources(lambda rows: with_added_source(
+                    rows, kind=str(probe["kind"]), **location, name=name or str(probe.get("suggested_name") or "source"),
+                    trust=trust or "review")[0])
             elif action == "trust":
-                rows = with_changed_source(rows, source_id, trust=trust, confirmed=True)
+                change_sources(lambda rows: with_changed_source(rows, source_id, trust=trust, confirmed=True),
+                               folder_edits=("trust", "confirmed") if source_id == LOCAL_ID else ())
             else:
-                rows = without_source(rows, source_id)
-            save_sources(rows, folder_edits=("trust", "confirmed") if action == "trust" and source_id == LOCAL_ID else (),
-                         remove_folder=action == "remove" and source_id == LOCAL_ID)
+                change_sources(remove=source_id)
         except SkillSourceError as exc:
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ERROR",
                 text=f"⚠️ SKILL_SOURCES_ERROR: {exc}"))
     out: List[Dict[str, Any]] = []
-    rows = load_sources()
+    settings = load_settings()
+    rows = load_sources(settings)
     for row in rows:
         _snapshot, status = snapshot_for(drive, row)
         out.append({**row, **status})
-    suggested = [item for item in source_suggestions(load_settings(), rows) if not item["connected"]]
+    suggested = [item for item in source_suggestions(settings, rows) if not item["connected"]]
+    unusable = unusable_sources(settings)
     return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=_dump({
-        "sources": out, **({"suggestions": suggested} if suggested else {}),
+        "sources": out, **({"problem": sources_problem(unusable), "unusable": unusable} if unusable else {}), **({"suggestions": suggested} if suggested else {}),
         "note": "trusted installs without review; review reviews each skill. A trust change never rewrites an "
                 "existing install. A suggestion is the build's offer, not a connected source."})))
 
