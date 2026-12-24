@@ -320,8 +320,8 @@ def write_block_reason(ctx: ToolContext, binding: Any, path: str, *, operation: 
                 "changed and what stays the owner's own choice in Settings")
     if root in {"active_workspace", "system_repo"} and not binding.skill_name:
         return ""
-    # The shared reservation applies its own mode rule.
-    if root == "artifact_store" and (reason := artifact_store_path_block_reason(target, base_path=binding.base_path)):
+    if root == "artifact_store" and (
+            reason := artifact_store_path_block_reason(target, base_path=binding.base_path, runtime_mode=mode)):
         return f"artifact_store path blocked: {reason}"
     if not cyber:
         if reason := _native_payload_block_reason(target, data_root):

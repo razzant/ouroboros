@@ -279,6 +279,39 @@ def test_the_acts_limit_holds_for_every_file_tool(tmp_path, monkeypatch, level):
             (tmp_path / rel).write_text("held\n", encoding="utf-8")
 
 
+def test_the_acts_limit_is_the_light_installs_own_answer(tmp_path, monkeypatch):
+    """The write rule reads one mode, the running work's: at Acts on Cyber Pro it gives, for each of its reasons, the
+    very words a Light install gives, and at Full none of them."""
+    from ouroboros.tool_access import build_resolved_resource_binding
+    from ouroboros.tools.core_secret_paths import write_block_reason
+
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path))
+    settings = tmp_path / "drive" / "settings.json"
+    monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", settings)
+    ctx = _registry(tmp_path)._ctx
+    for name in ("external/demo", "native/seeded"):
+        (tmp_path / "drive" / "skills" / name).mkdir(parents=True)
+    (tmp_path / "drive" / "skills" / "native" / "seeded" / ".seed-origin").write_text("{}", encoding="utf-8")
+
+    def reason(mode, level, binding, path):
+        monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", mode)
+        ctx.task_metadata = _wake_task(level)["metadata"] if level else {}
+        return write_block_reason(ctx, binding, path)
+
+    for root, path in (("runtime_data", "settings.json"), ("runtime_data", "state/skills/demo/grants.json"),
+                       ("runtime_data", "state/peer_links.json"), ("runtime_data", "projects/p1/facts.json"),
+                       ("runtime_data", "state/workspace_executor_processes/p.json"),
+                       ("runtime_data", "skills/external/demo/.clawhub.json"),
+                       ("runtime_data", "skills/native/seeded/plugin.py"), ("artifact_store", ".artifact_manifest.json"),
+                       ("system_repo", "BIBLE.md")):
+        monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+        ctx.task_metadata = {}
+        binding = build_resolved_resource_binding(ctx, root=root, operation="write", path=path)
+        light = reason("light", "", binding, path)
+        assert light and reason("cyber_pro", "act", binding, path) == light, (root, path, light)
+        assert reason("cyber_pro", "full", binding, path) == "" == reason("cyber_pro", "", binding, path), (root, path)
+
+
 def test_observe_writes_no_repo_path_through_user_files(tmp_path, monkeypatch):
     """Observe never reaches the gate: the tool is withheld on this root."""
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
