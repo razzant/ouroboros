@@ -301,7 +301,8 @@ def _check_has_exit_masking(argv: List[str]) -> tuple[bool, list[str]]:
     filter (`... | tail/head/grep/...`; POSIX pipeline exit = the LAST stage), `|| true` / `|| :`,
     or an explicit successful tail. Token-scans via shlex OUTSIDE quotes so a quoted
     literal (e.g. grep PATTERN '| tail') is not flagged. Mirrors the artifact_lifecycle flag: it
-    informs the advisory reviewer + the agent, P5-clean (it decides nothing). Returns (masked, reasons)."""
+    informs the advisory reviewer + the agent, P5-clean (it decides nothing). It reads the command's
+    text, not its run: ``pipefail`` or a later command may have let the failure through. Returns (masked, reasons)."""
     if not argv or len(argv) < 3:
         return False, []
     if pathlib.PurePath(str(argv[0])).name.lower() not in POSIX_SHELL_HEADS or str(argv[1]) not in ("-c", "-lc"):
@@ -345,9 +346,12 @@ check_exit_masking = _check_has_exit_masking
 
 
 def exit_masking_note(reasons: List[str]) -> str:
-    """The one sentence a run tool and ``verify_and_record`` give, at call time, on an exit 0 the shape laundered."""
-    return (f"EXIT_MASKING_NOTE: exit_code=0 belongs to the last stage ({', '.join(reasons)}); an upstream "
-            "failure cannot change it — drop the filter, use `set -o pipefail`, or check each stage.")
+    """What a run tool and ``verify_and_record`` say, at call time, beside an exit 0 whose command text can hide a
+    failure: what was found in that text and what was not recorded, never what the run did."""
+    found = ", ".join(f"a pipe into {name}" if (name := reason.removeprefix("pipeline_")) != reason else f"`{reason}`"
+                      for reason in reasons)
+    return (f"EXIT_MASKING_NOTE: exit_code=0, and the command text contains {found}, which can hide an earlier "
+            "failure. The exits of its single stages were not recorded: check them if they matter.")
 
 
 _OBSERVABLE_EXTRA_ROOTS = ("subagent_projects", "deliverables", "artifact_store", "task_drive")
