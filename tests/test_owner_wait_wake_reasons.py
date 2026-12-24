@@ -208,7 +208,7 @@ def test_a_peer_wake_leaves_the_question_open_and_a_new_wait_ends_on_the_answer(
     assert first["resume_reason"] == "mail:peer-1" and ctx._owner_wait_requested == ""
     assert quiz_states(tmp_path, ctx.task_id)["q1"]["state"] == "open"
     [notice] = messages
-    assert "task mail from peer-1" in notice["content"] and "remains open" in notice["content"]
+    assert "task mail from peer-1" in notice["content"] and "The question stays open" in notice["content"]
     assert len(_quiz_frames(frames)) == 1
     # The loop drains and ACKs the peer mail; the model asks again: a NEW card, a NEW wait.
     ctx._loop_mailbox_seen_ids = {entry["msg_id"] for entry in drain_owner_entries(tmp_path, ctx.task_id, set())}
