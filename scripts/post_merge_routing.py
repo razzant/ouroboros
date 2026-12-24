@@ -37,7 +37,7 @@ GROWTH_LABEL = "book-growth"  # the owner allows one pull request to make the fi
 NODE_LANE = "node-lane"
 LINT_PREFIX = "ruff "  # a lint finding's id: "ruff <code> <path> <name>"
 SIZE_PREFIX = "size "  # a size check test's id: "size <nodeid>"
-BOOK_BUDGETS = "tests/test_reference_book_budgets.py"  # the size check's module that measures the first request
+BOOK_BUDGETS = "tests/test_reference_book_budgets.py"  # the size check's module that measures the first request and the prompts outside it
 # The legs: scripts/post_merge_window.py waits for each, and none reads, extends or closes another's issues.
 SYSTEMS = {"linux": "Linux", "windows": "Windows"}
 _BLOCK = re.compile(r"<!-- post-merge-red (\{.*?\}) -->", re.S)
@@ -248,11 +248,18 @@ def find_merged_pr(github, sha: str) -> dict | None:
 
 def growth_allowed(github, sha: str, owner: str) -> bool:
     """Whether the repository owner's `book-growth` label stands on a pull request that landed as `sha`: one merged into
-    this repository's `ouroboros` by that very commit, with the owner's adding it as the label's last event."""
-    return any(labelled_by_owner(github.pages(f"issues/{pr['number']}/events"), owner, GROWTH_LABEL)
-               for pr in github.pages(f"commits/{sha}/pulls")
-               if pr.get("merged_at") and pr.get("merge_commit_sha") == sha and (pr.get("base") or {}).get("ref") == BRANCH
-               and ((pr.get("base") or {}).get("repo") or {}).get("full_name") == github.repo)
+    this repository's `ouroboros` by that very commit, with the owner's adding it as the label's last event. Two can land
+    as one commit; a label that cannot be read allows nothing and hides none of the others."""
+    landed = [pr["number"] for pr in github.pages(f"commits/{sha}/pulls")
+              if pr.get("merged_at") and pr.get("merge_commit_sha") == sha and (pr.get("base") or {}).get("ref") == BRANCH
+              and ((pr.get("base") or {}).get("repo") or {}).get("full_name") == github.repo]
+    for number in landed:
+        try:
+            if labelled_by_owner(github.pages(f"issues/{number}/events"), owner, GROWTH_LABEL):
+                return True
+        except Exception as exc:  # noqa: BLE001 -- any failure means the label is unknown
+            print(f"::warning::the {GROWTH_LABEL} label of #{number} could not be read ({_reason(exc)}); it allows no growth")
+    return False
 
 
 def open_issues(github) -> list[dict]:

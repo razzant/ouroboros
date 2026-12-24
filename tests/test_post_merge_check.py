@@ -503,6 +503,13 @@ OWNER_ADDS = _label("labeled", "razzant")
 ])
 def test_only_the_owners_standing_label_on_what_landed_allows_a_growth(pulls, events, allowed):
     assert growth_allowed(_Pages(pulls, events), "1" * 40, "razzant") is allowed
+    assert growth_allowed(_Pages(pulls, events), "1" * 40, "") is False  # an owner the run does not know
+
+
+def test_a_label_that_cannot_be_read_does_not_hide_the_one_beside_it(capsys):
+    landed = _Pages([_landed(7), _landed(8)], {8: [OWNER_ADDS]}, "issues/7/events")
+    assert growth_allowed(landed, "1" * 40, "razzant") is True
+    assert "label of #7 could not be read" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("gone,approved", [

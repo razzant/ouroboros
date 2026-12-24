@@ -34,7 +34,7 @@ if str(REPO_ROOT) not in sys.path:  # run as a script, only scripts/ is on sys.p
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.post_merge_routing import (  # noqa: E402
-    BRANCH, GROWTH_LABEL, LINT_PREFIX, NODE_LANE, SIZE_PREFIX, SYSTEMS, GitHub, _reason, growth_allowed, route,
+    BRANCH, LINT_PREFIX, NODE_LANE, SIZE_PREFIX, SYSTEMS, GitHub, _reason, growth_allowed, route,
 )
 from scripts.post_merge_bisect import (  # noqa: E402
     MAX_PROBES, PROTECTED, bisect, comparable, confirmed_node_exit, fresh_pytest_export, grep_names, node_blocker, probe_files, protected_projection,
@@ -546,8 +546,8 @@ def command_growth(args, environ=os.environ, github=None) -> int:
         try:
             if growth_allowed(github, sha, environ.get("OWNER", "")):
                 approved.append(sha)
-        except Exception as exc:  # noqa: BLE001 -- a label that cannot be read allows nothing
-            print(f"::warning::the {GROWTH_LABEL} label of {sha[:12]} could not be read ({_reason(exc)}); it allows no growth")
+        except Exception as exc:  # noqa: BLE001 -- unknown pull requests allow nothing
+            print(f"::warning::the pull requests of {sha[:12]} could not be read ({_reason(exc)}); they allow no growth")
     mode = "approved" if approved else "block"
     _write_json(Path(args.evidence_dir) / "growth.json", {"format": 1, "base": args.base, "head": args.head,
                                                           "mode": mode, "merges": shas, "approved": approved})
