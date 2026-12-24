@@ -50,6 +50,8 @@ def _files_gateway(page, extra=()):
         "uploads": 0, "upload_error": "Upload refused.", "directories": [], "deleted": [],
         "hold_navigation": False, "pending_navigation": [],
         "hold_operation": "", "pending_operations": [], "transfers": [], "list_paths": [], "upload_paths": [],
+        "created": [],  # each upload's folder, name and text; a new file's Save is one
+        "taken": set(),  # names an upload finds in its folder and is refused for
         "content": {},  # a file's text as another client saved it meanwhile
         "sizes": {},  # explicit byte counts for cases that exercise units
         "folders": {"docs": []},
@@ -120,15 +122,24 @@ def _files_gateway(page, extra=()):
         elif url.path.endswith("/upload"):
             fixture["uploads"] += 1
             body = route.request.post_data_buffer.decode("utf-8")
-            fixture["upload_paths"].append(re.search(r'name="path"\r\n\r\n([^\r]*)', body).group(1))
+            sent = dict(re.findall(r'name="(path|name)"\r\n\r\n([^\r]*)', body))
+            text = re.search(r'filename="[^\r]*\r\n(?:[^\r]+\r\n)*\r\n(.*?)\r\n--', body, re.S).group(1)
+            fixture["upload_paths"].append(sent["path"])
+            fixture["created"].append({**sent, "content": text})
             if fixture["conflict"]:
                 route.fulfill(status=409, json=fixture["conflict"])
             elif fixture["upload_error"]:
                 route.fulfill(status=400, json={"error": fixture["upload_error"]})
+            elif sent["name"] in fixture["taken"]:
+                route.fulfill(status=409, json={"error": f'File already exists: {sent["name"]}',
+                                                "code": "path_already_exists", "name": sent["name"]})
             else:
-                names.append("upload.txt")
-                data = {"path": "upload.txt", "name": "upload.txt", "size": 11}
-                if fixture["hold_operation"] == "upload":
+                landed = "upload.txt" if sent["name"] in names else sent["name"]  # one row more, whatever was dropped
+                names.append(landed)
+                data = {"path": landed, "name": landed, "size": len(text.encode("utf-8"))}
+                if fixture["hold_write"]:
+                    fixture["pending"].append(route)
+                elif fixture["hold_operation"] == "upload":
                     fixture["pending_operations"].append((route, data))
                 else:
                     route.fulfill(json=data)
@@ -274,6 +285,43 @@ SAVED_ON_ITS_LINE = 'Saved.\x1f#files-preview-status[data-tone="ok"]'
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_an_edit_saves_every_byte_it_did_not_touch(direct_server_with_data, engine):  # noqa: F811
+    """A table as Excel saves it: a mark at the start, rows that end in \\r\\n, a bare \\n inside a cell. A text field
+    keeps only \\n, and what is typed first would land before the mark: one cell changed, everything else as it was."""
+    pytest.importorskip("playwright.sync_api")
+    from playwright.sync_api import expect, sync_playwright
+
+    with sync_playwright() as pw:
+        browser = _browser(pw, engine)
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 800})
+            fixture = _files_gateway(page)
+            fixture["content"]["sample.txt"] = '\ufeffid;note\r\n1;"two\nlines"\r\n2;"y"\r\n'
+            page.goto(direct_server_with_data["url"] + "/#files", wait_until="domcontentloaded")
+            page.locator(".files-entry").filter(has_text="sample.txt").click()
+            editor, save = page.locator(".files-editor"), page.locator("#files-save")
+            expect(editor).to_have_value('id;note\n1;"two\nlines"\n2;"y"\n')
+            editor.evaluate("el => { el.focus(); el.setSelectionRange(0, 0); }")
+            page.keyboard.type("#")
+            expect(save).to_be_enabled()
+            page.keyboard.press("Backspace")
+            expect(save).to_be_disabled()  # as it was: nothing to save
+            page.keyboard.type("n")
+            editor.evaluate("el => { const at = el.value.indexOf('lines'); el.setSelectionRange(at, at); }")
+            page.keyboard.type("more")
+            page.keyboard.press("Enter")
+            editor.evaluate("el => { const at = el.value.length; el.setSelectionRange(at, at); }")
+            page.keyboard.type("3")
+            page.keyboard.press("Enter")
+            save.click()
+            expect(page.locator("#files-preview-status")).to_have_text("Saved.")
+            assert [write["content"] for write in fixture["writes"]] == [
+                '\ufeffnid;note\r\n1;"two\nmore\nlines"\r\n2;"y"\r\n3\r\n']
+        finally:
+            browser.close()
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_files_retains_document_and_submits_one_write(direct_server_with_data, engine):  # noqa: F811
     pytest.importorskip("playwright.sync_api")
     from playwright.sync_api import expect, sync_playwright
@@ -381,16 +429,25 @@ def test_files_retains_document_and_submits_one_write(direct_server_with_data, e
             name.fill("missing/notes.txt")
             editor.fill("New file draft")
             editor.evaluate("el => { window.filesEditor = el; el.setSelectionRange(3, 6); }")
-            fixture["write_error"] = "Parent directory not found."
+            fixture["upload_error"] = "Path not found: ./missing"
             page.locator("#files-save").click()
-            expect(page.locator("#files-preview-status")).to_contain_text("Parent directory not found")
+            expect(page.locator("#files-preview-status")).to_contain_text("Path not found: ./missing")
             _same_draft(page, "New file draft", [3, 6])
+            assert fixture["created"][-1] == {"path": "./missing", "name": "notes.txt", "content": "New file draft"}
             assert name.input_value() == "missing/notes.txt"
             expect(name).to_be_enabled()
             expect(page.locator("#files-save")).to_be_enabled()
             _capture(page, f"files-{engine}-failed-save")
 
-            fixture["write_error"] = ""
+            # A name another file has: said by its name, nothing written over it, the draft and its name kept.
+            fixture.update(upload_error="", taken={"other.txt"})
+            name.fill("other.txt")
+            page.locator("#files-save").click()
+            expect(page.locator("#files-preview-status")).to_have_text("Request failed: File already exists: other.txt")
+            _same_draft(page, "New file draft")
+            assert (name.input_value(), fixture["writes"]) == ("other.txt", [])
+            _capture(page, f"files-{engine}-taken-name")
+
             fixture["hold_write"] = True
             name.fill("notes.txt")
             editor.focus()
@@ -400,9 +457,8 @@ def test_files_retains_document_and_submits_one_write(direct_server_with_data, e
             editor.press("Control+s")
             editor.evaluate("el => el.dispatchEvent(new KeyboardEvent('keydown', {key:'s', ctrlKey:true, repeat:true, bubbles:true, cancelable:true}))")
             editor.fill("Newer text typed while saving")
-            assert len(fixture["writes"]) == 2
             assert len(fixture["pending"]) == 1
-            assert fixture["writes"][-1] == {"path": "notes.txt", "content": "New file draft", "create": True}
+            assert fixture["created"][-1] == {"path": ".", "name": "notes.txt", "content": "New file draft"}
             fixture["pending"].pop().fulfill(json={"path": "notes.txt", "name": "notes.txt", "size": 14})
             expect(page.locator("#files-preview-status")).to_contain_text("Newer edits are still unsaved")
             _same_draft(page, "Newer text typed while saving")
@@ -413,10 +469,9 @@ def test_files_retains_document_and_submits_one_write(direct_server_with_data, e
             editor.press("Meta+s")
             expect(page.locator("#files-preview-status")).to_have_text("Saved.")
             expect(page.locator("#files-save")).to_be_disabled()
-            assert len(fixture["writes"]) == 3
-            assert fixture["writes"][-1] == {"path": "notes.txt", "content": "Newer text typed while saving", "create": False}
+            assert fixture["writes"] == [{"path": "notes.txt", "content": "Newer text typed while saving"}]
             editor.press("Meta+s")
-            assert len(fixture["writes"]) == 3
+            assert len(fixture["writes"]) == 1
             _same_draft(page, "Newer text typed while saving")
 
             editor.fill("Draft survives list error")
@@ -449,7 +504,7 @@ def test_files_retains_document_and_submits_one_write(direct_server_with_data, e
             expect(page.locator("#files-preview-status")).to_contain_text("File deleted")
             expect(page.locator("#files-download")).to_be_hidden()
             expect(page.locator("#files-save")).to_be_hidden()
-            assert fixture["uploads"] == 2
+            assert [sent["name"] for sent in fixture["created"]] == ["upload.txt", "notes.txt", "other.txt", "notes.txt", "upload.txt"]
             assert fixture["deleted"] == ["upload.txt"]
 
             page.locator(".files-entry").filter(has_text="sample.txt").click()

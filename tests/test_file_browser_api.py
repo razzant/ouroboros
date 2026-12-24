@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import pathlib
+import stat
 from io import BytesIO
 
 import pytest
@@ -15,9 +17,9 @@ from starlette.testclient import TestClient
 import ouroboros.gateway.files as file_browser_api
 
 
-def _make_client(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+def _make_client(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch, host: str = "testclient") -> TestClient:
     monkeypatch.setenv("OUROBOROS_FILE_BROWSER_DEFAULT", str(root))
-    return TestClient(Starlette(routes=file_browser_api.file_browser_routes()))
+    return TestClient(Starlette(routes=file_browser_api.file_browser_routes()), client=(host, 50000))
 
 
 def test_network_requests_require_explicit_file_root(monkeypatch: pytest.MonkeyPatch):
@@ -308,3 +310,148 @@ def test_an_existing_target_answers_409_with_its_code_and_name_beside_the_legacy
     assert file_browser_api.PATH_ALREADY_EXISTS == "path_already_exists"
     # Nothing moved: not the target, not the source, no temporary file left by an upload.
     assert after == before
+
+
+def test_an_upload_takes_only_a_name_still_free_when_its_bytes_have_arrived(monkeypatch, tmp_path):
+    """Two uploads of one name overlap, and a neighbour is called what the staging file was once called: the first to
+    land keeps its own bytes whole, the second is refused like any taken name, and nothing else in the folder moves."""
+    (tmp_path / ".x.bin.uploading").write_bytes(b"a neighbour's")
+    client = _make_client(tmp_path, monkeypatch)
+
+    class _Overtaken(UploadFile):
+        async def read(self, size: int = -1) -> bytes:
+            chunk = await super().read(size)
+            if not chunk:  # every byte is in, nothing published yet: the other upload lands now
+                assert client.post("/api/files/upload", data={"path": "."}, files={"file": ("x.bin", b"first" * 9)}).status_code == 200
+            return chunk
+
+    class _Request:
+        client = type("_Client", (), {"host": "testclient"})()
+
+        async def form(self):
+            return {"path": ".", "file": _Overtaken(filename="x.bin", file=BytesIO(b"second"))}
+
+    late = asyncio.run(file_browser_api.api_files_upload(_Request()))
+    assert late.status_code == 409 and json.loads(late.body)["code"] == "path_already_exists"
+    assert _snapshot(tmp_path) == {".x.bin.uploading": b"a neighbour's", "x.bin": b"first" * 9}
+
+
+def test_an_upload_still_lands_on_a_volume_without_links_or_an_exclusive_rename(monkeypatch, tmp_path):
+    """A Mac's exFAT stick and some network mounts refuse both: the file lands by a plain rename over a free name, and
+    a taken one is refused there too."""
+    from ouroboros import platform_file_rename
+
+    def refused(_staged, target):
+        raise platform_file_rename.LinkRefused(1, "neither a hard link (EPERM) nor an exclusive rename (EINVAL)", str(target))
+
+    client = _make_client(tmp_path, monkeypatch)
+    for answer in (lambda _staged, _target: "neither a hard link (ENOTSUP) nor an exclusive rename (ENOTSUP)", refused):
+        monkeypatch.setattr(platform_file_rename, "publish_exclusive", answer)
+        for expected in (200, 409):
+            assert client.post("/api/files/upload", data={"path": "."}, files={"file": ("a.txt", b"mine")}).status_code == expected
+        assert _snapshot(tmp_path) == {"a.txt": b"mine"}
+        (tmp_path / "a.txt").unlink()
+
+
+def test_an_uploads_name_field_carries_the_name_a_browser_cannot_spell(monkeypatch, tmp_path):
+    """Browsers write a double quote in a file part's name as %22; ``name`` beside it is the name as it is."""
+    client = _make_client(tmp_path, monkeypatch)
+    sent = {"data": {"path": ".", "name": "say \u00abhi\u00bb 100%.txt"}, "files": {"file": ("say %22hi%22 100%.txt", b"x")}}
+    assert client.post("/api/files/upload", **sent).json()["name"] == "say \u00abhi\u00bb 100%.txt"
+    assert client.post("/api/files/upload", data={"path": "."}, files={"file": ("old client.txt", b"x")}).json()["name"] == "old client.txt"
+
+
+# --- An entry is the one that was listed, and its bytes stay its own ---------------------------------------------------
+
+@pytest.mark.skipif(os.name == "nt", reason="a Windows name holds neither an edge space nor a backslash")
+@pytest.mark.parametrize("name, neighbour", [("notes.txt ", "notes.txt"), (" notes.txt", "notes.txt"), ("one\\two", "one/two")])
+def test_every_action_reaches_the_entry_as_it_was_listed_never_its_neighbour(monkeypatch, tmp_path, name, neighbour):
+    root = tmp_path / "root"
+    (root / "to").mkdir(parents=True)
+    (root / neighbour).parent.mkdir(exist_ok=True)
+    (root / neighbour).write_text("theirs", encoding="utf-8")
+    (root / name).write_text("chosen", encoding="utf-8")
+    client = _make_client(root, monkeypatch)
+    path = next(entry["path"] for entry in client.get("/api/files/list").json()["entries"] if entry["name"] == name)
+
+    assert client.get("/api/files/read", params={"path": path}).json()["content"] == "chosen"
+    assert client.get("/api/files/download", params={"path": path}).content == b"chosen"
+    assert client.post("/api/files/write", json={"path": path, "content": "edited"}).json()["path"] == path
+    assert client.post("/api/files/transfer", json={"source_path": path, "destination_dir": "to"}).json()["name"] == name
+    assert client.post("/api/files/delete", json={"path": path}).json() == {"ok": True, "path": path, "type": "file"}
+    assert not (root / name).exists() and (root / "to" / name).read_text(encoding="utf-8") == "edited"
+    assert (root / neighbour).read_text(encoding="utf-8") == "theirs", "the neighbour was never touched"
+
+
+def test_a_configured_folder_that_is_gone_is_said_and_never_replaced_by_home(monkeypatch, tmp_path):
+    """A disk unplugged after its folder was listed: the same relative path in the home folder is another file. Without
+    a configured folder a request from this machine still opens home."""
+    home, disk = tmp_path / "home", tmp_path / "disk"
+    for folder in (home, disk):
+        (folder / "Docs").mkdir(parents=True)
+        (folder / "Docs" / "a.txt").write_text(folder.name, encoding="utf-8")
+    monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: home))
+    client = _make_client(disk, monkeypatch, host="127.0.0.1")
+    assert client.get("/api/files/list").json()["root_path"] == str(disk.resolve())
+    disk.rename(tmp_path / "unplugged")
+
+    for answer in (client.get("/api/files/list"), client.get("/api/files/read", params={"path": "Docs/a.txt"}),
+                   client.post("/api/files/write", json={"path": "Docs/a.txt", "content": "x"}),
+                   client.post("/api/files/delete", json={"path": "Docs"})):
+        assert answer.status_code == 400 and str(disk.resolve()) in answer.json()["error"]
+    assert file_browser_api.download_url_for_local_file(home / "Docs" / "a.txt") == ""
+    assert (home / "Docs" / "a.txt").read_text(encoding="utf-8") == "home"
+    monkeypatch.delenv("OUROBOROS_FILE_BROWSER_DEFAULT")
+    assert client.get("/api/files/list").json()["root_path"] == str(home.resolve())
+
+
+def test_a_file_confirmed_for_deletion_never_takes_a_folder_that_stands_there_by_now(monkeypatch, tmp_path):
+    """The list is minutes old and the file is a folder by now: what the person agreed to delete is not there. A client
+    that does not say what it saw is served as before."""
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "a.txt").write_text("x", encoding="utf-8")
+    client, before = _make_client(tmp_path, monkeypatch), _snapshot(tmp_path)
+    refused = client.post("/api/files/delete", json={"path": "notes", "type": "file"})
+    assert refused.status_code == 409 and "Refresh" in refused.json()["error"] and _snapshot(tmp_path) == before
+    assert client.post("/api/files/delete", json={"path": "notes/a.txt", "type": "file"}).status_code == 200
+    assert client.post("/api/files/delete", json={"path": "notes"}).json()["type"] == "dir"
+
+
+@pytest.mark.parametrize("name, raw, read_only", [
+    ("old.csv", "имя;город\r\nИван;Орёл\r\n".encode("cp1251"), ["encoding"]),
+    ("late.log", b"x" * 5000 + b"\xe9", ["encoding"]),
+    ("wide.txt", b"a\x00b\x00", ["encoding"]),
+    ("big.txt", b"x" * (256 * 1024 + 1), ["size"]),
+    ("big old.txt", b"\xe9" + b"x" * (256 * 1024), ["size", "encoding"]),
+    # Read whole and exactly: a mark at the start, a sign that is itself the replacement sign, every kind of line break.
+    ("bom.txt", "\ufeffа\r\nб\nв\rг \ufffd".encode("utf-8"), []),
+    # A letter that straddles the 4096th byte of a file with an unlisted extension is still a letter.
+    ("journal.log", "x".encode() + "я".encode("utf-8") * 3000, []),
+])
+def test_a_text_is_offered_for_editing_only_when_it_is_the_files_own(monkeypatch, tmp_path, name, raw, read_only):
+    (tmp_path / name).write_bytes(raw)
+    data = _make_client(tmp_path, monkeypatch).get("/api/files/read", params={"path": name}).json()
+    assert data["is_text"] is True and data["read_only"] == read_only
+    assert data["truncated"] is bool(read_only), "a client that reads only this keeps from saving it too"
+    if not read_only:
+        assert data["content"].encode("utf-8") == raw
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX modes and links")
+def test_a_save_writes_the_text_as_sent_and_keeps_the_files_mode_and_link(monkeypatch, tmp_path):
+    """The neighbour is what an earlier core staged its Save in: another file's name, never written or removed."""
+    text, long = "#!/bin/sh\r\necho 'два\nслова'\n", "a name nearly as long as a disk allows " * 6 + ".txt"
+    modes = {"run.sh": 0o755, "private.txt": 0o600, long: 0o640}
+    for name, mode in modes.items():
+        (tmp_path / name).write_text("old", encoding="utf-8")
+        (tmp_path / name).chmod(mode)
+    (tmp_path / "link.sh").symlink_to(tmp_path / "run.sh")
+    (tmp_path / ".private.txt.editing").write_text("a neighbour's", encoding="utf-8")
+    client = _make_client(tmp_path, monkeypatch)
+    for name in ("link.sh", "private.txt", long):
+        assert client.post("/api/files/write", json={"path": name, "content": text}).json()["size"] == len(text.encode("utf-8"))
+    assert (tmp_path / "link.sh").is_symlink()
+    assert {name: ((tmp_path / name).read_bytes(), stat.S_IMODE((tmp_path / name).stat().st_mode)) for name in modes} == {
+        name: (text.encode("utf-8"), mode) for name, mode in modes.items()}
+    assert (tmp_path / ".private.txt.editing").read_text(encoding="utf-8") == "a neighbour's"
+    assert sorted(os.listdir(tmp_path)) == sorted([".private.txt.editing", "link.sh", *modes]), "nothing left, nothing taken"

@@ -230,6 +230,34 @@ export function savedTerminalRowNote(row) {
     return ended && minuteOf(ended) === minuteOf(row.ts) ? '' : terminalTimeNote(fact, row.ts).full;
 }
 
+/**
+ * A `<textarea>` hands a text back with every line break as \n and nothing else changed (HTML "API value"; measured in
+ * Chromium, WebKit and Firefox: a NUL and control signs come back as they were). So the breaks are put back: `kept` is
+ * the exact text before this change, `shown` what the field holds after it, the same text with one stretch replaced. A
+ * break outside that stretch stays what it was (an Excel table has \r\n rows and bare \n inside its cells); a new one
+ * takes the break before it, else the one after it, else the first of `original`.
+ */
+export function keepLineBreaks(kept, shown, original = kept) {
+    const breaks = kept.match(/\r\n|\r|\n/g) || [];
+    const plain = kept.replace(/\r\n?/g, '\n');
+    const count = (text) => text.split('\n').length - 1;
+    const all = count(shown), room = Math.min(plain.length, shown.length);
+    let head = 0, tail = 0;
+    while (head < room && plain[head] === shown[head]) head += 1;
+    while (tail < room - head && plain.at(-1 - tail) === shown.at(-1 - tail)) tail += 1;
+    const before = count(shown.slice(0, head)), after = count(shown.slice(shown.length - tail));
+    const near = breaks[before - 1] ?? breaks[breaks.length - after] ?? original.match(/\r\n?|\n/)?.[0] ?? '\n';
+    let at = 0, last = '';
+    return shown.replace(/\n/g, (_, where) => {
+        const own = all === breaks.length || at < before ? breaks[at]
+            : at >= all - after ? breaks[breaks.length - all + at] : near;
+        at += 1;
+        // A lone \r with nothing between it and a \n would read back as one break.
+        last = last === '\r' && own === '\n' && shown[where - 1] === '\n' ? '\r\n' : own;
+        return last;
+    });
+}
+
 /** The text's user-perceived characters (grapheme clusters), or its code points where the engine has no segmenter. */
 export function graphemes(text) {
     const Segmenter = globalThis.Intl?.Segmenter;

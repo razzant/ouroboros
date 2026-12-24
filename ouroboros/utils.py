@@ -273,6 +273,7 @@ def _atomic_overwrite(path: pathlib.Path, write_temp: Callable[[pathlib.Path], N
     inside ``path``'s directory rather than wherever a link points.
 
     The pytest live-data guard here covers every caller (RES-14b)."""
+    from ouroboros.temp_sweep import atomic_temp_path
     path = pathlib.Path(path)
     assert_test_data_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -281,7 +282,7 @@ def _atomic_overwrite(path: pathlib.Path, write_temp: Callable[[pathlib.Path], N
         existing_mode = os.stat(path).st_mode & 0o7777
     except OSError:
         existing_mode = None  # new file -> keep the platform default
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}")
+    tmp = atomic_temp_path(path)
     try:
         write_temp(tmp)
         if existing_mode is not None:

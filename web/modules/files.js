@@ -1,7 +1,7 @@
 import { bindPageHeader, renderPageHeader, revealStripChoice } from './page_header.js';
 import { PAGE_ICONS, SHELL_ICONS, fileIcon } from './page_icons.js';
 import { bindScrollFade } from './scroll_fade.js';
-import { escapeHtmlAttr, escapeHtmlText as escapeHtml } from './utils.js';
+import { escapeHtmlAttr, escapeHtmlText as escapeHtml, keepLineBreaks } from './utils.js';
 import { fetchJson, jsonPost } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { downloadViaHostBridge } from './ui_helpers.js';
@@ -12,6 +12,8 @@ import { bindFilesWords, markField, markNote, refreshFailed, requestFailed, say,
 // every attachment wears), the name, a file's size, and a folder's quiet chevron: what a row does is the row itself.
 const entryIcon = (type) => `<span class="files-entry-icon" aria-hidden="true">${type === 'dir' ? PAGE_ICONS.files : fileIcon(16)}</span>`;
 const CHOOSE_A_FILE = 'Choose a file to preview it.';
+// Why a text is only shown (the host's `read_only`), never saved back over the file.
+const READ_ONLY_WHY = { size: 'preview truncated', encoding: 'some characters could not be read' };
 // A hidden (dot) entry follows the folder's own ones, in the meta ink (style.css), and Hidden files off leaves it out.
 const hiddenEntry = (entry) => entry.name.startsWith('.');
 
@@ -307,12 +309,13 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         textarea.name = 'file-content';
         markField(textarea, 'aria-label', 'File contents');
         textarea.setAttribute('aria-describedby', 'files-preview-path files-preview-meta');
-        textarea.value = content || '';
+        const mark = content.startsWith('\ufeff') ? '\ufeff' : '';  // kept out of the field: words typed first would stand before it
+        textarea.value = content.slice(mark.length);
         textarea.spellcheck = false;
         markField(textarea, 'placeholder', options.isNew ? 'Start typing file contents...' : '');
         textarea.addEventListener('input', () => {
             draftRevision += 1;
-            state.editorValue = textarea.value;
+            state.editorValue = mark + keepLineBreaks(state.editorValue.slice(mark.length), textarea.value, state.editorOriginal);
             state.editorDirty = state.editorValue !== state.editorOriginal || state.editorFilename !== state.editorOriginalFilename;
             showStatus('');
             updateEditorActions();
@@ -616,50 +619,32 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             return;
         }
 
-        state.selectedPath = data.path || path;
+        state.selectedPath = path;  // the row pressed: a link's own, never the file it leads to
         state.selectedType = 'file';
         renderList();
         // Every kind of file is shown the same way: alone on a narrow page, with Back to folder focused.
+        resetEditorState();
+        const shown = { path: data.display_path || state.rootPath || 'Files', meta: sizeLine(data.size) };
         if (data.is_image && data.content_url) {
-            resetEditorState();
-            setPreview({
-                path: data.display_path || state.rootPath || 'Files',
-                meta: sizeLine(data.size, data.media_type || say('image')),
-                html: `<img class="files-preview-image" src="${escapeHtmlAttr(data.content_url)}" alt="${escapeHtmlAttr(data.name || data.path || 'image')}">`,
-            });
+            shown.meta = sizeLine(data.size, data.media_type || say('image'));
+            shown.html = `<img class="files-preview-image" src="${escapeHtmlAttr(data.content_url)}" alt="${escapeHtmlAttr(data.name || data.path || 'image')}">`;
         } else if (data.is_pdf && data.content_url) {
-            resetEditorState();
-            const safeUrl = escapeHtmlAttr(data.content_url);
-            setPreview({
-                path: data.display_path || state.rootPath || 'Files',
-                meta: sizeLine(data.size, say('PDF preview')),
-                html: `<iframe class="files-preview-frame" sandbox="allow-same-origin" src="${safeUrl}" title="${escapeHtmlAttr(data.name || 'PDF preview')}"></iframe>`,
-            });
+            shown.meta = sizeLine(data.size, say('PDF preview'));
+            shown.html = `<iframe class="files-preview-frame" sandbox="allow-same-origin" src="${escapeHtmlAttr(data.content_url)}" title="${escapeHtmlAttr(data.name || 'PDF preview')}"></iframe>`;
         } else if (!data.is_text) {
-            resetEditorState();
-            setPreview({
-                path: data.display_path || state.rootPath || 'Files',
-                meta: sizeLine(data.size),
-                node: previewNote('This kind of file has no preview here. Download it or open it externally.'),
-            });
+            shown.node = previewNote('This kind of file has no preview here. Download it or open it externally.');
         } else {
-            const editable = !data.truncated;
-            state.editorPath = state.selectedPath;
-            state.editorOriginalFilename = data.name || '';
-            state.editorOriginal = data.content || '';
-            state.editorValue = data.content || '';
-            state.editorDirty = false;
-            state.editorWritable = editable;
-            state.editorIsNew = false;
-            state.editorFilename = data.name || '';
+            const content = data.content || '', name = data.name || '';
+            const why = data.read_only ?? (data.truncated ? ['size'] : []);  // an older host names no reason
+            Object.assign(state, { editorPath: path, editorOriginalFilename: name, editorFilename: name,
+                editorOriginal: content, editorValue: content, editorWritable: !why.length });
             updateEditorActions();
-            setPreview({
-                path: data.display_path || state.rootPath || 'Files',
-                meta: sizeLine(data.size, ...(editable ? [say('editable')] : [say('preview truncated'), say('read-only')])),
-                node: editable ? renderEditor(data.content || '', { isNew: false }) : sourceText(data.content || ''),
-                readOnly: !editable,
-            });
+            const notes = why.length ? [...why.map((one) => READ_ONLY_WHY[one]).filter(Boolean), 'read-only'] : ['editable'];
+            shown.meta = sizeLine(data.size, ...notes.map((note) => say(note)));
+            shown.node = why.length ? sourceText(content) : renderEditor(content, { isNew: false });
+            shown.readOnly = why.length > 0;
         }
+        setPreview(shown);
         showPane('file', previewEl);
     }
 
@@ -751,11 +736,20 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         const view = { request: viewRequest, revision: draftRevision };
         const directory = state.path || '.';
 
-        await jsonPost('/api/files/delete', { path });
+        await jsonPost('/api/files/delete', { path, type: entry.type });
 
         await finishFileOperation(view, {
             directory, message: say(entry.type === 'dir' ? 'Folder deleted: {name}.' : 'File deleted: {name}.', { name: entry.name }),
         });
+    }
+
+    // Bytes under a name nobody has: the host, an older one too, refuses a taken one (409) and replaces nothing.
+    function putNew(path, file) {
+        const form = new FormData();
+        form.set('path', path);
+        form.set('name', file.name);  // as it is: a browser writes a quote in the part's own name as %22
+        form.set('file', file);
+        return fetchJson('/api/files/upload', { method: 'POST', body: form });
     }
 
     async function uploadFiles(fileList) {
@@ -764,35 +758,32 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (!(await canLeaveEditor())) return;
         const uploadPath = state.path || '.';
         const view = { request: viewRequest, revision: draftRevision };
-        let uploaded;
+        const names = [];
+        let uploaded = null, failed = null;
 
         for (const file of files) {
-            const form = new FormData();
-            form.set('path', uploadPath);
-            form.set('file', file);
-
             showStatus('Uploading {name} into {path}…', 'muted', { name: file.name, path: uploadPath });
-
-            uploaded = await fetchJson('/api/files/upload', {
-                method: 'POST',
-                body: form,
-            });
+            try {
+                uploaded = await putNew(uploadPath, file);
+                names.push(file.name);
+            } catch (error) {
+                failed = error;
+                break;
+            }
         }
 
-        await finishFileOperation(view, {
+        // What landed before a failure is in the folder: its list says so, then the failure says itself.
+        if (names.length) await finishFileOperation(view, {
             directory: uploadPath, path: uploaded.path || '', type: 'file',
-            message: say('Upload complete: {names} in {path}.', { names: files.map(file => file.name).join(', '), path: uploadPath }),
+            message: say('Upload complete: {names} in {path}.', { names: names.join(', '), path: uploadPath }),
         });
+        if (failed) throw failed;
     }
 
     async function saveCurrentFile() {
         if (!state.editorWritable || state.editorSaving || (!state.editorDirty && !state.editorIsNew)) return;
         const relName = state.editorFilename.trim();
-        if (state.editorIsNew && !relName) return;
-        const savePath = state.editorIsNew
-            ? (state.path && state.path !== '.' ? `${state.path}/${relName}` : relName)
-            : state.editorPath;
-        if (!savePath) return;
+        if (!(state.editorIsNew ? relName : state.editorPath)) return;
         const editor = previewContentEl.querySelector('.files-editor');
         const nameInput = previewContentEl.querySelector('.files-editor-name');
         const content = state.editorValue;
@@ -801,13 +792,14 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         updateEditorActions();
         showStatus('Saving…');
         try {
-            const data = await jsonPost('/api/files/write', {
-                path: savePath,
-                content,
-                create: state.editorIsNew,
-            });
+            let data;
+            if (state.editorIsNew) {  // the name may lead into a folder below this one
+                const steps = `${state.path || '.'}/${relName.replace(/\\/g, '/')}`.split('/');
+                const name = steps.pop();
+                data = await putNew(steps.join('/'), new File([content], name));
+            } else data = await jsonPost('/api/files/write', { path: state.editorPath, content });
             if (editor !== previewContentEl.querySelector('.files-editor')) return;
-            state.selectedPath = data.path || savePath;
+            state.selectedPath = data.path || state.editorPath;
             state.selectedType = 'file';
             state.editorPath = state.selectedPath;
             state.editorFilename = data.name || relName;
@@ -884,7 +876,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     });
 
     saveBtn.addEventListener('click', () => {
-        saveCurrentFile().catch(showError);
+        saveCurrentFile().catch(showUploadError);
     });
     downloadBtn.addEventListener('click', () => {
         downloadFile(state.selectedPath).catch(showError);
@@ -980,7 +972,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             if (!inEditor || dialogOpen) return;
             event.preventDefault();
             if (event.repeat) return;
-            saveCurrentFile().catch(showError);
+            saveCurrentFile().catch(showUploadError);
             return;
         }
         if (event.key === 'Delete') {

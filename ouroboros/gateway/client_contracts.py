@@ -986,8 +986,9 @@ class FileBrowserListResponse(TypedDict):
 
 
 class FileBrowserReadResponse(TypedDict):
-    """``GET /api/files/read``: text is capped (256 KiB or 120,000 characters, ``truncated``);
-    an image or PDF carries ``media_type`` and a ``content_url`` instead of text."""
+    """``GET /api/files/read``. ``truncated``: ``content`` is not the file's own text, whole and exact, so it is for
+    viewing and never to be written back; ``read_only`` names why (absent on older cores). An image or PDF carries
+    ``media_type`` and a ``content_url`` instead of text."""
 
     root_path: str
     path: str
@@ -999,6 +1000,9 @@ class FileBrowserReadResponse(TypedDict):
     is_pdf: bool
     content: str
     truncated: bool
+    # Text only. size: more than 256 KiB or 120,000 characters, the rest left out; encoding: some bytes are not UTF-8
+    # text and stand in ``content`` as U+FFFD. Empty: ``content`` is the file, byte for byte.
+    read_only: NotRequired[List[Literal["size", "encoding"]]]
     media_type: NotRequired[str]
     content_url: NotRequired[str]  # /api/files/content?path=...
 
@@ -1009,7 +1013,8 @@ class FileMkdirRequest(TypedDict):
 
 
 class FileWriteRequest(TypedDict):
-    """Writes unconditionally, so repeating it is safe. ``create: true`` allows a new file."""
+    """Writes ``content`` as sent, in UTF-8 with its own line breaks, over whatever is there: repeating it is safe, and
+    the file keeps its mode. ``create: true`` allows a new file but claims no free name; ``upload`` does."""
 
     path: str
     content: str
@@ -1017,9 +1022,11 @@ class FileWriteRequest(TypedDict):
 
 
 class FilePathRequest(TypedDict):
-    """``POST /api/files/delete``: a directory is deleted recursively; a repeat answers 404."""
+    """``POST /api/files/delete``: a directory is deleted recursively; a repeat answers 404. ``type`` is what the list
+    called the entry: one that is another kind by now is not deleted (409)."""
 
     path: str
+    type: NotRequired[Literal["dir", "file"]]
 
 
 class FileTransferRequest(TypedDict):

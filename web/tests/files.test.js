@@ -6,7 +6,7 @@ import { createLayerStack } from '../modules/layers.js';
 import { filesPageTemplate } from '../modules/files.js';
 import { factText, markNote, say, sizeLine } from '../modules/files_say.js';
 import { SHELL_ICONS } from '../modules/page_icons.js';
-import { escapeHtmlAttr } from '../modules/utils.js';
+import { escapeHtmlAttr, keepLineBreaks } from '../modules/utils.js';
 import { Stub } from './helpers/settings_dom.js';
 import { toneOf } from './helpers/button_html.js';
 
@@ -190,6 +190,9 @@ test('a file read only in part reads as the chat reader\'s Source; a whole text 
         await context.loadFile('server.log');
         return shown.at(-1);
     };
+    // The host answers a link with the file it leads to: the row pressed stays the one selected, edited and deleted.
+    await open({ path: 'where/it/leads.log', truncated: false, content: '' });
+    assert.deepEqual([context.state.selectedPath, context.state.editorPath], ['server.log', 'server.log']);
     for (const text of ['line 001\n  <b>as written</b>\tand a tab\n', '', ' \n\t ']) {
         const preview = await open({ truncated: true, content: text });
         assert.equal(preview.node.tagName?.toLowerCase(), 'pre', 'the reader\'s Source, never a bare text in the preview');
@@ -199,7 +202,12 @@ test('a file read only in part reads as the chat reader\'s Source; a whole text 
         assert.equal(preview.readOnly, true, 'the preview itself stays the keyboard region while the text overflows');
         assert.equal(factText(preview.meta), '9 bytes · preview truncated · read-only');
     }
-    const whole = await open({ truncated: false, content: 'notes' });
+    // The host's own reasons, in its words' place: signs it could not read, and a text cut short as well.
+    const legacy = await open({ truncated: true, read_only: ['encoding'], content: '\ufffd' });
+    assert.deepEqual([legacy.node.tagName?.toLowerCase(), factText(legacy.meta)], ['pre', '9 bytes · some characters could not be read · read-only']);
+    assert.equal(factText((await open({ truncated: true, read_only: ['size', 'encoding'], content: '' })).meta),
+        '9 bytes · preview truncated · some characters could not be read · read-only');
+    const whole = await open({ truncated: false, read_only: [], content: 'notes' });
     assert.deepEqual([whole.node, whole.readOnly, factText(whole.meta)], [{ editor: 'notes' }, false, '9 bytes · editable'], 'editing keeps its own role');
     const binary = await open({ is_text: false });
     assert.equal(binary.node.className, 'ui-empty', 'a kind with no preview says so in the page\'s own sentence');
@@ -207,6 +215,37 @@ test('a file read only in part reads as the chat reader\'s Source; a whole text 
     // Every other kind says its meta the same way: facts for the fixed words, the media type as the host sent it.
     assert.equal(factText((await open({ is_text: false, is_image: true, content_url: '/image', media_type: 'image/x-{n}', size: 2048 })).meta), '2.0 KB · image/x-{n}');
     assert.equal(factText((await open({ is_text: false, is_pdf: true, content_url: '/paper', size: 12 })).meta), '12 bytes · PDF preview');
+});
+
+// A text field knows one line break, \n; a file has its own. What the person did not touch must come back byte for byte.
+test('an edit keeps every line break outside it, whatever breaks the file mixes', () => {
+    const shown = (text) => text.replace(/\r\n?/g, '\n');
+    // A table saved by Excel: rows end in \r\n, a break inside a cell is a bare \n.
+    const table = 'id;note\r\n1;"two\nlines";x\r\n2;"y";z\r\n';
+    for (const [edited, saved] of [
+        [shown(table), table],
+        ['id;note\n1;"two\nLINES";x\n2;"y";z\n', 'id;note\r\n1;"two\nLINES";x\r\n2;"y";z\r\n'],
+        ['id;note\n1;"two\nmore\nlines";x\n2;"y";z\n', 'id;note\r\n1;"two\nmore\nlines";x\r\n2;"y";z\r\n'],
+        [`${shown(table)}3;"q";w\n`, `${table}3;"q";w\r\n`],
+        ['', ''],
+    ]) assert.equal(keepLineBreaks(table, edited), saved, JSON.stringify(edited));
+    assert.equal(keepLineBreaks('', 'a\nb\n', 'x\r\ny'), 'a\r\nb\r\n', 'emptied and typed anew: the file\'s own break');
+    assert.equal(keepLineBreaks('a\nb', 'a\nb\nc'), 'a\nb\nc');
+    // One stretch replaced anywhere (typing, a paste, a deletion): the text saved reads back as the text shown, and what
+    // stands before and after the stretch is the file's own. The generator is seeded, so a failure repeats.
+    let seed = 20261224;
+    const roll = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; };
+    const breaks = ['\r\n', '\n', '\r'];
+    for (let round = 0; round < 3000; round += 1) {
+        const text = Array.from({ length: 1 + roll(7) }, (_, i) => `line ${i} ${roll(1e6)}${breaks[roll(3)]}`).join('');
+        const units = text.match(/\r\n|[^]/g);
+        const from = roll(units.length + 1), to = from + roll(units.length - from + 1);
+        const [before, after] = [units.slice(0, from).join(''), units.slice(to).join('')];
+        const put = ['', '#', '#one\n#two', '#\n'][roll(4)];
+        const saved = keepLineBreaks(text, shown(before) + put + shown(after));
+        assert.equal(shown(saved), shown(before) + put + shown(after), JSON.stringify([text, from, to, put]));
+        if (put.startsWith('#')) assert.ok(saved.startsWith(before) && saved.endsWith(after), JSON.stringify([text, from, to, put, saved]));
+    }
 });
 
 test('a file shown alone names its folder in the shell layer; beside the list it owes no level Back', () => {
@@ -313,4 +352,18 @@ test('a Files dialog takes its tone from its caller, never from its words', asyn
     await context.deleteSelectedEntry();
     assert.deepEqual(asked.map((options) => options.danger), [true, false, true]);
     assert.doesNotMatch(source, /danger:\s*\/[^/]+\/i?\.test\(/, 'no tone guessed from a label');
+});
+
+test('Delete names the row pressed, letter for letter, and the kind its question named', async () => {
+    const source = readFileSync(new URL('../modules/files.js', import.meta.url), 'utf8');
+    const sent = [];
+    const context = vm.createContext({
+        openConfirmDialog: async () => true, finishFileOperation: async () => {}, say, viewRequest: 0, draftRevision: 0,
+        jsonPost: async (url, body) => { sent.push([url, { ...body }]); return {}; },
+        state: { editorDirty: false, path: '.', selectedPath: 'note ', entries: [{ path: 'note ', name: 'note ', type: 'file' }] },
+    });
+    for (const name of ['showModal', 'canLeaveEditor', 'deleteSelectedEntry'])
+        vm.runInContext(source.match(new RegExp(`    async function ${name}\\([\\s\\S]+?\\n    \\}`))[0], context);
+    await context.deleteSelectedEntry();
+    assert.deepEqual(sent, [['/api/files/delete', { path: 'note ', type: 'file' }]]);
 });
