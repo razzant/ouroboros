@@ -713,7 +713,7 @@ def change_brief_words(layer: str, *, packet: bool = True, retrieving: bool = Tr
     """``(every seat, packet, retrieving)``: what the review contract (``commit_gate.commit_review_contract_fingerprint``)
     counts of the change brief on ``layer``, a delivery's part built only when ``packet`` / ``retrieving`` seats sit:
     each owner's seat-visible text rendered over fixed placeholder data in its branches, a round-dependent section in
-    every round, and on the body the diff pulse's judgment question and growth rule. The subject, the author's words,
+    every round, and on the body the diff pulse's judgment question and size rules. The subject, the author's words,
     host records (the pulse's counts and paths too) and guide bodies are data; the session and native wrappers are
     their owners' (``seat_brief_material``)."""
     from types import SimpleNamespace
@@ -721,7 +721,7 @@ def change_brief_words(layer: str, *, packet: bool = True, retrieving: bool = Tr
     from ouroboros.owner_words import reviewer_words_material
     from ouroboros.review_words import words_material
     from ouroboros.preflight_receipts import execution_material
-    from ouroboros.reference_books import BOOK_GROWTH_RULE, CHAPTER_BAND_RULE
+    from ouroboros.reference_books import CHAPTER_BAND_RULE, SIZE_RULE
     from ouroboros.review import DIFF_PULSE_QUESTION
     from ouroboros.review_evidence import evidence_material
     from ouroboros.review_history_brief import history_material
@@ -736,7 +736,7 @@ def change_brief_words(layer: str, *, packet: bool = True, retrieving: bool = Tr
 
     every = [*intent_material(), *wave_label_material(), *round_material(), *history_material(), *words_material(),
              *reviewer_words_material(), *execution_material(), *managed_material((True,)), *plan_of_work_material(),
-             *((DIFF_PULSE_QUESTION, BOOK_GROWTH_RULE, CHAPTER_BAND_RULE) if layer == "body" else ())]
+             *((DIFF_PULSE_QUESTION, SIZE_RULE, CHAPTER_BAND_RULE) if layer == "body" else ())]
     if not packet:
         return every, [], [*retrieving_material(layer), *evidence_material(("session", "native")),
                            *managed_material((False,))] if retrieving else []

@@ -12,7 +12,7 @@ import hashlib
 import json
 import logging
 from dataclasses import asdict
-from typing import Any, List, Mapping, Optional
+from typing import Any, Callable, List, Mapping, Optional
 
 from ouroboros.triad_review import (
     default_output_contract, parse_review_findings, parse_seat_answer, request_output_shape, uncounted_row,
@@ -831,7 +831,7 @@ def room_seat_words(seat: dict[str, Any], saved: Optional[dict] = None) -> str:
         answers = seat["outcome"].get("answers")
     else:
         answers = parse_seat_answer({**seat, "text": raw}, parts).answers if parts else None
-    if not answers:  # its words are kept whole; no paid reading forms a verdict from them here
+    if not any(answer.get("status") == "responded" for answer in (answers or {}).values()):  # no paid reading forms one here
         return "answered without a verdict read here; its full answer is in the retained source"
     return "; ".join(f"{part} {answer.get('verdict') or answer.get('status')}"
                      + (f" ({answer['critical']} critical)" if answer.get("critical") else "")
@@ -845,10 +845,11 @@ def uncounted_said(seat: Any, words: str) -> str:
             else f"Reviewer seat {seat} returned an empty answer; there is nothing in it to count or to read.")
 
 
-def uncounted_answers(root: Any, record: Mapping[str, Any], seats: Any = None) -> List[dict]:
+def uncounted_answers(root: Callable[[], Any], record: Mapping[str, Any], seats: Any = None) -> List[dict]:
     """What the settled seats (of ``seats``) wrote that no verdict counts, each its row with one sentence (``said``)
     and the seat's own ``words``: a whole answer without a readable verdict, as the record retained it (or the named
-    gap), or the rows it stated beside its verdict that the gate could not read. The author weighs them."""
+    gap), or the rows it stated beside its verdict that the gate could not read. The author weighs them. ``root``
+    names the data root and is asked only when a saved text is read."""
     from ouroboros.review_ledger import read_source, seat_text_source
 
     found = []
@@ -866,7 +867,7 @@ def uncounted_answers(root: Any, record: Mapping[str, Any], seats: Any = None) -
         source = seat_text_source(row) or {}
         try:
             words = ("" if source.get("status") == "empty" else "(no text of its answer was saved)" if not source
-                     else read_source(root, str(record.get("task_id") or ""), source).decode("utf-8", "replace"))
+                     else read_source(root(), str(record.get("task_id") or ""), source).decode("utf-8", "replace"))
         except (OSError, ValueError, TypeError, KeyError) as exc:
             words = f"(its saved answer could not be read: {exc})"
         found.append({**row, "said": uncounted_said(seat, words), "words": words})

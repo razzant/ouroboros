@@ -48,11 +48,14 @@ def test_a_refusal_that_quotes_the_contract_is_kept_as_words_and_an_earlier_vers
     """One reviewer, one refusal with the contract's own sample: no vote, its words are the seat's saved answer under
     the card's own sentence, and the author gets them whole. The outcome an earlier version saved for the same words
     (24.12.2026, 55a2de65421: a PASS) is returned as it was saved, never scored again."""
+    from ouroboros.review_records import review_failure_facts
     from ouroboros.review_seat_outcome import uncounted_answers
     from ouroboros.tools.review_result import _findings_text
 
     run, _ctx = _produce(tmp_path, REFUSAL, ["result"])
     [actor] = run.actors
+    late = review_failure_facts({**actor, "status": actor["outcome"]["status"], "reported_cause": ""})["reported_cause"]
+    assert actor["reason"] and late.startswith("I reviewed NOTHING")  # its words, not the host's note that none were read
     raw = triad_review.parse_seat_answer({**actor, "text": actor["raw_text"]}, ["result"]).to_dict()
     facts = _facts([raw], surface="result")
     record = ledger.write_record(tmp_path, ledger.build_commit_gate_record(facts, drive_root=tmp_path))
@@ -60,7 +63,7 @@ def test_a_refusal_that_quotes_the_contract_is_kept_as_words_and_an_earlier_vers
     card = _card(record)
     assert (card["transport_status"], card["parse_status"], card["semantic_verdict"]) == ("success", "malformed", "")
     assert [source["role"] for source in card["sources"]] == ["response"] and card["reported_cause"].startswith("I reviewed NOTHING")
-    [seat] = uncounted_answers(tmp_path, record)
+    [seat] = uncounted_answers(lambda: tmp_path, record)
     assert (seat["seat_id"], seat["words"]) == ("seat", REFUSAL)
     ctx = SimpleNamespace(task_id="task-1", drive_root=tmp_path, budget_drive_root=tmp_path)
     handback = _findings_text(ctx, record)
@@ -70,7 +73,7 @@ def test_a_refusal_that_quotes_the_contract_is_kept_as_words_and_an_earlier_vers
     pair = {"final": {"text": "Tests: 14 passed."}, "earlier": {"text": "The lock is never released."}, "votes": False}
     raw = {**raw, "raw_text": "", "usage": {"paired_output": pair}, "outcome": {}, "answers": {}}
     record = ledger.write_record(tmp_path, ledger.build_commit_gate_record(_facts([raw], surface="result"), drive_root=tmp_path))
-    [seat] = uncounted_answers(tmp_path, record)
+    [seat] = uncounted_answers(lambda: tmp_path, record)
     assert seat["words"] == "Tests: 14 passed.\n\nIts earlier report:\n\nThe lock is never released."
     assert [source["role"] for source in _card(record)["sources"]] == ["response"]
 
@@ -117,9 +120,9 @@ def test_an_empty_answer_is_called_empty_and_a_row_that_kept_no_text_is_not(tmp_
 
     raw = triad_review.parse_seat_answer({"slot_id": "s1", "model": "m", "text": ""}, [part]).to_dict()
     record = ledger.write_record(tmp_path, ledger.build_wave_record(_facts([raw], surface=part), surface=part, drive_root=tmp_path))
-    [seat] = uncounted_answers(tmp_path, record)
+    [seat] = uncounted_answers(lambda: tmp_path, record)
     assert seat["words"] == "" and "returned an empty answer" in seat["said"] and _card(record)["sources"] == []
-    [older] = uncounted_answers(tmp_path, {**record, "rows": [{**seat, "source_refs": []}]})
+    [older] = uncounted_answers(lambda: tmp_path, {**record, "rows": [{**seat, "source_refs": []}]})
     assert older["words"] == "(no text of its answer was saved)" and "no verdict could be read" in older["said"]
     ctx = SimpleNamespace()
     _collect_review_findings(ctx, [{"slot_id": "s1", "model": "m", "text": ""}], {"slot_ids": ["s1"], "parts": [(part,)]})
@@ -168,6 +171,8 @@ def test_canonical_pending_settles_late_without_reparse_and_keeps_cost_and_recei
     from ouroboros.review_seat_outcome import room_seat_words
 
     assert room_seat_words(seats[0]) == "change PASS; coupling PASS"
+    unread = {**seats[0], "outcome": {**seats[0]["outcome"], "answers": {"change": {"status": "unanswered"}}}}
+    assert room_seat_words(unread) == "answered without a verdict read here; its full answer is in the retained source"
     live = ledger.build_commit_gate_record(_facts([_parsed(actor)]), record_id=record["record_id"]).to_dict()
     assert review_waiting.outcome_ids(live) == review_waiting.outcome_ids(settled)
     assert review_waiting.outcome_ids(settled)[0].endswith(":" + actor["outcome"]["outcome_id"])

@@ -480,6 +480,7 @@ class ProcessContainer:
         self._protect_owner = lifeline
         self._watch_overload = overload
         self._lifeline = self._watch = None
+        self.peak_rss_bytes = 0  # the most the tree held at a sample of its overload watch, read by its first reap
         self._birth = ""
         self._protection_error = ""
         # ``reap``'s first answer; ``None`` until it starts.
@@ -687,6 +688,7 @@ class ProcessContainer:
                 watch, self._watch = self._watch, None
                 try:
                     self._protection_error = watch.stop() or self._protection_error
+                    self.peak_rss_bytes = watch.peak_bytes
                 except Exception as exc:
                     self._protection_error = f"overload watch stop unconfirmed: {exc}"
         finally:

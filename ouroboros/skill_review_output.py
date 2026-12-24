@@ -118,7 +118,7 @@ def _uncounted(ledger: Any, record_id: str) -> Dict[str, tuple]:
         record = (load_record(ledger, record_id) if ledger and record_id else None) or {}
     except (OSError, ValueError) as exc:
         return {"": ("The review record could not be read, so what its reviewers wrote is unknown.", str(exc))}
-    return {str(row.get("seat_id") or ""): (row["said"], row["words"]) for row in uncounted_answers(ledger, record)}
+    return {str(row.get("seat_id") or ""): (row["said"], row["words"]) for row in uncounted_answers(lambda: ledger, record)}
 
 
 def render_skill_review_block(

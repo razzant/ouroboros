@@ -121,13 +121,11 @@ def successful_ask_answer(detail: dict, run_id: str) -> bool:
             and matching[0].get("deliverable_present") is True)
 
 
-def _valid_fail(row: Any, part: str, *, native_change_reason: bool = False) -> bool:
-    """A FAIL row with an item, a severity and a text explanation (a skill row names its checklist item).
-    Preserve B's change findings as the native parser reads them; extracted rows still need the contracted reason."""
+def _valid_fail(row: Any, part: str) -> bool:
+    """An extracted FAIL row with an item, a severity and a text reason (a skill row names its checklist item)."""
     if not isinstance(row, dict) or str(row.get("verdict") or "").strip().upper() != "FAIL":
         return False
-    item = row.get("item")
-    reason = finding_reason_value(row) if native_change_reason else row.get("reason")
+    item, reason = row.get("item"), row.get("reason")
     if (not isinstance(item, str) or not item.strip() or not isinstance(reason, str) or not reason.strip()
             or str(row.get("severity") or "").strip().lower() not in ("critical", "advisory")):
         return False
@@ -242,13 +240,13 @@ def _parts_text(payload: dict, parts: tuple) -> str:
 
 def _single_reading(reply: str, parts: tuple, severity_policy: Any) -> Optional[str]:
     """Light's reply over one answer, only when it is itself a whole answer the gate can count: its refusal word, its
-    own prose around a list or a lone FAIL that lost its weight is no reading; a critical finding counts beside such a
-    row, as in the reviewer's own list. A coupling matrix is left to the gate's own check; a part the reviewer left
-    out stays left out."""
+    own prose around a list, a form that answers no question or a lone FAIL that lost its weight is no reading; a
+    critical finding counts beside such a row, as in the reviewer's own list. A coupling matrix is left to the gate's
+    own check; a part the reviewer left out stays left out."""
     payload = whole_answer(reply, parts)
     answers = parse_seat_answer({"text": reply}, parts, severity_policy=severity_policy).answers
-    if payload is None or any(answer.get("discarded") and answer["status"] != "responded"
-                              for part, answer in answers.items() if part != "coupling"):
+    if payload is None or not any(answer["status"] == "responded" for answer in answers.values()) or any(
+            answer.get("discarded") and answer["status"] != "responded" for part, answer in answers.items() if part != "coupling"):
         return None
     return _parts_text(payload, parts)
 
@@ -269,25 +267,20 @@ def _extracted_position(text: str, shape: str, parts: tuple, output_schema: Any)
 
 
 def _known_final_blocker(text: str, shape: str, parts: tuple, severity_policy: Any, output_schema: Any) -> dict:
-    """The parts B alone proves blocking, read by the gate's own parser under its severity policy. In an array its
-    valid FAIL rows decide, so a malformed sibling cancels no proven blocker; a coupling matrix stands or falls whole,
-    as the gate reads it. A change block's valid nonempty findings take precedence over its clean flag, just as in
-    ``parse_two_part_answer``. Never a neighbour's PASS."""
+    """The parts B alone proves blocking, read by the gate's own parser under its severity policy: what blocks as a
+    single answer blocks here, however its item or weight is spelled, and a malformed sibling cancels none of it. A row
+    needs an explanation; a coupling matrix stands or falls whole. A change block's findings take precedence over its
+    clean flag, just as in ``parse_two_part_answer``. Never a neighbour's PASS."""
     payload = _paired_payload(text, shape, parts, output_schema) or {}
     blocking: Dict[str, Any] = {}
     for part in parts:
-        rows = payload.get(part)
-        if not isinstance(rows, list):
+        if not isinstance(rows := payload.get(part), list):
             continue
-        if part == "coupling":
-            candidate = {part: rows}
-        else:
-            candidate = {part: [row for row in rows if _valid_fail(row, part, native_change_reason=(part == "change"))]}
-            if not candidate[part]:
-                continue
-        seat = parse_seat_answer({"text": _parts_text(candidate, parts)}, parts, severity_policy=severity_policy)
+        if part != "coupling":
+            rows = [row for row in rows if isinstance(row, dict) and str(finding_reason_value(row)).strip()]
+        seat = parse_seat_answer({"text": _parts_text({part: rows}, parts)}, parts, severity_policy=severity_policy)
         if (seat.answers.get(part) or {}).get("verdict") == "FAIL":
-            blocking.update(candidate)
+            blocking[part] = rows
     return blocking
 
 
@@ -590,4 +583,4 @@ def _extract_verdict_via_light_model(
     usage = dict(usage or {})
     usage["model"] = named
     return (_extracted_position(body, shape, parts, output_schema) if paired
-            else _single_reading(body, parts, severity_policy)), usage
+            else _single_reading(body, _assigned_parts(shape, parts), severity_policy)), usage

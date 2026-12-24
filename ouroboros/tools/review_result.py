@@ -486,15 +486,24 @@ def required_material(ctx: Any, llm_trace: Dict[str, Any], content: str,
 
 
 def _result_rows(ctx: Any) -> List[Dict[str, Any]]:
-    from ouroboros import review_ledger as ledger
-    from ouroboros.review_ledger import advisers_only
-    try:  # advisers alone (Cyber Pro) are heard by their caller and kept, never a review a delivery binds or awaits;
-        # this task's own records alone, before the window (a child's under this root is never this answer's review)
-        return [row for row in ledger.recent_records(ledger.ledger_root(ctx), str(getattr(ctx, "task_id", "") or ""),
-                limit=50, hot_only=True, surface="result", exact_task=True) if not advisers_only(row)]
-    except Exception:
-        log.debug("result records of %s unreadable", getattr(ctx, "task_id", ""), exc_info=True)
-        return []
+    """This task's own result reviews, newest first (a child's under this root is never this answer's), wherever the
+    index keeps them. Advisers alone (Cyber Pro) are heard by their caller and kept, never a review a delivery binds or
+    awaits. What of the index could not be read (a file nobody could open: twice) stays named in
+    ``ctx._result_rows_gaps``."""
+    from ouroboros.review_history import DAMAGED_ROWS, task_rows
+    from ouroboros.review_ledger import advisers_only, ledger_root
+
+    rows, gaps, task_id = [], set(), str(getattr(ctx, "task_id", "") or "")
+    for _ in range(2 if task_id else 0):  # a file being replaced heals at the second look
+        try:
+            rows, gaps = task_rows(ledger_root(ctx), task_id, surface="result")
+        except Exception as exc:
+            log.warning("result records of %s unreadable", task_id, exc_info=True)
+            rows, gaps = [], {type(exc).__name__}
+        if not gaps - DAMAGED_ROWS:
+            break
+    ctx._result_rows_gaps = sorted(gaps)
+    return [row for row in rows if not advisers_only(row)]
 
 
 def settled_result_record(ctx: Any, subject_sha: str, rows: Optional[List[Dict[str, Any]]] = None, *,
@@ -716,7 +725,7 @@ def _outcome_lines(ctx: Any, record: Dict[str, Any], fresh: Optional[set] = None
     from ouroboros.review_ledger import ledger_root
     from ouroboros.review_seat_outcome import uncounted_answers
 
-    lines += [f"{row['said']}\n{row['words']}".rstrip() for row in uncounted_answers(ledger_root(ctx), record, fresh)]
+    lines += [f"{row['said']}\n{row['words']}".rstrip() for row in uncounted_answers(lambda: ledger_root(ctx), record, fresh)]
     if offers := _result_with_stopped_offers(ctx, record, reused=True)["continuable_seats"]:
         lines.append("Stopped reviewers you may continue: review_change(review_reference="
                      + json.dumps({"record_id": record.get("record_id"), "task_id": record.get("task_id"), "surface": "result"})
@@ -1271,7 +1280,7 @@ def _presence_result_review(ctx: Any, content: str, llm_trace: Dict[str, Any], s
             return False
         if _reserve_refused(ctx, llm_trace, outcome):  # the reserve began while it was sending: its speech leaves
             return False
-        rows = _result_rows(ctx)  # one index read: a second could miss the row a rotation moved meanwhile
+        rows = _result_rows(ctx)  # one index read for both questions
         record = settled_result_record(ctx, subject.diff_sha, rows) or (  # else its $0 refusal, read as delivery reads it
             settled_result_record(ctx, subject.diff_sha, rows, refusal=True)
             if outcome.get("state") != "pending" and not _unread(ctx) else None)
@@ -1395,6 +1404,7 @@ def result_review_at_delivery(ctx: Any, content: str, llm_trace: Dict[str, Any],
     (owner, 18.10). A child is never forced a review; Presence speech is never held (``_presence_result_review``). Each
     delivery records why it reviewed or did not (``record_review_decision``)."""
     from ouroboros.config import get_task_review_mode
+    from ouroboros.review_history import DAMAGED_ROWS
 
     if get_task_review_mode() == "off":
         record_review_decision(llm_trace, "mode_off", ctx=ctx)
@@ -1402,8 +1412,11 @@ def result_review_at_delivery(ctx: Any, content: str, llm_trace: Dict[str, Any],
     rows = _result_rows(ctx)
     produced = produced_material(ctx) if get_task_review_mode() == "required" and _is_root(ctx) else None
     required = required_material(ctx, llm_trace, content, produced=produced) if produced is not None else ""
+    gaps = [] if rows else ctx._result_rows_gaps  # what may hide a review of this task: a file nobody could open is an
+    partly = f"review records read in part: {', '.join(gaps)}" if gaps else ""  # unknown, a damaged row only a note
     if not required and not rows:
-        record_review_decision(llm_trace, "no_production" if produced is not None else "not_requested", ctx=ctx)
+        record_review_decision(llm_trace, "records_unread" if set(gaps) - DAMAGED_ROWS else "no_production"
+                               if produced is not None else "not_requested", partly, ctx=ctx)
         return False
     from ouroboros.body_candidate import serving_repo_dir_for
     from ouroboros.tools.review_change import ReviewChangeArgumentError
@@ -1414,7 +1427,7 @@ def result_review_at_delivery(ctx: Any, content: str, llm_trace: Dict[str, Any],
     except ReviewChangeArgumentError as exc:
         record_review_decision(llm_trace, "nothing_to_review", str(exc), ctx=ctx)
         return False
-    record_review_decision(llm_trace, required or "review_run", ctx=ctx)
+    record_review_decision(llm_trace, required or "review_run", partly, ctx=ctx)
     _supersede_other_result_runs(llm_trace, subject.diff_sha)
     refused = getattr(ctx, "_result_review_refused", None) or {}
     ctx._result_review_unread = ""
