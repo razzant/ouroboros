@@ -742,10 +742,9 @@ def get_tools() -> List[ToolEntry]:
             {
                 "name": "journal_write",
                 "description": (
-                    "Append a milestone entry to the current project's durable journal. "
-                    "kind: start | checkpoint | blocked | done | note. The journal is the "
-                    "project's long-term progress memory (survives task restarts; feeds "
-                    "the owner-visible project digest)."
+                    "Append a milestone entry to the current project's durable journal, the "
+                    "project's long-term memory of its progress: it survives restarts, and later work here starts "
+                    "with its latest entries in view. Writing it sends nobody a message."
                 ),
                 "parameters": {
                     "type": "object",

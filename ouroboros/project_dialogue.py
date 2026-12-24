@@ -590,6 +590,9 @@ ROUTING_REFUSAL_CAUSES: Dict[str, str] = {
     "skill_repair_admission_unwritable": "the skill repair request could not be recorded",
     "repair_promotion_failed": "the skill repair request could not be started",
     "task_acceptance_fence": "the task tree is closing after its author stopped it",
+    "restart_intake_closed": "a restart is under way and takes no new work",
+    "restart_admission_unconfirmed": "a restart began before the queue could save it",
+    "billing_authority_unavailable": "the spending record could not be read",
     "invalid_task_depth": "the task depth was invalid",
     # Work a linked Ouroboros's letter began may not start separately billed work outside that
     # letter's ceiling and billing group (peer_letters.separate_work_refusal); the owner starts it.

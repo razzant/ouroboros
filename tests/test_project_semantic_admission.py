@@ -531,6 +531,35 @@ def test_subagent_foreign_reservation_reason_never_becomes_acceptance_refusal():
         assert result["reason_code"] == reason and result["persist_result"] is False
 
 
+@pytest.mark.parametrize("blocked, code, said", [
+    ({"_admission_blocked": "restart_intake_closed"}, "restart_intake_closed", "not scheduled: a restart is under way"),
+    ({"_admission_blocked": "billing_authority_unavailable"}, "billing_authority_unavailable",
+     "not scheduled: the spending record could not be read"),
+    ({"_admission_blocked": "restart_admission_unconfirmed"}, "restart_admission_unconfirmed",
+     "not confirmed: a restart began before the queue could save it; the saved queue may still hold it"),
+    ({"_admission_blocked": "a_later_code", "_admission_detail": "the row left the queue"}, "a_later_code",
+     "not scheduled: the row left the queue"),
+    ({"_admission_blocked": "a_later_code"}, "a_later_code", "not scheduled: a_later_code"),
+])
+def test_a_refused_child_is_told_the_queues_own_reason_never_an_ending_of_its_root(blocked, code, said):
+    from supervisor.task_admission import scheduled_admission_rejection
+
+    result = scheduled_admission_rejection(blocked, project_id="", root_task_id="root")
+    assert result["reason_code"] == code and said in result["detail"] and result["persist_result"] is True
+    assert "closing" not in result["detail"] and result["extra_fields"] == {}
+
+
+def test_a_child_refused_by_its_roots_ending_keeps_the_fences_identity():
+    from supervisor.task_admission import scheduled_admission_rejection
+
+    result = scheduled_admission_rejection(
+        {"_admission_blocked": "task_acceptance_fence", "_acceptance_fence_token": "t", "_acceptance_fence_status": "sealed"},
+        project_id="", root_task_id="root")
+    assert result["detail"] == "Subagent not scheduled: the task tree is closing after its author stopped it."
+    assert result["reason_code"] == "task_acceptance_fence"
+    assert result["extra_fields"] == {"acceptance_fence_token": "t", "acceptance_fence_status": "sealed"}
+
+
 def corrupt_neighbor(root, **fields):
     path = registry._registry_path(root)
     data = json.loads(path.read_text(encoding="utf-8"))

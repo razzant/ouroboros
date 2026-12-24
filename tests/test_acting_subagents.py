@@ -1144,8 +1144,11 @@ def test_a_folder_inside_a_repository_is_refused_with_the_workspace_code_naming_
     for surface in ("external_workspace", "self_worktree"):
         constraint, _root, _mode, detail = admit(surface, proj / "sub")
         assert constraint["mode"] == "local_readonly_subagent"
-        assert detail == ("Subagent rejected: invalid external workspace: "
-                          f"workspace_root must be the git worktree root: {proj.resolve()}")
+        assert detail.startswith("Subagent rejected: invalid external workspace: "
+                                 f"workspace_root must be the git worktree root: {proj.resolve()}. ")
+        # What works is named by the argument this surface reads, and it does work.
+        argument = "write_root" if surface == "external_workspace" else "workspace_root"
+        assert f"{argument}={proj.resolve()}, " in detail and detail.endswith("with the subfolder named in its objective.")
         assert detail.reason_code == "subagent_workspace_unprepared"
     assert admit("external_workspace", proj)[3] == ""
     stale = admit("external_workspace", proj, base_sha="0" * 40)[3]
