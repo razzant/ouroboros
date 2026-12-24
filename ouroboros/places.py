@@ -187,6 +187,9 @@ def _decode(value: Any, connection: Any = None) -> Place:
             if isinstance(connection, Mapping) and connection.get("written_revision") == revision else revision)
         for name, cls in (("wakes", WakeItem), ("notes", NoteEntry), ("owner_accounts", OwnerAccount)):
             data[name] = tuple(cls(**item) for item in data.get(name, ()))
+        # An older door stored an explicit null, refused now, as it came: read it as an omitted account, the place's own.
+        data["owner_accounts"] = tuple(a if a.account_id is not None else replace(a, account_id=data.get("account_id", ""))
+                                       for a in data["owner_accounts"])
         for name in ("context_topics", "legacy_binding_ids"):
             data[name] = tuple(data.get(name, ()))
         return _validate(Place(**data))
@@ -1110,10 +1113,15 @@ def _change_place(old: Place | None, action: str, author: str, values: dict) -> 
                              "a linked Ouroboros is an agent, never an owner account")
         actor = values.get("platform_actor_id", "")
         account = values.get("account_id", old.account_id)
-        if not isinstance(actor, str) or not actor.strip():
+        if not isinstance(actor, str) or not actor.strip() or not isinstance(account, str):
             raise PlaceError("place_account_invalid", "platform_actor_id/account_id")
         entries = tuple(a for a in old.owner_accounts if (a.platform_actor_id, a.account_id) != (actor, account))
         if action == "confirm_owner_account":
             entries += (OwnerAccount(actor, str(values.get("label", "")), utc_now_iso(), account),)
+        elif len(entries) == len(old.owner_accounts):
+            scopes = [a.account_id for a in old.owner_accounts if a.platform_actor_id == actor]
+            raise PlaceError("place_account_not_confirmed", "platform_actor_id/account_id",
+                             f"place_account_not_confirmed: {actor} is not confirmed for account_id {account!r} here"
+                             + (f"; it is for {', '.join(map(repr, scopes))}." if scopes else "."))
         return replace(old, owner_accounts=entries)
     raise PlaceError("place_action_invalid", "action")

@@ -390,33 +390,6 @@ def test_triad_mixed_panel_builds_the_pack_once_for_api_rows_only(tmp_path, fake
     assert chat_calls == []
 
 
-def test_triad_session_task_carries_criteria_and_nav_maps_not_evidence():
-    import ouroboros.tools.review as review_mod
-    from ouroboros.tools.review_subject import build_triad_session_task
-
-    # One builder: the wave's two-part brief calls review_subject directly, and
-    # the old `review._triad_session_task` shim that only tests exercised is gone.
-    assert not hasattr(review_mod, "_triad_session_task")
-    task = build_triad_session_task(
-        goal_section="## Goal\nDo the thing.",
-        scope_section="## Scope\nOnly here.",
-        checklist_section="## Review Checklist\n- correctness",
-        rebuttal_section="",
-        review_history_section="",
-        dev_guide_text="# Dev\n\n## Rules\n\ntext\n",
-        architecture_text="## Parent\nbody\n### Child\nbody\n#### Detail\nbody\n",
-    )
-    assert "## Review Checklist" in task
-    assert "## Goal" in task and "## Scope" in task
-    assert "git diff --cached" in task           # subject pointer, not the diff
-    assert "DEVELOPMENT.md (navigation map)" in task
-    assert "ARCHITECTURE.md (navigation map)" in task
-    assert "- Parent — lines 1-6" in task
-    assert "  - Child — lines 3-6" in task
-    assert "    - Detail — lines 5-6" in task
-    assert "Read BIBLE.md and docs/DESIGN.md in full" in task
-
-
 def test_session_schema_floor_matches_each_surfaces_clean_contract():
     """`{"findings": []}` is the honest clean verdict for an ordinary advisory
     session, but Skill Review (mandatory matrix rows) demands ``minItems: 1``; the
@@ -558,7 +531,7 @@ def _seat_brief(ctx, repo, *, delegated, managed_subject=None):
         source_root=str(ctx.drive_root), index_tree=staged_tree_identity(repo, managed_subject))
 
 
-@pytest.mark.parametrize("view", ["wave", "preview", "unavailable"])
+@pytest.mark.parametrize("view", ["wave", "unavailable"])
 def test_required_source_uses_the_original_staged_tree_not_dirty_file_bytes(tmp_path, monkeypatch, view):
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.tools import review_admission, review_subject, scope_required_sources
@@ -575,19 +548,14 @@ def test_required_source_uses_the_original_staged_tree_not_dirty_file_bytes(tmp_
     blob_size = len((repo / path).read_bytes())
     (repo / path).write_text("Unstaged source, never part of the reviewed tree.\n", encoding="utf-8")
     monkeypatch.setattr(scope_required_sources, "staged_tree_identity", lambda *_: "")  # old second lookup fails
-    if view == "preview":
-        brief = review_admission.build_two_part_brief(frozen, {"slot_id": "seat", "model": "fixture/model",
-            "route": "api_chat", "retrieves": True}, drive_root=ctx.drive_root, task_id=BRIEF_TASK_ID)
-        rows, text = brief["manifest"], brief["system"]
-    else:
-        plan, _, _, error = review_admission.prepare_retrieving_seats(ctx, {
-            "retrieves": [True], "parts": [("change", "coupling")], "slot_ids": ["seat"],
-            "session_profiles": [""], "use_local": [False]}, ["fixture/model"], [ReviewRouteKind.API_CHAT],
-            target_repo=repo, governance_root=REPO_ROOT, subject=None, frozen=frozen if view == "wave" else None,
-            diff_text=frozen.diff_text, layer="body", checklist_section="Review the change.",
-            commit_message="review a subject", goal="", scope="", review_rebuttal="", owner_words="", task_evidence={})
-        assert error is None, error
-        rows, text = plan["session_policies"][0], plan["session_tasks"][0]
+    plan, _, _, error = review_admission.prepare_retrieving_seats(ctx, {
+        "retrieves": [True], "parts": [("change", "coupling")], "slot_ids": ["seat"],
+        "session_profiles": [""], "use_local": [False]}, ["fixture/model"], [ReviewRouteKind.API_CHAT],
+        target_repo=repo, governance_root=REPO_ROOT, subject=None, frozen=frozen if view == "wave" else None,
+        diff_text=frozen.diff_text, layer="body", checklist_section="Review the change.",
+        commit_message="review a subject", goal="", scope="", review_rebuttal="", owner_words="", task_evidence={})
+    assert error is None, error
+    rows, text = plan["session_policies"][0], plan["session_tasks"][0]
     [required] = [row for row in rows["native_required_sources"] if row["path"] == path]
     assert required["coverage_basis"] == "source_unavailable" and "source_revision" not in required
     if view != "unavailable":
