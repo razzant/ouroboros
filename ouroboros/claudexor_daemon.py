@@ -840,6 +840,9 @@ class OwnedClaudexorDaemon:
             self.panic_stop(request_only=True)
 
     def _wait_for_start(self, generation: int, startup_wait_sec: Optional[float]) -> Any:
+        """Wait for the engine's authenticated address while a start of this installation lives, within the caller's
+        allowance. A model call brings its whole transport time, so past the shared startup window (the time in which a
+        loser of the writer election still meets the winner) the wait ends as soon as no live start is left."""
         from ouroboros.gateways.claudexor import _OBSERVATION_READ_TIMEOUT, SHORT_POLL_TIMEOUT_SEC, ClaudexorUnavailable
 
         wait = _SPAWN_WAIT_SEC if startup_wait_sec is None else max(0.0, float(startup_wait_sec))
@@ -847,7 +850,8 @@ class OwnedClaudexorDaemon:
         deadline = started + wait
         caller = getattr(self._attach, "deadline", None)  # the attaching caller's own allowance ends it sooner
         if caller is not None and caller < deadline:
-            deadline, wait = caller, max(0.0, caller - started)
+            deadline = caller
+        census_at = started + _SPAWN_WAIT_SEC
         while True:
             self._check_start_generation(generation)
             remaining = deadline - time.monotonic()
@@ -856,10 +860,15 @@ class OwnedClaudexorDaemon:
             endpoint = self._alive_endpoint(timeout_sec=min(remaining, SHORT_POLL_TIMEOUT_SEC))
             if endpoint is not None:
                 return self._accept_endpoint(endpoint, generation)
-            remaining = deadline - time.monotonic()
-            if remaining > 0:
-                time.sleep(min(_SPAWN_POLL_SEC, remaining))
+            now, own = time.monotonic(), self._proc
+            if now >= census_at and (own is None or own.poll() is not None):  # our own child does not run
+                if not self._startup_pids():
+                    break
+                census_at = now + _SPAWN_WAIT_SEC  # a peer's start lives: its custody is read once a window
+            if deadline > now:
+                time.sleep(min(_SPAWN_POLL_SEC, deadline - now))
         self._check_start_generation(generation)
+        wait = time.monotonic() - started
         pids = self._startup_pids()
         detail = self._startup_diagnostic(pids)
         if pids:  # a live listener that accepted and stayed silent is not answering, not starting
@@ -1416,7 +1425,7 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
                         else daemon.ensure_running(startup_wait_sec=startup_wait_sec))
             proven = True
         except ClaudexorUnavailable as exc:
-            unanswered = exc.code in ("daemon_not_answering", "daemon_starting")
+            unanswered = exc.code in ("daemon_not_answering", "daemon_starting", "runtime_install_in_progress")
             if deadline is None or not unanswered or time.monotonic() >= deadline:
                 raise
             time.sleep(min(_ADMISSION_POLL_SEC, max(0.0, deadline - time.monotonic())))

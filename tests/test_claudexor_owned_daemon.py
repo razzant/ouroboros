@@ -2884,9 +2884,10 @@ def test_first_spawn_loser_attaches_to_the_winners_endpoint(monkeypatch, tmp_pat
     assert manager.stop() is False
 
 
+@pytest.mark.parametrize("allowance", [None, 2700.0])  # the shared window, and a model call's whole transport time
 def test_exited_spawn_times_out_cleanly_with_bounded_liveness_probes(
-        monkeypatch, tmp_path):
-    """An exited child is forgotten only after the shared startup window."""
+        monkeypatch, tmp_path, allowance):
+    """An exited child is forgotten only after the shared startup window; no caller's allowance waits for it longer."""
     from ouroboros import claudexor_runtime as runtime
     from ouroboros.gateways import claudexor as gateway_mod
     from ouroboros.gateways.claudexor import (
@@ -2969,16 +2970,15 @@ def test_exited_spawn_times_out_cleanly_with_bounded_liveness_probes(
 
     manager = owned.OwnedClaudexorDaemon()
     with pytest.raises(ClaudexorUnavailable) as err:
-        manager.ensure_running()
+        manager.ensure_running(startup_wait_sec=allowance)
 
     assert err.value.code == "daemon_spawn_failed"
     assert "poll=1" in str(err.value)
     assert "startup log interval=0..18 bytes" in str(err.value)
     assert handshake_bounds
     assert clock.now == pytest.approx(owned._SPAWN_WAIT_SEC)
-    assert all(started < owned._SPAWN_WAIT_SEC for started, _bound in handshake_bounds)
     assert all(
-        0 < bound <= min(owned._SPAWN_WAIT_SEC - started, SHORT_POLL_TIMEOUT_SEC)
+        0 < bound <= min((allowance or owned._SPAWN_WAIT_SEC) - started, SHORT_POLL_TIMEOUT_SEC)
         for started, bound in handshake_bounds
     )
     assert child.terminated == 0
@@ -2986,6 +2986,33 @@ def test_exited_spawn_times_out_cleanly_with_bounded_liveness_probes(
 
     manager._classify_liveness()
     assert handshake_bounds[-1] == (clock.now, None)
+
+
+@pytest.mark.parametrize(("own_until", "peer_until", "census"), [
+    (50.0, 0.0, [50.0, 50.0]),  # our own child: its handle tells, the custody file is read once it has exited
+    (0.0, 50.0, [20.0, 40.0, 60.0, 60.0]),  # a peer's start we joined: the custody file is read once a window
+])
+def test_a_start_is_waited_for_while_it_lives_and_no_longer(monkeypatch, own_until, peer_until, census):
+    from types import SimpleNamespace
+
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(owned, "time", SimpleNamespace(
+        monotonic=lambda: clock.now, sleep=lambda seconds: setattr(clock, "now", clock.now + seconds)))
+    monkeypatch.setattr(owned, "_SPAWN_WAIT_SEC", 20.0)
+    monkeypatch.setattr(owned, "_SPAWN_POLL_SEC", 0.5)
+    manager, read_at = owned.OwnedClaudexorDaemon(), []
+    if own_until:
+        manager._proc = SimpleNamespace(pid=7, poll=lambda: None if clock.now < own_until else 1)
+    monkeypatch.setattr(manager, "_startup_pids", lambda: (
+        read_at.append(clock.now), {8} if clock.now < peer_until else set())[1])
+    monkeypatch.setattr(manager, "_alive_endpoint", lambda **_kw: None)
+    monkeypatch.setattr(manager, "_startup_diagnostic", lambda _pids: "fixture")
+    monkeypatch.setattr(manager, "_settle_exited_child", lambda **_kw: None)
+    with pytest.raises(ClaudexorUnavailable, match=f"after {census[-1]:.1f}s; fixture") as err:
+        manager._wait_for_start(manager._generation, 2700.0)
+    assert err.value.code == "daemon_spawn_failed" and read_at == census
 
 
 def test_dead_owned_daemon_is_restarted_and_reconciled(monkeypatch, tmp_path):

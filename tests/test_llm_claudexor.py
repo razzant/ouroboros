@@ -300,7 +300,7 @@ def test_lost_create_reply_rejoins_without_second_physical_attempt(setup):
     assert [row["state"] for row in ledger(root)] == ["settled"]
 
 
-@pytest.mark.parametrize("fault", ["stall_then_ready", "deadline", "forbidden"])
+@pytest.mark.parametrize("fault", ["stall_then_ready", "install_then_ready", "deadline", "forbidden"])
 def test_precreate_handshake_waits_only_for_unanswered_transport(setup, monkeypatch, fault):
     root, gateway, client = setup
     clock, calls = [0.0], []
@@ -311,13 +311,15 @@ def test_precreate_handshake_waits_only_for_unanswered_transport(setup, monkeypa
         calls.append(bounds)
         if fault == "forbidden":
             raise ClaudexorUnavailable("forbidden", "refused", status_code=403)
+        if len(calls) == 1 and fault == "install_then_ready":
+            raise ClaudexorUnavailable("runtime_install_in_progress", "another process is installing the managed runtime")
         if len(calls) == 1 or fault == "deadline":
             clock[0] += 0.1
             raise ClaudexorUnavailable("daemon_unreachable", "handshake unanswered", observation_timeout=True)
         return gateway
 
     monkeypatch.setattr(transport, "ensure_owned_gateway", ensure)
-    if fault == "stall_then_ready":
+    if fault.endswith("then_ready"):
         answer, _usage = client.chat([], MODEL, timeout=0.3)
         assert answer["content"] == "Ответ 🐍"
         assert len(calls) == 2 and len(gateway.creates) == 1

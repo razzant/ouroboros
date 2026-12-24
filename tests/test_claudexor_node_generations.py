@@ -202,6 +202,50 @@ def test_reviewed_node_waits_for_no_engine_install_and_accepts_a_peer_node_only_
     assert busy.value.code == "runtime_install_in_progress" and fetches == []
 
 
+@pytest.mark.parametrize(("alive", "held", "aged", "taken"), [
+    (False, False, False, True),  # killed in the middle of an install: free at once
+    (True, True, True, False),  # still installing, however long
+    (True, False, False, False),  # its PID may belong to another program since: not for half an hour
+    (True, False, True, True),  # then its age frees it
+])
+def test_an_installers_lock_lives_as_long_as_the_installer(tmp_path, monkeypatch, alive, held, aged, taken):
+    """The lock as an earlier version took it: the same call without the owner-aware rule."""
+    import ouroboros.platform_layer as platform
+    pin, fetches = _fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(runtime, "_INSTALL_LOCK_WAIT_SEC", 0)
+    monkeypatch.setattr(platform, "pid_is_alive", lambda pid: alive and pid == 4242)
+    lock = runtime.managed_runtime_root() / "install.lock"
+    fd = platform.acquire_exclusive_file_lock(
+        lock, metadata=f"pid=4242 version={pin.version} build_sha={pin.build_sha}\n")
+    if not held:
+        os.close(fd)  # its process ended, the file stayed
+    if aged:
+        os.utime(lock, (0, 0))
+    manager = runtime.ClaudexorRuntimeManager(pin)
+    assert (manager.status()["state"] == "installing") is (alive and not aged)
+    if taken:
+        manager._install(pin, node_only=True)
+        assert len(fetches) == 1 and not lock.exists()
+    else:
+        with pytest.raises(runtime.ClaudexorRuntimeError) as busy:
+            manager._install(pin, node_only=True)
+        assert busy.value.code == "runtime_install_in_progress" and fetches == []
+    if held:
+        platform.release_exclusive_file_lock(lock, fd)
+
+
+def test_a_lock_that_cannot_be_taken_is_not_called_another_install(tmp_path, monkeypatch):
+    """Nobody installs, so nothing waits for it: the refusal says what stands in the way."""
+    import ouroboros.platform_layer as platform
+    from ouroboros.llm_claudexor import DAEMON_UNANSWERED_CODES
+    pin, _fetches = _fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(platform, "acquire_exclusive_file_lock",
+                        lambda *_args, outcome, **_kwargs: outcome.update(reason="permission"))
+    with pytest.raises(runtime.ClaudexorRuntimeError, match=r"install\.lock cannot be locked \(permission\)") as busy:
+        runtime.ClaudexorRuntimeManager(pin)._install(pin, node_only=True)
+    assert busy.value.code == "runtime_install_lock_failed" and busy.value.code not in DAEMON_UNANSWERED_CODES
+
+
 def _bytes_of(folder):
     return {str(p.relative_to(folder)): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
 
