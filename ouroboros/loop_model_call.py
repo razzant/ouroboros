@@ -237,7 +237,7 @@ def _run_cross_model_fallback_chain(
     acting_role, recovery = str(getattr(context_fit_plan, "model_role", "") or ""), RecoveryRoutes(accumulated_usage, round_idx)
     rows = _route_candidates(slot, active_model, active_use_local, acting_role, waiter) if routes is None else routes
     long = [(active_model, acting_role or "main", active_use_local, True)] if sized else []  # routes too long above Nano, the acting one first
-    tried, skipped, recovering_output = [], [], output_recovery.ready_for_fallback(accumulated_usage)  # skips: this walk's
+    tried, skipped, recovering_output = [], {}, output_recovery.ready_for_fallback(accumulated_usage)  # skips: this walk's, a row a route
     previous_model, previous_use_local, kept = active_model, active_use_local, turn_reason(accumulated_usage)
     msg, adopted, fresh, restore_cause, skip, mixed = None, False, True, False, None, False
 
@@ -258,7 +258,7 @@ def _run_cross_model_fallback_chain(
             recovery.report_skip(binding, *held, lambda why: emit_progress(f"⚡ Fallback: the request to {asked} was not sent: {why}."))
             continue
         reason = str(accumulated_usage.get("_last_llm_error_kind") or "")
-        previous = (f" after the request to {skipped[-1]['route']} was not sent." if skip else
+        previous = (f" after the request to {skip['route']} was not sent." if skip else
                     fallback_reason_text(accumulated_usage, previous_model, previous_use_local, entry=not tried, fresh=fresh))
         _disclose_unknown(accumulated_usage, messages, "The previous attempt ended without a usable answer; the host is trying a configured alternative.")
         rest, last = [*rows, *long][index + 1:], binding[0] if index >= len(rows) else ""
@@ -297,7 +297,7 @@ def _run_cross_model_fallback_chain(
             if not last and candidate_call.active_context_mode != "nano" and accumulated_usage.get("_last_llm_error_kind") == "context_overflow":
                 long.append(rows[index])
             if skip:
-                skipped.append({**skip, "route": asked, "model": fallback_model})
+                skip = skipped[asked] = {**skip, "route": asked, "model": fallback_model}  # asked again in Nano, a route keeps one row, the last
             elif not mixed:
                 reached = candidate_failure
                 if candidate_failure:
@@ -391,8 +391,8 @@ def _run_cross_model_fallback_chain(
             and accumulated_usage.get("_last_llm_error_kind") not in (CODEX_CONTENT_POLICY_DENIED, HOST_DISPATCH_WITHHELD)):
         accumulated_usage[RESOURCE_REFUSAL_KEY] = terminal_deferral.terminal(
             owner_wait="not_asked" if terminal_deferral is deferred and _asks_owner() else "not_allowed",
-            fallbacks_tried=[model for model in tried if model not in {row["model"] for row in skipped if "words" in row}])
-        if unsent := [row for row in skipped if "words" in row]:  # not sent, never "tried without an answer"
+            fallbacks_tried=[model for model in tried if model not in {row["model"] for row in skipped.values() if "words" in row}])
+        if unsent := [row for row in skipped.values() if "words" in row]:  # not sent, never "tried without an answer"
             accumulated_usage[FALLBACK_PRESEND_SIZE_KEY] = {"skipped": unsent, "trailing_skip": bool(skip)}
     if (msg is None and kept_entry and terminal_deferral is None and not recovering_output and not _walk_fenced(slot, accumulated_usage)
             and not accumulated_usage.get("_pending_transport_outcome")):
@@ -400,8 +400,8 @@ def _run_cross_model_fallback_chain(
             accumulated_usage.update(deciding["restored"])
             accumulated_usage[FALLBACK_PRESEND_SIZE_KEY] = {key: deciding.get(key) for key in ("failure", "size", "withheld")}
         received = {"reached": reached} if received_terminal_failure(reached) else {}
-        if skipped and (received or FALLBACK_PRESEND_SIZE_KEY in accumulated_usage or any("words" in row for row in skipped)):
-            accumulated_usage.setdefault(FALLBACK_PRESEND_SIZE_KEY, {}).update(skipped=skipped, trailing_skip=bool(skip), **received)
+        if skipped and (received or FALLBACK_PRESEND_SIZE_KEY in accumulated_usage or any("words" in row for row in skipped.values())):
+            accumulated_usage.setdefault(FALLBACK_PRESEND_SIZE_KEY, {}).update(skipped=[*skipped.values()], trailing_skip=bool(skip), **received)
         for key in (RETRY_WALL_EXHAUSTED_KEY, RETRY_ATTEMPTS_SPENT_KEY):
             if entry["restored"][key]:  # a recap would dial the still-acting route
                 accumulated_usage[key] = True
