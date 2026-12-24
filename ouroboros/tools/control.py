@@ -504,7 +504,7 @@ def get_tools() -> List[ToolEntry]:
                 "summary": {"type": "string", "default": "",
                             "description": "One plain sentence for the owner, in the owner's language: what this note tells that work."},
                 "quote": {"type": "array", "items": {"type": "string"}, "default": [],
-                          "description": "Owner row addresses: owner_quote_handles, or any you may read (a card answer: held only). Exact words and files travel together."},
+                          "description": "Owner row addresses: owner_quote_handles, or any you may read (a card answer: held only). Exact words and files go together."},
                 "arrival": {"type": ["boolean", "string"], "default": False,
                             "description": "Place focus only: hand one work the exact message as it arrived. Your human's own words stay theirs, for any work; "
                                            "any other is context, for this conversation's. true: the opening message; a string: a later source_event_id "

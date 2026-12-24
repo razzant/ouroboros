@@ -585,7 +585,7 @@ def _quote_body(row: dict, line: str, living: dict | None = None, root=None, *,
         body += quote_context({k: v for k, v in reply.items() if k != "excerpt"}, cited)
         if citation := excerpt_citation(reply):
             body += "\n" + citation
-    if facts := place_message_facts(row, parent_reader="the reference above" if isinstance(reply, dict) and reply.get("text") else ""):
+    if facts := place_message_facts(owner_source_row(row), parent_reader="the reference above" if isinstance(reply, dict) and reply.get("text") else ""):
         body += "\n" + facts  # a selected passage, a link behind a word, an album: what its own room shows beside the words
     if card and card.get("text") and not row.get("late_answer"):
         frame = (f"{card.get('author')}: {card['text']}"

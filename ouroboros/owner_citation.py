@@ -167,15 +167,21 @@ def sent_time(row: Mapping[str, Any]) -> str:
     return (writing_key(row)[0] or "") if row_provenance(row) == "place" and _mapping(row.get("transport")) else ""
 
 
-def _answers(row: Mapping[str, Any]) -> Optional[Dict[str, str]]:
-    """What a place's message answers, under its own author. Its room is named: another room's work reads this. So is the
-    passage selected in it: "yes" to the second of two questions is no answer to the first, for a Safety check too."""
+def _answers(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """What a place's message answers, under its own author. Its room is named: another room's work reads this. A passage
+    selected in it is this message's own (``excerpt``, as a Reply in the app keeps it): "yes" to the second of two
+    questions is no answer to the first, whoever reads the word next."""
+    from ouroboros.owner_relay import SOURCE_AVAILABLE
     from ouroboros.presence_message_facts import reply_target
 
     message = _mapping(_mapping(row.get("transport")).get("message"))
-    target, selected = reply_target(message, room=f"room {row.get('chat_id')}"), _mapping(message.get("quote")).get("text")
-    if target and isinstance(selected, str) and selected.strip() and selected != target["text"]:
-        target["author"] = f"{target['author'] or 'author not recorded'} (passage selected: {json.dumps(selected, ensure_ascii=False)})"
+    target, quote = reply_target(message, room=f"room {row.get('chat_id')}"), _mapping(message.get("quote"))
+    selected, at = quote.get("text"), quote.get("position")
+    if target and target["text"] and isinstance(selected, str) and selected.strip():
+        before, found, _after = target["text"].partition(selected)
+        at = at if type(at) is int and at >= 0 else len(before.encode("utf-16-le")) // 2 if found else None
+        if at is not None:
+            target.update({"excerpt": {"text": selected, "start_utf16": at}, SOURCE_AVAILABLE: True})
     return target
 
 

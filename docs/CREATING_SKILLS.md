@@ -1701,7 +1701,8 @@ context lists them all, and it may hand this exact message to one (`tell_task(ar
 `arrival="<source_event_id>"` for a later message of that conversation delivered to it). So does
 living work that is not reading at that moment (preparing, past its final close): its waking
 message is never only heard. Queued, held, cancelling,
-owner-paused and money-paused work receives nothing and is not resumed. Each arrival has one
+owner-paused and money-paused work receives nothing and is not resumed (a turn can still leave
+your human's own message with it, quoted). Each arrival has one
 holder, recorded on its room row before any mail is written: a retry after a lost answer goes to
 that holder alone, and one whose effect there cannot be proven goes to a focus that is told so,
 never to another work.
@@ -1761,9 +1762,10 @@ owner's ordinary work related to the source binding: they keep the owner's tools
 admission, and the place lists, reads and cancels them. A place's `tell_task` reaches any
 running work as a task's words, signed with the place and who opened the turn it comes from:
 context the work judges, never an owner directive. Your human's own message goes with it exactly,
-as their words, when the turn names it in `quote` (or hands it over with `arrival`): the turn sees the
-address of theirs that opened it, and the host checks the account, edits, deletions and your own posts
-then. The host passes none on to another room by itself. Nothing
+as their words, when the turn names it in `quote`, or gives it with `arrival` to a work of another
+room or one that reads nothing now. The turn sees the address of theirs that opened it; the host
+checks the account, edits, deletions and your own posts before it quotes. It passes none on to
+another room by itself. Nothing
 gives this work an automatic external-final route. Inline `wait_for_answer=true`
 uses the narrow Presence continuation park: idle custody lends conversation and
 active slot, then reacquires both before reentry; otherwise it waits holding

@@ -1491,7 +1491,9 @@ def words_stamp(row: Mapping[str, Any], *, typed_stamps: bool = True) -> str:
                  "not my human's words"]
     else:  # a host notice, or mail whose writer left no kind, never stands as "owner" (``safety_evidence.stamp_voice``)
         from ouroboros.safety_evidence import stamp_voice, stamp_when
-        stamp = [stamp_when(row) if typed_stamps else str(row.get("ts") or ""), stamp_voice(row) if typed_stamps else "owner",
+        written = row.get("edited_at") or row.get("sent_at")  # a chat's message: written then, heard here at ``ts``
+        stamp = [f"{written} (received {row.get('ts')})" if written else stamp_when(row) if typed_stamps else str(row.get("ts") or ""),
+                 stamp_voice(row) if typed_stamps else "owner",
                  f"{source} of task {task_id}" if task_id else source, carrier if carrier.startswith("went to ") else "",
                  f"answer accepted {row[ANSWER_ACCEPTED_AT]}" if ANSWER_ACCEPTED_AT in accepted_answer_stamp(row, retained=True) else "", ref]
     return "[" + " · ".join(part for part in stamp if part) + "]"

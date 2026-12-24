@@ -1029,7 +1029,7 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
             if not isinstance(identity, tuple):
                 texts[owner].add(words)
             if owner:
-                ids = {key: row[key] for key in (*ROW_IDS[1:], COPY_EVENT, COPY_WORDS, ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, "ts", "received", "reply_to", "attachments", "carried", "delivered") if row.get(key)}
+                ids = {key: row[key] for key in (*ROW_IDS[1:], COPY_EVENT, COPY_WORDS, ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, "ts", "received", "sent_at", "edited_at", "reply_to", "attachments", "carried", "delivered") if row.get(key)}
                 # An answer to the predecessor's own card reads that card from its own record.
                 card = (answered_card(quizzes.get(ids.get("quiz_id", "")), text)
                         if source in CARD_ANSWER_SOURCES and ids.get("source_task_id") == task_id else None)
@@ -1216,7 +1216,7 @@ def owner_corpus_rows(sources: Dict[str, Any]) -> List[Dict[str, Any]]:
             source = row.get("source") or "owner_mailbox"
             mail_kind = trusted_mail_kind(row.get("mail_kind"), source=source)
             rows.append({"source": source, "content": row["content"],  # a card wins
-                         **{key: row[key] for key in (*ROW_IDS, COPY_EVENT, COPY_WORDS, ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, "ts", "received", "reply_to", "attachments", "carried", "basis", "cited", "delivered", "pressed", AFTER_ANSWER) if row.get(key)},
+                         **{key: row[key] for key in (*ROW_IDS, COPY_EVENT, COPY_WORDS, ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, "ts", "received", "sent_at", "edited_at", "reply_to", "attachments", "carried", "basis", "cited", "delivered", "pressed", AFTER_ANSWER) if row.get(key)},
                          **({"mail_kind": mail_kind} if mail_kind else {}),
                          **({"reply_to": card, **accepted_answer_stamp(row.get("card"))} if card else {}),
                          **{key: row[key] for key in ("words",) if key in row}})  # exact, even empty
@@ -1233,7 +1233,7 @@ def owner_corpus_rows(sources: Dict[str, Any]) -> List[Dict[str, Any]]:
 def _later_time(row: Dict[str, Any]) -> str:
     """A later row's delivery stamp, and the separate decision time if verified."""
     delivered = row.get("delivered") if isinstance(row.get("delivered"), dict) else {}
-    received, verified = str(row.get("received") or ""), str(delivered.get("ts") or "")
+    received, verified = str(row.get("received") or ""), str(row.get("edited_at") or row.get("sent_at") or delivered.get("ts") or "")
     delivery = (f"{verified} (received {received})" if verified else f"received {received}") if received else str(row.get("ts") or "")
     accepted = accepted_answer_stamp(row, retained=True).get(ANSWER_ACCEPTED_AT)
     return f"answer accepted {accepted}" + (f" · {delivery}" if delivery else "") if accepted else delivery

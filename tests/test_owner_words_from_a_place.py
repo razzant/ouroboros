@@ -140,9 +140,8 @@ def test_what_the_message_answers_and_its_files_go_with_it_and_are_kept_for_a_co
         room = address.partition("@")[0].removeprefix("row:")
         assert f"handle {address}]\nTake this one" in text and _orders(work) == ["Take this one"]
         assert "Which logo?" in text and "Kate" in text and f"platform message 7 in room {room}" in text, text
-        assert 'Quotes from it: "logo?"' in text, "the passage they selected"
         [word] = [row for row in safety_sources(work) if row.get("content") == "Take this one"]
-        assert 'passage selected: "logo?"' in word["reply_to"]["author"], "and the work's Safety check reads it"
+        assert text.count('citation only] "logo?"') == 1 and word["reply_citation"] in text, "the passage they selected"
         assert "logo.txt" in text and "clip.mov" in text and "too large" in text, "a file that never came is named with its reason"
         [row] = work._held_owner_messages.values()
         copy = desk.root / "task_results/artifacts" / work.task_id / "attachments" / row["attachments"][0]["upload"]
@@ -155,6 +154,36 @@ def test_what_the_message_answers_and_its_files_go_with_it_and_are_kept_for_a_co
     assert later["msg_id"] == address and later["content"] == "Take this one" and later["reply_to"]["text"] == "Which logo?" and "Kate" in later["reply_to"]["author"]
     staged = [item for item in declared_inputs(first.task_id, record, kept) if item["status"] == "staged"]
     assert [Path(item["abs_path"]).read_text(encoding="utf-8") for item in staged] == ["the new logo"]
+
+
+def test_two_answers_to_one_message_keep_the_passage_each_was_given_to(desk):  # noqa: F811
+    """Kate asks two things in one message. "No" to the first and "Yes" to the second stay so for a helper started later."""
+    from ouroboros.owner_words import safety_sources
+
+    door.place(desk.root)
+    site = door.started(desk, door.owner_turn(desk), "Site")
+    asked = {"message_id": 7, "from": {"first_name": "Kate"}, "text": "Release the draft? Send a preview?"}
+    turn = door.place_turn(desk, MINE, text="No", reply_to_message=asked, quote={"text": "Release the draft?", "position": 0})
+    door.heard(desk.root, MINE, sid="e-2", text="Yes", reply_to_message=asked, quote={"text": "Send a preview?"})
+    assert "Queued for" in _tell_task(turn, site.task_id, "", quote=[_address(desk.root), _address(desk.root, "e-2")])
+    _heard(desk, site)
+
+    def given(ctx):
+        return {row["content"]: row["reply_citation"].partition("citation only] ")[2] for row in safety_sources(ctx)
+                if row.get("content") in ("No", "Yes")}
+    assert given(site) == given(door.helper(desk, site)) == {"No": '"Release the draft?"', "Yes": '"Send a preview?"'}
+
+
+def test_a_long_description_is_cut_with_a_reader_that_opens_it(desk):  # noqa: F811
+    from ouroboros.chat_chain import resolve_row
+
+    door.place(desk.root)
+    site = door.started(desk, door.owner_turn(desk), "Site")
+    turn = door.place_turn(desk, MINE, text="Check these", files=(), non_text=[{"kind": "checklist", "description": "An item. " * 900}])
+    assert "Queued for" in _tell_task(turn, site.task_id, "", quote=opening_address(turn))
+    shown = _heard(desk, site).partition("memory_read(source_ref=")[2]
+    address = json.JSONDecoder().raw_decode(shown)[0]
+    assert resolve_row(desk.root, address)[0] is not None, address
 
 
 def test_a_message_quoted_on_goes_as_whole_as_it_came(desk, tmp_path):  # noqa: F811
@@ -235,7 +264,8 @@ def test_a_post_of_mine_from_their_account_is_no_word_of_theirs(desk):  # noqa: 
 def test_a_late_message_shows_when_it_was_written_and_when_it_came(desk):  # noqa: F811
     """"Publish it", written before "not yet" and heard after it: neither the work nor its Safety check may take it for the
     later word. An edit's words are as old as the edit."""
-    from ouroboros.owner_words import safety_sources
+    from ouroboros.owner_continue import _later_time, owner_corpus_rows, owner_sources
+    from ouroboros.owner_words import safety_sources, work_words_text
 
     door.place(desk.root)
     site = door.started(desk, door.owner_turn(desk), "Site")
@@ -244,6 +274,11 @@ def test_a_late_message_shows_when_it_was_written_and_when_it_came(desk):  # noq
     assert "[Owner words quoted verbatim; 2025-12-24T18:13:20+00:00; Admin · group;" in _heard(desk, site)
     [word] = [row for row in safety_sources(site) if row.get("content") == "Publish it"]
     assert word["sent_at"] == "2025-12-24T18:13:20+00:00" and word["received"] == word["ts"] > word["sent_at"]
+    both = f"2025-12-24T18:13:20+00:00 (received {word['ts']})"
+    assert f"[{both} · owner · " in work_words_text(site), "a reviewer of the work reads both"
+    kept = owner_sources(desk.root, {"origin_message_text": "Do it", "origin_message_ref": {}, "owner_mailbox": {
+        "rows": [], "read_complete": True}}, site.task_id)
+    assert [_later_time(row) for row in owner_corpus_rows(kept) if row["content"] == "Publish it"] == [both], "and so does a Continue"
 
     edited = door.place_turn(desk, MINE, sid="e-2", text="Use red", sent_at="2026-12-03T10:00:00+00:00", edited_at="2026-12-24T09:00:00Z")
     assert "Queued for" in _tell_task(edited, site.task_id, "", quote=opening_address(edited))
