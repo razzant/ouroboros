@@ -74,6 +74,7 @@ def test_a_stored_no_stays_one_where_a_blank_is_not_and_never_becomes_a_name():
 
 @pytest.mark.parametrize(("key", "sent", "in_force"), [
     ("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", False, "false"), ("OUROBOROS_NETWORK_PASSWORD", False, None),
+    ("OUROBOROS_NETWORK_PASSWORD", 0, None), ("TOTAL_BUDGET", 0, "0"),
     ("OUROBOROS_MODEL_FALLBACKS", ["a/b", "c/d"], "a/b, c/d"), ("OUROBOROS_MODEL_FALLBACKS", False, ""),
     ("OUROBOROS_OR_PROVIDER", {"only": ["a"]}, '{"only":["a"]}')])
 def test_a_save_takes_effect_as_the_next_start_reads_it(key, sent, in_force):

@@ -36,13 +36,15 @@ test('a caption no composer wrote is kept word for word, even when it ends like 
     assert.equal(attachmentCaption(caption, views, composed), 'Keep this note', 'the composer hides its own tail');
 });
 
-test('the composer adds the tail to every message but keeps the exact Restart command exact', () => {
+test('the composer adds the tail to every message but keeps a host command exact', () => {
     assert.equal(composerText('Look', ['a.png', 'b.pdf']), 'Look\n\n[Attached file: a.png]\n[Attached file: b.pdf]');
     assert.equal(composerText('', ['a.png']), '[Attached file: a.png]');
-    // ws.py and server_control match only `/restart` (trimmed, any case): its files ride that one row.
-    for (const command of ['/restart', '/RESTART', ' /Restart ']) assert.equal(composerText(command, ['a.png']), command);
-    // Words around it are a message, never the command.
-    for (const words of ['/restart please', '/restart\nnow', 'please /restart', '/restarting']) {
+    // The host reads a command as a whole message: its files ride that one row.
+    for (const command of ['/restart', '/RESTART', ' /Restart ', '/evolve off', '/bg stop', '/status', '/review']) {
+        assert.equal(composerText(command, ['a.png']), command);
+    }
+    // Words around it are a message, never the command; Evolution's start takes any words, its file's name too.
+    for (const words of ['/restart please', '/restart\nnow', 'please /restart', '/restarting', '/evolve on Fix what the log shows']) {
         assert.equal(composerText(words, ['a.png']), `${words}\n\n[Attached file: a.png]`);
     }
 });

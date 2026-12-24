@@ -1202,8 +1202,8 @@ def get_mcp_tool_timeout_sec() -> int:
 
 def setting_env_text(key: str, value) -> Optional[str]:
     """How ``apply_settings_to_env`` writes one settings value into an environment; ``None`` removes the key."""
-    if isinstance(value, (bool, list, dict)):  # a save projects what it was sent: as the next read of the document types it
-        value = _coerce_setting_value(key, value)
+    if isinstance(value, (bool, list, dict)) or value == 0 and isinstance(SETTINGS_DEFAULTS.get(key), str):
+        value = _coerce_setting_value(key, value)  # a save projects what it was sent: as the next read of the document types it
     if value == "" and (key in EXPLICIT_BLANK_KEYS or key in {"OUROBOROS_RETURN_REASONING", "OUROBOROS_MODEL_FALLBACKS"}):
         return ""  # an effective blank that means something stays present
     if value is None or value == "":
