@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import sys
 from types import SimpleNamespace
@@ -14,6 +15,8 @@ from ouroboros.process_interpreters import resolve_process_python
 from ouroboros.tool_access import (
     _side_effect_free_process_roots,
     build_resolved_resource_binding,
+    resolve_user_file_path,
+    shell_cwd_block_message,
 )
 from ouroboros.tools.services import _start_service, _stop_service
 from ouroboros.tools.shell import _resolve_declared_output, _run_script, _run_shell
@@ -129,6 +132,57 @@ def test_external_absolute_cwd_fallback_is_not_shared_by_plain_workspace(
     )
     assert binding.root == "user_files"
     assert binding.base_path == binding.target_path == outside.resolve()
+
+
+def test_a_folder_refusal_says_why_and_offers_only_folders_the_chooser_takes(tmp_path, monkeypatch):
+    """The refusal offered the user's home as an exact cwd. Outside Cyber Pro a home that holds Ouroboros is refused
+    too, without its reason, so following the advice met the same refusal."""
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path))  # a home with the repository and the data inside
+    ctx, _system, _active, _canonical, task = _ctx(tmp_path)
+
+    with pytest.raises(ValueError, match="overlaps the Ouroboros repo/runtime workspace") as refused:
+        build_resolved_resource_binding(ctx, operation="shell", process_cwd=str(tmp_path))
+    message = shell_cwd_block_message(ctx, str(tmp_path), error=refused.value)
+    assert not (task / "task_drives").exists(), "advice creates nothing"
+    offered = dict(entry.split("=", 1) for entry in message.partition("tool/profile: ")[2].partition(";")[0].split(", "))
+    assert set(offered) == {"active_workspace", "system_repo", "task_drive", "artifact_store", "user_files"}, message
+    assert str(tmp_path) not in offered.values()
+    for path in offered.values():
+        binding = build_resolved_resource_binding(ctx, operation="shell", process_cwd=path)
+        assert binding.target_path == pathlib.Path(path), message
+
+
+def test_a_project_folder_named_like_a_root_is_told_its_own_spelling(tmp_path):
+    ctx, _system, active, _canonical, _task = _ctx(tmp_path)
+    with pytest.raises(ValueError) as absent:
+        build_resolved_resource_binding(ctx, operation="shell", process_cwd="deliverables/web")
+    assert "active_workspace/deliverables/web" not in str(absent.value)
+
+    (active / "deliverables" / "web").mkdir(parents=True)
+    with pytest.raises(ValueError, match="cwd='active_workspace/deliverables/web'"):  # the root's name keeps its meaning
+        build_resolved_resource_binding(ctx, operation="shell", process_cwd="deliverables/web")
+    binding = build_resolved_resource_binding(ctx, operation="shell", process_cwd="active_workspace/deliverables/web")
+    assert binding.target_path == (active / "deliverables" / "web").resolve()
+
+
+def test_a_command_folder_and_a_file_tool_read_one_spelling_alike(tmp_path, monkeypatch):
+    """``~`` was the operating system's home for a command and the configured one for a file; a Windows path on
+    another system was resolved from the server's current folder, and a file write there answered OK."""
+    home = tmp_path / "home"
+    (home / "proj").mkdir(parents=True)
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(home))
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    ctx, *_rest = _ctx(tmp_path)
+
+    for spelling in ("~/proj", "~someone/proj"):
+        binding = build_resolved_resource_binding(ctx, operation="shell", process_cwd=spelling)
+        assert binding.target_path == (home / "proj").resolve() == resolve_user_file_path(ctx, spelling), spelling
+    for spelling in () if os.name == "nt" else ("C:\\Users\\x\\a.txt", "\\\\server\\share\\a.txt"):
+        with pytest.raises(ValueError, match="another operating system"):
+            build_resolved_resource_binding(ctx, operation="shell", process_cwd=spelling)
+        with pytest.raises(ValueError, match="another operating system"):
+            resolve_user_file_path(ctx, spelling, operation="write")
 
 
 def test_exact_non_native_skill_binding_and_service_refusal(tmp_path, monkeypatch):

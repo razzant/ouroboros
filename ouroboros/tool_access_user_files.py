@@ -259,6 +259,22 @@ def deliverables_process_roots(ctx: Any) -> list[pathlib.Path]:
     return [] if user_files_path_block_reason(ctx, root) else [root]
 
 
+def expand_user_home(text: str, home: pathlib.Path) -> pathlib.Path:
+    """What ``~`` and ``~user`` name, for a file tool and for a command's folder alike: the CONFIGURED user_files home
+    (the jail), NOT the operating system's, or OUROBOROS_USER_FILES_ROOT isolation would end at a ``~/...`` path. The
+    jail has a single home, so ``~user/sub`` is ``<home>/sub``."""
+    rest = text[1:].replace("\\", "/").partition("/")[2]
+    return (home / _tool_access().safe_relpath(rest)).resolve(strict=False) if rest else home.resolve(strict=False)
+
+
+def foreign_path_reason(text: str) -> str:
+    """Why an absolute spelling of another operating system (``C:\\x`` on POSIX) is no path here, or "": resolved from
+    the current folder it would invent a file of that name there."""
+    if _tool_access().is_absolute_path_text(text) and not pathlib.Path(text).anchor:
+        return f"{text!r} is an absolute path of another operating system and names nothing on this one"
+    return ""
+
+
 class UserFilesPathBlockedError(ValueError):
     """Typed user_files confinement refusal (a POLICY denial, not an I/O failure).
 
@@ -298,19 +314,14 @@ def resolve_user_file_path(
     and ``user_files_path_block_reason`` below enforces runtime-root and credential-mutation guards."""
 
     raw_text = str(path or ".").strip() or "."
-    try:
-        raw = pathlib.Path(raw_text).expanduser()
-    except Exception:
-        # expanduser() raises RuntimeError for an unknown '~user'; leave it unexpanded —
-        # the '~' branch below maps it into the jail home (raw is only used elsewhere for
-        # absolute paths, where expanduser is a no-op anyway).
-        raw = pathlib.Path(raw_text)
+    if reason := foreign_path_reason(raw_text):
+        raise UserFilesPathBlockedError(f"user_files path blocked: {reason}")
     home = _tool_access()._user_files_root()
     # is_absolute_path_text gives consistent cross-platform absolute detection
     # (drive-less "/x" roots and "C:\\x"/"\\\\unc" are all absolute) so Windows
     # does not silently treat a rooted path as home-relative.
     if _tool_access().is_absolute_path_text(raw_text):
-        candidate = raw.resolve(strict=False)
+        candidate = pathlib.Path(raw_text).resolve(strict=False)
         # External-workspace tasks legitimately reach host scratch outside home
         # (/tmp, /build, sibling checkouts) — for them the generic
         # user_files_path_block_reason below stays the authority, mirroring its
@@ -350,17 +361,7 @@ def resolve_user_file_path(
                     "home-relative path (e.g. 'Desktop/file.txt') for user files."
                 )
     elif raw_text.startswith("~"):
-        # '~' / '~user' must expand to the CONFIGURED user_files home (the jail), NOT the
-        # real OS home — otherwise OUROBOROS_USER_FILES_ROOT isolation is bypassed by a
-        # '~/...' path. The jail has a single home, so '~user/sub' maps to '<home>/sub'.
-        _after = raw_text[1:]
-        if _after[:1] in ("/", "\\"):
-            _rel = _after[1:]
-        elif "/" in _after or "\\" in _after:
-            _rel = _after.replace("\\", "/").split("/", 1)[1]
-        else:
-            _rel = ""  # bare '~' or '~user' -> the home directory itself
-        candidate = (home / _tool_access().safe_relpath(_rel)).resolve(strict=False) if _rel else home.resolve(strict=False)
+        candidate = expand_user_home(raw_text, home)
     else:
         # safe_relpath has already normalized any Windows backslash to a POSIX '/', so the
         # directory test below is separator-correct on every platform.

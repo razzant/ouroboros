@@ -65,6 +65,7 @@ from ouroboros.tool_access_user_files import (  # noqa: F401 — re-exported mov
     UserFilesPathBlockedError,
     _delegated_capture_read_hint,
     _subagent_projects_read_hint,
+    expand_user_home, foreign_path_reason,
     resolve_user_file_path,
     user_files_path_block_reason,
 )
@@ -455,29 +456,25 @@ def profile_readable_root_paths(ctx: Any, *, operation: Operation = "read") -> l
 
 
 def shell_cwd_block_message(ctx: Any, cwd: str = "", *, operation: Operation = "shell", error: Exception | None = None) -> str:
-    """Actionable fail-closed message for process cwd resolution failures."""
-
+    """Why a process folder was refused, with the exact folders the chooser does take as cwd."""
+    offered, also = [], ""
     try:
-        allowed = _side_effect_free_process_roots(ctx, operation)
-        # Show resolved label=path pairs so the caller can self-correct.
-        seen: set[str] = set()
-        allowed_entries: list[str] = []
-        for label, root in allowed:
-            entry = f"{label}={root}"
-            if entry not in seen:
-                seen.add(entry)
-                allowed_entries.append(entry)
+        from ouroboros.tool_access_reads import outside_home_allowed
+
+        roots = dict.fromkeys(_side_effect_free_process_roots(ctx, operation))
+        offered = [f"{label}={root}" for label, root in roots if label != "user_files"]
+        if home := next((root for label, root in roots if label == "user_files"), None):
+            # The bare label is the Deliverables container; the home itself often holds Ouroboros and is refused.
+            container = _deliverables_root()
+            offered += [] if user_files_path_block_reason(ctx, container) else [f"user_files={container}"]
+            also = f"; also any existing folder{'' if outside_home_allowed(ctx) else f' under {home}'} that holds no part of Ouroboros"
     except Exception:
-        allowed_entries = []
-    hint = (
-        "Allowed cwd roots for this tool/profile: " + ", ".join(allowed_entries)
-        if allowed_entries else
-        "No process cwd root is available to this tool/profile."
-    )
+        pass  # what was gathered stays true: a refusal never fails on its own advice
+    hint = f"Allowed cwd roots for this tool/profile: {', '.join(offered)}" if offered else "No process cwd root is available to this tool/profile"
     detail = f" ({type(error).__name__}: {error})" if error is not None else ""
     return (
         f"⚠️ SHELL_CWD_BLOCKED: CWD_BLOCKED: cwd {str(cwd or '.')} is outside allowed roots for {operation}{detail}. "
-        f"{hint}. Use one of those exact paths as cwd (or root=task_drive/artifact_store/user_files in file tools)."
+        f"{hint}{also}. Use one of those exact paths as cwd (or root=task_drive/artifact_store/user_files in file tools)."
     )
 
 
@@ -568,7 +565,12 @@ def _select_process_target(
         profile=profile, root=reserved_root, operation=operation,  # type: ignore[arg-type]
     ) if reserved_root else None
     if decision is not None and not decision.allow:
-        raise ValueError(decision.reason)
+        from ouroboros import work_domain
+
+        own = [root / safe_relpath(normalized) for label, root in _side_effect_free_process_roots(ctx, operation)
+               if label == "active_workspace"]  # a project folder may carry a root's name: ``deliverables/web``
+        spelled = f". The project's folder of that name is cwd='active_workspace/{normalized}'"
+        raise ValueError(decision.reason + (spelled if own and work_domain.kind(own[0]) == "dir" else ""))
     include_skill = reserved_root == "skill_payload"
     constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
     if include_skill and constraint and constraint.has_selected_skill:
@@ -624,25 +626,27 @@ def _select_process_target(
                 raise ValueError(f"cwd escapes {label}")
             return _finish(record, target)
         raise ValueError(f"profile={profile} cannot {operation} root={reserved_root}")
-    raw = pathlib.Path(text).expanduser()
     physical_candidates = (
-        [raw.resolve(strict=False)]
-        if is_absolute_path_text(text) or text.startswith("~") else
+        [expand_user_home(text, _user_files_root())] if text.startswith("~") else
+        [pathlib.Path(text).resolve(strict=False)] if is_absolute_path_text(text) else
         [(root / safe_relpath(text)).resolve(strict=False)
          for _label, root, _source, _name in candidate_records]
     )
     if aliased := docker_process_alias_target(ctx, operation, text, candidate_records, physical_candidates[0]):
         return _finish(*aliased)  # Identity mounts and unmapped host paths use normal roots below.
+    if reason := foreign_path_reason(text):
+        raise ValueError(reason)
+    refused: ValueError | None = None
     for target in physical_candidates:
         for record in candidate_records:
             label, base, _source, _name = record
             if path_is_relative_to(target, base):
                 try:
                     return _finish(record, target)
-                except ValueError:
+                except ValueError as exc:
                     if label == "active_workspace":
                         raise  # the task's own folder refused: no other root takes a target inside it
-                    continue
+                    refused = refused or exc  # why the root that holds it does not take it
     # Host paths outside named roots remain an exact user-files cwd, not `/`.
     from ouroboros.tool_access_reads import outside_home_allowed
     if outside_home_allowed(ctx) and decide_tool_access(
@@ -653,7 +657,7 @@ def _select_process_target(
                 continue
             record = ("user_files", target, "user_files", "")
             return _finish(record, target, scoped_allowed=[*allowed, ("user_files", target)])
-    raise ValueError("cwd is outside allowed roots")
+    raise refused or ValueError("cwd is outside allowed roots")
 
 
 def resolve_shell_cwd(
