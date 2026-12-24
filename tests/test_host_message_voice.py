@@ -226,7 +226,7 @@ WRAPPER_SENDERS = {
     ("ouroboros/server_restart.py", "reply"): (1, "said", 2),
     ("supervisor/events_runtime_controls.py", "_notify"): (7, "said", 1),
     ("ouroboros/llm_substitution.py", "_enqueue_owner_route_notice"): (2, "notice_fields", None),
-    ("ouroboros/gateway/ws.py", "_initialization_notice"): (4, "said", None),
+    ("ouroboros/gateway/ws.py", "_initialization_notice"): (5, "said", None),  # includes a malformed letter Reply
     ("supervisor/events_subagent_admission.py", "_send_subagent_rejection"): (1, "said", None),
     ("supervisor/task_reaper.py", "request_finalization_grace"): (2, "toast", None),
 }

@@ -1,13 +1,13 @@
 // The status word a task card paints for an owner stop and for an old Advisory review refusal,
 // live and on replay, through the real chat instance: Stop now reads Stopped whatever it kept,
 // a Wrap up reads Done over its answer and Stopped without one, an older record that names no
-// button keeps its word, and an old procedural refusal over a delivered answer reads Done with
+// button reads the same, and an old procedural refusal over a delivered answer reads Done with
 // warnings with its sentence. The shared fold itself is pinned by outcome_phase_parity.json.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { createChatInstance } from '../modules/chat.js';
-import { OWNER_STOP_DETAIL_MARKER, taskTerminalSummary } from '../modules/log_events.js';
+import { OWNER_STOP_DETAIL_MARKER, summarizeLogEvent, taskTerminalSummary } from '../modules/log_events.js';
 import { installDom, PREVIEW_SCOPE, restoreDom } from './chat_dom_fixture.js';
 
 const OWN = 'owner_requested_finalization';
@@ -91,8 +91,8 @@ test('Wrap up reads Done over its answer and Stopped without one', async () => {
     assert.equal(hardened.line, 'Stopped from the app (Stop now)');
 });
 
-test('an older owner stop that names no button keeps the word it was recorded with', async () => {
-    assert.equal((await replayWord({ status: 'failed', axes: UNANSWERED })).word, 'Failed');
+test('an older owner stop that names no button reads Done over its answer and Stopped without one', async () => {
+    assert.equal((await replayWord({ status: 'failed', axes: UNANSWERED })).word, 'Stopped');
     assert.equal((await replayWord({ status: 'completed', axes: ANSWERED, answer: 'Summary.' })).word, 'Done');
 });
 
@@ -124,6 +124,12 @@ test('a stopped ending carries no "summary at the owner\'s request" marker; a Wr
         outcome_axes: ANSWERED, cancel_origin: WRAP_UP });
     assert.equal(summary.headline, 'Done');
     assert.equal(summary.body, OWNER_STOP_DETAIL_MARKER);
+    // The provider went silent before the summary came: there is no answer to call the best available.
+    const silent = { type: 'task_done', status: 'failed', reason_code: OWN, cancel_origin: WRAP_UP,
+        outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed', reason_code: OWN } } };
+    assert.equal(taskTerminalSummary(silent).headline, 'Stopped');
+    assert.match(taskTerminalSummary(silent).body, /Stopped from the app \(Wrap up\)/);
+    for (const said of [taskTerminalSummary(silent).body, ...summarizeLogEvent(silent).meta]) assert.doesNotMatch(said, /best available result/);
 });
 
 const LEGACY_AXES = (enforcement) => ({

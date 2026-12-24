@@ -1503,11 +1503,11 @@ def test_a_reply_to_ordinary_words_stays_this_chats_turn_with_its_usual_quote(ow
 
 
 def _mirror_pending(chain, room, *, stream="chat", task="project-root", physical_chat=42, kind="", shown=(), child=False,
-                    transport=None):
+                    transport=None, **fields):
     from ouroboros import dialogue_retry
 
     row = {"ts": "2026-01-01T00:00:00Z", "chat_id": room, "task_id": task,
-           "direction": "out", "text": "Delayed note", "role": "assistant"}
+           "direction": "out", "text": "Delayed note", "role": "assistant", **fields}
     if kind:
         row["type"] = kind
     if stream == "progress":
@@ -1526,6 +1526,29 @@ def _mirror_pending(chain, room, *, stream="chat", task="project-root", physical
     method, _form, target = chain.calls[-1]
     assert method == "sendMessage" and target
     return row, target
+
+
+def test_a_native_reply_to_a_mirrored_letter_status_keeps_the_ordinary_row_source(owner_bot, monkeypatch):
+    from ouroboros import dialogue_store
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.chat_references import reply_target
+
+    chain, status = owner_bot, "Letter to Sample Peer: done"
+    room = chain.project["chat_id"]
+    row, target = _mirror_pending(chain, room, stream="progress", role="system", text=status,
+        peer_letter_card={"letter_id": "sample-letter", "to": "Sample Peer", "state": "done", "reply": "given",
+                          "text": "Separate original words.", "answer": "Separate peer words."})
+    saved = dialogue_store.append(chain.data, "progress", row, idempotent=True).row
+    reply = chain.says(60, "What does that status mean?", reply=target)
+    ref = reply["reply_to"]
+    assert (ref["address"], ref["kind"], ref["telegram_room_chat_id"]) == (
+        format_address(row_address(saved)), "system", room)
+    assert ref["snippet"] == status and "letter_part" not in ref
+    quoted = reply_target(chain.data, ref, with_source=True)
+    assert quoted["text"] == status and quoted["source_available"] is True
+    assert chain.says(60, "What does that status mean?", reply=target) == reply
+    [(args, _kwargs)], _source = _dispatch(chain, reply, monkeypatch)
+    assert args[0] == room
 
 
 @pytest.mark.parametrize("stream", ["chat", "progress"])

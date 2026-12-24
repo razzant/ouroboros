@@ -64,7 +64,7 @@ test('a helper the host could not start leads its line with the cause; the notic
     ]) {
         const refused = summarizeChatLiveEvent(child({ subagent_event: 'failed', status: 'failed', result: notice,
             reason_code: code, executor_route: 'claude' }));
-        assert.equal(refused.phase, 'error', code);
+        assert.equal(refused.phase, 'cancelled', `${code}: it never started, so it reads Stopped with its cause`);
         assert.equal(refused.activityPreview, cause, code);
         assert.equal(refused.body, cause, code);
         assert.ok(!refused.activityLead, code);
@@ -80,7 +80,7 @@ test('a helper the host could not start leads its line with the cause; the notic
     const generic = 'The task could not get a usable model answer, so it could not finish';
     const failedWith = (fields) => summarizeChatLiveEvent(child({ subagent_event: 'failed', status: 'failed', result: partial, ...fields }));
     const other = failedWith({ reason_code: 'provider_unavailable' });
-    assert.equal(other.phase, 'error');
+    assert.equal(other.phase, 'cancelled');
     assert.equal(other.activityPreview, generic);
     assert.ok(!other.activityLead, 'a failure is not a report to its parent');
     assert.equal(other.fullBody, `[RESULT]\n${partial}\n\n${generic}`);
@@ -90,7 +90,7 @@ test('a helper the host could not start leads its line with the cause; the notic
     assert.equal(timedOut.fullBody, `[RESULT]\n${partial}\n\nThe provider timed out again on retry.`);
     const unexplained = failedWith({});
     assert.equal(unexplained.activityPreview, partial);
-    assert.equal(unexplained.fullBody, `[RESULT]\n${partial}`);
+    assert.equal(unexplained.fullBody, `[RESULT]\n${partial}\n\nThe task was cut off before it could finish, and no cause was recorded.`);
 });
 
 test('the expanded line leads with the label on its own line, as a timeline label (semibold, then a copyable break)', () => {
@@ -159,7 +159,7 @@ test('a replayed child card shows the label on its collapsed line', async () => 
     }
 });
 
-test('a replayed failed child stays under its own parent, Failed, its line leading with the recorded cause', async () => {
+test('a replayed cut-off child stays under its own parent, Stopped, its line leading with the recorded cause', async () => {
     const rows = [
         { chat_id: 2, role: 'system', is_progress: true, content: 'Reading the brief.', narration: true,
           ts: '2026-10-25T13:35:40Z', task_id: 'root-1' },
@@ -183,7 +183,7 @@ test('a replayed failed child stays under its own parent, Failed, its line leadi
         const card = walkCard(walkCard(globalThis.document.byId.get('chat-messages'), 'root-1'), 'child-1');
         assert.ok(card, 'the failed child is minted inside its own root');
         assert.equal(card.dataset.parentTaskId, 'root-1');
-        assert.equal(card.querySelector('[data-live-phase]')?.textContent, 'Failed');
+        assert.equal(card.querySelector('[data-live-phase]')?.textContent, 'Stopped');
         const line = card.querySelector('[data-live-activity]');
         assert.equal(line?.textContent, 'The provider timed out again on retry.');
         assert.equal(line?.dataset.lead, undefined);

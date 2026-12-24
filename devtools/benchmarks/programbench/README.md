@@ -31,10 +31,8 @@ export OUROBOROS_BENCH_RUNS_ROOT=<workspace>/bench_runs
 # - The solve task itself disables claude_code_edit (house rule: benches measure
 #   the single-model Ouroboros harness, not an external coding agent).
 # - Active model slots pin openai/gpt-5.5, local routing is explicitly off,
-#   OUROBOROS_SUBAGENTS contains one api_model row on that exact route, and the
-#   authoritative reviewer panel contains only exact API triad/scope rows. The
-#   Claude-SDK advisory is explicitly disabled instead of receiving an OpenRouter
-#   model id. Preflight requires a declared Main or
+#   OUROBOROS_SUBAGENTS contains one api_model row on that exact route plus packet
+#   reviewer seats on it (required, see Invariants). Preflight requires a declared Main or
 #   --solve-model, then fetches the target server's /api/settings and binds the
 #   manifest to that effective actor and reviewer/local-route projection;
 #   missing/different target state refuses before
@@ -111,6 +109,10 @@ The task body carries `metadata.budget_profile` (see `schemas.programbench_budge
 - Tool execution for the benchmark workspace runs in a no-network Docker backend.
 - Reference binaries are declared through `resource_policy.protected_artifacts`:
   execute is allowed; byte reads, copy/hash/static introspection/tracing/debugging are denied.
+  The policy binds the work's tools. A file-reading reviewer brings its own, which do not carry
+  it. Local and server preflight therefore require a nonempty automatic pool of enabled
+  packet reviewers. This check covers the marked pool only. An explicitly named adviser
+  in `review_change` can still retrieve files if its unmarked actor uses native delivery.
 - Submission artifact is `<run>/<instance_id>/submission.tar.gz`.
 - Sidecars (`run_manifest.json`, `result_index.jsonl`) are audit artifacts only.
 - **`result_index.jsonl` is APPEND-ONLY (v6.75.0).** EVERY row — processed and skipped

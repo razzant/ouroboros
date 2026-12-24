@@ -178,6 +178,12 @@ class TestChildWarnings:
         assert _completed_lifecycle_display({"status": "completed"}, warned) == "finished with warnings"
         clean = {"status": "completed", "outcome_axes": {"execution": {"status": "ok"}}}
         assert _completed_lifecycle_display(clean, clean) is None
+        # A failed lifecycle whose answer had already reached its reader reads Done, and its line says so too.
+        answered = {"status": "failed", "reason_code": "finalization_incomplete", "terminal_origin": "model_final",
+                    "finalization_recovery": {"answer": "delivered", "delivery_bound": True},
+                    "outcome_axes": {"execution": {"status": "infra_failed"}}}
+        assert outcome_phase(answered, {}) == "done"
+        assert _completed_lifecycle_display({"status": "failed"}, answered) == "completed"
 
 
 def test_cancel_cause_python_browser_fixture_parity():

@@ -20,11 +20,9 @@ from devtools.benchmarks.common.manifests import (
     finalize_run_manifest,
     write_json,
 )
-from devtools.benchmarks.common.model_slots import (
-    fixed_model_actor_snapshot,
-)
+from devtools.benchmarks.harness_bench_fast.ouroboros_cli_wrapper import launch_actor
 from devtools.benchmarks.common.result_index import task_result_row, write_result_index
-from devtools.benchmarks.common.run_roots import assert_outside_repo, default_settings_path, repo_root_from_devtools, run_root
+from devtools.benchmarks.common.run_roots import assert_outside_repo, caller_settings_path, repo_root_from_devtools, run_root
 
 
 # Parameterized: env HARNESS_BENCH_ROOT, else a repo-relative sibling fallback (never a
@@ -228,7 +226,7 @@ def main() -> int:
     repo_dir = pathlib.Path(args.repo_dir).expanduser().resolve(strict=False)
     bench_root = pathlib.Path(args.bench_root).expanduser().resolve(strict=False)
     data_dir = pathlib.Path(args.data_dir).expanduser().resolve(strict=False) if args.data_dir else repo_dir.parent / "data"
-    settings_path = pathlib.Path(args.settings_path).expanduser().resolve(strict=False) if args.settings_path else default_settings_path()
+    settings_path = caller_settings_path(args.settings_path)
     out_root = assert_outside_repo(
         pathlib.Path(args.run_root).expanduser() if args.run_root else run_root("harness_bench_fast", args.run_id),
         repo_dir,
@@ -247,7 +245,6 @@ def main() -> int:
     # attached to the retained manifest inside the finalization block below. The widened seam
     # meta-test caught this — the subprocess was hidden one level down inside a local helper.
     declared_task_ids = list(args.task)
-    fixed_actor = fixed_model_actor_snapshot(args.model)
     # Built ONCE (the seed gate runs inside it) and PERSISTED BEFORE enforcement can raise, so
     # a refusal leaves a durable record of what was refused; then RETAINED and rewritten with the
     # final typed outcome on every exit path by the shared finalization seam below.
@@ -278,8 +275,15 @@ def main() -> int:
         },
         extra={"outcome": "started"},
     )
-    # The measured model is the CLI's exact value, not an ambient/template slot.
-    # Persist this before task discovery (which may invoke harness-bench itself).
+    # Resolve saved settings only after admission and before discovery can shell out.
+    try:
+        fixed_actor = launch_actor(args.model, settings_path, dict(os.environ))
+    except (OSError, ValueError, RuntimeError) as exc:
+        with finalize_run_manifest(manifest_output, manifest, outcome="refused", exit_code=1) as final:
+            final["refusal"] = {"stage": "fixed_model_actor", "reason": str(exc), "exit_code": 1}
+        print(f"[harness_bench_fast] REFUSED: {exc}", file=sys.stderr)
+        return 1
+    manifest["harness"]["profile_evidence"] = "launch_projection_not_effective_environment"
     manifest["model_slots"] = fixed_actor["model_slots"]
     manifest["available_subagents"] = fixed_actor["available_subagents"]
     manifest["harness"]["fixed_model_actor"] = fixed_actor

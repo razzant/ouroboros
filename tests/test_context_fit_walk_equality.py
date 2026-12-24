@@ -947,3 +947,18 @@ def test_a_pickled_or_copied_snapshot_prices_a_new_level_as_a_fresh_one():
             assert mv.room_chars(moved, level) == mv.room_chars(fresh, level)
             assert _ordered(ff.holding_room(moved, level)) == _ordered(_scratch_holding(snap, level))
             assert _ordered(ff.form_counts(moved, level)) == _ordered(_scratch_counts(snap, level)[0])
+
+
+def test_a_works_fold_is_looked_up_never_searched_in_the_levels_ids():
+    """Every priced level of a room asks this of each finished work: a scan of the taken replies per work made a dense room's
+    start quadratic."""
+    from ouroboros.memory_view_work import task_gists_before_work_lines
+
+    class Ids(tuple):
+        def __contains__(self, _ident):
+            pytest.fail("a level's ids are read once, not searched")
+
+    tasks = [{"task": f"t{n}", "first": f"row:{n}", "gist": {"summary": "Told."}} for n in range(3)]
+    lane = [{"gist": {"summary": "Told."}, "kind": "ouroboros", "task_id": f"t{n}", "pos": n} for n in range(3)]
+    gone = {"F1": Ids(["row:0", "row:1"]), "F2": Ids(["work:t0:final"])}
+    assert [task["task"] for task in task_gists_before_work_lines({"lane1": lane, "lane2": tasks}, gone)] == ["t1"]

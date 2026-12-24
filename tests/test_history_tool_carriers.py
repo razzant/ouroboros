@@ -636,11 +636,11 @@ _REPORT_CASES = [
                  id="an-unnumbered-report-beside-a-numbered-result"),
     pytest.param(1, 2, True, {True: ("completed", None, "summary"), False: ("completed", None, "report")},
                  id="two-numbered-attempts"),
-    pytest.param(1, 1, True, {True: ("completed", "error", None), False: ("failed", "error", None)}, id="one-attempt"),
-    pytest.param(None, None, True, {True: ("completed", "error", None), False: ("failed", "error", None)},
+    pytest.param(1, 1, True, {True: ("completed", "cancelled", None), False: ("failed", "cancelled", None)}, id="one-attempt"),
+    pytest.param(None, None, True, {True: ("completed", "cancelled", None), False: ("failed", "cancelled", None)},
                  id="no-ordinal-anywhere"),
     # Words saved without an end of their own keep the result's legacy reading, whichever attempt it names.
-    pytest.param(None, 2, False, {True: (None, None, "summary"), False: ("failed", "error", None)},
+    pytest.param(None, 2, False, {True: (None, None, "summary"), False: ("failed", "cancelled", None)},
                  id="unmarked-words-beside-a-numbered-result"),
 ]
 

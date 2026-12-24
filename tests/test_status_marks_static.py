@@ -31,13 +31,15 @@ CATEGORIES = ("owner", "warning", "system", "data", "palette")
 # category | sheet | [at-rule context » ]selector | properties
 AMBER_REGISTRY = """
 # The owner's move: a question to answer or an action only the owner can take (sign in, a spending limit, a
-# suggested trust to confirm, local changes before an update, an Evolution chip that needs the owner).
+# suggested trust to confirm, local changes before an update, an Evolution chip that needs the owner, model rules that
+# wait for the owner's confirmation or a re-save).
 owner | web/ui.css | .status-mark[data-hue="owner"] | color
 owner | web/ui.css | .btn-warn | background, color
 owner | web/ui.css | .btn-warn:not(:disabled):hover | background
 owner | web/style.css | .chat-budget-pill[data-attention="1"] .chat-budget-bar | background
 owner | web/style.css | .chat-budget-pill[data-attention="1"] .chat-budget-bar-fill | background
 owner | web/style.css | .chat-budget-pill[data-attention="1"] .chat-budget-text | color
+owner | web/style.css | .chat-capsule[data-attention="true"] .chat-capsule-value | color
 owner | web/style.css | .costs-spend-bar[data-reached="1"] > i | background
 owner | web/style.css | .chat-live-phase[data-chip-tone="owner"] | background, color
 owner | web/style.css | .task-map-bud[data-hue="owner"] | background
@@ -92,6 +94,7 @@ warning | web/style.css | .widget-metric[data-tone="warn"] | border-left-color
 warning | web/style.css | .widget-table-status[data-tone="warn"] | color
 warning | web/settings.css | #page-settings :is(.ui-row-meta, .models-main-meta, [data-setting-meta])[data-tone="warn"] | color
 warning | web/settings.css | #page-skills :is(.ui-row-meta, [data-setting-meta])[data-tone="warn"] | color
+warning | web/settings.css | .agents-reviewers-said[data-tone="warn"] | color
 warning | web/settings.css | .local-toggle[data-warning="1"] | color
 warning | web/settings.css | .mcp-server-status-warn | background, color
 warning | web/settings.css | .resource-message[data-tone="warn"] | background, color

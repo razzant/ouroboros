@@ -18,7 +18,7 @@
  *               bar keeps here (page_header.js: Main's Restart and budget; Telegram's row: the consciousness chip)
  */
 import { fetchTaskDetail, fetchTaskDetailStrict } from './api_client.js';
-import { bindContentButton, confirmAndSendRestart } from './chat_activity.js';
+import { bindContentButton, confirmAndSendRestart, observedCauseOf } from './chat_activity.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { createStartFailure, startFailureCause, startingStatus } from './host_starting_status.js';
 import { compareTimelineOrder } from './chat_timeline_order.js';
@@ -81,7 +81,7 @@ export function cardRowView(view = {}, { settled = false, closing = '' } = {}) {
     const outcome = OUTCOME_TONES[view.phase] ? String(view.phase) : '';
     return { word: String(view.text || ''), secondary: String(view.secondary || ''),
         tone: OUTCOME_TONES[outcome] || (settled ? 'ended' : 'unknown'), mark: outcome ? 'none' : 'ring', owner: false,
-        outcome, focus: settled ? String(closing || '') : '' };
+        outcome, focus: String(closing || '') };
 }
 
 /** The card a work's row goes to: its current episode's, else another of its episodes' root cards that is shown
@@ -449,7 +449,8 @@ export function createRoomWork({
         if (asPanel && !items.some((item) => item.kind !== 'question')) {
             const latest = latestRepresentedRoot([...records.values()]);
             if (latest) items.push({ id: latest.groupId, kind: 'task', work: null, record: latest, latest: true,
-                view: cardRowView(desiredLiveCardPhase(latest, replayTerminalPhase(latest)), { settled: latest.finished, closing: closingLine(latest) }),
+                view: cardRowView(desiredLiveCardPhase(latest, replayTerminalPhase(latest)), { settled: latest.finished,
+                    closing: latest.finished ? closingLine(latest) : observedCauseOf(latest) }),
                 confirmed: false, cmid: '', startedAt: 0, episode: latest.groupId, attempt: null, activity: '' });
         }
         return items.map(decorate);

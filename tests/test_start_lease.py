@@ -322,6 +322,8 @@ def test_a_form_chosen_after_a_kept_return_is_drawn_from_the_new_capture(main_ca
     assert work.returned()[0]["start_lease"] == "kept"
     [listed] = [json.loads(wl._unmarked(row)["content"]) for row in work.sent[back + 2][1][-4:] if row.get("role") == "tool"]
     assert listed["memory_view_status"].startswith("captured_at_return") and listed["inventory"]["by_kind"]["memory"]["units"]
+    table = listed["ordinary_memory"]  # the memory in view is of a capture this process never held: no weights of another
+    assert (table["status"], table["reason"]) == ("unavailable", "different_core") and "rooms" not in table
     before, after = _text(work.request(back + 2)[1]), _text(work.request(back + 3)[1])
     assert NEW_CAPTURE.strip() not in before and NEW_CAPTURE.strip() in after
     core, mode, facts = _seen(slot)

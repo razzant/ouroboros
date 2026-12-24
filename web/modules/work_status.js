@@ -31,7 +31,7 @@ import {
 } from './task_control_menu.js';
 
 // A known outcome keeps its word's tone, its dot beside it (status_mark.js): Done and Done with warnings succeed (the
-// word says the warnings), Stopped was someone's decision, the rest failed. An unfinished lifecycle (Finalizing…) is
+// word says the warnings), Stopped ended before a result, the rest failed. An unfinished lifecycle (Finalizing…) is
 // said beside it.
 export const OUTCOME_TONES = { done: 'done', warn: 'done', cancelled: 'stopped', error: 'failed', timeout: 'failed',
     lifecycle_error: 'failed' };
@@ -508,6 +508,10 @@ export function ownStopPress(state, records) {
     return working.length && policies.size === 1 ? [...policies][0] : '';
 }
 
+/** A work's projected word (gateway/work_status.py `shown_outcome`) as the record the card's fold reads: its `failed`
+ *  is already a result that was checked and not accepted, never the bare lifecycle of work that was cut off. */
+export const shownOutcome = (word) => (word === 'failed' ? { status: word, outcome_axes: { objective: { status: 'fail' } } } : { status: word });
+
 /**
  * One work's row in the room's work list: its word (an outcome beside Finalizing…), its line beside it, the row's tone
  * (the word's ink), its `mark` (the work's shape as the server names it; the owner's own Stop press moves it), `owner`
@@ -522,9 +526,9 @@ export function workRowView(work = {}, { stopping = '' } = {}) {
         return { word: chipWord(stopping === 'finalize' ? 'finalizing' : 'cancelling'), secondary: '', tone: 'live',
             mark: 'moving', owner, outcome: '', focus: '' };
     }
-    // Only a settled lifecycle is worded beside Finalizing…; any other (`running`) is not known.
+    // Only a settled word is said beside Finalizing…; any other (`running`) is not known.
     const outcome = work.transition === 'finalizing' && isTerminalTaskDetail({ status: work.outcome })
-        ? taskPresentation(taskTerminalPhase({ status: work.outcome })) : null;
+        ? taskPresentation(taskTerminalPhase(shownOutcome(work.outcome))) : null;
     const word = outcome ? outcome.headline : activityWord(work);
     const secondary = [outcome ? chipWord('finalizing') : '', workLine(work, word)].filter(Boolean).join(' · ');
     const pausing = work.activity === 'working' && work.transition === 'pausing';

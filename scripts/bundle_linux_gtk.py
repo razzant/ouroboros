@@ -30,11 +30,15 @@ PACKAGES = (
     "gstreamer1.0-plugins-good", "libgstreamer1.0-0", "bubblewrap", "xdg-dbus-proxy",
     "adwaita-icon-theme", "hicolor-icon-theme", "shared-mime-info",
 )
-# libc/loader and the machine's graphics driver ABI belong to the declared OS.
-# GTK, WebKit, GI, Soup, ICU, TLS and their other dependencies do not.
+# libc/loader and the machine's graphics driver ABI belong to the declared OS, with
+# the C++ runtime and Wayland client its drivers load into the same process: a newer
+# Mesa or LLVM needs symbols that Jammy's copies lack. libGLESv2 is dlopened by the
+# shipped libepoxy, so ldd never names it. libwayland-server, -cursor and -egl stay
+# shipped: WebKit links the server one, which a clean X11 desktop can lack.
+# GTK, WebKit, GI, Soup, ICU, TLS and the other dependencies are shipped too.
 HOST_LIBRARIES = re.compile(
     r"^(ld-linux.*|lib(c|m|dl|pthread|rt|util|resolv|nss_.*)\.so\..*|"
-    r"lib(GL|EGL|GLX|GLdispatch|gbm|drm.*)\.so\..*)$"
+    r"lib(GL|GLESv2|EGL|GLX|GLdispatch|gbm|drm.*|stdc\+\+|gcc_s|wayland-client)\.so\..*)$"
 )
 # PyInstaller and python-build-standalone each ship their own libpython.
 INTERPRETER_LIBRARY = re.compile(r"^libpython3\.\d+\.so\.1\.0$")

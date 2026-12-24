@@ -39,9 +39,9 @@ test('the awaited fact is the cause sentence of a clean card only', () => {
     const warned = done({ execution, objective: { status: 'not_evaluated', warning: 'residual_tool_errors_without_review' } });
     assert.equal(taskOutcomeSeverity(warned), 'warn');
     assert.equal(taskReasonDetail(warned), 'Tool errors remain in the record.');
-    const failed = done({ execution, artifacts: { status: 'missing' } });
-    assert.equal(taskOutcomeSeverity(failed), 'error');
-    assert.equal(taskReasonDetail(failed), 'Some result files are missing or could not be preserved.');
+    const lost = done({ execution, artifacts: { status: 'missing' } });
+    assert.equal(taskOutcomeSeverity(lost), 'warn', 'lost files warn beside a delivered answer');
+    assert.equal(taskReasonDetail(lost), 'Some result files are missing or could not be preserved.');
 });
 
 test('a plan review that really stayed open keeps its warning, code and sentence', () => {

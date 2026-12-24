@@ -39,6 +39,7 @@ def test_capture_identity_and_unchanged_legacy_row_bytes(focus, monkeypatch, ide
     }
     if identity is not None:
         expected["transport"]["identity"] = identity
+    expected["transport"]["facts"] = ["mention"]
     with dialogue_store.transaction(root, write=False) as conn:
         row, = conn.execute("SELECT body FROM dialogue WHERE stream='chat'").fetchall()
     assert row["body"] == json.dumps(expected, ensure_ascii=False)
@@ -50,6 +51,7 @@ def test_heard_retains_declared_facts_without_inference_or_source_rewrite(focus,
     event = replace(event, facts=declared, actor={**event.actor, "is_bot": True})
     task = runner.capture_presence_event(admission, event, drive_root=root)
     source, = dialogue_store.iter_rows(root, "chat")
+    assert source.row["transport"].get("facts") == (None if declared is None else list(declared))  # before any decision
     result = place_arrivals.record_heard(root, task, event, "no_wake_match")
     with dialogue_store.transaction(root, write=False) as conn:
         row, = conn.execute("SELECT body,dispatch_input FROM dialogue WHERE stream='chat'").fetchall()

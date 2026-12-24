@@ -395,9 +395,10 @@ def prior_source_text(row, address, current=None, *, condition=False):
     if files:
         body += "\n[Host-retained attachments]\n" + json.dumps(files, ensure_ascii=False)
     if isinstance(reply, dict) and reply:
+        from ouroboros.reply_source import quote_context
+
         target = {**reply, **({"attachments": answer_files(reply["attachments"])} if reply.get("attachments") else {})}
-        body += ("\n[Host reference: the message these owner words reply to; context, not the owner's words]\n"
-                 + json.dumps(target, ensure_ascii=False))
+        body += quote_context(target)
     return body + ("\n" + limits if limits else "")
 
 

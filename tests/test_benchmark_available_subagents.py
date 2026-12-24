@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import shlex
 import sys
 import types
 
@@ -12,13 +13,17 @@ import pytest
 from devtools.benchmarks.common.manifests import MODEL_SLOT_KEYS, model_slot_snapshot
 from devtools.benchmarks.common.model_slots import (
     BENCHMARK_SUBAGENT_ID,
+    CLEANROOM_REVIEW_DELIVERY,
+    InvalidBenchmarkRoster,
     configured_subagents_snapshot,
     container_subagents_setting,
+    declared_review_delivery,
     disabled_subagents_setting,
     fixed_model_actor_snapshot,
     fixed_model_roster_mismatches,
     host_pool_session_targets,
     pin_single_model,
+    review_pool_projection,
     runtime_actor_snapshot,
     single_model_slot_snapshot,
     single_model_subagents_setting,
@@ -29,11 +34,13 @@ from devtools.benchmarks.common.server_runner import (
 )
 from ouroboros.config import SETTINGS_DEFAULTS
 from ouroboros.configured_subagents import (
+    REVIEW_DELIVERY_NATIVE as DEFAULT_DELIVERY,
     parse_configured_subagents,
     serialize_configured_subagents,
 )
 from ouroboros.provider_models import provider_for_model, review_model_uses_local
-from ouroboros.reviewer_slot_config import review_pool_rows
+from ouroboros.reviewer_slot_config import review_pool_rows, review_pool_slots
+from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
 from tests.test_cybergym_benchmark import RETIRED_REVIEW_KEYS
 
 REVIEWER_SLOTS_ENV = "OUROBOROS_REVIEWER_SLOTS"  # the lane-era panel key: inert bytes now
@@ -84,9 +91,9 @@ def _pool(raw: object) -> list[tuple[str, str, str]]:
     ]
 
 
-def _fixed_actor_settings(model: str, *, review_slots: int = 1) -> dict[str, str]:
+def _fixed_actor_settings(model: str, *, review_slots: int = 1, review_delivery: str = "") -> dict[str, str]:
     settings: dict[str, str] = {}
-    pin_single_model(model, review_slots=review_slots, target=settings)
+    pin_single_model(model, review_slots=review_slots, review_delivery=review_delivery, target=settings)
     return settings
 
 
@@ -100,16 +107,141 @@ def _scrub_model_route_env(monkeypatch) -> None:
 def test_single_model_encoder_round_trips_one_exact_api_actor():
     raw = single_model_subagents_setting("openai::gpt-5.6-sol")
     assert _only_target(raw) == "openai::gpt-5.6-sol"
-    # One packet review seat on the measured model rides the same roster.
-    assert _pool(raw) == [("openai::gpt-5.6-sol", "packet", "")]
+    # One review seat on the measured model rides the same roster.
+    assert _pool(raw) == [("openai::gpt-5.6-sol", DEFAULT_DELIVERY, "")]
     assert serialize_configured_subagents(parse_configured_subagents(raw)) == raw
     # N seats are N identical catalog rows (the host never multiplies a seat).
     three = single_model_subagents_setting("openai::gpt-5.6-sol", review_slots=3, review_effort="medium")
-    assert _pool(three) == [("openai::gpt-5.6-sol", "packet", "medium")] * 3
+    assert _pool(three) == [("openai::gpt-5.6-sol", DEFAULT_DELIVERY, "medium")] * 3
     assert [row.slot_id for row in review_pool_rows({"OUROBOROS_SUBAGENTS": three})] == [
         "benchmark-review-1", "benchmark-review-2", "benchmark-review-3",
     ]
-    assert all(not row.retrieves for row in review_pool_rows({"OUROBOROS_SUBAGENTS": three}))
+
+
+def test_a_benchmark_without_a_host_reviewer_reviews_as_an_ordinary_install_does():
+    """Drift guard. The expected seat is the product's own: the reviewer an install without a marked row runs, and
+    a row that states no delivery. A copy of either kept by the benchmark helpers would part from them here."""
+    model = "openai/gpt-5.5"
+    [installed] = review_pool_slots({"OUROBOROS_MODEL": model})
+    session_only = pool_roster(pool_seat("builder", "codex=gpt-5.6-sol", kind="agent_session"))
+    rosters = {
+        "container, no host roster": container_subagents_setting(model, None),
+        "container, host sessions only": container_subagents_setting(model, session_only),
+        "pinned": _fixed_actor_settings(model, review_slots=2)["OUROBOROS_SUBAGENTS"],
+        "delegation off": disabled_subagents_setting(model),
+    }
+    for source, raw in rosters.items():
+        slots = review_pool_slots({"OUROBOROS_SUBAGENTS": raw})
+        assert {(slot.model, slot.native_retrieval) for slot in slots} == {(model, installed.native_retrieval)}, source
+        assert {delivery for _target, delivery, _effort in _pool(raw)} == {DEFAULT_DELIVERY}, source
+        config = parse_configured_subagents(raw)
+        errors = fixed_model_roster_mismatches(config, model)
+        if source == "delegation off":
+            assert len(errors) == 1
+            assert not fixed_model_roster_mismatches(config, model, require_delegation=False)
+        else:
+            assert not errors, source
+
+
+@pytest.mark.parametrize("host,reads_the_file", (
+    (None, True),
+    (pool_roster(pool_seat("critic", "openai/gpt-5.5", delivery="packet")), False),
+), ids=("no_host_reviewer", "host_declares_packet"))
+def test_the_container_reviewer_reaches_the_end_of_a_file_the_excerpt_cuts(tmp_path, monkeypatch, host, reads_the_file):
+    """The Required result review of a benchmark task on the product's own path: the frozen result, the brief, the
+    dispatch, the reviewer's executor and its file tools. Only the model is scripted, and it asks for the end of
+    the produced file when it is given tools. The packet seat a host declares gets one send without any."""
+    from ouroboros import review_custody, usage_accounting as ua
+    from ouroboros.mutation_attribution import capture_root_baseline
+    from ouroboros.result_excerpts import EXCERPT_TOTAL
+    from ouroboros.tools import review as review_tools
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+    from ouroboros.tools.review_result import result_review_at_delivery
+    from tests._contributor_packet_shared import init_installed_body
+    from tests._workspace_git import git, git_repository
+
+    sends: list[dict] = []
+
+    class FileReader:
+        def chat(self, **kwargs):
+            sends.append(json.loads(json.dumps({key: kwargs.get(key) for key in ("messages", "tools")}, default=str)))
+            message = {"role": "assistant", "content": "[]"}
+            if kwargs.get("tools") and len(sends) == 1:
+                user = next(row["content"] for row in kwargs["messages"] if row["role"] == "user")
+                text = user if isinstance(user, str) else "".join(part.get("text", "") for part in user)
+                record = next(line for line in text.splitlines()
+                              if "report.md (" in line and "; exact copy: " in line and line.endswith(")"))
+                copy = record.split("; exact copy: ", 1)[1][:-1]
+                message = {"role": "assistant", "content": "", "tool_calls": [{
+                    "id": "read-the-end", "type": "function", "function": {
+                        "name": "read_file", "arguments": json.dumps({"path": copy, "start_line": 390})}}]}
+            usage = {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.001}
+            request = ua.AttemptRequest(model=kwargs["model"], provider="test", reservation_usd=0.01,
+                                        drive_root=drive, task_id=ctx.task_id, root_task_id=ctx.task_id)
+            response = ua.execute_physical_attempt(request, lambda: {"choices": [{"message": message}], "usage": usage})
+            return response["choices"][0]["message"], response["usage"]
+
+    parent = tmp_path / "résultats (1)"
+    parent.mkdir()
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(parent))
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "required")
+    system = pathlib.Path(init_installed_body(parent / "ouroboros")["repo"])
+    project = git_repository(parent / "project")
+    git(project, "remote", "add", "origin", "https://example.invalid/fixture/project.git")
+    drive = parent / "ouroboros" / "data"
+    for sub in ("logs", "locks", "state"):
+        (drive / sub).mkdir(parents=True)
+    ctx = ToolContext(repo_dir=system, system_repo_dir=system, drive_root=drive,
+                      workspace_root=project, workspace_mode="external", task_id="bench-report")
+    monkeypatch.setattr(review_custody, "_ACTIVE", {})
+    monkeypatch.setattr(review_custody, "_NO_RESEND", {})
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-review-key")
+    set_review_pool(monkeypatch, container_subagents_setting("openai/gpt-5.5", host))
+    monkeypatch.setattr(review_tools, "LLMClient", lambda *args, **kwargs: FileReader())
+    capture_root_baseline(drive, {"id": ctx.task_id}, system_repo=system, workspace=project, conversation=False)
+    report = "".join(f"line {number}: {'x' * 90}\n" for number in range(1, 400)) + "THE LAST LINE IS WRONG\n"
+    assert len(report) > 2 * EXCERPT_TOTAL
+    registry = ToolRegistry(repo_dir=system, drive_root=drive)
+    registry.set_context(ctx)
+    registry.execute("write_file", {"path": "report.md", "content": report})
+    trace, shown = {"tool_calls": []}, []
+    assert result_review_at_delivery(ctx, "The report is in report.md.", trace, shown.append) is True
+    assert trace["review_runs"][0]["aggregate_signal"] == "PASS", shown
+
+    first = json.dumps(sends[0]["messages"])
+    assert "line 1: " in first and "THE LAST LINE IS WRONG" not in first, "both briefs carry the same cut excerpt"
+    assert bool(sends[0]["tools"]) is reads_the_file and len(sends) == (2 if reads_the_file else 1)
+    returned = [row["content"] for row in sends[-1]["messages"] if row["role"] == "tool"]
+    assert ["THE LAST LINE IS WRONG" in str(content) for content in returned] == ([True] if reads_the_file else [])
+
+
+def test_a_launcher_that_rebuilds_its_template_roster_keeps_the_declared_packet_seats(tmp_path, monkeypatch):
+    """A published series is repeated from its settings file. Without ``delivery`` there, the same launcher runs
+    the review an ordinary install does."""
+    from devtools.benchmarks.continual_learning import run_clb
+    from devtools.benchmarks.cowork_bench import run_cowork_bench
+    from devtools.benchmarks.gaia import run_gaia
+    from devtools.benchmarks.swe_bench_pro.e1v2 import run_pro
+
+    monkeypatch.setattr(run_gaia, "_resolve_provider_keys", lambda _needed: {})
+
+    def read(path):
+        return json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+
+    model = "openai/gpt-5.5"
+    for declared, expected in (("packet", "packet"), ("", DEFAULT_DELIVERY)):
+        template = tmp_path / f"template-{declared or 'silent'}.json"
+        template.write_text(json.dumps({"OUROBOROS_SUBAGENTS": single_model_subagents_setting(
+            "decoy/actor", review_slots=3, review_delivery=declared)}), encoding="utf-8")
+        rendered = {
+            "gaia": read(run_gaia._render_run_settings(template, model, tmp_path / "gaia")),
+            "cl-bench": run_clb.render_run_settings(
+                template, tmp_path, solve_model=model, evolution=False, total_budget=1.0),
+            "swe-bench pro": read(run_pro.derive_run_settings(str(template), tmp_path, model, 10.0, 5.0)),
+            "cowork": run_cowork_bench.render_settings(read(template), run_cowork_bench.parse_args(["--model", model]))[0],
+        }
+        for launcher, settings in rendered.items():
+            assert {seat[:2] for seat in _pool(settings["OUROBOROS_SUBAGENTS"])} == {(model, expected)}, launcher
 
 
 def test_pin_single_model_replaces_legacy_heavy_and_prior_actor_list():
@@ -146,10 +278,10 @@ def test_pin_single_model_replaces_legacy_heavy_and_prior_actor_list():
     assert target["CLAUDE_CODE_MODEL"] == "foreign-sdk-model"
     # The lane-era panel is dropped: the review pool is the roster's marked rows.
     assert REVIEWER_SLOTS_ENV not in target
-    assert _pool(target["OUROBOROS_SUBAGENTS"]) == [("openai/gpt-5.5", "packet", "")]
+    assert _pool(target["OUROBOROS_SUBAGENTS"]) == [("openai/gpt-5.5", DEFAULT_DELIVERY, "")]
     assert snapshot["mismatches"] == []
     assert [row["route"]["target_id"] for row in snapshot["review_pool"]] == ["openai/gpt-5.5"]
-    assert snapshot["review_pool"][0]["delivery"] == "packet"
+    assert snapshot["review_pool"][0]["delivery"] == DEFAULT_DELIVERY
 
 
 def test_a_blank_web_search_model_is_a_second_actor_unless_ddgs_is_the_source():
@@ -189,7 +321,7 @@ def test_pin_single_model_preserves_canonical_local_route_semantics():
         "USE_LOCAL_MAIN", "USE_LOCAL_LIGHT", "USE_LOCAL_FALLBACK",
         "USE_LOCAL_CONSCIOUSNESS",
     ))
-    assert _pool(target["OUROBOROS_SUBAGENTS"]) == [(model, "packet", "")] * 2
+    assert _pool(target["OUROBOROS_SUBAGENTS"]) == [(model, DEFAULT_DELIVERY, "")] * 2
     actor = runtime_actor_snapshot(target, expected_model=model)
     assert actor["mismatches"] == []
     assert all(actor["local_routes"].values())
@@ -248,9 +380,9 @@ def test_disabled_encoder_can_retain_one_exact_measured_actor():
     assert config.enabled is False
     assert [row.route.target_id for row in config.items] == ["openai/gpt-5.5"] * 2
     # The pool ignores the delegation switch: the measured model still reviews.
-    assert _pool(raw) == [("openai/gpt-5.5", "packet", "")]
+    assert _pool(raw) == [("openai/gpt-5.5", DEFAULT_DELIVERY, "")]
     assert [row.target_id for row in review_pool_rows({"OUROBOROS_SUBAGENTS": raw})] == ["openai/gpt-5.5"]
-    assert _pool(disabled_subagents_setting("m/x", review_effort="max")) == [("m/x", "packet", "max")]
+    assert _pool(disabled_subagents_setting("m/x", review_effort="max")) == [("m/x", DEFAULT_DELIVERY, "max")]
 
 
 def test_second_check_is_optional_and_only_the_saved_model_is_an_actor(tmp_path, monkeypatch):
@@ -261,7 +393,7 @@ def test_second_check_is_optional_and_only_the_saved_model_is_an_actor(tmp_path,
     _scrub_model_route_env(monkeypatch)
     measured = "openai/gpt-5.5"
     model, account, tier = SAFETY_RECHECK_KEYS
-    settings = _fixed_actor_settings(measured)
+    settings = _fixed_actor_settings(measured, review_delivery=CLEANROOM_REVIEW_DELIVERY)
     assert model not in settings
     path = tmp_path / "settings.json"
     for key in SAFETY_RECHECK_KEYS:
@@ -347,21 +479,20 @@ def test_runtime_actor_snapshot_refuses_foreign_or_session_reviewer_rows(route, 
     assert any("foreign-seat" in item and needle in item for item in snapshot["mismatches"])
 
 
-def test_runtime_actor_snapshot_refuses_a_retrieving_row_even_on_the_measured_model():
-    """A NATIVE-delivery seat on the measured model RETRIEVES the subject
-    (native tool rounds): a different delivery class from the packet panel every
-    published number was produced with, so provenance must refuse it too."""
+def test_the_actor_check_accepts_either_delivery_unless_the_benchmark_hides_host_files():
+    """How a seat on the measured model reads is a recorded fact of the run. Only a cleanroom benchmark refuses
+    the file-reading seat, and says which seat and why."""
     model = "openai/gpt-5.5"
-    settings = _with_review_seat(_fixed_actor_settings(model), {
-        "subagent_id": "native-t", "recommended_use": "x",
-        "route": {"kind": "api_model", "target_id": model},
-        "review_eligible": True,  # delivery omitted → native
-    })
+    settings = _fixed_actor_settings(model)
+    settings["OUROBOROS_SUBAGENTS"] = pool_roster(
+        json.loads(settings["OUROBOROS_SUBAGENTS"])["items"][0],
+        pool_seat("reads-files", model, delivery="native"), pool_seat("gets-packet", model, delivery="packet"))
     snapshot = runtime_actor_snapshot(settings, expected_model=model)
-    assert any(
-        "native-t" in item and "native_tool_rounds" in item and "packet delivery" in item
-        for item in snapshot["mismatches"]
-    )
+    assert snapshot["mismatches"] == []
+    assert [seat["delivery"] for seat in snapshot["review_pool"]] == ["native", "packet"]
+    [refusal] = runtime_actor_snapshot(
+        settings, expected_model=model, review_delivery=CLEANROOM_REVIEW_DELIVERY)["mismatches"]
+    assert all(term in refusal for term in ("reads-files", "native", "packet"))
 
 
 def test_runtime_actor_snapshot_requires_a_review_seat():
@@ -372,8 +503,58 @@ def test_runtime_actor_snapshot_requires_a_review_seat():
     payload["items"] = [row for row in payload["items"] if not row.get("review_eligible")]
     settings["OUROBOROS_SUBAGENTS"] = json.dumps(payload)
     snapshot = runtime_actor_snapshot(settings, expected_model=model)
-    assert any("lacks the fixed-model review pool" in item for item in snapshot["mismatches"])
+    assert any("OUROBOROS_SUBAGENTS" in item for item in snapshot["mismatches"])
     assert snapshot["review_pool"] == []
+
+
+def test_only_enabled_seats_can_request_packet_or_count_towards_a_protected_pool(tmp_path, monkeypatch):
+    from devtools.benchmarks.programbench.run_programbench_e2e import preflight_model_slots
+
+    model = "openai/gpt-5.5"
+    _scrub_model_route_env(monkeypatch)
+    settings = _fixed_actor_settings(model, review_delivery="packet")
+    profile = tmp_path / "settings.json"
+    payload = json.loads(settings["OUROBOROS_SUBAGENTS"])
+    payload["items"].extend([
+        pool_seat("off", "other/model", enabled=False, delivery=None),
+        pool_seat("off-session", "codex=gpt-5.6-sol", enabled=False, kind="agent_session"),
+    ])
+    assert declared_review_delivery(payload) == "packet"
+    assert host_pool_session_targets(payload) == []
+    assert not fixed_model_roster_mismatches(parse_configured_subagents(payload), model, "packet")
+    assert [row["subagent_id"] for row in review_pool_projection(payload)] == ["benchmark-review-1"]
+    payload["items"][1]["enabled"] = False
+    assert declared_review_delivery(payload) == "" and not review_pool_projection(payload)
+    settings["OUROBOROS_SUBAGENTS"] = json.dumps(payload)
+    profile.write_text(json.dumps(settings), encoding="utf-8")
+    with pytest.raises(SystemExit, match="OUROBOROS_SUBAGENTS"):
+        preflight_model_slots(profile, solve_model=model)
+    fallback = container_subagents_setting(model, payload)
+    assert _pool(fallback) == [(model, DEFAULT_DELIVERY, "")]
+    settings["OUROBOROS_SUBAGENTS"] = fallback
+    profile.write_text(json.dumps(settings), encoding="utf-8")
+    with pytest.raises(SystemExit) as refusal:
+        preflight_model_slots(profile, solve_model=model)
+    assert all(value in str(refusal.value) for value in ("benchmark-review-1", "native", "packet"))
+    payload.update(enabled=False)
+    payload["items"][1]["enabled"] = True
+    adapted = container_subagents_setting(model, payload)
+    assert parse_configured_subagents(adapted).enabled  # the container's own CLI governs delegation
+    assert payload["enabled"] is False
+    assert declared_review_delivery(adapted) == "packet"
+    assert [row.delivery for row in review_pool_rows({"OUROBOROS_SUBAGENTS": adapted})] == ["packet"]
+
+
+def test_runtime_pool_accounts_for_placement_but_the_container_gets_only_the_catalog():
+    model = "claudexor::codex=gpt-6"
+    settings = _fixed_actor_settings(model)
+    settings["OUROBOROS_SUBAGENT_COMPUTERS"] = json.dumps({"benchmark-review-1": "lab"})
+    actor = runtime_actor_snapshot(settings, expected_model=model)
+    [seat] = actor["review_pool"]
+    assert seat["route"]["target_id"] == "claudexor@lab::codex=gpt-6"
+    assert any(seat["route"]["target_id"] in item for item in actor["mismatches"])
+    [forwarded] = review_pool_projection(settings["OUROBOROS_SUBAGENTS"])
+    assert forwarded["route"]["target_id"] == model
 
 
 def test_runtime_actor_snapshot_reads_the_pool_not_stale_lane_or_legacy_strings():
@@ -390,7 +571,7 @@ def test_runtime_actor_snapshot_reads_the_pool_not_stale_lane_or_legacy_strings(
     snapshot = runtime_actor_snapshot(settings, expected_model=model)
     assert snapshot["mismatches"] == []
     assert [row["route"]["target_id"] for row in snapshot["review_pool"]] == [model, model, model]
-    assert {row["delivery"] for row in snapshot["review_pool"]} == {"packet"}
+    assert {row["delivery"] for row in snapshot["review_pool"]} == {DEFAULT_DELIVERY}
 
 
 @pytest.mark.parametrize(
@@ -445,7 +626,7 @@ def test_target_attached_profiles_override_foreign_runtime_defaults(relative, ex
     # seat count is the committed template shape (3), pinned as a literal:
     # derived from the payload it would certify whatever count the file carries.
     assert payload["OUROBOROS_SUBAGENTS"] == single_model_subagents_setting(
-        expected, review_slots=seat_count, review_effort=effort,
+        expected, review_slots=seat_count, review_effort=effort, review_delivery="packet",
     )
     assert len(_pool(payload["OUROBOROS_SUBAGENTS"])) == seat_count
     assert "CLAUDE_CODE_MODEL" not in payload  # retired setting: dropped from templates
@@ -472,14 +653,14 @@ def test_benchmark_snapshot_records_canonical_actor_and_refuses_malformed(tmp_pa
     raw = single_model_subagents_setting("anthropic/claude-fable-5")
     settings.write_text(json.dumps({"OUROBOROS_SUBAGENTS": raw}), encoding="utf-8")
     snapshot = configured_subagents_snapshot(settings, env_overrides=False)
-    # The actor row plus its one packet review seat, both on the measured model.
+    # The actor row plus its one review seat, both on the measured model.
     assert [row["route"]["target_id"] for row in snapshot["items"]] == [
         "anthropic/claude-fable-5", "anthropic/claude-fable-5",
     ]
     assert [row.get("review_eligible", False) for row in snapshot["items"]] == [False, True]
 
     settings.write_text(json.dumps({"OUROBOROS_SUBAGENTS": "not-json"}), encoding="utf-8")
-    with pytest.raises(ValueError, match="not valid JSON"):
+    with pytest.raises(InvalidBenchmarkRoster):
         configured_subagents_snapshot(settings, env_overrides=False)
 
 
@@ -504,8 +685,8 @@ def test_isolated_settings_copy_active_actor_but_not_legacy_heavy():
 def test_container_roster_forwards_a_fixed_model_host_roster_verbatim_else_adapts():
     """The one-model container runs: a fixed-model host roster verbatim (seat
     count and effort kept); otherwise the actor plus the host pool's API seats
-    (session seats cannot run there and are the typed disclosure); and one
-    packet seat on the measured model when the host configured no API seat."""
+    (session seats cannot run there and are the typed disclosure); and one seat
+    on the measured model when the host configured no API seat."""
     model = "openai/gpt-5.5"
     pinned = single_model_subagents_setting(model, review_slots=3, review_effort="low")
     assert container_subagents_setting(model, pinned) == pinned
@@ -522,7 +703,7 @@ def test_container_roster_forwards_a_fixed_model_host_roster_verbatim_else_adapt
     assert _pool(adapted) == [("google/gemini-3.5-pro", "native", "high")]
     assert host_pool_session_targets(host) == ["codex=gpt-5.6-sol"]
     assert host_pool_session_targets(None) == [] and host_pool_session_targets(pinned) == []
-    assert _pool(container_subagents_setting(model, None)) == [(model, "packet", "")]
+    assert _pool(container_subagents_setting(model, None)) == [(model, DEFAULT_DELIVERY, "")]
     assert fixed_model_roster_mismatches(parse_configured_subagents(adapted), model)
     with pytest.raises(ValueError, match="OUROBOROS_SUBAGENTS"):
         container_subagents_setting(model, "{not json")
@@ -576,18 +757,20 @@ def test_programbench_preflight_refuses_a_review_seat_on_another_model(tmp_path,
     settings.write_text(json.dumps({
         "OPENROUTER_API_KEY": "test-key", "OUROBOROS_MODEL": "openai/gpt-5.5-mini",
         "OUROBOROS_SUBAGENTS": single_model_subagents_setting(
-            "openai/gpt-5.5-mini", review_models=["anthropic/claude-sonnet-4.6"]),
+            "openai/gpt-5.5-mini", review_models=["anthropic/claude-sonnet-4.6"], review_delivery="packet"),
     }), encoding="utf-8")
     with pytest.raises(SystemExit, match="exact one-model"):
         preflight_model_slots(settings, solve_model="openai/gpt-5.5-mini")
 
 
-def test_gaia_review_pool_is_three_packet_seats_or_the_explicit_panel(tmp_path):
+def test_gaia_review_pool_is_three_seats_or_the_explicit_panel(tmp_path, monkeypatch):
     """GAIA renders its review pool into the roster (the lane comma keys are
-    gone): three packet seats on the solve model, or one packet seat per model
-    of ``--review-models``; a settings file without a roster gets the default."""
+    gone): three seats on the solve model, or one seat per model of
+    ``--review-models``, packet as its template declares; a settings file
+    without a roster gets the product's default."""
     import devtools.benchmarks.gaia.run_gaia as run_gaia
 
+    monkeypatch.setattr(run_gaia, "_resolve_provider_keys", lambda _needed: {})
     base = pathlib.Path(run_gaia.__file__).parent / "settings_base.json"
     rendered = run_gaia._render_run_settings(base, "openai/gpt-5.5", tmp_path)
     doc = json.loads(rendered.read_text(encoding="utf-8"))
@@ -595,12 +778,15 @@ def test_gaia_review_pool_is_three_packet_seats_or_the_explicit_panel(tmp_path):
     assert not any(key.startswith("OUROBOROS_SCOPE_REVIEW") or key == "OUROBOROS_REVIEW_MODELS" for key in doc)
     panel = run_gaia._render_run_settings(
         base, "openai/gpt-5.5", tmp_path / "panel", review_models="openai/gpt-5.5,anthropic/claude-sonnet-4.6")
-    assert [t for t, _, _ in _pool(json.loads(panel.read_text(encoding="utf-8"))["OUROBOROS_SUBAGENTS"])] == [
+    roster = json.loads(panel.read_text(encoding="utf-8"))["OUROBOROS_SUBAGENTS"]
+    assert [t for t, _, _ in _pool(roster)] == [
         "openai/gpt-5.5", "anthropic/claude-sonnet-4.6"]
+    _, standard, alternate = parse_configured_subagents(roster).items
+    assert alternate.recommended_use != standard.recommended_use
     bare = tmp_path / "bare.json"
     bare.write_text(json.dumps({"OUROBOROS_MODEL": "openai/gpt-5.5"}), encoding="utf-8")
     env = run_gaia._settings_env(bare, "google/gemini-2.5-pro", tmp_path / "bare")
-    assert _pool(env["OUROBOROS_SUBAGENTS"]) == [("google/gemini-2.5-pro", "packet", "")] * 3
+    assert _pool(env["OUROBOROS_SUBAGENTS"]) == [("google/gemini-2.5-pro", DEFAULT_DELIVERY, "")] * 3
 
 
 def test_programbench_preflight_requires_a_declared_measured_model(tmp_path, monkeypatch):
@@ -613,13 +799,16 @@ def test_programbench_preflight_requires_a_declared_measured_model(tmp_path, mon
         preflight_model_slots(settings)
 
 
+@pytest.mark.parametrize("actual,terms", (
+    ("anthropic/claude-fable-5", ("OUROBOROS_MODEL", "anthropic/claude-fable-5")),
+    ("openai/gpt-5.5", ("benchmark-review-1", "native", "packet")),
+))
 def test_programbench_binds_manifest_to_target_actor_and_refuses_before_discovery(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, actual, terms
 ):
     from devtools.benchmarks.programbench import run_programbench_e2e as e2e
 
     measured = "openai/gpt-5.5"
-    actual = "anthropic/claude-fable-5"
     settings = tmp_path / "settings.json"
     settings.write_text(
         json.dumps({
@@ -670,6 +859,7 @@ def test_programbench_binds_manifest_to_target_actor_and_refuses_before_discover
     manifest = json.loads((out / "run_manifest.json").read_text(encoding="utf-8"))
     assert _only_target(json.dumps(manifest["available_subagents"])) == actual
     assert manifest["extra"]["refusal"]["reason"] == "target_actor_mismatch"
+    assert any(all(value in item for value in terms) for item in manifest["extra"]["refusal"]["mismatches"])
 
 
 def test_programbench_target_actor_is_durable_before_discovery_and_first_task_crash(
@@ -678,7 +868,7 @@ def test_programbench_target_actor_is_durable_before_discovery_and_first_task_cr
     from devtools.benchmarks.programbench import run_programbench_e2e as e2e
 
     measured = "openai/gpt-5.5"
-    target_settings = _fixed_actor_settings(measured)
+    target_settings = _fixed_actor_settings(measured, review_delivery=CLEANROOM_REVIEW_DELIVERY)
     settings = tmp_path / "settings.json"
     settings.write_text(json.dumps(target_settings), encoding="utf-8")
     out = tmp_path / "run"
@@ -770,7 +960,7 @@ def test_osworld_cu_bridge_validates_declared_and_target_actor(tmp_path, monkeyp
     from devtools.benchmarks.osworld import run_cu_bridge_agent as cu
 
     model = "openai/gpt-5.5"
-    exact = _fixed_actor_settings(model)
+    exact = _fixed_actor_settings(model, review_delivery=CLEANROOM_REVIEW_DELIVERY)
     # The benchmark's own declared mode (#1731, O4); its refusal is pinned by
     # test_g1_benchmark_result_contracts::test_bridge_preflight_checks_executing_review_mode.
     exact["OUROBOROS_TASK_REVIEW_MODE"] = "required"
@@ -782,6 +972,12 @@ def test_osworld_cu_bridge_validates_declared_and_target_actor(tmp_path, monkeyp
         lambda *_a, **_k: dict(exact),
     )
     assert cu._cu_actor_preflight(settings, "http://target")["ok"] is True
+
+    # The bridge withholds every host file tool from the task; a reviewer with its own would not inherit that.
+    file_reading = {**exact, **_fixed_actor_settings(model)}
+    monkeypatch.setattr(cu, "_api", lambda *_a, **_k: file_reading)
+    [refusal] = cu._cu_actor_preflight(settings, "http://target")["failures"]
+    assert all(term in refusal for term in ("target", "benchmark-review-1", "native", "packet"))
 
     contaminated_settings = dict(exact)
     contaminated_settings.update({
@@ -843,7 +1039,7 @@ def test_harness_and_harbor_manifests_use_exact_cli_model(tmp_path, monkeypatch)
         assert actor["mismatches"] == []
         assert not any(actor["local_routes"].values())
         assert {row["route"]["target_id"] for row in actor["review_pool"]} == {measured}
-        assert {row["delivery"] for row in actor["review_pool"]} == {"packet"}
+        assert {row["delivery"] for row in actor["review_pool"]} == {DEFAULT_DELIVERY}
 
     hbf_root = tmp_path / "hbf"
 
@@ -873,6 +1069,13 @@ def test_harness_and_harbor_manifests_use_exact_cli_model(tmp_path, monkeypatch)
             "--dry-run",
         ],
     )
+    # Unlike a fresh Harbor container, a CLI server uses saved model choices before
+    # environment pins. Refuse this decoy rather than reporting an unexecuted model.
+    assert hbf.main() == 1
+    refusal = json.loads((hbf_root / "run_manifest.json").read_text(encoding="utf-8"))["extra"]
+    assert refusal["outcome"] == "refused" and refusal["refusal"]["stage"] == "fixed_model_actor"
+    original = settings.read_bytes()
+    settings.write_text("{}", encoding="utf-8")
     assert hbf.main() == 0
     hbf_manifest = json.loads((hbf_root / "run_manifest.json").read_text(encoding="utf-8"))
     assert set(hbf_manifest["model_slots"].values()) == {measured}
@@ -880,6 +1083,7 @@ def test_harness_and_harbor_manifests_use_exact_cli_model(tmp_path, monkeypatch)
     assert _only_target(json.dumps(hbf_manifest["available_subagents"])) == measured
     assert_complete_actor(hbf_manifest)
 
+    settings.write_bytes(original)
     smoke_root = tmp_path / "smoke"
     monkeypatch.setattr(smoke, "repo_root_from_devtools", lambda: REPO)
     monkeypatch.setattr(
@@ -904,6 +1108,83 @@ def test_harness_and_harbor_manifests_use_exact_cli_model(tmp_path, monkeypatch)
     assert "OUROBOROS_MODEL_HEAVY" not in smoke_manifest["model_slots"]
     assert _only_target(json.dumps(smoke_manifest["available_subagents"])) == measured
     assert_complete_actor(smoke_manifest)
+
+
+@pytest.mark.parametrize("saved,ambient,expected", [("packet", "", "packet"), ("", "packet", DEFAULT_DELIVERY),
+                                                    ("packet", None, "packet"),
+                                                    (None, "packet", "packet")])
+def test_cli_wrapper_and_launcher_record_the_pool_read_by_the_server(tmp_path, monkeypatch, saved, ambient, expected):
+    from devtools.benchmarks.harness_bench_fast import ouroboros_cli_wrapper as wrapper
+    from devtools.benchmarks.harness_bench_fast import run_harness_bench_fast as hbf
+    from ouroboros.config import settings_of_document
+    from ouroboros.settings_integrity import settings_read_environ
+
+    model = "openai/gpt-5.5"
+    path, root = tmp_path / "operator" / "settings.json", tmp_path / "run"
+    path.parent.mkdir()
+    document = {"OPENROUTER_API_KEY": "private-fixture-value"}
+    if saved is not None:
+        document.update(_fixed_actor_settings(model, review_delivery=saved, review_slots=2))
+    if ambient is None:  # the saved list may disable delegation but still require review
+        document["OUROBOROS_SUBAGENTS"] = disabled_subagents_setting(model, review_delivery=saved, review_slots=2)
+    before = json.dumps(document)
+    path.write_text(before, encoding="utf-8")
+    monkeypatch.chdir(path.parent)
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", path.name)
+    monkeypatch.setenv("OUROBOROS_SUBAGENTS", "{bad" if ambient is None else
+                       single_model_subagents_setting(model, review_delivery=ambient))
+    monkeypatch.setattr(sys, "argv", ["hbf", "--model", model, "--data-dir", str(tmp_path / "data"),
+                                     "--run-root", str(root), "--task", "example",
+                                     "--allow-dirty-seed", "--dry-run"])
+    assert hbf.main() == 0
+    manifest = json.loads((root / "run_manifest.json").read_text(encoding="utf-8"))
+    command = shlex.split(manifest["harness"]["cli_command"])
+    monkeypatch.chdir(root)
+    assert pathlib.Path(command[command.index("--settings-path") + 1]).samefile(path)
+    monkeypatch.setattr(wrapper, "_ensure_workspace_git_root", lambda _path: {})
+    seen = []
+
+    def cli(_cmd, *, env, **kwargs):
+        assert ("OUROBOROS_SUBAGENTS" in env) == (saved is None)
+        with settings_read_environ(env):
+            actual = settings_of_document(json.loads(pathlib.Path(env["OUROBOROS_SETTINGS_PATH"]).read_text()))
+        if ambient is None:
+            assert not parse_configured_subagents(actual["OUROBOROS_SUBAGENTS"]).enabled
+        seen.extend(review_pool_projection(actual["OUROBOROS_SUBAGENTS"]))
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(wrapper.subprocess, "run", cli)
+    assert wrapper.main([*command[2:], "sample"]) == 0
+    assert [seat["delivery"] for seat in seen] == [expected] * (1 if saved is None else 2)
+    for file in (root / "run_manifest.json", next(root.glob("per_task_logs/*/summary.json"))):
+        text = file.read_text(encoding="utf-8")
+        assert "private-fixture-value" not in text
+        record = json.loads(text)
+        assert record.get("harness", record)["fixed_model_actor"]["review_pool"] == seen
+    assert path.read_text(encoding="utf-8") == before
+
+    # The standalone invocation has no driver to pass the env-selected profile as an explicit argument.
+    monkeypatch.chdir(path.parent)
+    seen.clear()
+    assert wrapper.main(["--model", model, "--data-dir", str(tmp_path / "standalone"), "sample"]) == 0
+    assert seen == manifest["harness"]["fixed_model_actor"]["review_pool"]
+
+
+@pytest.mark.parametrize("which", ["harbor", "harness"])
+def test_fixed_launchers_refuse_invalid_rosters_before_discovery(tmp_path, monkeypatch, which):
+    from devtools.benchmarks.harness_bench_fast import run_harness_bench_fast as hbf
+    from devtools.benchmarks.terminal_bench import run_harbor_smoke as smoke
+
+    root = tmp_path / "run"
+    monkeypatch.setenv("OUROBOROS_SUBAGENTS", "{bad")
+    monkeypatch.setattr(sys, "argv", [which, "--run-root", str(root), "--allow-dirty-seed",
+                                     "--model", "openai/gpt-5.5", "--settings-path", str(tmp_path / "absent")])
+    monkeypatch.setattr(hbf, "_read_task_ids", lambda *_: pytest.fail("undisclosed discovery"))
+    assert (smoke if which == "harbor" else hbf).main() == 1
+    extra = json.loads((root / "run_manifest.json").read_text(encoding="utf-8"))["extra"]
+    assert extra["outcome"] == "refused" and extra["exit_code"] == 1
+    assert "OUROBOROS_SUBAGENTS" in extra["refusal"]["reason"]
+    assert list(root.iterdir()) == [root / "run_manifest.json"]
 
 
 def test_swe_pro_derived_profile_overrides_actor_without_heavy(tmp_path):
@@ -937,6 +1218,7 @@ def test_swe_pro_all_resume_manifest_keeps_exact_actor_and_slots(tmp_path, monke
         json.dumps({
             "OUROBOROS_MODEL": "decoy/template",
             "OUROBOROS_MODEL_HEAVY": "decoy/heavy",
+            "OUROBOROS_SUBAGENTS": single_model_subagents_setting("decoy/actor", review_delivery="packet"),
         }),
         encoding="utf-8",
     )
@@ -953,8 +1235,8 @@ def test_swe_pro_all_resume_manifest_keeps_exact_actor_and_slots(tmp_path, monke
         cadence="off",
         reset_state=False,
         model_name="ouroboros-test",
-        review_slots=1,
-        review_effort="",
+        review_slots=3,
+        review_effort="medium",
         runtime_mode="",
         image_input_mode="",
         total_budget=100.0,
@@ -984,6 +1266,10 @@ def test_swe_pro_all_resume_manifest_keeps_exact_actor_and_slots(tmp_path, monke
     assert _only_target(json.dumps(manifest["available_subagents"])) == (
         "openai/gpt-5.6-sol"
     )
+    assert _pool(manifest["available_subagents"]) == [("openai/gpt-5.6-sol", "packet", "medium")] * 3
+    assert manifest["harness"]["available_subagents_basis"] == "current_request"
+    timeline = (out / "timeline.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["original_review_pool"] for line in timeline] == ["unknown"] * len(ids)
 
 
 def test_editbench_seed_disables_but_records_effective_main_actor(tmp_path, monkeypatch):
@@ -1001,9 +1287,45 @@ def test_editbench_seed_disables_but_records_effective_main_actor(tmp_path, monk
     config = parse_configured_subagents(payload["OUROBOROS_SUBAGENTS"])
     assert config.enabled is False
     assert {row.route.target_id for row in config.items} == {payload["OUROBOROS_MODEL"]}
-    assert _pool(payload["OUROBOROS_SUBAGENTS"]) == [(payload["OUROBOROS_MODEL"], "packet", "")]
+    assert _pool(payload["OUROBOROS_SUBAGENTS"]) == [(payload["OUROBOROS_MODEL"], DEFAULT_DELIVERY, "")]
     assert payload["OUROBOROS_MODEL"] == "anthropic/claude-fable-5"
     assert "OUROBOROS_MODEL_HEAVY" not in payload
+
+
+def test_editbench_seed_omits_installation_routing_record(tmp_path, monkeypatch):
+    from devtools.benchmarks.editbench import run_editbench
+
+    model = "openrouter::test/bench"
+    router = {"model": "openrouter::test/router", "use_local": False}
+    live_settings = {
+        "OUROBOROS_MODEL": "openrouter::test/main",
+        "OUROBOROS_MODEL_LIGHT": "openrouter::test/light",
+        "OUROBOROS_EFFORT_TASK": "high",
+        "TOTAL_BUDGET": 17.0,
+        "OUROBOROS_MODEL_ROUTING": {
+            "policy": {
+                "router": "test-skill:route", "rules": "Synthetic routing rules", "evaluator": router,
+                "options": [{"id": "lead", "name": "Lead", "model": "openrouter::test/main", "use_local": False}],
+                "default": "lead", "reads": [],
+            },
+            "tool_models": {"test-skill": {"model": "openrouter::test/tool", "use_local": False, "reads": []}},
+            "approvals": {"router:test-skill:route": {"recipient": {"origin": "https://router.invalid"}}},
+            "revision": "synthetic-revision",
+            "policy_version": "synthetic-version",
+        },
+    }
+    fake_home = tmp_path / "home"
+    source = fake_home / "Ouroboros" / "data" / "settings.json"
+    source.parent.mkdir(parents=True)
+    source.write_text(json.dumps(live_settings), encoding="utf-8")
+    monkeypatch.setattr(run_editbench.pathlib.Path, "home", lambda: fake_home)
+
+    path = run_editbench._seed_settings(tmp_path / "isolated", model=model)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert "OUROBOROS_MODEL_ROUTING" not in payload
+    assert payload["OUROBOROS_MODEL"] == payload["OUROBOROS_MODEL_FALLBACKS"] == model
+    for key in ("OUROBOROS_MODEL_LIGHT", "OUROBOROS_EFFORT_TASK", "TOTAL_BUDGET"):
+        assert payload[key] == live_settings[key]
 
 
 @pytest.mark.parametrize("effort", ["", "low", "max"])
@@ -1012,7 +1334,7 @@ def test_new_benchmark_settings_drop_retired_review_keys_and_keep_pool(effort):
     stale = {key: "foreign/stale" for key in RETIRED_REVIEW_KEYS}
     pinned = pin_single_model(model, review_slots=2, review_effort=effort, target=dict(stale))
     assert not RETIRED_REVIEW_KEYS.intersection(pinned)
-    assert _pool(pinned["OUROBOROS_SUBAGENTS"]) == [(model, "packet", effort)] * 2
+    assert _pool(pinned["OUROBOROS_SUBAGENTS"]) == [(model, DEFAULT_DELIVERY, effort)] * 2
     # Seeding an isolated runtime cannot copy an old template's inert fields.
     isolated = build_isolated_settings({**stale, **pinned}, **stale)
     assert not RETIRED_REVIEW_KEYS.intersection(isolated)

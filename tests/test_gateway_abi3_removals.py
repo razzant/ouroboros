@@ -162,7 +162,8 @@ class TestAliasProducerFanOutSweep:
     physical usage-ledger rows, llm/usage observability events (converted to
     the honest name at the /api/logs projection boundary on replay),
     review/evidence receipt schemas, evolution checkpoint records, custody
-    settlement events, reflection/consciousness records. ``outcomes.py``
+    settlement events, reflection/consciousness records, and the PluginAPI
+    ``ask_model`` answer (a plugin contract of its own). ``outcomes.py``
     (loop-outcome usage snapshot) and the subagent envelope are deliberately
     GONE from this list (fix-round-2), and the evolution campaign HISTORY
     row producer is gone since fix-round-3 (it reaches /api/state, so it
@@ -233,6 +234,9 @@ class TestAliasProducerFanOutSweep:
         # the campaign HISTORY row producer left this list in fix-round-3)
         ("ouroboros/evolution_checkpoints.py", "cost_usd", "build_solve_capability_digest"): ("evolution capability digest", 1),
         ("ouroboros/evolution_checkpoints.py", "cost_usd", "append_evolution_checkpoint"): ("evolution checkpoint records", 1),
+        # the answer PluginAPI 2.8 ask_model hands the calling extension (contracts/plugin_api.py names usage.cost_usd);
+        # the send itself settles the money on the usage ledger, and no gateway projection reads this dict
+        ("ouroboros/extension_routing.py", "cost_usd", "_answer"): ("PluginAPI ask_model usage returned to the calling extension", 1),
         # custody settlement events
         ("ouroboros/delegate_collection.py", "cost_usd", "record_terminal_money"): ("custody SETTLED event row; the peer-billed row stamps cost_usd=None (booked by the receiving Ouroboros, never zero)", 2),
         ("ouroboros/delegate_custody_usage.py", "cost_usd", "disclosed_cost"): ("one delegated run's disclosed cash facts, read field by field by the ledger session writer, custody collection, review session usage and the delegate terminal evidence row; never a gateway cost projection", 1),

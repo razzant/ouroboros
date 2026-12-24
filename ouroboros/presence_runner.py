@@ -941,6 +941,8 @@ def _log_dialogue(
     }
     if direction == "in" and (identity := getattr(event, "identity", None)) is not None:
         row["transport"]["identity"] = identity
+    if direction == "in" and (facts := getattr(event, "facts", None)) is not None:
+        row["transport"]["facts"] = list(facts)  # as its connector declared them: a row may wait for its decision, or get none
     if direction == "in" and not task["metadata"].get("focus"):
         # The transport's exact contextual observations are this row's, read by its address (no copy).
         # They remain dated context of this event, never additional incoming speech or work.

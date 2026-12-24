@@ -665,6 +665,8 @@ def letter_card_fact(root: Any, letter_id: str, *, state: str, letter: Mapping[s
         fact["reply"] = reply if reply in ("given", "none", "held") else "unknown"
         if fact["reply"] == "held":
             fact["held"] = str(held or "held")
+        if fact["reply"] == "given" and not isinstance(answer, str):
+            fact["reply"] = "unknown"  # a missing body is not the receiver's explicit empty reply
         if fact["reply"] == "given":
             fact["answer"], chars = _whole(answer)
             fact.update({"answer_chars": chars} if fact["answer"] is None else {})
@@ -695,7 +697,8 @@ def publish_letter_card(ctx: Any, letter_id: str, **facts: Any) -> None:
                 _PUBLISHED.pop(next(iter(_PUBLISHED)))
         words = _STATE_WORDS[fact["state"]] + (f" ({fact['refusal_code']})" if fact.get("refusal_code") else "") + (
             f", {_STOP_WORDS[fact['stop']]}" if fact.get("stop") else "")
-        emit(f"Letter to {fact['to']}: {words}", _progress_meta_override={"peer_letter_card": fact})
+        emit(f"Letter to {fact['to']}: {words}", _progress_meta_override={"peer_letter_card": fact, **(
+            {"_is_direct_chat": True} if getattr(ctx, "is_direct_chat", False) is True else {})})
     except Exception:  # noqa: BLE001 - the card is a view of the letter, never a condition of it
         log.debug("The card of letter %s was not published", letter_id, exc_info=True)
 

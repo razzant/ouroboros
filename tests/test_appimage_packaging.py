@@ -407,6 +407,7 @@ def test_native_qualifier_records_webkit_sandbox_without_requiring_it():
 def test_native_fixture_declares_the_gles_front_end_libepoxy_dlopens():
     import re
     import runpy
+    from ouroboros.desktop_media import HOST_GLES
 
     recipe = (REPO / 'packaging/appimage/native-qualification.Dockerfile').read_text()
     desktop = recipe.split('FROM common AS desktop')[1].split('RUN useradd')[0]
@@ -414,10 +415,60 @@ def test_native_fixture_declares_the_gles_front_end_libepoxy_dlopens():
     # Run 39636484833: "Couldn't open libGLESv2.so.2" and no Setup window.
     assert {'libgl1', 'libegl1', 'libgles2', 'libgbm1', 'libdrm2', 'libgl1-mesa-dri'} <= packages
     script = runpy.run_path(str(REPO / 'scripts/qualify_linux_appimage.py'))
-    host = runpy.run_path(str(REPO / 'scripts/bundle_linux_gtk.py'))['HOST_LIBRARIES']
-    assert 'libGLESv2.so.2' in script['HOST_GRAPHICS']
-    # Everything but the dlopened GLES front-end is already a declared host exception.
-    assert [name for name in script['HOST_GRAPHICS'] if not host.fullmatch(name)] == ['libGLESv2.so.2']
+    assert HOST_GLES == 'libGLESv2.so.2' and HOST_GLES in script['HOST_GRAPHICS']
+
+
+def test_closure_and_pyinstaller_copies_both_leave_the_drivers_libraries_to_the_host(tmp_path, monkeypatch):
+    """Run 51216558304: Mesa on newer systems failed on the package's libstdc++ and libwayland-client, while a clean
+    X11 desktop had no libwayland-server for WebKit. The real builder runs here on a synthetic Jammy root: stub ELF
+    files and generated ldd output."""
+    import runpy
+    import types
+
+    bundle = runpy.run_path(str(REPO / 'scripts/bundle_linux_gtk.py'))['bundle']
+    qualify = runpy.run_path(str(REPO / 'scripts/qualify_linux_appimage.py'))
+    jammy, internal = tmp_path / 'jammy', tmp_path / '_internal'
+    shipped = {'libwebkit2gtk-4.1.so.0', 'libgdk-3.so.0', *qualify['SHIPPED_WAYLAND']}
+    linked = shipped | {'libc.so.6', *qualify['HOST_GRAPHICS']}
+    for directory in ('etc', 'usr/share/common-licenses', 'usr/lib/x86_64-linux-gnu'):
+        (jammy / directory).mkdir(parents=True)
+    (jammy / 'etc/os-release').write_text('ID=ubuntu\nVERSION_ID="22.04"\n')
+    for name in linked:
+        (jammy / 'usr/lib/x86_64-linux-gnu' / name).write_bytes(
+            b'\x7fELF\0/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1\0/usr/bin/bwrap\0/usr/bin/xdg-dbus-proxy\0')
+    for extension in ('gi/_gi.so', 'python-standalone/lib/python3.10/site-packages/gi/_gi.so'):
+        (internal / extension).parent.mkdir(parents=True)
+        (internal / extension).write_bytes(b'\x7fELF')
+    # What PyInstaller collected first, by ELF dependency or by a ctypes name such as libGLESv2's.
+    for name in linked | {'libcairo.so.2'}:
+        (internal / name).write_bytes(b'\x7fELF from PyInstaller')
+
+    class LibrariesStaged(Exception):
+        """The resource caches that follow need Jammy's own tools."""
+
+    def output(command, *args):
+        if command == 'ldd':
+            return ''.join(f'\t{name} => /usr/lib/x86_64-linux-gnu/{name} (0x1)\n' for name in sorted(linked))
+        return 'source\t1' if any('source:Package' in arg for arg in args) else ''
+
+    def jammy_path(*parts):
+        path = pathlib.Path(*parts)
+        return jammy / path.relative_to('/') if path.is_absolute() else path
+
+    def resource_tool(*args, **kwargs):
+        raise LibrariesStaged
+
+    for name, value in {'platform': types.SimpleNamespace(system=lambda: 'Linux', machine=lambda: 'x86_64'),
+                        'Path': jammy_path, 'output': output, 'package_owner': lambda path: 'package',
+                        'subprocess': types.SimpleNamespace(run=resource_tool)}.items():
+        monkeypatch.setitem(bundle.__globals__, name, value)
+    with pytest.raises(LibrariesStaged):
+        bundle(internal)
+    closure = internal / 'linux-gtk/lib/x86_64-linux-gnu'
+    assert {path.name for path in closure.iterdir()} == shipped
+    assert {path.name for path in internal.glob('*.so*')} == shipped | {'libcairo.so.2'}
+    assert all((internal / name).samefile(closure / name) for name in shipped)
+    qualify['assert_shipped_libraries'](internal)
 
 
 def test_native_qualifier_does_not_leak_the_test_pip_guard(tmp_path, monkeypatch):

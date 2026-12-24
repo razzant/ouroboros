@@ -25,6 +25,8 @@ export function bindSecretReveal(input, button, { savedSelector, savedLabel = ()
     const preview = doc.createElement('div');
     preview.id = `${input.id}-reveal`;
     preview.className = 'settings-secret-value ui-control';
+    // Marked before it stands in the page: the overlay neither rewrites a shown value nor reports it as a missing word.
+    preview.setAttribute('data-i18n-authored', '');
     preview.tabIndex = 0;
     preview.setAttribute('role', 'region');
     const label = input.labels?.[0];

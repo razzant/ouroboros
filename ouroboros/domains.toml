@@ -163,6 +163,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/schedule_continuation.py" = "D01"
 "ouroboros/api_continuation.py" = "D01"
 "ouroboros/chat_references.py" = "D11"
+"ouroboros/peer_letter_reply.py" = "D11"  # an exact local Reply to one part of a sender-side letter card
 "ouroboros/gateway/reference_contracts.py" = "D19"
 "ouroboros/owner_held_state.py" = "D01"
 "ouroboros/owner_relay.py" = "D01"
@@ -858,6 +859,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/process_scope.py" = "D09"
 "ouroboros/project_admission.py" = "D17"
 "ouroboros/project_dialogue.py" = "D17"
+"ouroboros/outcome_ending.py" = "D17"
 "ouroboros/unanswered_owner_mail.py" = "D17"  # the receipt and view fact of owner words a turn left unfinished (#5099)
 "ouroboros/tool_error_words.py" = "D17"
 "ouroboros/room_membership.py" = "D17"
@@ -1380,7 +1382,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "supervisor/continuation_admission.py" = "D08"
 "supervisor/tree_census.py" = "D08"  # one tree's writer census, its inputs read once per change of its rows
 "supervisor/sleep_wake.py" = "D08"
-"supervisor/direct_roots.py" = "D08"  # the main loop's off-lock fragment, written beside the snapshot
+"supervisor/direct_roots.py" = "D08"  # adopt orphaned direct turns and fold the retired roster at boot
 "supervisor/dispatch_choice.py" = "D08"  # the assignment pass: one gate predicate in cost order, stopping at free capacity
 "supervisor/pool_admission.py" = "D08"  # new project processes admitted by the machine's memory; the acting count
 "supervisor/consciousness_carriers.py" = "D08"
@@ -1643,6 +1645,7 @@ allowed = [
   "D15->D01",
   "D15->D03",
   "D15->D04",
+  "D15->D09",
   "D15->D12",
   "D15->D16",
   "D15->D17",
@@ -1792,7 +1795,6 @@ lazy_only = [
   "D15->D06",
   "D15->D07",
   "D15->D08",
-  "D15->D09",
   "D15->D10",
   "D15->D11",
   "D15->D13",

@@ -31,6 +31,15 @@ _PANIC_INPUTS_LOCK = threading.Lock()
 _PANIC_PUBLISHED = threading.Condition(_PANIC_INPUTS_LOCK)  # wakes an acknowledgement asking before its publication
 
 
+def owner_chat_command(text: object) -> str:
+    """The host command selected by these words, or "" for dialogue. This grants no authority."""
+    lowered = str(text).strip().lower()
+    for command in ("/panic", "/restart", "/evolve", "/bg", "/status"):
+        if lowered.startswith(command):
+            return command  # Preserve the legacy prefixes; /review alone has a separator rule.
+    return "/review" if lowered == "/review" or lowered.startswith("/review ") else ""
+
+
 class _PanicInput:
     """One data folder's publication across its write attempts. ``placed`` once the name holds the input (what the
     next start reads); ``done`` once an attempt also flushed it with its folder (``written``) or every attempt ended

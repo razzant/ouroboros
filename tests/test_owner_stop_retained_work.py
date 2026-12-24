@@ -418,7 +418,7 @@ def test_mixed_api_failure_and_session_material_keep_both_host_receipts(tmp_path
     assert event["text"] == "Root model bytes"
     assert usage["terminal_host_notice"] == "Existing parent host notice."
     owner = event[EVENT_FIELD]["text"]
-    assert "Subtask api-child (Failed): a saved text with no recorded author\n- Subtask api-child: Host note: " + api_notice in owner
+    assert "Subtask api-child (Stopped): a saved text with no recorded author\n- Subtask api-child: Host note: " + api_notice in owner
     assert "Run run-one stopped: full output saved; cost unknown; accounting not settled" in owner
     joined = terminal_host_notice_text(usage)
     assert joined.startswith("Existing parent host notice.") and joined.count(api_notice) == 1
@@ -576,6 +576,31 @@ def test_unreadable_receipt_claims_wrap_up_only_with_the_stops_own_provenance(tm
     assert list(osr.saved_notices(tmp_path, [row]).values()) == [notice], "a reload says it with no receipt to read"
 
 
+def test_a_helper_cut_off_before_the_stop_says_why_and_keeps_its_word_through_a_damaged_recapture(tmp_path, monkeypatch):
+    """Beside the helpers this Stop ended, one a provider had cut off reads the same word: its cause tells them apart.
+    A recapture that cannot read its record keeps that word and cause with the status they belong to."""
+    write_task_result(tmp_path, "parent1", "running")
+    ends = {"cut": ("failed", {"reason_code": "provider_unavailable", "outcome_axes": {"execution": {"status": "infra_failed"}}}),
+            "halted": ("cancelled", {})}
+    for kid, (status, facts) in ends.items():
+        write_task_result(tmp_path, kid, status, root_task_id="parent1", parent_task_id="parent1", **facts)
+    _intent, stop = _wrap_up(tmp_path)
+
+    def owner():
+        osr.capture_receipt(tmp_path, "parent1", {kid: status for kid, (status, _) in ends.items()}, stop=stop)
+        return osr.retained_work_fields(load_task_result(tmp_path, "parent1"))[EVENT_FIELD]["text"]
+
+    cut = "- Subtask cut (Stopped): The task could not get a usable model answer, so it could not finish; no text saved"
+    first = owner()
+    assert cut in first and "- Subtask halted (Stopped): no text saved" in first
+    from ouroboros import task_results
+
+    whole = task_results.load_task_result
+    monkeypatch.setattr(task_results, "load_task_result",
+                        lambda root, tid, *a, **k: None if tid == "cut" else whole(root, tid, *a, **k))
+    assert cut in owner(), "the word its status had, never the bare lifecycle"
+
+
 NOTE = "Synthetic {x} note: `$HOME` kept."
 # A receipt with a row of every kind, all of it synthetic.
 LISTED = {
@@ -589,7 +614,7 @@ LISTED = {
              "disposed_by": "task-9", "has_unapplied_file_outputs": True,
              "manifest_read": {"path": "/synthetic/run-2.json"}}}}],
     "children": [
-        {"task_id": "kid-1", "status": "failed", "result_state": "answer", "gap": "child_receipt_unavailable",
+        {"task_id": "kid-1", "status": "failed", "outcome": "error", "result_state": "answer", "gap": "child_receipt_unavailable",
          "terminal_host_notice": NOTE, "terminal_provider_notice": "n" * 250,
          "custody": {"audit_status": "ok", "open_run_ids": ["run-3"], "pending_invocation_ids": ["start-4"],
                      "terminal_runs": [{"run_id": "run-5", "state": "succeeded", "output_state": "none_reported",
