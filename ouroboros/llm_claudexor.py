@@ -693,17 +693,17 @@ class _ModelInvocation:
                     engine = str(self.target.get("connection") or "")
                     self.gateway = (timed("daemon.gateway", metadata_gateway, engine, timeout_sec=remaining) if engine
                                     else timed("daemon.gateway", model_gateway, lambda: ensure_owned_gateway(
-                                        admission_wait_sec=turn, startup_wait_sec=turn)))
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
+                                        admission_wait_sec=min(turn, config.CLAUDEXOR_ADMISSION_WAIT_SEC),
+                                        startup_wait_sec=turn)))
+                    if (remaining := deadline - time.monotonic()) <= 0:
                         raise ClaudexorUnavailable("daemon_not_answering", "Call deadline elapsed before model creation")
                     operations = read_optional_operations(  # two optional evidence flags; refusals are handled below
                         lambda: timed("daemon.operations", self.gateway.operations, timeout_sec=remaining))
                     break
                 except ClaudexorUnavailable as error:
-                    # No model create was attempted: wait on this call's own deadline; a received refusal stays one.
-                    unanswered = (error.code in DAEMON_UNANSWERED_CODES or error.code == "daemon_recovery_only"
-                                  or error.observation_timeout and not error.status_code)
+                    # No model create was attempted: wait on this call's own deadline, except on a received refusal.
+                    unanswered = error.status_code in (0, 503) and (  # 503: not yet, as the daemon manager types it too
+                        error.observation_timeout or error.code in {*DAEMON_UNANSWERED_CODES, "daemon_recovery_only"})
                     if not unanswered or time.monotonic() >= deadline:
                         raise
                     last_error, noted = error, note_engine_wait(started, noted, error.code, engine)

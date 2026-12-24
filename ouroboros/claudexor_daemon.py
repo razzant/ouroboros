@@ -840,9 +840,9 @@ class OwnedClaudexorDaemon:
             self.panic_stop(request_only=True)
 
     def _wait_for_start(self, generation: int, startup_wait_sec: Optional[float]) -> Any:
-        """Wait for the engine's authenticated address within the caller's allowance, a model call's whole transport
-        time, while a start of this installation lives: our own child, or a peer's in the process ledger, where the
-        winner of an election our child lost stands. Two looks in a row that find neither end the wait."""
+        """Wait for the engine's authenticated address within the caller's allowance while a start of this
+        installation lives: our own child, or a peer's in the process ledger, where the winner of an election our
+        child lost stands. Two looks in a row that find neither end the wait."""
         from ouroboros.gateways.claudexor import _OBSERVATION_READ_TIMEOUT, SHORT_POLL_TIMEOUT_SEC, ClaudexorUnavailable
 
         wait = _SPAWN_WAIT_SEC if startup_wait_sec is None else max(0.0, float(startup_wait_sec))

@@ -301,7 +301,7 @@ def test_lost_create_reply_rejoins_without_second_physical_attempt(setup):
 
 
 @pytest.mark.parametrize("fault", ["stall_then_ready", "install_then_ready", "start_then_ready", "recovery_then_ready",
-                                   "deadline", "forbidden"])
+                                   "deadline", "forbidden", "forbidden_unread"])
 def test_precreate_handshake_waits_only_for_unanswered_transport(setup, monkeypatch, fault):
     from ouroboros import loop_transport, model_concurrency
 
@@ -315,6 +315,8 @@ def test_precreate_handshake_waits_only_for_unanswered_transport(setup, monkeypa
         calls.append(bounds)
         if fault == "forbidden":
             raise ClaudexorUnavailable("forbidden", "refused", status_code=403)
+        if fault == "forbidden_unread":  # the refusal's headers came, its body broke off
+            raise ClaudexorUnavailable("daemon_unreachable", "ReadError", status_code=403)
         if len(calls) == 1 and fault == "install_then_ready":
             raise ClaudexorUnavailable("runtime_install_in_progress", "another process installs the managed runtime")
         if len(calls) == 1 and fault == "start_then_ready":
@@ -332,7 +334,7 @@ def test_precreate_handshake_waits_only_for_unanswered_transport(setup, monkeypa
     if fault.endswith("then_ready"):
         with model_concurrency.slot_wait_notes(loop_transport.slot_wait_note(said.append)):
             answer, _usage = client.chat([], MODEL, timeout=60)
-        assert calls[0] == {"admission_wait_sec": 20.0, "startup_wait_sec": 20.0}  # one turn, not the whole call
+        assert calls[0] == {"admission_wait_sec": 5.0, "startup_wait_sec": 20.0}  # one turn, not the whole call
         # The chat reads at once that a live process is at work; a silence of a moment is not worth a line.
         work = {"install_then_ready": "being installed", "start_then_ready": "still starting",
                 "recovery_then_ready": "still starting"}.get(fault)
@@ -345,7 +347,7 @@ def test_precreate_handshake_waits_only_for_unanswered_transport(setup, monkeypa
         with pytest.raises(transport.ClaudexorModelNotDispatched):
             client.chat([], MODEL, timeout=0.3)
         assert not gateway.creates and not gateway.uploads
-        assert len(calls) == (1 if fault == "forbidden" else 3)
+        assert len(calls) == (3 if fault == "deadline" else 1)
         assert all(row["state"] == "released" for row in ledger(root))
 
 
