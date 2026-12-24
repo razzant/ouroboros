@@ -527,7 +527,6 @@ def test_owner_bot_place_does_not_inherit_separate_bot_green_readiness_when_brid
     from ouroboros.extension_registry_state import _StagedRegistrations
     from ouroboros import telegram_owner_bot as owner_bot
     from ouroboros.extension_contributions import stage_contributions
-    from ouroboros.extension_registry_state import _StagedRegistrations
     from ouroboros.skill_loader import load_skill
 
     folder = tmp_path / "skills" / "native" / "telegram-bot"
