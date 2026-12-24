@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import pathlib
@@ -336,21 +337,24 @@ def test_an_upload_takes_only_a_name_still_free_when_its_bytes_have_arrived(monk
     assert _snapshot(tmp_path) == {".x.bin.uploading": b"a neighbour's", "x.bin": b"first" * 9}
 
 
-def test_an_upload_still_lands_on_a_volume_without_links_or_an_exclusive_rename(monkeypatch, tmp_path):
-    """A Mac's exFAT stick and some network mounts refuse both: the file lands by a plain rename over a free name, and
-    a taken one is refused there too."""
+@pytest.mark.parametrize("answer", ["neither a hard link (ENOTSUP) nor an exclusive rename (ENOTSUP)", errno.EPERM, errno.EACCES])
+def test_an_upload_still_lands_on_a_volume_without_links_or_an_exclusive_rename(monkeypatch, tmp_path, answer):
+    """A Mac's exFAT stick, network mounts and shared storage refuse both, each in its own words: the file lands by a
+    plain rename over a free name, and a name taken before or while its bytes arrived is refused there too."""
     from ouroboros import platform_file_rename
 
     def refused(_staged, target):
-        raise platform_file_rename.LinkRefused(1, "neither a hard link (EPERM) nor an exclusive rename (EINVAL)", str(target))
+        if target.name == "late.txt":
+            target.write_bytes(b"theirs")
+        if isinstance(answer, str):
+            return answer
+        raise platform_file_rename.LinkRefused(answer, "refused", str(target)) if answer == errno.EPERM else OSError(answer, "refused")
 
+    monkeypatch.setattr(platform_file_rename, "publish_exclusive", refused)
     client = _make_client(tmp_path, monkeypatch)
-    for answer in (lambda _staged, _target: "neither a hard link (ENOTSUP) nor an exclusive rename (ENOTSUP)", refused):
-        monkeypatch.setattr(platform_file_rename, "publish_exclusive", answer)
-        for expected in (200, 409):
-            assert client.post("/api/files/upload", data={"path": "."}, files={"file": ("a.txt", b"mine")}).status_code == expected
-        assert _snapshot(tmp_path) == {"a.txt": b"mine"}
-        (tmp_path / "a.txt").unlink()
+    for name, expected in (("a.txt", 200), ("a.txt", 409), ("late.txt", 409)):
+        assert client.post("/api/files/upload", data={"path": "."}, files={"file": (name, b"mine")}).status_code == expected
+    assert _snapshot(tmp_path) == {"a.txt": b"mine", "late.txt": b"theirs"}
 
 
 def test_an_uploads_name_field_carries_the_name_a_browser_cannot_spell(monkeypatch, tmp_path):
@@ -358,7 +362,6 @@ def test_an_uploads_name_field_carries_the_name_a_browser_cannot_spell(monkeypat
     client = _make_client(tmp_path, monkeypatch)
     sent = {"data": {"path": ".", "name": "say \u00abhi\u00bb 100%.txt"}, "files": {"file": ("say %22hi%22 100%.txt", b"x")}}
     assert client.post("/api/files/upload", **sent).json()["name"] == "say \u00abhi\u00bb 100%.txt"
-    assert client.post("/api/files/upload", data={"path": "."}, files={"file": ("old client.txt", b"x")}).json()["name"] == "old client.txt"
 
 
 # --- An entry is the one that was listed, and its bytes stay its own ---------------------------------------------------

@@ -110,14 +110,17 @@ def publish_exclusive(temporary: pathlib.Path, target: pathlib.Path) -> str:
 
 def publish_new(staged: pathlib.Path, target: pathlib.Path) -> None:
     """Give ``staged``'s bytes the name ``target`` when no entry has it (``FileExistsError`` otherwise), on any volume.
-    One with neither hard links nor an exclusive rename (a USB stick's exFAT on a Mac, some network mounts) takes a
-    plain rename over a name just seen free: only a writer in that very instant could be replaced there. The caller
-    removes ``staged``, which a hard link leaves behind."""
+    One that refuses hard links and an exclusive rename, each in its own words (a USB stick's exFAT on a Mac, network
+    mounts, shared storage), takes a plain rename over a name just seen free: only a writer in that very instant could
+    be replaced there, and what truly cannot be placed fails in that rename. The caller removes ``staged``, which a hard
+    link leaves behind."""
     try:
-        refused = publish_exclusive(staged, target)
-    except LinkRefused as exc:
-        refused = str(exc)
-    if refused:
-        if os.path.lexists(target):
-            raise FileExistsError(errno.EEXIST, "taken", str(target))
-        os.rename(staged, target)
+        if not publish_exclusive(staged, target):
+            return
+    except FileExistsError:
+        raise
+    except OSError:
+        pass
+    if os.path.lexists(target):
+        raise FileExistsError(errno.EEXIST, "taken", str(target))
+    os.rename(staged, target)

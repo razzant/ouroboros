@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { createLayerStack } from '../modules/layers.js';
 import { filesPageTemplate } from '../modules/files.js';
-import { factText, markNote, requestFailed, say, sizeLine } from '../modules/files_say.js';
+import { factText, markNote, refreshFailed, requestFailed, say, sizeLine } from '../modules/files_say.js';
 import { SHELL_ICONS } from '../modules/page_icons.js';
 import { escapeHtmlAttr, keepLineBreaks } from '../modules/utils.js';
 import { Stub } from './helpers/settings_dom.js';
@@ -356,6 +356,29 @@ test('a Files dialog takes its tone from its caller, never from its words', asyn
     await context.deleteSelectedEntry();
     assert.deepEqual(asked.map((options) => options.danger), [true, false, true]);
     assert.doesNotMatch(source, /danger:\s*\/[^/]+\/i?\.test\(/, 'no tone guessed from a label');
+});
+
+test('Save of a new file uploads it under its name, which a taken one refuses; only a file already open is written over', async () => {
+    const source = readFileSync(new URL('../modules/files.js', import.meta.url), 'utf8');
+    const save = async (state) => {
+        const sent = [];
+        const context = vm.createContext({
+            state: { editorWritable: true, editorDirty: true, editorSaving: false, ...state }, say, sizeLine, refreshFailed, FormData, File,
+            document: { activeElement: null }, previewContentEl: { querySelector: () => null }, words: { path() {}, meta() {} },
+            updateEditorActions() {}, showStatus() {}, loadDirectory: async () => {},
+            fetchJson: async (url, { body }) => { sent.push([url, Object.fromEntries(body)]); return {}; },
+            jsonPost: async (url, body) => { sent.push([url, { ...body }]); return {}; },
+        });
+        for (const pattern of [/    function putNew\([\s\S]+?\n    \}/, /    async function saveCurrentFile\([\s\S]+?\n    \}/])
+            vm.runInContext(source.match(pattern)[0], context);
+        await context.saveCurrentFile();
+        assert.equal(sent.length, 1);
+        return sent[0];
+    };
+    const [url, { path, name, file }] = await save({ editorIsNew: true, path: 'Reports', editorFilename: ' q1\\plan "a".txt ', editorValue: 'row\r\n' });
+    assert.deepEqual([url, path, name, await file.text()], ['/api/files/upload', 'Reports/q1', 'plan "a".txt', 'row\r\n']);
+    assert.deepEqual(await save({ editorIsNew: false, editorPath: 'notes ', editorFilename: 'notes ', editorValue: 'x' }),
+        ['/api/files/write', { path: 'notes ', content: 'x' }]);
 });
 
 test('files dropped together: a taken name leaves the others their turn, and what did not land is named with its reason', async () => {
