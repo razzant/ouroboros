@@ -1,22 +1,25 @@
-"""Uncommitted repo write and exact-match edit surface.
+"""What the file writers share once their targets are admitted: landing the bytes, the typed
+receipt, the words after an edit; and the uncommitted repository write itself.
 
-The ``ouroboros/tools/git.py`` facade re-exports these definitions. Shared
-helpers are read through the call-time handle ``_git()`` so the facade binding
-stays the one tests monkeypatch.
+``write_file``, ``edit_text``, ``edit_batch`` and ``apply_patch`` all land through ``land_bytes``.
+The ``ouroboros/tools/git.py`` facade re-exports the repository write, whose Git helpers are read
+through the call-time handle ``_git()`` so the facade binding stays the one tests monkeypatch.
 """
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
 import pathlib
 import stat
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.tools.registry import ToolContext
-from ouroboros.tool_access import ResolvedResourceBinding, canonical_data_root
+from ouroboros.tool_access import ResolvedResourceBinding, binding_targets_system_repo
 from ouroboros.tools.tool_result import publish_no_effect
+from ouroboros.utils import write_text_atomic
 
 
 def _git():
@@ -142,45 +145,69 @@ def version_witness(content: Optional[str] = None, target: Optional[pathlib.Path
     return f"stat:{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}"
 
 
-def _land_root_bytes(target: pathlib.Path, content: str, *, append: bool = False,
-                     write_atomic: object = None) -> Optional[os.stat_result]:
-    """Land a non-repository root's file: a work path AS THE WORK DOMAIN (``work_domain.write_text``: made, written
-    and resolved in its container), any other path as before (its folder made, an atomic overwrite or a non-atomic
-    append). On append returns the written regular file's stat result when observable (from the open handle on
-    POSIX, else after close on Windows where NTFS finalizes mtime on close)."""
+def land_bytes(target: pathlib.Path, content: str, *, append: bool = False) -> Optional[os.stat_result]:
+    """Write one admitted file for any writer.
+
+    A work-domain path is written AS THE WORK DOMAIN (``work_domain.write_text``): the pinned container resolves and
+    opens it and makes its parent folder, so an employee's ancestor swap reaches only the work domain and never a
+    service root the mapping does not carry. Any other path has its folder made and takes an exact atomic overwrite,
+    or an append, which is intentionally not atomized. An append answers the written regular file's stat when it is
+    observable (from the open handle on POSIX, else after close on Windows, where NTFS finalizes mtime on close)."""
     from ouroboros import work_domain
-    from ouroboros.utils import write_text_atomic
 
     if work_domain.is_work(target):
         work_domain.write_text(target, content, append=append)
         return None
     target.parent.mkdir(parents=True, exist_ok=True)
-    if append:
-        with target.open("a", encoding="utf-8", newline="") as fh:
-            fh.write(content)
-            fh.flush()
-            info = os.fstat(fh.fileno()) if os.name != "nt" else None
-        if info is not None:
-            return info
-        try:
-            return os.lstat(target)
-        except OSError:
-            return None
-    (write_atomic or write_text_atomic)(target, content)
-    return None
+    if not append:
+        write_text_atomic(target, content)
+        return None
+    with target.open("a", encoding="utf-8", newline="") as fh:
+        fh.write(content)
+        fh.flush()
+        info = os.fstat(fh.fileno()) if os.name != "nt" else None
+    if info is not None:
+        return info
+    try:
+        return os.lstat(target)
+    except OSError:
+        return None
+
+
+def landed_despite(target: pathlib.Path, before: Optional[str]) -> bool:
+    """Whether a write that raised had already changed ``target`` from the text it held (``None``: no such file)."""
+    from ouroboros import work_domain
+
+    try:
+        return work_domain.read_text(target) != before
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+
+
+def register_user_file(ctx: ToolContext, target: pathlib.Path, rel: str, facts: Dict[str, Any]) -> str:
+    """The task store's copy of a landed ``user_files`` write: its result line, with the retained version among the
+    receipt's ``facts``. Raises when the copy could not be registered; the write itself stands."""
+    from ouroboros.artifacts import copy_file_to_task_artifacts
+
+    record = copy_file_to_task_artifacts(ctx, target, kind="user_file")
+    if not record:
+        raise OSError("user file recovery copy was not registered")
+    if record.get("sha256"):
+        facts.setdefault("versions", {})[rel] = f"sha256:{record['sha256']}"
+    return f"ARTIFACT_OUTPUTS: registered user file -> artifact_store:{record['name']}"
 
 
 class NonRepoWriteReceipt:
     """Shared landing, version witness, ``user_files`` capture and typed receipt publication for non-repo writes
     (``artifact_store``, ``task_drive``, ``user_files``; #4314)."""
 
-    def __init__(self, ctx: ToolContext, normalized: str, binding_items: Tuple[ResolvedResourceBinding, ...],
-                 *, write_atomic: object = None) -> None:
+    def __init__(self, ctx: ToolContext, normalized: str, binding_items: Tuple[ResolvedResourceBinding, ...]) -> None:
         self.ctx = ctx
         self.normalized = normalized
         self.receipted = normalized in {"artifact_store", "task_drive", "user_files"}
         self.shelf = normalized == "artifact_store"
-        self.write_atomic = write_atomic
         logicals = [item.logical_base_path for item in binding_items if item.logical_base_path is not None]
         chosen = next((cand for cand in (*logicals, *(item.base_path for item in binding_items))
                        if all(item.target_path.is_relative_to(cand) for item in binding_items)), None)
@@ -213,7 +240,7 @@ class NonRepoWriteReceipt:
         fails after changing its target records that target without a version beside its error."""
         rel = self._entry_key(target)
         if rel is None:
-            _land_root_bytes(target, body, append=append, write_atomic=self.write_atomic)
+            land_bytes(target, body, append=append)
             return True
         if self.shelf and ((body == "" and target.is_file() and not target.is_symlink()) if append
                            else _holds_exactly(target, body)):
@@ -221,7 +248,7 @@ class NonRepoWriteReceipt:
             return False
         before = self._stamp(target)
         try:
-            stat_info = _land_root_bytes(target, body, append=append, write_atomic=self.write_atomic)
+            stat_info = land_bytes(target, body, append=append)
         except BaseException:
             after = self._stamp(target) if self.receipted else False
             if False not in (before, after) and after is not None and after != before:
@@ -269,26 +296,6 @@ class NonRepoWriteReceipt:
             logical_root=self.normalized,
             versions=versions,
         )
-
-
-def _land_repo_bytes(target: pathlib.Path, content: str, *, append: bool = False) -> None:
-    """Land repo file bytes at ``target``.
-
-    A work-domain path is written AS THE WORK DOMAIN (``work_domain.write_text``): the pinned container
-    resolves and opens it, so an employee's ancestor swap reaches only the work domain and never a service root
-    the mapping does not carry, and the parent folder is made there too. The service's own paths (its checkout,
-    its data) keep the exact atomic overwrite and non-atomic append they always had."""
-    from ouroboros import work_domain
-
-    if work_domain.is_work(target):
-        work_domain.write_text(target, content, append=append)
-        return
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if append:
-        with target.open("a", encoding="utf-8", newline="") as fh:
-            fh.write(content)  # append is intentionally NOT atomized
-    else:
-        _git().write_text(target, content)
 
 
 def _check_shrink_guard(
@@ -411,8 +418,6 @@ def _repo_write(ctx: ToolContext, path: str = "", content: str = "",
     # P3: the force bypass is never silent — a forced write of invalid content
     # still discloses what the guard found in the success message.
     syntax_bypass_notes: List[str] = []
-    from ouroboros.tools.edit_ops import _syntax_check, workspace_edit_note
-
     if mode != "append":  # an append chunk is not a full file — the guard would block every chunk
         for e, binding in zip(write_list, binding_items):
             rel_path = _git()._binding_repo_rel(binding)
@@ -462,7 +467,7 @@ def _repo_write(ctx: ToolContext, path: str = "", content: str = "",
         try:
             target = binding.target_path
             if mode == "append":
-                _land_repo_bytes(target, e["content"], append=True)
+                land_bytes(target, e["content"], append=True)
                 written.append(f"{display_root}:{rel_path} (+{len(e['content'])} chars appended)")
                 written_paths.append(rel_path)
                 note = capture_known_workspace_outputs(
@@ -483,7 +488,7 @@ def _repo_write(ctx: ToolContext, path: str = "", content: str = "",
                     old_content = work_domain.read_text(target)
                 except Exception:
                     old_content = None
-            _land_repo_bytes(target, e["content"])
+            land_bytes(target, e["content"])
             written.append(f"{display_root}:{rel_path} ({len(e['content'])} chars)")
             written_paths.append(rel_path)
             note = capture_known_workspace_outputs(
@@ -493,8 +498,6 @@ def _repo_write(ctx: ToolContext, path: str = "", content: str = "",
             if note:
                 capture_notes.append(note)
             if old_content is not None and old_content != e["content"]:
-                from ouroboros.tools.edit_ops import _unified_diff
-
                 overwrite_diffs.append(_unified_diff(rel_path, old_content, e["content"], cap=120))
         except Exception as exc:
             if written:
@@ -552,242 +555,181 @@ def _repo_write(ctx: ToolContext, path: str = "", content: str = "",
             "\nDiff vs the previous version (verify it matches your intent):\n"
             + "\n".join(overwrite_diffs)
         )
-    if system_target and any(pathlib.PurePosixPath(item).parts[:1] == ("skills",) for item in written_paths):
-        result += (
-            "\nℹ️ Native seed boundary: system_repo/skills changed; the installed "
-            "data/skills/native copy remains unchanged until launcher reseed."
-        )
-    from ouroboros.review import diff_pulse
-
-    pulse = diff_pulse(binding_items[0].base_path, written_paths) if system_target else ""
-    if pulse:
-        result += "\n" + pulse
-    protected_written = _git().protected_paths_in(written_paths) if system_target else []
-    if protected_written and _git().mode_allows_protected_write(_git()._current_runtime_mode()):
-        result += "\n\n" + _git().core_patch_notice(protected_written)
+    for note in _system_repo_notes(binding_items[0].base_path, written_paths) if system_target else []:
+        result += f"\n{note}"
     return receipt(result)
 
 
-def _str_replace_editor(
-    ctx: ToolContext,
-    path: str,
-    old_str: str,
-    new_str: str,
-    bucket: str = "",
-    skill_name: str = "",
-    display_root: str = "active_workspace",
-    force: bool = False,
-    _resolved_binding: ResolvedResourceBinding | None = None,
-) -> str:
-    """Replace exactly one occurrence of old_str with new_str in a file."""
-    if not path or not path.strip():
-        return publish_no_effect(ctx, "⚠️ EDIT_TEXT_ERROR: path is required.", tool_name="edit_text")
-    if not old_str:
-        return publish_no_effect(ctx, "⚠️ EDIT_TEXT_ERROR: old_str is required (cannot be empty).", tool_name="edit_text")
+def _repo_edit_binding(binding: ResolvedResourceBinding) -> bool:
+    """Git recovery applies to repo lanes, never a payload reached by a repo alias."""
+    return binding.root in {"active_workspace", "system_repo"} and binding.source in {
+        "active_workspace", "system_repo", "project_room"
+    }
 
-    existing_tc = _git().normalize_task_constraint(getattr(ctx, "task_constraint", None))
-    data_skill_target = None
-    task_constraint = existing_tc
-    short_form = None
-    binding = _resolved_binding
-    if binding is not None:
-        target = binding.target_path
-        invalidation_root = binding.base_path
-    elif not ctx.is_workspace_mode():
-        short_form = _git().decide_payload_short_form(
-            bucket=bucket,
-            skill_name=skill_name,
-            path_text=path,
-            repo_dir=pathlib.Path(ctx.repo_dir),
-            drive_root=pathlib.Path(ctx.drive_root),
-        )
-        if short_form.error:
-            return f"⚠️ EDIT_TEXT_ERROR: {short_form.error}"
-        synth = short_form.constraint
-        redirect_err = _git().cross_skill_redirect_error(existing_tc, synth)
-        if redirect_err:
-            return f"⚠️ SKILL_REDIRECT_BLOCKED: {redirect_err}"
-        task_constraint = existing_tc if existing_tc and existing_tc.has_selected_skill else synth or existing_tc
 
-    if binding is None and not ctx.is_workspace_mode() and task_constraint and task_constraint.has_selected_skill and task_constraint.payload_root:
-        try:
-            target = _git().resolve_payload_path(pathlib.Path(ctx.drive_root), task_constraint, path)
-            data_skill_target = target
-        except ValueError as e:
-            return f"⚠️ EDIT_TEXT_ERROR: {e}"
-        if _git().is_skill_control_plane_path(target, pathlib.Path(ctx.drive_root).resolve(strict=False)):
-            return (
-                "⚠️ STR_REPLACE_BLOCKED: skill provenance, launcher seed, "
-                "marketplace, dependency, and self-authored markers are "
-                "control-plane state. Edit user-authored payload files instead."
-            )
-        invalidation_root = pathlib.Path(ctx.drive_root)
-    elif binding is None and not ctx.is_workspace_mode():
-        data_skill_target = _git()._data_skill_path(path, pathlib.Path(ctx.drive_root))
-        if data_skill_target is not None:
-            if _git().is_skill_control_plane_path(data_skill_target, pathlib.Path(ctx.drive_root).resolve(strict=False)):
-                return (
-                    "⚠️ STR_REPLACE_BLOCKED: skill provenance, launcher seed, "
-                    "marketplace, dependency, and self-authored markers are "
-                    "control-plane state. Edit user-authored payload files instead."
-                )
-            target = data_skill_target
-            invalidation_root = pathlib.Path(ctx.drive_root)
-    if binding is None and data_skill_target is None:
-        try:
-            binding = _git().build_resolved_resource_binding(
-                ctx, root=display_root, operation="edit", path=path,
-            )
-        except Exception as exc:
-            return f"⚠️ PATH_ERROR: {exc}"
-        target = binding.target_path
-        invalidation_root = binding.base_path
+def workspace_edit_note(ctx: ToolContext) -> str:
+    """Explain capture without inventing broader Git authority."""
+    from ouroboros.contracts.task_constraint import normalize_task_constraint
 
-    rel_path = _git()._binding_repo_rel(binding) if binding is not None else _git().safe_relpath(path)
-    system_target = bool(binding and _git()._binding_targets_system_repo(ctx, binding))
-    norm = _git().normalize_repo_path(rel_path)
-    if (
-        system_target
-        and _git().is_protected_runtime_path(norm)
-        and not _git().mode_allows_protected_write(_git()._current_runtime_mode())
-        and not _git()._authorized_managed_update_resolver(ctx)
-    ):
-        return _git().protected_write_block_message(
-            path=norm,
-            runtime_mode=_git()._current_runtime_mode(),
-            action="edit",
-        )
+    constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
+    if constraint is not None and constraint.surface == "self_worktree":
+        return "Do not commit this self-worktree; return the captured patch for parent integration."
+    return "The headless runner captures a workspace patch; it is not proof of Git commit or publication."
 
-    from ouroboros import work_domain  # a work file is read through the confined intake, never a service open
 
-    if not work_domain.exists(target):
-        return publish_no_effect(ctx, f"⚠️ EDIT_TEXT_ERROR: file not found: {path}", tool_name="edit_text")
+def _finish_mutation(ctx: ToolContext, changed_paths: List[str], source_tool: str,
+                     binding: ResolvedResourceBinding, facts: Dict[str, Any]) -> str:
+    """The advisory snapshot goes stale, and the words after an edit follow the place its binding resolved.
 
-    try:
-        content = work_domain.read_text(target)
-    except Exception as e:
-        return publish_no_effect(ctx, f"⚠️ EDIT_TEXT_ERROR: cannot read {path}: {e}", tool_name="edit_text")
+    An installed skill's payload asks for its review. A repository lane says what is not committed, which protected
+    surface or seed it touched, and what the workspace capture retained; into the receipt's ``facts`` go the
+    ``versions`` an ``active_workspace`` write's own capture kept (#4314), never another root's in that folder. Any
+    other place (a user file, scratch, the result shelf, runtime data) is told nothing about Git."""
+    _git()._invalidate_advisory(ctx, changed_paths=changed_paths, mutation_root=binding.base_path, source_tool=source_tool)
+    lines: List[str] = []
+    if binding.skill_name:
+        lines.append("Run skill_review for this skill before enabling or declaring it ready.")
+    elif _repo_edit_binding(binding) and binding_targets_system_repo(ctx, binding):
+        lines.append("Files are on disk but NOT committed. Run commit_reviewed when ready.")
+        lines += _system_repo_notes(binding.base_path, changed_paths)
+    elif _repo_edit_binding(binding):
+        from ouroboros.workspace_file_outputs import capture_known_workspace_outputs
 
-    # Shared exact-match single-replacement (deferral 4): identical count==0/count>1
-    # feedback for the repo and data-plane editors.
-    new_content, _match_err = _git()._str_match_replace(content, old_str, new_str, path, "EDIT_TEXT_ERROR")
-    if _match_err:
-        return publish_no_effect(ctx, _match_err, tool_name="edit_text")
-    if new_content == content and _holds_exactly(target, new_content):
-        return _unchanged_result(ctx, [f"{display_root}:{rel_path}"], invalidation_root)
-    from ouroboros.tools.edit_ops import (
-        EXACT_EDIT_SHRINK_RECOVERY,
-        _edit_content_block,
-        edit_syntax_note,
-        newline_normalization_note,
-    )
+        captured: Dict[str, str] = {}
+        note = capture_known_workspace_outputs(
+            ctx, binding.base_path, changed_paths, source_tool=source_tool, versions=captured)
+        if captured and binding.root == "active_workspace":
+            facts["versions"] = {**(facts.get("versions") or {}), **captured}
+        lines.append(note or "Files are on disk but NOT committed."
+                     + (f" {workspace_edit_note(ctx)}" if ctx.is_workspace_mode() else ""))
+    return "\n".join([*lines, f"Resolved root: {binding.base_path}"])
 
-    newline_note = newline_normalization_note(target)
-    if binding is not None and (content_block := _edit_content_block(binding, new_content, force)):
-        return publish_no_effect(ctx, content_block, tool_name="edit_text")
-    syntax_note = edit_syntax_note(binding, new_content)
-    if binding is None and data_skill_target is not None:
-        # Deferral 5: a data-plane skill payload edited via the active_workspace route gets
-        # the SAME shrink guard, force confirmation and exact-edit next step as the
-        # root=skill_payload editor — no silent >30% truncation of a payload file.
-        from ouroboros.tools.core import _check_data_shrink_guard
 
-        _shrink_block = _check_data_shrink_guard(target, new_content, force, recovery=EXACT_EDIT_SHRINK_RECOVERY)
-        if _shrink_block:
-            return publish_no_effect(ctx, _shrink_block, tool_name="edit_text")
-    # X3 hash-bind: the ADMITTED repair task's payload edits CAS-check the
-    # repair's own hash chain; drift outside the repair is a typed stale
-    # terminalization, never a silent write over foreign changes.
-    _repair_cas_constraint = (
-        task_constraint
-        if task_constraint and task_constraint.has_selected_skill
-        and (data_skill_target is not None or (binding is not None and binding.skill_name))
-        and str(getattr(task_constraint, "skill_name", "") or "")
-        else None
-    )
-    if _repair_cas_constraint is not None:
-        from ouroboros.skill_repair_admission import repair_write_cas_error
-
-        _cas = repair_write_cas_error(
-            canonical_data_root(ctx), _repair_cas_constraint,
-            task_id=str(getattr(ctx, "task_id", "") or ""),
-            # Mandatory only for a real repair TASK; a synthesized short-form
-            # selector on an ordinary edit lane is not an admitted repair.
-            repair_task=bool(existing_tc and existing_tc.has_selected_skill))
-        if _cas:
-            return _cas
-    try:
-        _land_repo_bytes(target, new_content)
-    except Exception as e:
-        try:
-            changed_after_error = work_domain.read_text(target) != content
-        except OSError:
-            changed_after_error = True
-        if changed_after_error:
-            from ouroboros.tools.edit_ops import _partial_write_failure
-
-            return _partial_write_failure(ctx, [rel_path], "edit_text", "EDIT_TEXT_ERROR",
-                                          f"write failed for {path}: {e}", binding)
-        return f"⚠️ EDIT_TEXT_ERROR: write failed for {path}: {e}"
-    from ouroboros.workspace_file_outputs import capture_known_workspace_outputs
-
-    root_fact = binding.root if binding is not None and binding.root != "active_workspace" else ""
-    captured: Optional[Dict[str, str]] = None if root_fact else {}  # as ``_repo_write``: the capture's own version
-    capture_note = capture_known_workspace_outputs(
-        ctx, binding.base_path, [rel_path], source_tool="edit_text", versions=captured,
-    ) if binding is not None else ""
-    if _repair_cas_constraint is not None:
-        from ouroboros.skill_repair_admission import advance_repair_expected_hash
-
-        advance_repair_expected_hash(
-            canonical_data_root(ctx), _repair_cas_constraint,
-            task_id=str(getattr(ctx, "task_id", "") or ""))
-
-    from ouroboros.tools.edit_ops import edit_source_line, numbered_edit_preview
-
-    replacement_offset = content.index(old_str)
-    replacement_line = edit_source_line(content, replacement_offset)
-    context_preview = numbered_edit_preview(new_content, [replacement_offset])
-
-    _git()._invalidate_advisory(
-        ctx,
-        changed_paths=[rel_path],
-        mutation_root=invalidation_root,
-        source_tool="edit_text",
-    )
-    result = (
-        f"✅ Replaced in {display_root}:{rel_path} (line {replacement_line}).\n"
-        f"Context:\n{context_preview}\n\n"
-        "File is on disk but NOT committed."
-    )
-    if binding is not None:
-        result += f"\nResolved root: {binding.base_path}"
-    if short_form is not None and short_form.ignored_reason:
-        result += f"\n⚠️ SKILL_SHORT_FORM_IGNORED: {short_form.ignored_reason}."
-    if capture_note:
-        result += "\n" + capture_note
-    elif data_skill_target is None and ctx.is_workspace_mode() and not system_target:
-        from ouroboros.tools.edit_ops import workspace_edit_note
-        result += "\n" + workspace_edit_note(ctx)
-    elif system_target:
-        result += "\nRun commit_reviewed when ready."
-    elif data_skill_target is not None:
-        result += "\nRun skill_review for this skill before enabling or declaring it ready."
-    if system_target and pathlib.PurePosixPath(rel_path).parts[:1] == ("skills",):
-        result += (
-            "\nℹ️ Native seed boundary: system_repo/skills changed; the installed "
-            "data/skills/native copy remains unchanged until launcher reseed."
-        )
+def _system_repo_notes(base: pathlib.Path, changed_paths: List[str]) -> List[str]:
+    """What a landed change of Ouroboros's own source says beside the write: a seed is not the installed copy, the size
+    it grew by, and the protected surface it touched. The mode ALLOWS a protected write; this notice is what keeps it
+    visible (ARCHITECTURE "Safety and runtime mode", SYSTEM.md "Safety-critical files")."""
     from ouroboros.review import diff_pulse
 
-    pulse = diff_pulse(binding.base_path, [rel_path]) if system_target and binding is not None else ""
-    if pulse:
-        result += "\n" + pulse
-    if newline_note:
-        result += f"\n{newline_note}"
-    if syntax_note:
-        result += f"\n{syntax_note}"
-    if system_target and _git().is_protected_runtime_path(norm) and _git().mode_allows_protected_write(_git()._current_runtime_mode()):
-        result += "\n\n" + _git().core_patch_notice([norm])
-    return _with_path_facts(ctx, "edit_text", result, binding.base_path, [rel_path], logical_root=root_fact,
-                            versions=captured or None) if binding is not None else result
+    notes = []
+    if any(pathlib.PurePosixPath(rel).parts[:1] == ("skills",) for rel in changed_paths):
+        notes.append("ℹ️ Native seed boundary: system_repo/skills changed; the installed "
+                     "data/skills/native copy remains unchanged until launcher reseed.")
+    if pulse := diff_pulse(base, changed_paths):
+        notes.append(pulse)
+    protected = _git().protected_paths_in(changed_paths)
+    if protected and _git().mode_allows_protected_write(_git()._current_runtime_mode()):
+        notes.append("\n" + _git().core_patch_notice(protected))
+    return notes
+
+
+def shelf_facts(binding: ResolvedResourceBinding, contents: Dict[str, str],
+                created: List[str] = (), deleted: List[str] = ()) -> Dict[str, Any]:
+    """Receipt extras of an edit (#4314): ``logical_root`` on non-workspace roots, created targets and exact
+    content versions on the result shelf (``artifact_store``), and ``"deleted"`` for an explicit deletion on any root."""
+    versions = {rel: "deleted" for rel in deleted}
+    if binding.root == "artifact_store":
+        versions = {**{rel: version_witness(text) for rel, text in contents.items()}, **versions}
+    return {**({"logical_root": binding.root} if binding.root != "active_workspace" else {}),
+            **({"created": list(created)} if binding.root == "artifact_store" else {}),
+            **({"versions": versions} if versions else {})}
+
+
+def _partial_write_failure(
+    ctx: ToolContext,
+    changed_paths: List[str],
+    source_tool: str,
+    tag: str,
+    detail: str,
+    binding: ResolvedResourceBinding,
+    *,
+    pending: List[str] = (),
+    recovery: List[str] = (),
+    facts: Dict[str, Any] | None = None,
+) -> str:
+    """Report an I/O failure that landed AFTER some files were already written (``facts``: ``shelf_facts``).
+
+    Validation is atomic — nothing is written until every file and hunk resolves
+    — but the write phase itself is a sequence of per-file writes, so a disk
+    error mid-sequence leaves the earlier files applied. Those files are real
+    worktree mutations, so the advisory snapshot must go stale here exactly as it
+    would on success; otherwise `commit_reviewed` would accept them against a
+    pre-review taken before they existed. The residual is disclosed, not hidden:
+    changed and not-attempted files are named, and a caller is never told to
+    repeat edits that already landed. With nothing landed it is an I/O failure
+    all the same, never a refusal of the call.
+    """
+    skipped = f"\nNot attempted: {', '.join(pending)}." if pending else ""
+    copies = ("\nRecovery copies:\n" + "\n".join(recovery)) if recovery else ""
+
+    if changed_paths:
+        if binding.skill_name:
+            from ouroboros.contracts.task_constraint import normalize_task_constraint
+            from ouroboros.skill_repair_admission import advance_repair_expected_hash
+
+            constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
+            if constraint and constraint.has_selected_skill:
+                advance_repair_expected_hash(binding.state_drive_root, constraint, task_id=ctx.task_id)
+        meta_facts = dict(facts or {})
+        footer = _finish_mutation(ctx, changed_paths, source_tool, binding, meta_facts)
+        # NOT the tools' own *_ERROR prefix: those read as validation refusals
+        # (a counted/context miss) and are classified as policy denials. This is a
+        # genuine partial mutation from an I/O fault and must stay an execution
+        # failure, so it carries its own prefix and lands in the generic `error`.
+        if binding.root != "active_workspace":
+            meta_facts.setdefault("logical_root", binding.root)
+        return _with_path_facts(ctx, source_tool, (
+            f"⚠️ EDIT_OPS_PARTIAL_WRITE_FAILED ({tag}): {detail}\n"
+            f"PARTIALLY APPLIED — these files WERE written: {', '.join(changed_paths)}.{skipped}\n"
+            "Do not repeat this call: read the written files and continue from their current content."
+            f"{copies}\n" + footer
+        ), binding.base_path, changed_paths, (), **meta_facts)
+    return f"⚠️ EDIT_OPS_WRITE_FAILED ({tag}): {detail}\nNothing was written.{skipped}{copies}"
+
+
+def _syntax_check(rel: str, content: str) -> str:
+    """Cheap validity check for known formats. Returns error text or ''."""
+    try:
+        if rel.endswith(".py"):
+            compile(content, rel, "exec")
+        elif rel.endswith(".json"):
+            json.loads(content)
+    except SyntaxError as e:
+        return f"content has a Python syntax error at line {e.lineno}: {e.msg}"
+    except ValueError as e:
+        # compile() raises a bare ValueError for content Python cannot even scan
+        # (a NUL byte, for one). Report it against the format actually checked —
+        # "not valid JSON" for a .py file sends the fix in the wrong direction.
+        kind = "Python source" if rel.endswith(".py") else "JSON"
+        return f"content is not valid {kind}: {e}"
+    except Exception:
+        return ""
+    return ""
+
+
+def _unified_diff(rel: str, before: str, after: str, cap: int = 400) -> str:
+    diff_lines = list(
+        difflib.unified_diff(
+            before.splitlines(), after.splitlines(),
+            fromfile=f"a/{rel}", tofile=f"b/{rel}", lineterm="",
+        )
+    )
+    # splitlines() drops the final terminator, so adding or removing the trailing
+    # newline is invisible to the line diff. This rail exists to let the agent
+    # VERIFY an overwrite; reporting "no textual changes" for a file whose bytes
+    # did change is the one thing it must never do.
+    trailing_note = ""
+    if before.endswith("\n") != after.endswith("\n"):
+        trailing_note = (
+            "\\ No newline at end of file (the previous version had one)"
+            if before.endswith("\n")
+            else "\\ Newline added at end of file"
+        )
+    if not diff_lines:
+        return trailing_note or "(no textual changes)"
+    clipped = diff_lines[:cap]
+    if len(diff_lines) > cap:
+        clipped.append(f"... diff truncated ({len(diff_lines) - cap} more lines)")
+    if trailing_note:
+        clipped.append(trailing_note)
+    return "\n".join(clipped)

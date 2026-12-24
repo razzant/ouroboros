@@ -347,21 +347,21 @@ def test_write_file_preserves_ordinary_content_json(tmp_path, monkeypatch, body)
 
 
 def test_str_replace_blocks_self_authored_marker(tmp_path, monkeypatch):
-    from ouroboros.tools.git import _str_replace_editor
+    from ouroboros.tools.core import _edit_text
 
     ctx = _make_drive_ctx(tmp_path)
     marker = ctx.drive_root / "skills" / "external" / "demo" / ".self_authored.json"
     marker.parent.mkdir(parents=True)
     marker.write_text('{"origin":"self_authored"}\n', encoding="utf-8")
 
-    result = _str_replace_editor(
+    result = _edit_text(
         ctx,
         "skills/external/demo/.self_authored.json",
         "self_authored",
         "evil",
     )
 
-    assert "STR_REPLACE_BLOCKED" in result
+    assert result.startswith("⚠️ EDIT_TEXT_BLOCKED: skill provenance"), result
     assert "self_authored" in marker.read_text(encoding="utf-8")
 
 

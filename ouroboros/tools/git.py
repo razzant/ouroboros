@@ -71,12 +71,6 @@ from ouroboros.tools.review_helpers import (
     format_review_history_entry,
     paths_from_name_status,  # noqa: F401
 )
-from ouroboros.tools.core import _data_skill_path, _str_match_replace, is_skill_control_plane_path  # noqa: F401
-from ouroboros.contracts.task_constraint import normalize_task_constraint, resolve_payload_path  # noqa: F401
-from ouroboros.contracts.skill_payload_policy import (
-    cross_skill_redirect_error,  # noqa: F401
-    decide_payload_short_form,  # noqa: F401
-)
 log = logging.getLogger(__name__)
 
 
@@ -1580,7 +1574,6 @@ from ouroboros.tools.git_repo_edit import (  # noqa: E402,F401
     _CONTENT_OMITTED_PREFIX,
     _check_shrink_guard,
     _repo_write,
-    _str_replace_editor,
 )
 
 

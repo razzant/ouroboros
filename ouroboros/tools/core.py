@@ -197,40 +197,6 @@ def _is_workspace_executor_control_state_path(target: pathlib.Path, data_root: p
     return "state" in lowered and "workspace_executor_processes" in lowered
 
 
-def _str_match_replace(
-    text: str, old_str: str, new_str: str, display_path: str, error_tag: str
-):
-    """Shared exact, byte-level, single-occurrence replacement for both str-replace
-    editors — the repo editor (``git._str_replace_editor``) and the data-plane editor
-    (``_edit_text``) — so they give IDENTICAL match feedback (deferral 4). Returns
-    ``(new_text, None)`` on a unique match, else ``(None, error_message)``: a miss
-    carries the bounded edit-miss locator (plus the whole file when it is small),
-    duplicates name positions. ``error_tag`` is the caller's error prefix (e.g.
-    ``EDIT_TEXT_ERROR``)."""
-    count = text.count(old_str)
-    if count == 0:
-        from ouroboros.tools.edit_ops import locate_edit_miss, whole_file_preview
-        return None, (
-            f"⚠️ {error_tag}: old_str not found in {display_path}.\n"
-            f"{locate_edit_miss(text, old_str)}{whole_file_preview(text)}"
-        )
-    if count > 1:
-        from ouroboros.tools.edit_ops import edit_source_line
-
-        positions = []
-        start = 0
-        for _ in range(min(count, 5)):
-            idx = text.index(old_str, start)
-            positions.append(f"line {edit_source_line(text, idx)}")
-            start = idx + 1
-        return None, (
-            f"⚠️ {error_tag}: old_str found {count} times in {display_path} "
-            f"(must be unique). Occurrences at: {', '.join(positions)}. "
-            f"Include more surrounding context in old_str to make it unique."
-        )
-    return text.replace(old_str, new_str, 1), None
-
-
 def _check_data_shrink_guard(
     target: pathlib.Path, new_content: str, force: bool = False, *, recovery: str = ""
 ) -> "str | None":
@@ -747,7 +713,6 @@ def _edit_text(
     _resolved_binding: ResolvedResourceBinding | None = None,
     count: object = ABSENT,
 ) -> str:
-    from ouroboros.tools.tool_resolution import inferred_file_root
 
     if count is not ABSENT:  # outside the schema (DEVELOPMENT 02): only count=1, or a null, has one meaning here
         if count is None or type(count) is int and count == 1 and edits is None:
@@ -763,176 +728,33 @@ def _edit_text(
                   f"new_str>, \"count\": {count if type(count) is int and count > 1 else '<occurrences>'}}}])")
         return publish_no_effect(ctx, argument_refusal(ctx, "TOOL_ARG_ERROR", [f"count={count!r}: {repair}"],
                                                        effect="Nothing was written."), tool_name="edit_text")
-    root, root_error = inferred_file_root(ctx, "edit_text", root, [path])
-    if root_error:
-        return publish_no_effect(ctx, root_error, tool_name="edit_text")
-    if edits is not None:
-        if old_str is not None or new_str is not None:
-            return publish_no_effect(ctx, "⚠️ EDIT_TEXT_ERROR: use either edits or old_str/new_str, not both.", tool_name="edit_text")
-        if not isinstance(edits, list) or not edits:
-            return publish_no_effect(ctx, "⚠️ EDIT_TEXT_ERROR: edits must be a non-empty array.", tool_name="edit_text")
-        from ouroboros.tools.edit_ops import _edit_batch
+    if edits is None:
+        if not isinstance(old_str, str) or not old_str or not isinstance(new_str, str):
+            return publish_no_effect(ctx, "⚠️ EDIT_TEXT_ERROR: old_str must be non-empty and new_str must be a string.", tool_name="edit_text")
+        edits = [{"old_str": old_str, "new_str": new_str}]
+    elif old_str is not None or new_str is not None:
+        return publish_no_effect(ctx, "⚠️ EDIT_TEXT_ERROR: use either edits or old_str/new_str, not both.", tool_name="edit_text")
+    elif not isinstance(edits, list) or not edits:
+        return publish_no_effect(ctx, "⚠️ EDIT_TEXT_ERROR: edits must be a non-empty array.", tool_name="edit_text")
+    elif any(not isinstance(item, dict) or "path" in item for item in edits):
+        return publish_no_effect(ctx, "⚠️ EDIT_TEXT_ERROR: each edit must contain old_str/new_str/count only; path belongs to the call.", tool_name="edit_text")
+    from ouroboros.tools.edit_ops import _edit_batch
 
-        if any(not isinstance(item, dict) or "path" in item for item in edits):
-            return publish_no_effect(ctx, "⚠️ EDIT_TEXT_ERROR: each edit must contain old_str/new_str/count only; path belongs to the call.", tool_name="edit_text")
-        return _edit_batch(
-            ctx, [{"path": path, **item} for item in edits], root=root,
-            bucket=bucket, skill_name=skill_name, force=force,
-            _resolved_binding=tuple(_resolved_binding for _ in edits) if _resolved_binding else None,
-            source_tool="edit_text",
-        )
-    if not isinstance(old_str, str) or not old_str or not isinstance(new_str, str):
-        return publish_no_effect(ctx, "⚠️ EDIT_TEXT_ERROR: old_str must be non-empty and new_str must be a string.", tool_name="edit_text")
-
-    normalized, block = _access_or_block(ctx, root, "edit")
-    if block:
-        return publish_no_effect(ctx, block, tool_name="edit_text")
-    try:
-        binding = _direct_resource_binding(
-            ctx, _resolved_binding, root=normalized, operation="edit", path=path,
-            bucket=bucket, skill_name=skill_name,
-        )
-    except Exception as exc:
-        prefix = "SKILL_PAYLOAD_ARG_ERROR" if normalized == "skill_payload" else "EDIT_TEXT_ERROR"
-        return publish_no_effect(ctx, f"⚠️ {prefix}: {exc}", tool_name="edit_text")
-    from ouroboros.tools.edit_ops import _edit_mutation_block
-
-    if mutation_block := _edit_mutation_block(ctx, binding, path):
-        if mutation_block.startswith("skill provenance") and (normalized == "skill_payload" or binding.skill_name):
-            return publish_no_effect(ctx, f"⚠️ STR_REPLACE_BLOCKED: {mutation_block}", tool_name="edit_text")
-        return publish_no_effect(ctx, f"⚠️ EDIT_TEXT_BLOCKED: {mutation_block}", tool_name="edit_text")
-    bound_skill_payload = bool(
-        binding.skill_name
-        and binding.source in {"external", "clawhub", "ouroboroshub", "native", "user_repo"}
+    result = _edit_batch(
+        ctx, [{"path": path, **item} for item in edits], root=root, bucket=bucket, skill_name=skill_name, force=force,
+        _resolved_binding=tuple(_resolved_binding for _ in edits) if _resolved_binding else None, source_tool="edit_text",
     )
-    if normalized in {"active_workspace", "system_repo"} and not bound_skill_payload:
-        from ouroboros.tools.git import _str_replace_editor
-
-        result = _str_replace_editor(
-            ctx, path=path, old_str=old_str, new_str=new_str,
-            display_root=normalized, force=force, _resolved_binding=binding,
-        )
-        short_form = decide_payload_short_form(
-            bucket=bucket,
-            skill_name=skill_name,
-            path_text=path,
-            repo_dir=pathlib.Path(ctx.repo_dir),
-            drive_root=pathlib.Path(ctx.drive_root),
-        )
-        if short_form.ignored_reason:
+    if (root or "active_workspace") in {"active_workspace", "system_repo"} and not getattr(_resolved_binding, "skill_name", ""):
+        ignored = decide_payload_short_form(
+            bucket=bucket, skill_name=skill_name, path_text=path,
+            repo_dir=pathlib.Path(ctx.repo_dir), drive_root=pathlib.Path(ctx.drive_root),
+        ).ignored_reason
+        if ignored:
             from ouroboros.tools.tool_result import append_published_text
 
             # The editor's typed receipt (its changed paths) stays paired with the returned text.
-            result = append_published_text(ctx, result, f"\n⚠️ SKILL_SHORT_FORM_IGNORED: {short_form.ignored_reason}.")
-        return result
-    selected_payload = normalized == "skill_payload" or bound_skill_payload
-    try:
-        target = binding.target_path
-        from ouroboros import work_domain  # a work file is read and written as the work domain
-
-        try:
-            text = work_domain.read_text(target)
-        except FileNotFoundError:
-            return publish_no_effect(ctx, f"⚠️ EDIT_TEXT_ERROR: file not found: {_root_display_path(normalized, path)}", tool_name="edit_text")
-        except OSError as exc:
-            return publish_no_effect(ctx, f"⚠️ EDIT_TEXT_ERROR: {type(exc).__name__}: {exc}", tool_name="edit_text")
-        new_text, match_error = _str_match_replace(
-            text, old_str, new_str, _root_display_path(normalized, path), "EDIT_TEXT_ERROR"
-        )
-        if match_error:
-            return publish_no_effect(ctx, match_error, tool_name="edit_text")
-        if normalized == "artifact_store" and new_text == text:  # an exact no-op edit on the shelf writes nothing
-            from ouroboros.tools.git_repo_edit import _holds_exactly, _unchanged_result
-
-            if _holds_exactly(target, new_text):
-                return _unchanged_result(ctx, [_root_display_path(normalized, path)], binding.base_path)
-        from ouroboros.tools.edit_ops import _edit_content_block, newline_normalization_note
-
-        newline_note = newline_normalization_note(target)
-        if content_block := _edit_content_block(binding, new_text, force):
-            return publish_no_effect(ctx, content_block, tool_name="edit_text")
-        constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
-        repair = selected_payload and constraint and constraint.has_selected_skill
-        if repair:
-            from ouroboros.skill_repair_admission import repair_write_cas_error
-
-            refusal = repair_write_cas_error(
-                binding.state_drive_root, constraint, task_id=ctx.task_id, repair_task=True,
-            )
-            if refusal:
-                return refusal
-        from ouroboros.tools.edit_ops import edit_source_line, numbered_edit_preview
-
-        replacement_offset = text.index(old_str)
-        replacement_line = edit_source_line(text, replacement_offset)
-        local_edit = None
-        if work_domain.is_work(target):
-            work_domain.write_text(target, new_text)
-        else:
-            if repair:
-                from ouroboros.skill_repair_admission import confirm_local_text_edit
-
-                local_edit = confirm_local_text_edit(ctx, binding, [(target, text, new_text)])
-            write_text_atomic(target, new_text)
-        if repair:
-            from ouroboros.skill_repair_admission import advance_repair_expected_hash
-
-            advance_repair_expected_hash(binding.state_drive_root, constraint, task_id=ctx.task_id, local_edit=local_edit)
-        if selected_payload:
-            context_preview = numbered_edit_preview(new_text, [replacement_offset])
-            result = (
-                f"✅ Replaced in {_root_display_path(normalized, path)} "
-                f"(line {replacement_line}; resolved_root={binding.base_path}; "
-                f"source={binding.source}).\nContext:\n{context_preview}\n\n"
-                "File is on disk but NOT committed.\n"
-                "Run skill_review for this skill before enabling or declaring it ready."
-            )
-            from ouroboros.tools.git_repo_edit import _with_path_facts
-
-            # A bound payload in active_workspace/system_repo is written here, not by the Git editor: the same
-            # typed receipt of the target this binding resolved names it for the result review.
-            return _with_path_facts(
-                ctx, "edit_text", result + (f"\n{newline_note}" if newline_note else ""),
-                binding.base_path, [target.relative_to(binding.base_path).as_posix()],
-                logical_root=binding.root if binding.root != "active_workspace" else "",
-            )
-        result = (
-            f"OK: edited {_root_display_path(normalized, path)} "
-            f"(line {replacement_line}; resolved_root={binding.base_path}; source={binding.source})"
-        )
-        from ouroboros.tools.edit_ops import _partial_write_failure, numbered_edit_preview
-
-        result += f"\nContext:\n{numbered_edit_preview(new_text, [replacement_offset])}"
-        captured_version = ""
-        if normalized == "user_files":
-            try:
-                record = copy_file_to_task_artifacts(ctx, target, kind="user_file")
-                if not record:
-                    raise OSError("user file recovery copy was not registered")
-                if isinstance(record, dict) and record.get("sha256"):
-                    captured_version = f"sha256:{record['sha256']}"
-            except Exception as exc:  # the edit itself landed; say so instead of a refusal
-                rel = target.relative_to(binding.base_path).as_posix() if target.is_relative_to(binding.base_path) else str(target)
-                return _partial_write_failure(
-                    ctx, [rel], "edit_text", "EDIT_TEXT_ERROR",
-                    f"{rel} WAS written but its user artifact registration failed: {exc}", binding)
-            result += f"\nARTIFACT_OUTPUTS: registered user file -> artifact_store:{record.get('name')}"
-        if newline_note:
-            result += f"\n{newline_note}"
-        if normalized in {"artifact_store", "task_drive", "user_files"} and (
-                normalized == "user_files" or target.is_relative_to(binding.base_path)):  # (#4314)
-            from ouroboros.tools.git_repo_edit import _with_path_facts, version_witness
-
-            rel = target.relative_to(binding.base_path).as_posix() if target.is_relative_to(binding.base_path) else str(target)
-            versions = ({rel: version_witness(new_text)} if normalized == "artifact_store"
-                        else ({rel: captured_version} if captured_version else None))
-            return _with_path_facts(ctx, "edit_text", result, binding.base_path, [rel], logical_root=normalized,
-                                    versions=versions)
-        return result
-    except FileNotFoundError:
-        return f"⚠️ EDIT_TEXT_ERROR: file not found: {_root_display_path(normalized, path)}"
-    except Exception as exc:
-        return f"⚠️ EDIT_TEXT_ERROR: {type(exc).__name__}: {exc}"
+            result = append_published_text(ctx, result, f"\n⚠️ SKILL_SHORT_FORM_IGNORED: {ignored}.")
+    return result
 
 
 setattr(_edit_text, "_hidden_legacy_params", ("count",))

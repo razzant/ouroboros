@@ -10,7 +10,7 @@ import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from ouroboros.tools import edit_ops
+from ouroboros.tools import edit_ops, git_repo_edit
 from ouroboros.tools.edit_ops import (
     _apply_hunks_to_text,
     _parse_patch,
@@ -477,10 +477,10 @@ def test_tool_policy_and_smoke_registration():
 def test_mutations_invalidate_advisory(tmp_path, monkeypatch):
     # P3: every worktree-mutating tool must mark the advisory snapshot stale.
     calls = []
-    from ouroboros.tools import commit_gate
+    from ouroboros.tools import git
 
     monkeypatch.setattr(
-        commit_gate, "_invalidate_advisory",
+        git, "_invalidate_advisory",
         lambda ctx, **kw: calls.append(kw.get("source_tool")),
     )
     repo = tmp_path / "ws"
@@ -579,14 +579,14 @@ def _workspace_guard_registry(tmp_path, monkeypatch):
 def test_repo_batch_tool_explicit_system_binding_mutates_only_system_and_invalidates_it(
     tmp_path, monkeypatch, tool,
 ):
-    from ouroboros.tools import commit_gate
+    from ouroboros.tools import git
 
     registry, _ctx, system, project = _workspace_guard_registry(tmp_path, monkeypatch)
     (system / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
     (project / "mod.py").write_text("VALUE = 9\n", encoding="utf-8")
     invalidations = []
     monkeypatch.setattr(
-        commit_gate,
+        git,
         "_invalidate_advisory",
         lambda _ctx, **kwargs: invalidations.append(kwargs),
     )
@@ -754,17 +754,17 @@ def test_patch_target_paths_come_from_the_real_parser():
 def test_unified_diff_reports_a_final_newline_change():
     # The rail exists so the agent can VERIFY an overwrite: claiming "no textual
     # changes" for a file whose bytes changed is the one unacceptable answer.
-    out = edit_ops._unified_diff("f.txt", "value\n", "value")
+    out = git_repo_edit._unified_diff("f.txt", "value\n", "value")
     assert "No newline at end of file" in out
     assert out != "(no textual changes)"
-    assert edit_ops._unified_diff("f.txt", "value", "value\n").startswith("\\ Newline added")
-    assert edit_ops._unified_diff("f.txt", "same\n", "same\n") == "(no textual changes)"
+    assert git_repo_edit._unified_diff("f.txt", "value", "value\n").startswith("\\ Newline added")
+    assert git_repo_edit._unified_diff("f.txt", "same\n", "same\n") == "(no textual changes)"
 
 
 def test_syntax_check_names_the_format_it_checked():
     # compile() raises a bare ValueError on a NUL byte; calling that "not valid
     # JSON" for a .py file sends the fix in the wrong direction.
-    message = edit_ops._syntax_check("mod.py", "x = 1\x00\n")
+    message = git_repo_edit._syntax_check("mod.py", "x = 1\x00\n")
     assert message and "JSON" not in message
     assert "Python" in message
 
@@ -779,11 +779,11 @@ def test_partial_write_marks_advisory_stale_and_says_so(tmp_path, monkeypatch):
     If the advisory snapshot stayed fresh, commit_reviewed would accept them
     against a pre-review taken before they existed.
     """
-    from ouroboros.tools import commit_gate
+    from ouroboros.tools import git
 
     invalidated = []
     monkeypatch.setattr(
-        commit_gate, "_invalidate_advisory",
+        git, "_invalidate_advisory",
         lambda ctx, **kw: invalidated.append(tuple(kw.get("changed_paths") or ())),
     )
     repo = tmp_path / "ws"
@@ -793,14 +793,14 @@ def test_partial_write_marks_advisory_stale_and_says_so(tmp_path, monkeypatch):
     (repo / "three.py").write_text("C = 1\n", encoding="utf-8")
     ctx = _FakeCtx(repo)
     monkeypatch.setattr(edit_ops, "_resolve_edit_target", _fake_resolver(ctx))
-    real_write = edit_ops.write_text
+    real_write = git_repo_edit.write_text_atomic
 
     def flaky(target, content):
         if target.name == "two.py":
             raise OSError("disk full")
         return real_write(target, content)
 
-    monkeypatch.setattr(edit_ops, "write_text", flaky)
+    monkeypatch.setattr(git_repo_edit, "write_text_atomic", flaky)
     result = edit_ops._apply_patch(
         ctx,
         "*** Update File: one.py\n-A = 1\n+A = 2\n*** Update File: two.py\n-B = 1\n+B = 2\n"

@@ -311,13 +311,13 @@ def test_owner_chat_delivery_terminals_are_native(tmp_path, label, tool, code, t
             "edit_text",
             {"path": "gone.txt", "root": "runtime_data", "old_str": "a", "new_str": "b"},
             "EDIT_TEXT_BLOCKED",
-            "⚠️ EDIT_TEXT_ERROR: file not found: runtime_data:gone.txt",
+            "⚠️ EDIT_TEXT_ERROR: runtime_data:gone.txt: file not found. Nothing was written.",
         ),
         (
             "edit_text",
             {"path": "notes.txt", "root": "runtime_data", "old_str": "zeta", "new_str": "q"},
             "EDIT_TEXT_BLOCKED",
-            "⚠️ EDIT_TEXT_ERROR: old_str not found in runtime_data:notes.txt.\n"
+            "⚠️ EDIT_TEXT_ERROR: runtime_data:notes.txt: old_str not found. Nothing was written.\n"
             "Nearest region: line 2 (0 of 1 old_str line(s) match ignoring whitespace):\n"
             "     2\tbeta\n"
             "first difference at line 2:\n"

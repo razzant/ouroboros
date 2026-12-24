@@ -163,7 +163,7 @@ def test_batch_and_patch_editors_never_change_peer_state(environment):
     # Ordinary state stays editable through all three editors.
     ok_text = reg.execute("edit_text", {"root": "runtime_data", "path": "state/other.json", "force": True,
                                         "old_str": HELD, "new_str": "step-1"})
-    assert ok_text.startswith("OK: edited"), ok_text
+    assert ok_text.startswith("✅ Replaced in"), ok_text
     ok_batch = reg.execute("edit_batch", {"root": "runtime_data", "edits": [
         {"path": "state/other.json", "old_str": "step-1", "new_str": "step-2"}]})
     assert ok_batch.startswith("✅"), ok_batch
@@ -228,7 +228,7 @@ def test_cyber_pro_allows_editors_on_peer_state(environment, monkeypatch):
     assert get_runtime_mode() == "cyber_pro"
     target = "state/win_hosting_stage/op-1/result.json"
     ok_text = reg.execute("edit_text", {"root": "runtime_data", "path": target, "old_str": HELD, "new_str": "cyber-1"})
-    assert ok_text.startswith("OK: edited"), ok_text
+    assert ok_text.startswith("✅ Replaced in"), ok_text
     ok_edits = reg.execute("edit_text", {"root": "runtime_data", "path": target,
                                          "edits": [{"old_str": "cyber-1", "new_str": "cyber-2"}]})
     assert ok_edits.startswith("✅"), ok_edits

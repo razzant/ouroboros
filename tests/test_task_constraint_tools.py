@@ -1,7 +1,6 @@
 
 from ouroboros.contracts.task_constraint import TaskConstraint, resolve_payload_path
-from ouroboros.tools.core import _data_write
-from ouroboros.tools.git import _str_replace_editor
+from ouroboros.tools.core import _data_write, _edit_text
 from ouroboros.tools.registry import ToolContext
 from tests._safety_fixtures import offline_safety_model_reply  # noqa: F401 - pytest fixture
 
@@ -42,12 +41,12 @@ def test_payload_relative_resolver_accepts_short_paths(tmp_path):
     assert resolve_payload_path(ctx.drive_root, ctx.task_constraint, "skills/external/alpha/plugin.py") == skill / "plugin.py"
 
 
-def test_str_replace_editor_uses_payload_relative_path(tmp_path):
+def test_edit_text_uses_payload_relative_path(tmp_path):
     ctx, skill = _ctx(tmp_path)
     target = skill / "plugin.py"
     target.write_text("hello = 1\n", encoding="utf-8")
     _admit_repair(ctx, skill)
-    result = _str_replace_editor(ctx, "plugin.py", "hello = 1", "hello = 2")
+    result = _edit_text(ctx, "plugin.py", "hello = 1", "hello = 2", root="skill_payload")
     assert "Replaced" in result
     assert target.read_text(encoding="utf-8") == "hello = 2\n"
     assert not (ctx.repo_dir / "plugin.py").exists()
@@ -244,7 +243,7 @@ def test_review_excluded_skill_dirs_stay_blocked_in_light_mode(tmp_path, monkeyp
         {"path": "skills/external/alpha/node_modules/dep.js", "old_str": "VALUE = 1", "new_str": "VALUE = 2"},
     )
 
-    assert "STR_REPLACE_BLOCKED" in result
+    assert "EDIT_TEXT_BLOCKED" in result
     assert target.read_text(encoding="utf-8") == "VALUE = 1\n"
 
 

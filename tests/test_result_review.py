@@ -1715,7 +1715,7 @@ def test_a_write_through_a_link_lists_the_target_it_wrote_never_the_one_the_link
 def test_partial_native_write_remains_production_when_its_capture_failed(tmp_path, monkeypatch, tool):
     """A disk/capture failure does not erase the writer's known landed paths or make the call successful."""
     from ouroboros import artifacts
-    from ouroboros.tools import edit_ops, git
+    from ouroboros.tools import git_repo_edit
     from ouroboros.tools.registry import ToolContext
     from ouroboros.tools.review_result import produced_material, required_material, result_review_at_delivery
 
@@ -1739,8 +1739,7 @@ def test_partial_native_write_remains_production_when_its_capture_failed(tmp_pat
         (folder / "second.txt").unlink()
         (folder / "second.txt").mkdir()  # actual second-destination failure, after the first write
     else:
-        writer = git if tool == "edit_text" else edit_ops
-        write = writer.write_text
+        write = git_repo_edit.write_text_atomic
 
         def interrupted_write(path, content):
             if path.name == "second.txt":
@@ -1749,7 +1748,7 @@ def test_partial_native_write_remains_production_when_its_capture_failed(tmp_pat
             if tool == "edit_text":
                 raise OSError("fixture: write landed before I/O failure")
 
-        monkeypatch.setattr(writer, "write_text", interrupted_write)
+        monkeypatch.setattr(git_repo_edit, "write_text_atomic", interrupted_write)
     args = {"write_file": {"files": [{"path": name, "content": "after\n"}
                                      for name in ("first.txt", "second.txt")]},
             "edit_text": {"path": "first.txt", "old_str": "before", "new_str": "after"},
