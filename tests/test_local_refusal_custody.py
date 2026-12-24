@@ -110,13 +110,13 @@ def test_actual_editor_write_still_completes_then_pauses(tmp_path, monkeypatch, 
 
 def test_a_write_then_error_is_not_mislabelled_a_pre_effect_refusal(tmp_path, monkeypatch):
     from ouroboros.task_results import load_task_result
-    from ouroboros.tools import git
+    from ouroboros.tools import git_repo_edit
 
     registry, _queue, _workers, repo = _world(tmp_path, monkeypatch)
     def write_then_error(path, text):
         path.write_text(text, encoding="utf-8")
         raise OSError("injected failure after writing")
-    monkeypatch.setattr(git, "write_text", write_then_error)
+    monkeypatch.setattr(git_repo_edit, "write_text_atomic", write_then_error)
     result = registry.execute_result("edit_text", {"path": "notes.txt", "old_str": "beta", "new_str": "gamma"})
     assert result.status == "error"
     assert result.meta.get("operation_outcome") != "completed_no_effect"

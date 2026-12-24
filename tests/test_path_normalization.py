@@ -102,9 +102,8 @@ def test_resolve_resource_path_normalizes_like_repo_path(tmp_path):
 
 def test_resolve_resource_path_keeps_non_repo_roots_raw(tmp_path):
     """v6.35.0 security: resolve_resource_path must NOT strip a redundant
-    drive-basename prefix for NON-repo roots (runtime_data, ...). Their operations
-    (_data_read via _normalize_data_read_path) resolve the RAW path, so normalizing
-    only the guard side here would desync the guard from the operation."""
+    drive-basename prefix for NON-repo roots (runtime_data, ...): the guard and the operation
+    both read the RAW path, so normalizing one of them would desync the two."""
     from ouroboros.tool_access import resolve_resource_path
 
     data = tmp_path / "data"
