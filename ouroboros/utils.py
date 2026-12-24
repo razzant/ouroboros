@@ -263,8 +263,9 @@ def _atomic_overwrite(path: pathlib.Path, write_temp: Callable[[pathlib.Path], N
     (`sweep_stale_temp_files`) reclaims an orphaned temp. Shared SSOT for every full-file
     overwrite.
 
-    The existing file's permission bits are PRESERVED across the replace (os.replace
-    creates a new inode, so without this a tracked executable script would lose its +x);
+    The existing file's permission bits and owner are PRESERVED across the replace (os.replace
+    creates a new inode, so without this a tracked executable script would lose its +x, and a
+    container that runs as root would take a person's 0600 file away from them);
     a brand-new file defaults to the platform mode (0644 minus umask).
 
     Note: a symlink at ``path`` is REPLACED with a regular file (os.replace acts on the
@@ -278,16 +279,17 @@ def _atomic_overwrite(path: pathlib.Path, write_temp: Callable[[pathlib.Path], N
     assert_test_data_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        # 0o7777 keeps the special bits (setuid/setgid/sticky) too, not just rwx.
-        existing_mode = os.stat(path).st_mode & 0o7777
+        existing = os.stat(path)
     except OSError:
-        existing_mode = None  # new file -> keep the platform default
+        existing = None  # new file -> keep the platform default
     tmp = atomic_temp_path(path)
     try:
         write_temp(tmp)
-        if existing_mode is not None:
-            with contextlib.suppress(OSError):
-                os.chmod(tmp, existing_mode)
+        if existing is not None:
+            with contextlib.suppress(OSError, AttributeError):  # only root gives a file to another; Windows has no chown
+                os.chown(tmp, existing.st_uid, existing.st_gid)
+            with contextlib.suppress(OSError):  # after the owner, whose change clears the special bits 0o7777 keeps
+                os.chmod(tmp, existing.st_mode & 0o7777)
         staged = None
         if attest:
             with contextlib.suppress(OSError):

@@ -438,8 +438,9 @@ def test_a_text_is_offered_for_editing_only_when_it_is_the_files_own(monkeypatch
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX modes and links")
-def test_a_save_writes_the_text_as_sent_and_keeps_the_files_mode_and_link(monkeypatch, tmp_path):
-    """The neighbour is what an earlier core staged its Save in: another file's name, never written or removed."""
+def test_a_save_writes_the_text_as_sent_and_keeps_the_files_mode_owner_and_link(monkeypatch, tmp_path):
+    """The neighbour is what an earlier core staged its Save in: another file's name, never written or removed. The owner
+    is given back by the one user who can, a container's root over a person's folder."""
     text, long = "#!/bin/sh\r\necho 'два\nслова'\n", "a name nearly as long as a disk allows " * 6 + ".txt"
     modes = {"run.sh": 0o755, "private.txt": 0o600, long: 0o640}
     for name, mode in modes.items():
@@ -447,10 +448,12 @@ def test_a_save_writes_the_text_as_sent_and_keeps_the_files_mode_and_link(monkey
         (tmp_path / name).chmod(mode)
     (tmp_path / "link.sh").symlink_to(tmp_path / "run.sh")
     (tmp_path / ".private.txt.editing").write_text("a neighbour's", encoding="utf-8")
+    given, owned = [], [(tmp_path / name).stat() for name in modes]
+    monkeypatch.setattr(os, "chown", lambda _path, uid, gid: given.append((uid, gid)))
     client = _make_client(tmp_path, monkeypatch)
     for name in ("link.sh", "private.txt", long):
         assert client.post("/api/files/write", json={"path": name, "content": text}).json()["size"] == len(text.encode("utf-8"))
-    assert (tmp_path / "link.sh").is_symlink()
+    assert (tmp_path / "link.sh").is_symlink() and given == [(file.st_uid, file.st_gid) for file in owned]
     assert {name: ((tmp_path / name).read_bytes(), stat.S_IMODE((tmp_path / name).stat().st_mode)) for name in modes} == {
         name: (text.encode("utf-8"), mode) for name, mode in modes.items()}
     assert (tmp_path / ".private.txt.editing").read_text(encoding="utf-8") == "a neighbour's"
