@@ -1,12 +1,16 @@
 """Exercise the actual CLI transport without Android, credentials or runtime data."""
 import base64
+import contextlib
+import io
 import json
 from pathlib import Path
 import runpy
 import socket
+import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 
 
@@ -132,9 +136,19 @@ class AndroidCallTest(unittest.TestCase):
 
     def test_output_takes_one_whole_read_and_nothing_else(self):
         for request in ({"method": "content.write", "params": {}}, {"method": "content.read", "params": []},
-                        {"method": "content.read", "params": {"uri": "content://media/7", "length": 512}}, []):
-            with self.assertRaisesRegex(ValueError, "content.read request without length"):
+                        {"method": "content.read", "params": {"uri": "content://media/7", "length": 512}},
+                        {"method": "content.read", "params": {"uri": "content://media/7", "offset": 4}}, []):
+            with self.assertRaisesRegex(ValueError, "content.read request without offset and length"):
                 CLIENT["read_to"](Path("unused"), request, "unused", 1)
+
+    def test_a_file_that_cannot_be_written_here_is_said_to_be_unsaved(self):
+        with tempfile.TemporaryDirectory(prefix="obo-rpc-") as directory:
+            request, said = Path(directory) / "request.json", io.StringIO()
+            request.write_text(json.dumps({"method": "content.read", "params": {"uri": "content://media/7"}}))
+            command = ["android-call", "--request", str(request), "--output", str(Path(directory) / "absent/video.mp4")]
+            with mock.patch.object(sys, "argv", command), contextlib.redirect_stdout(said):
+                self.assertEqual(CLIENT["main"](), 1)
+        self.assertEqual(json.loads(said.getvalue())["error"]["outcome"], "not_saved")
 
 
 if __name__ == "__main__":
