@@ -371,7 +371,7 @@ ouroboros schedule add --name status-report --cron "*/5 * * * *" --until "<futur
 ouroboros schedule list
 ```
 
-External workspaces may be ordinary folders or separate Git worktrees, outside Ouroboros's repository and data directory. Git operations need a worktree. Source `run` resolves `--workspace .` and relative `--attach` paths from your shell when it verifies this installation's recorded IPv4 loopback server. This includes `localhost` at the recorded port, selected via `--url` or `OUROBOROS_URL`. Otherwise, and for packaged runs, use absolute paths on the server's computer. A source `run --start` that just launched a server it cannot verify refuses relative paths before sending the task. See [CLI / Headless Boundary](docs/architecture/01-high-level-architecture.md#cli--headless-boundary).
+External workspaces may be ordinary folders or separate Git worktrees, outside Ouroboros's repository and data directory. Git operations need a worktree. Source `run` resolves `--workspace .` and relative `--attach` paths from your shell when it verifies this installation's recorded IPv4 loopback server. This includes `localhost` at the recorded port, selected via `--url` or `OUROBOROS_URL`. Otherwise, and for packaged runs, use absolute paths on the server's computer. A source `run --start` that just launched a server it cannot verify refuses relative paths before sending the task. `--prompt-file`, `--patch-out` and `--result-json-out` are always files of the folder you run the command in, for packaged runs too. See [CLI / Headless Boundary](docs/architecture/01-high-level-architecture.md#cli--headless-boundary).
 
 ##### Talk in a terminal
 

@@ -251,7 +251,7 @@ def _resolve_prompt(args: argparse.Namespace) -> str:
         if prompt_file == "-":
             return sys.stdin.read().strip()
         try:
-            return pathlib.Path(prompt_file).expanduser().read_text(encoding="utf-8").strip()
+            return _own_file(prompt_file, "--prompt-file").read_text(encoding="utf-8").strip()
         except OSError as exc:
             raise CLIError(f"--prompt-file {prompt_file!r} is unreadable: {exc}")
     return positional
@@ -298,6 +298,8 @@ def _run_command(args: argparse.Namespace) -> int:
         if not isinstance(parsed_metadata, dict):
             raise CLIError("--task-metadata-json must be a JSON object")
         user_metadata = parsed_metadata
+    patch_out = _own_file(args.patch_out, "--patch-out") if args.patch_out else None
+    result_json_out = _own_file(args.result_json_out, "--result-json-out") if args.result_json_out else None
     client = _client(args, start=args.start)
     attachments = [{"path": p} for p in args.attach]
     workspace = args.workspace or ""
@@ -368,25 +370,32 @@ def _run_command(args: argparse.Namespace) -> int:
         notice = terminal_notice_text(result)
         if notice:
             print(provider_terminal_body("", notice), file=sys.stderr)
-    patch_bytes = None
-    if args.patch_out:
-        patch_bytes = _patch_bytes_from_result(client, task_id, result, strict=True)
-        pathlib.Path(args.patch_out).expanduser().write_bytes(patch_bytes)
-    if args.result_json_out:
-        pathlib.Path(args.result_json_out).expanduser().write_text(
-            json_dumps_utf8(result, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+    undelivered: List[str] = []
+
+    def deliver(step, *given, **options):
+        """One delivery: a failure is named at the end and hides neither the answer nor the other files."""
+        try:
+            return step(*given, **options)
+        except (CLIError, OSError) as exc:
+            undelivered.append(str(exc))
+
+    patch = None
+    if patch_out or (args.patch and not args.jsonl):
+        patch = deliver(_patch_bytes_from_result, client, task_id, result, strict=True)
+    if patch_out and patch is not None:
+        deliver(patch_out.write_bytes, patch)
+    if result_json_out:
+        deliver(result_json_out.write_text, json_dumps_utf8(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if args.jsonl:
         print(json_dumps_utf8({"type": "final", "task_id": task_id, "result": result}, ensure_ascii=False))
-    elif args.patch:
-        if patch_bytes is None:
-            patch_bytes = _patch_bytes_from_result(client, task_id, result, strict=True)
-        patch = patch_bytes.decode("utf-8", errors="replace")
-        print(patch, end="" if patch.endswith("\n") else "\n")
-    else:
+    elif not args.patch:
         print(str(result.get("result") or ""))
-    return exit_code
+    elif patch is not None:
+        text = patch.decode("utf-8", errors="replace")
+        print(text, end="" if text.endswith("\n") else "\n")
+    for problem in undelivered:
+        print(f"error: {problem} (task {task_id})", file=sys.stderr)
+    return 1 if undelivered else exit_code
 
 
 def _tasks_list_command(args: argparse.Namespace) -> int:
@@ -554,7 +563,7 @@ def _note_destination(args: argparse.Namespace, named: tuple[str, str]) -> Any:
 
 
 def _from_caller(value: str, flag: str) -> str:
-    """A note's path as the shell that typed it meant it. The packaged command runs this CLI inside the managed
+    """A path as the shell that typed it meant it. The packaged command runs this CLI inside the managed
     repository and hands over the calling folder. Refuse anything that still needs an unknown folder or drive."""
     if os.environ.get("OUROBOROS_PACKAGED_CLI") != "1":
         return value
@@ -582,11 +591,15 @@ def _caller_folder() -> str:
         return ""
 
 
+def _own_file(path: str, flag: str) -> pathlib.Path:
+    """A file this command itself reads or writes: a relative name belongs to the folder it was called from."""
+    return pathlib.Path(_from_caller(os.path.expanduser(path), flag))
+
+
 def _note_text_file(path: str) -> str:
     """A note's words from a UTF-8 file (``-``: stdin) exactly as written, a leading byte-order mark dropped."""
     try:
-        data = sys.stdin.buffer.read() if path == "-" else pathlib.Path(
-            _from_caller(os.path.expanduser(path), "--text-file")).read_bytes()
+        data = sys.stdin.buffer.read() if path == "-" else _own_file(path, "--text-file").read_bytes()
         return data.decode("utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         raise CLIError(f"--text-file {path!r} is not readable UTF-8 text ({exc}); nothing was sent") from None
@@ -1327,29 +1340,18 @@ def _watch_task(
 
 
 def _wait_task(client: OuroborosHTTPClient, task_id: str, *, timeout_sec: float) -> Dict[str, Any]:
-    deadline = time.time() + timeout_sec if timeout_sec and timeout_sec > 0 else None
-    while True:
-        request_timeout: Optional[float] = None
-        if deadline is not None:
-            remaining = deadline - time.time()
-            if remaining <= 0:
-                raise TaskTimeoutCLIError(f"task {task_id} did not finish within {timeout_sec:g}s")
-            request_timeout = min(client.timeout, remaining)
+    deadline = time.time() + timeout_sec if timeout_sec and timeout_sec > 0 else float("inf")
+    while (remaining := deadline - time.time()) > 0:
         try:
-            result = client.request("GET", f"/api/tasks/{urllib.parse.quote(task_id)}", timeout=request_timeout)
+            result = client.request("GET", f"/api/tasks/{urllib.parse.quote(task_id)}", timeout=min(client.timeout, remaining))
         except ConnectionCLIError:
-            if deadline is not None and time.time() >= deadline:
-                raise TaskTimeoutCLIError(f"task {task_id} did not finish within {timeout_sec:g}s")
-            raise
+            if time.time() < deadline:
+                raise
+            break
         if _is_terminal_result(result):
             return result
-        if deadline is not None and time.time() >= deadline:
-            raise TaskTimeoutCLIError(f"task {task_id} did not finish within {timeout_sec:g}s")
-        sleep_for = 1.0
-        if deadline is not None:
-            sleep_for = max(0.0, min(1.0, deadline - time.time()))
-        if sleep_for > 0:
-            time.sleep(sleep_for)
+        time.sleep(max(0.0, min(1.0, deadline - time.time())))
+    raise TaskTimeoutCLIError(f"task {task_id} did not finish within {timeout_sec:g}s")
 
 
 def _parse_sse_lines(resp: Iterable[bytes]) -> Iterator[Dict[str, Any]]:
@@ -1381,12 +1383,6 @@ def _render_event_for_stderr(event: Dict[str, Any]) -> str:
     if etype in {"cursor_replay", "history_gap"}:
         return f"{etype}: {event.get('reason', '')}"
     return ""
-
-
-def _patch_from_result(
-    client: OuroborosHTTPClient, task_id: str, result: Dict[str, Any], *, strict: bool,
-) -> str:
-    return _patch_bytes_from_result(client, task_id, result, strict=strict).decode("utf-8", errors="replace")
 
 
 def _patch_bytes_from_result(
