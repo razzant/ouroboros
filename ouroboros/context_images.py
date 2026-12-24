@@ -45,7 +45,8 @@ def image_floor(owner_mode='max'):
 
 def evict_stale_image_blocks(messages, *, incoming=0, owner_mode='max', readable_only=False,
                              reader_available=True, telemetry=None):
-    """Replace the oldest images by placeholders down to ``image_floor`` once past its high water."""
+    """Replace images by placeholders down to ``image_floor`` once past its high water: first a capture source's frames
+    that a newer one supersedes, then the oldest, so a screen's repeats never push another picture out."""
     keep, high = image_floor(owner_mode)
     positions = image_positions(messages)
     inc = max(0, int(incoming))
@@ -55,7 +56,13 @@ def evict_stale_image_blocks(messages, *, incoming=0, owner_mode='max', readable
     changed = False
     evicted = 0
     first_changed_mi = None
-    for mi, bi in positions[:total - keep]:
+    newest, repeats = set(), []
+    for mi, bi in reversed(positions):
+        source = messages[mi]['content'][bi].get('_capture_source')
+        if source and source in newest:
+            repeats.insert(0, (mi, bi))
+        newest.add(source)
+    for mi, bi in sorted((repeats + [place for place in positions if place not in repeats])[:total - keep]):
         if readable_only and not messages[mi]['content'][bi].get('_source_path'):
             continue
         messages[mi]['content'][bi] = image_placeholder(messages[mi]['content'][bi], reader_available=reader_available)

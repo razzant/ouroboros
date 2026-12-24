@@ -429,6 +429,8 @@ def renders_exactly(entry: Any, content: Any, drive_roots: Any, task_id: str) ->
             rendered = build_incoming_user_content(entry, drive, task_id)
         except Exception:  # noqa: BLE001 - a source this store cannot compose proves nothing
             continue
+        if isinstance(rendered, list):  # the drain of that time wrote nothing in place of a picture past the limit
+            rendered = [block for block in rendered if block.get("type") != "text" or "_source_path" not in block]
         images = rendered[1:] if isinstance(rendered, list) else []
         paired = len(images) >= 2 and len(images) % 2 == 0 and all(
             text.get("type") == "text" and image.get("type") == "image_url" and image.get("_caption") == text.get("text")

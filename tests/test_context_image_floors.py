@@ -37,6 +37,24 @@ def test_only_fresh_call_projection_collapses_stamped_sources_and_never_changes_
     assert len(image_positions(rows_for_engine(unreadable, vision=True, fresh=True))) == 2
 
 
+@pytest.mark.parametrize('mode,high', [('nano', 4), ('low', 10), ('max', 25)])
+def test_repeated_frames_go_before_another_picture_wherever_the_floor_counts(mode, high):
+    """One picture of its own and more frames of one screen than the mode counts. A fresh call shows both, the newest
+    frame being the only current one; the conversation kept after the call drops the screen's older frames first, also
+    those no reader can open again."""
+    rows = [*images(1, ''), *images(high, 'screen')]
+    before = copy.deepcopy(rows)
+    sent = rows_for_engine(rows, vision=True, fresh=True, owner_mode=mode)
+    assert image_positions(sent) == [(0, 0), (high, 0)] and rows == before
+    keep = {'nano': 2, 'low': 5, 'max': 10}[mode]
+    left = [(0, 0), *((index, 0) for index in range(high + 2 - keep, high + 1))]
+    kept = copy.deepcopy(rows)
+    assert evict_stale_image_blocks(kept, owner_mode=mode, readable_only=True) and image_positions(kept) == left
+    for row in rows[1:]:
+        row['content'][0].pop('_source_path')
+    assert image_positions(rows_for_engine(rows, vision=True, fresh=True, owner_mode=mode)) == left
+
+
 def test_auto_attach_stamps_producer_and_declared_target_never_the_filename(monkeypatch):
     import json
     from types import SimpleNamespace

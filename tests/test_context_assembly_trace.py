@@ -954,7 +954,7 @@ def test_late_contributions_bind_exact_prepared_forms_without_storing_body(tmp_p
 
 
 
-def test_attachment_limit_records_decisions_without_changing_input(tmp_path, monkeypatch):
+def test_attachment_limit_records_its_decisions_and_the_trace_changes_no_input(tmp_path, monkeypatch):
     from ouroboros.context import build_user_content
     from ouroboros.artifacts import task_artifact_dir_path
 
@@ -970,7 +970,8 @@ def test_attachment_limit_records_decisions_without_changing_input(tmp_path, mon
         {'is_image': True, 'relpath': 'untouched.png'},
     ]}
     facts = {}
-    assert build_user_content(task, attachment_facts=facts) == build_user_content(task)
+    shown = build_user_content(task, attachment_facts=facts)
+    assert shown == build_user_content(task) and '[image: untouched.png; not in view' in shown[-1]['text']
     assert [entry['decision'] for entry in facts['attachment_items']] == [
         'not_selected_as_image', 'unreadable_source', 'prepared_pixels', 'image_count_limit']
     assert facts['manifest_pixels'] == 1

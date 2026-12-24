@@ -206,7 +206,7 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
     ({root, relpath, mime, is_image, label}); resolve its relpath under the task
     artifact store, base64-encode it, and emit a text+image_url pair in the SAME
     shape ``_view_image`` uses. At most MAX_LIVE_IMAGE_BLOCKS images are injected
-    live; the rest stay manifest-readable via read_file(root='artifact_store', ...).
+    live; each further one is named in its place with the path that opens it.
     Never raises — a per-file error skips just that image."""
     entries = task.get("attachment_manifest") or task.get("attachment_images")
     drive_root, task_id = task.get("drive_root"), task.get("id")
@@ -248,12 +248,11 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
                              "not_selected_as_image" if isinstance(entry, dict) else "unreadable_entry")
             blocks.extend([media] if media else [])
             continue
-        if injected >= MAX_LIVE_IMAGE_BLOCKS:
-            selection.record(index, "image_count_limit")
-            continue
         relpath = str(entry.get("relpath") or "").strip()
         if not relpath:
             selection.record(index, "missing_source")
+            blocks.append({"type": "text", "text": f"[image: {entry.get('label') or 'unnamed'}] Pixels unavailable: "
+                                                   "its record names no stored file."})
             continue
         label = str(entry.get("label") or pathlib.Path(relpath).name).strip()
         failure = "unreadable_source"
@@ -262,6 +261,12 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
             if not img_path.is_relative_to(artifact_dir.resolve()) or (artifact_dir / relpath).is_symlink():
                 failure = "invalid_source"
                 raise ValueError("image path escapes its staged artifact owner")
+            if injected >= MAX_LIVE_IMAGE_BLOCKS:
+                selection.record(index, "image_count_limit")
+                blocks.append({"type": "text", "_source_path": str(img_path), "text":
+                               f"[image: {label}; not in view: one message shows at most {MAX_LIVE_IMAGE_BLOCKS} "
+                               f"pictures; open this one by its path: {img_path}]"})
+                continue
             # Keep the existing admission budget; exceeding it is visible while
             # the complete original remains accessible through the manifest.
             if img_path.stat().st_size > 8 * 1024 * 1024:

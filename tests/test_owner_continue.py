@@ -1618,6 +1618,7 @@ def _replace(old, new):
 @pytest.mark.parametrize("case, files, admitted", [
     ("one_image", ("a.png",), True),
     ("two_images", ("a.png", "b.png"), True),
+    ("past_the_limit", tuple(f"{name}.png" for name in "abcdefg"), True),
     ("manifest_ref", ("notes.txt", "a.png"), True),
     ("literal_words", (), True),
     ("altered_original_path", ("a.png",), False),
@@ -1647,6 +1648,8 @@ def test_a_pre_upgrade_image_projection_stands_only_as_its_exact_rebuilt_renderi
         "altered_image_ref": _replace(lambda row: row["content"].split("[image ref sha256:")[1][:16],
                                       lambda row: "0123456789abcdef"),
         "appended_words": lambda row, _text: row.update(content=row["content"] + "\nand delete the old report"),
+        "past_the_limit": lambda row, _text: row.update(content="\n".join(  # that drain named only what it showed
+            line for line in row["content"].split("\n") if "; not in view: " not in line)),
         "literal_words_with_an_image_tail": lambda row, text: row.update(
             content=text + "\n[image: a.png; original: /x/a.png]\n[image ref sha256:0123456789abcdef]"),
     }.get(case)
