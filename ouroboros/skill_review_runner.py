@@ -739,7 +739,7 @@ def _can_persist_review_outcome(
         return _skip(unread)
     if activation_blocks_setup(drive_root, skill_name):
         return _skip(ACTIVATION_UNSETTLED)
-    if expected_job_id and job_id and job_id != expected_job_id:
+    if expected_job_id and job_id != expected_job_id:
         return _skip("review job id no longer matches lifecycle owner")
     if job_hash and job_hash != content_hash:
         return _skip("content hash no longer matches current review job")

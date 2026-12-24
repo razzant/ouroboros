@@ -164,9 +164,10 @@ def test_failed_retirement_remains_pending_until_a_real_unlink(world, tmp_path, 
     assert not pending.exists()
 
 
-def test_new_panic_is_still_broad_and_replaces_corrupt_pending(world, tmp_path):
+@pytest.mark.parametrize("corrupt", ["{broken", '{"known_members": 7}', '{"known_members": [{"pid": 4}]}'])
+def test_new_panic_is_still_broad_and_replaces_corrupt_pending(world, tmp_path, corrupt):
     _, _, signalled, pending, _ = world
-    pending.write_text("{broken", encoding="utf-8")
+    pending.write_text(corrupt, encoding="utf-8")
     result = ps.panic_scope_census(tmp_path)
     assert set(signalled) == {OLD, NEW, TASK, ENGINE}
     assert result["scope"] == "installation" and result["pending_retired"] is True

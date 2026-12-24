@@ -17,7 +17,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Union
 from ouroboros.artifact_storage import (
     ArtifactIdentityError, copy_artifact_file, is_atomic_temp, sparse_file_sink, stream_artifact_file, temporary_sibling,
 )
-from ouroboros.utils import atomic_write_json, read_json_strict, update_json_locked, write_bytes_atomic
+from ouroboros.utils import atomic_write_json, json_update_lock, read_json_strict, update_json_locked, write_bytes_atomic
 from ouroboros.headless import ARTIFACT_STATUS_FAILED, ARTIFACT_STATUS_READY, SCRATCH_MANIFEST_NAME, task_artifacts_dir
 from ouroboros.outcome_receipt_store import is_verification_receipts_path
 from ouroboros.task_custody import PublicationClosed, fence_publication
@@ -1209,7 +1209,7 @@ def store_task_artifact_bytes(
     path = artifact_dir / safe_name
     temporary = temporary_sibling(path)
 
-    def publish(_current):
+    def publish():
         from ouroboros.payload_release_state import require_file_available
         require_file_available(path, anchor=drive_root)
         try:
@@ -1224,7 +1224,8 @@ def store_task_artifact_bytes(
                 raise ValueError(f"task artifact collision: {safe_name}")
     try:
         write_bytes_atomic(temporary, data)
-        update_json_locked(artifact_dir / _ARTIFACT_MANIFEST, publish, strict_existing_dict=False)
+        with json_update_lock(artifact_dir / _ARTIFACT_MANIFEST):  # no read: bytes that were paid for wait for no list
+            publish()
     finally:
         temporary.unlink(missing_ok=True)
     record = {**artifact_record(path, kind=kind), "immutable": True}
