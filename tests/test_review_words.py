@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros.review_words import HEADING, compare_sources, section_budget, words_for_diff
+from tests._seat_brief import seat_brief
 from tests.test_governance_context import repo as governance_repo
 
 repo = governance_repo
@@ -323,7 +324,6 @@ def test_budget_discloses_cut_and_small_section_is_unchanged():
 @pytest.mark.parametrize("layer", ["body", "core"])
 def test_real_change_briefs_put_words_before_diff_and_deliver_design_for_python(repo, monkeypatch, retrieves, word_change, layer):
     from ouroboros.tools import review
-    from ouroboros.tools.review_admission import build_two_part_brief
     from ouroboros.tools.review_subject import FrozenSubject, ReviewSubjectSpec
     from tests.test_design_review_delivery import DESIGN_BIBLE, _design
 
@@ -336,7 +336,7 @@ def test_real_change_briefs_put_words_before_diff_and_deliver_design_for_python(
                             tree_sha=git(repo, "write-tree").strip(), parent_sha=git(repo, "rev-parse", "HEAD").strip(),
                             name_status=(("M", PATH),))
     monkeypatch.setattr(review, "reviewer_context_window", lambda *a, **k: 1_000_000)
-    packet = build_two_part_brief(subject, {"slot_id": "words", "model": "test/model", "retrieves": retrieves})
+    packet = seat_brief(subject, {"slot_id": "words", "model": "test/model", "retrieves": retrieves})
     text = packet["system"]
     assert (HEADING in text) is word_change
     assert (DESIGN_BIBLE in text) is (word_change and layer == "body")
@@ -385,7 +385,7 @@ def test_result_capture_keeps_only_attributed_paths_hashes_and_frozen_words(repo
         assert len(prompt) < 30_000 and f"### {large} (its first " in prompt
         assert "New visible notice" in prompt and "Review needs your answer" in prompt
         assert "Somebody else wrote this" not in prompt and "Later checkout words" not in prompt
-    no_diff = review_result.compose_subject(ask="Explain", reply="Explanation", produced={}, verification="none")
+    no_diff = review_result.answer_text(reply="Explanation", produced={}, verification="none")
     assert HEADING not in no_diff and "## Workspace diff" not in no_diff
 
 
@@ -438,7 +438,6 @@ def test_frozen_subject_shares_extraction_across_seats_but_not_revisions(repo, m
     import dataclasses
     from ouroboros import review_words
     from ouroboros.tools import review
-    from ouroboros.tools.review_admission import build_two_part_brief
     from ouroboros.tools.review_subject import FrozenSubject, ReviewSubjectSpec
 
     diff = changed_repo(repo)
@@ -455,7 +454,7 @@ def test_frozen_subject_shares_extraction_across_seats_but_not_revisions(repo, m
     monkeypatch.setattr(review_words, "words_for_diff", count)
     monkeypatch.setattr(review, "reviewer_context_window", lambda *a, **k: 1_000_000)
     for retrieves in (False, True, False):
-        packet = build_two_part_brief(subject, {"slot_id": "words", "model": "test/model", "retrieves": retrieves})
+        packet = seat_brief(subject, {"slot_id": "words", "model": "test/model", "retrieves": retrieves})
         assert "Review needs your answer" in packet["system"]
     assert captured == [diff]
     new_diff = diff.replace('+    return "Review needs your answer"', '+    return "Review needs your approval"')
