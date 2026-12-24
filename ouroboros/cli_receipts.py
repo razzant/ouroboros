@@ -358,7 +358,7 @@ def _disposition(receipt: dict) -> _Disposition:
     return _Disposition(action, one(receipt.get("target")), one(receipt.get("routing_token")), status, line)
 
 
-def _rejected_files(receipt: dict) -> tuple[str, ...]:
+def rejected_files(receipt: dict) -> tuple[str, ...]:
     # The manifest also carries internal paths and policy rules. Only the label's
     # basename (or the submitted ordinal) belongs in the terminal transcript.
     names = []
@@ -384,7 +384,7 @@ class _OwnerRow:
         if self.disposition is None or disposition.follows(self.disposition):
             self.disposition = disposition
         # A receipt without a manifest doesn't undo a fact about file staging.
-        if rejected := _rejected_files(receipt):
+        if rejected := rejected_files(receipt):
             self.rejected = rejected
 
     def lines(self, *, under_row: bool, reread: bool = False) -> list[str]:

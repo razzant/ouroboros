@@ -349,20 +349,25 @@ def _run_command(args: argparse.Namespace) -> int:
     task_id = str(created.get("task_id") or "")
     if not task_id:
         raise CLIError(f"task creation did not return task_id: {created}")
+    from ouroboros.cli_receipts import rejected_files
+    if rejected := rejected_files(created):
+        print("Not attached to the task: " + ", ".join(rejected), file=sys.stderr)
+    if args.jsonl and (args.detach or args.no_stream):
+        print(json_dumps_utf8({"type": "task_created", "task_id": task_id, "data": created}, ensure_ascii=False))
+    elif args.detach:
+        print(task_id)
     if args.detach:
-        if args.jsonl:
-            print(json_dumps_utf8({"type": "task_created", "task_id": task_id, "data": created}, ensure_ascii=False))
-        else:
-            print(task_id)
         return 0
     wait_timeout = _deadline_wait_timeout(float(args.timeout or 0))
-    if args.no_stream:
-        if args.jsonl:
-            print(json_dumps_utf8({"type": "task_created", "task_id": task_id, "data": created}, ensure_ascii=False))
-        result = _wait_task(client, task_id, timeout_sec=wait_timeout)
-    else:
-        _watch_task(client, task_id, jsonl=args.jsonl, quiet=args.quiet, timeout_sec=wait_timeout)
-        result = client.request("GET", f"/api/tasks/{urllib.parse.quote(task_id)}")
+    try:
+        if args.no_stream:
+            result = _wait_task(client, task_id, timeout_sec=wait_timeout)
+        else:
+            _watch_task(client, task_id, jsonl=args.jsonl, quiet=args.quiet, timeout_sec=wait_timeout)
+            result = client.request("GET", f"/api/tasks/{urllib.parse.quote(task_id)}")
+    except CLIError as exc:
+        exc.task_id = task_id  # type: ignore[attr-defined]
+        raise
     result = _await_cost_finality(client, task_id, result)
     exit_code = 0 if _is_terminal_success(result) else 1
     if not args.jsonl:
@@ -1508,11 +1513,7 @@ def _await_cost_finality(
     # Wait ONLY when the result EXPLICITLY says cost is still partial. A record
     # without the checkpoint fields (older results, minimal test fixtures) has
     # nothing to wait for and reads immediately.
-    pending = (
-        result.get("cost_final") is False
-        or result.get("cost_with_children_partial") is True
-    )
-    if not pending:
+    if result.get("cost_final") is not False and result.get("cost_with_children_partial") is not True:
         return result
     deadline = time.time() + max(0.0, float(grace_sec))
     latest = result
@@ -1581,15 +1582,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         return int(command(args))
-    except PatchCLIError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    except TaskTimeoutCLIError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
     except CLIError as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 2
+        answer = getattr(exc, "payload", None) or {}  # a start the server could not confirm names its task
+        if left := getattr(exc, "task_id", "") or (answer.get("status") == "unconfirmed" and answer.get("task_id")):
+            print(f"The task may be running. Look before you send it again: ouroboros tasks show {left}", file=sys.stderr)
+        return 1 if isinstance(exc, (PatchCLIError, TaskTimeoutCLIError)) else 2
 
 
 if __name__ == "__main__":
