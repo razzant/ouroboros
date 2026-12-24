@@ -396,7 +396,7 @@ def _compose_subagent_text(
                 f"depth_remaining={depth_remaining} — levels of further sub-delegation still available to you."
             )
         budget_lines.append("; ".join(flags) + " — via schedule_subagent, within the configured caps." if flags
-                            else "You may not delegate further.")
+                            else "You may not delegate further via schedule_subagent.")
         if intent:
             budget_lines.append(f"Parent delegation intent: {intent}")
         parts.extend(budget_lines)
