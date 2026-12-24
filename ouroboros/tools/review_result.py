@@ -717,6 +717,11 @@ def _outcome_lines(ctx: Any, record: Dict[str, Any], fresh: Optional[set] = None
     from ouroboros.review_seat_outcome import uncounted_answers
 
     lines += [f"{row['said']}\n{row['words']}".rstrip() for row in uncounted_answers(ledger_root(ctx), record, fresh)]
+    from ouroboros.review_projection import read_by_light
+
+    if read := ", ".join(str(row.get("seat_id")) for row in record.get("rows") or () if isinstance(row, dict) and read_by_light(row)
+                         and row.get("status") != "parse_failure" and (fresh is None or str(row.get("seat_id") or "") in fresh)):
+        lines.append(f"Verdict read by the Light model from the reviewer's own story, not given in the asked form: {read}.")
     if offers := _result_with_stopped_offers(ctx, record, reused=True)["continuable_seats"]:
         lines.append("Stopped reviewers you may continue: review_change(review_reference="
                      + json.dumps({"record_id": record.get("record_id"), "task_id": record.get("task_id"), "surface": "result"})

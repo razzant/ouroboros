@@ -207,6 +207,9 @@ def render_skill_review_block(
     for actor in raw_actor_records:  # a seat's failed host preparation, by its bare code: beside its verdict, never one
         if said := service_gaps(service_gap_fact(actor).get("service_gap")):  # a saved odd value says nothing
             lines.append(f"Reviewer seat {actor.get('slot_id') or '?'}: {said[0]}")
+    if read := ", ".join(str(a.get("slot_id") or "?") for a in raw_actor_records if isinstance(a, dict) and a.get("read_by_light")
+                         and a.get("status") != "parse_failure"):
+        lines.append(f"Verdict read by the Light model from the reviewer's own story, not given in the asked form: {read}.")
     if error and not _field("pending"):
         lines.append(f"Error: {error}")
     lines.append("")

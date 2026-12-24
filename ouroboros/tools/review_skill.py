@@ -959,6 +959,7 @@ def legacy_actor_records(result: Dict[str, Any]) -> List[Dict[str, Any]]:
     from ouroboros.helper_receipt import service_gap_fact
     from ouroboros.review_execution_projection import ledger_seat_executions, ledger_seat_model
     from ouroboros.review_ledger import PART_SKILL
+    from ouroboros.review_projection import read_by_light
 
     out = []
     for row in result.get("rows") or []:
@@ -971,7 +972,7 @@ def legacy_actor_records(result: Dict[str, Any]) -> List[Dict[str, Any]]:
                     "operation_state": str(row.get("operation_state") or ""),
                     "late_result_pending": bool(row.get("late_result_pending")), "executions": ledger_seat_executions(row),
                     "cost_usd": row.get("usd"), "cost_kind": str(row.get("cost_kind") or "unknown"),
-                    **service_gap_fact(row)})
+                    **read_by_light(row), **service_gap_fact(row)})
     return out
 
 
