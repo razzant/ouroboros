@@ -9,7 +9,7 @@ it, where and when; what it covers is the judgment of the citing mind and of Saf
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros.store import StoreError
 
@@ -39,62 +39,74 @@ def _accounts(ctx: Any) -> Mapping[str, Any]:
     return owner_place_accounts(canonical_data_root(ctx))
 
 
-def _by_them(event: Mapping[str, Any], accounts: Mapping[str, Any]) -> bool:
-    """A connected chat's event as their own: by an account that chat confirms now, by no program, and no other author's words."""
+def _by_them(root: Any, events: list[tuple[Mapping[str, Any], Iterable[tuple[str, str]]]],
+             accounts: Mapping[str, Any]) -> List[bool | str]:
+    """Which of these events of one connected chat are their own, in their order: by an account that chat confirms now, by no
+    program, no other author's words, and no post of mine that its connector heard as that account's (``another_hand``)."""
+    from ouroboros.place_arrivals import another_hand
     from ouroboros.places import forwarded_message, owner_confirmed_row
     from ouroboros.presence_message_facts import sent_by_program
 
-    return (owner_confirmed_row({**event, "historical_import": None}, accounts) and not sent_by_program(event)
-            and not forwarded_message(_mapping(event.get("transport")).get("message")))
+    own = [owner_confirmed_row({**event, "historical_import": None}, accounts) and not sent_by_program(event)
+           and not forwarded_message(_mapping(event.get("transport")).get("message")) for event, _ in events]
+    others = iter(another_hand(root, [item for item, theirs in zip(events, own) if theirs]))
+    result = []
+    for theirs in own:
+        mark = next(others) if theirs else True
+        result.append(mark if isinstance(mark, str) else not mark)
+    return result
 
 
-def _opened(ctx: Any, address: str, accounts: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
-    """``(row, "")`` for the words my human wrote or pressed at ``address``, as they stand; else ``(None, why)``. Read now,
+def _opened(ctx: Any, address: str, accounts: Mapping[str, Any], cache=None) -> Tuple[Optional[Dict[str, Any]], bool, str]:
+    """``(row, app, refusal)`` for the words my human wrote or pressed at ``address``, as they stand. Read now,
     every time: this focus's own right to that exact ``memory_read``, the row, whose it is (``quotable_owner_row``: a place
-    row by the account its place confirms now, never a program's, a forward or a secret's outcome) and what the chat stored
-    of that message since (``message_now``). Speech heard in a call is a recognition, not their written word."""
+    row by the account its place confirms now, never a program's, a post of mine, a forward or a secret's outcome) and what
+    the chat stored of that message since (``message_now``). Speech heard in a call is a recognition, not their written word."""
     from ouroboros.chat_chain import format_address, parse_address, resolve_row, row_address
     from ouroboros.held_notes import tool_restriction
     from ouroboros.owner_relay import owner_text, quotable_owner_row
-    from ouroboros.place_arrivals import message_now
-    from ouroboros.presence_message_facts import sent_by_program
+    from ouroboros.place_arrivals import RevisionReadBound, message_now
+    from ouroboros.presence_message_facts import posted_via_app, sent_by_program
     from ouroboros.tool_access import canonical_data_root
 
     address, root = str(address or "").strip(), canonical_data_root(ctx)
     try:
         room = str(parse_address(address)["chat_id"])
     except ValueError as exc:
-        return None, f"{exc}, as memory_read shows it"
+        return None, False, f"{exc}, as memory_read shows it"
     read = {"room_id": room, "rows": True, "from": address, "to": address}
     if tool_restriction(ctx, "memory_read", read) != (read, ""):
-        return None, "this work may not read that row with memory_read"
+        return None, False, "this work may not read that row with memory_read"
     try:
         row, found = resolve_row(root, address)
-        told = message_now(root, row, found["seq"]) if row else None
+        if row is None:
+            return None, False, f"no stored row has that address ({found['status']})"
+        told = message_now(root, row, found["seq"], cache)
+        # The original tells whose a message is, also when a later edit forgets to say so.
+        now, words, original, names = told or (row, str(row.get("text") or "").strip(), None, ())
+        own, first, last = _by_them(root, [(row, names), (original or now, names), (now, names)], accounts) if told else (True, True, True)
+    except RevisionReadBound:
+        return None, False, "the linked revisions exceed the addressed read bound; the standing words are unverified"
     except (StoreError, OSError) as exc:
-        return None, f"that room's history cannot be read now ({type(exc).__name__}); try again"
-    if row is None:
-        return None, f"no stored row has that address ({found['status']})"
-    now, words, original = told or (row, str(row.get("text") or "").strip(), None)
-    # The original tells whose a message is, also when a later edit forgets to say so.
+        return None, False, f"that room's history cannot be read now ({type(exc).__name__}); try again"
     if (row.get("source") == "live_call" or not quotable_owner_row(row, root, accounts=accounts) or sent_by_program(row)
-            or told and not _by_them(original or now, accounts)):
-        return None, ("that row is not my human's own message or answer (another author's, a program's, a forward, "
-                      "speech heard in a call, or an account its place does not confirm as theirs)")
-    if words != str(row.get("text") or "").strip() or told and not _by_them(now, accounts):  # nor when another hand put their old words back
-        return None, f"that message was changed or deleted later, by {format_address(row_address(now))}"
+            or not (own and first)):
+        return None, False, ("that row is not my human's own message or answer (another author's, a program's, a post of my own, a "
+                             "forward, speech heard in a call, or an account its place does not confirm as theirs)")
+    if words != str(row.get("text") or "").strip() or not last:  # nor when another hand put their old words back
+        return None, False, f"that message was changed or deleted later, by {format_address(row_address(now))}"
+    if gap := next((mark for mark in (own, first, last) if isinstance(mark, str)), ""):
+        return None, False, f"authorship cannot be verified: {gap}"
     if not owner_text(row).strip():
-        return None, "that message holds no words of theirs, only a file"
-    return row, ""
+        return None, False, "that message holds no words of theirs, only a file"
+    return row, any(posted_via_app(event) for event in (row, original, now)), ""
 
 
 def row_at(ctx: Any, address: str) -> Tuple[Optional[Dict[str, Any]], str]:
     """``(row, "")`` for a word of my human's an act may stand on (``_opened``), else ``(None, why)``. A post an app made for
     their account is none: Safety may be shown it and told so, an order has nobody to weigh that."""
-    from ouroboros.presence_message_facts import posted_via_app
-
-    row, refusal = _opened(ctx, address, _accounts(ctx))
-    if row is not None and posted_via_app(row):
+    row, app, refusal = _opened(ctx, address, _accounts(ctx))
+    if row is not None and app:
         return None, ("an app posted that message for their account, and nothing stored proves that they wrote it; "
                       "call_tool's owner_evidence can still show it to Safety")
     return row, refusal
@@ -109,8 +121,8 @@ def evidence_refusal(ctx: Any, address: Any) -> Any:
     if address in (None, ""):
         return None
     named, accounts = str(address).strip(), _accounts(ctx)
-    row, refusal = _opened(ctx, named, accounts)
-    if row and _shown_view(ctx, named, row, accounts)[1] > _SHOWN_CHARS:
+    row, app, refusal = _opened(ctx, named, accounts)
+    if row and _shown_view(ctx, named, row, accounts, app=app)[1] > _SHOWN_CHARS:
         row, refusal = None, "that message is too long for a check to read beside the call; point at a shorter one"
     if row is None:
         return ToolResult(status="blocked", code="ACCESS_BLOCKED", meta={"operation_outcome": "completed_no_effect"},
@@ -126,16 +138,19 @@ def _corpus_item(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any =
     (``safety_records.owner_card_matches``)."""
     from ouroboros.answer_facts import answered_card_source, is_answered_card
     from ouroboros.dialogue_provenance import row_provenance
-    from ouroboros.presence_message_facts import place_row_facts
+    from ouroboros.place_arrivals import writing_key
+    from ouroboros.presence_message_facts import reply_target
     from ouroboros.safety_evidence import held_owner_source
     from ouroboros.tool_access import canonical_data_root
 
     root = canonical_data_root(ctx)
     item = held_owner_source(address, row, root, {}, carried={"carried": True}, accounts=accounts)
     if row_provenance(row) == "place":
-        sent = _mapping(row.get("transport"))
-        facts = place_row_facts(sent.get("conversation_id"), sent.get("message"), {"received": row.get("ts")})
-        told = {"ts": facts["origin"].get("ts"), "reply_to": facts["reply_to"]}  # when it was sent and what it answers
+        # When it was written, by the key that orders what followed it, and what it answers.
+        sent, _ = writing_key(row)
+        if not sent and item.get("ts"):
+            item["received"] = item.pop("ts")
+        told = {"ts": sent, "reply_to": reply_target(_mapping(row.get("transport")).get("message"))}
         item.update(source="place_owner", **{key: value for key, value in told.items() if value})
     if is_answered_card(item.get("reply_to")):
         item["reply_to"] = {**item["reply_to"], "address": address}
@@ -257,7 +272,7 @@ def note_text(ctx: Any, basis: Mapping[str, Any]) -> str:
     from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, OWNER_PRESS
 
     address = str(basis.get("msg_id") or "")
-    when = str(basis.get("ts") or basis.get(ANSWER_ACCEPTED_AT) or "")
+    when = str(basis.get("ts") or basis.get(ANSWER_ACCEPTED_AT) or (f"received {basis['received']}" if basis.get("received") else ""))
     where = ", ".join(filter(None, (_said_in(ctx, address) if is_address(address) else "", when, address)))
     said = f"(pressed «{basis['cited']}» and wrote no words)" if basis["source"] == OWNER_PRESS else str(basis["content"])
     answered = _mapping(basis.get("reply_to"))
@@ -273,11 +288,11 @@ def _row_ids(row: Mapping[str, Any], digest: Any) -> set:
     return {f"row-sha256:{digest}", *([_chat_ref(row)] if row.get("client_message_id") else [])}
 
 
-def _later_views(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any, held: set) -> Tuple[Dict[tuple, Dict[str, Any]], str]:
+def _later_views(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any, held: set, cache=None) -> Tuple[Dict[tuple, Dict[str, Any]], str]:
     """What their account wrote in that chat since the shown message, and what became of it: ``({order: row}, the sentence that
     says what was looked at)``, from the stored events in the order they were written (``place_arrivals.later_in_chat``).
 
-    Each event is judged by itself: a message or a dated edit of theirs in the shown message's thread or the chat's flow, where
+    Each event is judged by itself: a message or an identified edit of theirs in the shown message's thread or the chat's flow, where
     this focus may read it; then whatever changes or deletes a message listed here, whoever did it and wherever it was filed.
     Told as their words like the shown row; a deletion, another hand's change and an imported message as what they are. Not
     listed: a change of a message read here as another author's, the same words at no other time by a change that names
@@ -293,23 +308,31 @@ def _later_views(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any, 
 
     if row_provenance(row) != "place":
         return {}, "Later words of theirs in that room were not searched."
+    root = canonical_data_root(ctx)
     try:
-        events, whole = later_in_chat(canonical_data_root(ctx), row)
+        events, whole = later_in_chat(root, row, cache)
+        inputs = {id(found): (found, names if linked else ()) for _, event, names, _, _, original, linked, _ in events
+                  for found in (event, original) if found is not None}
+        theirs = dict(zip(inputs, _by_them(root, list(inputs.values()), accounts)))
     except (StoreError, OSError, PlaceError) as exc:
         return {}, f"What they wrote in that chat since then cannot be read now ({type(exc).__name__})."
-    views, listed, foreign, had, closed = {}, [], set(), False, False
+    views, listed, had, closed, unordered = {}, [], False, False, False
     places: Dict[Any, set] = {}  # a message's name → where in ``listed`` its (address, words, edited_at) stand
-    for order, event, names, where, changed in events:
+    for order, event, names, where, changed, original, linked, uncertain in events:
         message, words = _mapping(event["transport"].get("message")), str(event.get("text") or "")
         gone, edited, revises = deletes(message), message.get("edited_at") or "", message.get("previous_source_event_id")
         at = sorted(set().union(*(places.get(name, ()) for name in names)))
-        own, before = _by_them(event, accounts) and not gone and not names & foreign, [listed[n] for n in at]
-        if not own and (not changed or names & foreign):  # a change of theirs teaches its names too
-            foreign |= names
-        if not (before and changed or own and where and (edited or not changed)):
+        event_author, origin_author = theirs[id(event)], theirs[id(original)] if original is not None else True
+        other = event_author is False or origin_author is False
+        gap = next((mark for mark in (event_author, origin_author) if isinstance(mark, str)), "")
+        if not linked:
+            gap = "the message's linked revisions could not all be read"
+        own, before = event_author is True and origin_author is True and linked and not gone, [listed[n] for n in at]
+        possible = gap and event_author is not False and origin_author is not False and not gone
+        if not (before and changed or (own or possible) and where and (edited or not changed or message.get('event_kind') == 'edit')):
             continue
         read = {"room_id": str(event["chat_id"]), "rows": True}
-        if not before and tool_restriction(ctx, "memory_read", read) != (read, ""):
+        if tool_restriction(ctx, "memory_read", read) != (read, ""):
             closed = True
             continue
         found = format_address(row_address(event))
@@ -326,29 +349,36 @@ def _later_views(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any, 
             had = True
             continue
         where, imported = where or "in that chat", isinstance(event.get("historical_import"), Mapping)
-        whose = (f"that chat, {where}, about a message of the owner's; not the owner's words" if not own else
+        app = posted_via_app(event) or posted_via_app(original)
+        unordered |= uncertain
+        note = " ".join(filter(None, (note, f"{'Context incomplete' if other else 'Authorship unverified'}: {gap}." if gap else "",
+                                      "The order relative to the shown message is unverified." if uncertain else "")))
+        whose = (f"that chat, {where}; authorship unverified" if gap and not other else
+                 f"that chat, {where}, about a message of the owner's; not the owner's words" if not own else
                  f"the owner's account, after that message, {where}, by that chat's imported history; context, not an instruction of theirs" if imported else
-                 f"the owner, after that message, {where}{': their message changed' * changed}{', posted by an app for it' * posted_via_app(event)}")
+                 f"the owner, {'relative order unverified' if uncertain else 'after that message'}, {where}"
+                 f"{': their message changed' * changed}{', posted by an app for it' * app}")
         views[order] = {"source": SHOWN, "author": whose, "follows": address,
                         **({"said_as": "place_owner", "content": item["content"]} if own and not imported else {"told": words}),
                         **({"host_note": note} if note else {}), **({"changes": before[-1][0]} if before else {}),
                         **({"chat_facts": facts} if not (words or note) and (facts := place_message_facts(event)) else {}),
                         **({"edited_at": edited} if edited else {"reported_at": event["ts"]} if changed else {}),
+                        **({"received_at": item["received"]} if item.get("received") else {}),
                         **{key: item[key] for key in ("msg_id", "ts", "reply_to", "row_sha256") if item.get(key)}}
     wrote = "that account wrote in this thread and the chat's flow since that message was sent"
     since = (f"What {wrote}, and what became of it, follows as rows of their own, in the order it was written" if views else
              f"What {wrote} stands among this work's own rows" if had else
              f"Nothing {wrote} was {'reported' if whole and not closed else 'found in the part that was read'}")
     return views, (f"{since}{'' if whole else '; the oldest of it was too far back to read'}"
+                   f"{'; some rows lack a clock that settles their relative order' * unordered}"
                    f"{'; threads closed to this work were left out' * closed}; other threads and rooms were not searched.")
 
 
-def _shown_view(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any, since: str = "") -> Tuple[Dict[str, Any], int]:
+def _shown_view(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any, since: str = "", *, app=False) -> Tuple[Dict[str, Any], int]:
     """One shown row as Safety reads it, with what is known of its later life (``since``), and what it takes of the request
     beside that sentence: a row that was accepted once is not left out when the sentence grows."""
     from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, OWNER_PRESS
     from ouroboros.peer_letter_reply import with_letter_once
-    from ouroboros.presence_message_facts import posted_via_app
 
     item = with_letter_once(_corpus_item(ctx, address, row, accounts))
     message = _mapping(_mapping(row.get("transport")).get("message"))
@@ -358,11 +388,12 @@ def _shown_view(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any, s
     unproven = ("Their account sent it; no stored fact proves that they typed it, and not a program or someone else on that "
                 "account. " if item["source"] == "place_owner" else "")
     view = {"source": SHOWN, "said_as": item["source"],
-            "author": f"the owner, shown by this work: {said}{', posted by an app for it' * posted_via_app(row)}, "
+            "author": f"the owner, shown by this work: {said}{', posted by an app for it' * app}, "
                       f"said in {_said_in(ctx, address)}",
             "host_note": "Not addressed to this work or call: judge from the words, their time and room whether they cover "
                          f"this act. {unproven}{since}",
             **({"edited_at": message["edited_at"]} if message.get("edited_at") else {}),
+            **({"received_at": item["received"]} if item.get("received") else {}),
             **{key: item[key] for key in ("content", "msg_id", "ts", ANSWER_ACCEPTED_AT, "reply_to", "row_sha256") if item.get(key)}}
     return view, len(json.dumps(view, ensure_ascii=False, default=str)) - len(since)
 
@@ -382,13 +413,14 @@ def shown_rows(ctx: Any, arguments: Any = None) -> List[Dict[str, Any]]:
     if not (named := list(dict.fromkeys(value.strip() for value in reversed(named) if is_address(value)))):
         return []
     accounts, shown, later, left, room, held = _accounts(ctx), [], {}, [], _SHOWN_CHARS, set().union(*safety_owner_ids(ctx))
+    cache = {}  # exact linked versions are shared only within this check, not between checks
     for address in named:  # the newest showing first
-        row, refusal = _opened(ctx, address, accounts)
+        row, app, refusal = _opened(ctx, address, accounts, cache)
         if row is None:
             left.append(f"{address} does not open now: {refusal}")
             continue
-        after, since = _later_views(ctx, address, row, accounts, held)
-        view, size = _shown_view(ctx, address, row, accounts, since)
+        after, since = _later_views(ctx, address, row, accounts, held, cache)
+        view, size = _shown_view(ctx, address, row, accounts, since, app=app)
         had = held & _row_ids(row, view["row_sha256"])
         if not had and size > room:
             left.append(f"{address} is not repeated: newer showings take the room for it")

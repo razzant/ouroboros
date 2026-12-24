@@ -27,9 +27,9 @@ import {
     generatedPreviewCanReplace,
     parseAvailableSubagentsSetting,
     reviewerTickCaption,
-    toggleHtml,
     validateAvailableSubagentsSetting,
 } from '../modules/subagents_settings.js';
+import { toggleHtml } from '../modules/agents_list_view.js';
 import {
     lastReviewRunText, modelTariffText, reviewCostText, reviewMoneyLine, reviewTwinAllowed, rowIdentity, rowMeta, rowStatus, rowTaskRun, sessionRouteVerdict,
 } from '../modules/subagent_status_primitives.js';
