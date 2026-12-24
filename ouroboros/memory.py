@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
 from ouroboros.utils import (
-    append_jsonl, atomic_write_json, json_dumps_utf8, read_json_dict, read_text, short, utc_now_iso, write_text,
+    append_jsonl, atomic_write_json, json_dumps_utf8, one_line, read_json_dict, read_text, short, utc_now_iso, write_text,
 )
 from ouroboros.platform_layer import (
     file_lock_exclusive as _lock_ex,
@@ -954,8 +954,8 @@ class Memory:
         """The `## Recent progress/tools/events` sections of ONE task (razzant/ouroboros#131).
 
         Each is the task's own newest rows through the bounded reader
-        (progress 50 rendered; tools 20 selected, 10 rendered and 20 scanned for
-        review markers; events 200 counted by type), never a global tail
+        (progress 50 rendered; tools 20 selected, 10 rendered and what still binds
+        of the 10 before them; events 200 counted by type), never a global tail
         filtered afterwards. ``own_drive`` is a task's execution-drive Memory:
         its ``tools.jsonl``/``events.jsonl`` hold exactly that task's worker
         rows (the tools rows are mirrored to the canonical log; host-side event
@@ -989,12 +989,12 @@ class Memory:
     def _recent_sections(self) -> tuple:
         # (log, header, formatter, quota, note): the note names what the formatter really
         # does with more rows than it renders (progress renders its newest 50; tools renders
-        # 10 and scans 20 for review markers; events counts every row it is given).
+        # 10 and, of the 10 before them, what still binds; events counts every row it is given).
         return (
             ("progress.jsonl", "## Recent progress", lambda rows: self.summarize_progress(rows, limit=50), 50,
              lambda n: f"newest 50 rendered of {n} loaded" if n > 50 else ""),
             ("tools.jsonl", "## Recent tools", self.summarize_tools, 20,
-             lambda n: f"10 rendered, {min(n, 20)} scanned for review markers" if n > 10 else ""),
+             lambda n: f"10 rendered; of the {min(n, 20) - 10} before them only refusals by git or a review and commits kept with failed tests" if n > 10 else ""),
             ("events.jsonl", "## Recent events", self.summarize_events, 200, lambda n: ""),
         )
 
@@ -1026,14 +1026,16 @@ class Memory:
 
     def summarize_tools(self, entries: List[Dict[str, Any]]) -> str:
         """One line per LOGICAL call (#1316): a start with no later row is an
-        unknown outcome, a caller whose wait ended is not a failed handler."""
-        from ouroboros.tool_call_log import logical_calls
+        unknown outcome, a caller whose wait ended is not a failed handler. The newest
+        ten render; of the ten before them only what still binds: a refusal by git or a
+        review, with its words once, and a commit kept with failed tests. An outcome is what the
+        settlement recorded, never a word found in the result: a file that quotes a
+        refusal was read well."""
+        from ouroboros.tool_call_log import HANDLED_TOOL_REFUSALS, logical_calls
 
-        if not entries:
-            return ""
-        calls = logical_calls(entries)
-        lines = []
-        for call in calls[-10:]:
+        calls = logical_calls(entries)[-20:]
+        lines, said = [], set()
+        for index, call in enumerate(calls):
             e = call.get("settled") or call.get("wait_ended") or call.get("started") or {}
             tool = call.get("tool") or e.get("tool_name") or "?"
             args = call.get("args") if isinstance(call.get("args"), dict) else {}
@@ -1058,18 +1060,16 @@ class Memory:
                     status = "·"
             elif "result_preview" in settled:  # Only untyped legacy settlements infer from text.
                 status = "·" if str(settled["result_preview"]).lstrip().startswith("⚠️") else "✓"
+            held = e.get("status") in HANDLED_TOOL_REFUSALS
+            if (e.get("tool_result_meta") or {}).get("post_commit_tests") == "failed":
+                note = " (commit kept, its tests failed)"
+            elif index < len(calls) - 10 and not held:
+                continue
+            words = short(one_line(e.get("result_preview")), 300) if held else ""
+            if words and words not in said:
+                said.add(words)
+                note = f": {words}"
             lines.append(f"{status} {tool} {hint_str}".strip() + note)
-
-        _REVIEW_MARKERS = ("REVIEW_BLOCKED", "TESTS_FAILED", "REVIEW_MAX_ITERATIONS", "COMMIT_BLOCKED")
-        seen_failures: set = set()
-        for e in [call["settled"] for call in calls[-20:] if call.get("settled")]:
-            result = str(e.get("result_preview", ""))
-            if any(marker in result for marker in _REVIEW_MARKERS):
-                sig = (e.get("tool", ""), result[:80])
-                if sig not in seen_failures:
-                    seen_failures.add(sig)
-                    lines.append(f"  ⚠ REVIEW_FAIL {e.get('tool', '?')}: {short(result, 300)}")
-
         return "\n".join(lines)
 
     def summarize_events(self, entries: List[Dict[str, Any]]) -> str:

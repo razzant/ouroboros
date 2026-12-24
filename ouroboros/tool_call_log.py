@@ -50,7 +50,8 @@ CALL_WAIT_ENDED = "tool_call_timeout"
 # a control that ended the call (Pause, Cancel, a deadline, the spend rail), named in the row's ``control_reason``.
 HOST_SETTLED_STATUSES = frozenset({"host_error", HOST_INTERRUPTED})
 TOOL_NOT_STARTED = "not_started"  # a member its cut batch never reached: no attempt, so only its answer
-_HANDLED_TOOL_REFUSALS = frozenset({"git_error", "review_blocked"})
+# A tool that ran and refused by its own rule (a held commit, a held review): no error, its words are the answer.
+HANDLED_TOOL_REFUSALS = frozenset({"git_error", "review_blocked"})
 # Words the interruption types also carry when the host itself failed and no control of the work ended the call: an
 # authority the send needs could not be read (the owner-Pause fence, the model-sleep authority, the launch lock). The
 # loop parks such work on its technical rail (``loop_round_limits._handle_model_wait_control``), and
@@ -406,7 +407,7 @@ def _settled_evidence(row: Dict[str, Any], started: Dict[str, Any]) -> Dict[str,
     status = row.get("status")
     held = status in SAFETY_HELD_STATUSES or is_plain_step_refusal(row)
     failed = bool(row.get("is_error")) or status == "host_error"
-    if not held and status != HOST_INTERRUPTED and not failed and status not in _HANDLED_TOOL_REFUSALS:
+    if not held and status != HOST_INTERRUPTED and not failed and status not in HANDLED_TOOL_REFUSALS:
         return {"status": "ok", **_check_verdict(row)}
     counted = "held" if held else status if status == HOST_INTERRUPTED or not failed else "error"
     if refusal := _refusal_evidence(row):
