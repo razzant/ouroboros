@@ -273,7 +273,7 @@ def test_worker_crash_goes_through_the_shared_appender_and_the_log(tmp_path, cap
     except ConnectionError as exc:
         worker_process._log_worker_crash(3, tmp_path, "make_agent", exc, traceback.format_exc())
     said = (tmp_path / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()[-1]
-    assert key not in said and said.count("401 with") == 2, "the row keeps the reason, not the key"
+    assert key not in said and said.count("401 with ***REDACTED***") == 2, "the row keeps the reason, not the key"
     record = next(r for r in caplog.records if r.name == "supervisor.worker_process")
     assert record.exc_info[0] is RuntimeError
 
