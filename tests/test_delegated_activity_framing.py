@@ -99,7 +99,7 @@ def test_a_served_line_keeps_its_separators_in_every_line_ending_and_chunking():
     assert [event.data for event in first.events] == [_line(e, escaped=e["seq"] == 5) for e in events], \
         "each served line is kept verbatim, literal and escaped separators alike"
     assert [event.value for event in first.events] == events
-    assert (first.through_seq, first.ended, first.stop) == (5, True, "end"), \
+    assert (first.through_seq, first.ended) == (5, True), \
         "only the real end frame ends the read; the forged one is text"
     for key, read in reads.items():
         assert asdict(read) == asdict(first), f"line ending and chunk boundaries change nothing: {key}"
@@ -175,13 +175,13 @@ def test_at_eof_only_a_frame_closed_by_its_blank_line_counts(text, size, tail, c
     body = _wire([first], end=False) + f"id: 2\nevent: harness.event\ndata: {_line(last)}" + tail
     read = _read(body, size=size)
     assert [event.value for event in read.events] == ([first, last] if closed else [first])
-    assert (read.through_seq, read.ended, read.stop) == (2 if closed else 1, False, "broken")
+    assert (read.through_seq, read.ended) == (2 if closed else 1, False)
 
 
 def test_the_byte_bound_keeps_only_whole_frames_of_separated_text():
     events = [_harness(seq, "message", text="x\u2028" * 200) for seq in range(1, 9)]
     read = _read(_wire(events), size=64, max_bytes=1500)
-    assert read.stop == "bytes" and len(read.events) == 2, "the bound counts bytes, three to such a separator"
+    assert not read.ended and len(read.events) == 2, "the bound counts bytes, three to such a separator"
     assert read.through_seq == read.events[-1].seq and [e.value for e in read.events] == events[:len(read.events)]
 
 
@@ -190,7 +190,7 @@ def test_a_stream_that_breaks_mid_frame_keeps_the_whole_frames_it_read(failure):
     first, cut = _harness(1, "message", text=_forged("\u0085")), _harness(2, "message", text=_forged("\u2028"))
     stream = _Chunks(_wire([first], end=False) + f"id: 2\nevent: harness.event\ndata: {_line(cut)[:40]}", 5, failure)
     read = read_journal(_served(stream))
-    assert [event.value for event in read.events] == [first] and (read.through_seq, read.stop) == (1, "broken")
+    assert [event.value for event in read.events] == [first] and (read.through_seq, read.ended) == (1, False)
     assert stream.closed
 
 

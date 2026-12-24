@@ -249,12 +249,12 @@ def test_reader_resumes_exactly_and_ends_with_the_stream(tmp_path):
     gateway = _gateway(daemon)
     daemon.revealed = 1
     read = read_journal(gateway)
-    assert [e.seq for e in read.events] == [1, 2, 3] and (read.stop, read.ended, read.through_seq) == ("broken", False, 3), \
+    assert [e.seq for e in read.events] == [1, 2, 3] and (read.ended, read.through_seq) == (False, 3), \
         "a stream that closed without the journal's end is a break"
     del read.events[:2]  # what its reader took away meanwhile
     daemon.revealed = 2
     assert receive_run_events(gateway, "run-1", read) is read
-    assert [e.seq for e in read.events] == [3, 4, 5] and read.ended and read.stop == "end"
+    assert [e.seq for e in read.events] == [3, 4, 5] and read.ended
     assert [row[2] for row in daemon.requests if row[1].endswith("/events")] == ["0", "3"]
     assert json.loads(read.events[1].data)["seq"] == 4, "the served redacted line is kept verbatim"
 
@@ -266,7 +266,7 @@ def test_reader_counts_only_whole_frames_under_a_byte_bound_and_refuses_typed(tm
     gateway = _gateway(daemon)
     daemon.revealed = 1
     bounded = read_journal(gateway, max_bytes=2 * size)
-    assert bounded.stop == "bytes" and len(bounded.events) == 3
+    assert not bounded.ended and len(bounded.events) == 3
     assert bounded.through_seq == bounded.events[-1].seq, "the cursor names the last whole event read"
     assert [e.seq for e in read_journal(gateway, after=3, max_bytes=1).events] == [4], \
         "an event larger than the bound still passes, or the cursor would stand before it for ever"
@@ -294,35 +294,35 @@ def test_no_silence_ends_an_open_stream_and_a_cut_from_another_thread_ends_it_at
             while not read.events and time.monotonic() < deadline:
                 time.sleep(0.01)
             assert bounds == [{"connect": 5.0, "read": None, "write": None, "pool": None}]
-            assert receiver.is_alive() and read.stop == ""
+            assert receiver.is_alive()
             cut_run_events(opened[0])
             receiver.join(timeout=5)
-            assert not receiver.is_alive() and (read.stop, read.ended, read.through_seq) == ("broken", False, 1)
+            assert not receiver.is_alive() and (read.ended, read.through_seq) == (False, 1)
             cut_run_events(opened[0])  # already over: nothing to say
         finally:
             engine.silent.set()
 
 
-@pytest.mark.parametrize(("tail", "stop", "problem"), [
-    (_refusal("run_expired_by_retention", False), "error",
+@pytest.mark.parametrize(("tail", "ended", "problem"), [
+    (_refusal("run_expired_by_retention", False), False,
      {"code": "run_expired_by_retention", "retryable": False, "required_actions": []}),
-    (_refusal("bulk_executor_failed", True), "error",
+    (_refusal("bulk_executor_failed", True), False,
      {"code": "bulk_executor_failed", "retryable": True, "required_actions": ["reconnect"]}),
-    ("event: error\ndata: worker gone\n\n", "error", {"code": "unknown", "retryable": True, "required_actions": []}),
-    ('id: 9\nevent: error\ndata: {"retryable": false}\n\n', "error",
+    ("event: error\ndata: worker gone\n\n", False, {"code": "unknown", "retryable": True, "required_actions": []}),
+    ('id: 9\nevent: error\ndata: {"retryable": false}\n\n', False,
      {"code": "unknown", "retryable": False, "required_actions": []}),
-    ("event: end\ndata: {}\n\n", "end", None),
-    ("", "broken", None),
-    (_refusal("store_" + "x" * 120, True), "error",
+    ("event: end\ndata: {}\n\n", True, None),
+    ("", False, None),
+    (_refusal("store_" + "x" * 120, True), False,
      {"code": "store_" + "x" * 120, "retryable": True, "required_actions": ["reconnect"]}),
 ], ids=["retention-for-good", "worker-reconnect", "unreadable-is-retryable", "numbered-is-no-event", "end", "eof",
         "long-code-kept-whole"])
-def test_the_engines_refusal_ends_the_read_typed_after_every_whole_frame(tail, stop, problem):
+def test_the_engines_refusal_ends_the_read_typed_after_every_whole_frame(tail, ended, problem):
     engine = LoopbackEngine([_harness(1, "message", text="one"), _harness(2, "message", text="two")], tail=tail)
     with engine.serving() as gateway:
         read = read_journal(gateway)
     assert [e.seq for e in read.events] == [1, 2] and read.through_seq == 2, "the frames before it stand, the cursor too"
-    assert (read.stop, read.ended, read.problem) == (stop, stop == "end", problem)
+    assert (read.ended, read.problem) == (ended, problem)
 
 
 def test_route_presence_comes_from_the_engine_catalog_once_per_engine_identity():

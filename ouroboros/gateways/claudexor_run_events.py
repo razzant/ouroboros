@@ -40,8 +40,8 @@ from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.gateways.claudexor_metadata import routes_listed
 
 RUN_EVENTS_OPERATION = ("GET", "/v2/runs/:id/events")
-# What one opening may bring into memory. It stops at the whole frame that reaches this and says
-# so; once its events are handed over the next opening resumes from that cursor.
+# What one opening may bring into memory. It stops at the whole frame that reaches this; once its
+# events are handed over the next opening resumes from that cursor.
 MAX_READ_BYTES = 8 * 1024 * 1024
 # The catalog per exact engine identity (version, build sha): a route cannot appear or vanish
 # without the engine changing, so one catalog read per identity per process, shared by every
@@ -63,12 +63,11 @@ class RunEvent:
 @dataclass
 class RunEventsRead:
     """What a stream brought and its reader has not taken away yet. ``through_seq`` is the last
-    WHOLE event read; ``problem`` is the engine's refusal that ended it (``stop == "error"``)."""
+    WHOLE event read; ``ended`` is the journal's own end, ``problem`` the engine's refusal."""
 
     events: List[RunEvent] = field(default_factory=list)
     through_seq: int = 0
     ended: bool = False
-    stop: str = ""  # end | error | bytes | broken; "" while the stream is open
     problem: Optional[Dict[str, Any]] = None  # {"code", "retryable", "required_actions"}
 
 
@@ -149,14 +148,14 @@ def _refusal(response: Any) -> ClaudexorUnavailable:
 def receive_run_events(gateway: Any, run_id: str, read: RunEventsRead, *,
                        opened: Callable[[Any], None] = lambda _response: None,
                        max_bytes: int = MAX_READ_BYTES) -> RunEventsRead:
-    """Append the run's journal after ``read.through_seq`` to ``read``, event by event, until the stream stops
-    (``read.stop``). ``opened`` gets the open response, for ``cut_run_events`` from another thread.
+    """Append the run's journal after ``read.through_seq`` to ``read``, event by event, until the stream stops.
+    ``opened`` gets the open response, for ``cut_run_events`` from another thread.
 
     A refusal or a transport failure before the stream opened raises the gateway's typed
     ``ClaudexorUnavailable``. An open stream that breaks, or closes without the journal's end, is no failure:
     what was read stands, and the engine's refusal inside the stream is ``read.problem``, never raised.
     """
-    read.stop, read.problem, is_open, received = "", None, False, 0
+    read.problem, is_open, received = None, False, 0
     try:
         with gateway.open_run_events(run_id, read.through_seq) as response:
             if response.status_code >= 400:
@@ -172,18 +171,14 @@ def receive_run_events(gateway: Any, run_id: str, read: RunEventsRead, *,
                         value = value[1:] if value.startswith(" ") else value
                         frame[name] = frame[name] + "\n" + value if name == "data" and name in frame else value
                 elif frame:
-                    if _dispatch(frame, read):
-                        return read
+                    if _dispatch(frame, read) or received > max_bytes:  # only whole: one above the bound still passes
+                        break
                     frame = {}
-                    if received > max_bytes:  # after a whole frame only: one larger than the bound still passes
-                        read.stop = "bytes"
-                        return read
     except httpx.HTTPError as exc:
         if not is_open:
             raise ClaudexorUnavailable(
                 "daemon_unreachable", f"Claudexor run event stream unreachable: {type(exc).__name__}: {exc}",
             ) from exc
-    read.stop = "broken"
     return read
 
 
@@ -242,10 +237,10 @@ def _problem(data: str) -> Dict[str, Any]:
 def _dispatch(frame: Dict[str, str], result: RunEventsRead) -> bool:
     """Take one whole SSE frame; answer whether it ended the stream."""
     if frame.get("event") == "end":
-        result.stop, result.ended = "end", True
+        result.ended = True
         return True
     if frame.get("event") == "error":  # with or without an ``id``: never a journal event, never a cursor
-        result.problem, result.stop = _problem(frame.get("data", "")), "error"
+        result.problem = _problem(frame.get("data", ""))
         return True
     raw_id = frame.get("id", "")
     if not raw_id.isdigit() or "data" not in frame:

@@ -13,7 +13,6 @@ import queue
 import threading
 import time
 
-import httpx
 import pytest
 
 from ouroboros import delegate_activity, delegate_feed
@@ -41,11 +40,11 @@ def _frames(events, *, end=False):
 
 class _Stream:
     """One open journal stream: what it opened with, then what the run says, until the journal or the engine ends it
-    (``None``) or the body shuts its socket down. A reader that set itself a bound (``bound``) meets it in silence."""
+    (``None``) or the body shuts its socket down."""
     status_code = 200
 
-    def __init__(self, journal, run_id, text, bound):
-        self.journal, self.run_id, self.bound, self.wire = journal, run_id, bound, queue.SimpleQueue()
+    def __init__(self, journal, run_id, text):
+        self.journal, self.run_id, self.wire = journal, run_id, queue.SimpleQueue()
         self.extensions = {"network_stream": self}
         self.said = self.asked = 0
         self.say(text)
@@ -67,10 +66,7 @@ class _Stream:
         try:
             while True:
                 self.asked += 1  # whoever asks for more has taken in what came before
-                try:
-                    text = self.wire.get(timeout=self.bound or 30)
-                except queue.Empty:
-                    raise httpx.ReadTimeout("silence") from None
+                text = self.wire.get(timeout=30)
                 if text is None:
                     return
                 yield text
@@ -89,11 +85,11 @@ class Journal:
         self.headers.set()
 
     @contextlib.contextmanager
-    def open(self, run_id, after_seq, bound=None):
+    def open(self, run_id, after_seq):
         with self.lock:
             self.opens.append((run_id, after_seq))
             batches = self.batches.get(run_id) or []
-            stream = self.streams[run_id] = _Stream(self, run_id, batches.pop(0) if batches else "", bound)
+            stream = self.streams[run_id] = _Stream(self, run_id, batches.pop(0) if batches else "")
         assert self.headers.wait(30)
         yield stream
 
@@ -149,7 +145,7 @@ def _engine(journal=None, *, details=None, routes=(WAIT_MANY, EVENTS), attention
         def close(self):
             pass
     if journal is not None:
-        Engine.open_run_events = lambda self, *call: journal.open(*call)
+        Engine.open_run_events = lambda self, run_id, after_seq: journal.open(run_id, after_seq)
     if WAIT_MANY not in routes:
         del Engine.wait_run_attention
     return Engine
@@ -428,8 +424,7 @@ def test_a_stream_that_breaks_without_an_end_is_opened_again_after_the_last_seq_
         _open(runtime, tick, journal)
         assert journal.taken("run-s")
         journal.drop("run-s")
-        assert _until(lambda: journal.open_now == 0)
-        time.sleep(0.1)  # its receiver returns
+        assert _until(lambda: runtime.feed.tails["run-s"].closed)
         for _ in range(4 if unshown else 0):
             _beat(runtime, tick)
         if unshown:
@@ -630,8 +625,7 @@ def test_a_refused_journal_shows_what_it_served_and_a_refusal_for_good_is_not_re
     with _body(world, factory) as (runtime, tick):
         _knows_the_journal(runtime, factory)
         _open(runtime, tick, journal)
-        assert _until(lambda: journal.open_now == 0)
-        time.sleep(0.1)  # its receiver returns
+        assert _until(lambda: runtime.feed.tails["run-s"].closed)
         for _ in range(3):
             _beat(runtime, tick)
         if retryable:
