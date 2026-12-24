@@ -1170,7 +1170,8 @@ def test_context_carriage_does_not_void_the_restored_completion_selection(tmp_pa
         teller_task_id="fixture-parent", quotes=[owner_relay.owner_quote(tmp_path, row, address=address)],
         canonical_root=tmp_path, host_carried={"went_to": "", "handled_by_source_room": True})[1]
     controls = drain_before_completion(registry, SimpleNamespace(messages=messages, incoming_messages=incoming,
-        drive_root=tmp_path, task_id=ident, event_queue=None, owner_msg_seen=set(), llm_trace=trace), pending_candidate=False)
+        drive_root=tmp_path, status_drive_root=tmp_path, task_id=ident, root_task_id=ident, event_queue=None,
+        owner_msg_seen=set(), llm_trace=trace), pending_candidate=False)
     assert ctx._completion_selected is staged and not controls.get("owner_carried_addressed")
     assert ctx._delivery_candidate.full_text == "The chart is ready." and ctx._completion_request is None
     frame = "\n".join(str(item.get("content") or "") for item in messages)

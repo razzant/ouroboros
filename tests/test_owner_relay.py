@@ -1182,7 +1182,7 @@ def test_round_top_mail_holds_a_ready_selection_only_for_what_it_showed(tmp_path
     assert getattr(live, "_completion_selected", None) is None and getattr(live, "_completion_request", None) is None
     words = "owner_carried" in expect
     assert held == [expect] and armed == ["owner_revision_required" if words else "awaiting_control"]
-    assert limit.messages[-1]["content"].startswith("[SYSTEM NOTICE] Completion held: " + (
+    assert limit.messages[-1]["content"].startswith("[SYSTEM NOTICE] Completion held, nothing was sent: " + (
         "new words for this work arrived" if words else "context arrived"))
 
 
