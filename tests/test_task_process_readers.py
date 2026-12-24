@@ -174,7 +174,8 @@ def test_an_old_group_leader_does_not_add_a_storage_hold(tmp_path, monkeypatch, 
     monkeypatch.setattr(process_census, "read_identities", lambda pids: {PID: process_census._Identity("alive")})
     monkeypatch.setattr(pc, "pid_is_zombie", lambda pid: False)
     monkeypatch.setattr(pc, "process_command", lambda pid: "after-exec")
-    monkeypatch.setattr(pc, "process_start_time", lambda pid: "Sun Dec 31 16:00:00 2023")
+    for name in ("process_start_time", "process_start_time_legacy", "process_start_date"):
+        monkeypatch.setattr(pc, name, lambda pid: "Sun Dec 31 16:00:00 2023")
     assert lc.retained_processes(tmp_path, lc.read_custody(tmp_path), matches=lambda *_: True) == []
     assert _selected(tmp_path) == ["unknown"]
 

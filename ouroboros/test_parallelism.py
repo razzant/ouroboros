@@ -282,17 +282,19 @@ def _until_not_critical(stop: Optional[Callable[[], Optional[bool]]] = None) -> 
 def _read_lease(path: Path) -> Optional[dict]:
     try:
         row = json.loads(path.read_text(encoding="utf-8"))
-        return {"pid": int(row["pid"]), "birth": str(row["birth"]), "workers": max(0, int(row["workers"])),
+        return {"pid": int(row["pid"]), "birth": str(row.get("kernel_birth") or row["birth"]), "workers": max(0, int(row["workers"])),
                 "command": str(row.get("command", ""))}
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
 def _lease_live(row: dict) -> bool:
-    """The row's pid is alive and is the process that wrote it, by its measured birth."""
+    """The row's pid is alive and no other process: a birth that cannot be compared (an older checkout wrote ``ps``'s
+    date) keeps the lease, so its run's workers stay counted."""
     from ouroboros import platform_layer as pl
+    from ouroboros.process_identity import different_birth
 
-    return pl.pid_is_alive(row["pid"]) and pl.process_start_time(row["pid"]) == row["birth"]
+    return pl.pid_is_alive(row["pid"]) and not different_birth(pl.process_start_time(row["pid"]), row["birth"])
 
 
 class SlotLease:
@@ -332,7 +334,9 @@ class SlotLease:
         from ouroboros import platform_layer as pl
 
         path = directory / f"{os.getpid()}.json"
-        row = {"pid": os.getpid(), "birth": pl.process_start_time(os.getpid()), "workers": self.workers,
+        birth = pl.process_start_time(os.getpid())  # ``birth`` is what an older checkout sharing this folder compares
+        row = {"pid": os.getpid(), "birth": pl.process_start_time_legacy(os.getpid()) if pl.IS_MACOS else birth,
+               "kernel_birth": birth, "workers": self.workers,
                "command": self.command}
         try:
             for stale in directory.glob("*.json"):

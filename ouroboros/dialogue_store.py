@@ -1178,13 +1178,13 @@ def _bound(before: Optional[int]) -> int:
 def probe_rows(root: Any, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int] = None,
                lower: int = 0, limit: int = 200, newest_first: bool = True,
                max_bytes: int | ReadBudget | None = None, existing_only: bool = False,
-               seqs: Iterable[int] = (), kind: Optional[str] = None) -> List[Row]:
-    """Rows in ``[lower, before)`` matching a key or exact coordinate; ``kind`` filters before ``limit``.
+               seqs: Iterable[int] = (), kind: Optional[str] = None, direction: Optional[str] = None) -> List[Row]:
+    """Rows in ``[lower, before)`` matching a key or exact coordinate; ``kind`` and ``direction`` filter before ``limit``.
     ``("chat_id", None)`` probes NULL chats; ``existing_only`` requires an on-disk store. Decoding follows release.
     ``ReadBudget`` charges snapshot bodies, an integer bounds allocated spans; both include the crossing row."""
     with transaction(root, write=False, existing_only=existing_only) as conn:
         probed = _probe(conn, stream, keys, before=before, lower=lower, limit=limit, newest_first=newest_first,
-                        max_bytes=max_bytes, seqs=seqs, kind=kind)
+                        max_bytes=max_bytes, seqs=seqs, kind=kind, direction=direction)
     return _probed(*probed)
 
 
@@ -1206,11 +1206,11 @@ def _probed(chosen: List[int], pages: List[bytes]) -> List[Row]:
 
 def _probe(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int],
            lower: int, limit: int, newest_first: bool, max_bytes: int | ReadBudget | None = None,
-           seqs: Iterable[int] = (), kind: Optional[str] = None) -> Tuple[List[int], List[bytes]]:
+           seqs: Iterable[int] = (), kind: Optional[str] = None, direction: Optional[str] = None) -> Tuple[List[int], List[bytes]]:
     """Capture the winners, decoded after release. One indexed statement per column binds its keys as one JSON list.
     The union's first ``limit`` need only each arm's first ``limit``; adding keys does not enlarge an arm's return."""
     found = _probe_seqs(conn, stream, keys, before=before, lower=lower, limit=limit, newest_first=newest_first,
-                        seqs=seqs, kind=kind)
+                        seqs=seqs, kind=kind, direction=direction)
     chosen = heapq.nlargest(limit, found) if newest_first else heapq.nsmallest(limit, found)
     if isinstance(max_bytes, ReadBudget):
         chosen = max_bytes.take(conn, stream, chosen)
@@ -1222,8 +1222,8 @@ def _probe(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]
 
 
 def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int],
-                lower: int = 0, limit: Optional[int] = None, newest_first: bool = False,
-                only: Optional[Iterable[int]] = None, seqs: Iterable[int] = (), kind: Optional[str] = None) -> set:
+                lower: int = 0, limit: Optional[int] = None, newest_first: bool = False, only: Optional[Iterable[int]] = None,
+                seqs: Iterable[int] = (), kind: Optional[str] = None, direction: Optional[str] = None) -> set:
     """Indexed candidate coordinates, batched per column, optionally within ``only`` (a page of another index). No limit
     means the complete candidate union (message dating orders it by event time); else at most ``limit`` per column."""
     values: Dict[str, list] = {}
@@ -1234,9 +1234,8 @@ def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str,
             values.setdefault(column, []).append(value)
     found = set()
     tail, bounds = " AND seq<? AND seq>=?", (_bound(before), lower)
-    if kind is not None:
-        tail += " AND kind=?"
-        bounds += (kind,)
+    exact = {column: value for column, value in (("kind", kind), ("direction", direction)) if value is not None}
+    tail, bounds = tail + "".join(f" AND {column}=?" for column in exact), (*bounds, *exact.values())
     if only is not None:
         tail += " AND seq IN (SELECT value FROM json_each(?))"
         bounds += (json.dumps(list(only)),)
@@ -1253,7 +1252,7 @@ def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str,
     for column, listed in values.items():
         if column == "appearance":  # one seek per key of the derived index; absent before its first row
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_appearances'").fetchone():
-                source = "room_appearances" + (" JOIN dialogue USING (stream, seq)" if kind is not None else "")
+                source = "room_appearances" + (" JOIN dialogue USING (stream, seq)" if exact else "")
                 take(f"SELECT DISTINCT seq FROM {source} WHERE stream=? AND key IN (SELECT value FROM json_each(?))",
                      json.dumps(listed))
             continue

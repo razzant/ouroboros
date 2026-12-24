@@ -72,6 +72,12 @@ def row_range(first, last):
     return first if first == last else f"{first} → {last}"
 
 
+def told_by_count(room, gone):
+    """The words a Project's root lists though they left the open conversation, where a level shows them by count
+    (``memory_forms.last_forms``): not those that govern this work, nor a gap's line."""
+    return [row for row in room.get("project_words") or () if row.get("address") and not row.get("immune")] if "told" in gone.get("F7", ()) else []
+
+
 def row_reader(room_id=None):
     """How a row address reads: in the room that shows it, the projection its membership gives (one room's line
     names it; a place conversation's several rooms are the chats in their addresses), which is not always the
