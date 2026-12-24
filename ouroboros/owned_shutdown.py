@@ -650,8 +650,8 @@ def _stop_executor_record(root: Any, entry: Dict[str, Any], deadline: float, ret
 def _stop_ledgered(root: Any, entry: Dict[str, Any], deadline: float, retained: set,
                    shared: Optional[Dict[str, Any]] = None) -> bool:
     from ouroboros.process_custody import (
-        _fingerprint_matches, _owned_service_row, _service_group_survives_leader, launch_pass_outcome,
-        measured_identity_mismatch, record_not_ours, signal_recorded,
+        _owned_service_row, launch_pass_outcome, measured_identity_mismatch, record_not_ours, recorded_alive,
+        signal_recorded,
     )
 
     row = entry.get("ledger_entry") if isinstance(entry.get("ledger_entry"), dict) else {}
@@ -660,13 +660,9 @@ def _stop_ledgered(root: Any, entry: Dict[str, Any], deadline: float, retained: 
     def forget() -> bool:  # rows of one shared pass finish together: their turns at the lock share its deadline
         return _forget(root, {entry["record_id"]: [row, *reconciled]}, timeout_sec=max(2.0, deadline - time.monotonic()))
 
-    def alive() -> bool:
-        return _fingerprint_matches(row) or _service_group_survives_leader(row)
-
     def retire_mismatch() -> Optional[bool]:
         evidence = measured_identity_mismatch(row)
-        # A reused non-leader PID does not refute surviving group members.
-        if not evidence or _service_group_survives_leader(row):
+        if not evidence:
             return None
         if not record_not_ours(root, {**row, "record_id": entry["record_id"]}, evidence,
                                lock_timeout_sec=max(0.0, min(2.0, deadline - time.monotonic()))):
@@ -684,12 +680,12 @@ def _stop_ledgered(root: Any, entry: Dict[str, Any], deadline: float, retained: 
         if not outcome or not outcome["exit_confirmed"]:
             return False  # alive, unverified or unfinished: stays recorded for the next start
         reconciled.append({key: value for key, value in (outcome.get("row") or {}).items() if key != "ts"})
-    elif alive():
+    elif recorded_alive(row):
         # Liveness keeps what cannot be told; a signal needs proof (``signal_recorded``). Installation
         # daemon subtrees are spared, as by the reaper.
         if not signal_recorded(row, retained):
             return False
-        while alive():
+        while recorded_alive(row):
             if time.monotonic() >= deadline:
                 return False
             time.sleep(_POLL_SEC)

@@ -418,10 +418,11 @@ def _in_terminal(name, argv, **kwargs):
 
 @_posix
 def test_a_living_process_stays_the_recorded_one_from_every_language_and_zone(subtests):
-    """A row of this release proves its process whoever asks. A row the release before it made, by its own code, holds
-    only ``ps``'s date: read in the language and zone it was written in, or written in the plain one, it still proves
-    the process; from anywhere else it is "cannot tell", so the process stays spared, its row stays, and nothing may
-    signal it. It never turns into "not ours", which would strike the live engine off and leave its runs unprotected."""
+    """A row of this release proves its process whoever asks. A row the release before it made on a Mac, by its own code,
+    holds only ``ps``'s date: read in the language and zone it was written in, or written in the plain one, it still
+    proves the process; from anywhere else it is "cannot tell", so the process stays spared, its row stays, and nothing
+    may signal it. It never turns into "not ours", which would strike the live engine off and leave its runs
+    unprotected. A new row keeps that very date for a rollback, whatever language and zone wrote it."""
     child = _spawn(["/bin/sleep", "900"], start_new_session=True)
     judge = ("import json, sys; from ouroboros import process_custody as pc; rows = json.load(sys.stdin); "
              "print(json.dumps({k: [pc._fingerprint_matches(r), pc._fingerprint_matches(r, require_measured=True), "
@@ -433,16 +434,16 @@ def test_a_living_process_stays_the_recorded_one_from_every_language_and_zone(su
             rows[f"new/{writer}"] = _in_terminal(writer, ["-c", (
                 "import json, sys; from ouroboros.process_custody import process_fingerprint; "
                 "print(json.dumps(process_fingerprint(int(sys.argv[1]))))"), str(child.pid)])
+            assert rows[f"new/{writer}"]["start_time"] == rows[f"old/{writer}"]["start_time"]
         sent = json.dumps({key: {"pid": child.pid, "fingerprint": row} for key, row in rows.items()})
         plain = rows["old/dock"]["start_time"]
         for reader in _TERMINALS:
             own_date = rows[f"old/{reader}"]["start_time"]
             for key, (spared, proven, struck_off) in _in_terminal(reader, ["-c", judge], input=sent).items():
                 with subtests.test(row=key, read_in=reader):
-                    release, writer = key.split("/")
-                    date = rows[f"old/{writer}"]["start_time"]
+                    date = rows[key]["start_time"]
                     assert (spared, struck_off) == (True, False)
-                    assert proven is (release == "new" or date in (plain, own_date))
+                    assert proven is ("start_time_boot" in rows[key] or date in (plain, own_date))
     finally:
         _stop(child)
 

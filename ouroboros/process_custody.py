@@ -343,6 +343,11 @@ def _service_group_survives_leader(entry: Dict[str, Any]) -> bool:
     )
 
 
+def recorded_alive(entry: Dict[str, Any]) -> bool:
+    """What an unmarked row names may still run: its process, or a service group whose leader is gone."""
+    return _fingerprint_matches(entry) or _service_group_survives_leader(entry)
+
+
 def signal_recorded(entry: Dict[str, Any], retained: Any = ()) -> bool:
     """Request the forced end of what one unmarked row names: its process, proven by birth, with the group it leads, or
     a service group whose leader is gone. False: neither is proven, and nothing was signalled.
@@ -1257,14 +1262,11 @@ def quiesce_custodied_services(
     survivors: List[Dict[str, Any]] = []
     blockers: List[str] = []
 
-    def alive(entry: Dict[str, Any]) -> bool:
-        return _fingerprint_matches(entry) or _service_group_survives_leader(entry)
-
     for entry in custody.rows:
         purpose, scope = str(entry.get("purpose") or ""), str(entry.get("scope") or "")
         if scope not in {"task", "session"} or not (purpose == "maintenance" or purpose.startswith(_LAUNCH_PURPOSES)):
             survivors.append(entry)
-        elif _owned_service_row(entry) or alive(entry):
+        elif _owned_service_row(entry) or recorded_alive(entry):
             targets.append(entry)  # a launch whatever its leader pid names now: its own reach is read below
         else:
             mismatch = measured_identity_mismatch(entry)
@@ -1277,11 +1279,11 @@ def quiesce_custodied_services(
     ended = end_service_rows(drive_root, measured, retained=live_daemon_root_pids(drive_root)) if measured else {}
     settled: List[Dict[str, Any]] = []
     deadline = time.monotonic() + max(0.0, float(timeout_sec))
-    while time.monotonic() < deadline and any(alive(entry) for entry in targets):
+    while time.monotonic() < deadline and any(recorded_alive(entry) for entry in targets):
         time.sleep(0.05)
     for entry in targets:
         outcome = ended.get(id(entry))  # a launch row's answer; an older row's end is its liveness below
-        if (outcome is not None and not outcome["exit_confirmed"]) or alive(entry):
+        if (outcome is not None and not outcome["exit_confirmed"]) or recorded_alive(entry):
             survivors.append(entry)
             facts = outcome or {}
             said = [*(["not proven ours, so not stopped"] if id(entry) in unproven else []),
@@ -1469,7 +1471,7 @@ def reap_orphaned_processes(
             log.warning("Failed to reap ledgered process %s", pid, exc_info=True)
             survivors.append(entry)
     deadline = time.monotonic() + _REAP_CONFIRM_SEC  # one window for all: the sweep runs on the start's own path
-    while (alive := [entry for entry in stopping if _fingerprint_matches(entry)]) and time.monotonic() < deadline:
+    while (alive := [entry for entry in stopping if recorded_alive(entry)]) and time.monotonic() < deadline:
         time.sleep(0.05)
     for entry in stopping:
         if entry in alive:  # requested, not ended: its row stays for the next sweep

@@ -894,6 +894,22 @@ def test_reaper_parses_companion_owner_as_middle_segment(tmp_path, monkeypatch):
 
 
 @_POSIX_ONLY
+@pytest.mark.parametrize("ends", [True, False])
+def test_the_sweep_claims_the_end_of_a_leaderless_service_group_only_once_it_sees_it(tmp_path, monkeypatch, ends):
+    """A service whose leader is gone is still its group. Asked to end, a group that still runs keeps its row."""
+    members, asked = [True], []
+    monkeypatch.setattr(process_custody, "pid_is_alive", lambda _pid: False)
+    monkeypatch.setattr(process_custody, "process_group_has_live_members", lambda _group: members[0])
+    monkeypatch.setattr(process_custody, "kill_process_group_id",
+                        lambda group, **_: (asked.append(group), members.__setitem__(0, not ends)))
+    monkeypatch.setattr(process_custody, "_REAP_CONFIRM_SEC", 0.0)
+    process_custody.append_jsonl(process_custody.ledger_path(tmp_path), {
+        "pid": 600, "pgid": 600, "purpose": "service:web", "scope": "session", "session_id": "earlier", "fingerprint": {}})
+    assert reap_orphaned_processes(tmp_path) == ([600] if ends else [])
+    assert asked == [600] and len(process_custody._read_ledger(tmp_path)) == (0 if ends else 1)
+
+
+@_POSIX_ONLY
 def test_task_scope_reaped_when_owner_task_gone(tmp_path):
     proc = _sleeper(tmp_path, "task-service", "task", owner_task_id="finished-task")
     try:

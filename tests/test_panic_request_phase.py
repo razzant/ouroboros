@@ -64,17 +64,13 @@ def test_public_panic_requests_attached_and_local_children_before_blocked_settle
         return result
 
     def persist_after_requests(_root):
-        expected = {procs[1].pid} if platform.IS_MACOS else {p.pid for p in procs}
         deadline = time.monotonic() + 2  # written from acceptance, beside the requests: they never wait for it (#5015)
         while {p.pid for p in procs} - {r["pid"] for r in receipt_calls} and time.monotonic() < deadline:
-            time.sleep(0.01)  # every receipt comes on its own thread, the macOS refusal too
-        assert {r["pid"] for r in receipt_calls if r["requested"]} == expected
-        if platform.IS_MACOS:
-            assert any(r["pid"] == procs[0].pid and not r["requested"] for r in receipt_calls)
+            time.sleep(0.01)  # every receipt comes on its own thread
+        assert {r["pid"] for r in receipt_calls if r["requested"]} == {p.pid for p in procs}
         assert manager._lock.locked() and model._lock.locked()
         for proc in procs:
-            if proc.pid in expected:
-                assert proc.wait(timeout=2) is not None
+            assert proc.wait(timeout=2) is not None
 
     def save_input(root):  # the publication swallows a write's failure: its future brings it to this thread
         write = pool.submit(persist_after_requests, root)
@@ -250,12 +246,7 @@ def test_panic_settlement_does_not_request_a_successor_daemon(tmp_path, monkeypa
     successor = None
     try:
         manager.ensure_running()
-        receipt = manager.panic_stop(request_only=True)[0]
-        if platform.IS_MACOS:
-            assert not receipt["requested"]
-            platform.request_process_tree_kill(original)
-        else:
-            assert receipt["requested"]
+        assert manager.panic_stop(request_only=True)[0]["requested"]
         original.wait(timeout=2)
         successor = _child(tmp_path, daemon.CUSTODY_PURPOSE)
         monkeypatch.setattr(manager, "_classify_liveness", lambda **_: (object(), "running", ""))
