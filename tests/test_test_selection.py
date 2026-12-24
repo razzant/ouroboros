@@ -346,13 +346,14 @@ def test_a_release_bump_alone_stays_selected_but_other_carrier_edits_run_full(re
     assert replay.tier == "full" and ("pyproject.toml", "verification apparatus changed") in replay.reasons
 
 
-def test_the_whole_suites_list_is_every_test_module_pytest_finds_in_this_checkout():
-    """A long run starts in parts made of this list alone (scripts/run_tests.py `_parts`). A module behind a linked folder is
+def test_the_whole_suites_list_is_every_test_module_pytest_finds_in_this_checkout(pytestconfig):
+    """A long run starts in parts made of this list alone (`preflight_inventory.parts`). A module behind a linked folder is
     not in it, and every part would skip it in silence; on Windows one named in capitals would run in every part."""
     root = Path(selection.__file__).resolve().parents[1]
     found = {Path(folder, name).relative_to(root).as_posix() for folder, _, names in os.walk(root / "tests", followlinks=True)
              for name in names if fnmatch(name.lower(), "test_*.py")}
     assert found == set(selection.select_from_paths(root, [], base="HEAD", full_tests=True, test_reason="its list").files)
+    assert pytestconfig.getini("python_files") == ["test_*.py"]  # a module of another pattern would run in every part
 
 
 def test_floor_exists_in_this_checkout():

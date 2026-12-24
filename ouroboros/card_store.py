@@ -410,6 +410,12 @@ def resolve_press_snapshot(embedded: Any, stored: Any) -> Optional[Dict[str, Any
                            if k in exact and (k not in embedded or k == "title" and not embedded[k])}}
 
 
+def is_card_press(client_message_id: Any) -> bool:
+    """Whether an owner message is a press on a card: its words are the label the card's author wrote, not typed ones
+    (``card_decision`` names each ``card_input:<card>:<request>``, a card of no task included)."""
+    return str(client_message_id or "").startswith("card_input:")
+
+
 def late_press_ref(value: Any) -> Optional[Dict[str, Any]]:
     """Typed provenance of a press whose card's author no longer holds it: ``{task_id, card_id, request_id}``."""
     if not isinstance(value, dict):
