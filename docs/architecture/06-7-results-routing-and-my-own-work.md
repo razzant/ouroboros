@@ -8,7 +8,6 @@ The words used here are explained in §10 "Words used here".
 
 ### Result review
 
-
 `review_change(subject="result")` asks reviewers one question about what a task produced: does it do what was asked? They judge the method only where my human's own words or choice fixed one, because then following it is part of the request. The rules they apply are the section "Result Review Checklist" of `docs/CHECKLISTS.md`. The code is in `ouroboros/tools/review_result.py`; the reviewers, the paid mark, the saved state and the collection of a running round are the shared ones of §6.4.
 
 **What the reviewers see.** At the moment of the call the host freezes the subject as one text: the request with its author, the claims the result is held to, my human's words, my reply, what the task produced, the checks that the host itself recorded, and the marks and late reviews of the room as advice. The claims are those set with the task, else the `done_when` of the latest plan. The trace of my calls is not part of it. What cannot be read is named as unread, and the review goes on.
