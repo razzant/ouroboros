@@ -26,7 +26,7 @@ import { renderLiveCardMeta } from './chat_activity.js';
 import { clampWithToggle, releaseClampFade } from './chat_reply_quote.js';
 import { observeLayout } from './capsule.js';
 import { computerMarkHtml } from './computers.js';
-import { fmt, tr, translateString } from './i18n.js';
+import { asWritten, fmt, tr, translateString } from './i18n.js';
 import { isCoarsePointer, isStackLayout } from './layout.js';
 import { modelCatalog } from './model_catalog_store.js';
 import { RULES_MARK } from './model_list.js';
@@ -132,7 +132,7 @@ export function refusalWords(error) {
     const code = String(error?.body?.reason_code || '');
     const known = REFUSAL_WORDS[code];
     const key = code === 'model_wake_failed' ? 'model.wake.unconfirmed' : `model.refused.${code}`;
-    return { words: known ? tr(key, known) : String(error?.message || error || ''),
+    return { words: known ? tr(key, known) : asWritten(String(error?.message || error || '')),
         retry: Number(error?.status) === 503 };
 }
 const nodeOf = (doc, tag, className, text) => {
@@ -841,7 +841,8 @@ export function openCardModel(record) {
             onRoute: pick,
             onPin: (route, pinned) => {
                 const pinSay = modalNotice(sheet?.el, deps.toast);
-                return store.setPinned(route, pinned).catch((error) => pinSay(error?.message || 'Could not change the pinned models.', 'error'));
+                return store.setPinned(route, pinned).catch((error) => pinSay(error?.message || 'Could not change the pinned models.', 'error',
+                    { translate: error?.status === undefined }));  // a server's answer stays as it said it
             },
         },
         tier: { onChoose: (tier) => run('processing', null, undefined, tier), view: tierView,

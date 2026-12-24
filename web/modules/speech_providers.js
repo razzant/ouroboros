@@ -171,6 +171,6 @@ export async function transcribeAudio(provider, audio, { signal, fetchImpl } = {
         headers: { 'Content-Type': audio.type }, body: audio, signal, cache: 'no-store' }, { fetchImpl });
     if (result?.status === 'no_speech' && result.text === '') return { no_speech: true };
     if (typeof result?.text !== 'string' || !result.text.trim())
-        throw new Error(result?.error?.message || 'The engine returned no transcript.');
+        throw Object.assign(new Error(result?.error?.message || 'The engine returned no transcript.'), { authored: Boolean(result?.error?.message) });
     return { text: result.text.trim() };
 }

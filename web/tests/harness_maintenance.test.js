@@ -847,7 +847,7 @@ test('a refusal keeps the engine\'s words as a value of one sentence, the only o
         const [sentence, asked] = await said(api, act);
         assert.equal(sentence, template.replace(/\{\w+\}/, 'Quill at /Users/quill said no'));
         assert.deepEqual(asked, [template]);
-        assert.deepEqual(overlaid(() => `<p>${sentence}</p>`).asked, []);
+        assert.deepEqual(overlaid(() => `<p>${sentence}</p>`).asked, [template], 'on the page too');
     }
 });
 

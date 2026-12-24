@@ -1,7 +1,7 @@
 /** An optional copy of the application's code, separate from the GitHub token and contributions. */
 import { apiClient } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
-import { fmt, fmtInto } from './i18n.js';
+import { asWritten, fmt, fmtInto } from './i18n.js';
 import { setResult } from './ui_primitives.js';
 
 export const GITHUB_CODE_PATH = 'accounts/github-code';
@@ -178,7 +178,7 @@ export function mountGitHubOrigin(root, { ask = openConfirmDialog, onScreen } = 
                 showResult({ tone: 'error', text: 'Check {repo} on GitHub and the current code copy here before trying again.',
                     params: { repo: creationTarget } });
             } else {
-                showResult({ tone: 'error', text: error?.body?.error || error?.message || 'Could not check the code copy.' });
+                showResult({ tone: 'error', text: asWritten(error?.body?.error || '') || error?.message || 'Could not check the code copy.' });
             }
         } finally {
             if (!gone && !signal.aborted) {
@@ -218,7 +218,7 @@ export function mountGitHubOrigin(root, { ask = openConfirmDialog, onScreen } = 
             if (result.dataset.tone !== 'danger') showResult();
             setResult(localResult, { tone: 'ok', text: 'Code changes stay on this computer.', ends: true });
         } catch (error) {
-            if (!gone && !signal.aborted) setResult(localResult, { tone: 'error', text: error?.body?.error || error?.message || 'Could not change the code copy.' });
+            if (!gone && !signal.aborted) setResult(localResult, { tone: 'error', text: asWritten(error?.body?.error || '') || error?.message || 'Could not change the code copy.' });
         } finally {
             if (!gone && !signal.aborted) {
                 approval = null;

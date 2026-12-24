@@ -11,7 +11,7 @@ import { apiClient } from './api_client.js';
 import { adoptConnectionLabels, connectionLabel } from './connection_labels.js';
 import { connectionUsage } from './connection_usage.js';
 import { ownWords, saidMetaParts } from './harness_presentation.js';
-import { fmt, tx } from './i18n.js';
+import { asWritten, fmt, tx } from './i18n.js';
 import { API_PROVIDER_ORDER, apiConnections, apiProviderLabel, compatibleEndpoint, connectionReferencesText } from './route_editor_primitives.js';
 import { QWENCLOUD, QWENCLOUD_NOTE, QWENCLOUD_TEST_NOTE, isQwenCloudRow, qwenCloudAddress, qwenCloudDraftProblem, qwenCloudTestHint, withQwenCloudChoice } from './qwencloud_preset.js';
 import { KIMI, KIMI_PLANS, kimiDraftProblem, kimiFormCard, kimiPlan, kimiRowPlan } from './kimi_code_preset.js';
@@ -1058,7 +1058,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
             verdict = error?.status === 409 && error.body?.code === 'settings_changed_elsewhere'
                 ? { text: `Not tested. ${KEY_REREAD}`, tone: 'warn', code: 'settings_changed_elsewhere' }
                 : { text: ['settings_unreadable', 'draft_connection_occupied'].includes(error?.body?.code)
-                    ? error.body.error : providerTestNetworkErrorStatus(error), tone: 'danger', code: '' };
+                    ? asWritten(error.body.error) : providerTestNetworkErrorStatus(error), tone: 'danger', code: '' };
         }
         if (gone || testing !== request) return;
         testing = null;

@@ -7,7 +7,7 @@
 // and the engine leaving end a recording. The chevron lists the speech-to-text engines with where their audio goes,
 // Get another engine… and Turn off dictation. `startVoice` (app.js, once) wires the page: page modules' providers,
 // the "+" item and Read aloud.
-import { fmt, tr } from './i18n.js';
+import { asWritten, fmt, tr } from './i18n.js';
 import { controlIcon } from './page_icons.js';
 import { showToast } from './toast.js';
 import { bindMenu } from './ui_interactions.js';
@@ -184,7 +184,7 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
 
     const dictation = makeDictation({
         readDraft,
-        notice: (text) => notice(text, 'warn'),
+        notice: (text, error) => notice(error?.authored || error?.status ? asWritten(text) : text, 'warn'),  // the engine's or the server's own words
         onState({ state, startedAt: at = 0, stream = null }) {
             face = state;
             startedAt = at || startedAt;
@@ -238,12 +238,12 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
         };
         for (const row of speech.list('stt')) {
             item('menuitemradio', row.label, row.available ? row.destinationLabel : row.reason,
-                () => { void speech.choose('stt', row.key).catch((error) => notice(String(error?.message || error), 'danger')); },
+                () => { void speech.choose('stt', row.key).catch((error) => notice(asWritten(String(error?.message || error)), 'danger')); },
                 { checked: row.key === chosen, disabled: !row.available });
         }
         item('menuitem', tr('voice.menu.another', 'Get another engine…'), '', () => chooser({ composer }));
         item('menuitem', tr('voice.menu.off', 'Turn off dictation'), '',
-            () => { void speech.choose('stt', '').catch((error) => notice(String(error?.message || error), 'danger')); });
+            () => { void speech.choose('stt', '').catch((error) => notice(asWritten(String(error?.message || error)), 'danger')); });
         doc.body.append(list);
         const binding = bindMenu(list, { anchor, onClose: () => {
             list.remove();

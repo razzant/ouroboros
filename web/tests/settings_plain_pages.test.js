@@ -1587,6 +1587,6 @@ test('Safety says its models, accounts and refusals inside its own sentences: th
     assert.deepEqual(templates.filter((said) => /quill/i.test(said)), []);
     for (const words of ['Uses Light: {model}', 'Uses Main (via Light): {model} (local)', '{agent} (from Agents)', '{model} · account {account} · flex', 'Not saved. {message}',
         'Changed elsewhere. {message}', 'Saved, with a follow-up error: {message}']) assert.ok(templates.includes(words), words);
-    // What reaches the page is one finished phrase each: the overlay asks for none of them again.
-    assert.deepEqual(overlaid(() => lines.map((words) => `<p>${words}</p>`).join('')).asked, []);
+    // What reaches the page is one finished phrase each: the overlay asks for its words alone, never for the line.
+    assert.deepEqual(overlaid(() => lines.map((words) => `<p>${words}</p>`).join('')).asked.filter((said) => !templates.includes(said)), []);
 });

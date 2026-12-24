@@ -1,4 +1,5 @@
 import { apiClient } from './api_client.js';
+import { asWritten, fmt, tx } from './i18n.js';
 import { setInlineStatus } from './ui_primitives.js';
 
 /* Host computer › Start and background: two host switches that act at once through the host's own endpoints, never
@@ -38,7 +39,7 @@ function bindHostToggle({ container, box, status, notes, noun, read, write, onPa
         container.hidden = !known;
         box.checked = state === 'on';
         box.disabled = state === 'unavailable';
-        const note = known ? (reason || notes[state]) : '';
+        const note = known ? (reason ? asWritten(reason) : notes[state]) : '';  // the host's own words
         if (state === 'unavailable') paintNote(status, note);
         else setInlineStatus(status, note, note ? 'warn' : 'muted');
         shown = known ? { state, note } : null;
@@ -61,7 +62,7 @@ function bindHostToggle({ container, box, status, notes, noun, read, write, onPa
             if (destroyed || busy || current !== generation) return;
             container.hidden = false;
             box.disabled = true;
-            fail(`Could not read the ${noun}: ${error.message}`);
+            fail(fmt('Could not read the {setting}: {reason}', { setting: tx(noun), reason: error.message }));
         }
     };
 
@@ -85,10 +86,10 @@ function bindHostToggle({ container, box, status, notes, noun, read, write, onPa
             if (snapshot === undefined) {
                 box.checked = !wanted; // last observed value, not a claim about the current host state
                 box.disabled = true;
-                fail(`Could not change the ${noun}: ${error.message}. Current host state could not be read; open this page again to retry.`);
+                fail(fmt('Could not change the {setting}: {reason}. Current host state could not be read; open this page again to retry.', { setting: tx(noun), reason: error.message }));
             } else {
                 paint(snapshot);
-                fail(`Could not change the ${noun}: ${error.message}`);
+                fail(fmt('Could not change the {setting}: {reason}', { setting: tx(noun), reason: error.message }));
             }
         }
     };
