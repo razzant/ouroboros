@@ -1,0 +1,134 @@
+{
+  "screens": {
+    "done": {
+      "rooms": {
+        "1": [
+          "Some refunds go out twice. Find the cause…",
+          "Reading last month’s refund log",
+          "Found it: a retried request skips the lock",
+          "Fixing it and replaying 1,204 refunds",
+          "Fixed. A retried request skipped the lock…"
+        ]
+      },
+      "do": [["end"]]
+    },
+    "spend": {
+      "rooms": {
+        "1": [
+          {"you": {"ru": "Покажи, сколько ушло на модели за неделю.", "en": "Show me what we spent on models this week."}, "at": "8:13"},
+          {
+            "ouroboros": {"ru": "Расходы за неделю", "en": "Spend this week"},
+            "at": "8:13:30",
+            "msg_type": "card",
+            "card": {"card_id": "spend", "kind": "components", "title": {"ru": "Расходы за неделю", "en": "Spend this week"}, "revision": 1}
+          }
+        ]
+      },
+      "answers": {
+        "/api/cards/spend": {
+          "kind": "components",
+          "title": {"ru": "Расходы за неделю", "en": "Spend this week"},
+          "revision": 1,
+          "pinned": false,
+          "data": {},
+          "components": [
+            {
+              "type": "group",
+              "layout": "grid",
+              "columns": 3,
+              "components": [
+                {"type": "metric", "label": {"ru": "Всего", "en": "Total"}, "value": "$41.80"},
+                {"type": "metric", "label": {"ru": "Задач", "en": "Tasks"}, "value": 63},
+                {"type": "metric", "label": {"ru": "Из кэша", "en": "Cache hits"}, "value": "94%"}
+              ]
+            },
+            {
+              "type": "chart",
+              "chart_type": "bar",
+              "label": {"ru": "Расходы по моделям", "en": "Spend by model"},
+              "labels": ["gpt-6.3-astra", "claude-opus-5-6", "gemini-4-neon", "claude-sonnet-5-6"],
+              "datasets": [{"label": "$", "data": [18.4, 12.1, 7.9, 3.4]}],
+              "unit": "$"
+            }
+          ]
+        }
+      },
+      "do": [["end"]]
+    },
+    "step1": {
+      "state": {
+        "active_chat_activities": [
+          {
+            "activity_id": "fix",
+            "task_id": "fix",
+            "chat_id": 1,
+            "kind": "direct_chat",
+            "phase": "working",
+            "cancelable": true,
+            "started_at": "2026-12-16T08:06:00Z",
+            "model": "claudexor::codex=gpt-6.3-astra",
+            "last_line": {"ru": "Читаю журнал возвратов за месяц", "en": "Reading last month’s refund log"},
+            "tool_calls": 6
+          }
+        ]
+      },
+      "rooms": {"1": ["Some refunds go out twice. Find the cause…", "Reading last month’s refund log (2)"]},
+      "do": [["end"]]
+    },
+    "step2": {
+      "state": {
+        "active_chat_activities": [
+          {
+            "activity_id": "fix",
+            "task_id": "fix",
+            "chat_id": 1,
+            "kind": "direct_chat",
+            "phase": "working",
+            "cancelable": true,
+            "started_at": "2026-12-16T08:06:00Z",
+            "model": "claudexor::codex=gpt-6.3-astra",
+            "last_line": {"ru": "Нашёл: повторный запрос обходит блокировку", "en": "Found it: a retried request skips the lock"},
+            "tool_calls": 17
+          }
+        ]
+      },
+      "rooms": {"1": ["Some refunds go out twice. Find the cause…", "Reading last month’s refund log (2)", "Found it: a retried request skips the lock (2)"]},
+      "do": [["end"]]
+    },
+    "step3": {
+      "state": {
+        "active_chat_activities": [
+          {
+            "activity_id": "fix",
+            "task_id": "fix",
+            "chat_id": 1,
+            "kind": "direct_chat",
+            "phase": "working",
+            "cancelable": true,
+            "started_at": "2026-12-16T08:06:00Z",
+            "model": "claudexor::codex=gpt-6.3-astra",
+            "last_line": {"ru": "Исправляю и проверяю на 1 204 возвратах", "en": "Fixing it and replaying 1,204 refunds"},
+            "tool_calls": 28
+          }
+        ]
+      },
+      "rooms": {
+        "1": [
+          "Some refunds go out twice. Find the cause…",
+          "Reading last month’s refund log (2)",
+          "Found it: a retried request skips the lock (2)",
+          {
+            "ouroboros": {"ru": "Исправляю и проверяю на 1 204 возвратах", "en": "Fixing it and replaying 1,204 refunds"},
+            "at": "8:08:15",
+            "task_id": "fix",
+            "is_progress": true,
+            "suggested_name": {"ru": "Двойные возвраты", "en": "Double refunds"},
+            "cancelable": true
+          }
+        ]
+      },
+      "do": [["end"]]
+    },
+    "stop": {"like": "step2", "do": [["end"], ["tap", "text:Stop…"]]}
+  }
+}

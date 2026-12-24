@@ -1556,7 +1556,7 @@ def _apply_refusal_step(ctx: _RoundModelCallContext, step: str, fit: Any, target
     deficit = fit.measurement.capacity_deficit_tokens
     excess, asked = ((max(0, target - slack), min(slack, target)) if target else (deficit, slack) if deficit
                      else (WHOLE_CATEGORY, 0) if step == "memory_rest" else (0, slack or WHOLE_CATEGORY))
-    order = {"telling_floor": True} if step == "floor" and target is not None else {}
+    order = {"telling_floor": True} if step == "floor" and target is not None else {"last_forms": True} if step == "memory_rest" and excess < WHOLE_CATEGORY else {}
     if step == "floor" and (getattr(ctx, "refusal_policy", None) or {}).get("tellings_only"):
         order = {"tellings_only": True}
     if target:  # the refusal measured this rest on its request, whose line then bounds the retry beside any window

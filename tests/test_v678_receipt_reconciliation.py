@@ -44,7 +44,7 @@ def test_outstanding_counts_identities_not_rows():
     are ONE red verification; reporting two sent the reviewer chasing a second problem
     that did not exist. The kept row is the FRESHEST evidence for that identity."""
     from ouroboros._outcome_receipts import red_check_fact, unreconciled_failed
-    from ouroboros.review_evidence import _accept_verification_summary
+    from ouroboros.review_evidence_sections import _accept_verification_summary
 
     first = {"status": "fail", "check": "pytest tests/a.py", "returncode": 1, "summary": "3 failed"}
     again = {"status": "fail", "check": "pytest  tests/a.py", "returncode": 2, "summary": "1 failed"}

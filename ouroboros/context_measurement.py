@@ -67,10 +67,11 @@ class MinimumViewUnfit(ValueError):
                  reserve_tokens: int, window_tokens: int, ratio: float, work_room_tokens: int = 0,
                  required_book_tokens: int = 0, ordinary_view_fits: bool = False, memory_measured: bool = True,
                  parts: Iterable[Tuple[str, int]] = (), book_bound: Optional[Tuple[int, Optional[WindowLimit], int]] = None,
-                 mode: str = "", level: Optional[FloorLevel] = None, schemas=(), host_sections=()):
+                 mode: str = "", level: Optional[FloorLevel] = None, schemas=(), host_sections=(), countable: bool = False):
         self.memory_measured, self.parts = memory_measured, tuple(parts)
         self.mode, self.level = mode, level
         self.schemas, self.host_sections = tuple(schemas), tuple(host_sections)
+        self.countable = countable  # this very input fits beside my human's messages by count (``memory_forms.last_forms``)
         self.book_bound = book_bound  # input available, its binding limit and charged reserve, only for a cold book refusal
         self.raw_input_tokens = fixed_tokens + memory_tokens
         self.measurement_density = ratio

@@ -275,17 +275,15 @@ def test_a_lap_goes_family_by_family_resumes_inside_one_and_wraps(tmp_path, monk
 def test_a_pass_stopped_in_its_first_layout_records_the_place_it_reached(tmp_path, monkeypatch):
     """A Restart stops the pass between two drives. The layout it was at has moved drives and its cursor; losing both
     because the other layout was not begun sent the next process back to the start of a long family."""
-    from ouroboros import maintenance_jobs, server_maintenance
+    from ouroboros import drive_pass, maintenance_jobs
 
     root, stopping = tmp_path / "data", []
     _families(root, {"lead": ["a", "c"]})
-    monkeypatch.setattr(server_maintenance, "DATA_DIR", root)
-    monkeypatch.setattr(server_maintenance, "_stop_requested", lambda _event: bool(stopping))
     monkeypatch.setattr(headless, "prune_headless_task_drives", lambda *_a, **_k: (stopping.append(True), {
         "cursor": "lead/helper", "pruned": [{"task_id": "helper"}], "skipped": [], "errors": [], "arrivals": []})[1])
     monkeypatch.setattr(headless, "prune_task_drives", lambda *_a, **_k: pytest.fail("a layout begun after the stop"))
 
-    server_maintenance._run_drive_custody_pass()
+    drive_pass.run_pass(root, stop=lambda: bool(stopping))
 
     assert maintenance_jobs.job(root, "drive_settlement")["cursor"]["headless"] == "lead/helper"
 

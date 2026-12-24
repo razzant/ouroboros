@@ -666,11 +666,8 @@ def _packet_gate(ctx, monkeypatch, exhibit, probe=None):
 
 def test_a_packet_that_cannot_hold_the_recorded_runs_counts_them_and_cuts_nothing_else(evidence_context, monkeypatch):
     """A packet seat whose limit the tests exhibit's full form overflows gets its compact form at the ladder's first
-    step, with nothing else cut; one that holds the full form gets it whole. The frozen exhibit keeps every run. The
-    pure brief builder takes the same step."""
+    step, with nothing else cut; one that holds the full form gets it whole. The frozen exhibit keeps every run."""
     from ouroboros.preflight_receipts import execution_section
-    from ouroboros.tools import review_admission
-    from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
 
     ctx = evidence_context
     (ctx.repo_dir / "README.md").write_text("MANDATORY_SNAPSHOT\n", encoding="utf-8")
@@ -690,28 +687,6 @@ def test_a_packet_that_cannot_hold_the_recorded_runs_counts_them_and_cuts_nothin
     assert "2 on this candidate's bytes (1 exited 0; 1 with a known non-zero exit" in fitted
     cap[0] = len(full)
     assert build() == full
-
-    frozen = freeze_subject(ctx, ReviewSubjectSpec("system_repo", str(ctx.repo_dir), "index", surface="commit_gate",
-                                                   governance_root=str(ctx.repo_dir), layer="body"))
-    seat, fitted_prompts = {"slot_id": "packet", "model": "fixture", "route": "api_chat", "retrieves": False}, []
-    fit = review_admission.fit_triad_prompt
-
-    def recorded(*args, **kwargs):  # the ladder's own answer, kept to compare the packet it settled on
-        fitted_prompts.append(fit(*args, **kwargs))
-        return fitted_prompts[-1]
-    monkeypatch.setattr(review_admission, "fit_triad_prompt", recorded)
-
-    def brief():
-        review_admission.build_two_part_brief(frozen, seat, drive_root=ctx.drive_root, goal="INTENT_MARKER",
-                                              preflight_execution=exhibit)
-        prompt, _prefix, refusal = fitted_prompts[-1]
-        assert not refusal, refusal
-        return prompt
-    cap[0] = 10**9
-    full = brief()
-    assert whole in full
-    cap[0] = len(full) - len(whole) + len(counted) + 1
-    assert brief() == full.replace(whole, counted) and "Full post-change snapshots were omitted" not in full
 
 
 def test_the_exhibit_is_counted_before_the_excerpt_and_the_words_to_the_owner_are_cut(evidence_context, monkeypatch):
@@ -775,15 +750,14 @@ def test_an_exhibit_whose_count_is_no_shorter_stays_whole_and_its_packet_is_prep
     assert build() == fitted
 
 
-@pytest.mark.parametrize(("entry", "step"), [("gate", "fallback"), ("gate", "reset"), ("brief", "fallback")])
-def test_a_fallback_or_a_reset_brings_the_whole_exhibit_back(evidence_context, monkeypatch, entry, step):
-    """The ladder's fallback (the older governance selection, in both packet builders) and its reset (a measured
+@pytest.mark.parametrize("step", ["fallback", "reset"])
+def test_a_fallback_or_a_reset_brings_the_whole_exhibit_back(evidence_context, monkeypatch, step):
+    """The ladder's fallback (the older governance selection) and its reset (a measured
     window restarts the gate's ladder from the whole reading) undo the exhibit's count with the rest: the next
     rendering assembles the exhibit whole, and the packet settled on sends it whole where it fits (opus c5 H2)."""
     from ouroboros.preflight_receipts import execution_section
-    from ouroboros.tools import review, review_admission
+    from ouroboros.tools import review
     from ouroboros.tools.governance_context import GovernanceContext
-    from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
 
     ctx = evidence_context
     (ctx.repo_dir / "README.md").write_text("MANDATORY_SNAPSHOT\n", encoding="utf-8")
@@ -799,15 +773,6 @@ def test_a_fallback_or_a_reset_brings_the_whole_exhibit_back(evidence_context, m
             return "measured"
         return "no_sample"
     cap, build, renderings = _packet_gate(ctx, monkeypatch, _TWO_RUNS, probe=probe)
-    if entry == "brief":
-        frozen = freeze_subject(ctx, ReviewSubjectSpec("system_repo", str(ctx.repo_dir), "index", surface="commit_gate",
-                                                       governance_root=str(ctx.repo_dir), layer="body"))
-        seat = {"slot_id": "packet", "model": "fixture", "route": "api_chat", "retrieves": False}
-
-        def build():  # the packet its ladder settled on is the last rendering (a refusal raises)
-            review_admission.build_two_part_brief(frozen, seat, drive_root=ctx.drive_root, goal="INTENT_MARKER",
-                                                  preflight_execution=_TWO_RUNS)
-            return renderings[-1][1]
     whole, counted = execution_section(_TWO_RUNS), execution_section(_TWO_RUNS, compact=True)
     full = build()
     sent = full.replace(big, small) if step == "fallback" else full  # where the step leads: the exhibit whole

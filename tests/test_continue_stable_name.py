@@ -236,26 +236,30 @@ def test_the_target_is_the_hosts_own_lineage(env):
     assert not load_task_result(env.root, "plain").get("title")
 
 
-@pytest.mark.parametrize("change", ["no_project", "child", "speaker", "no_admission", "no_work_id", "forged_author"])
-def test_only_a_project_bound_admitted_continue_extends_focus(env, change):
+@pytest.mark.parametrize("change", ["no_project", "child", "answering_turn", "no_admission", "no_work_id", "forged_author"])
+def test_a_places_work_has_its_line_and_only_an_admitted_continue_names_the_earlier_work(env, change):
+    """The line is the independent work's own wherever it began; the name of the work it continues follows the host's
+    own admission alone. A helper and the turn that answers in the place have neither."""
     _legacy_origin(env.root)
     task = _continue(env, "origin-1")
-    ctx = _ctx(env, task, bind=change != "no_project")
+    ctx = _ctx(env, task, bind=change not in {"no_project", "answering_turn"})
     continuation = ctx.task_metadata["continuation"]
     if change == "child":
         ctx.task_metadata.update(parent_task_id="p", delegation_role="subagent")
-    elif change == "speaker":
-        ctx.task_metadata["presence"] = dict(BINDING)
+    elif change == "answering_turn":
+        ctx.task_metadata.update(presence=dict(BINDING), presence_event_identity="e-1")
     elif change == "no_admission":
         ctx.task_metadata["continuation"] = {k: v for k, v in continuation.items() if k != "admission"}
     elif change == "no_work_id":
         ctx.task_metadata["continuation"] = {k: v for k, v in continuation.items() if k != "work_id"}
-    else:
+    elif change == "forged_author":
         ctx.task_metadata["objective_author"] = {"kind": "owner"}
-    assert not may_publish_focus(ctx)
-    assert "TOOL_FORBIDDEN" in _update_focus(ctx, "Not mine", work_name=SUBJECT)
-    assert load_task_result(env.root, task["id"]).get("focus") is None
-    assert not load_task_result(env.root, "origin-1").get("title")
+    publishes = change not in {"child", "answering_turn"}
+    assert may_publish_focus(ctx) is publishes
+    receipt = _update_focus(ctx, "Reading the latest dialogues", work_name=SUBJECT)
+    assert ("Work name set" if change == "no_project" else "only a Continue" if publishes else "TOOL_FORBIDDEN") in receipt, receipt
+    assert (load_task_result(env.root, task["id"]).get("focus") is not None) is publishes
+    assert (load_task_result(env.root, "origin-1").get("title") == SUBJECT) is (change == "no_project")
 
 
 def test_a_clean_finish_wake_keeps_its_sentence_as_its_name(env):

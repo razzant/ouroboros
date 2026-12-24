@@ -72,7 +72,8 @@ D20 = "Presence"
 # `module_map` lookup (a seat with tools) and for the addresses the host names where
 # the body is read or changed (`body_candidate.read_contact`, the diff pulse's
 # ownership rows); `scripts/check_domains.py` requires a row per domain and existing
-# files. `--write` leaves it untouched. A path with no row gets no address.
+# files. `--write` leaves it untouched. A row that names one module replaces its domain's row; a folder's
+# row never does. A path with no row gets no address.
 D01 = ["docs/architecture/06-1-loop-tools-and-safety.md", "docs/architecture/06-6-context-fitting-and-caching.md"]
 D02 = ["docs/architecture/06-2-model-calls-and-budget.md", "docs/MODEL_SEND_OBSERVABILITY.md", "docs/IMAGE_GENERATION.md", "docs/VIDEO_GENERATION.md"]
 D03 = ["docs/architecture/06-6-context-fitting-and-caching.md", "docs/architecture/06-5-planning-memory-and-skills.md"]
@@ -167,6 +168,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/gateway/reference_contracts.py" = "D19"
 "ouroboros/owner_held_state.py" = "D01"
 "ouroboros/owner_relay.py" = "D01"
+"ouroboros/note_signature.py" = "D01"  # who writes a note, for both note tools and the owner's card
 "ouroboros/question_answers.py" = "D11"
 "ouroboros/room_reader.py" = "D11"
 "ouroboros/work_reply.py" = "D11"
@@ -219,6 +221,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/launcher_context_report.py" = "D18"
 "ouroboros/launcher_appearance.py" = "D18"
 "ouroboros/launcher_readiness.py" = "D18"
+"ouroboros/loopback_http.py" = "D18"  # this computer's own addresses and the opener that asks no proxy for them
 "ouroboros/launcher_window_chrome.py" = "D18"
 "ouroboros/launcher_page_zoom.py" = "D18"
 "ouroboros/launcher_context_menu.py" = "D18"
@@ -638,6 +641,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/git_observation.py" = "D18"
 "ouroboros/headless.py" = "D17"
 "ouroboros/headless_status.py" = "D17"
+"ouroboros/drive_pass.py" = "D17"
 "ouroboros/drive_pruning.py" = "D17"
 "ouroboros/drive_use.py" = "D17"
 "ouroboros/history_retention.py" = "D17"
@@ -968,6 +972,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/server_auth.py" = "D11"
 "ouroboros/browser_boundary.py" = "D11"
 "ouroboros/server_control.py" = "D09"
+"ouroboros/owner_commands.py" = "D09"  # which host command an owner's message is; every door asks it
 "ouroboros/server_entrypoint.py" = "D11"
 "ouroboros/server_runtime.py" = "D11"
 "ouroboros/asgi_beat.py" = "D11"

@@ -226,7 +226,7 @@ def test_receipt_identity_and_disclosed_whitespace_flag():
     reviewer-facing consumers say so."""
     from ouroboros import _outcome_receipts as R
     from ouroboros.outcomes import build_verification_ledger
-    from ouroboros.review_evidence import _accept_verification_summary
+    from ouroboros.review_evidence_sections import _accept_verification_summary
 
     # The check key pairs the canonical text with the RENDERING that produced the stored
     # string (round 8) — `receipt_identity_parts` below still exposes the plain text.

@@ -58,7 +58,7 @@ def staged_icon(tmp_path, *, entries=None, icon="ui/icon.svg"):
         "tools": [{"name": "send", "effect": "message", "target": ["to", "cc", "bcc"]}]}))
     (folder / "ui/icon.svg").write_text(SVG)
     skill = load_skill(folder, tmp_path)
-    api = SimpleNamespace(_staged=SimpleNamespace())
+    api = SimpleNamespace(_staged=registry._StagedRegistrations())
     stage_contributions(api, skill, skill.content_hash)
     return skill, api._staged
 
@@ -80,7 +80,7 @@ def test_icon_stages_without_host_page_and_pins_reviewed_bytes(tmp_path, monkeyp
     (skill.skill_dir / "ui/icon.svg").write_text('<svg><script>bad()</script></svg>')
     assert registry.live_host_asset(skill.name, skill.content_hash, "ui/icon.svg") == sanitize_svg(SVG).encode()
     assert registry.live_host_asset(skill.name, "different", "ui/icon.svg") is None
-    stale = SimpleNamespace(_staged=SimpleNamespace())
+    stale = SimpleNamespace(_staged=registry._StagedRegistrations())
     stage_contributions(stale, skill, skill.content_hash)
     assert "ui/icon.svg" not in stale._staged.host_sources
     assert any("changed" in reason for reason in stale._staged.contribution_problems)

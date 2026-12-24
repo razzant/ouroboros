@@ -22,6 +22,7 @@ from typing import List, Optional
 # Module-object access (not from-imports): tests and callers monkeypatch these
 # names on platform_layer, and rebinding them here would freeze the originals.
 from ouroboros import platform_layer as _pl
+from ouroboros import process_identity as _pi
 
 log = logging.getLogger(__name__)
 
@@ -136,6 +137,8 @@ def pid_is_zombie(pid: int) -> bool:
     reaps before waiting pytest; a corpse can execute nothing, so counting it only burns time."""
     if _pl.IS_WINDOWS or int(pid) <= 0:
         return False
+    if (known := _pi.process_zombie(pid)) is not None:  # macOS: the kernel record its birth comes from, no ``ps``
+        return known
     try:
         if os.path.isdir("/proc"):
             # comm is parenthesised and may contain ')', so state is the field after the LAST.
@@ -480,6 +483,7 @@ class ProcessContainer:
         self._protect_owner = lifeline
         self._watch_overload = overload
         self._lifeline = self._watch = None
+        self.peak_rss_bytes = 0  # the most the tree held at a sample of its overload watch, read by its first reap
         self._birth = ""
         self._protection_error = ""
         # ``reap``'s first answer; ``None`` until it starts.
@@ -687,6 +691,7 @@ class ProcessContainer:
                 watch, self._watch = self._watch, None
                 try:
                     self._protection_error = watch.stop() or self._protection_error
+                    self.peak_rss_bytes = watch.peak_bytes
                 except Exception as exc:
                     self._protection_error = f"overload watch stop unconfirmed: {exc}"
         finally:

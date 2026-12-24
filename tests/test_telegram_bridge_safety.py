@@ -151,6 +151,19 @@ def test_slash_messages_are_not_injected(tmp_path, monkeypatch):
     assert "strict mode" in refused[1] and "full_access" in help_reply[1]
 
 
+@pytest.mark.parametrize("said,strict,safe,full", [
+    ("/tmp/report.pdf explain", "/tmp/report.pdf explain", "/tmp/report.pdf explain", "/tmp/report.pdf explain"),
+    ("/restart-notes.md", "/restart-notes.md", "/restart-notes.md", "/restart-notes.md"),
+    ("/status@name_bot", None, "/status", "/status"), ("/bg", None, "/bg", "/bg"),
+    ("/evolve status", "/evolve status", "/evolve status", "/evolve status"),
+    ("/bg start", None, None, "/bg start"), ("/restart@name_bot", None, None, "/restart"), ("/evolve on", None, None, "/evolve on"),
+])
+def test_a_mode_keeps_only_host_commands_from_the_phone(tmp_path, said, strict, safe, full):
+    """Strict takes no command, safe those that read a state; a path is words in every mode."""
+    plugin = _load_plugin(tmp_path)
+    assert [plugin._translate_command(said, mode) for mode in ("strict", "safe", "full_access")] == [strict, safe, full]
+
+
 def test_full_access_injects_raw_slash_commands(tmp_path, monkeypatch):
     plugin = _load_plugin(tmp_path)
     (tmp_path / "settings.json").write_text(

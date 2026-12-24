@@ -164,9 +164,8 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _boot_health(port: str) -> int:
-    env = os.environ.copy()
-    env["OUROBOROS_SERVER_PORT"] = port
+def _boot_health(port: str, **proxy: str) -> int:
+    env = {**os.environ, "OUROBOROS_SERVER_PORT": port, **proxy}
     completed = subprocess.run(
         [sys.executable, str(REPO / "packaging" / "docker" / "boot_health.py")],
         env=env,
@@ -224,6 +223,9 @@ def test_boot_health_fails_only_when_the_phase_is_failed():
         failed = _serve(b'{"status":"ok","boot":{"phase":"failed","error":"store"}}')
         servers.append(failed)
         assert _boot_health(str(failed.server_address[1])) == 1
+        # Docker hands its client's proxy to every container: the check still reads this container's own answer.
+        assert _boot_health(str(failed.server_address[1]), http_proxy=f"http://127.0.0.1:{_free_port()}",
+                            no_proxy="localhost") == 1
         refused = _serve(b"nope", status=500)
         servers.append(refused)
         assert _boot_health(str(refused.server_address[1])) == 0

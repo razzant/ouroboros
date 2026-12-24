@@ -81,6 +81,17 @@ def receipt_anchor(root: Any, task_id: str) -> Optional[Tuple[str, bool, Optiona
     return root_id, True, receipt["revision"]
 
 
+def receipt_closed(root: Any, task_id: str) -> bool:
+    """Whether the receipt of this task's tree says ``closed``: addressed as ``receipt_anchor`` is, no body decoded."""
+    anchor = receipt_anchor(root, task_id)
+    if not anchor or not anchor[1]:
+        return False
+    with open_store(root, write=False) as txn:
+        row = txn.conn.execute("SELECT json_extract(body, '$.swarm_receipt.state') FROM task_bodies WHERE task_id = ?",
+                               (anchor[0],)).fetchone()
+    return row is not None and row[0] == "closed"
+
+
 def result_text_at(root: Any, task_id: str, write_seq: int) -> Optional[str]:
     """Fetch just the answer omitted from a display view, only while its source revision still matches."""
     with open_store(root, write=False) as txn:
@@ -366,14 +377,18 @@ def owing_documents(root: Any, statuses: Iterable[str], owes: Callable[[Dict[str
     return [(stamp, copy.deepcopy(document)) for _, (stamp, document) in sorted(kept.items()) if document is not None]
 
 
-def filtered_list_candidates(root: Any, statuses: Iterable[str], limit: Optional[int]) -> List[Dict[str, Any]]:
-    """Full documents only for the stable page and rows needing an effective overlay.
+def filtered_list_candidates(root: Any, statuses: Iterable[str], limit: Optional[int]) -> Iterator[List[Dict[str, Any]]]:
+    """Full documents only for the stable page and rows needing an effective overlay, a page of ``_PAGE`` at a time.
 
-    A stable row's status/ts cannot change in that overlay (``task_status`` owns
-    the writer's predicate). Its first N matches therefore suffice for a global
-    top N, even when every uncertain row sorts ahead of them. Those other rows
-    still run through the complete effective reader before filtering/limiting.
-    Read selection and bodies in one transaction; preserve task-id tie order.
+    A stable row's status cannot change in that overlay (``task_status`` owns
+    the writer's predicate), so the first N matches by their stored ``ts`` are the
+    page, even when every uncertain row sorts ahead of them. A completion its drive
+    dates otherwise is placed by the stored time until copy-back, as in the list
+    without a status. The uncertain rows run through the complete effective reader
+    before filtering/limiting.
+    The caller keeps what it answers and lets each page go: a store whose rows are not derived yet can hold
+    thousands of uncertain ones, tens of GB decoded together. Selected in one read, each page's bodies in its own;
+    task-id tie order is preserved.
     Old schemas/NULLs fall back per row, without GET writes. Maintenance's
     existing hot_facts job derives legacy NULLs under the body's write_seq CAS.
     """
@@ -381,18 +396,66 @@ def filtered_list_candidates(root: Any, statuses: Iterable[str], limit: Optional
 
     wanted = sorted(set(statuses))
     if not wanted:
-        return []
+        return
     with open_store(root, write=False) as txn:
-        if int(txn.meta("schema_version") or 1) < LIST_VERSION:
-            fetched = _fetch(txn)
-        else:
+        where, params = "1", ()
+        if int(txn.meta("schema_version") or 1) >= LIST_VERSION:
             bound = "" if limit is None else " LIMIT ?"
             params = (*wanted,) if limit is None else (*wanted, int(limit))
             selected = ("SELECT task_id FROM tasks WHERE list_stable=1 "
                         f"AND status IN ({','.join('?' * len(wanted))}) "
                         f"ORDER BY ts DESC, task_id ASC{bound}")
-            fetched = _fetch(txn, f"t.list_stable IS NULL OR t.list_stable=0 OR t.task_id IN ({selected})", params)
-    return _decode(fetched)
+            where = f"t.list_stable IS NULL OR t.list_stable=0 OR t.task_id IN ({selected})"
+        selection = capture(txn.conn, f"SELECT t.task_id FROM tasks AS t WHERE {where}", params, ("task_id",))
+    ids = sorted(row[0] for row in selection.tuples())
+    for start in range(0, len(ids), _PAGE):
+        yield list(documents_by_ids(root, ids[start:start + _PAGE]).values())
+
+
+def _ended_uncertain(txn: Txn, limit: str = "") -> List[str]:
+    """Ended rows held uncertain with no retry pointer: an earlier rule left every ended child here for naming its
+    drive, the present one only a row whose workspace capture is unfinished."""
+    from ouroboros.store_hot_facts import LIST_VERSION
+    from ouroboros.task_status import FINAL_STATUSES
+
+    if int(txn.meta("schema_version") or 1) < LIST_VERSION:
+        return []
+    ended = sorted(FINAL_STATUSES)
+    return [row[0] for row in capture(
+        txn.conn, "SELECT task_id FROM tasks INDEXED BY tasks_list_stable WHERE list_stable=0 AND "
+        f"status IN ({','.join('?' * len(ended))}) AND superseded_by IS NULL AND retry_task_id IS NULL{limit}",
+        ended, ("task_id",)).tuples()]
+
+
+def list_order_due(root: Any, row: Dict[str, Any], _facts: Any, child: bool) -> bool:
+    """One pass over the rows an earlier rule derived (``settle_list_order``); a root without them owes none."""
+    if row.get("state") in ("done", "failed"):  # a failed pass waits for the child to run for another reason
+        return child and row["state"] == "failed"
+    with open_store(root, write=False) as txn:
+        return bool(_ended_uncertain(txn, " LIMIT 1"))
+
+
+def settle_list_order(root: Any, should_stop: Callable[[], bool]) -> Dict[str, Any]:
+    """Derive ``list_stable`` again for those rows, in the maintenance child. No body or ``write_seq`` changes, a
+    racing body writer wins, and a settled row is not selected again: a stopped pass goes on where it stood."""
+    from ouroboros.store_hot_facts import own_document
+    from ouroboros.task_status import stored_list_order_is_final
+
+    with open_store(root, write=False) as txn:
+        ids = _ended_uncertain(txn)
+    items = 0
+    for start in range(0, len(ids), _PAGE // 4):
+        if should_stop():
+            return {"state": "pending", "items": items}
+        with open_store(root, write=False) as txn:
+            page = [(txn.row(task_id, "write_seq"), task_id, txn.body_text(task_id)) for task_id in ids[start:start + _PAGE // 4]]
+        settled = [(seq, task_id) for seq, task_id, body in page
+                   if (document := own_document(task_id, body)[0]) and stored_list_order_is_final(document)]
+        if settled:
+            with open_store(root, write=True) as txn:
+                items += txn.conn.executemany("UPDATE tasks SET list_stable=1 WHERE write_seq=? AND task_id=? "
+                                              "AND list_stable=0", settled).rowcount
+    return {"state": "done", "items": items}
 
 
 def lineage_where(parent: str, root_id: str, *, direct_only: bool,
@@ -817,7 +880,7 @@ def collection_flags(root: Any, task_ids: Iterable[str]) -> Dict[str, Tuple[Opti
 def stable_finals(root: Any, task_ids: Iterable[str]) -> Dict[str, Optional[bool]]:
     """Each stored task's derived ``list_stable`` in ONE read, no body decoded: whether its writer found the stored
     status final with no overlay of the effective reader able to change it (``task_status.stored_list_order_is_final``:
-    no retry or supersession pointer, no effective child overlay, workspace finalization settled). A fact about the
+    no retry or supersession pointer, workspace finalization settled; a child drive changes neither). A fact about the
     row its writer committed with the body, not a fresh read of that body. ``None`` while the row is underived; ``{}``
     below the schema that holds the column. An id the store does not hold with a body, or not a valid id as given,
     is absent."""

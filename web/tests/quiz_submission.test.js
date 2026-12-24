@@ -88,6 +88,25 @@ test('verbatim unsent draft survives full instance destruction and is keyed by t
     } finally { fx.restore(); }
 });
 
+test('a long unsent draft survives a reload whole, also one saved while closing still took a reason', () => {
+    const words = 'Keep every step.\n'.repeat(400);
+    const key = 'ouro_quiz_reply_v1:["t-1","qz-1"]';
+    for (const saved of [null, { v: 1, draft: words, reason: '', attempt: null }]) {
+        const storage = store();
+        let fx = fixture({ storage });
+        if (saved) storage.rows.set(key, JSON.stringify(saved));
+        else edit(fx.decision.buildQuizCard(WS_MSG), words);
+        assert.equal(JSON.parse(storage.rows.get(key)).reason, '', 'a page of the previous version still open here reads it too');
+        fx.restore();
+        fx = fixture({ storage });
+        try {
+            const card = fx.decision.buildQuizCard(WS_MSG);
+            assert.equal(field(card).value, words);
+            assert.equal(card.querySelector('.chat-quiz-storage-note').textContent, '');
+        } finally { fx.restore(); }
+    }
+});
+
 test('emptying the unsent words releases a refusal about them, as the retired Clear did', async () => {
     const storage = store();
     const fx = fixture({ storage, fetchImpl: async () => ({ ok: false, status: 422, json: async () => ({ error: 'refused' }) }) });
@@ -191,20 +210,21 @@ test('the feedback follows the answer it describes: Forget first and quiet, the 
 });
 
 test('unconfirmed attempt survives reload, reads before explicit retry, and replays identical payload despite attempted edits', async () => {
+    const words = `  first\nwords  ${'and every step after them. '.repeat(200)}`;  // an only copy, longer than the old limit
     const storage = store();
     let fx = fixture({ storage, fetchImpl: async () => { throw new Error('lost response'); }, fetchDetail: async () => detail() });
-    let card = fx.decision.buildQuizCard(WS_MSG); edit(card, '  first\nwords  '); choose(card); await turn();
+    let card = fx.decision.buildQuizCard(WS_MSG); edit(card, words); choose(card); await turn();
     const original = sent(fx)[0]; fx.restore();
     let reads = 0;
     fx = fixture({ storage, fetchDetail: async () => { reads++; return detail(); } });
     try {
         card = fx.decision.buildQuizCard(WS_MSG); await turn();
         assert.equal(fx.calls.length, 0, 'reload only reads; never resends'); assert.equal(reads, 1);
-        assert.equal(field(card).value, '  first\nwords  ');
+        assert.equal(field(card).value, words);
         edit(card, 'replacement must not be sent');
         card.querySelectorAll('.chat-quiz-option')[0].click(); await turn();
         assert.equal(fx.calls.length, 0);
-        assert.equal(field(card).value, '  first\nwords  ');
+        assert.equal(field(card).value, words);
         card.querySelector('.chat-quiz-retry').click(); await turn();
         assert.equal(reads, 2, 'the retry gets a new canonical read');
         assert.deepEqual(sent(fx)[0], original);

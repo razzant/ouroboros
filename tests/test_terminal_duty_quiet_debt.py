@@ -294,6 +294,44 @@ def test_open_attempts_and_projections_keep_separate_quiet_summaries(env, monkey
     assert duty_records(caplog) == [] and len(published(env, duty.ATTEMPTS)) == 1
 
 
+@pytest.mark.parametrize("failing", ["the recovery of an attempt", "the projection of a cost"])
+def test_a_pass_that_failed_on_one_task_leaves_nothing_in_memory(env, monkeypatch, failing):
+    """The pass runs without end and reads the whole results of the tasks it settles. Freed as it returns, not by a
+    full collection, which the server makes rarely: also when the same failure stands and nothing is logged for it."""
+    import gc
+    import weakref
+
+    from supervisor import task_ownership
+    from tests.test_usage_abandoned_reconciliation import _attempt
+
+    child(env)
+    if failing == "the recovery of an attempt":
+        _attempt(env, provider="claudexor")
+        monkeypatch.setattr("ouroboros.llm_claudexor.recover_model_attempt",
+                            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("probe failed")))
+    else:
+        attempt(env, "child")
+        monkeypatch.setattr(done, "_refresh_terminal_task_cost",
+                            lambda *a, **k: (_ for _ in ()).throw(PermissionError(errno.EACCES, "denied")))
+    passes = []
+
+    class Watched(task_ownership.TaskOwnershipRead):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            passes.append(weakref.ref(self))
+
+    monkeypatch.setattr(task_ownership, "TaskOwnershipRead", Watched)
+    monkeypatch.setattr(duty.log, "disabled", True)  # pytest's handlers keep a logged exception; the server's keep none
+    gc.collect()
+    gc.disable()
+    try:
+        for _pass in range(3):
+            reconcile_abandoned_usage(env.root)
+        assert passes and not any(gone() for gone in passes)
+    finally:
+        gc.enable()
+
+
 @pytest.mark.parametrize("unproven", ["live_after_probe", "release_race_lost", "terminalize_race_lost"])
 def test_an_attempt_outcome_this_pass_did_not_prove_keeps_its_last_reason(env, monkeypatch, caplog, unproven):
     from tests.test_usage_abandoned_reconciliation import _attempt
