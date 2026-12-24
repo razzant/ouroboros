@@ -73,6 +73,19 @@ def test_each_seat_gets_the_chapters_of_the_declared_file_as_its_own_window_hold
     assert request.policy["native_mandatory_read_chars"] >= reading  # the room its conversation gives up is the ordered reading
 
 
+def test_a_long_talk_never_takes_the_chapters_from_a_continued_seat(council, monkeypatch):
+    """The second question leaves no room for the first one beside the chapters: the seat goes out fresh with the same
+    pack, byte for byte, and never keeps the old talk in place of the rules."""
+    monkeypatch.setattr(reviewer_window, "reviewer_context_window", lambda _model, **_binding: SizedWindow(200_000))
+    substrate = council.install({"wide": CLEAN})
+    ctx = council.make_ctx(active_workspace=False)
+    _write(ctx, affected_paths=["ouroboros/loop.py"], ask=["wide"], reason="one module", message="first " + "a" * 100_000)
+    _call(ctx, ask=["wide"], message="second " + "b" * 100_000)
+    first, second = (call["request"].slot_messages["wide"] for call in substrate.calls)
+    assert _user_text(first[0]["content"]) == _user_text(second[0]["content"]) and OWNED in _user_text(second[0]["content"])
+    assert "a" * 1_000 in _user_text(first[-1]["content"]) and "b" * 1_000 in _user_text(second[-1]["content"])
+
+
 def test_a_later_revision_that_declares_another_file_changes_what_the_council_reads(council):
     substrate = council.install({"wide": CLEAN, "narrow": CLEAN, "reader": CLEAN})
     ctx = council.make_ctx(active_workspace=False)

@@ -417,7 +417,6 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
     stay as admitted. ``place_copies=False`` (a preview that sends nothing) places none."""
     from ouroboros import body_candidate
     from ouroboros.owner_words import objective_author_text
-    from ouroboros.review_execution import _messages_char_count
     from ouroboros.tools.plan_dialogue import (
         RoomReading, attach_own_dialogue, dialogue_slot_inputs, render_dialogue, seat_line, session_copies, session_input_limits)
     from ouroboros.tools.review_helpers import review_wave_binding_fence
@@ -457,9 +456,10 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
     author = objective_author_text(ctx)  # one typed fact per task: byte-stable across its asks (the cached prefix)
     limits = session_input_limits(slots)
 
-    def standing(sid: str, beside: int) -> str:
-        """A packet seat's stable part, in what its own window leaves beside ``beside`` characters of this ask."""
-        return prompts.packet(4 * int(caps[sid]) - beside - len(seat_line(sid)) if sid in caps else None)
+    def standing(sid: str) -> str:
+        """A packet seat's stable part, in what its own window leaves beside this ask's content. Earlier asks take nothing
+        from it: a continued seat whose transcript no longer fits beside it goes out fresh, with the whole pack."""
+        return prompts.packet(4 * int(caps[sid]) - len(contents[sid]) - len(seat_line(sid)) if sid in caps else None)
 
     def deliver(seats: List[Participant], manifest: Mapping[str, Any], room: Any, frame: str, *, admitting: bool = True) -> None:
         # One reading of the room serves every seat. The deliveries are built without its rows: each seat's own fit puts
@@ -485,12 +485,11 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
                     # continued from an earlier ask carries the CURRENT one, so the governance pack
                     # reaches it the moment the plan becomes a body plan (DESIGN §3, Q4=A).
                     if transcript and str(transcript[0].get("role") or "") == "system":
-                        beside = _messages_char_count(transcript[1:]) + len(contents[sid])
-                        transcript = [{"role": "system", "content": standing(sid, beside)}, *transcript[1:]]
+                        transcript = [{"role": "system", "content": standing(sid)}, *transcript[1:]]
                     slot_messages[sid] = [*transcript, {"role": "user", "content": contents[sid]}]
                     continued[sid] = True
             one = dialogue_slot_inputs(
-                [participant.slot], system_prompt="" if slot_retrieves(participant.slot) else standing(sid, len(contents[sid])),
+                [participant.slot], system_prompt="" if slot_retrieves(participant.slot) else standing(sid),
                 user_content=contents[sid], session_task=session_tasks[sid],
                 manifest=manifest, slot_messages={sid: slot_messages[sid]} if sid in slot_messages else {},
                 native_mandatory_chars=len(session_prompt) + (prompts.pack.reading_chars if prompts.pack else 0) + len(contents[sid]),

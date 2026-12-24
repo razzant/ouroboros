@@ -83,6 +83,13 @@ def test_the_declared_files_choose_the_chapters_however_the_plan_spells_them():
     unknown = reads("ouroboros/not_written_yet.py", "https://example.org/a/b.py", "tests/test_not_written_yet.py")
     assert "No chapter owns `ouroboros/not_written_yet.py`." in unknown and "example.org" not in unknown
     assert "No chapter owns `loop.py`." in reads("loop.py")  # a section names it, and still nobody owns a bare name
+    # A clone's folder can carry the package's name; a pattern stands for its folder; a new folder's name is a common word.
+    assert reads("/home/u/ouroboros/server.py") == reads("server.py") and owned("docs/architecture/04-server-api-endpoints.md") in reads("server.py")
+    assert reads("ouroboros/gateway/**") == reads("ouroboros/gateway/*.py") == reads("ouroboros/gateway")
+    fresh = reads("ouroboros/plan/")
+    assert "No chapter owns `ouroboros/plan/`." in fresh and "Start here" not in fresh and reads("ouroboros/plan") == fresh
+    assert "This ask declares no file of the body" in reads("/Users/x/Ouroboros/repo")
+    assert "No chapter owns `ouroboros/" in reads(f"ouroboros/{'x' * 300}.py")  # a name the filesystem refuses is no failure
     planning = "docs/architecture/06-5-planning-memory-and-skills.md"  # by the file's own row, before its domain's
     assert owned(planning) in reads("ouroboros/tools/plan_packet.py") and planning not in reads(
         "ouroboros/review_ledger.py").split("## Body map", 1)[0]

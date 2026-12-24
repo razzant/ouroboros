@@ -14,6 +14,8 @@ them, and the packet index of both books with line ranges, by which it can ask f
 
 from __future__ import annotations
 
+import itertools
+import os
 import pathlib
 from collections import Counter
 from dataclasses import dataclass
@@ -58,21 +60,30 @@ class BookSource:
 
 
 def _body_path(root: pathlib.Path, declared: Any) -> str:
-    """A declared path as the body's repository spells it (a folder with its slash). A plan may name a file of a
-    candidate or a clone by its full path: its place here is the longest tail that begins at a top entry of the installed
-    body and, where one does, lies in a folder the body has."""
+    """A declared path as the body's repository spells it, a folder with its slash; ``""`` for what names no place in it.
+
+    A plan may name a file of a candidate or a clone by its full path, so its place is the longest tail that begins at a
+    top entry of the installed body: one that exists here, else one whose folder does. A pattern stands for the folder it
+    begins in, and a new name without a suffix is a folder too: its bare word would match half of the books."""
     from ouroboros.tools.plan_evidence import _split_selector
     from ouroboros.tools.plan_spec import _is_path_locator
 
     locator = _split_selector(str(declared or "").strip())[0].replace("\\", "/")
     parts = [part for part in locator.split("/") if part not in ("", ".")] if _is_path_locator(locator) else []
-    if not parts:
+    fixed = list(itertools.takewhile(lambda part: not set("*?[") & set(part), parts))
+    if not fixed:
         return ""
     top = {entry.name for entry in root.iterdir()}
-    tails = ["/".join(parts[at:]) for at, part in enumerate(parts) if part in top]
-    path = next((tail for tail in tails if (root / tail).parent.is_dir()), tails[0] if tails else
-                parts[-1] if pathlib.PurePath(locator).is_absolute() else "/".join(parts))
-    return f"{path}/" if (root / path).is_dir() else path
+    tails = ["/".join(fixed[at:]) for at, part in enumerate(fixed) if part in top]
+    # ``os.path`` answers False where the filesystem refuses the name itself (over-long)
+    placed = ([tail for tail in tails if os.path.exists(root / tail)]
+              or [tail for tail in tails if os.path.isdir((root / tail).parent)] or tails)
+    absolute = pathlib.PurePath(locator).is_absolute()
+    path = placed[0] if placed else "/".join(fixed[-1:] if absolute else fixed)
+    named = "." in path.rsplit("/", 1)[-1] or os.path.isfile(root / path)
+    if absolute and not placed and not named:
+        return ""  # the root of some checkout, or a place outside every one
+    return path if named and len(fixed) == len(parts) and not os.path.isdir(root / path) else f"{path}/"
 
 
 def plan_sources(root: pathlib.Path, architecture: Any, handbook: Any, manifest: Any,
