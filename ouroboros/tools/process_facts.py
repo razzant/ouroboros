@@ -480,7 +480,8 @@ def _prepare_process_environment(ctx, name, arguments, held, kept):
         reason = str(exc) if isinstance(exc, ScratchPlaceRefused) else type(exc).__name__ + (
             f": {os.strerror(number)}" if isinstance(number, int) else "")
         return None, _settings_refusal("error", "TOOL_ERROR", (
-            f"SECRET_FILES_PREPARATION_FAILED: the command did not run, no private file could be made ({reason})."))
+            "SECRET_FILES_PREPARATION_FAILED: the command did not run, "
+            f"its private files could not be made ({reason})."))
 
 
 @contextlib.contextmanager
