@@ -133,9 +133,9 @@ def effective_finalization_reserve_sec(ctx: Any) -> float:
 
 def _format_reserve_span(seconds: float) -> str:
     sec = max(0.0, float(seconds))
-    if sec >= 60.0 and abs(sec - round(sec / 60.0, 1) * 60.0) < 0.5:
+    if sec >= 60.0 and abs(sec - round(sec / 60.0, 1) * 60.0) < 0.05:
         return f"{sec / 60.0:.1f} min"
-    return f"{round(sec)} s" if abs(sec - round(sec)) < 0.05 else f"{sec:.1f} s"
+    return f"{round(sec)} s"
 
 
 def finalization_reserve_fact(
@@ -143,17 +143,21 @@ def finalization_reserve_fact(
 ) -> Tuple[str, str]:
     """Single-source conditional finalization-reserve fact and one-time gloss."""
     reserve = max(0.0, float(reserve_sec))
+    if reserve <= 0.0:
+        head = ("at or past nearer effective bound (no finalization reserve)"
+                if remaining_sec <= 0.0 else "no finalization reserve (0 s)")
+        return head, ""
     span = _format_reserve_span(reserve)
     if remaining_sec <= 0.0:
-        head = f"at nearer explicit bound ({span} finalization reserve elapsed)"
+        head = f"at or past nearer effective bound ({span} finalization reserve elapsed)"
     elif remaining_sec <= reserve:
-        head = f"in finalization reserve ({span} before the nearer explicit bound)"
+        head = f"in finalization reserve (last {span} before the nearer effective bound)"
     elif at_iso:
-        head = f"finalization reserve starts ~{at_iso} ({span} before the nearer explicit bound)"
+        head = f"finalization reserve starts ~{at_iso} ({span} before the nearer effective bound)"
     else:
-        head = f"finalization reserve is the last {span} before the nearer explicit bound"
-    gloss = (" (a returned round in the reserve may trigger one tool-less final request, "
-             "while a call running at the bound is cut without running its tools or another request)")
+        head = f"finalization reserve is the last {span} before the nearer effective bound"
+    gloss = (" (at a round boundary in the reserve the host may ask for a final answer without running "
+             "ordinary host tools, and if a bound interrupts a model call its tools are skipped with no further request)")
     return head, gloss
 
 
@@ -1442,7 +1446,7 @@ def build_time_budget_note(ctx: Any) -> Optional[PacingNote]:
     text = (
         f"[TIME BUDGET — {selected_label} remaining crossed]\n"
         f"Elapsed: ~{elapsed/60:.1f} min | Remaining: ~{remaining_clamped/60:.1f} min | {time_axis}\n"
-        f"Host finalization: {reserve_head}."
+        f"Host: {reserve_head}."
         + (_WORKSPACE_DELIVERY_FACT if selected_label == "10%" and _workspace_delivery(ctx) else "")
     )
     return PacingNote(text=text, checkpoint={

@@ -1219,12 +1219,12 @@ def _maybe_deadline_local_finalize(
 ) -> Optional[Tuple[str, Dict[str, Any], Dict[str, Any]]]:
     """Loop-local graceful finalization on an explicit task deadline or execution budget.
 
-    When a round returns within the finalization reserve on an explicit calendar
+    When a round boundary enters the finalization reserve on an explicit calendar
     ``deadline_at`` or API/CLI ``execution_timeout_sec`` (#939) — and neither an
-    elapsed bound nor a lost answer bars a fresh send — request one tool-less final
-    answer. A call still running at the bound is cut by the stream watchdog without
-    another model call. Never fires without an explicit bound; confirmed waits extend
-    only the execution budget."""
+    elapsed bound nor a lost answer bars a fresh send — ask for a final answer
+    without executing ordinary host tools. If a bound interrupts an in-flight model
+    call, its tools are skipped and no further model call is made. Never fires
+    without an explicit bound; confirmed waits extend only the execution budget."""
     remaining = local_deadline_remaining(tools._ctx, ctx)
     if remaining is None or remaining > task_pacing.effective_finalization_reserve_sec(tools._ctx):
         return None
