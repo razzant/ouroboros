@@ -1,0 +1,109 @@
+{
+  "id": "appearance",
+  "name": ["Язык, тема и уведомления", "Language, theme and notifications"],
+  "sub": [
+    "Выбор светлой или тёмной темы, масштаба окна, языка интерфейса и уведомлений.",
+    "Light or dark theme, interface size, display language and device notifications."
+  ],
+  "min": 3,
+  "what": [
+    "На страницах `Appearance` и `Notifications` настраивают вид, язык и оповещения Ouroboros.",
+    "`Appearance` and `Notifications` control how Ouroboros looks, which language it uses and how it alerts you."
+  ],
+  "need": [
+    [
+      "Для перевода интерфейса на любой язык, кроме английского, нужна модель `Light` или `Main model`.",
+      "Any non-English interface language needs a `Light` or `Main model` to translate."
+    ]
+  ],
+  "when": [
+    [
+      "Вы хотите переключить светлую или тёмную тему и изменить масштаб интерфейса.",
+      "You want to switch between light and dark themes or adjust the interface size."
+    ],
+    [
+      "Вы хотите перевести меню и надписи программы на русский или другой язык.",
+      "You want menus and system labels in Russian or another language."
+    ],
+    [
+      "Вы хотите получать уведомления, когда Ouroboros задаёт вопрос или заканчивает задачу.",
+      "You want alerts when Ouroboros asks a question or finishes a task."
+    ]
+  ],
+  "steps": [
+    {
+      "t": ["Настройте тему и масштаб", "Set theme and interface size"],
+      "p": [
+        "Откройте `Settings` → `Appearance`. Выберите светлую, тёмную или системную тему и настройте масштаб интерфейса ползунком `Size`.",
+        "Open `Settings` → `Appearance`. Pick a light, dark or system theme and adjust the interface size with `Size`."
+      ]
+    },
+    {
+      "t": ["Выберите язык интерфейса", "Choose the interface language"],
+      "p": [
+        "На той же странице выберите язык в списке `Language`, а если нужного нет, нажмите `Other…` и введите название. Перевод делает модель, а пока он готовится, надписи остаются на английском.",
+        "On the same page, pick a language under `Language`, or choose `Other…` and type its name. A model translates the labels in the background, and until it finishes they stay in English."
+      ]
+    },
+    {
+      "t": ["Включите нужные уведомления", "Enable device notifications"],
+      "p": [
+        "Откройте `Notifications` в настройках и включите `Notify me on this device`. Отметьте нужные события, настройте звук и проверьте работу кнопкой `Send a test`.",
+        "Open `Notifications` in settings and turn on `Notify me on this device`. Pick the events you want, adjust sound options and click `Send a test`."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "`Theme`, `Size` и настройки уведомлений действуют только на этом устройстве, а `Language` (язык интерфейса) меняется сразу везде.",
+      "`Theme`, `Size` and notification settings apply only to this device, while `Language` applies everywhere."
+    ],
+    [
+      "Смена языка в `Language` переводит меню, кнопки и системные сообщения. В чате Ouroboros отвечает на том языке, на котором вы пишете.",
+      "Changing `Language` translates menus, buttons and system messages. Ouroboros keeps replying in the language you write in."
+    ],
+    [
+      "По умолчанию текст сообщения в уведомлении скрыт: на экране видно только то, какое событие произошло.",
+      "Message text is hidden in alerts by default: notifications show only what type of event happened."
+    ],
+    [
+      "Уведомления приходят только о новых событиях: при обновлении страницы старые сообщения не повторяются.",
+      "Alerts fire only for live events: reloading the window never replays older notifications."
+    ],
+    [
+      "В программе размер интерфейса меняют клавиши `Cmd` или `Ctrl` вместе с `+`, `−` и `0`.",
+      "In the desktop app, `Cmd` or `Ctrl` with `+`, `−` and `0` changes the interface size."
+    ]
+  ],
+  "fix": [
+    {
+      "q": [
+        "После выбора нового языка надписи остались на английском",
+        "Menus stay in English after picking another language"
+      ],
+      "a": [
+        "Для перевода нужна модель `Light` или `Main model`, или перевод ещё не закончился. Проверьте выбранные модели на странице `Settings` → `Models`.",
+        "A `Light` or `Main model` is missing or still translating. Check your model on `Settings` → `Models`."
+      ]
+    },
+    {
+      "q": ["Уведомления не появляются поверх других окон", "Notifications appear only inside the app window"],
+      "a": [
+        "У программы нет разрешения на системные баннеры. Разрешите уведомления для Ouroboros в настройках системы или браузера.",
+        "The system or browser blocked notification permission. Allow alerts for Ouroboros in system or browser settings."
+      ]
+    },
+    {
+      "q": ["Перевод кнопки звучит неудачно", "A translated label reads badly"],
+      "a": [
+        "Откройте `Translations` на странице `Appearance`: перевод можно создать заново, выгрузить или загрузить свой.",
+        "Open `Translations` on the `Appearance` page: you can create the translation again, export it or import your own."
+      ]
+    }
+  ],
+  "rel": ["start", "tour", "models", "circles"],
+  "keys": [
+    "оформление, дизайн, палитра, шрифты, крупнее, мельче, ночной режим, колокольчик, локализация",
+    "night mode, dark mode, font size, zoom, scaling, localization, palette, chime, ringtone"
+  ]
+}

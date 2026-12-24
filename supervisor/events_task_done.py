@@ -770,7 +770,11 @@ def _finish_task_done_dispatch(
                 foreground_notice = notice
 
     from ouroboros.obligations import drive_finished
-    drive_finished(ctx.DRIVE_ROOT, {**task, "id": task_id}, final_task_result)
+
+    try:  # a receipt, not the ending: one the held store refuses stays owed to the next start, never the worker's slot
+        drive_finished(ctx.DRIVE_ROOT, {**task, "id": task_id}, final_task_result)
+    except Exception:
+        log.warning("The drive receipt of %s stays for the next start", task_id, exc_info=True)
     from ouroboros.model_wait import record_execution_close
     from ouroboros.task_status import SETTLED_STATUSES
     from ouroboros.terminal_time import terminal_time_fact
