@@ -1605,10 +1605,12 @@ test('that no cause was recorded is said last: of an attempt that left neither a
     for (const numbered of [{ task_attempt: 1 }, {}]) {
         const wordless = (room, seconds) => room.log({ type: 'task_done', task_id: 'kid', status: 'failed', ts: AT(seconds),
             outcome_axes: { lifecycle: { status: 'failed' } }, ...numbered });
-        await kidRoom(() => ({ messages: [note] }), async (room) => {
+        for (const started of [false, true]) await kidRoom(() => ({ messages: [note] }), async (room) => {
             await room.refresh();
+            if (started) room.log({ type: 'task_started', task_id: 'kid', task_attempt: 1, ts: AT(5) });  // the card's attempt is known
             wordless(room, 40);
-            assert.deepEqual([room.phase(), collapsedOf(room)], ['cancelled', UNRECORDED], 'its last step is no reason');
+            assert.deepEqual([room.phase(), collapsedOf(room)], ['cancelled', UNRECORDED],
+                `its last step is no reason ${JSON.stringify({ started, ...numbered })}`);
         });
         for (const [kind, [extra, said]] of Object.entries(words)) for (const first of [true, false]) {
             await kidRoom(() => ({ messages: [note] }), async (room) => {
