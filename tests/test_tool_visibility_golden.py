@@ -473,7 +473,7 @@ def test_a_description_edit_does_not_move_the_record(tmp_path, monkeypatch):
 
     def reworded(self):
         loaded = real(self)
-        return ToolCatalog((loaded.origin_for(name), replace(entry, schema={
+        return ToolCatalog((loaded.origins[name], replace(entry, schema={
             **entry.schema, "description": f"{entry.schema.get('description', '')} Reworded."}))
             for name, entry in loaded.entries.items())
 
