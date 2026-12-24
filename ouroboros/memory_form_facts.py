@@ -904,8 +904,9 @@ def whole_text(kind):
 
 
 def holding_lines(held, *, short=False):
-    """Host facts only: kinds and, in a full receipt, their source counts; ``short`` (Nano and retained ``physical_floor``
-    stages) shows the totals alone. Where the weight lies is ``memory_waiting.heaviest_line``'s."""
+    """Host facts only: kinds, their source counts and the largest addressable units. A full receipt merges kinds at a
+    reader and names up to three largest distinct readers, rooms and ranges holding counted rows; ``short`` (Nano and
+    retained ``physical_floor`` stages) shows only the totals by kind."""
     kinds = []
     for kind, tokens in held["tokens"].items():
         whole = whole_text(kind)
@@ -923,4 +924,6 @@ def holding_lines(held, *, short=False):
         if kind == "owner words in other rooms":
             detail.append("whole until I close their conversation with a page")
         kinds.append(f"{kind} {tokens:,}{whole}" + (" (" + "; ".join(detail) + ")" if detail else ""))
-    return [HOLDING + ": " + ", ".join(kinds) + "."]
+    line = HOLDING + ": " + ", ".join(kinds) + "."
+    return [line] if short else [line, *(
+        f"{tokens:,} tokens, {description}" for tokens, description in held["largest"])]

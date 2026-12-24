@@ -86,12 +86,6 @@ def _page(units):
     return next(unit["view_address"] for unit in units if str(unit.get("view_address", "")).startswith("F5:"))
 
 
-def _forms_page(kwargs):
-    """My second look, where page one (``look``) says my memory's forms begin: my memory by place stands before them."""
-    places = json.loads(_result(kwargs["messages"], "look"))["memory_by_place"]
-    return _view("forms", inspect=True, offset=places["view_address_from"])
-
-
 def _pointer(address):
     return f"page; memory_read(node_id='{address.partition(':')[2]}')"
 
@@ -480,7 +474,7 @@ def test_a_cold_restore_brings_my_forms_and_my_ask_to_the_new_context(work, tmp_
 
     def look_then_fold(kwargs):  # the page form I choose and the exact source of the shorter reading
         inspected = json.loads(_result(kwargs["messages"], "look"))
-        pages.append(_page(json.loads(_result(kwargs["messages"], "forms"))["units"]))
+        pages.append(_page(inspected["units"]))
         unit = next(unit for unit in inspected["units"] if unit.get("kind") == "tool")
         refs.update(checkpoint_ref=inspected["restore_checkpoint"], unit_id=unit["unit_id"], raw_sha256=unit["raw_sha256"])
         return _fold("fold", pages[-1])
@@ -493,7 +487,7 @@ def test_a_cold_restore_brings_my_forms_and_my_ask_to_the_new_context(work, tmp_
     write_task_result(w.ctx.drive_root, TASK, "running")
     w.ctx.owner_wait_callback = park
     with pytest.raises(Restart):
-        w.sends(_move("small"), _view("look", inspect=True), _forms_page, look_then_fold, then_wait)
+        w.sends(_move("small"), _view("look", inspect=True), look_then_fold, then_wait)
     folded = w.sent[-1]
     assert (folded.mode, folded.profile) == ("low", "task_local_low") and parked.get("wait_id")
     assert _pointer(pages[0]) in json.dumps(folded.system) and PAGE not in json.dumps(folded.system)
@@ -611,7 +605,8 @@ def test_an_existing_form_is_never_dropped_for_its_price(work, monkeypatch):
     pages, real = [], cf._request_tokens
 
     def look_then_fold(kwargs):
-        pages.append(_page(json.loads(_result(kwargs["messages"], "forms"))["units"]))
+        inspected = json.loads(_result(kwargs["messages"], "look"))
+        pages.append(_page(inspected["units"]))
         return _fold("fold", pages[-1], MAX_RETURN)
 
     def priced(system, *args, **kwargs):
@@ -619,8 +614,8 @@ def test_an_existing_form_is_never_dropped_for_its_price(work, monkeypatch):
         return 10**9 if pages and _pointer(pages[0]) in text else real(system, *args, **kwargs)
 
     monkeypatch.setattr(cf, "_request_tokens", priced)
-    _start, _moved, _looked, _forms, decided = work.start().sends(
-        _move("small"), _view("look", inspect=True), _forms_page, look_then_fold, DONE)
+    _start, _moved, _looked, decided = work.start().sends(
+        _move("small"), _view("look", inspect=True), look_then_fold, DONE)
     assert (decided.mode, decided.profile) == ("max", "owner_max")
     assert _pointer(pages[0]) in json.dumps(decided.system) and PAGE not in json.dumps(decided.system)
     assert work.ctx._view_forms == pages  # my choice stands; nothing was struck for its price
@@ -637,11 +632,12 @@ def test_my_chosen_page_form_lets_the_ask_take_max(work):
     pages = []
 
     def look_then_fold(kwargs):
-        pages.append(_page(json.loads(_result(kwargs["messages"], "forms"))["units"]))
+        inspected = json.loads(_result(kwargs["messages"], "look"))
+        pages.append(_page(inspected["units"]))
         return _fold("fold", pages[-1], MAX_RETURN)
 
-    start, moved, _looked, _forms, decided = work.start().sends(
-        _move("small"), _view("look", inspect=True), _forms_page, look_then_fold, DONE)
+    start, moved, _looked, decided = work.start().sends(
+        _move("small"), _view("look", inspect=True), look_then_fold, DONE)
     assert (start.model, start.mode) == ("primary", "max") and work.page in json.dumps(start.system)
     assert (moved.model, moved.mode, moved.profile) == ("small", "low", "task_local_low")
     assert (decided.model, decided.mode, decided.profile, decided.told) == ("small", "max", "owner_max", "max")
@@ -651,7 +647,7 @@ def test_my_chosen_page_form_lets_the_ask_take_max(work):
     assert LONG not in decided.text and SHORT not in decided.text
     assert f"{TOLD} with compact_context mode:max, is not taken on this request:" not in decided.text
     assert f"{TOLD} with compact_context mode:max, did not go on this attempt:" not in decided.text
-    assert work.ctx._view_forms == pages and work.refused == [] and len(work.sent) == 5
+    assert work.ctx._view_forms == pages and work.refused == [] and len(work.sent) == 4
     assert getattr(work.ctx, "_max_wish", None) is None and work.ctx.active_context_mode == "max"
 
 

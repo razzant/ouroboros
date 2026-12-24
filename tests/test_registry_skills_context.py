@@ -296,9 +296,8 @@ def _lowered_start(tmp_path, *, immune, extra=0):
     """``(core, owner row, registry)``: two story pages, my earlier reply and a 36,000-character owner row beside an
     authored registry at a known 240K window (density 1, reply reserve 8,192); fixed resident bytes put this shape's
     edge there, and ``extra`` more resident tokens move it toward Nano. The resident Body Map (26.11.2026) changed
-    this core's governance bytes: the fixed part moved from 24,352 to 24,252 (scanned again when the receipt came to name
-    my heaviest places, a line that yields to the window: the registry outline starts at ``extra`` -18, Nano at 6,261, the
-    refusal at 6,466)."""
+    this core's governance bytes: the fixed part moved from 24,352 to 24,252 (scanned: the registry outline starts at
+    ``extra`` -24, Nano at 6,254, the refusal at 6,470)."""
     _sources(tmp_path, "# Registry\n\n## Source\n" + "authored caveat. " * 1500)
     part = _build_registry_section(SimpleNamespace(drive_path=lambda rel: tmp_path / rel))
     owner = dict(syn.spoken(1, "human", 36_000), owner_side=True, carried=False, immune=immune)
@@ -331,9 +330,9 @@ def test_a_start_lowered_from_max_pays_its_whole_receipt_with_the_registry_outli
     assert "F7" not in roomier.projection(roomier.initial_mode).memory_facts["floor"]["steps"]
 
 
-@pytest.mark.parametrize("extra", [6_270, 6_300])
+@pytest.mark.parametrize("extra", [6_260, 6_300])
 def test_a_start_whose_own_low_view_cannot_fit_takes_the_ordinary_nano_its_own_view_holds(tmp_path, extra):
-    """More resident bytes: the completed Low view, route receipt included, overflows by 10-40 tokens, while the
+    """More resident bytes: the completed Low view, route receipt included, overflows by 6-46 tokens, while the
     start's own lowered Nano view fits with the protected owner row whole. Before, Low's shortest view priced with a
     generic Nano note seemed to fit, so the start never reached Nano and refused."""
     core, owner, _part = _lowered_start(tmp_path, immune=True, extra=extra)

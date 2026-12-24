@@ -658,9 +658,7 @@ def test_holding_counts_hidden_untold_words_and_ranks_units_with_readers():
 
 
 @pytest.mark.parametrize("mode,physical", [("low", ""), ("nano", ""), ("low", "F7"), ("low", "F6a")])
-def test_holding_note_counts_its_sources_only_above_the_physical_floor(mode, physical):
-    """The totals by kind carry their source counts only there, and Nano has the heaviest places in their stead; no form of
-    the note prints a reader of what weighs: a place comes with the item of a telling that takes it."""
+def test_holding_note_keeps_unit_readers_only_above_the_physical_floor(mode, physical):
     page = syn.pages(1, 4000)[0]
     remote = syn.conversation(1, words=2, word_chars=5000)
     for word in remote["rooms"][0]["words"]:
@@ -674,13 +672,11 @@ def test_holding_note_counts_its_sources_only_above_the_physical_floor(mode, phy
         cuts.append(("F6a", (remote["key"],)))
     note = mf.floor_note(mv.FloorLevel(tuple(cuts)), mode=mode, snapshot=snap,
                          window_tokens=200000, tool_names=["enable_tools"])
-    totals, places = ([line for line in note.splitlines() if line.startswith(start)] for start in (
-        "Holding the room (tokens):", "Heaviest where Max is decided"))
-    assert (len(totals), len(places)) == (int(mode != "nano"), 1)
-    assert not any("memory_read(" in line for line in totals + places) and ('{"' in places[0]) is (mode != "nano")
-    if totals:
-        assert "untold in other conversations" in totals[0]
-        assert ("(" in totals[0].removeprefix("Holding the room (tokens):")) is not bool(physical)
+    holding = note[note.index("Holding the room (tokens):"):].splitlines()
+    assert "untold in other conversations" in holding[0]
+    compact = mode == "nano" or bool(physical)
+    assert any("tokens, " in line and "memory_read(" in line for line in holding) is not compact
+    assert ("(" in holding[0].removeprefix("Holding the room (tokens):")) is not compact
     if mode == "nano":
         assert "(enable_tools loads memory_read if permitted)" in note
 
@@ -783,8 +779,9 @@ def test_view_facts_do_not_publish_working_parts_and_keep_the_note_bytes(tmp_pat
         "Low cuts for the window (200000 tokens). Reduced forms — my telling: none; host facts: none; "
         "emergency without my telling: story openings: 2 lines/1 sources. Read sources with memory_read.\n"
         "Holding the room (tokens): pages without part 91 (3 records without lead).\n"
-        "Heaviest where Max is decided (tokens, + my human's words, and the one item of a telling's over that takes it): "
-        "my records, Main 91 {\"tellings_of\": {\"room_id\": \"1\"}}; every place: compact_context(inspect=true)."
+        "31 tokens, pages without part, Main page-000: memory_read(node_id='page-000')\n"
+        "30 tokens, pages without part, Main page-001: memory_read(node_id='page-001')\n"
+        "30 tokens, pages without part, Main page-002: memory_read(node_id='page-002')"
     )
     assert mf.floor_note(level, window_tokens=200000, mode="low", snapshot=snap).encode() == note.encode()
     ctx = SimpleNamespace(drive_root=tmp_path, task_id="receipt", task_attempt=1)

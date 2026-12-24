@@ -847,8 +847,8 @@ def test_lows_target_never_counts_the_windows_cut_of_my_humans_words():
     low = dict(mode="low", owner_mode="low", window_tokens=300_000, known_window=True,
                output_reserve=65_536, ratio=1)
 
-    def price(level, fixed=225_000):  # at a physical edge the line of my heaviest places has yielded already
-        drawn = mf.render_view_for_mode(snap, **low, non_memory_tokens=fixed, level=level, shortest=True)
+    def price(level, fixed=225_000):
+        drawn = mf.render_view_for_mode(snap, **low, non_memory_tokens=fixed, level=level)
         return mf.view_tokens(drawn.story) + mf.view_tokens(drawn.room)
 
     tight, wider = price(grouped), price(separate)

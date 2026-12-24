@@ -1355,23 +1355,20 @@ def _room_text(room: Mapping[str, Any], gone: Mapping[str, List[str]], part=_ren
     return lines.text()
 
 
-def room_block_chars(snapshot: MemoryViewSnapshot, gone: Mapping[str, Tuple[str, ...]], each: Any = None) -> int:
+def room_block_chars(snapshot: MemoryViewSnapshot, gone: Mapping[str, Tuple[str, ...]]) -> int:
     """``json_chars(_room_text(snapshot.room, gone))`` from its runs (``_room_runs``): each run's escaped characters and
     lines are taken once per key on this snapshot, and lines join by a newline, two escaped characters (the escape is
-    per character). A new level so prices only the runs whose form it changed; delivery still draws the room whole.
-    ``each(characters, kind, sources, form)`` sees every run with its line ends (``memory_waiting.memory_places``)."""
+    per character). A new level so prices only the runs whose form it changed; delivery still draws the room whole."""
     from ouroboros.memory_view_work import snapshot_works
 
     runs, total = snapshot.__dict__.setdefault("_room_runs", {}), [0, 0]
 
-    def put(key, make, *how):
+    def put(key, make, *_how):
         if key not in runs:
             counted("view_pieces", key=(id(snapshot), ("room run", key)))
             drawn = make()
             runs[key] = sum(map(json_chars, drawn)), len(drawn)
         total[0], total[1] = total[0] + runs[key][0], total[1] + runs[key][1]
-        if each is not None:
-            each(runs[key][0] + 2 * runs[key][1], *how)
     _room_runs(snapshot.room, gone, put, lambda: total[1], snapshot_works(snapshot))
     return total[0] + 2 * (total[1] - 1)
 
