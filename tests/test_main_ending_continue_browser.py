@@ -18,12 +18,13 @@ OFFER = {"eligible": True, "cause": "provider_unavailable", "refusal": ""}
 WENT_ON = {"eligible": False, "refusal": "already_continued", "successor_task_id": "next", "state": "admitted"}
 
 
-def _ending(task_id: str, minute: int, offer: dict | None = None, phase: str = "cancelled", cause: str = CAUSE) -> dict:
+def _ending(task_id: str, minute: int, offer: dict | None = None, phase: str = "cancelled", cause: str = CAUSE,
+            project: str = AUDIT["name"]) -> dict:
     """Main's row of a work that ended with no authored answer, as history and the live frame carry it."""
     word = {"cancelled": "Stopped", "error": "Failed"}[phase]
     return quiet._row(minute, 8, task_id=task_id, role="system", system_type="project_completion_summary",
-                      project_id=AUDIT["id"], project_name=AUDIT["name"], task_name="Compare the notes", status="failed",
-                      delivery_id=f"project-completion:{task_id}", text=f"{AUDIT['name']} › Compare the notes · {word}\n{cause}",
+                      project_id=AUDIT["id"], project_name=project, task_name="Compare the notes", status="failed",
+                      delivery_id=f"project-completion:{task_id}", text=f"{project} › Compare the notes · {word}\n{cause}",
                       completion_notice={"neutral": False, "detail": cause, "phase": phase, "cause": cause,
                                          "undescribed": [], "salvage": ""},
                       **({"continuation_offer": offer} if offer else {}))
@@ -42,12 +43,16 @@ _LOOK = """(row) => {
 }"""
 
 
-@pytest.mark.parametrize("width, theme", [(1280, "light"), (390, "dark")])
-def test_a_cut_off_work_goes_on_from_its_own_row(room_ui, width, theme):
-    rejected = _ending("rejected", 206, phase="error", cause="The result did not meet the criteria.")
-    history = [*quiet._page(200, 6), rejected, _ending("broke", 209, OFFER)]
+# Each width with the Project name that leaves the row's end room for Continue but not for its longest state.
+@pytest.mark.parametrize("width, theme, project", [
+    (1280, "light", "Archive audit of every yearly note, its sources and its later corrections"),
+    (390, "dark", AUDIT["name"]),
+], ids=["1280-light", "390-dark"])
+def test_a_cut_off_work_goes_on_from_its_own_row(room_ui, width, theme, project):
+    rejected = _ending("rejected", 206, phase="error", cause="The result did not meet the criteria.", project=project)
+    history = [*quiet._page(200, 6), rejected, _ending("broke", 209, OFFER, project=project)]
     page, transport = quiet._open(room_ui, [history], viewport={"width": width, "height": 800}, theme=theme)
-    transport.projects = [AUDIT]
+    transport.projects = [{**AUDIT, "name": project}]
     transport.refresh()
     asked = []
     page.route("**/api/tasks/broke/continue", lambda route: (asked.append(1), route.fulfill(
@@ -74,9 +79,16 @@ def test_a_cut_off_work_goes_on_from_its_own_row(room_ui, width, theme):
     row.locator(".project-ending-next .chat-live-phase").wait_for()
     assert look()["end"] == ["Continued", "Working"] and abs(row.bounding_box()["y"] - top) <= 1, (look(), top)
     shot("2-continued")
+    # Its longest live word takes the same place: the rows above never move with what became of the work.
+    transport.activities = [activity("next", chat_id=AUDIT["chat_id"], project_id=AUDIT["id"], **room_work.waited("next-q"))]
+    transport.refresh()
+    row.locator(".project-ending-next .chat-live-phase", has_text="Waiting for your answer").wait_for()
+    assert not look()["overflow"] and abs(row.bounding_box()["y"] - top) <= 1, (look(), row.bounding_box(), top)
+    shot("2b-waits")
 
     # The page again, from what the server says of the same row then, and the continuation's own ending below.
-    transport.activities, transport.pages = [], [[*history[:-1], _ending("broke", 209, WENT_ON), _ending("next", 210, OFFER)]]
+    transport.activities, transport.pages = [], [[*history[:-1], _ending("broke", 209, WENT_ON, project=project),
+                                                  _ending("next", 210, OFFER, project=project)]]
     page.reload()
     row.locator(".project-ending-next .chat-live-phase").wait_for()
     after = look()

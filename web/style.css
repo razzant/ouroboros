@@ -1142,7 +1142,17 @@ html[data-layout="stack"] .resize-handle { display: none; }
     line-height: var(--line-meta);
     white-space: nowrap;
 }
-@container chatcol (max-width: 560px) { .project-ending-next { margin-inline-start: 0; } }
+/* The row keeps its height whatever stands at that end, so what became of the work never moves the rows above: a wide
+   column lets a long Project name give way, a narrow one keeps the end on a line of its own, as tall as Continue and
+   clear of the reference's reach under a finger. */
+.system-message-actions:has(> .project-ending-next) { flex-wrap: nowrap; }
+@container chatcol (max-width: 560px) {
+    .system-message-actions:has(> .project-ending-next) {
+        flex-wrap: wrap;
+        row-gap: max(var(--space-3), calc(var(--touch-target-min) - var(--control-h-sm)));
+    }
+    .project-ending-next { flex: 1 0 100%; min-height: var(--control-h-sm); margin-inline-start: 0; }
+}
 .project-ending-details, .chat-episode-codes { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
 .project-answer-limitation + .project-ending-details { margin-top: var(--space-1); }
 .project-ending-details > summary { width: fit-content; min-height: var(--touch-target-min); align-content: center; cursor: pointer; }
