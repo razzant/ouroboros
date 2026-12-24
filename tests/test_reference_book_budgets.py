@@ -27,6 +27,7 @@ import sys
 
 import pytest
 
+from ouroboros.context_layout import design_bible_section
 from ouroboros.reference_books import (
     BOOK_ENTRYPOINTS, UnmeasuredText, body_map, chapters_over_one_read, load_reference_book, ruled_text_sizes,
 )
@@ -58,13 +59,16 @@ def growth_base(repo: pathlib.Path, ref: str | None) -> str:
     ref = (ref or "").strip()
     if not ref:
         return ""
-    fork = _git(repo, "merge-base", "HEAD", ref, check=False)
-    return fork.stdout.decode("ascii").strip() if fork.returncode == 0 else ""
+    for found in (["merge-base", "HEAD", ref], ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"]):
+        answer = _git(repo, *found, check=False)  # a shallow clone can hold the named commit without the way to it
+        if answer.returncode == 0:
+            return answer.stdout.decode("ascii").strip()
+    return ""
 
 
-def first_requests(ref: str = "") -> dict[str, dict[str, int]]:
-    """The first request of each mode by its parts, as the checkout stands or at ``ref``."""
-    return {f"The first request ({mode.title()})": request_parts(text) for mode, text in first_request_texts(REPO, ref).items()}
+def first_requests(ref: str = "", modes=("low", "max", "nano")) -> dict[str, dict[str, int]]:
+    """The first request of each of ``modes`` by its parts, as the checkout stands or at ``ref``."""
+    return {f"The first request ({mode.title()})": request_parts(first_request_texts(REPO, ref)[mode]) for mode in modes}
 
 
 def other_prompts(ref: str = "") -> dict[str, dict[str, int]]:
@@ -123,8 +127,10 @@ def _assert_no_unapproved_growth(capsys, path: str, measure, paid=lambda base: 0
 
 
 @pytest.mark.size_ratchet
-def test_a_change_does_not_grow_the_first_request(capsys):
-    _assert_no_unapproved_growth(capsys, "ouroboros/context.py", first_requests)
+@pytest.mark.parametrize("modes", [("low", "max"), ("nano",)], ids=["low-max", "nano"])
+def test_a_change_does_not_grow_the_first_request(capsys, modes):
+    """Two tests, because the check after a merge finds one culprit per name, and what grows Nano alone is another's."""
+    _assert_no_unapproved_growth(capsys, "ouroboros/context.py", lambda ref: first_requests(ref, modes))
 
 
 @pytest.mark.size_ratchet
@@ -168,17 +174,19 @@ def a_measured_change(monkeypatch):
 def test_each_mode_of_the_first_request_is_held_by_itself(a_measured_change, monkeypatch, capsys, grown):
     """What one mode saved does not pay for another: Nano carries thirteen tools, so a shorter description it does not
     carry leaves its request as large as it was."""
-    monkeypatch.setattr(sys.modules[__name__], "first_requests", lambda ref="": {
-        mode: {"BIBLE.md": 100 if ref else 101 if mode == grown else 50} for mode in ("low", "max", "nano")})
+    monkeypatch.setattr(sys.modules[__name__], "first_requests", lambda ref="", modes=(): {
+        mode: {"BIBLE.md": 100 if ref else 101 if mode == grown else 50} for mode in modes})
+    mine, other = (("nano",), ("low", "max")) if grown == "nano" else (("low", "max"), ("nano",))
+    test_a_change_does_not_grow_the_first_request(capsys, other)
     with pytest.raises(AssertionError) as red:
-        test_a_change_does_not_grow_the_first_request(capsys)
+        test_a_change_does_not_grow_the_first_request(capsys, mine)
     assert f"{grown} grew by 1 bytes (100 -> 101): BIBLE.md +1." in str(red.value)
     assert [mode for mode in ("low", "max", "nano") if f"{mode} grew" in str(red.value)] == [grown]
 
 
 @pytest.mark.parametrize("unread", ["", "base"], ids=["tip", "base"])
 def test_a_side_that_cannot_be_measured_is_unknown_even_when_growth_is_allowed(a_measured_change, monkeypatch, capsys, unread):
-    def first_requests(ref=""):
+    def first_requests(ref="", modes=()):
         if ref == unread:
             raise UnmeasuredText("abc: no answer")
         return {"The first request (Low)": {"a": 1}}
@@ -186,7 +194,7 @@ def test_a_side_that_cannot_be_measured_is_unknown_even_when_growth_is_allowed(a
     monkeypatch.setenv(MODE_ENV, "approved")
     monkeypatch.setattr(sys.modules[__name__], "first_requests", first_requests)
     with pytest.raises(pytest.fail.Exception, match="unknown: abc: no answer"):
-        test_a_change_does_not_grow_the_first_request(capsys)
+        test_a_change_does_not_grow_the_first_request(capsys, ("low",))
 
 
 def test_words_moved_out_of_system_cost_the_other_prompts_nothing(a_measured_change, tmp_path, monkeypatch, capsys):
@@ -219,6 +227,8 @@ def test_a_request_is_told_by_the_parts_that_add_up_to_it():
                        "tools": [{"function": {"name": "read_file", "lines": 2000}}]}, ensure_ascii=False)
     parts = request_parts(text)
     assert sum(parts.values()) == len(text.encode("utf-8"))
+    named = text.replace("## Tools", "## JSON (line breaks, quotes, brackets)")  # a heading of the same name adds to it
+    assert sum(request_parts(named).values()) == len(named.encode("utf-8"))
     assert {name: size for name, size in parts.items() if not name.startswith(("JSON", "tool "))} == {
         "the system message": 6, "Tools": 14, "BIBLE.md": 14, "the user message": 2}
 
@@ -228,7 +238,7 @@ def test_one_revision_read_twice_is_the_same_request(tmp_path, monkeypatch):
     """A checkout and ``git archive`` of its commit assemble the same text, letter for letter, though the second is read
     beside one more server of another install (POSIX hosts ask ``pgrep`` and ``ps``; one such pid is 7 bytes). Where they
     part, a fact of this computer entered the measure, and the growth above would be blamed on a change."""
-    first = first_request_texts(REPO)
+    first = first_request_texts(REPO, "")  # the very reading the growth above was judged by
     for program, answer in (("pgrep", "99999"), ("ps", "99999 python3 /elsewhere/ouroboros/server.py")):
         (tmp_path / program).write_text(f"#!/bin/sh\necho '{answer}'\n", encoding="utf-8")
         (tmp_path / program).chmod(0o755)
@@ -237,14 +247,14 @@ def test_one_revision_read_twice_is_the_same_request(tmp_path, monkeypatch):
     second = first_request_texts.__wrapped__(REPO, "" if changed else "HEAD")
     whole = {path: (REPO / path).read_text(encoding="utf-8").strip() for path in ("BIBLE.md", "prompts/SYSTEM.md")}
     whole["the Body Map"] = body_map(*(load_reference_book(REPO, book) for book in ("architecture", "development")))[0].text.strip()
+    whole["the design bible"] = design_bible_section((REPO / "docs/DESIGN.md").read_text(encoding="utf-8")).strip()
     for mode in ("low", "max", "nano"):
         assert first[mode] == second[mode], f"{mode}: read as two requests: {first_difference(first[mode], second[mode])}"
         request = json.loads(first[mode])
         words = "\n".join(text for _role, text in message_texts(request))
         # A text only this reading loses would count as a saving, and could then grow unseen.
         assert [name for name, text in whole.items() if text not in words] == [], f"{mode}: not whole in the measured request"
-        parts = ("## Connections", "## Design bible", "## DESIGN.md (navigation map)")
-        assert [part for part in parts if part not in words] == [] and request["tools"], mode
+        assert "## DESIGN.md (navigation map)" in words and "## Connections" in words and request["tools"], mode
         assert "connections map could not be built" not in words, mode
 
 
@@ -296,6 +306,8 @@ def test_growth_base_is_where_the_change_left_the_named_commit(tmp_path):
     _git(tmp_path, "checkout", "-q", "-b", "change", shas[0])
     _git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "mine")
     assert growth_base(tmp_path, shas[1]) == shas[0]  # the target moved on: what it did since is not this change's
+    (tmp_path / ".git" / "shallow").write_text(_git(tmp_path, "rev-parse", "HEAD").stdout.decode(), encoding="utf-8")
+    assert growth_base(tmp_path, shas[1]) == shas[1]  # no way to it in this clone, and it is still the one named
 
 
 @pytest.mark.parametrize(("environ", "applies"), [

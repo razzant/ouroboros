@@ -238,7 +238,8 @@ def request_parts(text: str) -> dict[str, int]:
     for tool in request["tools"]:
         described = tool.get("function") or tool
         parts[f"tool {described.get('name')}"] += len(json.dumps(tool, ensure_ascii=False, sort_keys=True).encode("utf-8"))
-    return {**parts, "JSON (line breaks, quotes, brackets)": len(text.encode("utf-8")) - sum(parts.values())}
+    parts["JSON (line breaks, quotes, brackets)"] += len(text.encode("utf-8")) - sum(parts.values())
+    return dict(parts)
 
 
 def first_difference(one: str, other: str) -> str:
