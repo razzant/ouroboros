@@ -640,7 +640,7 @@ def hub_calendar(drive, tmp_path, live_extensions, monkeypatch):
 
     from ouroboros import config, extension_loader
     from ouroboros.skill_lifecycle_actions import run_skill_action
-    from ouroboros.tools.extension_dispatch import dispatch_extension_tool
+    from ouroboros.tools.extension_dispatch import _dispatch_extension_tool_result
     from ouroboros.tools.registry import ToolContext
     from tests._extension_loader_shared import _write_ext_skill
 
@@ -697,7 +697,7 @@ def hub_calendar(drive, tmp_path, live_extensions, monkeypatch):
         tool_name = extension_loader.extension_surface_name(name, "events")
         tool = extension_loader.get_tool(tool_name)
         assert tool is not None
-        return dispatch_extension_tool(owner, tool_name, tool, {})
+        return _dispatch_extension_tool_result(owner, tool_name, tool, {}).text
 
     return SimpleNamespace(name=name, primary=primary, other=other, initial=initial, drive=drive,
                            events=events, offer=offer, repo=repo, row=row, owner=owner)

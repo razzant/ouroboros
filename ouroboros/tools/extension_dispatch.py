@@ -791,14 +791,3 @@ def _dispatch_extension_tool_untagged(
     if pinned is not None and pinned.changed.is_set():
         return settings_failed(True)
     return _extension_completion(answer_text(result), _ext_safety_msg, handoff=handoff, ctx=ctx)
-
-
-def dispatch_extension_tool(
-    ctx: Any,
-    name: str,
-    ext_tool: Dict[str, Any],
-    args: Optional[Dict[str, Any]],
-) -> str:
-    """Compatibility facade returning the exact model-facing text."""
-    result = _dispatch_extension_tool_result(ctx, name, ext_tool, args)
-    return result.text if isinstance(result, ToolResult) else result

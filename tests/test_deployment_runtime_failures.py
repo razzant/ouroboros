@@ -50,7 +50,7 @@ def test_runtime_failures_keep_categories_without_exposing_fixed_values(org, mon
     from ouroboros.config import load_settings
     from ouroboros.gateway.extensions import api_extension_dispatch
     from ouroboros.gateway.ws import _dispatch_extension_message
-    from ouroboros.tools.extension_dispatch import dispatch_extension_tool
+    from ouroboros.tools.extension_dispatch import _dispatch_extension_tool_result
     from ouroboros.tools.registry import ToolContext
     import tests.test_deployment_trusted_extensions as support
 
@@ -88,7 +88,7 @@ def test_runtime_failures_keep_categories_without_exposing_fixed_values(org, mon
     outputs = [bad.text, stream_error, *messages]
     for short in ("fail", "async_fail"):
         name = extension_loader.extension_surface_name(loaded.name, short)
-        outputs.append(dispatch_extension_tool(ctx, name, extension_loader.get_tool(name), {}))
+        outputs.append(_dispatch_extension_tool_result(ctx, name, extension_loader.get_tool(name), {}).text)
     assert len(outputs) == 5, outputs
     for text in outputs:
         if case.startswith("fixed"):

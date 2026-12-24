@@ -18,7 +18,7 @@ from ouroboros import extension_process_runner as extension_runner
 from ouroboros.contracts.skill_manifest import SkillManifest
 from ouroboros.extension_companion import CompanionDescriptor, CompanionSupervisor, init_server_process_pid
 from ouroboros.extension_loader import PluginAPIImpl, _PluginAPIConfig
-from ouroboros.tools.extension_dispatch import dispatch_extension_tool
+from ouroboros.tools.extension_dispatch import _dispatch_extension_tool_result
 from ouroboros.skill_loader import LoadedSkill, compute_content_hash, save_skill_grants
 from ouroboros.tools import shell_process, skill_exec
 from ouroboros.tools.registry import ToolContext
@@ -487,7 +487,8 @@ def test_inprocess_extension_tool_discloses_before_handler(tmp_path, monkeypatch
     monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_args, **_kwargs: (True, ""))
     monkeypatch.setattr("ouroboros.extension_loader.is_extension_live", lambda *_args, **_kwargs: True)
 
-    assert dispatch_extension_tool(ctx, ext_tool["name"], ext_tool, {}) == "ok"
+    result = _dispatch_extension_tool_result(ctx, ext_tool["name"], ext_tool, {})
+    assert (result.status, result.code, result.text) == ("ok", "OK", "ok")
     assert calls == ["handler"]
     rows = _external_rows(tmp_path)
     assert len(rows) == 1
@@ -511,9 +512,10 @@ def test_inprocess_extension_disclosure_failure_blocks_handler(tmp_path, monkeyp
         lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("ledger down")),
     )
 
-    result = dispatch_extension_tool(ctx, ext_tool["name"], ext_tool, {})
+    result = _dispatch_extension_tool_result(ctx, ext_tool["name"], ext_tool, {})
 
-    assert "model-cost disclosure failed" in result
+    assert (result.status, result.code) == ("error", "EXTENSION_ERROR")
+    assert "model-cost disclosure failed" in result.text and "physical_dispatch" not in result.meta
     assert calls == []
 
 
