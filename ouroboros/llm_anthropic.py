@@ -780,7 +780,9 @@ class _AnthropicLaneMixin:
             request = _attempt_request(target, candidate, source="llm.anthropic")
 
             def _post():
-                from ouroboros.net_transport import env_proxies_configured, reaches_directly, requests_verify_kwargs
+                from urllib.request import getproxies
+
+                from ouroboros.net_transport import reaches_directly, requests_verify_kwargs
                 from ouroboros.utils import transport_no_proxy
 
                 reject_redirects = single_physical_send_active() or target.get("follow_redirects") is False
@@ -822,7 +824,7 @@ class _AnthropicLaneMixin:
 
                 # ``requests`` asks for a proxy by itself; an address reached past one takes a session that does not and
                 # is told the certificates the environment names.
-                if (transport_no_proxy() or env_proxies_configured()) and reaches_directly(target):
+                if (transport_no_proxy() or getproxies()) and reaches_directly(target):
                     with requests.Session() as session:
                         session.trust_env = False
                         session.verify = (os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
