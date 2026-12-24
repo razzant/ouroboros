@@ -10,8 +10,8 @@ reserve, with only the images that route has not answered with yet projected as 
 marker). When it has answered with each, a refusal leaves out all of them and a server
 failure earns no retry. Success keeps that memory for the rest of the task, never on
 disk; failure keeps both errors and learns nothing. Auth, quota, rate limits, policy,
-context overflow, deadlines, unknown outcomes and a refusal that names another part of
-the request never earn it. A VLM or caption refusal is remembered the same way
+context overflow, deadlines and unknown outcomes never earn it.
+A VLM or caption refusal is remembered the same way
 without a retry, and a route that refused an image is not offered it again; the mind may
 still ask it about one image alone when the refusal was not certainly that image's own.
 
@@ -50,10 +50,10 @@ WORDS = "Image input is not supported for this model"
 class _ProviderError(Exception):
     """A completed HTTP error answer, shaped like the SDK's status errors."""
 
-    def __init__(self, status: int, message: str = WORDS, code: str = "image_not_supported", **fields):
+    def __init__(self, status: int, message: str = WORDS, code: str = "image_not_supported"):
         super().__init__(f"Error code: {status} - {message}")
         self.status_code = status
-        self.body = {"error": {"message": message, "code": code, **fields}}
+        self.body = {"error": {"message": message, "code": code}}
 
 
 def _died():
@@ -567,27 +567,6 @@ def test_a_refused_query_blames_an_image_only_when_it_carried_no_other(root):
                         [{"url": IMAGE_C}, {"url": URL}])
     for digest in (DIGEST_C, vr._url_digest(URL)):
         assert "this route refused this image" in vr.refusal_check(usage, [digest], alone=True)(MAIN)
-
-
-@pytest.mark.parametrize("fields,earns", [
-    ({"param": "tools[0].function.parameters"}, False),
-    ({"param": "tool_choice.function.name"}, False),
-    ({"param": "reasoning_effort"}, False),
-    ({"metadata": {"provider_name": "OpenAI", "raw": json.dumps({"error": {"param": "tools[0].function"}})}}, False),
-    ({"param": "messages[1].content[1].image_url"}, True),
-    ({"param": "model"}, True),
-    ({"param": None}, True),
-], ids=lambda value: str(value)[:40])
-def test_a_refusal_that_names_another_part_of_the_request_is_not_about_its_images(root, fields, earns):
-    provider = _Provider(root, _refuse_images(lambda: _ProviderError(400, "Invalid value", "invalid_value", **fields)))
-    ctx = _round(root, provider)
-    msg = loop._call_round_model(ctx)[0]
-    assert (msg is not None) is earns and len(provider.sent) == 1 + earns
-    assert bool(_events(root, "image_refusal_retry")) is earns and _left_out(ctx) == ({DIGEST_A} if earns else set())
-    # A subscription route's typed parameter is kept by the loop instead.
-    named = {"_last_llm_provider_fields": {"parameter": fields.get("param") or ""}}
-    found = vr.image_refusal({"_last_llm_error_kind": "bad_request", **named}, _capture(400))
-    assert (found is not None) is (earns or "metadata" in fields)
 
 
 def test_what_one_route_answered_with_is_known_of_no_other_model_or_account(root, monkeypatch):

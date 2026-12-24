@@ -55,7 +55,6 @@ from ouroboros.deadline_utils import owner_deadline_exhausted, transport_timeout
 from ouroboros.model_slots import local_lane_label
 from ouroboros.observability import new_call_id, persist_call
 from ouroboros.provider_models import image_input_from_modalities, provider_for_model, supports_vision
-from ouroboros.request_wire_contract import OPTIONAL_REQUEST_FIELDS
 from ouroboros.utils import emit_cognitive_operation_event, utc_now_iso
 from ouroboros.vision_image_limits import prepare_caption_image, prepare_route_images, refusal_identity, sent_caption_identity
 from ouroboros.config import runtime_setting
@@ -556,7 +555,6 @@ REFUSED_IMAGES_KEY, _PENDING_REFUSALS_KEY = "_vision_refused_images", "_vision_r
 ANSWERED_IMAGES_KEY = "_vision_answered_images"
 # A completed structural refusal: the classifier's typed kind at these HTTP statuses.
 _REFUSAL_STATUSES = {"bad_request": frozenset({400, 422}), "provider_error": frozenset({404, 415})}
-_PARTS_WITHOUT_IMAGES = frozenset({"tools", "tool_choice", *OPTIONAL_REQUEST_FIELDS})
 _PHYSICAL_IMAGE_TYPES = _IMAGE_TYPES | {"input_image"}
 _CANDIDATE_IMAGES: Dict[str, frozenset] = {}
 _CANDIDATE_IMAGES_LOCK = threading.Lock()
@@ -757,10 +755,8 @@ def image_refusal(accumulated_usage: Mapping[str, Any], failed: Any) -> Optional
     404/415 (``provider_error``), or a 5xx once the ordinary same-request retries used
     their whole attempt budget (not when a deadline or a refusal stopped them). Never
     auth, quota, rate limits, policy, overflow, a deadline or an unknown outcome (nor
-    while the round holds an unresolved repeat), nor a refusal whose typed ``param`` names
-    another part of the request; the ledger's money state is no outcome.
+    while the round holds an unresolved repeat); the ledger's money state is no outcome.
     """
-    from ouroboros._usage_response import provider_answer
     from ouroboros.loop_llm_call import RETRY_ATTEMPTS_SPENT_KEY, RETRY_WALL_EXHAUSTED_KEY, RESTORED_UNKNOWN_ROUND_KEY
 
     status, kind = getattr(failed, "provider_status_code", None), str(accumulated_usage.get("_last_llm_error_kind") or "")
@@ -771,12 +767,7 @@ def image_refusal(accumulated_usage: Mapping[str, Any], failed: Any) -> Optional
         kind == "provider_transient" and 500 <= status <= 599
         and accumulated_usage.get(RETRY_WALL_EXHAUSTED_KEY) is True
         and accumulated_usage.get(RETRY_ATTEMPTS_SPENT_KEY) is True)
-    # The loop keeps a subscription route's ``param``; an API route's is in the error object its capture keeps.
-    kept = provider_answer(str(getattr(failed, "provider_error", "") or "")).objects
-    params = [(accumulated_usage.get("_last_llm_provider_fields") or {}).get("parameter"),
-              *(part.value.get("param") for part in kept if not part.history)]
-    elsewhere = {str(param).partition(".")[0].partition("[")[0] for param in params} & _PARTS_WITHOUT_IMAGES
-    digests = candidate_images(failed) if completed and not elsewhere else None
+    digests = candidate_images(failed) if completed else None
     return {"status": status, "kind": kind, "code": str(getattr(failed, "provider_code", "") or ""),
             "message": str(accumulated_usage.get("_last_llm_provider_message") or getattr(failed, "provider_error", "") or ""),
             "digests": digests} if digests else None
