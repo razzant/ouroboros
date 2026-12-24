@@ -423,14 +423,18 @@ def governed_text(path: str) -> bool:
 
 def _naming_invariants(invariants: str, path: str) -> list[str]:
     """The numbers of the key invariants whose text literally names ``path``: its repository path or its path
-    below ``ouroboros/``, standing alone (``tools/review.py`` does not name ``review.py``). A mention, never a
-    judgment of which invariants apply."""
+    below ``ouroboros/``, standing alone (``tools/review.py`` does not name ``review.py``). A rule that opens in bold
+    (``**10. ``) runs to the next rule or heading; one that opens as a list item (``10. ``) is its one line. A mention,
+    never a judgment of which invariants apply."""
     names = {path, path.removeprefix("ouroboros/")}
     spelled = re.compile("|".join(rf"(?<![\w./-]){re.escape(name)}(?![\w/-])" for name in sorted(names)))
-    found = []
+    found, number, bold = [], "", ""
     for line in invariants.splitlines():
-        number, dot, text = line.partition(". ")
-        if dot and number.isdigit() and spelled.search(text):
+        if opens := re.match(r"(\*\*)?(\d+)\. ", line):
+            bold, number = opens.groups()
+        elif line.startswith("#") or (line and not bold):
+            number = ""
+        if number and number not in found and spelled.search(line):
             found.append(number)
     return found
 

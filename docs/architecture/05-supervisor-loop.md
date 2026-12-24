@@ -18,6 +18,8 @@ Tick: liveness, log rotation, worker health, events, bridge intake, `enforce_due
 
 `dispatch_choice.py` gates capacity, order, cost, identity reuse, repair and residuals. API and Continue reopen only the closure seen at enqueue, off Q after durable admission. Continue's marker and receipt preserve it through partial publication. Later Close/deletion wins; ordinary replay/readmission never reopen.
 
+**Where invariant 24 is not kept yet.** `tests/test_queue_lock_io_inventory.py` names the exceptions on the paths it drives. Outside them, steering a task that waits or runs in the pool (`supervisor/steering.py`), pausing queued work at the money limit (`supervisor/worker_assignment.py`) and settling a passed deadline (`supervisor/queue_timeouts.py`) still read or write files and stores under `Q`. Two duties of the loop grow with more than what is queued or live: a pass with a free worker walks every held row ahead of the first one that may run (`supervisor/dispatch_choice.py`), and every pass tries again to return each refused note and start still owed to its sender.
+
 ### Admission and addressing
 
 Admission fixes headless addressing (`log_addressing.ingress_chat_id`). An explicit Project `chat_id` must match its thread (typed 400 prevents detached Main cards); without a Project the API defaults to `HIDDEN_CHAT_ID` (0). Confirmed browser Publish requests Main via `source="web"`/`WEB_UI_CHAT_ID` (caller-declared, not auth); other non-Project addresses refuse. Only work addressed/bound to Main gets host-stamped completion there; hidden work stays readable via terminal, `--result-json-out`, Logs, `GET /api/tasks/<id>`. Inactive reserved Projects retain chat for lifecycle refusal.

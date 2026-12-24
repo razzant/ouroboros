@@ -73,6 +73,8 @@ Journal measured birth/command mismatches as `process_not_ours`; EPERM, non-lead
 
 **Follow-up controls** (§5): `followup_policy` puts recorded cancel intent above door cause; failed transfer retains it; unreadable stores invent no control; Panic needs no schedule control.
 
+**Two older paths can still signal by number alone** (§10 invariant 6): an executor recorded without its birth proof or command (`ouroboros/workspace_executor.py`), and the launcher's last sweep of skill companions, which also ends whatever listens on their saved ports (`ouroboros/launcher_server_reaper.py`).
+
 ### Test runs
 
 Lanes/`safe_test`: `ProcessContainer`, scrubbed roots (`test_environment.py`); a passed test's `tmp_path` goes after its processes, a marker keeps its folder; private-copy records join its task (PERSISTENCE). Disk: DEVELOPMENT §14.
