@@ -494,11 +494,11 @@ def wait_many_supported(gateway: Any, *, timeout_sec: Optional[float]) -> bool:
     remembered: 200 with the ``not_found`` row (supported), a 400 or a 200 of another shape
     (the route rejects or predates the acknowledgement), a 404 (the route is gone). Anything
     else the probe meets leaves support unknown, nothing is remembered and the next beat asks
-    again: a received refusal (the engine's busy, stopping or retryable 503 among them) reads
-    details as before this beat (the old read says what the refusal is); silence (our bound
-    expiring, a transport failure) propagates typed, like a hole on the catalog read, which is the
-    one shared with the event stream's question (``claudexor_run_events.route_listed``). An
-    unhandshaken transport, or a double without the seam, is ``False`` without a request.
+    again: a hole (``is_observation_hole``: silence, or the engine's busy, stopping or retryable
+    503) propagates typed, like one on the catalog read, which is the one shared with the event
+    stream's question (``claudexor_run_events.route_listed``); any other refusal reads details as
+    before this beat (the old read says what the refusal is). An unhandshaken transport, or a
+    double without the seam, is ``False`` without a request.
     """
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.gateways.claudexor_run_events import engine_identity, route_listed
@@ -540,9 +540,9 @@ def wait_many_supported(gateway: Any, *, timeout_sec: Optional[float]) -> bool:
 
 
 def _unlearned(exc: BaseException) -> bool:
-    """A probe that told nothing about the route: a received refusal is "not supported this beat"; one that nothing
-    answered propagates as the catalog's hole does, so that a silent engine is not taken for one without the wait."""
-    if getattr(exc, "observation_timeout", False) and not getattr(exc, "observation_answered", False):
+    """A probe that told nothing about the route: a hole propagates as the catalog's does, so that an engine that is
+    silent or busy is not taken for one without the wait; any other refusal is "not supported this beat"."""
+    if is_observation_hole(exc):
         raise exc
     return False
 
@@ -653,10 +653,11 @@ def wait_attention(gateway: Any, targets: Sequence[Tuple[str, Optional[str]]], *
     More targets than the engine takes in one call go in chunks; the hold is shared by the
     chunks and nothing holds past a chunk's notice. Elsewhere every target's detail is read
     once under ``timeout_sec`` and the rows are derived from those details (``waited`` is
-    False: the consumer keeps its own beat). A typed hole (transport, busy, stopping) is
-    returned as an ``unobserved`` wake, never raised, so a consumer treats it as the quiet
-    hole it already knows; a received refusal about the READ itself (a schema or auth
-    refusal) or an answer outside the contract propagates typed.
+    False: the consumer keeps its own beat). A typed hole (transport, busy, stopping) of the
+    observation is returned as an ``unobserved`` wake, so a consumer treats it as the quiet
+    hole it already knows; one met while support is asked (``wait_many_supported``), a received
+    refusal about the READ itself (a schema or auth refusal) or an answer outside the contract
+    propagates typed.
     """
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 

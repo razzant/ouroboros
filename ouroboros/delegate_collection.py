@@ -924,8 +924,8 @@ class BodyRuntime:
         # writes at that listing (``_held``).
         self._held_entries: dict[str, _Held] = {}
         self._listed: tuple | None = None
-        # Whether the observed engine serves the compact wait; None until it was asked. The shared pass asks for
-        # all (``_watch``): only a known no reads every held run by its address, each on a connection of its own.
+        # Whether the observed engine serves the compact wait; None until it answered for the runs. The shared pass
+        # asks for all (``_watch``): only a known no reads every held run by its address, each on its own connection.
         self._compact_wait = None
         self._observing = None
         self._connecting = None
@@ -1120,9 +1120,9 @@ class BodyRuntime:
             if self._absorb_refusal(entry, gateway, exc):
                 return
             raise
-        if supported and not entry.engine_ref:  # only the pass itself switches it off: this answer may be a minute old
+        if supported and not entry.engine_ref:  # a known no is open again; yes and no are the pass's own to say
             with self.lock:
-                self._compact_wait = True
+                self._compact_wait = self._compact_wait or None
         if self._absorb_detail(entry, gateway, detail) and seen is not None:
             with self.lock:
                 self.seen[entry.run_id] = seen
@@ -1190,9 +1190,9 @@ class BodyRuntime:
         The hold is the observer's own tick window, not the engine's: closing the client does
         not wake a receive blocked in a hold on every platform (Linux ``close(2)`` leaves the
         blocked thread to the socket's own end), so a pass ends within the tick plus the
-        transport bound (``SHORT_POLL_TIMEOUT_SEC``), never the engine's window. While nobody has asked whether the
-        engine has the wait, the pass asks: for the present state at once, within an ordinary read's bound (a slow
-        engine answers no short one), as each run's own first read had it.
+        transport bound (``SHORT_POLL_TIMEOUT_SEC``), never the engine's window. Until the engine has answered one
+        for the runs, a pass asks for the present state at once, within an ordinary read's bound (a slow engine
+        answers no short one), as each run's own first read had it.
         """
         from ouroboros.delegate_feed import _TICK_SEC
         from ouroboros.gateways import claudexor_observation as observation
@@ -1207,7 +1207,7 @@ class BodyRuntime:
         try:
             supported = observation.wait_many_supported(gateway, timeout_sec=bound)
         except ClaudexorUnavailable as exc:
-            # A catalog that was not read, or a probe nothing answered: it says nothing about the wait route. A hole
+            # A catalog that was not read, or a probe not served: it says nothing about the wait route. A hole
             # leaves the runs unanswered as below, asked again by the next pass; any other failed read (an unread
             # catalog among them) is "not supported this beat", as ``_observe`` reads it: nothing remembered.
             if observation.is_observation_hole(exc):
@@ -1229,13 +1229,13 @@ class BodyRuntime:
                 log.warning("Body compact wait unusable on this engine (%s); each run's detail is read as before", exc)
             self._unanswered(entries, exc, gateway)
             return
+        if supported and wake.hole is not None:  # no answer for the runs: what is known of the wait stays as it was
+            self._unanswered(entries, wake.hole, gateway)
+            return
         with self.lock:  # the route vanished under us: this pass read details, the next ticks read as before
             self._compact_wait = supported and wake.source != "detail"
         if not supported:
             return  # the next tick reads each run as before
-        if wake.hole is not None:
-            self._unanswered(entries, wake.hole, gateway)
-            return
         for index, (entry, row) in enumerate(zip(entries, wake.rows)):
             if not self.active:
                 return

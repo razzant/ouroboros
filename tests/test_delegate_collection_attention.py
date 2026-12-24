@@ -486,8 +486,9 @@ def test_a_new_body_reads_each_run_from_its_second_look_on_where_the_engine_has_
     assert all(instance.observation(rid)["run_state"] == "running" for rid in ids)
 
 
-@pytest.mark.parametrize("silent", ["connection", "catalog", "probe"])
+@pytest.mark.parametrize("silent", ["connection", "catalog", "probe", "busy"])
 def test_an_engine_that_does_not_answer_a_new_body_is_asked_once_per_beat(tmp_path, runtime, silent):
+    """Silent, or busy with its own recovery: either way it said nothing about the wait, and is not read run by run."""
     instance, step = runtime
     step.newborn()
     ids = _held(tmp_path, 20)
@@ -504,17 +505,41 @@ def test_an_engine_that_does_not_answer_a_new_body_is_asked_once_per_beat(tmp_pa
     elif silent == "catalog":
         Engine.catalog += [hole] * 3
     else:
-        Engine.probe_answer = hole
+        Engine.probe_answer = hole if silent == "probe" else ClaudexorUnavailable(
+            "daemon_recovery_only", "the engine is recovering", status_code=503)
     for beat in (1, 2, 3):
         with suppress(ClaudexorUnavailable):  # the pass that got no client fails as a job
             step()
         assert Engine.detail_reads == [] and Engine.requests == [], "silence is no answer about the wait"
-        assert {"connection": len(asked), "catalog": 3 - len(Engine.catalog), "probe": len(Engine.probes)}[silent] == beat
-    assert all(instance.observation(rid)["answered"] is False for rid in ids), "each run knows it went unanswered"
+        assert {"connection": len(asked), "catalog": 3 - len(Engine.catalog)}.get(silent, len(Engine.probes)) == beat
+    assert all(instance.observation(rid)["run_state"] == "" for rid in ids), "each run knows nothing was learned of it"
+    assert {instance.observation(rid)["answered"] for rid in ids} == {silent == "busy"}
     instance.gateway_factory, Engine.probe_answer = Engine, None  # it answers again
     Engine.wakes.append(_wake("timeout", [_summary()] * 20))
     step()
     assert Engine.detail_reads == [] and all(instance.observation(rid)["run_state"] == "running" for rid in ids)
+
+
+def test_the_first_question_stays_due_until_the_engine_answered_it_for_the_runs(tmp_path, runtime, monkeypatch):
+    """The probe is answered and the connection breaks on the first real pass: taken for an engine known to serve the
+    wait, one whose replies need ten seconds was asked within the short bound for ever after, and nobody was heard."""
+    instance, step = runtime
+    step.newborn()
+    [rid, *_others] = _held(tmp_path, 3)
+    asks, asked = [], Engine.wait_run_attention
+    monkeypatch.setattr(Engine, "wait_run_attention", lambda self, targets, **kw: (
+        asks.append((kw["wait_ms"], kw["timeout_sec"])), asked(self, targets, **kw))[1])
+    lost = ClaudexorUnavailable("daemon_unreachable", "connection reset", observation_timeout=True,
+                                observation_reason="daemon_unreachable")
+    Engine.wakes += [lost, lost, *[_wake("timeout", [_summary()] * 3)] * 2]
+    step()
+    instance._observe(current.run(tmp_path, rid))  # a run's own read asks the probe alone: it answers for no pass
+    step()
+    step()
+    assert set(asks) == {(0, _READ_TIMEOUT_SEC)}, "at once, within an ordinary read's bound, until it is answered"
+    assert instance.observation("run-2")["run_state"] == "running"
+    step()
+    assert asks[-1] == (_TICK_SEC * 1000, SHORT_POLL_TIMEOUT_SEC), "then the pass holds"
 
 
 def test_support_is_learned_by_the_first_read_then_the_pass_takes_over(tmp_path, runtime):
@@ -525,10 +550,9 @@ def test_support_is_learned_by_the_first_read_then_the_pass_takes_over(tmp_path,
                                     "pendingInteractions": []}
     step()
     assert Engine.detail_reads == [entry.run_id] and Engine.requests == []
-    assert instance._compact_wait is True
     Engine.wakes.append(_wake("timeout", [_summary()]))
     step()
-    assert Engine.detail_reads == [entry.run_id] and len(Engine.requests) == 1
+    assert Engine.detail_reads == [entry.run_id] and len(Engine.requests) == 1 and instance._compact_wait is True
 
 
 def test_shutdown_during_a_hold_is_bounded_by_the_observers_tick_and_transport_bound(tmp_path, runtime):
@@ -576,7 +600,10 @@ def test_an_unread_catalog_in_the_pass_switches_nothing_off_and_is_asked_again(t
     assert not any("compact wait unusable" in record.message for record in caplog.records)
     step()  # the old read runs and asks the question again: the readable catalog and the probe answer it
     assert Engine.detail_reads == [entry.run_id] and Engine.probes == [0]
-    assert obs._SUPPORT.get(("4.8.1", "sha-attention")) is True and instance._compact_wait is True
+    assert obs._SUPPORT.get(("4.8.1", "sha-attention")) is True
+    Engine.wakes.append(_wake("timeout", [_summary()]))
+    step()  # and the pass takes over
+    assert Engine.detail_reads == [entry.run_id] and instance._compact_wait is True
 
 
 @pytest.mark.parametrize("refusal", [_retryable("store_closed"),
