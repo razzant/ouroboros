@@ -1042,9 +1042,10 @@ def test_the_body_holds_every_observed_run_to_its_recorded_grant(world, monkeypa
     assert not current.run(world.root, "run-fine").containment_fault, "a run within its grant is left alone"
 
 
-def test_a_new_body_holds_the_runs_it_finds_working_to_their_grants(world, monkeypatch):
+@pytest.mark.parametrize("first", ["answered", "refused"])
+def test_a_new_body_holds_the_runs_it_finds_working_to_their_grants(world, monkeypatch, first):
     """After a restart the engine's shared answer says only that a run works, not with what access: a run wider than its
-    grant is found by its first look all the same, though it asks nothing and has not ended."""
+    grant is found by its first details all the same, though it asks nothing and has not ended."""
     from ouroboros import usage_accounting
 
     monkeypatch.setattr(usage_accounting, "record_subscription_session", lambda *a, **kw: "attempt")
@@ -1052,9 +1053,11 @@ def test_a_new_body_holds_the_runs_it_finds_working_to_their_grants(world, monke
                for run_id, access in (("run-fine", "readonly"), ("run-wide", "full"))}
     for run_id in details:
         started(world.root, run_id, "task-a")
+        if first == "refused":
+            details[run_id].insert(0, ClaudexorUnavailable("daemon_busy", "local RPC timed out", status_code=503))
     factory = _engine(details=details, routes=(WAIT_MANY,))
     with _body(world, factory) as (runtime, tick):
-        for _ in range(2):
+        for _ in range(2 if first == "answered" else 5):
             _beat(runtime, tick)
     assert factory.cancels == [("run-wide", "access_profile_widened")]
     assert not current.run(world.root, "run-fine").containment_fault

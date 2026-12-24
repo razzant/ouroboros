@@ -16,18 +16,18 @@ import pathlib
 import threading
 import time
 import uuid
-from concurrent.futures import Future, wait as finished
+from concurrent.futures import Future
 from typing import Any, NamedTuple
 
 from ouroboros import delegate_custody as c
 from ouroboros import delegate_custody_current as current
+from ouroboros import delegate_feed
 from ouroboros.delegate_custody_current import collection_pending
 from ouroboros.delegate_capture_attempt import (collection_due, record_attempt, GENERATION, failure_retry, output_owed,
                                                 capture_required, legacy_cap, record_fact_snapshot)
 from ouroboros.delegate_directory import is_in_place_run
 from ouroboros.delegate_named_evidence import saved_named_evidence
-from ouroboros.delegate_containment import granted_shape as _shape, hold_to_grant
-from ouroboros.delegate_feed import Feed, announce_working
+from ouroboros.delegate_containment import granted_shape as _shape, hold_found_runs, hold_to_grant
 from ouroboros.execution_domain import EngineClients, run_gateway, run_store_refusal
 from ouroboros._usage_rows import REVIEW_ATTRIBUTION_KEYS
 
@@ -910,7 +910,7 @@ class BodyRuntime:
         self.observers = _Jobs()
         self.reads: dict[str, Future] = {}
         self.collections: dict[str, Future] = {}
-        self.feed = Feed(self.root)  # the live speech and the engine's reach (``delegate_feed``)
+        self.feed = delegate_feed.Feed(self.root)  # the live speech and the engine's reach (``delegate_feed``)
         self.requested: set[str] = set()
         self.collection_failures: dict[str, dict] = {}
         # Each held run's latest dated execution fact, as the last observation read it.
@@ -920,13 +920,13 @@ class BodyRuntime:
         # unchanged question or terminal does not wake the pass again; set only AFTER the fetch.
         self.seen: dict[str, str] = {}
         self._watched: set[str] = set()
-        self._ungranted: list[str] = []  # runs a new body found working, whose access it has not read yet (``_watch``)
+        self._ungranted: dict[str, None] = {}  # runs found before the wait was known, owing their grant one detail
         # The held set as this tick last listed it (run id -> ``_Held``), and the instant and this process's custody
         # writes at that listing (``_held``).
         self._held_entries: dict[str, _Held] = {}
         self._listed: tuple | None = None
-        # Whether the observed engine serves the compact wait; None until it answered for the runs. The shared pass
-        # asks for all (``_watch``): only a known no reads every held run by its address, each on its own connection.
+        # Whether the observed engine serves the compact wait; None until it answered for the runs: the shared pass asks
+        # for all (``_watch``). After a no, or an answer that does not say, every held run is read by its address.
         self._compact_wait = None
         self._observing = None
         self._connecting = None
@@ -1169,6 +1169,7 @@ class BodyRuntime:
             if not recovered_cancel_detail(gateway, entry, detail):
                 raise ValueError("execution observation does not prove its run in its store")
         hold_to_grant(self.root, gateway, entry, detail)  # the rights floor, before the facts it read are kept
+        self._ungranted.pop(entry.run_id, None)
         # A late valid source fact remains evidence; it grants no wait.
         written = observe_run(self.root, entry, detail)
         c.bind_daemon_store(self.root, gateway, entry)
@@ -1196,11 +1197,9 @@ class BodyRuntime:
         for the runs, a pass asks for the present state at once, within an ordinary read's bound (a slow engine
         answers no short one), as each run's own first read had it.
         """
-        from ouroboros.delegate_feed import _TICK_SEC
         from ouroboros.gateways import claudexor_observation as observation
         from ouroboros.gateways.claudexor import _READ_TIMEOUT_SEC, SHORT_POLL_TIMEOUT_SEC, ClaudexorUnavailable
-        first = self._compact_wait is None
-        hold, bound = (False, _READ_TIMEOUT_SEC) if first else (hold, SHORT_POLL_TIMEOUT_SEC)
+        hold, bound = (False, _READ_TIMEOUT_SEC) if self._compact_wait is None else (hold, SHORT_POLL_TIMEOUT_SEC)
         gateway = self._observer_gateway(entries)
         entries = [entry for entry in entries if not self._observation_refusal(entry, gateway)]
         if not entries:
@@ -1218,7 +1217,7 @@ class BodyRuntime:
                 return
             supported = False
         try:
-            wake = observation.wait_attention(gateway, targets, wait_sec=_TICK_SEC if hold else 0.0,
+            wake = observation.wait_attention(gateway, targets, wait_sec=delegate_feed._TICK_SEC if hold else 0.0,
                                               timeout_sec=bound) if supported else None
         except ClaudexorUnavailable as exc:
             if not observation.is_observation_hole(exc):
@@ -1269,17 +1268,8 @@ class BodyRuntime:
                 # the question from custody. Every other quiet row stays read-free.
                 self._read(entry)
             else:
-                if first and entry.access and not self.observation(entry.run_id).get("run_state"):
-                    self._ungranted.append(entry.run_id)
                 self._remember(entry, None, row=row)
                 c.bind_daemon_store(self.root, gateway, entry)
-        # A first look always read these runs' details, for the rights floor. Here one after another, up to a beat after
-        # a pass, on the connection it leaves idle: all at once, or beside a pass, they kept a slow engine from answering.
-        until = time.monotonic() + _TICK_SEC
-        while self._ungranted and self.active and (left := until - time.monotonic()) > 0:
-            entry = current.run(self.root, self._ungranted.pop(0))
-            if entry is not None and not entry.terminal_source:
-                finished([self._read(entry)], timeout=left)
 
     def _unanswered(self, entries, hole, gateway):
         """Nothing was learned about these runs this pass: the hole is each run's execution fact."""
@@ -1291,7 +1281,6 @@ class BodyRuntime:
         """Keep this read's execution fact for readers that must not poll the engine themselves
         (``gateway/reply_preparation.py``), including a received HTTP refusal; ``row`` is the
         compact wait's answer for a run whose detail this pass did not need."""
-        from ouroboros.delegate_feed import run_activity
         from ouroboros.gateways.claudexor_observation import question_attention
 
         summary = c.summary_of(detail) if detail is not None else {}
@@ -1312,8 +1301,8 @@ class BodyRuntime:
         with self.lock:
             previous, self.observed[entry.run_id] = self.observed.get(entry.run_id), fact
         self.feed.record(entry, fact, error)  # the parent's dated view, written only when it changed
-        if run_activity(fact) is True and (previous is None or run_activity(previous) is not True):
-            announce_working(entry)  # first seen working too: a restarted host's idle cue learns of it
+        if delegate_feed.run_activity(fact) is True and delegate_feed.run_activity(previous) is not True:
+            delegate_feed.announce_working(entry)  # first seen working too: a restarted host's idle cue learns of it
 
     def observation(self, run_id) -> dict:
         with self.lock:
@@ -1348,11 +1337,10 @@ class BodyRuntime:
         what it owes is judged again only then or in a new generation (a transient collection retries in one): a
         settled run that keeps its patch costs a tick nothing while it stands. The recovered starts one listing judges
         again wake their trees and successors in one read."""
-        from ouroboros.delegate_feed import _TICK_SEC
         from ouroboros.delegate_resume import recovered_writers_changed
 
         now, writes, generation = time.monotonic(), current.local_writes(), self.runtime_id
-        if self._listed is not None and now - self._listed[0] < _TICK_SEC and self._listed[1:] == (writes, generation):
+        if self._listed and now - self._listed[0] < delegate_feed._TICK_SEC and self._listed[1:] == (writes, generation):
             return dict(self._held_entries)
         stamped, woken = current.held_stamped(self.root), []
         if stamped is None:  # below the stamped schema: every row, every tick, as before
@@ -1418,11 +1406,13 @@ class BodyRuntime:
                     if previous is None or previous.done():
                         self.collections[entry.run_id] = self.observers.submit(self._collect, entry.run_id)
         with self.lock:
+            if self._compact_wait is None:  # each run found by now owes its grant one detail (``hold_found_runs``)
+                self._ungranted.update({e.run_id: None for e in watch if e.access and e.run_id not in self.observed})
             pass_ = self.reads.get(self._WATCH)
             if watch and (pass_ is None or pass_.done()):
                 self._watched = {entry.run_id for entry in watch}
-                self.reads[self._WATCH] = self.observers.submit(self._watch, watch)
-            elif watch:
+                self.reads[self._WATCH] = self.observers.submit(lambda: self._watch(watch) or hold_found_runs(self))
+            elif watch and self._compact_wait:  # the first question is one for all: a later run joins the next pass
                 # A hold is in flight: a run held since it began gets its present state now,
                 # not after the engine's window, so its first observation keeps today's beat.
                 fresh = [entry for entry in watch if entry.run_id not in self._watched]
@@ -1432,7 +1422,6 @@ class BodyRuntime:
                     self.reads[self._PRIME] = self.observers.submit(self._watch, fresh, hold=False)
 
     def _drive(self):
-        from ouroboros.delegate_feed import _TICK_SEC
         try:
             self.observers.submit(self.feed.speak, self)
             while not self.stop.is_set() and not (self.external_stop is not None and self.external_stop.is_set()):
@@ -1440,7 +1429,7 @@ class BodyRuntime:
                     self.tick()
                 except Exception:
                     log.warning("Body run observation unavailable; custody retained", exc_info=True)
-                self.changed.wait(_TICK_SEC)
+                self.changed.wait(delegate_feed._TICK_SEC)
                 self.changed.clear()
         finally:
             self.stop.set()

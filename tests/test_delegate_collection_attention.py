@@ -11,6 +11,7 @@ import pytest
 
 from ouroboros import delegate_collection as body
 from ouroboros import delegate_custody_current as current
+from ouroboros import delegate_feed
 from ouroboros.delegate_feed import _TICK_SEC
 from ouroboros.gateways import claudexor_observation as obs
 from ouroboros.gateways import claudexor_run_events as run_events
@@ -436,6 +437,47 @@ def _held(tmp_path, count):
     return ids
 
 
+def _working(monkeypatch, *script):
+    """The engine answers each shared pass that every run it was asked about works; ``script`` holds what its next passes
+    raise instead (None: nothing)."""
+    script, asked = list(script), Engine.wait_run_attention
+
+    def wait(self, targets, **kwargs):
+        if targets[0]["runId"] != obs.PROBE_RUN_ID:
+            Engine.wakes.append((script.pop(0) if script else None) or _wake("timeout", [_summary()] * len(targets)))
+        return asked(self, targets, **kwargs)
+
+    monkeypatch.setattr(Engine, "wait_run_attention", wait)
+
+
+def _details(monkeypatch, before=lambda _rid: None):
+    """The details being read and, at the start of each, how many were; ``before`` runs inside a read, ahead of its answer."""
+    reading, most, answer = [], [], Engine.get_run
+
+    def get_run(self, rid, **kwargs):
+        reading.append(rid)
+        most.append(len(reading))
+        try:
+            before(rid)
+            return answer(self, rid, **kwargs)
+        finally:
+            reading.remove(rid)
+
+    monkeypatch.setattr(Engine, "get_run", get_run)
+    return reading, most
+
+
+def _lost(reason="observation_read_timeout"):
+    return ClaudexorUnavailable("daemon_unreachable", "nothing answered", observation_timeout=True, observation_reason=reason)
+
+
+def _until(check, timeout=20.0):
+    deadline = time.monotonic() + timeout
+    while not check() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return check()
+
+
 def test_a_new_body_asks_once_for_all_its_runs_and_reads_them_only_one_after_another(tmp_path, runtime, monkeypatch):
     """Before anybody asked, one shared pass finds out whether the engine serves the wait; a read per run at once, each
     on a connection of its own, kept a slow engine from answering a restarted body at all. Each run with a recorded
@@ -450,18 +492,7 @@ def test_a_new_body_asks_once_for_all_its_runs_and_reads_them_only_one_after_ano
     bounds, asked = [], Engine.wait_run_attention
     monkeypatch.setattr(Engine, "wait_run_attention", lambda self, targets, **kw: (
         bounds.append(kw["timeout_sec"]), asked(self, targets, **kw))[1])
-    reading, most, get_run = [], [], Engine.get_run
-
-    def counted(self, rid, **kwargs):
-        reading.append(rid)
-        most.append(len(reading))
-        time.sleep(0.005)
-        try:
-            return get_run(self, rid, **kwargs)
-        finally:
-            reading.remove(rid)
-
-    monkeypatch.setattr(Engine, "get_run", counted)
+    _reading, most = _details(monkeypatch, lambda _rid: time.sleep(0.005))
     Engine.wakes += [_wake("timeout", [_summary()] * 20)] * 2
     step()
     assert Engine.probes == [0], "one question for all, not one per run"
@@ -472,9 +503,7 @@ def test_a_new_body_asks_once_for_all_its_runs_and_reads_them_only_one_after_ano
     step()
     assert Engine.requests.pop()["wait_ms"] == _TICK_SEC * 1000 and bounds[-1] == SHORT_POLL_TIMEOUT_SEC, "then it holds"
     assert len(Engine.detail_reads) == len(ids), "once, not at every beat"
-    # A run asked for while such a pass is out gets its present state beside it, at once.
-    step.newborn()
-    Engine.details["run-late"] = Engine.details["run-0"]
+    # A run asked for while a pass is out gets its present state beside it, at once.
     late = started(tmp_path, rid="run-late", tid="task-late")
     instance.reads[instance._WATCH] = Future()  # the pass still out
     assert instance.ensure_runs([(late.run_id, late.invocation_id)], task_id=late.task_id)
@@ -483,29 +512,151 @@ def test_a_new_body_asks_once_for_all_its_runs_and_reads_them_only_one_after_ano
     instance.reads[instance._PRIME].result(timeout=5)
     instance.reads.pop(instance._WATCH)
     assert Engine.requests[1] == {"targets": [{"runId": "run-late"}], "wait_ms": 0}
-    assert instance.observation("run-late")["run_state"] == "running" and Engine.detail_reads == [*sorted(ids), "run-late"]
+    assert instance.observation("run-late")["run_state"] == "running"
 
 
-def test_a_first_read_that_hangs_holds_the_shared_wait_for_a_beat_at_most(tmp_path, runtime, monkeypatch):
-    from ouroboros import delegate_feed
+@pytest.mark.parametrize("engine", ["refuses-one", "is-slow", "holds-expire", "quick"])
+def test_each_run_found_at_the_start_has_one_detail_held_to_its_grant(tmp_path, runtime, monkeypatch, engine):
+    """The shared answer names no access. A refused read stays owed, and the next run goes first; replies longer than a
+    beat, and holds that expire meanwhile, stop no other run and let no second read out beside the first; a run custody
+    closed meanwhile is not read."""
+    from ouroboros import delegate_custody as custody
 
     monkeypatch.setattr(delegate_feed, "_TICK_SEC", 0.05)
     instance, step = runtime
     step.newborn()
-    ids = _held(tmp_path, 2)
-    release, get_run = threading.Event(), Engine.get_run
-    monkeypatch.setattr(Engine, "get_run", lambda self, rid, **kw: (
-        rid != ids[0] or release.wait(30)) and get_run(self, rid, **kw))
-    Engine.wakes += [_wake("timeout", [_summary()] * 2), _wake("timeout", [_summary()])]
+    ids, checked, refused, go = _held(tmp_path, 4), [], [], threading.Event()
+    slow = engine in ("is-slow", "holds-expire")
+
+    def before(rid):
+        assert go.wait(30)
+        time.sleep(0.2 if slow else 0)
+        if engine == "refuses-one" and rid == ids[0] and not refused:
+            refused.append(rid)
+            raise _retryable()
+
+    _reading, most = _details(monkeypatch, before)
+    monkeypatch.setattr(body, "hold_to_grant", lambda _root, _gateway, entry, _detail: checked.append(entry.run_id))
+    _working(monkeypatch, None, *[_lost()] * (9999 if engine == "holds-expire" else 0))
+
+    def looked(times=1):
+        for _ in range(times):
+            step.tick()
+            time.sleep(0.02)
+        return len(checked) >= 3
+    assert _until(lambda: looked() or most)
+    assert custody.emit(tmp_path, custody.CLOSED_ABSENT, {"run_id": ids[1], "task_id": "task-1", "reason": "test"})
+    go.set()
+    assert _until(looked)
+    looked(10)
+    left = [ids[2], ids[3], ids[0]] if engine == "refuses-one" else [ids[0], ids[2], ids[3]]
+    assert checked == left and refused == ids[:1] * (engine == "refuses-one") and set(most) == {1}
+
+
+def test_an_engine_that_refuses_the_owed_details_is_asked_for_one_a_pass_in_turn(tmp_path, runtime, monkeypatch):
+    instance, step = runtime
+    step.newborn()
+    ids = _held(tmp_path, 3)
+    Engine.details.update({rid: _retryable() for rid in ids})
+    _working(monkeypatch)
+    for _ in range(5):
+        step()
+    assert Engine.detail_reads == [*ids, *ids[:2]] and len(Engine.requests) == 5
+
+
+def test_while_the_first_question_is_out_a_later_run_waits_for_the_next_pass_with_the_others(tmp_path, runtime, monkeypatch):
+    """The first reply is lost. Answered meanwhile, a pass for one later run would have spoken for the engine, and the
+    runs of the lost one were never held to their grants."""
+    instance, step = runtime
+    step.newborn()
+    ids, go, asked = _held(tmp_path, 2), threading.Event(), []
+    _working(monkeypatch)
+    answers = Engine.wait_run_attention
+
+    def wait(self, targets, **kwargs):
+        if targets[0]["runId"] != obs.PROBE_RUN_ID:
+            asked.append(sorted(row["runId"] for row in targets))
+            if len(asked) == 1:
+                assert go.wait(30)
+                raise _lost()
+        return answers(self, targets, **kwargs)
+
+    monkeypatch.setattr(Engine, "wait_run_attention", wait)
+    step.tick()
+    assert _until(lambda: asked)
+    late = started(tmp_path, rid="run-late", tid="task-late")
+    Engine.details["run-late"] = Engine.details["run-0"]
+    assert instance.ensure_runs([(late.run_id, late.invocation_id)], task_id=late.task_id)
+    step.tick()
+    for key, job in list(instance.reads.items()):
+        if key != instance._WATCH:
+            job.exception(timeout=5)
+    first = instance.reads[instance._WATCH]
+    go.set()
+    first.result(timeout=5)
+    for _ in range(3):
+        step()
+    assert sorted(Engine.detail_reads) == [*ids, "run-late"], "each held to its grant once"
+    assert asked == [ids, *[[*ids, "run-late"]] * 3]
+
+
+def test_a_pass_beside_the_shared_one_reads_none_of_the_details_still_owed(tmp_path, runtime, monkeypatch):
+    instance, step = runtime
+    step.newborn()
+    ids, go = _held(tmp_path, 3), threading.Event()
+    reading, most = _details(monkeypatch, lambda _rid: go.wait(30))
+    _working(monkeypatch)
+    assert _until(lambda: step.tick() or reading)
+    late = started(tmp_path, rid="run-late", tid="task-late")
+    assert instance.ensure_runs([(late.run_id, late.invocation_id)], task_id=late.task_id)
+    step.tick()
     try:
-        for look in (1, 2):
+        assert _until(lambda: instance.observation("run-late").get("run_state") == "running")
+        instance.reads[instance._PRIME].exception(timeout=10)
+        assert reading == ids[:1] and most == [1]
+    finally:
+        go.set()
+    assert _until(lambda: step.tick() or len(Engine.detail_reads) == 3)
+    assert Engine.detail_reads == ids and set(most) == {1}
+
+
+def test_the_last_detail_begun_after_a_pass_is_in_before_the_next_pass_asks(tmp_path, runtime, monkeypatch):
+    """Cut off with the beat it was begun in, it held the one connection the next pass needs, and that pass had to dial
+    behind every stream a restarted body opens."""
+    monkeypatch.setattr(delegate_feed, "_TICK_SEC", 1.0)
+    instance, step = runtime
+    step.newborn()
+    ids, beside = _held(tmp_path, 4), []
+    reading, _most = _details(monkeypatch, lambda _rid: time.sleep(0.6))
+    _working(monkeypatch)
+    answers = Engine.wait_run_attention
+    monkeypatch.setattr(Engine, "wait_run_attention", lambda self, targets, **kw: (
+        beside.extend(reading), answers(self, targets, **kw))[1])
+    while len(Engine.detail_reads) < 4 and len(Engine.requests) < 9:
+        step.tick()
+        instance.reads[instance._WATCH].result(timeout=10)
+    assert beside == [] and Engine.detail_reads == ids and len(Engine.requests) == 2
+
+
+def test_a_first_read_that_hangs_holds_the_shared_wait_for_a_beat_at_most(tmp_path, runtime, monkeypatch):
+    """The next passes come while it is out, each a beat later; no other run's read overtakes it."""
+    monkeypatch.setattr(delegate_feed, "_TICK_SEC", 0.05)
+    instance, step = runtime
+    step.newborn()
+    ids, release = _held(tmp_path, 2), threading.Event()
+    reading, _most = _details(monkeypatch, lambda rid: rid != ids[0] or release.wait(30))
+    _working(monkeypatch)
+    try:
+        for look in (1, 2, 3):
             step.tick()
             instance.reads[instance._WATCH].result(timeout=5)
             assert len(Engine.requests) == look, "the next pass comes while the read is still out"
-        assert Engine.detail_reads == [ids[1]]
+        assert reading == ids[:1] and Engine.detail_reads == []
     finally:
         release.set()
-    assert instance.reads[ids[0]].exception(timeout=5) is None and Engine.detail_reads == ids[::-1]
+    assert instance.reads[ids[0]].exception(timeout=5) is None
+    step()
+    assert Engine.detail_reads == ids
 
 
 @pytest.mark.parametrize("engine", ["not-listed", "unrepaired", "unread-catalog"])
