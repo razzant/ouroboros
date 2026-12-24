@@ -377,14 +377,16 @@ def owing_documents(root: Any, statuses: Iterable[str], owes: Callable[[Dict[str
     return [(stamp, copy.deepcopy(document)) for _, (stamp, document) in sorted(kept.items()) if document is not None]
 
 
-def filtered_list_candidates(root: Any, statuses: Iterable[str], limit: Optional[int]) -> List[Dict[str, Any]]:
-    """Full documents only for the stable page and rows needing an effective overlay.
+def filtered_list_candidates(root: Any, statuses: Iterable[str], limit: Optional[int]) -> Iterator[List[Dict[str, Any]]]:
+    """Full documents only for the stable page and rows needing an effective overlay, a page of ``_PAGE`` at a time.
 
     A stable row's status/ts cannot change in that overlay (``task_status`` owns
     the writer's predicate). Its first N matches therefore suffice for a global
     top N, even when every uncertain row sorts ahead of them. Those other rows
     still run through the complete effective reader before filtering/limiting.
-    Read selection and bodies in one transaction; preserve task-id tie order.
+    The caller keeps what it answers and lets each page go: a store whose rows are not derived yet can hold
+    thousands of uncertain ones, tens of GB decoded together. Selected in one read, each page's bodies in its own;
+    task-id tie order is preserved.
     Old schemas/NULLs fall back per row, without GET writes. Maintenance's
     existing hot_facts job derives legacy NULLs under the body's write_seq CAS.
     """
@@ -392,18 +394,20 @@ def filtered_list_candidates(root: Any, statuses: Iterable[str], limit: Optional
 
     wanted = sorted(set(statuses))
     if not wanted:
-        return []
+        return
     with open_store(root, write=False) as txn:
-        if int(txn.meta("schema_version") or 1) < LIST_VERSION:
-            fetched = _fetch(txn)
-        else:
+        where, params = "1", ()
+        if int(txn.meta("schema_version") or 1) >= LIST_VERSION:
             bound = "" if limit is None else " LIMIT ?"
             params = (*wanted,) if limit is None else (*wanted, int(limit))
             selected = ("SELECT task_id FROM tasks WHERE list_stable=1 "
                         f"AND status IN ({','.join('?' * len(wanted))}) "
                         f"ORDER BY ts DESC, task_id ASC{bound}")
-            fetched = _fetch(txn, f"t.list_stable IS NULL OR t.list_stable=0 OR t.task_id IN ({selected})", params)
-    return _decode(fetched)
+            where = f"t.list_stable IS NULL OR t.list_stable=0 OR t.task_id IN ({selected})"
+        selection = capture(txn.conn, f"SELECT t.task_id FROM tasks AS t WHERE {where}", params, ("task_id",))
+    ids = sorted(row[0] for row in selection.tuples())
+    for start in range(0, len(ids), _PAGE):
+        yield list(documents_by_ids(root, ids[start:start + _PAGE]).values())
 
 
 def _ended_uncertain(txn: Txn, limit: str = "") -> List[str]:
@@ -415,9 +419,10 @@ def _ended_uncertain(txn: Txn, limit: str = "") -> List[str]:
     if int(txn.meta("schema_version") or 1) < LIST_VERSION:
         return []
     ended = sorted(FINAL_STATUSES)
-    return [row[0] for row in txn.conn.execute(
-        "SELECT task_id FROM tasks INDEXED BY tasks_list_stable WHERE list_stable=0 AND "
-        f"status IN ({','.join('?' * len(ended))}) AND superseded_by IS NULL AND retry_task_id IS NULL{limit}", ended)]
+    return [row[0] for row in capture(
+        txn.conn, "SELECT task_id FROM tasks INDEXED BY tasks_list_stable WHERE list_stable=0 AND "
+        f"status IN ({','.join('?' * len(ended))}) AND superseded_by IS NULL AND retry_task_id IS NULL{limit}",
+        ended, ("task_id",)).tuples()]
 
 
 def list_order_due(root: Any, row: Dict[str, Any], _facts: Any, _child: bool) -> bool:

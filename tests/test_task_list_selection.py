@@ -229,9 +229,14 @@ def test_ended_children_do_not_make_every_filtered_list_read_their_bodies(tmp_pa
     with store.open_store(root, write=True) as txn:
         txn.conn.execute("UPDATE tasks SET list_stable=0")
     before = task_store.inventory(root)
+    monkeypatch.setattr(task_store, "_PAGE", 4)
+    with client_for(root) as client:  # until then a list still reads them all, four in memory at a time
+        assert [row["task_id"] for row in client.get("/api/tasks?status=completed&limit=6").json()["tasks"]] == [
+            f"child-{index}" for index in range(19, 13, -1)]
+        assert len(client.get("/api/tasks?status=completed&limit=0").json()["tasks"]) == 20
     assert "list_order" in maintenance.due(root)
     looks = iter([False])
-    monkeypatch.setattr(task_store, "_PAGE", 32)  # eight rows a page, "saving" among the first
+    monkeypatch.setattr(task_store, "_PAGE", 32)  # the pass takes a quarter: eight rows, "saving" among the first
     assert task_store.settle_list_order(root, lambda: next(looks, True)) == {"state": "pending", "items": 7}
     assert maintenance.run_job(root, "list_order") == {"state": "done", "items": 13}
     assert task_store.inventory(root) == before and "list_order" not in maintenance.due(root)
