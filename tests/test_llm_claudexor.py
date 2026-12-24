@@ -251,6 +251,7 @@ def test_same_model_roles_bind_separate_accounts_and_unlabelled_is_auto(setup, m
 @pytest.mark.parametrize(("override", "method"), [
     (None, "chat"),
     (None, "remote"),
+    ("", "chat"),
     ("", "chat_async"),
     ("account-b", "vision_query"),
 ])
@@ -380,6 +381,7 @@ def test_stop_and_pause_end_the_wait_for_a_starting_engine_after_its_turn(setup,
 @pytest.mark.parametrize(("content", "asynchronous"), [
     (None, False),
     ("Original answer\r\n", False),
+    pytest.param([{"type": "text", "text": "Original block 🐍"}], False, id='content2-False'),
     pytest.param([{"type": "text", "text": "Original block 🐍"}], True, id='content2-True'),
 ])
 def test_direct_provider_history_keeps_refusal_text_and_omits_stop_metadata(setup, content, asynchronous):
@@ -401,13 +403,17 @@ def test_direct_provider_history_keeps_refusal_text_and_omits_stop_metadata(setu
 
 
 @pytest.mark.parametrize(("phase", "code", "status", "not_sent", "asynchronous"), [
+    ("create", "model_request_invalid", 400, True, False),
     ("create", "model_request_invalid", 400, True, True),
+    ("get", "model_request_invalid", 400, False, False),
     ("get", "model_request_invalid", 400, False, True),
     ("create", "http_400", 400, False, False),
     ("create", "auth_required", 401, False, False),
+    ("get", "subscription_window_exhausted", 429, False, False),
     ("get", "subscription_window_exhausted", 429, False, True),
     # After engine retention, missing request bytes/receipts prove no old non-dispatch.
     ("create", "resource_not_found", 404, False, False),
+    ("get", "model_operation_not_found", 404, False, False),
     ("get", "model_operation_not_found", 404, False, True),
 ])
 def test_only_exact_pre_admission_create_refusal_releases_the_attempt(setup, monkeypatch, phase, code, status, not_sent, asynchronous):
@@ -601,6 +607,7 @@ def test_a_vendor_code_is_labelled_by_the_event_field_only_when_it_fills_that_fi
 
 @pytest.mark.parametrize(("code", "vendor", "asynchronous"), [
     ("invalid_request", "string_above_max_length", False),
+    ("invalid_request", "context_length_exceeded", False),
     ("invalid_request", "context_length_exceeded", True),
     ("provider_failed", "context_length_exceeded", False),
 ])
@@ -861,7 +868,7 @@ def test_native_reset_keeps_canonical_tools_and_only_claims_a_real_account_chang
                                                                   changed["credentialProfileId"])
 
 
-@pytest.mark.parametrize(("with_message_token", "asynchronous"), [(False, False), (True, True)])
+@pytest.mark.parametrize(("with_message_token", "asynchronous"), [(False, False), (True, False), (True, True)])
 def test_native_reset_clears_both_surfaces_and_adopts_the_new_turn(
     setup, turn_engine, asynchronous, with_message_token,
 ):
@@ -922,7 +929,7 @@ def test_dual_continuation_repair_is_bounded_to_one_retry(setup, turn_engine, as
     assert [row["state"] for row in ledger(root)] == ["released"] * 2
 
 
-@pytest.mark.parametrize(("dispatch", "asynchronous"), [("not_started", False), ("unknown", True)])
+@pytest.mark.parametrize(("dispatch", "asynchronous"), [("not_started", False), ("unknown", False), ("unknown", True)])
 def test_unresolved_dual_continuation_refusal_preserves_the_slot(
     setup, turn_engine, monkeypatch, asynchronous, dispatch,
 ):
@@ -1006,12 +1013,14 @@ def test_optional_response_format_is_a_transport_capability(model, expected):
     assert LLMClient.supports_response_format(model, use_local=True) is False
 
 
-def test_async_tools_and_capture_remain_in_callers_context(setup):
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_async_tools_and_capture_remain_in_callers_context(setup, asynchronous):
     root, gateway, client = setup
+    asked = dict(messages=[{"role": "user", "content": "hi"}], model=MODEL,
+                 tools=[{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}])
 
     async def run():
-        answer, usage = await client.chat_async([{"role": "user", "content": "hi"}], MODEL,
-                                               tools=[{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}])
+        answer, usage = await client.chat_async(**asked) if asynchronous else client.chat(**asked)
         capture = ua.last_physical_attempt_capture()
         assert capture.state == "settled" and capture.attempt_id in usage["ledger_attempt_ids"]
         assert answer == result()["message"]
@@ -1224,7 +1233,8 @@ def test_observer_failure_does_not_lose_response_or_repeat_generation(setup):
     assert len(gateway.accepted_operations) == 1 and ledger(root)[-1]["state"] == "settled"
 
 
-def test_async_local_switch_projects_its_new_capture_to_the_caller(setup, monkeypatch):
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_async_local_switch_projects_its_new_capture_to_the_caller(setup, monkeypatch, asynchronous):
     root, _gateway, client = setup
 
     def local(*_args, **_kwargs):
@@ -1237,7 +1247,8 @@ def test_async_local_switch_projects_its_new_capture_to_the_caller(setup, monkey
     monkeypatch.setattr(client, "_chat_local", local)
 
     async def run():
-        answer, usage = await client.chat_async([], MODEL, use_local=True)
+        answer, usage = (await client.chat_async([], MODEL, use_local=True) if asynchronous
+                         else client.chat([], MODEL, use_local=True))
         assert answer["content"] == "local answer"
         assert ua.last_physical_attempt_capture().provider == "local"
         assert ua.last_physical_attempt_capture().attempt_id in usage["ledger_attempt_ids"]

@@ -192,6 +192,8 @@ def test_failed_submission_restores_transient_parent_scope_without_losing_other_
 @pytest.mark.parametrize(("asynchronous", "reason", "stage"), [
     (False, "contention", "submit"),
     (False, "identity_unreadable", "claim"),
+    (False, "permission", "claim"),
+    (False, "kernel_refused", "submit"),
     (True, "permission", "claim"),
     (True, "kernel_refused", "submit"),
 ])

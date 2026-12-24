@@ -151,6 +151,36 @@ def test_money_contention_yields_to_presend_owner_before_retry(root, monkeypatch
         (pending.attempt_id, "reserved" if stage == "reserve" else "dispatched")]
 
 
+def test_first_generation_binding_waits_out_a_real_writer_and_keeps_the_answer(root, monkeypatch):
+    """Another writer takes the money store between a stream's first frame and the binding of its generation: the
+    binding meets it, waits for it and is written once, on the one attempt whose answer settles."""
+    from ouroboros.llm_stream import consume_stream
+    from ouroboros.openrouter_cost import binding_for_target
+    from tests._openrouter_wire import WireResponse, chunk, sse, target
+
+    wire = WireResponse(sse(chunk({"content": "answer"}, "stop", id="gen-fixture", usage={"cost": 0.25})))
+    wire.headers["x-generation-id"] = "gen-fixture"
+    original, bindings, sends = ua.bind_provider_generation, [], []
+    with contextlib.ExitStack() as stack:
+        def bind(generation, **kwargs):
+            bindings.append(generation)
+            release = stack.enter_context(held_lock(root))
+            with pytest.raises(ledger.UsageLockUnavailable), usage_store.hold(root, timeout_sec=.025, migrate=False):
+                pytest.fail("the contender acquired the held store")
+            threading.Timer(.12, release.set).start()
+            original(generation, **kwargs)
+
+        monkeypatch.setattr(ua, "bind_provider_generation", bind)
+        answer = ua.execute_physical_attempt(
+            ua.AttemptRequest(model="vendor/fixture", provider="openrouter", reservation_usd=2, drive_root=root,
+                              provider_receipt_binding=binding_for_target(target())),
+            lambda: sends.append(1) or consume_stream(wire))
+    assert answer.model_dump()["choices"][0]["message"]["content"] == "answer" and wire.closed
+    assert sends == [1] and bindings == ["gen-fixture"]
+    [row] = rows(root)
+    assert row["state"] == "settled" and row["provider_receipt_binding"]["generation_id"] == "gen-fixture"
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_async_first_generation_real_writer_contention_keeps_loop_and_custody(root, monkeypatch, cancel):
     from ouroboros import _usage_wait
@@ -385,8 +415,12 @@ def test_same_chain_preparation_stamp_claim_and_one_send(root, short_acquisition
     assert len(summary.splitlines()) == 1 and "Accounting wait ended · " in summary
 
 
-@pytest.mark.parametrize("reason", ["cancelled", "deadline", "finalize_requested"])
-def test_control_during_reserved_wait_returns_claim_but_failed_release_retains_bound(root, short_acquisitions, reason):
+@pytest.mark.parametrize(("reason", "contended"), [
+    ("cancelled", True), ("deadline", True), ("finalize_requested", True), ("cancelled", False)])
+def test_control_during_reserved_wait_returns_claim_but_failed_release_retains_bound(root, short_acquisitions, reason,
+                                                                                     contended):
+    """``contended``: another writer holds the store as the control arrives, so the release cannot be written either.
+    With the store free, a control that meets a just committed reservation releases it."""
     stopped, prepared, stamps = threading.Event(), [], []
     with contextlib.ExitStack() as stack:
         stack.enter_context(owner(root, control=lambda: reason if stopped.is_set() else None))
@@ -395,6 +429,8 @@ def test_control_during_reserved_wait_returns_claim_but_failed_release_retains_b
 
         def before(held):
             prepared.append(held)
+            if not contended:
+                return stopped.set()
             stack.enter_context(held_lock(root))
             timer = threading.Timer(.12, stopped.set)
             timer.start()
@@ -403,13 +439,14 @@ def test_control_during_reserved_wait_returns_claim_but_failed_release_retains_b
         with pytest.raises(PhysicalDispatchInterrupted) as error:
             ua.execute_physical_attempt(request(root), lambda: pytest.fail("provider called"), before_dispatch=before)
         assert error.value.control_reason == reason
-        assert error.value.physical_attempt_capture.state == "reserved"
+        assert error.value.physical_attempt_capture.state == ("reserved" if contended else "released")
         assert ua._PHYSICAL_LIMIT.get().used == 0
         assert not ua._PHYSICAL_LIMIT.get().claimed_ids
         assert stamps == [1]  # the paid review stamp is NOT returned
-    assert [row["state"] for row in rows(root)] == ["reserved"]
-    assert ua.usage_projection(root)["reserved_usd"] == 1
-    ua.release_attempt(prepared[0], "before_dispatch_failed:control")
+    assert [row["state"] for row in rows(root)] == ["reserved" if contended else "released"]
+    assert ua.usage_projection(root)["reserved_usd"] == contended
+    if contended:
+        ua.release_attempt(prepared[0], "before_dispatch_failed:control")
 
 
 def test_fence_closing_interrupts_dispatch_wait_before_lock_is_available(root, short_acquisitions, monkeypatch):
@@ -770,15 +807,14 @@ def test_a_tool_whose_own_send_meets_a_host_failure_journals_the_hosts_failure(r
     assert call["settled"]["result_preview"].endswith(cause)
 
 
-def test_async_unowned_maintenance_wait_is_bounded(root, short_acquisitions, monkeypatch):
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_async_unowned_maintenance_wait_is_bounded(root, short_acquisitions, monkeypatch, asynchronous):
     from ouroboros import _usage_wait as wait
     monkeypatch.setattr(wait, "USAGE_LOCK_TIMEOUT_SEC", .06)
-    async def run():
-        with held_lock(root):
-            with pytest.raises(ledger.UsageLockUnavailable):
-                await ua.execute_physical_attempt_async(request(root), lambda: pytest.fail("sent"))
-    asyncio.run(run())
-    assert not rows(root)
+    call = (request(root), lambda: pytest.fail("sent"))
+    with held_lock(root), pytest.raises(ledger.UsageLockUnavailable) as error:
+        asyncio.run(ua.execute_physical_attempt_async(*call)) if asynchronous else ua.execute_physical_attempt(*call)
+    assert error.value.reason == "contention" and not rows(root)
 
 
 def test_unreadable_named_identity_is_not_positive_contention(root, monkeypatch):

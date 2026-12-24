@@ -473,8 +473,11 @@ def test_subscription_chat_pause_preserves_late_receipt_without_adopting_it(
         assert retained(root) == result()
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_temporary_api_client_stays_with_its_abandoned_sender(tmp_path, scope, monkeypatch, asynchronous):
+@pytest.mark.parametrize(("terminal", "asynchronous"), [
+    ("settled", False), ("settled", True), ("unresolved", False), ("dispatched", False)])
+def test_temporary_api_client_stays_with_its_abandoned_sender(tmp_path, scope, monkeypatch, terminal, asynchronous):
+    """The late answer is retained in every state its accounting reaches: settled, open because the settlement was
+    refused, or still dispatched because its fallback record was refused too."""
     from ouroboros.llm import LLMClient
     from ouroboros.observability import read_call_payload
     from tests.test_physical_candidate_capture import _Response, _target
@@ -498,8 +501,13 @@ def test_temporary_api_client_stays_with_its_abandoned_sender(tmp_path, scope, m
     monkeypatch.setattr(client, "_build_remote_kwargs", lambda *_args, **_kwargs: {"model": "gpt-5.2", "messages": []})
     monkeypatch.setattr(ua, "estimate_cost_optional", lambda *_args, **_kwargs: .2)
     monkeypatch.setattr(client, "_normalize_remote_response", lambda *_args, **_kwargs: pytest.fail("late answer adopted"))
+    def refuse(*_args, **_kwargs):
+        raise ua.UsageAccountingError("controlled ledger refusal")
+    refused = {"settled": (), "unresolved": ("settle_attempt",), "dispatched": ("settle_attempt", "mark_unresolved")}
+    for write in refused[terminal]:
+        monkeypatch.setattr(ua, write, refuse)
     async def run():
-        with ua.usage_scope(scope), receiver_abandonable():
+        with ua.usage_scope(scope), receiver_abandonable(), ua.physical_attempt_limit(1):
             call = (client.chat_async([], "m", no_proxy=True) if asynchronous
                     else asyncio.to_thread(client.chat, [], "m", no_proxy=True))
             receiver = asyncio.create_task(call)
@@ -514,15 +522,17 @@ def test_temporary_api_client_stays_with_its_abandoned_sender(tmp_path, scope, m
             sender = caught.value.model_sender_future
             await asyncio.wait_for(sender if asynchronous else asyncio.wrap_future(sender), 5)
             assert await asyncio.to_thread(closed.wait, 5)
+            assert ua._PHYSICAL_LIMIT.get().used == 1
     try:
         asyncio.run(run())
     finally:
         release.set()
     row, = attempt_rows_in_start_order(tmp_path)
-    assert row["state"] == "settled" and row["cost_usd"] == 0
+    assert (row["state"], row.get("cost_usd")) == (terminal, 0 if terminal == "settled" else None)
+    assert ua.usage_projection(tmp_path)["unresolved_upper_bound_usd"] == (0 if terminal == "settled" else .2)
     manifest, payload, _ = read_call_payload(tmp_path, task_id="root", call_id=f"physical_{row['attempt_id']}_response")
     assert manifest["control_reason"] == "owner_pause_abandoned"
-    assert payload["response"] == response.model_dump()
+    assert payload["response"] == response.model_dump() and payload["physical_attempt_capture"]["state"] == terminal
 
 
 @pytest.mark.parametrize(("held", "asynchronous"), [
