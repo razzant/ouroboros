@@ -1003,7 +1003,8 @@ def test_a_measured_second_pass_cannot_hide_an_unhelpful_book_switch(tmp_path, m
 @pytest.mark.parametrize("refused", [False, True])
 def test_a_just_chosen_body_pays_last_and_only_what_a_providers_refusal_left(monkeypatch, refused):
     """Owner 2A: an estimate never cuts a chosen read. After a provider's refusal memory, books and unasked
-    bodies go first; a chosen body that fits alone pays only what they left (everything when nothing measures it)."""
+    bodies go first; a chosen body that fits alone pays only what they left (everything when nothing measures it).
+    Once only chosen reads are left, the one that just came waits until no shown one yields, measured or not."""
     shed, chosen = {}, []
     monkeypatch.setattr(lmc, "_apply_refusal_step", lambda _ctx, step, _fit, _target, _slack=None: shed.get(step))
     monkeypatch.setattr(lmc, "_run_emergency_address_pass", lambda _ctx, _fit, *, rung, goal_tokens=None: (
@@ -1019,6 +1020,12 @@ def test_a_just_chosen_body_pays_last_and_only_what_a_providers_refusal_left(mon
         changed = lmc._apply_refusal_pass(_ctx(), steps, _fit(1), target, None, refused)
         assert chosen == (expected if refused else [])
         assert changed is bool(paid or chosen)
+    shed.clear()
+    for target in (None, 100_000):
+        for shown_yielded in (True, False):
+            chosen.clear()
+            lmc._apply_refusal_pass(_ctx(), lmc.READ_PASSES[1], _fit(1), target, None, refused, earlier_change=shown_yielded)
+            assert chosen == ([("chosen_bodies", target)] if refused and not shown_yielded else [])
 
 
 def _books_core(tmp_path, form="parts"):

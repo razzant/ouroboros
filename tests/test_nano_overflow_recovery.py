@@ -537,6 +537,31 @@ def test_a_round_goes_by_the_providers_word_once_it_was_asked_and_until_nothing_
     assert 134_464 < sizes[first + 1] < sizes[first]  # past this host's line, inside what this provider took before
 
 
+@pytest.mark.parametrize("stated", [False, True], ids=["without-a-number", "one-token-under-each-request"])
+def test_a_provider_that_refuses_everything_gets_a_request_a_reading_at_most_and_none_is_left_whole(long_work, stated):
+    """What bounds a round: the reads open only on a refusal nobody answered yet, and each retry is smaller by one of them
+    at least. Without a number the shown ones go at once and then the one that just came; a provider that names a limit one
+    token under each request gets them one by one. Then nothing can yield any more, nothing more goes out, and the round ends
+    with its refusal."""
+    from ouroboros.context_measurement import estimate_context_prompt_tokens
+
+    refused, answered = [], []
+
+    def turn(size, _kwargs):
+        if len(answered) < 5:
+            return answered.append(size)
+        refused.append(_whole(work.sent[-1], 5))
+        _refuse(400, "invalid_request_error", f"prompt is too long: {size} tokens > {size - 1} maximum") if stated else _too_long()
+
+    work = long_work.begin(80_000, preferred="nano")
+    work.tokens = lambda kwargs: estimate_context_prompt_tokens(kwargs["messages"], kwargs["tools"], provider="openrouter",
+                                                                reasoning_effort="medium")
+    with pytest.raises(AssertionError, match="the work ended with 1 replies"):
+        work.live(turn, *work.readings(5, size=17_000), loop_world.DONE)
+    assert refused[0] == [0, 1, 2, 3, 4] and refused[-1] == [] and len(refused) <= 5 + 2
+    assert stated or refused[-2] == [4]
+
+
 @pytest.mark.parametrize("second", ["narrow", "wide"])
 def test_each_trial_of_a_walk_makes_its_own_room_on_its_own_copy(long_work, monkeypatch, second):
     """A Codex work that has to go to Claude, in small: 185,000 tokens of pages I have read, and a fallback of 300,000 that

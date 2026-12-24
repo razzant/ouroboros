@@ -30,7 +30,7 @@ from ouroboros.context_anchor import (CONTEXT_REFUSAL_ROUND_KEY, _refusal_target
                                       main_input_anchor, measured_units, record_input_anchor, reservation_refusal,
                                       reserve_retry_smaller, retry_smaller, sent_reply_tokens)
 from ouroboros.context_budget import (  # one rung order; dispatch stays in this driver
-    BOOK_YIELD_PASSES, MAIN_REPLY_RESERVE_TOKENS, REFUSAL_PASSES, REQUIRED_BOOK_UNFIT_KEY, WHOLE_CATEGORY)
+    BOOK_YIELD_PASSES, MAIN_REPLY_RESERVE_TOKENS, READ_PASSES, REFUSAL_PASSES, REQUIRED_BOOK_UNFIT_KEY, WHOLE_CATEGORY)
 from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, FRESH_FACTS_KEY, SIZE_REFUSAL_KEY, remember_size_refusal
 from ouroboros.extension_late_result import return_account, return_processing_preference, take_letter_send
 from ouroboros.llm import LLMClient
@@ -1443,7 +1443,7 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
     pending, passes = prepared, iter((("runtime_refresh",),) + REFUSAL_PASSES + BOOK_YIELD_PASSES)
     while steps := (pending,) if pending else next(passes, ()) or past_estimate(ctx, failed_capture, fit, opened, done, changed):
         if steps == HEARD:
-            provider_started, opened, passes = True, failed_capture, iter(REFUSAL_PASSES)
+            provider_started, opened, passes = True, failed_capture, iter(READ_PASSES)
             continue
         ready, pending = bool(pending) or steps == ASKED, ""
         if steps == ("runtime_refresh",):
@@ -1494,8 +1494,8 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
             return _skipped("failed_candidate_not_comparable")
         if refused or getattr(failed_capture, "state", None) == "settled":
             pending = withhold_media_for_fit(ctx.accumulated_usage, refused)
-        if asking:  # the provider refused what only this host's estimate had: its word opens the passes again, and judges their retries
-            provider_started, opened, passes = not refused, failed_capture, iter(REFUSAL_PASSES)
+        if asking:  # the provider refused what only this host's estimate had: its word opens the reads, and judges their retries
+            provider_started, opened, passes = not refused, failed_capture, iter(READ_PASSES)
         fit = _loop()._measure_round_main_fit(ctx, automatic_pass_used=True) or fit
         target, slack = _refusal_target(ctx, fit, failed_capture)
         fit = (_loop()._measure_round_main_fit(ctx, automatic_pass_used=True) or fit) if ctx.refused_density else fit
@@ -1512,9 +1512,10 @@ def _apply_refusal_pass(ctx: _RoundModelCallContext, steps: Tuple[str, ...], fit
     each step take its whole category, memory its slack first beside a known window. After a further refusal memory
     pays the rest before a just-chosen body, which goes last, only once the provider itself refused
     (``refused``): for the measured target left, or against an unknown one when nothing in the round changed
-    (``earlier_change``, owner 2A). No step pays for a directly required handbook (owner 1.11): an excess it alone
-    explains, or an unknown one beside it, stops the pass; an unread start yields one map for it (owner 23.11, 1).
-    A ``BOOK_YIELD_PASSES`` step changes nothing else. ``numberless``: the first pass holds memory at my tellings.
+    (``earlier_change``, owner 2A), and once only reads are left (``READ_PASSES``) when no shown one yielded. No step pays
+    for a directly required handbook (owner 1.11): an excess it alone explains, or an unknown one beside it, stops the
+    pass; an unread start yields one map for it (owner 23.11, 1). A ``BOOK_YIELD_PASSES`` step changes nothing else.
+    ``numberless``: the first pass holds memory at my tellings.
     """
     changed, remaining, charged = False, target, 0
     ctx.refusal_policy = {"provider_refused": bool(refused),  # a shown chosen read yields only to a provider
@@ -1535,7 +1536,8 @@ def _apply_refusal_pass(ctx: _RoundModelCallContext, steps: Tuple[str, ...], fit
         if shed is not None:
             changed = True
             remaining = None if remaining is None else remaining - shed
-    if refused and "unseen_bodies" in steps and (not (changed or earlier_change) if remaining is None else remaining > 0):
+    if refused and (not earlier_change if steps == READ_PASSES[1] else "unseen_bodies" in steps and (
+            not (changed or earlier_change) if remaining is None else remaining > 0)):
         if ctx.refusal_policy.get("facts_priced"):
             fit = _loop()._measure_round_main_fit(ctx, automatic_pass_used=True) or fit
         changed |= _run_emergency_address_pass(ctx, fit, rung="chosen_bodies", goal_tokens=remaining).status == "applied"

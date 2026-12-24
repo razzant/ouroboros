@@ -266,11 +266,12 @@ def past_estimate(ctx, failed, fit, opened, *rounds) -> tuple:
     """The last step of a round whose passes are spent while reads I chose still stand, which this host's size estimate never
     cuts (BIBLE P1; owner 2A): the provider's own word. Where the estimate refused last, the request as it is, sent once
     (``ASKED``). An answer says the number was wrong; a refusal, that one's or one the passes met after the refusal they
-    ``opened`` on (``HEARD``: nothing to ask), is the fact 2A asks for, of a request that carried all this round changed, so
-    ``rounds`` (its passes walked, its changes) forget it and they open again: each time on a strictly smaller request. A
-    single server nobody saw refuse a size is not asked (``openai-compatible`` without a native load): one that cuts its
-    history in silence would answer a request it never read whole. An exact local count is that server's own refusal, which
-    the ask does not pass (``loop_model_call._presend_context_fit``)."""
+    ``opened`` on (``HEARD``: nothing to ask), is the fact 2A asks for, of a request that carried all this round changed:
+    ``rounds`` (its passes walked, its changes) forget it, and the steps of those reads open (``READ_PASSES``), once for each
+    such refusal. Every retry is strictly smaller by a reading at least, so this ends with the last of them. A single server
+    nobody saw refuse a size is not asked (``openai-compatible`` without a native load): one that cuts its history in silence
+    would answer a request it never read whole. An exact local count is that server's own refusal, which the ask does not
+    pass (``loop_model_call._presend_context_fit``)."""
     from ouroboros.context_compaction import context_units
     from ouroboros.context_source_view import chosen_read_units
 
