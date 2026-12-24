@@ -155,14 +155,14 @@ def plant_installation_scope(data_dir: Any, environ: Optional[Dict[str, str]] = 
 
     Idempotent: an exec-restarted generation already carries it. Remembers the
     launcher's pid (the parent at planting) so the Panic census can exclude it.
-    A record that cannot be read stays and keeps no server from starting: this one goes on under the
-    marker it was restarted with, else under one of its own.
+    A record that cannot be read stays and keeps no server from starting: this one goes on under a new
+    marker. One it inherited may be the outer installation's, whose processes its Panic must not reach.
     """
     target = os.environ if environ is None else environ
     try:
         marker = installation_marker(data_dir, create=True)
     except (OSError, ValueError):
-        marker = next(filter(_install_marker, target), "") or mint_marker(INSTALL_SCOPE_PREFIX)
+        marker = mint_marker(INSTALL_SCOPE_PREFIX)
         log.warning("The installation record %s could not be read", installation_scope_path(data_dir), exc_info=True)
     target[marker] = SCOPE_VALUE
     if environ is None:
@@ -1102,7 +1102,7 @@ def record_task_group(drive_root: Any, task_id: str, pid: int) -> Optional[Dict[
         return record
 
     try:
-        update_json_locked(path, append)
+        update_json_locked(path, append, strict_existing_dict=False)
     except (OSError, TimeoutError, ValueError):
         log.warning("task scope group for %s could not be recorded; task-end cleanup relies on the marker",
                     task_id, exc_info=True)
