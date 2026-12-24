@@ -806,7 +806,12 @@ written: the host drops `HOST_SERVICE_TOKEN`, `HOST_SERVICE_URL`,
 `OUROBOROS_PARENT_PID` and any forbidden settings key from `env` and sets the
 first three itself; the last is the server's PID, telling a container's PID-1
 server from an init adoption. `ports` keeps only all-digit entries; a negative
-or non-numeric one is silently dropped.
+or non-numeric one is silently dropped. A declared port that another program
+holds refuses the start, and the skill's card names that program: Ouroboros stops
+only what it started, never whoever listens on a port. Everything the companion
+starts in its own process group ends with it when the skill is turned off, and so
+does a server it put elsewhere on a declared port; on Windows that is everything it
+starts, so do not open a program for the person from a companion there.
 
 ### Declaring MCP servers (Connect tools)
 

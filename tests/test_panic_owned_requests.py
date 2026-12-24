@@ -88,7 +88,6 @@ def test_real_owned_requests_do_not_wait_for_owner_lock(owners, owner, monkeypat
                 "panic-test", "sleepy", cmd, workspace, {}, restart_policy="on_failure"))
             proc = supervisor._runtimes["panic-test:sleepy"].process
             lock, request = supervisor._lock, supervisor.panic_kill_all
-            monkeypatch.setattr(companions, "kill_process_on_port", lambda *_: pytest.fail("request must not scan ports"))
         lock.acquire()
         try:
             # A different thread is essential for the two RLocks: this tests

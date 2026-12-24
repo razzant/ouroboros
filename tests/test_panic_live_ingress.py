@@ -105,7 +105,6 @@ def _exercise(surface):
     mp.setattr("ouroboros.tools.services.kill_all_services", lambda *_a, **_k: [])
     mp.setattr("ouroboros.extension_companion.panic_kill_all", lambda **_kw: [])
     mp.setattr("multiprocessing.active_children", lambda: [])
-    mp.setattr("ouroboros.platform_layer.kill_process_on_port", lambda *_a: None)
     mp.setattr(server_control, "_persist_panic_controls", lambda *_a: None)
     mp.setattr(server_control, "_record_unconfirmed_daemon_stop", lambda *_a: None)
     mp.setattr(server_control, "_write_panic_flag", save_input)
@@ -623,7 +622,6 @@ def _durable(barrier):
     mp.setattr("ouroboros.tools.services.kill_all_services", lambda *_a, **_k: [])
     mp.setattr("ouroboros.extension_companion.panic_kill_all", lambda **_kw: [])
     mp.setattr("multiprocessing.active_children", lambda: [])
-    mp.setattr("ouroboros.platform_layer.kill_process_on_port", lambda *_a: None)
     mp.setattr("ouroboros.process_scope.panic_scope_census", lambda *_a, **_k: None)
     mp.setattr("ouroboros.process_custody.stop_ledgered_processes", lambda *_a, **_k: [])
     mp.setattr(server_control, "_persist_panic_controls", lambda *_a: None)  # the dying generation saves no controls

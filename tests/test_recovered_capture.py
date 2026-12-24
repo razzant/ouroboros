@@ -117,7 +117,6 @@ def quiet_custody(root, monkeypatch, engine):
     monkeypatch.setattr(maintenance, "DATA_DIR", root)
     monkeypatch.setattr(maintenance, "_supervisor_stop", threading.Event())
     monkeypatch.setattr(maintenance, "_restart_requested", threading.Event())
-    monkeypatch.setattr(maintenance, "_installed_skill_names", lambda: set())
     monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda **kw: engine)
     monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda: engine)
     monkeypatch.setattr(claudexor_daemon, "get_owned_daemon", lambda: SimpleNamespace(
