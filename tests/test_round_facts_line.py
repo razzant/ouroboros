@@ -36,14 +36,34 @@ def test_time_segment_names_wall_execution_limit_deadline_and_finalization(monke
         "task execution budget 30.0 min, 25.0 min left",
         "deadline 2026-10-13T02:00:00Z, 50.0 min left",
         # the nearer explicit bound is the execution budget (25 min), minus the 2 min grace
-        "host requests one tool-less final answer at ~2026-10-13T01:33:00Z (2.0 min before the nearer explicit bound)",
+        "finalization reserve starts ~2026-10-13T01:33:00Z (2.0 min before the nearer explicit bound) "
+        "(a returned round in the reserve may trigger one tool-less final request, "
+        "while a call running at the bound is cut without running its tools or another request)",
     ]
+
+
+def test_finalization_reserve_fact_uses_exact_seconds_states_active_or_elapsed_and_glosses_once(monkeypatch):
+    monkeypatch.setenv("OUROBOROS_FINALIZATION_GRACE_SEC", "15")
+    ctx = SimpleNamespace(task_id="t", task_started_at=T, task_metadata={"deadline_at": _iso(T + 900)})
+    delta: dict = {}
+    first = round_clock_fact(ctx, now=T + 60, carried={}, delta_state=delta)
+    assert "finalization reserve starts ~2026-10-13T01:14:45Z (15 s before the nearer explicit bound)" in first
+    assert "0.2 min" not in first
+    assert "may trigger one tool-less final request" in first
+    assert "cut without running its tools" in first
+    second = round_clock_fact(ctx, now=T + 120, carried=dict(delta), delta_state=dict(delta))
+    assert "finalization reserve starts ~2026-10-13T01:14:45Z (15 s before the nearer explicit bound)" in second
+    assert "may trigger one tool-less final request" not in second
+    in_reserve = round_clock_fact(ctx, now=T + 890, carried=dict(delta), delta_state=dict(delta))
+    assert "in finalization reserve (15 s before the nearer explicit bound)" in in_reserve
+    at_bound = round_clock_fact(ctx, now=T + 905, carried=dict(delta), delta_state=dict(delta))
+    assert "at nearer explicit bound (15 s finalization reserve elapsed)" in at_bound
 
 
 def test_time_segment_without_start_or_bounds_says_unknown_and_none_never_zero():
     fact = round_clock_fact(SimpleNamespace(task_id="t", task_metadata={}), now=T)
     assert "wall elapsed unknown (no recorded start)" in fact and "execution elapsed unknown" in fact
-    assert "no execution limit" in fact and "deadline" not in fact and "final answer" not in fact
+    assert "no execution limit" in fact and "deadline" not in fact and "finalization reserve" not in fact
     assert " 0.0 min" not in fact
 
 
@@ -51,7 +71,7 @@ def test_a_global_ceiling_alone_has_no_local_finalization_claim(monkeypatch):
     monkeypatch.setenv("OUROBOROS_TASK_ABS_CEILING_SEC", "3600")
     fact = round_clock_fact(SimpleNamespace(task_id="t", task_started_at=T, task_metadata={}), now=T + 600)
     assert "global execution ceiling 60.0 min, 50.0 min left" in fact
-    assert "final answer" not in fact  # the loop-local finalize fires only on explicit bounds
+    assert "finalization reserve" not in fact  # the loop-local finalize fires only on explicit bounds
 
 
 def _facts_ctx(tmp_path, monkeypatch, **tool_attrs):
