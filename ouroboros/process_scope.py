@@ -73,7 +73,7 @@ from ouroboros.process_census import (
     scope_entries,
     shed_scopes,
 )
-from ouroboros.utils import append_jsonl, atomic_write_json, read_json_dict, update_json_locked, utc_now_iso
+from ouroboros.utils import append_jsonl, atomic_write_json, read_json_dict, read_json_strict, update_json_locked, utc_now_iso
 
 log = logging.getLogger(__name__)
 
@@ -1492,9 +1492,14 @@ def _record_panic_outcome(data_dir: Any, outcome: Mapping[str, Any], *, phase: s
         return False
 
 
-def _settle_pending_record(data_dir: Any, outcome: Dict[str, Any], *, phase: str) -> None:
+def _settle_pending_record(data_dir: Any, outcome: Dict[str, Any], *, phase: str, readable: bool) -> None:
     """Retire only a recorded, settled (for its stated scope) or unsupported outcome.
-    Otherwise carry the last outcome and remaining pid/birth identities to the next pass."""
+    Otherwise carry the last outcome and remaining pid/birth identities to the next pass.
+    One that was not read keeps its exact bytes: whom it names is still owed."""
+    if not readable:
+        outcome.update(pending_record="unreadable", settled=False, pending_retired=False)
+        outcome["recorded"] = _record_panic_outcome(data_dir, outcome, phase=phase)
+        return
     pending = panic_sweep_pending_path(data_dir)
     recorded = _record_panic_outcome(data_dir, outcome, phase=phase)
     final = outcome.get("coverage") == COVERAGE_UNSUPPORTED
@@ -1528,16 +1533,16 @@ def panic_scope_census(data_dir: Any, *, exclude: Optional[Iterable[int]] = None
     if not marker:
         return {"requested": False, "reason": "no installation marker planted"}
     excluded = set(panic_census_exclusions() if exclude is None else {int(pid) for pid in exclude})
-    pending = panic_sweep_pending_path(data_dir)
-    known = _saved_members(read_json_dict(pending))
+    pending, known, readable = panic_sweep_pending_path(data_dir), [], False
     try:
+        known, readable = _saved_members(read_json_strict(pending, anew=True)), True
         pending.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(pending, {"requested_at": utc_now_iso(), "marker_role": "installation",
                                     "server_pid": os.getpid(), "excluded": sorted(excluded), "known_members": known})
-    except OSError:
-        log.warning("panic sweep pending record could not be written", exc_info=True)
+    except OSError:  # this Panic goes on; an earlier one's record that was not read stays as it is
+        log.warning("panic sweep pending record could not be %s", "written" if readable else "read", exc_info=True)
     outcome = _installation_census(data_dir, exclude=excluded, rescans=1, known=known)
-    _settle_pending_record(data_dir, outcome, phase="panic")
+    _settle_pending_record(data_dir, outcome, phase="panic", readable=readable)
     return {"requested": True, **outcome}
 
 
@@ -1573,11 +1578,7 @@ def complete_pending_panic_sweep(data_dir: Any, *, exclude: Optional[Iterable[in
         outcome = end_scope(captured=known, exclude=excluded, grace_sec=0.0, term_first=False, rescans=0)
         outcome.update(marker_role="installation", scope="known_members", known_members=len(known),
                        engine_index={"status": "not_read"}, residual=PANIC_KNOWN_RESIDUAL)
-    if readable:
-        _settle_pending_record(data_dir, outcome, phase="completion")
-    else:  # keep the exact unreadable record; only a new Panic may replace its obligation
-        outcome.update(pending_record="unreadable", settled=False, pending_retired=False)
-        outcome["recorded"] = _record_panic_outcome(data_dir, outcome, phase="completion")
+    _settle_pending_record(data_dir, outcome, phase="completion", readable=readable)  # damaged: only a new Panic replaces it
     log.warning("completed the pending Panic scope sweep: ended=%s survivors=%s unverified=%s census_failed=%s "
                 "retired=%s", outcome["ended"], outcome["survivors"], outcome["unverified"],
                 outcome["census_failed"], outcome.get("pending_retired"))
