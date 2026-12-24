@@ -688,7 +688,7 @@ def test_comment_edges_survive_verbatim(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("option", [None, 1])
-@pytest.mark.parametrize("words", ["x" * 2001, "😀" * 1500, "Шаг, который нельзя потерять.\n" * 2000],
+@pytest.mark.parametrize("words", ["x" * 2001, "😀" * 2500, "Шаг, который нельзя потерять.\n" * 2000],
                          ids=["ascii", "wide", "long-paste"])
 def test_a_long_answer_is_recorded_and_delivered_whole(tmp_path, monkeypatch, words, option):
     """An answer is the owner's message: like any message it has no length limit, and no hop shortens it — alone or

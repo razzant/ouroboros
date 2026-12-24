@@ -476,13 +476,14 @@ const DONE_WORDS = {
     'keep-wakes': () => tr('places.wake.kept', 'Current choice kept.'),
     'add-note': () => 'Note added.', 'remove-note': () => 'Note removed.', confirm: () => 'Confirmed as you.',
     'confirm-typed': () => 'Confirmed as you.',
-    // The person may still be the owner here: by another of their confirmations, or by another place's.
+    // The person may still be the owner here, by another of their confirmations or by another place's: a warning.
     revoke: (place, _circles, { actor }) => {
         const left = place.ownerAccounts.filter((account) => account.actorId === actor).map((account) => account.accountId);
         const elsewhere = (place.sharedOwnerAccounts || []).find((account) => account.actorId === actor);
-        return left.includes('') ? tr('places.account.still_every', 'Removed; still yours for every account.')
+        const still = left.includes('') ? tr('places.account.still_every', 'Removed; still yours for every account.')
             : left.length ? fmt('Removed; still yours for account {account}.', { account: left.join(', ') })
-                : elsewhere ? fmt('Removed here; still yours, confirmed in {place}.', { place: elsewhere.placeLabel }) : 'Removed from your accounts.';
+                : elsewhere ? fmt('Removed here; still yours, confirmed in {place}.', { place: elsewhere.placeLabel }) : '';
+        return still ? { text: still, tone: 'warn', authored: true } : 'Removed from your accounts.';
     },
     'save-folder': () => 'Folder saved.',
     // A cleared field says what the place inherits from now on.
@@ -677,7 +678,8 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
             if (field && !(field in ui.drafts)) delete writtenOn[field];
             if (action === 'confirm-typed' && !ui.drafts.actorId && !ui.drafts.actorLabel) ui.adding = false;
             ui.conflict = false;
-            ui.status = { [key]: { text: DONE_WORDS[action](current, ui.circles, options), tone: 'ok' } };
+            const said = DONE_WORDS[action](current, ui.circles, options);
+            ui.status = { [key]: typeof said === 'string' ? { text: said, tone: 'ok' } : said };
         } catch (error) {
             if (failed(error, key) && field && field in ui.drafts && current) writtenOn[field] = current.revision;
         } finally {
@@ -819,7 +821,7 @@ function focusKeyOf(node) {
     if (room) return `[data-place-room="${room.dataset.placeRoom}"]`;
     const act = node.closest?.('[data-place-act]');
     if (act) {
-        const extra = ['fact', 'note', 'actor', 'account'].map((name) => act.dataset[name] ? `[data-${name}="${CSS.escape(act.dataset[name])}"]` : '').join('');
+        const extra = ['fact', 'note', 'actor', 'account'].map((name) => act.dataset[name] !== undefined ? `[data-${name}="${CSS.escape(act.dataset[name])}"]` : '').join('');
         return `[data-place-act="${act.dataset.placeAct}"]${extra}`;
     }
     const draft = node.closest?.('[data-place-draft]');

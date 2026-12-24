@@ -400,7 +400,7 @@ def test_a_repeated_removal_without_an_account_never_takes_back_another_one(tmp_
     assert [a.account_id for a in places.get_place(tmp_path, place.place_id).owner_accounts] == ["work"]
 
 
-def test_a_null_account_is_an_omitted_one_at_the_door_and_in_a_row_an_older_door_stored(tmp_path):
+def test_a_null_account_is_refused_at_the_door_and_read_as_the_places_own_where_an_older_door_stored_it(tmp_path):
     """Explicit null used to be stored as it came, and Remove never matched it. ``stored`` is what 7.14.8 wrote for
     one confirmation with null, one with an empty and one with an omitted account in a place of account T1."""
     import json
@@ -423,13 +423,10 @@ def test_a_null_account_is_an_omitted_one_at_the_door_and_in_a_row_an_older_door
                                   platform_actor_id=row.platform_actor_id, account_id=row.account_id)
         assert row not in after.owner_accounts
     assert after.owner_accounts == ()
-    confirmed = places.edit_place(tmp_path, place.place_id, "confirm_owner_account", author="owner",
-                                  platform_actor_id="U-null", account_id=None)
-    assert [a.account_id for a in confirmed.owner_accounts] == ["T1"]
-    for scope in (7, ["T1"]):
-        with pytest.raises(places.PlaceError, match="place_account_invalid"):
-            places.edit_place(tmp_path, place.place_id, "confirm_owner_account", author="owner",
-                              platform_actor_id="U-null", account_id=scope)
+    for action in ("confirm_owner_account", "revoke_owner_account"):
+        for scope in (None, 7, ["T1"]):  # what counts as my human's word is never guessed from a value that names nothing
+            with pytest.raises(places.PlaceError, match="place_account_invalid"):
+                places.edit_place(tmp_path, place.place_id, action, author="owner", platform_actor_id="U-null", account_id=scope)
 
 
 def test_my_post_through_my_humans_account_is_never_their_words_and_their_same_words_still_are(tmp_path, place):

@@ -308,6 +308,8 @@ test('Remove names the pressed confirmation, and its answer says when the person
         rows[1].click(); await settled();
         assert.deepEqual(writes, [{ revoke_owner_account: { platform_actor_id: 'anton', account_id: 'home' }, expected_revision: 4 }]);
         assert.match(body.textContent, said);
+        const line = body.querySelectorAll('.place-sheet-status').find((node) => said.test(node.textContent));
+        assert.equal(line.dataset.tone, /still yours/.test(line.textContent) ? 'warn' : 'ok', 'a person who still counts is no quiet success');
         sheet.close();
     }
 });

@@ -480,7 +480,7 @@ def test_owner_views_keep_manifest_labels_safety_and_accounts_without_identity(c
     assert listed["owner_accounts"][0]["account_id"] == ""
     missed = client.post(path, json={"revoke_owner_account": "writer"})
     assert missed.status_code == 400 and missed.json()["code"] == "place_account_not_confirmed"
-    for malformed in ({"platform_actor_id": "writer", "account_id": 7}, {"platform_actor_id": "writer", "label": "x"}, 7):
+    for malformed in ({"platform_actor_id": "writer", "account_id": None}, {"platform_actor_id": "writer", "account_id": 7}, {"platform_actor_id": "writer", "label": "x"}, 7):
         assert client.post(path, json={"revoke_owner_account": malformed}).json()["code"] == "place_account_invalid"
     exact = client.post(path, json={"revoke_owner_account": {"platform_actor_id": "writer", "account_id": ""}})
     assert exact.status_code == 200 and exact.json()["place"]["owner_accounts"] == []
