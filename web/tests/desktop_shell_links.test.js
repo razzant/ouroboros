@@ -418,6 +418,28 @@ test('Open is silent, an edited copy is said and leads to its folder; a shell th
     }
 });
 
+test('the notice of earlier changes starts its time when the person is back at the window, and waits under the pointer', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const prior = globalThis.window, heard = [];
+    let over = true, closed = 0;
+    const notice = { isConnected: true, matches: () => over, querySelector: () => ({ click() { closed += 1; notice.isConnected = false; } }) };
+    globalThis.window = { addEventListener: (...args) => heard.push(args),
+        pywebview: { api: { show_file() {}, open_file_with_default_app: async () => ({ ok: true, edited: true, path: '/data/opened_files/r/r.docx' }) } } };
+    try {
+        await openViaHostBridge('/api/tasks/t/artifacts/r.docx', 'r.docx', { toast: () => notice });
+        t.mock.timers.tick(600000);
+        assert.deepEqual([closed, heard.map(([type, , options]) => [type, options])], [0, [['focus', { once: true }]]], 'the other program is in front');
+        heard[0][1]();
+        t.mock.timers.tick(6000);
+        assert.equal(closed, 0, 'the pointer is on it');
+        over = false;
+        t.mock.timers.tick(6000);
+        assert.equal(closed, 1);
+    } finally {
+        globalThis.window = prior;
+    }
+});
+
 test('Open externally opens the listed file itself where the shell can; elsewhere the caller keeps its own way', async () => {
     const prior = globalThis.window, asked = [];
     try {
@@ -450,13 +472,15 @@ function bridgeRefusalWindow(api, copied) {
     };
 }
 
-test('a refused open degrades to the copy-link handoff instead of a dead control', async () => {
+test('an open an older shell refuses degrades to the copy-link handoff; one that knows every address failed, and says so', async () => {
     const prior = { window: globalThis.window, document: globalThis.document };
     const copied = [];
     try {
-        globalThis.window = bridgeRefusalWindow({
-            show_file: async () => ({ ok: true }), open_file_with_default_app: async () => ({ ok: false, error: 'unsupported path' }),
-        }, copied);
+        const failed = async () => ({ ok: false, error: 'the transfer stopped before the end, and nothing was saved' });
+        globalThis.window = bridgeRefusalWindow({ show_file() {}, open_file_with_default_app: failed, download_file_to_downloads: failed }, copied);
+        for (const ask of [openViaHostBridge, downloadViaHostBridge]) await assert.rejects(ask('/api/tasks/t/artifacts/a.png', 'a.png'), /nothing was saved/);
+        assert.deepEqual(copied, []);
+        globalThis.window = bridgeRefusalWindow({ download_file_to_downloads: async () => ({ ok: false, error: 'unsupported path' }) }, copied);
         const host = toastDocument();
         globalThis.document = host.doc;
         const result = await openViaHostBridge('/api/tasks/t/artifacts/chat-media-aa.png', 'a.png');
@@ -494,7 +518,7 @@ test('a refusal the owner cannot even copy still surfaces as an error to the cal
         globalThis.window = {
             location: { href: BASE },
             navigator: {},
-            pywebview: { api: { show_file() {}, open_file_with_default_app: async () => ({ ok: false, error: 'gate refused' }) } },
+            pywebview: { api: { download_file_to_downloads: async () => ({ ok: false, error: 'gate refused' }) } },
         };
         globalThis.document = {
             createElement: () => ({ setAttribute() {}, select() {}, remove() {} }),

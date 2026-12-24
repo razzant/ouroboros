@@ -252,6 +252,7 @@ class StorageResponse(TypedDict):
     retention_days: int
     free: "StorageFree"
     removers: Dict[str, List["StorageRemover"]]  # place id -> its removers, read on every answer (``storage_removers``)
+    opened_files: bool  # files opened from chat stand now, in no count yet perhaps (``desktop_files``)
     write_amplification: NotRequired[Optional[StorageWriteAmplification]]  # None: no count measured it
     crossed: NotRequired[Literal[True]]  # a count was admitted while this was read: no count's state here, read again
     started: NotRequired[bool]
@@ -922,6 +923,7 @@ class StorageCounter:
             "counting": counting, "error": error, "volume": _volume(data_root), "attempt": attempt,
             "retention_days": _retention_days(), "free": (free or storage_free.free).projection(data_root),
             "removers": storage_removers.place_removers(data_root, recent=True),  # 1 s polls share one engine read
+            "opened_files": (pathlib.Path(data_root) / "opened_files").is_dir(),
             "write_amplification": write_amplification(saved["latest"] if saved else None),
         }
         with self._lock:  # after the last read, a slow one too: each admission is its own thread (``start``)

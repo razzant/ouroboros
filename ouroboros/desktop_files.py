@@ -35,7 +35,7 @@ from ouroboros.temp_sweep import atomic_temp_path
 log = logging.getLogger(__name__)
 OPENED_DIR = "opened_files"
 _DIGEST_CHARS = 12  # of the folder's name: enough to tell documents and edits apart, short enough to read past
-_STEM_CHARS = 40  # of the document's name in its folder's: a Windows path has little room
+_STEM_CHARS, _SUFFIX_CHARS = 40, 10  # of the document's name in its folder's: a Windows path has little room
 _COPY_FOLDER = re.compile(r".*-([0-9a-f]{%d})" % _DIGEST_CHARS, re.DOTALL)
 _FOLDER_LITTER = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})  # what a file manager leaves where it looked
 Write = Callable[[BinaryIO], Any]
@@ -92,7 +92,8 @@ def open_copy(data_root: Any, filename: Any, write: Write) -> tuple[pathlib.Path
     root, name = pathlib.Path(data_root) / OPENED_DIR, _leaf(filename)
     with _whole(root, name, write) as staged:
         digest = _digest(staged)
-        copy = root / f"{pathlib.PurePath(name).stem[:_STEM_CHARS]}-{digest}" / name
+        said = pathlib.PurePath(name)  # a leading dot would hide the folder
+        copy = root / f"{said.stem.lstrip('.')[:_STEM_CHARS]}{said.suffix[:_SUFFIX_CHARS]}-{digest}" / name
         copy.parent.mkdir(mode=0o700, exist_ok=True)
         try:
             publish_new(staged, copy)
@@ -108,7 +109,7 @@ def prune_unchanged_copies(data_root: Any, retention_days: Optional[int] = None,
 
     Every file in a copy's folder must still be the document delivered: an edit, a file saved beside it or an editor's lock
     keeps them all, and they are read again a term later, not at every pass. The emptied folder waits one term more: a
-    program that still holds the document saves it by its path."""
+    program that still holds the document saves it by its path. With nothing left the whole place goes."""
     days = get_gc_retention_days() if retention_days is None else retention_days
     cutoff, report, root = age_cutoff(days, now), {"removed": 0, "kept": 0}, pathlib.Path(data_root) / OPENED_DIR
     for folder in sorted(root.iterdir()) if root.is_dir() else ():
@@ -130,6 +131,12 @@ def prune_unchanged_copies(data_root: Any, retention_days: Optional[int] = None,
                     os.utime(folder)
             report["kept"] += 1
             keep_until(report, folder.stat().st_mtime, days)
+    with contextlib.suppress(OSError):
+        left = list(root.iterdir())
+        if all(path.name in _FOLDER_LITTER for path in left):
+            for path in left:
+                path.unlink()
+            root.rmdir()
     return report
 
 
@@ -166,7 +173,7 @@ class FileBridge:
             with self._open_url(full_url, timeout=60) as resp:
                 shutil.copyfileobj(resp, handle)
                 if resp.length:  # a stream cut short reads as an ordinary end
-                    raise OSError(f"the server ended the file {resp.length} bytes early")
+                    raise OSError("the transfer stopped before the end, and nothing was saved")
         return write
 
     def _answer(self, act: Callable[[], Dict[str, Any]]) -> dict:
@@ -214,10 +221,11 @@ class FileBridge:
         """Open the folder of an opened copy in the system's file manager; without ``path``, the folder of them all."""
         def act() -> Dict[str, Any]:
             root = pathlib.Path(self._data_root) / OPENED_DIR
-            root.mkdir(parents=True, exist_ok=True)
             folder = pathlib.Path(path).parent if path else root
             if folder != root and folder.parent != root:
                 raise ValueError("only the folder of an opened document can be shown")
+            if not folder.is_dir():
+                raise FileNotFoundError("the folder is no longer there")
             open_path_external(folder)
             return {}
         return self._answer(act)

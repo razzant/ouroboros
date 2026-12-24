@@ -402,6 +402,7 @@ def test_files_retains_document_and_submits_one_write(direct_server_with_data, e
                 window.pywebview = {api: {download_file_to_downloads: async (...args) => {
                     window.downloadCalls.push(args); return {ok:true, path:'/Downloads/sample.txt'};
                 }}};
+                document.querySelector('.files-editor').dispatchEvent(new Event('input'));  // the page looks at its shell again
             }""")
             page.locator("#files-download").click()
             expect(page.locator("#files-preview-status")).to_contain_text("saved to /Downloads/sample.txt")
@@ -629,7 +630,7 @@ def test_files_preview_modes_keep_write_capability_honest(direct_server_with_dat
                 expect(page.locator(selector)).to_be_visible()
                 expect(page.locator("#files-save")).to_be_hidden()
                 expect(page.locator("#files-download")).to_be_visible()
-                expect(page.locator("#files-open-external")).to_be_visible()
+                expect(page.locator("#files-open-external")).to_be_hidden()  # a browser has no program to open it in
                 assert page.locator(".files-editor").count() == 0
             assert fixture["writes"] == []
             assert "truncated" in page.locator("#files-preview-meta").inner_text()
@@ -810,12 +811,12 @@ def test_files_results_and_native_downloads_are_said_again_from_the_facts_they_h
 
     # The desktop shell's download bridge (a stub) answers the real handler: the file's name and the host's path are
     # two values, so a swapped or unfilled one cannot pass; a bridge that names no path says the fixed fallback.
-    rows.filter(has_text="sample.txt").click()
-    expect(page.locator("#files-download")).to_be_visible()
     page.evaluate("""(path) => {
         window.hostReply = {ok: true, path};
         window.pywebview = {api: {download_file_to_downloads: async () => window.hostReply}};
     }""", where)
+    rows.filter(has_text="sample.txt").click()
+    expect(page.locator("#files-download")).to_be_visible()
     _say_in(page, interface, "ru", finals)
     page.locator("#files-download").click()
     expect(status).to_have_text(saved)
@@ -1107,7 +1108,7 @@ def test_a_read_only_files_preview_is_a_keyboard_region_while_it_overflows_and_n
     # 1. The overflowing read-only text: Tab from the header's last action enters it, a key scrolls it, and it is named.
     choose("large.txt", "document.querySelector('#files-preview-content').textContent.startsWith('line 001')")
     assert facts("read-only")["overflows"], "the window is too short for the text"
-    page.locator("#files-open-external").focus()
+    page.locator("#files-download").focus()
     page.keyboard.press(tab)
     entered = facts("entered")
     assert entered["active"] == "preview", ("the keyboard enters the overflowing read-only text", entered)
@@ -1137,7 +1138,7 @@ def test_a_read_only_files_preview_is_a_keyboard_region_while_it_overflows_and_n
     page.locator(".files-editor").focus()
     page.keyboard.press("Alt+Shift+Tab" if engine == "webkit" else "Shift+Tab")
     assert facts("before-editor")["active"] != "preview", "the textarea's stop is not preceded by a second one"
-    page.locator("#files-open-external").focus()
+    page.locator("#files-download").focus()
     page.keyboard.press(tab)
     assert facts("into-editor")["active"] == "editor", "one Tab from the last header action reaches the textarea"
 
@@ -2750,6 +2751,7 @@ def test_files_project_actions_fit_available_viewport(direct_server_with_data, e
         browser = _browser(pw, engine)
         try:
             page = browser.new_page(viewport={"width": 1280, "height": 800})
+            page.add_init_script("window.pywebview = {api: {}}")  # the desktop app's window has the third button
             _files_gateway(page)
             page.goto(direct_server_with_data["url"] + "/#files", wait_until="domcontentloaded")
             page.locator(".files-entry").filter(has_text="sample.txt").click()

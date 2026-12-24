@@ -177,7 +177,7 @@ test('a file read only in part reads as the chat reader\'s Source; a whole text 
         canLeaveEditor: async () => true, say, markNote, sizeLine, escapeHtmlAttr, renderEditor: (text) => ({ editor: text }),
         setPreview: (preview) => shown.push(preview), hideContextMenu() {}, renderList() {}, resetEditorState() {},
         saveBtn: {}, discardBtn: {}, downloadBtn: {}, openExternalBtn: {}, unsavedMark: '', showPane() {},
-        listEl: { querySelectorAll: () => rows },
+        listEl: { querySelectorAll: () => rows }, window: {}, shellBridgeApi: (win) => win.api,
     });
     // The module's own helpers as written, whatever their names (everything between its imports and its
     // first export), then the one way a file opens.
@@ -218,6 +218,9 @@ test('a file read only in part reads as the chat reader\'s Source; a whole text 
     assert.deepEqual([whole.node, whole.readOnly, factText(whole.meta)], [{ editor: 'notes' }, false, '9 bytes · editable'], 'editing keeps its own role');
     const binary = await open({ is_text: false });
     assert.equal(binary.node.className, 'ui-empty', 'a kind with no preview says so in the page\'s own sentence');
+    assert.equal(binary.node.textContent, 'This kind of file has no preview here. Download it to open it.');
+    context.window.api = {};
+    assert.equal((await open({ is_text: false })).node.textContent, 'This kind of file has no preview here. Download it or open it externally.');
     assert.equal(factText(binary.meta), '9 bytes');
     // Every other kind says its meta the same way: facts for the fixed words, the media type as the host sent it.
     assert.equal(factText((await open({ is_text: false, is_image: true, content_url: '/image', media_type: 'image/x-{n}', size: 2048 })).meta), '2.0 KB · image/x-{n}');

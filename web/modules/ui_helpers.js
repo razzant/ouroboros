@@ -53,9 +53,11 @@ export function revealNewRow(row, field) {
  * which no amount of retrying fixes. Throwing there leaves the owner with a
  * dead control and an error toast, so degrade to the same copy-link handoff the
  * no-bridge-at-all path already uses. The refusal is rethrown only when even
- * copying fails, so the caller's own error toast still gets its turn.
+ * copying fails, so the caller's own error toast still gets its turn. A shell that keeps the copies it opens knows
+ * every address this page uses: what it answers so has failed, and that is what the caller says.
  */
 async function bridgeRefusalFallback(url, error, browserUrl = '', toast = showToast) {
+    if (canShowOpenedFiles()) throw error;
     try {
         // Copy the canonical address when the caller carries both: the compat
         // form tracks the CURRENT file-browser root and may already dangle.
@@ -89,6 +91,16 @@ export function saySaved(result, filename, toast = showToast) {
     if (result?.native) toast(fmt('Saved to Downloads: {name}', { name: String(result.path || filename).split(/[\\/]/).pop() }), 'ok', { translate: false });
 }
 
+/** Another program came to the front as this was said: its time starts when the person is back at this window. */
+function leavesOnceSeen(notice, ms = 6000) {
+    const leave = () => setTimeout(() => {
+        if (notice?.matches?.(':hover, :focus-within')) leave();
+        else if (notice?.isConnected) notice.querySelector('.toast-dismiss')?.click();
+    }, ms);
+    window.addEventListener?.('focus', leave, { once: true });
+    return notice;
+}
+
 let editedNotice = null;
 export async function openViaHostBridge(url, filename = 'file', { browserUrl = '', toast = showToast } = {}) {
     // Resolved through the shared shell resolver: in the framed onboarding
@@ -105,11 +117,10 @@ export async function openViaHostBridge(url, filename = 'file', { browserUrl = '
             : await api.download_file_to_downloads?.(url, filename, true) ?? { error: 'Desktop file opening is unavailable' };
         if (!result.ok) return bridgeRefusalFallback(url, new Error(result.error || 'open failed'), browserUrl, toast);
         // The document in its program is the answer to Open. Two things it does not show are said: that these are the
-        // person's own changes, not what the chat delivered (that program is in front now, so the notice waits to be
-        // closed, one at a time), and that an older launcher left a file in Downloads.
+        // person's own changes, not what the chat delivered, and that an older launcher left a file in Downloads.
         const opened = { ...result, native: true };
-        if (result.edited) editedNotice = toast(fmt('Opened your edited copy of {name}. Download gives the original.', { name: filename }), 'info',
-            { translate: false, ttl: 0, replace: editedNotice, action: { label: fmt('Show file'), run: () => showOpenedFiles(result.path, toast) } });
+        if (result.edited) editedNotice = leavesOnceSeen(toast(fmt('Opened your edited copy of {name}. Download gives the original.', { name: filename }), 'info',
+            { translate: false, ttl: 0, replace: editedNotice, action: { label: fmt('Show file'), run: () => showOpenedFiles(result.path, toast) } }));
         else if (!keeps) saySaved(opened, filename, toast);
         return opened;
     }

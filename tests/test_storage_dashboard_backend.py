@@ -554,7 +554,7 @@ def test_get_projection_is_passive_and_fresh_free_space_is_read_each_time(tmp_pa
     for projection in projections:
         assert projection == {"counting": None, "error": None, "volume": projection["volume"], "retention_days": projection["retention_days"],
                               "count": None, "free": projection["free"], "removers": projection["removers"],
-                              "write_amplification": None, "attempt": None}
+                              "opened_files": False, "write_amplification": None, "attempt": None}
         assert projection["removers"]["app_state"][0] == {"id": "runtime_retirement", "state": "never", "at": None}
         assert projection["free"]["state"] == "idle"
         assert isinstance(projection["volume"]["free_bytes"], int) and isinstance(projection["retention_days"], int)
@@ -1040,7 +1040,7 @@ def test_mounted_storage_routes_read_passively_until_the_owner_measures(tmp_path
             assert body["count"] is None and body["counting"] is None and body["error"] is None
             assert body["attempt"] is None
             assert set(body) == {"count", "counting", "error", "attempt", "volume", "retention_days", "free",
-                                 "removers", "write_amplification"}
+                                 "removers", "opened_files", "write_amplification"}
             assert body["free"]["state"] == "idle"
         assert listings == [], "a GET must not walk the data folder"
 
@@ -1115,7 +1115,7 @@ def test_a_storage_press_waits_for_its_owner_off_the_event_loop(tmp_path, monkey
         assert response.status_code == 202
         answer = response.json()
         assert set(answer) == {"count", "counting", "error", "attempt", "volume", "retention_days", "free", "removers",
-                               "write_amplification", *extra}
+                               "opened_files", "write_amplification", *extra}
         assert {key: answer[key] for key in extra} == extra
 
     def settle():

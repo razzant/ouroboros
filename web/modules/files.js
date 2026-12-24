@@ -4,7 +4,7 @@ import { bindScrollFade } from './scroll_fade.js';
 import { escapeHtmlAttr, escapeHtmlText as escapeHtml, keepLineBreaks } from './utils.js';
 import { fetchJson, jsonPost } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
-import { downloadViaHostBridge, openListedFile } from './ui_helpers.js';
+import { downloadViaHostBridge, openListedFile, shellBridgeApi } from './ui_helpers.js';
 import { bindMenu } from './ui_interactions.js';
 import { bindFilesWords, markField, markNote, refreshFailed, requestFailed, say, sizeLine } from './files_say.js';
 
@@ -241,7 +241,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         saveBtn.textContent = state.editorSaving ? 'Saving…' : 'Save';
         const fileSelected = state.selectedType === 'file' && Boolean(state.selectedPath);
         downloadBtn.hidden = !fileSelected;
-        openExternalBtn.hidden = !fileSelected;
+        openExternalBtn.hidden = !fileSelected || !shellBridgeApi(window);  // elsewhere it would only download again
         markUnsaved();
     }
 
@@ -634,7 +634,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             shown.meta = sizeLine(data.size, say('PDF preview'));
             shown.html = `<iframe class="files-preview-frame" sandbox="allow-same-origin" src="${escapeHtmlAttr(data.content_url)}" title="${escapeHtmlAttr(data.name || 'PDF preview')}"></iframe>`;
         } else if (!data.is_text) {
-            shown.node = previewNote('This kind of file has no preview here. Download it or open it externally.');
+            shown.node = previewNote(`This kind of file has no preview here. Download it ${shellBridgeApi(window) ? 'or open it externally' : 'to open it'}.`);
         } else {
             const content = data.content || '', name = data.name || '';
             const why = data.read_only ?? (data.truncated ? ['size'] : []);  // an older host names no reason
@@ -659,8 +659,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         const result = await downloadViaHostBridge(url, filename, { openExternal });
         if (!result.native) return;
         const saved = { name: filename, path: result.path || say('Downloads') };  // the host's real path as it came
-        if (openExternal) showStatus('Opened a copy of {name}, saved to {path}. Changes made there stay in that copy.', 'success', saved);
-        else showStatus('{name} saved to {path}.', 'success', saved);
+        showStatus(openExternal ? 'Opened a copy of {name}, saved to {path}. Changes made there stay in that copy.' : '{name} saved to {path}.', 'success', saved);
     }
 
     async function createDirectory() {

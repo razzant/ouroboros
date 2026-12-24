@@ -53,7 +53,7 @@ const PLACE_WORDS = {
     memory_skills: { label: 'Memory, notes and skills', why: 'Kept until you delete that project or skill.' },
     project_folders: { label: 'Project folders', why: 'Your project files. Not deleted here.' },
     deliverables: { label: 'Deliverables', why: 'Files Ouroboros made for you. Not deleted here.' },
-    opened_files: { label: 'Opened files', why: 'A file opened from chat in the desktop app gets a copy here. A copy you changed stays until you delete it. An unchanged one is removed {term} after you last opened it.', parts: true },
+    opened_files: { label: 'Files opened from chat', why: 'A file opened from chat in the desktop app gets a copy here. A copy you changed stays until you delete it. An unchanged one is removed {term} after you last opened it.', parts: true },
     work_folders: { label: 'Task work folders', why: 'Removed by the app’s own cleanup {days} days after a task finishes.' },
     working_copies: { label: 'Worktrees', why: 'Worktrees subagents work in. Removed {days} days after they were made, once their task has finished, their work is saved and you have not asked to keep them.' },
     session_scratch: { label: 'Session scratch', why: 'Short-lived folders coding sessions write test files and package caches into, outside the data folder. Released by the app once their task or reviewer seat is over; the Storage line says what still holds them.' },
@@ -314,6 +314,7 @@ function whyLine(row) {
     if (row.bytes === null) notes.push(row.unmeasured ? fmt('Not measured yet.') : row.undecided ? fmt('Not counted: {reason}', { reason: row.undecided }) : fmt('Could not be read.'));
     if (row.otherDisk) notes.push(fmt('on another disk'));
     if (row.caveat && row.growth) notes.push(fmt('(some items could not be read)'));
+    if (row.id === 'opened_files' && !canShowOpenedFiles()) notes.push('data/opened_files');  // no button leads there from here
     return `<span class="storage-place-why" data-i18n-fmt="storage.why">${text(notes.filter(Boolean).join(' · '))}</span>`;
 }
 
@@ -338,13 +339,12 @@ function barHtml(response, now) {
 }
 
 function placesHtml(response, now, deletedShown = {}) {
-    const count = response?.count;
-    if (!count) return '';
-    // The desktop app keeps the files opened in it, perhaps since this count: there their row and its button always stand.
-    const opened = !canShowOpenedFiles() || count.places?.some((place) => place.id === 'opened_files' && place.present !== false) ? []
-        : placeRows({ places: [{ id: 'opened_files', group: 'work', bytes: null, unmeasured: true }] }, response.retention_days ?? 7, response.removers, now);
-    const groups = groupRows([...placeRows(count, response.retention_days ?? 7, response.removers, now), ...opened]);
-    const rows = groups.flatMap((group) => [...group.members].sort((a, b) => (b.bytes ?? -1) - (a.bytes ?? -1)));
+    const rowsOf = (places) => placeRows({ places }, response.retention_days ?? 7, response.removers, now);
+    const count = response?.count, counted = count ? rowsOf(count.places) : [];
+    // Files opened since this count, or before any, have their row all the same.
+    if (response?.opened_files && !counted.some((row) => row.id === 'opened_files')) counted.push(...rowsOf([{ id: 'opened_files', group: 'work', bytes: null, unmeasured: true }]));
+    if (!counted.length && !count) return '';
+    const rows = groupRows(counted).flatMap((group) => [...group.members].sort((a, b) => (b.bytes ?? -1) - (a.bytes ?? -1)));
     const middle = Math.ceil(rows.length / 2);
     const deleted = deletedProjectsHtml(count, { placeLabel: (id) => fmt(words({ id }).label), shown: deletedShown, now });
     return `<div class="storage-folders">${[rows.slice(0, middle), rows.slice(middle)].map((half) => `<ul>${half.map(memberHtml).join('')}</ul>`).join('')}</div>${deleted}${diskHtml(response, now)}`;
@@ -534,7 +534,7 @@ export function initStorage({ state, mount, onTabAnswer = null } = {}) {
         // The copies drawn now hold their places through a fresh read (`manualEntries`) until the screen is opened anew.
         const drawn = [...regions.tray.querySelectorAll('[data-free-manual-item]')].map((row) => row.getAttribute('data-free-manual-item'));
         if (drawn.length) ui.manualDrawn = drawn;
-        panel.hidden = !response?.count;
+        panel.hidden = !view.places;
         door.hidden = !view.door;
         door.parentElement.parentElement.classList.toggle('has-door', view.door);
         door.textContent = freeOf(response).run ? fmt('Check again') : fmt('Check for files to remove');

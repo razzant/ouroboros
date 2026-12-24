@@ -228,37 +228,39 @@ test('Show more draws the next rows and moves the focus to the first of them', a
     storage.destroy();
 });
 
-test('the files a person opened from chat say when they go; the desktop app that keeps them shows their folder, counted or not', async (t) => {
+test('files opened from chat have their row as soon as a copy stands, counted or not; the desktop app leads there', async (t) => {
     const shown = [];
     const api = { show_file: async (...args) => { shown.push(args); return { ok: true }; } };
-    const counted = [{ id: 'opened_files', group: 'work', roots: ['/data/opened_files'], present: true, same_volume: true, bytes: 3e6,
-        logical_bytes: 3e6, files: 1, unreadable: 0, parts: [{ name: 'report-0123456789ab', bytes: 3e6, files: 1 }], rest: { count: 0, bytes: 0 } }];
-    const row = async (places, bridge) => {
-        const saved = { ...savedCount('2026-11-01T16:12:00Z', []), retention_days: 1 };
-        saved.count.places = places;
-        const { mount, window, storage } = mounted(t, saved);
+    const place = { id: 'opened_files', group: 'work', roots: ['/data/opened_files'], present: true, same_volume: true, bytes: 3e6,
+        logical_bytes: 3e6, files: 1, unreadable: 0, parts: [{ name: 'report.docx-0123456789ab', bytes: 3e6, files: 1 }], rest: { count: 0, bytes: 0 } };
+    const row = async (answered, bridge) => {
+        const { mount, window, storage } = mounted(t, { ...savedCount('2026-11-01T16:12:00Z', []), retention_days: 1, opened_files: true, ...answered });
         window.pywebview = bridge && { api: bridge };
         void storage.refresh();
         await tick();
         const drawn = mount.querySelector('[data-storage-place="opened_files"]');
         const button = drawn?.querySelector('[data-opened-files]');
         if (button) await mount.querySelector('[data-storage-places]').fire('click', { target: button });
+        const panel = mount.querySelector('[data-storage-panel]').hidden;
         storage.destroy();
-        return [drawn?.textContent, Boolean(button)];
+        return [drawn?.textContent, Boolean(button), panel];
     };
+    const counted = { ...savedCount('2026-11-01T16:12:00Z', []).count, places: [place] };
     for (const bridge of [null, api]) {
-        const [text, button] = await row(counted, bridge);
-        assert.match(text, /Opened files/);
+        const [text, button] = await row({ count: counted }, bridge);
+        assert.match(text, /Files opened from chat/);
         assert.match(text, /A copy you changed stays until you delete it\. An unchanged one is removed 1 day after you last opened it\./);
-        assert.match(text, /Largest partsreport3\.0 MB/, 'the document\'s name, without the digest its folder ends in');
-        assert.equal(button, Boolean(bridge), 'a browser has no folder to show');
+        assert.match(text, /Largest partsreport\.docx3\.0 MB/, 'the file\'s name, without the digest its folder ends in');
+        assert.deepEqual([button, text.includes('data/opened_files')], [Boolean(bridge), !bridge], 'the button leads there, elsewhere the folder is named');
     }
-    // Opened since the last count: the app that keeps the copies says so and leads there; elsewhere nothing is known of them.
-    const [text, button] = await row([], api);
-    assert.match(text, /unknown[\s\S]*An unchanged one is removed 1 day after you last opened it\. · Not measured yet\./);
-    assert.equal(button, true);
-    assert.deepEqual(await row([], null), [undefined, false]);
-    assert.deepEqual(shown, [[''], ['']], 'the folder of them all');
+    assert.deepEqual(shown, [['']], 'the folder of them all');
+    // Opened since the last count, or before any: the row all the same. Nothing opened: no row, and no folder promised.
+    for (const count of [undefined, null]) {
+        const [text, button, hidden] = await row(count === null ? { count } : {}, api);
+        assert.match(text, /unknown[\s\S]*after you last opened it\. · Not measured yet\./);
+        assert.deepEqual([button, hidden], [true, false]);
+        assert.equal((await row({ ...(count === null ? { count } : {}), opened_files: false }, api))[0], undefined);
+    }
 });
 
 test('a row is keyed by its folder, spelled so a quoted selector keeps it whole', () => {

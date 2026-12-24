@@ -12,6 +12,7 @@ import time
 import pytest
 
 from ouroboros import desktop_files
+from ouroboros.storage import StorageCounter
 from tests._desktop_bridge import native_file_api
 from tests.test_loopback_http import proxied  # noqa: F401 - a fixture
 
@@ -68,6 +69,7 @@ def test_an_edited_copy_outlives_every_cleanup_and_opens_again_with_its_changes(
     copy = pathlib.Path(first["path"])
     assert first == {"ok": True, "path": str(copy), "edited": False} and shell.opened == [copy]
     assert copy.name == "report.docx" and copy.read_bytes() == shell.served[REPORT]
+    assert copy.parent.name.startswith("report.docx-") and StorageCounter().projection(shell.data)["opened_files"] is True
     copy.write_bytes(b"my words")
 
     assert _prune(shell, days_later=400) == (0, 1) and _files(shell.data) == {str(copy.relative_to(shell.data)): b"my words"}
@@ -95,7 +97,8 @@ def test_an_unchanged_copy_goes_a_term_after_it_was_last_opened_and_its_folder_a
     copy.write_bytes(b"typed for a week, saved today")
     assert _prune(shell, days_later=400) == (0, 1) and copy.is_file()
     copy.unlink()
-    assert _prune(shell) == (0, 0) and list((shell.data / "opened_files").iterdir()) == []
+    (copy.parent.parent / ".DS_Store").write_bytes(b"Show files leads here")
+    assert _prune(shell) == (0, 0) and StorageCounter().projection(shell.data)["opened_files"] is False, "with the last of them the place goes, and its row"
     assert shell.api.open_file_with_default_app(REPORT, "report.docx") == {"ok": True, "path": str(copy), "edited": False}
 
 
@@ -135,7 +138,7 @@ def test_what_cannot_be_read_or_is_not_ours_is_never_taken_for_unchanged_or_chan
 def test_a_transfer_cut_short_leaves_no_file_and_the_next_one_takes_the_name(shell, act, folder):
     shell.cut[REPORT] = 40
     answer = getattr(shell.api, act)(REPORT, "report.docx")
-    assert answer["ok"] is False and "early" in answer["error"] and shell.opened == []
+    assert answer["ok"] is False and "nothing was saved" in answer["error"] and shell.opened == []
     assert _files(getattr(shell, folder)) == {}
     shell.cut.clear()
     landed = pathlib.Path(getattr(shell.api, act)(REPORT, "report.docx")["path"])
@@ -157,10 +160,11 @@ def test_show_file_opens_the_folder_of_an_opened_copy_and_no_other_place(shell, 
     shell.opened.clear()
     assert shell.api.show_file(str(copy)) == {"ok": True} and shell.api.show_file() == {"ok": True}
     assert shell.opened == [copy.parent, copy.parent.parent]
-    copy.parent.parent.rename(tmp_path / "moved away")
-    assert shell.api.show_file() == {"ok": True} and shell.opened.pop().is_dir(), "before any document was opened, too"
-    (tmp_path / "data" / "opened_files").rmdir(), (tmp_path / "moved away").rename(tmp_path / "data" / "opened_files")
-    for elsewhere in (tmp_path / "elsewhere", shell.data / "settings.json", copy.parent / ".." / ".." / "memory" / "x"):
+    hidden = shell.api.open_file_with_default_app(REPORT, ".env")
+    assert pathlib.Path(hidden["path"]).name == ".env" and not pathlib.Path(hidden["path"]).parent.name.startswith("."), "a folder a file manager shows"
+    shell.opened.pop()
+    gone = shell.data / "opened_files" / "gone-0123456789ab" / "gone.docx"
+    for elsewhere in (tmp_path / "elsewhere", shell.data / "settings.json", copy.parent / ".." / ".." / "memory" / "x", gone):
         assert shell.api.show_file(str(elsewhere))["ok"] is False
     assert len(shell.opened) == 2
 
