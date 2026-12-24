@@ -23,8 +23,8 @@ from tests._room_archive_world import lost_registry
 from tests._task_settings_helpers import isolated_runtime  # noqa: F401
 
 
-def selectors(thread_id=1):
-    return {"thread_id": thread_id, "cursor": None, "around": None}
+def selectors(thread_id=1, around=None):
+    return {"thread_id": thread_id, "cursor": None, "around": around}
 
 
 @pytest.fixture
@@ -156,12 +156,14 @@ def test_actual_reader_waits_out_a_held_queue_in_the_child(isolated_runtime, rea
             assert sites.get(site, {}).get("count") == 1, sites
 
         caplog.clear()
-        with lock:  # held before the first sample: the newest page waits, a jump to a row and an older page never do
-            waiting = asyncio.create_task(get("child"))
+        with lock:  # held before the first sample: newest pages wait, a jump to a row and an older page never do
+            waiting = [asyncio.create_task(get("child")) for _ in range(2)]
+            assert not (await asyncio.wait(waiting, timeout=long_hold))[0]
             assert [await asyncio.wait_for(get("child", **params), 5) for params in elsewhere] == expected
-            await asyncio.sleep(long_hold)
-            assert not waiting.done()
-        assert await waiting == newest
+            waiting.pop(0).cancel()  # its client is gone, its copy still waits for Q and keeps its turn
+            assert not (await asyncio.wait(waiting, timeout=0.1))[0]
+            assert await asyncio.wait_for(get("child", **elsewhere[0]), 5) == expected[0]
+        assert await asyncio.gather(*waiting) == [newest]
 
         # Held only once the custody was copied: the owner census is a second sample of Q.
         loop, asked, held, census = asyncio.get_running_loop(), asyncio.Event(), threading.Event(), state.copy_activity_inputs
@@ -883,7 +885,7 @@ def test_two_dispatched_reads_hold_slots_even_after_caller_cancelled(tmp_path, r
         release = [asyncio.Event() for _ in range(3)]
         both = asyncio.Event()
 
-        async def dispatch(root, selected, capture):
+        async def dispatch(root, selected, capture, census):
             nth = len(admitted)
             admitted.append((selected["thread_id"], capture(root, selected)))
             if nth == 1:
@@ -894,7 +896,7 @@ def test_two_dispatched_reads_hold_slots_even_after_caller_cancelled(tmp_path, r
         value = ["first"]
         monkeypatch.setattr(history_live, "capture", lambda *_: value[0])
         monkeypatch.setattr(reader, "_dispatch", dispatch)
-        tasks = [asyncio.create_task(reader.read(tmp_path.resolve(), selectors(i), pytest.fail)) for i in range(3)]
+        tasks = [asyncio.create_task(reader.read(tmp_path.resolve(), selectors(i, "row"), pytest.fail)) for i in range(3)]
         await asyncio.wait_for(both.wait(), 2)
         assert admitted == [(0, "first"), (1, "first")]
         tasks[0].cancel()
@@ -943,7 +945,7 @@ def test_stop_releases_waiters_without_starting_more_work(tmp_path, reader, monk
         active, waiting, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
         dispatched = []
 
-        async def dispatch(_root, selected, _capture):
+        async def dispatch(_root, selected, _capture, _census):
             dispatched.append(selected["thread_id"])
             if len(dispatched) == 2:
                 active.set()
@@ -954,9 +956,9 @@ def test_stop_releases_waiters_without_starting_more_work(tmp_path, reader, monk
 
         async def third():
             waiting.set()
-            return await reader.read(root, selectors(3), pytest.fail)
+            return await reader.read(root, selectors(3, "row"), pytest.fail)
 
-        requests = [asyncio.create_task(reader.read(root, selectors(i), pytest.fail)) for i in (1, 2)]
+        requests = [asyncio.create_task(reader.read(root, selectors(i, "row"), pytest.fail)) for i in (1, 2)]
         await asyncio.wait_for(active.wait(), 2)
         requests.append(asyncio.create_task(third()))
         await asyncio.wait_for(waiting.wait(), 2)
@@ -1099,7 +1101,7 @@ def test_a_cancelled_waiting_request_never_takes_a_build_slot(tmp_path, reader, 
     async def exercise():
         finish, both, waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-        async def dispatch(root, selected, capture):
+        async def dispatch(root, selected, capture, census):
             calls.append(selected["thread_id"])
             if len(calls) == 2:
                 both.set()
@@ -1112,7 +1114,7 @@ def test_a_cancelled_waiting_request_never_takes_a_build_slot(tmp_path, reader, 
             entered.append(i)
             if i == 2:
                 waiting.set()
-            return await reader.read(tmp_path.resolve(), selectors(i), pytest.fail)
+            return await reader.read(tmp_path.resolve(), selectors(i, "row"), pytest.fail)
 
         taken = [asyncio.create_task(get(i)) for i in range(2)]
         await asyncio.wait_for(both.wait(), 2)
@@ -1154,7 +1156,7 @@ def test_http_disconnect_skips_contended_admission_but_not_dispatched_work(tmp_p
         finished = [asyncio.Event() for _ in range(5)]
         calls, clients, disconnect_events = [], {}, []
 
-        async def dispatch(_root, selected, _capture):
+        async def dispatch(_root, selected, _capture, _census):
             chat = selected["thread_id"]
             calls.append(chat)
             running[chat].set()
@@ -1194,7 +1196,7 @@ def test_http_disconnect_skips_contended_admission_but_not_dispatched_work(tmp_p
                 right.close()
                 raise
             clients[chat] = writer, transport
-            writer.write(f"GET /api/chat/history?chat_id={chat}&reason=navigate HTTP/1.1\r\n"
+            writer.write(f"GET /api/chat/history?chat_id={chat}&around=row&reason=navigate HTTP/1.1\r\n"
                          "Host: fixture\r\nConnection: close\r\n\r\n".encode())
             await writer.drain()
             return incoming
@@ -1295,20 +1297,23 @@ def test_child_loss_wakes_queued_get_while_two_server_captures_still_hold_slots(
         reader.start(root, Path(__file__).resolve().parents[1])
         assert await asyncio.to_thread(reader.ready.wait, 8), reader._failure
         monkeypatch.setattr(history_live, "capture", hold)
-        begun = [asyncio.create_task(endpoint(params)) for _ in range(2)]
-        receiving = asyncio.Event()
+        asks = ({}, {"around": json.loads(expected.body)["messages"][0]["row_address"]})  # one page with the census, one jump
+        begun = [asyncio.create_task(endpoint(SimpleNamespace(query_params=ask))) for ask in asks]
+        receiving = []
 
         async def receive():
-            receiving.set()
+            receiving.append(True)
             await asyncio.Future()
 
         try:
             await asyncio.to_thread(blocking.wait, 5)
-            queued = asyncio.create_task(endpoint(SimpleNamespace(query_params={}, receive=receive)))
-            await asyncio.wait_for(receiving.wait(), 3)
+            # The next page waits for the census turn, the next jump for a slot.
+            queued = [asyncio.create_task(endpoint(SimpleNamespace(query_params=ask, receive=receive))) for ask in asks]
+            await asyncio.wait(queued, timeout=0.2)
+            assert len(receiving) == 2
             reader._process.kill()  # exact test-owned PID; both capture threads stay blocked
-            result = await asyncio.wait_for(queued, 3)
-            assert (result.status_code, result.body) == (200, expected.body)
+            newest, jump = await asyncio.wait_for(asyncio.gather(*queued), 3)
+            assert (newest.status_code, newest.body, jump.status_code) == (200, expected.body, 200)
             assert reader._server_reads == 2 and not any(task.done() for task in begun)
         finally:
             release.set()
