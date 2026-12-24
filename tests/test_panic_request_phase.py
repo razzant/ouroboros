@@ -139,13 +139,7 @@ def test_attached_request_uses_pinned_identity_without_rereading_custody(
         manager._lock.acquire()
         try:
             receipts = manager.panic_stop(request_only=True)
-            assert receipts[0]["pid"] == proc.pid
-            if platform.IS_MACOS:
-                assert not receipts[0]["requested"] and "signalable identity" in receipts[0]["error"]
-                assert proc.poll() is None
-                platform.request_process_tree_kill(proc)  # ordinary owned child remains signalable
-            else:
-                assert receipts[0]["requested"]
+            assert receipts[0]["pid"] == proc.pid and receipts[0]["requested"], receipts
             assert proc.wait(timeout=2) is not None
         finally:
             manager._lock.release()
