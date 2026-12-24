@@ -25,10 +25,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from ouroboros import task_pacing, routing_wait, density_identity
 from ouroboros import loop_output_exhaustion as output_recovery
 from ouroboros.capability_breakage import carried_once_dispatched, hold_round_change
-from ouroboros.context_anchor import (CONTEXT_REFUSAL_ROUND_KEY, _refusal_target, _refusal_window, lapse_round_refusal,
-                                      _restore_context_fit_usage, _snapshot_context_fit_usage, cited_limit_refusal,
-                                      main_input_anchor, measured_units, record_input_anchor, reservation_refusal,
-                                      reserve_retry_smaller, retry_smaller, sent_reply_tokens)
+from ouroboros.context_anchor import (CONTEXT_REFUSAL_ROUND_KEY, _failed_capture_is_comparable, _refusal_target, _refusal_window,
+                                      _refused_candidate, _restore_context_fit_usage, _snapshot_context_fit_usage,
+                                      _strict_context_shrink_predicate, cited_limit_refusal, lapse_round_refusal, main_input_anchor,
+                                      measured_units, record_input_anchor, reservation_refusal, sent_reply_tokens)
 from ouroboros.context_budget import (  # one rung order; dispatch stays in this driver
     BOOK_YIELD_PASSES, MAIN_REPLY_RESERVE_TOKENS, READ_PASSES, REFUSAL_PASSES, REQUIRED_BOOK_UNFIT_KEY, WHOLE_CATEGORY)
 from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, FRESH_FACTS_KEY, SIZE_REFUSAL_KEY, remember_size_refusal
@@ -47,7 +47,7 @@ from ouroboros.primary_route_observation import (
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.transcript_prefix import (count_processed_send, forget_attempt_prefix, remember_attempt_prefix, rewrite_epoch,
                                          rewrite_view, with_attempt_prefix)
-from ouroboros.usage_accounting import PhysicalAttemptContext, PhysicalAttemptPreconditionFailed, invalidate_task_cache_splits
+from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed, invalidate_task_cache_splits
 from ouroboros.window_learning import (ASKED, emit_physical_mode as _emit_physical_mode, fit_route_tool_ceiling as _fit_route_tool_ceiling,
                                        HEARD, holds_low_start, in_nano, leave_nano, note_nano, only_long, past_estimate, route_schema_trials)
 
@@ -475,6 +475,34 @@ from ouroboros.loop_routes import (_FirstContactHint, adopt_ordinary_first_conta
 _walk_fenced = walk_fenced  # the loop's historical name for ``loop_routes.walk_fenced``
 
 
+def _route_now(plan: Any, tools: ToolRegistry, *, model: str, use_local: bool, role: str, model_route: Optional[Dict[str, Any]] = None,
+               credential_profile_id: Optional[str] = None, preferred: bool = False, load: Optional[Dict[str, Any]] = None) -> Tuple[Dict, Any]:
+    """The route a view is to go out on and what is known of its window now (a failed read is asked again after ten minutes)."""
+    from ouroboros.capability_evidence import carried_model_route
+    from ouroboros.context import _context_fit_route
+    from ouroboros.context_fit import _failed_route_evidence
+    from ouroboros.context_timing import timed
+    from ouroboros.context_window import native_load_window_binding
+
+    metadata = found if isinstance(found := getattr(tools._ctx, "task_metadata", None), dict) else {}
+    task = {
+        "model": model,
+        "use_local_model": use_local,
+        "task_metadata": metadata,
+        "delegation_role": metadata.get("delegation_role"),
+        "model_role": role,
+        "model_route": model_route if model_route is not None else carried_model_route(plan, model),
+        "credential_profile_id": credential_profile_id, **({"model_route_preferred": True} if preferred else {}),
+    }
+    task["load_window_binding"] = native_load_window_binding(plan) if load is None else load
+    try:
+        # The send itself still owns Ollama's version guard.
+        return timed("rebind.route", _context_fit_route, task, allow_fetch=True)
+    except Exception:
+        log.debug("Route-switch capability probe failed; preserving unknown Max", exc_info=True)
+        return _failed_route_evidence(task)
+
+
 def _rebind_context_fit_plan(
     plan: Any,
     tools: ToolRegistry,
@@ -504,36 +532,17 @@ def _rebind_context_fit_plan(
         raise RuntimeError(
             "CONTEXT_FIT_REBUILD_FAILED: immutable context core is unavailable for route switch"
         )
-    from ouroboros.context import _context_fit_route
-    from ouroboros.context_timing import timed
     from ouroboros.primary_route_observation import form_replay, held_primary_view
-    from ouroboros.capability_evidence import carried_model_route, evidence_model_route
-    from ouroboros.context_fit import (_failed_route_evidence, _route_calibration_ratio, own_count,
-                                       estimate_context_prompt_tokens, main_output_reserve_tokens, resolved_api_surface)
-    from ouroboros.context_window import native_load_window_binding, resolve_window, route_window_kwargs
+    from ouroboros.capability_evidence import evidence_model_route
+    from ouroboros.context_fit import (_route_calibration_ratio, estimate_context_prompt_tokens, main_output_reserve_tokens, own_count, resolved_api_surface)
+    from ouroboros.context_window import resolve_window, route_window_kwargs
 
     role = model_role or getattr(plan, "model_role", "main")
     shown_mode = start_mode or getattr(plan, "initial_mode", None)
     previous = plan  # the plan acting until now: its model and provider, and the only count a rebind carries on
     plan, start_mode = held_primary_view(tools._ctx, plan, start_mode, model=model, use_local=use_local, role=role)
-    metadata = getattr(tools._ctx, "task_metadata", {})
-    metadata = metadata if isinstance(metadata, dict) else {}
-    task = {
-        "model": model,
-        "use_local_model": use_local,
-        "task_metadata": metadata,
-        "delegation_role": metadata.get("delegation_role"),
-        "model_role": role,
-        "model_route": model_route if model_route is not None else carried_model_route(plan, model),
-        "credential_profile_id": credential_profile_id, **({"model_route_preferred": True} if route_is_preference else {}),
-    }
-    task["load_window_binding"] = native_load_window_binding(plan) if load_window_binding is None else load_window_binding
-    try:
-        # The send itself still owns Ollama's version guard.
-        route, evidence = timed("rebind.route", _context_fit_route, task, allow_fetch=True)
-    except Exception:
-        log.debug("Route-switch capability probe failed; preserving unknown Max", exc_info=True)
-        route, evidence = _failed_route_evidence(task)
+    route, evidence = _route_now(plan, tools, model=model, use_local=use_local, role=role, model_route=model_route,
+                                 credential_profile_id=credential_profile_id, preferred=route_is_preference, load=load_window_binding)
     plan, start_mode = first_contact_route(plan, start_mode, route, tools._ctx, messages)  # an unsent start hint
     # Account/server changes have their own anchors and durable window observations.
     scope, tokenizer = route.get("window_observation_fp", evidence.route_fp), density_identity.route_scope(route, evidence)
@@ -577,7 +586,7 @@ def _rebind_context_fit_plan(
         density_scope=tokenizer,
         status=str(getattr(evidence, "status", "") or ""),
         stale=bool(getattr(evidence, "stale", False)),
-        model_role=task["model_role"],
+        model_role=role,
         requested_load_window=window.load,
         model_route=evidence_model_route(evidence, str(route.get("model") or model)) if route.get("provider") == "claudexor" else {},
         evidence_source=str(getattr(evidence, "source", "") or ""),
@@ -1184,56 +1193,6 @@ def _reproject_actual_overflow_low(ctx: _RoundModelCallContext, *, books_must_sa
         **shown_fields(mode),
         "owner_visible": True,
     })
-
-
-def _refused_candidate(facts: Dict[str, Any]) -> Any:
-    """A pre-dispatch size refusal/prediction as this round's own comparison candidate."""
-    physical = facts.get("physical_context")
-    return SimpleNamespace(**{**facts, "physical_context": PhysicalAttemptContext(**physical) if physical else None,
-                              "refused_before_dispatch": True})
-
-
-def _failed_capture_is_comparable(capture: Any) -> bool:
-    return bool(
-        capture is not None
-        and (getattr(capture, "state", None) in {"dispatched", "settled", "unresolved"}
-             or getattr(capture, "refused_before_dispatch", False))
-        and capture.candidate_measurement_kind == "canonical_json_v1"
-        and capture.candidate_raw_sha256
-        and capture.candidate_context_size_bytes is not None
-        and capture.physical_context is not None
-    )
-
-
-def _strict_context_shrink_predicate(failed: Any, *, same_round: bool = True, moved: bool = False,
-                                     exact: bool = False) -> Callable[[Any], bool]:
-    """Admit only a strictly smaller candidate of the same provider/model, or a refused raised reply resent at the reserve.
-    ``moved``: a start whose work went to its exact source; no failed reply ceiling, and its exact tokens where counted.
-    ``exact``: its exact tokens where counted, the failed reply ceiling kept (a refreshed whole input, Astra r28).
-
-    Size recovery also binds the round. Output recovery may carry its exact
-    comparison with an unsent prepared view in the saved task across rounds.
-
-    The account vetoes no retry: a same-model Auto rotation seen on the refusal cannot veto it
-    semantically, and a local instance only picks tokens or bytes (``retry_smaller``). Its fresh
-    capacity still binds the retry physically: the dispatcher rebinds the plan to the observed
-    route, and the retry is measured and sent under that route's own ``physical_context``.
-    """
-    def predicate(request: Any) -> bool:
-        return bool(
-            request.candidate_measurement_kind == "canonical_json_v1"
-            and request.provider == failed.provider
-            and request.model == failed.model
-            and (moved or request.max_completion_tokens <= failed.max_completion_tokens)  # the failed allowance
-            and (not same_round or None not in (request.physical_context, failed.physical_context)
-                 and request.physical_context.round_id == failed.physical_context.round_id)
-            and request.candidate_raw_sha256 != failed.candidate_raw_sha256
-            and request.candidate_context_size_bytes is not None
-            and (retry_smaller(failed, request, exact=moved or exact, one_notice=same_round)  # ``context_anchor``
-                 or same_round and reserve_retry_smaller(failed, request))  # may carry the host's report of the refusal
-        )
-
-    return predicate
 
 
 def _emit_overflow_retry_skipped(ctx: _RoundModelCallContext, reason: str, *, rung: Optional[str] = None) -> None:

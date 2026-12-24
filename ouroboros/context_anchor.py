@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
-from typing import Any, Dict, Mapping, Optional, Tuple
+from types import SimpleNamespace
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
 from ouroboros.context_fit import reclaim_low_water_margin
@@ -328,6 +329,58 @@ def refused_request_density(usage: Optional[Mapping[str, Any]], refused: Any, me
         return None
     sent = getattr(getattr(refused, "physical_context", None), "route_fp", None)
     return stated / estimate if sent and sent == getattr(measurement, "route_fp", None) else None
+
+
+def _refused_candidate(facts: Dict[str, Any]) -> Any:
+    """A pre-dispatch size refusal/prediction as this round's own comparison candidate."""
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+
+    physical = facts.get("physical_context")
+    return SimpleNamespace(**{**facts, "physical_context": PhysicalAttemptContext(**physical) if physical else None,
+                              "refused_before_dispatch": True})
+
+
+def _failed_capture_is_comparable(capture: Any) -> bool:
+    return bool(
+        capture is not None
+        and (getattr(capture, "state", None) in {"dispatched", "settled", "unresolved"}
+             or getattr(capture, "refused_before_dispatch", False))
+        and capture.candidate_measurement_kind == "canonical_json_v1"
+        and capture.candidate_raw_sha256
+        and capture.candidate_context_size_bytes is not None
+        and capture.physical_context is not None
+    )
+
+
+def _strict_context_shrink_predicate(failed: Any, *, same_round: bool = True, moved: bool = False,
+                                     exact: bool = False) -> Callable[[Any], bool]:
+    """Admit only a strictly smaller candidate of the same provider/model, or a refused raised reply resent at the reserve.
+    ``moved``: a start whose work went to its exact source; no failed reply ceiling, and its exact tokens where counted.
+    ``exact``: its exact tokens where counted, the failed reply ceiling kept (a refreshed whole input, Astra r28).
+
+    Size recovery also binds the round. Output recovery may carry its exact
+    comparison with an unsent prepared view in the saved task across rounds.
+
+    The account vetoes no retry: a same-model Auto rotation seen on the refusal cannot veto it
+    semantically, and a local instance only picks tokens or bytes (``retry_smaller``). Its fresh
+    capacity still binds the retry physically: the dispatcher rebinds the plan to the observed
+    route, and the retry is measured and sent under that route's own ``physical_context``.
+    """
+    def predicate(request: Any) -> bool:
+        return bool(
+            request.candidate_measurement_kind == "canonical_json_v1"
+            and request.provider == failed.provider
+            and request.model == failed.model
+            and (moved or request.max_completion_tokens <= failed.max_completion_tokens)  # the failed allowance
+            and (not same_round or None not in (request.physical_context, failed.physical_context)
+                 and request.physical_context.round_id == failed.physical_context.round_id)
+            and request.candidate_raw_sha256 != failed.candidate_raw_sha256
+            and request.candidate_context_size_bytes is not None
+            and (retry_smaller(failed, request, exact=moved or exact, one_notice=same_round)
+                 or same_round and reserve_retry_smaller(failed, request))  # may carry the host's report of the refusal
+        )
+
+    return predicate
 
 
 def reservation_refusal(usage: Optional[Mapping[str, Any]], refused: Any, measurement: Any) -> bool:
