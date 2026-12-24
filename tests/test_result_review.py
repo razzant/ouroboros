@@ -2070,6 +2070,24 @@ def test_review_records_that_cannot_be_read_are_said_so_and_hold_nothing(tmp_pat
     assert decided() == ({"mode": mode, "trigger": plain, "reason": "review records read in part: malformed_jsonl"}, "skipped")
 
 
+def test_an_archive_nobody_can_open_costs_no_finished_answer(tmp_path, monkeypatch):
+    """Required: this result's review may be paid already in a segment nobody can open, so none is bought over it, and
+    the finished answer leaves with the reason instead of ending in an internal error."""
+    from ouroboros.tools import review_result
+
+    ctx, sends, trace = _floor_ctx(tmp_path, monkeypatch), [], {"tool_calls": []}
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", _seam(sends, {"t1": CRITICAL}))
+    monkeypatch.setattr(review_result, "required_material", lambda *_args, **_kwargs: "observed_production")
+    segment = review_ledger.ledger_dir(review_ledger.ledger_root(ctx), create=True) / "index.20260101T000000.jsonl"
+    segment.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(type(segment), "open", lambda path, *args, _open=type(segment).open, **kwargs: (
+        _ for _ in ()).throw(PermissionError(13, "denied")) if path == segment else _open(path, *args, **kwargs))
+
+    assert review_result.result_review_at_delivery(ctx, "The summary is in summary.md.", trace, sends.append) is False
+    assert sends == [] and trace["review_decision"]["trigger"] == "not_dispatched"
+    assert "could not be read; no review was sent" in trace["review_decision"]["reason"]
+
+
 @pytest.mark.parametrize("late, warning", [("PASS", ""), ("PASS", "receipt_absent"), ("FAIL", "receipt_absent")])
 def test_a_reasoned_pending_finish_warns_until_a_late_pass_of_its_exact_subject_resolves_it(tmp_path, monkeypatch, late,
                                                                                            warning):

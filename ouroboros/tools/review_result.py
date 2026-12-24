@@ -493,7 +493,7 @@ def _result_rows(ctx: Any) -> List[Dict[str, Any]]:
     """This task's own result reviews, newest first (a child's under this root is never this answer's), wherever the
     index keeps them. Advisers alone (Cyber Pro) are heard by their caller and kept, never a review a delivery binds or
     awaits. What of the index could not be read, twice, stays named in ``ctx._result_rows_gaps``."""
-    from ouroboros.review_history import task_rows
+    from ouroboros.review_history import DAMAGED_ROWS, task_rows
     from ouroboros.review_ledger import advisers_only, ledger_root
 
     rows, gaps, task_id = [], set(), str(getattr(ctx, "task_id", "") or "")
@@ -503,7 +503,7 @@ def _result_rows(ctx: Any) -> List[Dict[str, Any]]:
         except Exception as exc:
             log.warning("result records of %s unreadable", task_id, exc_info=True)
             rows, gaps = [], {type(exc).__name__}
-        if not gaps:
+        if not gaps - DAMAGED_ROWS:
             break
     ctx._result_rows_gaps = sorted(gaps)
     return [row for row in rows if not advisers_only(row)]
