@@ -1677,10 +1677,12 @@ def test_a_window_bounded_chosen_read_survives_next_host_rows_and_source_shrink(
     assert refused is (window < 400_000)
 
 
+@pytest.mark.parametrize("twice", [False, True], ids=["its-nano-answers", "its-nano-is-refused-too"])
 def test_a_chosen_read_on_an_unknown_window_stays_whole_after_an_unmeasured_engine_refusal(
-        main_call, monkeypatch, tmp_path):
-    """Claudexor's private engine message is no provider-authored numeric limit. With no usable-input
-    fact the chosen body stays whole, including on the configured fallback's larger known window."""
+        main_call, monkeypatch, tmp_path, twice):
+    """Claudexor's private engine message is no provider-authored numeric limit. With no usable-input fact neither it
+    nor an estimate cuts a chosen body nobody has seen: the same model is asked in Nano, the body whole there. Only a
+    refusal of that request too sends the body to its address, still on this model, and no other one is asked."""
     import functools
 
     from ouroboros.context_budget import OWNER_LOW_TARGET_TOKENS
@@ -1704,13 +1706,14 @@ def test_a_chosen_read_on_an_unknown_window_stays_whole_after_an_unmeasured_engi
         {"path": "giant.txt", "start_line": 1, "max_lines": 30_000})}}
     gateway.results = [
         _answer(ROUTE, {"role": "assistant", "content": "Reading it.", "tool_calls": [read]}),
-        result(outcome="failed", problem={"code": "context_length_exceeded", "message": "This model's maximum context "
-               "length is 272000 tokens. However, your messages resulted in 352113 tokens."}),
+        *[result(outcome="failed", problem={"code": "context_length_exceeded", "message": "This model's maximum context "
+                 "length is 272000 tokens. However, your messages resulted in 352113 tokens."}) for _ in range(1 + twice)],
         _answer(ROUTE, {"role": "assistant", "content": "LAST LINE: keep the old API alive"})]
-    gateway.dispatch = ["response_received"] * 3
+    gateway.dispatch = ["response_received"] * (3 + twice)
     text, _usage, trace = _run(ctx, tools, events, built)
 
-    first, refused, retry = (payload["messages"] for payload, _key in gateway.uploads)
+    sends = [payload["messages"] for payload, _key in gateway.uploads]
+    refused, nano = sends[1:3]
     delivery = trace["tool_result_delivery"][0]
     shown = next(row["content"] for row in refused if row.get("tool_call_id") == "giant-read")
     # The chosen page went out whole although the target's room could not hold it, and the unknown was named.
@@ -1724,14 +1727,17 @@ def test_a_chosen_read_on_an_unknown_window_stays_whole_after_an_unmeasured_engi
     facts_rows = [row["content"] for row in refused if str(row["content"]).startswith("[CONTEXT_FACTS]")]
     assert any("window unknown" in row for row in facts_rows)
     assert "free unknown" in facts_rows[-1] and "over target" in facts_rows[-1]
-    # No fact justified cutting the chosen body; the configured fallback holds it whole.
-    assert text == "LAST LINE: keep the old API alive" and len(gateway.creates) == 3
-    assert [payload["account"]["profileId"] for payload, _key in gateway.uploads] == ["account-a", "account-a", "account-b"]
-    assert next(row["content"] for row in retry if row.get("tool_call_id") == "giant-read") == shown
+    # No fact justified cutting the chosen body: it is whole in the model's own Nano too, and only a refusal there moves it.
+    assert text == "LAST LINE: keep the old API alive" and len(gateway.creates) == 3 + twice
+    assert [payload["account"]["profileId"] for payload, _key in gateway.uploads] == ["account-a"] * (3 + twice)
+    assert any("| mode nano |" in str(row["content"]) for row in nano)
+    assert next(row["content"] for row in nano if row.get("tool_call_id") == "giant-read") == shown
     # The owner's operative words are the same bytes in every send.
-    task = [[row for row in sent if task_text in json.dumps(row, ensure_ascii=False)] for sent in (first, refused, retry)]
-    assert task[0] == task[1] == task[2] and len(task[0]) == 1
-    assert "Late source-only rescue" not in json.dumps(retry)
+    task = [[row for row in sent if task_text in json.dumps(row, ensure_ascii=False)] for sent in sends]
+    assert all(rows == task[0] for rows in task) and len(task[0]) == 1
+    # The body is in every request until then, and in the last one its exact address instead.
+    assert [rows[0].split("\t", 1)[1] in json.dumps(sent, ensure_ascii=False) for sent in sends] == [False, True, True] + [False] * twice
+    assert [json.dumps(sent).count("Late source-only rescue") for sent in sends] == [0, 0, 0] + [1] * twice
     assert len(runs) == 1 and [call["tool"] for call in trace["tool_calls"]] == ["read_file"]
 
 

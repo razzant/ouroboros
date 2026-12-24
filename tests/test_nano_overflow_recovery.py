@@ -372,6 +372,7 @@ def test_a_wake_on_a_grown_memory_is_judged_by_the_shortest_forms_its_tellings_h
     memory, the judge says the same, and the wake is not asked again while its route has no more room than then."""
     from ouroboros import context_fit as cf
     from ouroboros.memory_view_job import canonical_view
+    from ouroboros.utils import utc_now_iso
     from ouroboros.window_learning import holds_low_start, low_unasked
     from tests import _memory_view_synthetic as syn
 
@@ -384,7 +385,7 @@ def test_a_wake_on_a_grown_memory_is_judged_by_the_shortest_forms_its_tellings_h
     core = cf.ContextCore("Core " * 312_000, "BIBLE", "", "", "Identity", "Facts", '"Assignment"',
                           memory_view=canonical_view(syn.snapshot(role="consciousness", story=story)))
     evidence = SimpleNamespace(route_fp="codex", status="confirmed", stale=False, window_tokens=872_000, source="local_health",
-                               ts="2026-12-23T15:25:00+00:00")
+                               ts=utc_now_iso())
     plan = cf.build_context_fit_plan(None, core, {"id": "wake", "type": "consciousness", "chat_id": 1, "model": "m"}, preferred_mode="max",
                                      tool_schemas=[], reasoning_effort="none",
                                      route_resolver=lambda *_a, **_kw: ({"model": "m", "provider": "p"}, evidence))
@@ -684,7 +685,7 @@ def _counts_more(monkeypatch, model, times):
     monkeypatch.setattr(ce, "resolve_main_token_density", lambda _root, _fp, name, *_a, **_kw: (dense(name), "fresh_model_usage"))
 
 
-@pytest.mark.parametrize("first,window,count", [(1_000_000, 300_000, 5), (300_000, 250_000, 8), (1_000_000, 1_000_000, 10)],
+@pytest.mark.parametrize("first,window,count", [(1_000_000, 300_000, 5), (300_000, 250_000, 8), (1_000_000, 1_000_000, 21)],
                          ids=["in-small", "after-its-first-model-made-room", "750k-to-a-window-of-1m"])
 def test_a_work_a_fallback_took_over_in_nano_makes_its_room_and_is_in_low_with_the_next_request(long_work, monkeypatch, first, window, count):
     """A Codex work that has to go to Claude: the account of its model is refused, and the only fallback counts my text 1.4 times.
