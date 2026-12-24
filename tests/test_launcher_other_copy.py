@@ -37,7 +37,7 @@ def _running(tmp_path, monkeypatch, *argv):
     port.write_text("8765", encoding="utf-8")
     command = subprocess.list2cmdline(argv) if os.name == "nt" else " ".join(argv)  # ps keeps no quotes
     monkeypatch.setattr(platform_layer, "process_command", lambda pid: command if pid == 4242 else "")
-    monkeypatch.setattr(lb.urllib.request, "urlopen", lambda url, timeout: contextlib.nullcontext(io.BytesIO(HEALTH)))
+    monkeypatch.setattr(lb, "open_url", lambda url, timeout: contextlib.nullcontext(io.BytesIO(HEALTH)))
     for name in ("APPIMAGE", "APPDIR"):
         monkeypatch.delenv(name, raising=False)
     return lock, port
@@ -73,7 +73,7 @@ def test_an_unstamped_running_server_is_named_without_a_version(tmp_path, monkey
     old, new = _copy(tmp_path / "Desktop", "Ouroboros.app"), _copy(tmp_path / "Applications", "Ouroboros.app")
     lock, port = _running(tmp_path, monkeypatch, *_handed_off(old))
     unstamped = io.BytesIO(json.dumps({"status": "ok", "app_version": ""}).encode())
-    monkeypatch.setattr(lb.urllib.request, "urlopen", lambda url, timeout: contextlib.nullcontext(unstamped))
+    monkeypatch.setattr(lb, "open_url", lambda url, timeout: contextlib.nullcontext(unstamped))
     assert lb.other_copy_line(lock, port, new) == (
         f"Ouroboros is already running from {old.parents[1]}. Quit it, then open this copy.")
 
