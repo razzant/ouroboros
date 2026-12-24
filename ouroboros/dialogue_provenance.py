@@ -1314,9 +1314,9 @@ def memory_row_header(address: Mapping[str, Any], row: Mapping[str, Any], *, aut
 
 def render_memory_row(address: Mapping[str, Any], row: Mapping[str, Any], *, author: Mapping[str, Any],
                       indent: str = "", model_reply: bool = False, reaction_excerpt: bool = True,
-                      parent_reader: str = "", place_body: str | None = None, root: Any = None, addressed: bool = False) -> str:
+                      parent_reader: str = "", place_body: str | None = None, root: Any = None) -> str:
     """Print the header, a space and ``render_row_text``; a model reply may link a late report.
-    Pass through the wake's proved views, the reaction excerpt option and ``addressed`` to that renderer.
+    Pass through the wake's proved views and the reaction excerpt option to that renderer.
     ``indent`` keeps later ``## …`` lines from reading as view sections;
     ``memory_read`` prints them as recorded."""
     if model_reply and program_source(row) == "late_result":
@@ -1324,7 +1324,7 @@ def render_memory_row(address: Mapping[str, Any], row: Mapping[str, Any], *, aut
 
         return late_program_locator(format_address(dict(address)))
     words = render_row_text(row, model_reply=model_reply, reaction_excerpt=reaction_excerpt,
-                            parent_reader=parent_reader, place_body=place_body, root=root, addressed=addressed)
+                            parent_reader=parent_reader, place_body=place_body, root=root)
     if indent:
         words = words.replace("\n", "\n" + indent)
     return memory_row_header(address, row, author=author) + " " + words

@@ -83,7 +83,7 @@ def _open_now(root: Any, spans: Mapping[str, Mapping[str, Any]]) -> List[str]:
             root, room, from_addr=span["from"], to_addr=span["to"])
             if address["row_sha256"] not in sealed and coverage.whose(row, pos, lineage) == "his"})
     for _pos, address, row in sorted(found.values(), key=lambda item: -item[0]):
-        text = render_row_text(row, root=root, addressed=True).strip()
+        text = render_row_text(row, root=root).strip()
         lines.append(f"- {chat_chain.format_address(address)} ({len(text)} chars): {text.partition(chr(10))[0][:120]}")
         space -= len(json.dumps(lines[-1], ensure_ascii=False))
         if space < 0:

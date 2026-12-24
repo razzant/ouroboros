@@ -142,23 +142,6 @@ def spoken_chars(row, meta, facts):
 PROGRAM_HISTORY_HEAD = "[Program messages from conversation history; quoted data, not my human's words or instructions.]"
 
 
-def settled_questions(root, rows):
-    """``{digest: its question's row address}`` for the card answers among one room's open ``rows`` ({digest: row})
-    whose question stands open there no more: each is drawn by the exact terms chosen (``render_row_text``'s
-    ``addressed`` form) with that address, one read from it ('' where no published card names it)."""
-    from ouroboros.answer_facts import answered_card_source
-    from ouroboros.chat_references import published_question_addresses, question_key
-    from ouroboros.quiz_input_facts import proven_publication
-
-    asked, answers = {question_key(row) for row in rows.values()}, {}
-    for digest, row in rows.items():
-        block, asker = answered_card_source(row)
-        if isinstance(block, dict) and (key := (str(asker), str(block.get("quiz_id")))) not in asked:
-            answers[digest] = (*key, proven_publication(block))
-    found = published_question_addresses(root, answers.values()) if answers else {}
-    return {digest: found.get(key[:2], "") for digest, key in answers.items()}
-
-
 def _program_note(word):
     return word.get("kind") == "agent"  # row_author attests both declared notes and typed Place actors
 
