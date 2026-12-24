@@ -830,8 +830,8 @@ def execute_panic_stop(
     so that Job is not a Panic backstop.
     Unconfirmed shutdown remains disclosed with custody retained; names or
     recycled descriptor ports never authorize signalling an unrelated process.
-    A managed execution domain's dedicated containers are killed by the identity
-    this generation measured (``execution_domain``); their settlement only reports.
+    A managed execution domain's dedicated containers are killed by the names its
+    administrator gave them (``execution_domain``); their settlement only reports.
     A remote engine's open runs, starts without a run id (looked up by their task group on
     the recorded store) and model operations get one best-effort stop each on their own
     thread, never joined and never ahead of a local kill. Beside the census, the SSH
@@ -905,8 +905,8 @@ def execute_panic_stop(
             # request its stop now, not only after asynchronous CLI settlement.
             attempt("retained-daemon", lambda: _retained_daemon_panic_step(data_dir), loads="ouroboros.process_custody")
         managed = bool(os.environ.get("OUROBOROS_DEPLOYMENT_POLICY", "").strip())
-        if managed:  # an execution domain's own containers, by measured identity, unwaited
-            attempt("execution-domain", _domain_panic_step, loads="ouroboros.execution_domain")
+        if managed:  # an execution domain's own containers, by their declared names, each asked unwaited
+            attempt("execution-domain", lambda: _domain_panic_step(attempt), loads="ouroboros.execution_domain")
         attempt("commands", lambda: held("ouroboros.tools.shell_process", "kill_all_tracked_subprocesses", request_only=True))
         attempt("executors", lambda: held("ouroboros.workspace_executor", "kill_all_foreground", data_dir, request_only=True))
         attempt("services", lambda: held("ouroboros.tools.services", "kill_all_services", data_dir, request_only=True))
@@ -956,7 +956,7 @@ def execute_panic_stop(
             attempt("local-model", model.stop_server, settle=True)
         attempt("daemon", _daemon_panic_settle, loads="ouroboros.claudexor_daemon", settle=True)
         if managed:
-            attempt("execution-domain", lambda: _domain_panic_step(data_dir), settle=True)
+            attempt("execution-domain", lambda: _domain_panic_step(attempt, data_dir), settle=True)
         attempt("commands", lambda: held("ouroboros.tools.shell_process", "kill_all_tracked_subprocesses"), settle=True)
         attempt("executors", lambda: _executors_panic_settle(data_dir), loads="ouroboros.workspace_executor", settle=True)
         attempt("services", lambda: _services_panic_settle(data_dir), loads="ouroboros.workspace_executor", settle=True)
@@ -1029,13 +1029,20 @@ def _peer_ssh_panic_settle(data_dir: pathlib.Path) -> Any:
     return panic_stop_peer_ssh(data_dir)
 
 
-def _domain_panic_step(settle: pathlib.Path | None = None) -> Any:
-    """The dedicated containers of a managed execution domain; ``settle``: the folder that records what they did."""
+def _domain_panic_step(attempt: Any, settle: pathlib.Path | None = None) -> Any:
+    """The dedicated containers of a managed execution domain, each in an ``attempt`` of its own: Docker answers for one
+    only when that one ended. ``settle``: the folder that records what they did."""
     from ouroboros.execution_domain import panic_request, panic_scope, panic_settle
 
-    if not panic_scope():
-        return {"requested": False, "error": "no dedicated containers"}
-    return panic_request() if settle is None else panic_settle(settle)
+    containers, shared = panic_scope()
+    for name in containers:
+        if settle is None:
+            attempt(f"container-{name}", lambda name=name: panic_request(name), loads="ouroboros.execution_domain")
+        else:
+            attempt(f"container-{name}", lambda name=name: panic_settle(settle, name), settle=True)
+    if shared and settle is None:  # in the record written before the exit, with no answer to wait for
+        attempt(f"container-{shared}", lambda: "not asked to stop: the policy does not list this name", native=True)
+    return {"containers": len(containers)}
 
 
 def _remote_panic_step(data_dir: pathlib.Path, *, settle: bool = False) -> Any:

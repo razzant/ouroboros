@@ -269,10 +269,8 @@ def start_background_services(settings: dict, *, local_model: bool, boot_managed
     only once the marker is gone (``_finish_boot_update``); after a body adoption it is left to the first real
     caller, since the adoption's finalizer archives outcomes it did not accept before that verdict. So the host's
     own speculative start never raises the engine's data floor for a version about to be rolled back. That holds
-    back this start only: a task that needs the engine before the verdict still starts it. A managed execution domain's
-    dedicated containers are measured for Panic, also off the startup path (``execution_domain``). A sign-in
-    entry naming a copy of the app that is gone is re-pointed at this one (``desktop_autostart.follow_moved_app``,
-    fail-soft)."""
+    back this start only: a task that needs the engine before the verdict still starts it. A sign-in entry naming a copy
+    of the app that is gone is re-pointed at this one (``desktop_autostart.follow_moved_app``, fail-soft)."""
     try:
         if local_model and settings.get("LOCAL_MODEL_SOURCE"):
             from ouroboros.local_model_autostart import auto_start_local_model
@@ -296,9 +294,9 @@ def start_background_services(settings: dict, *, local_model: bool, boot_managed
 
         if not pending:
             warm_owned_daemon()
-    from ouroboros.execution_domain import measure_generation_identity
+    from ouroboros.execution_domain import say_what_panic_leaves
 
-    measure_generation_identity()  # a managed domain's dedicated containers, for this generation's Panic
+    say_what_panic_leaves()
     from ouroboros.provider_models import configured_kinds
 
     if warm_daemon and "openrouter" in configured_kinds(settings):  # any OpenRouter key, built-in or added, that serves
