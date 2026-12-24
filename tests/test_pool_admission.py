@@ -324,7 +324,7 @@ def test_a_waiting_parents_child_waits_out_critical_pressure_visibly_stoppably_a
     machine(monkeypatch, 9, pressure=True, calls=calls)
     for tid in ("child", "stopped"):
         write_task_result(assigning.root, tid, "scheduled")
-        workers.PENDING.append(child(tid))
+        workers.PENDING.append({**child(tid), "admitted_dispatch": "none"})
     for _tick in range(3):
         workers.assign_tasks()
     assert not assigning.created and [row["id"] for row in workers.PENDING] == ["child", "stopped"]

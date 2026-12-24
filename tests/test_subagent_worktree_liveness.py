@@ -585,8 +585,8 @@ def test_a_copy_released_before_its_term_stays_while_a_requested_start_executes_
 @pytest.mark.parametrize("bound_first", [False, True], ids=["retired_before_the_reconcile", "bound_before_the_pass"])
 def test_a_start_the_engine_accepted_keeps_its_helpers_copy_whichever_pass_runs_first(world, qenv, monkeypatch, bound_first):  # noqa: F811
     """An acting helper started an in-place run in its own copy. Its worker died after the engine accepted the start and
-    before STARTED was recorded; the queued retry of the same id was stopped, so the task is cancelled, owes no capture
-    and has no local owner: only custody speaks for the session. The copies' pass and the delegated reconcile run on
+    before STARTED was recorded; the queued retry of the same id was stopped, so the task is cancelled, its files read
+    failed (that session was never collected) and it has no local owner: only custody speaks for the session. The copies' pass and the delegated reconcile run on
     cadences of their own, so either may come first. The copy stays in both orders, held by the requested start and then
     by the run the reconcile binds, and nothing the session writes meanwhile is lost with it."""
     import threading
@@ -641,7 +641,7 @@ def test_a_start_the_engine_accepted_keeps_its_helpers_copy_whichever_pass_runs_
     cancel_intents.request_cancel(data, task, source="owner", reason="Stop")
     assert qenv.tl.cancel_task_custody(task, deliver=False) == qenv.tl.CANCEL_CANCELLED and not qenv.q.PENDING
     stored = load_task_result(data, task)
-    assert stored["status"] == "cancelled" and stored["artifact_status"] == "missing" and not stored.get("native_capture_pending")
+    assert stored["status"] == "cancelled" and stored["artifact_status"] == "failed" and not stored.get("native_capture_pending")
     assert qenv.q.task_settlement_liveness(task) is False
 
     def reconcile():

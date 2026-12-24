@@ -462,6 +462,7 @@ def test_owner_stop_is_never_returned_by_abort(tmp_path, monkeypatch, when):
     system.workers.assign_tasks()
     assert all(commands.empty() for commands in system.launches)
     assert "saved" not in system.workers.RUNNING
+    system.queue.drive_cancel_intent_scope("saved")  # a row that ran is its Stop's to end: it saves the work first
     assert load_task_result(tmp_path, "saved")["status"] in {"cancelled", "interrupted"}
 
 

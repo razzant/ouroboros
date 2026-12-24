@@ -742,6 +742,7 @@ def test_a_panic_or_stop_still_binds_a_turn_paused_before_its_body(tmp_path, mon
     request_cancel(tmp_path, turn.id, reason="owner stop", source="owner", requested_by="owner")
     system.workers.assign_tasks()
     assert not _launched(system) and turn.id not in system.workers.RUNNING
+    system.queue.drive_cancel_intent_scope(turn.id)
     assert load_task_result(tmp_path, turn.id)["status"] in {"cancelled", "cancel_requested", "interrupted"}
 
 
@@ -934,6 +935,7 @@ def test_an_owner_stop_of_a_main_turn_is_never_returned(tmp_path, monkeypatch, w
     system.control._respawn_workers_after_failed_update()
     system.workers.assign_tasks()
     assert not _launched(system) and turn.id not in system.workers.RUNNING
+    system.queue.drive_cancel_intent_scope(turn.id)
     assert load_task_result(tmp_path, turn.id)["status"] in {"cancelled", "interrupted"}
 
 
@@ -1860,6 +1862,7 @@ def test_my_humans_stop_or_pause_after_a_return_still_holds_the_turn(tmp_path, m
         system.workers.assign_tasks()
     assert not _carried(system) and not _launched(system) and turn.id not in system.workers.RUNNING
     if control == "stop":
+        system.queue.drive_cancel_intent_scope(turn.id)
         assert not system.workers.PENDING and load_task_result(tmp_path, turn.id)["status"] == "cancelled"
         return
     assert [row["id"] for row in system.workers.PENDING] == [turn.id]

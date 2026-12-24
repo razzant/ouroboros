@@ -645,6 +645,7 @@ def test_project_wait_positive_refusal_uses_existing_custody(restart_case, monke
         queue_timeouts._reap_pending_deadline(job)
         deadline_jobs.task_done()
     assert deadline_jobs.empty()
+    queue.drive_cancel_intent_scope(case.task_id)  # the pass leaves a row that ran to its cancel, which saves its work
     assert not sent and not workers.PENDING
     stored = load_task_result(case.root, case.task_id)
     assert stored["status"] == ("failed" if refusal == "deadline" else "cancelled")
@@ -762,5 +763,6 @@ def test_project_wait_refusal_retains_custody_until_cancel_intent_is_durable(res
     assert load_task_result(case.root, case.task_id)["status"] == "running"
     workers.assign_tasks()
     workers.assign_tasks()
+    queue.drive_cancel_intent_scope(case.task_id)
     assert not workers.PENDING and not sent
     assert load_task_result(case.root, case.task_id)["status"] == "cancelled"
