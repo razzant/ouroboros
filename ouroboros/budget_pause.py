@@ -80,7 +80,7 @@ import uuid
 from dataclasses import asdict
 from typing import Any, Callable, Dict, List, Optional
 
-from ouroboros.pause_notices import pause_hold_facts as _hold_row
+from ouroboros.pause_notices import COUNTERS_STAND, EFFECTS_STAND, FILES_MAY_DIFFER, TOOLS_ENDED, pause_hold_facts as _hold_row
 
 log = logging.getLogger(__name__)
 
@@ -357,7 +357,7 @@ def pending_tool_call_ids(messages: List[Dict[str, Any]]) -> List[str]:
 from ouroboros.external_runs import (  # noqa: E402,F401 -- the pause's historical import surface
     EXTERNAL_RUNNING, EXTERNAL_STOP_CONFIRMED, EXTERNAL_STOP_REQUESTED, EXTERNAL_STOP_UNKNOWN,
     STOP_POLICIES, STOP_POLICY_ALL, STOP_POLICY_OBSERVE, STOP_POLICY_TASK_OWNED,
-    episode_fields, held_run_line, observe_task_runs, owner_pause_runs, passed_reviews_notice, task_owned_runs_open,
+    episode_fields, held_runs, observe_task_runs, owner_pause_runs, passed_reviews_notice, task_owned_runs_open,
 )
 from ouroboros.review_operation import drain_local_review_attempts  # noqa: E402
 
@@ -1334,7 +1334,7 @@ def _resume_disclosure(ctx: Any, row: Dict[str, Any], state: Dict[str, Any], gra
         from ouroboros.delegate_resume import risk_words
         messages.append({"role": "user", "content": "[SYSTEM NOTICE]\n" +
                          "\n".join(risk_words(decision) for decision in grant["accepted_start_risks"])})
-    external_lines = "".join(held_run_line(run) for run in external if isinstance(run, dict)) or "\n- none"
+    external_lines = held_runs(external_observation)
     if owner_runs := owner_pause_runs(ctx, row, external_observation):  # an owner Pause's participants (#1562)
         external_basis, external_lines = "its participants, read now", "\n" + owner_runs
     pending = pending_tool_call_ids(messages)
@@ -1376,20 +1376,16 @@ def _resume_disclosure(ctx: Any, row: Dict[str, Any], state: Dict[str, Any], gra
     # Only an automatic return has its own words; a grant saved before grants named their authority was a Resume.
     resumed_by = {"authority_readable": "the saved check succeeded", "sleep_readiness": "its wake condition was met"}.get(
         grant.get("authority"), model_sleep.resumer_words(grant.get("by")) or "an explicit Resume")
+    # A Pause that was not about money names a limit only where this Resume moved one.
+    money = "" if row.get("reason") in {REASON_OWNER, REASON_AUTHORITY} and not refresh.get("refreshed") else (
+        f"; rail: {row.get('rail')}; planning threshold "
+        + ("refreshed to $%.2f" % refresh["ceiling_usd"] if refresh.get("refreshed") else f"not refreshed: {refresh.get('reason')}")
+        + (f" ({refresh['ceiling_basis']})" if refresh.get("ceiling_basis") else ""))
     messages.append({"role": "user", "content": (
-        f"[SYSTEM NOTICE]\nThis task continued from its {kind} after {resumed_by} "
-        f"(paused {ctx._budget_paused_sec:.0f}s; rail: {row.get('rail')}; planning threshold "
-        f"{'refreshed to $%.2f' % refresh['ceiling_usd'] if refresh.get('refreshed') else 'not refreshed: ' + str(refresh.get('reason'))}"
-        f"{' (' + str(refresh['ceiling_basis']) + ')' if refresh.get('ceiling_basis') else ''}{held}). "
-        "Cumulative spend, rounds and elapsed execution time were NOT reset. Prior tool results remain "
-        "recorded; do not repeat completed effects. The pause ended the previous browser process and "
-        "task-local services; their recorded results remain evidence, not proof they are still running. "
-        "The workspace may have drifted while paused: re-read any file before building on it. "
+        f"[SYSTEM NOTICE]\nThis task continued from its {kind} after {resumed_by} (paused {ctx._budget_paused_sec:.0f}s{money}{held}). "
+        f"{COUNTERS_STAND} {EFFECTS_STAND} {TOOLS_ENDED} {FILES_MAY_DIFFER} "
         f"Delegated runs this task holds ({external_basis}):{external_lines}\n"
-        "An unknown or merely requested stop is NOT proof of termination: never start a second writer "
-        "over such a run; inspect its custody first. "
-        + (f"The last tool batch was interrupted: {len(pending)} call(s) have no recorded result and were "
-           "NOT re-executed (see the host rows above); their execution state is unknown. "
+        + (f"The last tool batch was interrupted: {len(pending)} call(s) have no recorded result (host rows above). "
            if pending else "")
         + (f"The Pause interrupted {len(abandoned)} model request(s) already sent ({', '.join(abandoned)}): "
            "the provider may still have finished and charged them; any late answer was recorded but NOT "

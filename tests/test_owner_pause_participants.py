@@ -158,7 +158,7 @@ def test_a_cold_resume_names_what_became_of_the_runs_the_pause_stopped(tmp_path,
     assert "try 1 (att-1): session after transport_fault" in line
     assert 'it may be continued: delegate_start(subagent_id=..., continue_from="run-own")' in line
     assert 'inspect: delegate_wait(run_id="run-own")' in line
-    assert "never start a second writer over such a run" in notice
+    assert "never start a second writer" not in notice, "its end is confirmed: the duty stands on a line whose run is open"
     # Facts only: nothing was started, continued or granted by the disclosure itself.
     assert set(task_snapshot(tmp_path, "solo")["runs"]) == {"run-own"}
     assert [task["id"] for task in workers.PENDING] == [] and remote["cancels"] == (
@@ -351,6 +351,8 @@ def test_every_unknown_is_named_and_a_natural_completion_is_not_called_a_stop(tm
         txn.put_custody("run-gone", {"run_id": "run-gone", "task_id": "t", "settled": True}, state=current.CLOSED)
         txn.put_custody("run-review", {"run_id": "run-review", "task_id": "t", "source": "review_substrate",
                                        "route_id": "codex"}, state=current.HELD)
+        txn.put_custody("run-critic", {"run_id": "run-critic", "task_id": "t", "source": "review_substrate",
+                                       "route_id": "codex", "authority_source": "readonly"}, state=current.HELD)
     assert dc.record_start_requested(tmp_path, run_id="", task_id="t", invocation_id="inv-wait",
                                      idempotency_key="inv-wait", max_seconds=60, request={"prompt": "x"},
                                      project_id="p", project_owned=False, route="claude")
@@ -359,6 +361,7 @@ def test_every_unknown_is_named_and_a_natural_completion_is_not_called_a_stop(tm
         {"run_id": "run-bad", "stop_requested": True, "stop_outcome": "confirmed"},
         {"run_id": "run-gone", "stop_requested": True, "stop_outcome": "requested"},
         {"run_id": "run-review", "review_owned": True},
+        {"run_id": "run-critic", "review_owned": True},
         {"invocation_id": "inv-wait"},
         {"run_id": "run-missing", "stop_requested": True, "stop_outcome": "error:Timeout"},
     ]
@@ -374,6 +377,9 @@ def test_every_unknown_is_named_and_a_natural_completion_is_not_called_a_stop(tm
     assert "continue_from" not in lines["- run run-gone"]
     review = lines["- run run-review (codex)"]
     assert "its panel owns it" in review and "continue_from" not in review and "delegate_wait" not in review
+    # A reviewer recorded as unable to write is no writer to keep clear of; one without that record may be.
+    assert review.endswith("it may still be running; never start a second writer over it")
+    assert lines["- run run-critic (codex)"].endswith("no engine terminal observed yet: it may still be running")
     assert 'delegate_start(retry_of="inv-wait") retrieves it without starting another' in lines["- start inv-wait"]
     assert "custody holds no row for it now: its fate is UNKNOWN" in lines["- run run-missing"]
 
@@ -416,7 +422,7 @@ def test_an_unreadable_store_a_record_without_a_list_and_a_long_list_are_disclos
     monkeypatch.setattr(delegate_custody_current, "task_snapshot", broken)
     assert episode_disclosure(tmp_path, "t", many[:1]) == (
         '- custody unreadable now (OSError): what became of run run-0 is UNKNOWN; '
-        'delegate_wait(run_id="...") reads each run')
+        'delegate_wait(run_id="...") reads each run; never start a second writer over a run whose end is not confirmed')
 
 
 @pytest.mark.parametrize(("by", "words", "woken"), [
@@ -467,7 +473,7 @@ def test_a_budget_pause_resume_keeps_its_own_census_disclosure(tmp_path, monkeyp
     budget_pause._resume_disclosure(ctx, row, {}, {"consumed_at": 1.0}, {"reason": "hard_rail"}, messages)
     text = messages[-1]["content"]
     assert "Delegated runs this task holds (re-observed at this Resume):\n- run run-1: stop_confirmed" in text
-    assert "its participants" not in text
+    assert "its participants" not in text and "never start a second writer" not in text
     # A Resume that passed an unbound review start names it by its start and says it is no writer of this work.
     row["external_runs"] = {"runs": [
         {"run_id": "", "invocation_id": "inv-review", "state": "stop_unknown", "stop_outcome": "pending_invocation_unbound",
@@ -476,7 +482,14 @@ def test_a_budget_pause_resume_keeps_its_own_census_disclosure(tmp_path, monkeyp
     budget_pause._resume_disclosure(ctx, row, {}, {"consumed_at": 2.0}, {"reason": "hard_rail"}, messages)
     text = messages[-1]["content"]
     assert ("\n- start inv-review: stop_unknown (stop outcome: pending_invocation_unbound); independent review that "
-            "cannot change this work\n- start inv-own: stop_unknown (stop outcome: pending_invocation_unbound)\n") in text
+            "cannot change this work\n- start inv-own: stop_unknown (stop outcome: pending_invocation_unbound); it may still "
+            "be running; never start a second writer over it\n") in text
+    # Custody nobody could read is no empty list.
+    row["external_runs"] = {"runs": [], "custody_read": "failed"}
+    budget_pause._resume_disclosure(ctx, row, {}, {"consumed_at": 3.0}, {"reason": "hard_rail"}, messages)
+    text = messages[-1]["content"]
+    assert "\n- none" not in text and ("\n- custody could not be read, so another run of this work may still be going: never "
+                                       "start a second writer over a run whose end is not confirmed\n") in text
 
 
 # --- R1 repairs: a racing same-wait write and a record without a full list -------------------

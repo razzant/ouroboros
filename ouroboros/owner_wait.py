@@ -833,17 +833,20 @@ def owner_pause_resume_notice(ctx: Any, checkpoint: dict, outcome: str, *, cold:
             "[SYSTEM NOTICE]\nThe application stopped while this Pause was warm. "
             "Detached review operations recorded at the pause: "
             + json.dumps(pause.get("detached_reviews") or [], ensure_ascii=False)
-            + ". Their former process-local state is not current liveness or a verdict. "
-            "Collect the original review records before deciding what remains; "
-            "an unknown paid outcome is not permission to dispatch it again.")}
+            + ". Their former process-local state is not current liveness or a verdict: what came back stands in the "
+            "original review records, and an unknown paid outcome is not permission to dispatch it again.")}
     lines = []
     for item in pause.get("detached_reviews") or []:
         if not isinstance(item, dict):
             continue
         state = review_operation_state(str(item.get("owner_id") or ""))
         lines.append(f"- {item.get('surface') or 'review'} operation {item.get('owner_id')}: {state}")
-    reviews = ("\n".join(lines) if lines else "- none")
+    reviews = ("Reviewers launched before it kept running:\n" + "\n".join(lines) + "\nYour review tool returned a pending "
+               "result for them. Calling the same review again with an unchanged subject rejoins or replays that attempt in "
+               "this process without a new dispatch; a changed subject is a new review. Nothing was committed, applied or "
+               "published after the Pause, and a reviewer whose state is unknown was not resent. " if lines else "")
     from ouroboros.external_runs import paused_runs_notice
+    from ouroboros.pause_notices import COUNTERS_STAND, EFFECTS_STAND, FILES_MAY_DIFFER
 
     runs = paused_runs_notice(ctx, _parked_owner_pause(ctx, checkpoint, pause))
     abandoned = list(getattr(ctx, "_abandoned_model_attempts", None) or [])
@@ -852,15 +855,9 @@ def owner_pause_resume_notice(ctx: Any, checkpoint: dict, outcome: str, *, cold:
             "the provider may still have finished and charged them; any late answer was recorded but NOT used "
             "and its tools were not run. " if abandoned else "")
     return {"role": "user", "content": (
-        "[SYSTEM NOTICE]\nThis task was paused and has now been resumed. Reviewers you had already "
-        f"launched kept running while you were paused:\n{reviews}\nWhat became of the delegated runs this Pause "
-        f"stopped or observed (current custody; engine facts are evidence, never a grant):\n{runs}\n"
-        "Your review tool returned a pending "
-        "result for them; nothing was committed, applied or published after the Pause. Calling the same "
-        "review again with an unchanged subject rejoins or replays that attempt in this process without a "
-        "new dispatch; a changed subject is a new review. A reviewer whose state is unknown was not resent. "
-        f"{late}Nothing you asked for after the Pause ran. Cumulative spend, rounds and elapsed time were "
-        "not reset; prior tool results remain recorded; do not repeat completed effects.")}
+        f"[SYSTEM NOTICE]\nThis task was paused and has now been resumed. {reviews}What became of the delegated runs "
+        f"this Pause stopped or observed (current custody; engine facts are evidence, never a grant):\n{runs}\n"
+        f"{late}Nothing you asked for after the Pause ran. {COUNTERS_STAND} {EFFECTS_STAND} {FILES_MAY_DIFFER}")}
 
 
 def _parked_owner_pause(ctx: Any, checkpoint: dict, pause: dict) -> dict:
@@ -1536,11 +1533,11 @@ def resume_native_loop(tools: Any, state: dict, messages: list, trace: dict,
     model_sleep.announce_resumed(ctx, outcome)
     ctx.owner_wait_resume = None
     plan, mode = rebind_restored_route(tools, state, messages)
+    from ouroboros.pause_notices import EFFECTS_STAND, FILES_MAY_DIFFER, TOOLS_ENDED
+
     messages.append({"role": "user", "content": (
         "[SYSTEM NOTICE]\nThis task continued from its saved owner wait in a new process. "
-        "Prior tool results remain recorded; do not repeat completed effects. "
-        "The previous browser process and task-local services ended or are out of reach; "
-        "their recorded results remain evidence, not proof they are still running.")})
+        f"{EFFECTS_STAND} {TOOLS_ENDED} {FILES_MAY_DIFFER}")})
     left = getattr(ctx, "_left_review_wait", None)
     if isinstance(left, dict) and left.get("done") and not left.get("noticed") and left.get("notice"):
         messages.append({"role": "user", "content": str(left["notice"])})
