@@ -1217,7 +1217,8 @@ async def lifespan(app):
             settings, local_model=has_local, boot_managed_update=lambda: _boot_managed_update_tasks(body_stop), warm_daemon=live,
             body_stop=body_stop,
             update_check=(body_stop, _restart_requested, _owner_restart_requested, _exit_signalled) if live else None)),  # the 6 h check
-        ("host_service", lambda: server_boot.on_loop(_event_loop, server_boot.serve_host_service(lifespan_drive_root, boot))),
+        ("host_service", lambda: server_boot.on_loop(_event_loop, server_boot.serve_host_service(
+            lifespan_drive_root, boot, startup_owner_command=_startup_owner_command))),
         ("peer_door", lambda: live and server_boot.on_loop(_event_loop, server_boot.serve_peer_door(lifespan_drive_root, boot, supervisor_ready_event=_supervisor_ready, repo_dir=REPO_DIR))),
         ("review_jobs", lambda: live and server_boot.reconcile_review_jobs(lifespan_drive_root)),
         ("extensions", _extensions),

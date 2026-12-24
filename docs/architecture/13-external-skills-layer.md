@@ -22,7 +22,7 @@ For [local review](../CREATING_SKILLS.md#review-a-local-replacement-before-switc
 
 ### Telegram built-in
 
-The native Consciousness panel (`telegram_mind.py`) reads a fresh localized switch preview and points slow reads to Dashboard. A fresh, authenticated owner Panic in the received batch supersedes the old switch offer; unprocessed presses for it in that batch settle by callback identity without advancing the poll offset. Transport ACKs do not queue behind panel edits. Ordinary `/bg` retains owner ingress (§5, DESIGN “Dashboard › Consciousness”).
+The native Consciousness panel (`telegram_mind.py`) reads a fresh localized switch preview and points slow reads to Dashboard. The owner's Panic drops the old switch offer, and a press made before it starts nothing later. Transport ACKs do not queue behind panel edits. Ordinary `/bg` retains owner ingress (§5, DESIGN “Dashboard › Consciousness”).
 
 The notifier reads bounded `state/dialog.sqlite` windows (seen IDs kept on read errors; untyped child finals unsent), titled per Project/Main work (direct replies, unknown: none) by `supervisor/message_origin.py`, rendered literally per part by `telegram_origin.py`.
 
