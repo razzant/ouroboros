@@ -26,7 +26,7 @@ supervisor/ — background thread inside server.py (§5)
   queue_snapshot.py, queue_timeouts.py — re-exported by `supervisor.queue`: snapshot/restore; activity timeouts (§5)
   queue_transitions.py, task_ownership.py — root seal (`acceptance_fences`), Resume, evolution stop, fenced Project delete; ownership reads precede queue lock (§6)
   queue_schedules.py, schedule_lifecycle.py, followup_policy.py — `queue` exports: schedules, edits, `followup_relation` (§5)
-  schedule_time.py, schedule_occurrence.py — cron/tz; at most one root per occurrence
+  schedule_time.py, schedule_occurrence.py — cron/tz, a series' end; at most one root per occurrence
   schedule_notes.py — due `notify` → signed `reminder` System row (no model/retry)
   schedule_watch.py, schedule_view.py — watch reads and triggers; pure facts and digest (§5)
   work_stop_migration.py — one-time boot conversion of legacy stops by `work_stop_format` (no execution authority) (§5)

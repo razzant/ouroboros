@@ -247,3 +247,30 @@ def test_withdrawal_restore_labels_do_not_promise_to_rearm_consumed_history(cons
         view = projection({"tasks": [raw]})["tasks"][0]
         assert view["restorable"] is not consumed and view["withdrawal"]["restorable"] is not consumed
         assert view["status"] == "delete_pending" and view["retained"]
+
+
+def test_public_views_never_carry_the_private_cleanup_addresses(tmp_path):
+    """The table's discarded preparations are the host's rollback debt: no view shows them or changes shape for them."""
+    from types import SimpleNamespace
+
+    from ouroboros.gateway.schedules import _schedules_list
+    from supervisor.queue_schedules import _write_scheduled_tasks, load_schedule_store
+
+    tid, token = "a1" * 8, "b2" * 8
+    plain = {"schema_version": 1, "tasks": [row(enabled=False)]}
+    owed = {**copy.deepcopy(plain), "discarded_preparations": {tid: token}}
+
+    def listed(store):
+        _write_scheduled_tasks(copy.deepcopy(store), tmp_path)
+        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(drive_root=tmp_path)))
+        response = _schedules_list(request)
+        assert response.status_code == 200
+        return json.loads(response.body)
+
+    for view in (schedule_activity_projection, schedule_tool_projection, listed):
+        shown = view(owed)
+        assert shown.keys() == view(plain).keys() and {"schema_version", "tasks"} <= shown.keys()
+        assert shown["tasks"] == view(plain)["tasks"] and len(shown["tasks"]) == 1
+        assert not any(private in json.dumps(shown) for private in ("discarded_preparations", tid, token))
+    listed(owed)
+    assert load_schedule_store(tmp_path)["discarded_preparations"] == {tid: token}, "the table keeps its debt"

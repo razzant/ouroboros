@@ -1661,6 +1661,8 @@ def test_off_names_the_roots_it_leaves_running_on_my_humans_cited_words(clock, m
         "owner_corpus": [span], "objective_author": {"kind": "schedule_api"}}}})
     schedules[0]["task"]["text"] = "Prepare the requested report."
     keep_corpus_text(schedules[0])
+    schedules.append({**schedules[0], "id": "finished-before-the-sweep",
+                      "trigger": {"type": "cron", "expr": "*/5 * * * *"}, "until": "2000-01-01T13:00:00Z"})
     monkeypatch.setattr(q, "list_scheduled_tasks", lambda _root=None: {"tasks": schedules})
     assert carriers.cited_owner_schedules(None) == [("sched-1", "Проверь экономику")]
     stopped = []

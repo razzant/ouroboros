@@ -702,13 +702,12 @@ def _schedule_command(args: argparse.Namespace) -> int:
         return 0
     if args.schedule_command == "add":
         prompt = " ".join(args.prompt).strip() or args.name
-        body = {
-            "name": args.name,
-            "description": prompt,
-            "timezone": args.timezone or "",
-            "trigger": {"type": "cron", "expr": args.cron},
-            "task": {"type": "task", "text": prompt, "description": prompt, **effort},
-        }
+        body = {"name": args.name, "description": prompt, "timezone": args.timezone or "", "until": args.until,
+                "trigger": {"type": "cron", "expr": args.cron},
+                "task": {"type": "task", "text": prompt, "description": prompt, **effort}}
+        from ouroboros.schedule_contract import until_refusal  # an older core drops an end it does not know
+        if args.until and (refusal := until_refusal(client.request)):
+            raise CLIError(refusal)
         _print_json(client.request("POST", "/api/schedules", body))
         return 0
     if args.schedule_command == "remove":
@@ -986,6 +985,7 @@ def build_parser() -> argparse.ArgumentParser:
     schedule_add.add_argument("--name", required=True)
     schedule_add.add_argument("--cron", required=True, help="5-field cron expression")
     schedule_add.add_argument("--timezone", default="", help="Optional IANA timezone")
+    schedule_add.add_argument("--until", default="", help="When the series ends: ISO 8601 with a UTC offset (blank = no end)")
     schedule_add.add_argument("--reasoning-effort", default=None,
                               help="explicit starting effort of each fired task; omitted = the Task default")
     schedule_add.add_argument("prompt", nargs="*", help="Task prompt to enqueue")

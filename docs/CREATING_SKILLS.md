@@ -674,7 +674,7 @@ run judges whether the skill is still there). The syntax is standard 5-field
 cron (`minute hour day month weekday`), with host-local timezone by default and
 an optional IANA timezone override. If Ouroboros was offline when an adopted
 cron became due, the scheduler performs one catch-up run rather than replaying
-every missed occurrence.
+every missed occurrence, and none once the schedule's own end (`until`) has come.
 
 Schedules that earlier versions mirrored from a manifest automatically were
 adopted once as ordinary rows: they keep their ids, history and owed work, and
