@@ -83,6 +83,17 @@ def test_only_the_sealed_author_stop_changes_acceptance_restore(
     assert "root had entered acceptance review" in child["result"]
 
 
+@pytest.mark.parametrize("ending,said", [("cancelled", "Task cancelled. Half of the page is written."), ("completed", "Done.")])
+def test_a_stale_row_of_an_ended_child_leaves_its_ending_alone(qenv, monkeypatch, ending, said):
+    """The queue file still holds a child that was stopped or had finished: the refusal to restore it is written over
+    neither its reason, its draft nor its files."""
+    _root_id, child_id = _stopped_parent_snapshot(qenv, monkeypatch, status="active", outcome="terminal")
+    write_task_result(qenv.drive, child_id, ending, result=said)
+    before = result_signature(qenv.drive, child_id)
+    assert qenv.q.restore_pending_from_snapshot() == 0 and qenv.q.PENDING == []
+    assert result_signature(qenv.drive, child_id) == before
+
+
 def test_stop_seal_before_terminal_save_preserves_shutdown_custody(qenv, monkeypatch):
     root_id, child_id = _stopped_parent_snapshot(qenv, monkeypatch, saved=False)
 

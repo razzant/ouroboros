@@ -203,7 +203,7 @@ def _cancel_result_fields(
 
     Workspace artifact truth on a cancel comes from the REAL tree: every writer
     looks at the folder of a task that may have run before it calls here
-    (``ended_work_helpers.capture_before_stop``) and says what the look came to in
+    (``ended_work_helpers.save_before_stop``) and says what the look came to in
     ``artifact_capture``, which has no default: a silent writer once lost the edits.
     Any terminal artifact status the look recorded is PRESERVED here. Without one,
     a task that never started honestly has ``missing`` artifacts, while an attempted
@@ -1373,9 +1373,9 @@ def _finalize_cancel_intent_on_miss(
             _settle_or_reopen_intent(q, task_id, owed_ok=owed_ok, intent=intent,
                                      outcome=SETTLED_ALREADY, detail=settled)
             return CANCEL_ALREADY_SETTLED
-        from supervisor.ended_work_helpers import capture_before_stop
+        from supervisor.ended_work_helpers import save_before_stop
 
-        captured = capture_before_stop(q, existing, task_id)
+        note, text, path, captured = save_before_stop(q, existing, task_id)
         if captured != "never_started":  # that look wrote what it found on the row the cancelled write keeps it from
             existing = load_task_result(q.DRIVE_ROOT, task_id, strict=True) or existing
         cost_fields = _reconstructed_cost_fields(q, task_id, existing)
@@ -1389,9 +1389,7 @@ def _finalize_cancel_intent_on_miss(
         adopt = (isinstance(owner, dict) and owner.get("kind") == "direct"
                  and bool(shutdown_cancel_text(active))
                  and registered_answer(registry_root, task_id).get("basis") in {"owed", "exhausted", "delivered"})
-        # This attempt's text, before its row settles: a helper's parent reads it only there.
-        note, text, path = ("", "", "") if adopt else _salvage_cancelled_output(q, existing, task_id)
-        if not deliver and text and not path:  # the cascade owes the message
+        if not deliver and not adopt and text and not path:  # the cascade owes the message
             _release_intent_claim(q, task_id, error="cascade salvage not preserved", intent=intent)
             return CANCEL_FAILED
         adopted: Optional[Dict[str, Any]] = None

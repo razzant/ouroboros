@@ -23,8 +23,8 @@ under the queue lock. A live worker a Resume dispatched first withdraws it and k
 the ordinary miss lane, so nothing is stranded. Every withdrawal reads the CURRENT intent under its lock: a Stop or
 cascade that joined it made it an ordinary cancel, owed to a dispatched row as well. A restart is no custody either:
 restore revives the parked row and fences a dispatched one like any other (``restore_custody_owns``).
-``prepare_closure`` readies the settlement of the captured queue row for ``_finish_captured_pending``, the one writer of
-a queued cancel. The row never saw a kill, so the saved output and workspace patch are taken here, before the cancelled
+``prepare_closure`` readies the settlement of the captured queue row for ``_finish_captured_pending``, which writes it.
+The row never saw a kill, so the saved output and workspace patch are taken here, before the cancelled
 write; a failure gives the row and the intent back to the watchdog. An ordinary Stop of a row that may have run owes the
 same (``prepare_stop``) and lands even when the look at its folder failed. The pause a closure ended stays on the result
 (``pause_at_close``). Discovery's verdict is rechecked after that work, and the records it rests on inside the cancelled
@@ -426,7 +426,8 @@ def _still_abandoned(q: Any, root: pathlib.Path, task: Dict[str, Any]) -> bool:
 def _may_have_run(task: Dict[str, Any]) -> bool:
     """Whether this row owes a look at what its task left. A queue row proves the opposite (``never_started``); a stored
     result found without one (``cancel_publication._finalize_cancel_intent_on_miss``) only by carrying no trace of a
-    start or a launch. Anything unproven owes the look, which itself says ``ready_no_changes`` of an untouched folder."""
+    start or a launch. Anything unproven owes the look, which itself says ``ready_no_changes`` of an untouched folder. A
+    body that called no model (``restart_returns.returned_uncalled``) is no such proof: a session it sent left files."""
     from supervisor.restart_retention import never_started
 
     if "id" in task:
@@ -453,28 +454,33 @@ def _capture_workspace(q: Any, task: Dict[str, Any], task_id: str) -> str:
     return "attempted"
 
 
-def capture_before_stop(q: Any, task: Dict[str, Any], task_id: str) -> str:
-    """``_capture_workspace`` for a Stop, which lands whatever the look came to: a failed one leaves the capture's own
-    recorded error, or ``attempted`` (files ``failed``, never ``missing``) without one."""
+def save_before_stop(q: Any, task: Dict[str, Any], task_id: str, *, running: bool = False) -> tuple[str, str, str, str]:
+    """What a stopped task left, saved before its cancelled write wherever the Stop finds it: ``(note, text, path,
+    captured)``. Its last text (a helper's parent reads it only on that row), then its folder's changes
+    (``_capture_workspace``). The Stop lands whatever the look came to: a failed one leaves the capture's own recorded
+    error, or ``attempted`` (files ``failed``, never ``missing``) without one. A row whose capture is ready ran nothing
+    since (``headless.reopen_capture_at_entry``) and owes no second look; a body stopped at work always does (``running``)."""
+    from ouroboros.task_results import load_task_result
+    from supervisor.cancel_publication import _salvage_cancelled_output
+
+    saved = _salvage_cancelled_output(q, task, task_id)
     try:
-        return _capture_workspace(q, task, task_id)
+        stored = {} if running else load_task_result(q.DRIVE_ROOT, task_id, strict=True) or {}
+        ready = str(stored.get("artifact_status") or "").startswith("ready")
+        return (*saved, "attempted" if ready else _capture_workspace(q, task, task_id))
     except Exception:
         log.warning("The folder of stopped task %s was not saved", task_id, exc_info=True)
-        return "attempted"
+        return (*saved, "attempted")
 
 
 def cancelled_after_look(q: Any, task: Dict[str, Any], task_id: str, *, result: str) -> Dict[str, Any]:
-    """The cancelled write's fields for a queued row its restore refuses: its saved text and its folder first, as a Stop
-    keeps them, then the row they were kept on. A result that had ended keeps its files and refuses that write."""
-    from ouroboros.task_results import load_task_result, task_result_ended
-    from supervisor.cancel_publication import _cancel_result_fields, _salvage_cancelled_output
+    """The cancelled write's fields for a queued row its restore refuses."""
+    from ouroboros.task_results import load_task_result
+    from supervisor.cancel_publication import _cancel_result_fields
 
-    note, captured, existing = "", "never_started", load_task_result(q.DRIVE_ROOT, task_id) or {}
-    if not task_result_ended(existing):
-        note, _text, _path = _salvage_cancelled_output(q, task, task_id)
-        captured = capture_before_stop(q, task, task_id)
-        existing = load_task_result(q.DRIVE_ROOT, task_id) or {}
-    return _cancel_result_fields(task, existing=existing, result=result + note, artifact_capture=captured)
+    note, _text, _path, captured = save_before_stop(q, task, task_id)
+    return _cancel_result_fields(task, existing=load_task_result(q.DRIVE_ROOT, task_id) or {}, result=result + note,
+                                 artifact_capture=captured)
 
 
 def _ended_by_itself(q: Any, root: pathlib.Path, task: Dict[str, Any], task_id: str, cost_fields: Dict[str, Any],
@@ -517,7 +523,7 @@ def prepare_stop(q: Any, task_id: str, task: Dict[str, Any], intent: Optional[Di
     ending stands (the verdict), else its saved text and its folder's changes are kept (``note``, ``captured``). A row
     that never ran (``ran``) owes nothing. ``settles`` False: a covering cascade settles its own claim."""
     from ouroboros.cancel_intents import claim_still_owned
-    from supervisor.cancel_publication import CANCEL_FAILED, _salvage_cancelled_output
+    from supervisor.cancel_publication import CANCEL_FAILED
     from supervisor.task_lifecycle import SETTLED_ALREADY, _release_intent_claim, _restore_custody, _settle_intent
 
     if not _may_have_run(task):
@@ -532,8 +538,7 @@ def prepare_stop(q: Any, task_id: str, task: Dict[str, Any], intent: Optional[Di
     try:
         if verdict := _ended_by_itself(q, pathlib.Path(q.DRIVE_ROOT), task, task_id, cost_fields, settle):
             return verdict
-        note, _text, _path = _salvage_cancelled_output(q, task, task_id)
-        captured = capture_before_stop(q, task, task_id)
+        note, _text, _path, captured = save_before_stop(q, task, task_id)
         error = "claim lost before terminal write"  # that look takes time
         if not (intent or {}).get("request_id") or claim_still_owned(pathlib.Path(q.DRIVE_ROOT), task_id, intent):
             return {"note": note, "captured": captured, "ran": True}

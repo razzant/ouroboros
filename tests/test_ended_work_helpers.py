@@ -1807,14 +1807,6 @@ def _closures_capture_stands(row, first):
     _kept(first)
 
 
-def _stops_own_look(row, first):
-    """A Stop looks at the folder itself, whoever looked before: its capture is the row's own, and the withdrawn
-    closure's bytes stay at their addresses."""
-    assert row["status"] == "cancelled" and row["artifact_status"] == "ready_with_changes", row
-    assert "first edit" in _current(row, "workspace_patch")
-    _kept(first)
-
-
 def _entered(env, task):
     """The resumed worker's entry. Its start first records itself on its own drive, naming its attempt (the ``agent``
     start write): for a split helper that is the child drive its end then extends, as the dispatch mirror named the
@@ -1889,18 +1881,20 @@ def test_a_resumed_helper_hands_in_its_new_work_not_the_withdrawn_closures_captu
 
 
 def test_a_withdrawn_closure_alone_keeps_the_ready_snapshot_for_a_later_stop(env, monkeypatch, tmp_path_factory):
-    """No new execution, no reopen: a queued Stop after the withdrawal takes its own look beside the closure's."""
+    """No new execution, no reopen: a queued Stop after the withdrawal settles with the closure's capture."""
     _helper_workspace(env, tmp_path_factory)
     first = _withdrawn_after_capture(env, monkeypatch)
     _resumed(env)
-    _stops_own_look(_stop_queued(env), first)
+    row = _stop_queued(env)
+    assert row["status"] == "cancelled"
+    _closures_capture_stands(row, first)
 
 
 @pytest.mark.parametrize("before", ["no_put", "worker_lost_before_consumption"])
 def test_a_resume_that_never_entered_leaves_the_closures_capture_to_its_stop(env, monkeypatch, tmp_path_factory, before):
     """A dispatch that put nothing, or a put whose worker died before it consumed the Resume (the real dead-worker
-    recovery parks the same task on its exact pause), ran nothing: the row keeps the closure's capture, its bytes at
-    their addresses, until a queued Stop takes its own (the r3 launch reopen left ``missing`` here)."""
+    recovery parks the same task on its exact pause), ran nothing: the row keeps the closure's capture, and a queued
+    Stop settles with it, its bytes at their addresses (the r3 launch reopen left ``missing`` here)."""
     import supervisor.worker_assignment as assignment
     from supervisor import worker_health
 
@@ -1925,7 +1919,9 @@ def test_a_resume_that_never_entered_leaves_the_closures_capture_to_its_stop(env
         assert CHILD not in env.workers.RUNNING and _pending(env) is not None
         assert budget_pause_row(env.root, CHILD)["grant"]["revoke_reason"] == "worker_death_before_consumption"
     _closures_capture_stands(load_task_result(env.root, CHILD), first)
-    _stops_own_look(_stop_queued(env), first)
+    row = _stop_queued(env)
+    assert row["status"] == "cancelled"
+    _closures_capture_stands(row, first)
 
 
 def test_a_second_closure_versions_its_capture_and_keeps_the_first_ones_bytes(env, monkeypatch, tmp_path_factory):

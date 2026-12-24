@@ -1263,13 +1263,12 @@ def _finish_captured_running(
     # only copy of the work the cancelled task had already done (BIBLE P1). An
     # owner who cancels a task should not lose strictly more than a supervisor
     # timeout would.
-    salvage_note, salvage_text, salvage_path = _salvage_cancelled_output(q, task, task_id)
-    # A4: the REAL workspace tree is captured BEFORE the settled write, never a blanket "missing" stamp (owner
-    # batch-1 9=A). A task killed before its durable row existed has nothing to capture onto and says so: a capture
-    # there once wrote a fabricated ``completed``, which was then delivered (F5).
-    from supervisor.ended_work_helpers import capture_before_stop
+    # A4: so is the REAL workspace tree, never a blanket "missing" stamp (owner batch-1 9=A). A task killed before its
+    # durable row existed has nothing to capture onto and says so: a capture there once wrote a fabricated ``completed``,
+    # which was then delivered (F5).
+    from supervisor.ended_work_helpers import save_before_stop
 
-    captured = capture_before_stop(q, task, task_id)
+    salvage_note, salvage_text, salvage_path, captured = save_before_stop(q, task, task_id, running=True)
     # GR3-2 minimal write-fence: the kill/join window above is where a stale
     # takeover could have re-claimed the intent. Re-verify OUR claim (pid +
     # generation) immediately before the durable terminal write; a lost claim
@@ -1474,6 +1473,8 @@ def _cancel_subtree_sweep(
         ]
         if task_id not in already:
             cancel_order.append(task_id)
+        # What runs ends first: a parked task waits unharmed while its folder is saved, a running one works and spends.
+        cancel_order.sort(key=lambda live_id: live_id not in q.RUNNING)
         # Fence EVERY id captured in this snapshot before the lock is released:
         # once custody removes them from PENDING/RUNNING, a
         # still-draining schedule event names a parent that no longer exists in the
@@ -1538,7 +1539,7 @@ def _cancel_subtree_sweep(
     outcomes: Dict[str, str] = {}
     cancelled = False
     for live_id in cancel_order:
-        # Children first (cancel_order is depth-sorted), each with its own typed
+        # Children first among those that run, then among the rest (cancel_order), each with its own typed
         # result — the parent's success can never mask a child's refusal.
         # deliver=False: the cascade delivers ONE root summary, not N messages.
         outcomes[live_id] = q.cancel_task_custody(live_id, deliver=False, cascade_claim=cascade_claim,

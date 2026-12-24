@@ -125,9 +125,8 @@ def test_a_stop_lands_when_the_look_fails_and_says_the_files_failed(env, tmp_pat
     assert "could not be saved when it was stopped" in ended["artifact_error"] and not ci.active_intent(env.root, TASK)
 
 
-def test_a_restore_that_refuses_a_task_that_ran_keeps_its_edits_and_its_last_text(env, tmp_path_factory, monkeypatch):
+def test_a_restore_that_refuses_a_task_that_ran_keeps_its_edits_and_its_last_text(env, tmp_path_factory):
     """The queue's restore ends a child of a root that entered acceptance review by itself, with no Stop."""
-    import ouroboros.headless as headless
     from ouroboros.observability import persist_call
     from supervisor.ended_work_helpers import cancelled_after_look
 
@@ -141,8 +140,18 @@ def test_a_restore_that_refuses_a_task_that_ran_keeps_its_edits_and_its_last_tex
     assert ended["result"].startswith("Not restored.") and "Half of the page is written." in ended["result"]
     assert ended["artifact_status"] == "ready_with_changes"
     assert "saved by the task" in _patch(env)
-    # A stale row of a task that had ended: its result refuses the cancel, and its files are not taken a second time.
-    monkeypatch.setattr(headless, "finalize_task_artifacts", lambda *_a, **_k: pytest.fail("an ended task is not looked at"))
-    write_task_result(env.root, "ended", "completed", root_task_id="ended", chat_id=7, result="Done.", **fields)
-    write_task_result(env.root, "ended", "cancelled", **cancelled_after_look(env.q, {**row, "id": "ended"}, "ended", result="No."))
-    assert load_task_result(env.root, "ended")["result"] == "Done."
+
+
+def test_a_stop_of_the_whole_work_ends_what_runs_before_it_looks_at_what_is_parked(env, monkeypatch):
+    """A folder can take half a minute to save; the running root would go on working and spending meanwhile."""
+    from supervisor import task_lifecycle
+
+    def row(task_id, parent="", depth=0):
+        return {"id": task_id, "type": "task", "chat_id": 7, "root_task_id": "lead", "parent_task_id": parent, "depth": depth}
+
+    env.workers.PENDING[:] = [row("parked", "lead", 1), row("deeper", "parked", 2)]
+    env.workers.RUNNING.update({"lead": {"task": row("lead")}, "helper": {"task": row("helper", "lead", 1)}})
+    order = []
+    monkeypatch.setattr(env.q, "cancel_task_custody", lambda task_id, **_k: order.append(task_id) or env.q.CANCEL_CANCELLED)
+    task_lifecycle._cancel_subtree_sweep(env.q, "lead", already=set())
+    assert order == ["helper", "lead", "deeper", "parked"]

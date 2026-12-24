@@ -868,14 +868,16 @@ def test_cancel_and_timeout_paths_share_one_salvage_helper():
     delivery = (REPO_ROOT / "supervisor" / "terminal_delivery.py").read_text(encoding="utf-8")
     assert "salvaged_output_note" in reaper
     running = lifecycle.split("def _finish_captured_running", 1)[1].split("\ndef ", 1)[0]
-    # Phase A: the running kill path salvages through the shared delivery-seam
-    # helper (terminal_delivery.salvage_cancelled_output), which wraps the SAME
-    # underlying salvaged_output_note the reaper uses.
-    assert "_salvage_cancelled_output(" in running
+    # Phase A: the running kill path salvages through the one owner of what a stopped task left, over the shared
+    # delivery-seam helper (terminal_delivery.salvage_cancelled_output), which wraps the SAME underlying
+    # salvaged_output_note the reaper uses.
+    owner = (REPO_ROOT / "supervisor" / "ended_work_helpers.py").read_text(encoding="utf-8")
+    assert "_salvage_cancelled_output(" in owner.split("def save_before_stop", 1)[1].split("\ndef ", 1)[0]
+    assert "save_before_stop(" in running
     helper = delivery.split("def salvage_cancelled_output", 1)[1].split("\ndef ", 1)[0]
     assert "salvaged_output_note" in helper
     # The rescue must precede the write, which precedes the drive removal.
-    assert running.index("_salvage_cancelled_output(") < running.index("write_task_result(")
+    assert running.index("save_before_stop(") < running.index("write_task_result(")
 
 
 def test_cancelled_result_carries_the_salvaged_output(tmp_path, monkeypatch):
