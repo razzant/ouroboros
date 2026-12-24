@@ -818,8 +818,9 @@ class MaintenanceChild:
                 if lane == drive_pass.LANE:  # this child asks the queue's process while it works
                     from ouroboros.retention import get_gc_retention_days
 
-                    args["stdin"] = subprocess.PIPE
-                    read = functools.partial(drive_pass.serve, root=data_root, closing=self._ending, days=get_gc_retention_days())
+                    days = get_gc_retention_days()  # one reading: what the child is given is what its server watches
+                    args.update(stdin=subprocess.PIPE, extra_env={"OUROBOROS_GC_RETENTION_DAYS": str(days)})
+                    read = functools.partial(drive_pass.serve, root=data_root, closing=self._ending, days=days)
                 process = self._spawn(data_root, repo_dir, **args)
                 fields = finish_maintenance_job(self, process, data_root, started, _report_fields, record, self._ending, read)
                 if self._stopped.is_set():  # nothing more after Stop or Panic

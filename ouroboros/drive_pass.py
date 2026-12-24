@@ -13,7 +13,9 @@ over its own stdin and stdout, one JSON line a question and one an answer:
   until its move or refusal, as this one does (a handle in use there refuses the move: ``store_busy``);
 - ``enter`` and ``leave``: the queue lock, which the lane's thread holds for the child between the two; taking it answers
   what the drive's last checks ask. A child that ends meanwhile, or keeps it past ``HOLD_SEC``, is ended, and the lock is
-  given back only after its exit: a process that is gone moves nothing.
+  given back only after its exit: a process that is gone moves nothing;
+- ``goes_on``: the one question under that lock, right before the drive is renamed: a server that closes, or is gone, moves
+  nothing either.
 
 Each answer also says whether that process is closing (the pass then stops, as it did there) and whether its start's
 import of inherited process records still runs (``drive_use``). The child sends what it logs the same way (``log``,
@@ -65,7 +67,8 @@ def _young_counted(report: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _rests_of(row: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
-    return {key: dict(value) for key, value in (row.get("rest") or {}).items() if isinstance(value, dict)}
+    rest = row.get("rest")
+    return {key: dict(value) for key, value in rest.items() if isinstance(value, dict)} if isinstance(rest, dict) else {}
 
 
 def run_pass(root: Any, *, live: Any = None, guard: Any = None, stop: Callable[[], bool] = lambda: False) -> int:
@@ -156,7 +159,7 @@ class QueueServer:
     _NOTHING: Dict[str, Any] = {"occupants": [], "trees": [], "family": []}
 
     def __init__(self, answers: BinaryIO, questions: BinaryIO) -> None:
-        self._answers, self._questions, self._parent = answers, questions, os.getppid()
+        self._answers, self._questions = answers, questions
         # As the last answer said: its generation is closing, and the start's import of inherited process records still
         # runs. Before the first one, nothing says that import has ended.
         self.closing, self.importing = False, True
@@ -189,11 +192,13 @@ class QueueServer:
         return answer["is"]
 
     def over(self) -> bool:
-        """The pass's ``stop``, asked again right before each move: the server closes, or is gone. A server that dies once it
-        gave its lock says nothing more, but an orphan has another parent at once. (Windows keeps the old number. There, and
-        in the instant after this look, the store's write lock is what a next server waits for: it is held through the
-        move, and every way to put this family to work again writes a row.)"""
-        return self.closing or os.getppid() != self._parent
+        """The pass's ``stop``: the server closes, as its last answer said (it ends a child that asks nothing meanwhile)."""
+        return self.closing
+
+    def goes_on(self) -> bool:
+        """Asked right before a move, with everything proven: no answer, no move. In the instant after it the store's write lock
+        guards the family: it is held through the move, and every way to put these works to work again writes a row."""
+        return self._ask("goes_on")
 
     def __call__(self, task_id: str) -> Optional[bool]:
         if self._held is not None and task_id in self._held["alive"]:
@@ -204,11 +209,13 @@ class QueueServer:
         """``{task: liveness}`` of these works by the rows read here, and the stamps of other rows the probe read."""
         alive: Dict[str, Optional[bool]] = dict.fromkeys(rows, False)
         outside: Dict[str, Any] = {}
-        for start in range(0, len(rows), FAMILY_ROWS):
-            said = self._ask("family", rows=dict(list(rows.items())[start:start + FAMILY_ROWS]))
+        items = list(rows.items())
+        for start in range(0, len(items), FAMILY_ROWS):
+            said = self._ask("family", rows=dict(items[start:start + FAMILY_ROWS]))
             alive.update(said["alive"])
-            outside = {**said["outside"], **outside}  # the first reading of a row stands
-        return alive, {task: tuple(stamp) if stamp is not None else None for task, stamp in outside.items()}
+            for task, stamp in said["outside"].items():
+                outside.setdefault(task, tuple(stamp) if stamp is not None else None)  # the first reading of a row stands
+        return alive, outside
 
     def queued(self, trees: Any, tasks: Any, fresh: bool) -> bool:
         trees, tasks = sorted(trees), sorted(tasks)
@@ -402,6 +409,9 @@ class _Asked:
             self._lock = entering.pop_all()
         return said
 
+    def goes_on(self) -> bool:
+        return not self.closing()
+
     def leave(self) -> None:
         held, self._lock = self._lock, None
         if held is not None:
@@ -427,7 +437,7 @@ def _gone(process: Any) -> int:
             time.sleep(pause)
 
 
-_ASKED = frozenset({"live", "family", "queued", "words", "drain", "undrain", "enter", "leave"})
+_ASKED = frozenset({"live", "family", "queued", "words", "drain", "undrain", "enter", "goes_on", "leave"})
 
 
 def serve(process: Any, signal: Callable[[Any], None], *, root: pathlib.Path, closing: Callable[[], bool],
@@ -444,9 +454,14 @@ def serve(process: Any, signal: Callable[[Any], None], *, root: pathlib.Path, cl
     from ouroboros.startup_historical_audit import read_job_lines
     from ouroboros.store import StoreBusy
 
-    ended, report = _CLOSING, [b""]
-    asked = _Asked(process, signal, root,
-                   lambda: closing() or ended() or days is not None and get_gc_retention_days() != days)
+    ended, report, over = _CLOSING, [b""], threading.Event()
+
+    def ending() -> bool:  # once over, over: a setting that is changed back finds a child already told to end
+        if closing() or ended() or days is not None and get_gc_retention_days() != days:
+            over.set()
+        return over.is_set()
+
+    asked = _Asked(process, signal, root, ending)
 
     def heard(raw: bytes) -> None:
         message = json.loads(raw)

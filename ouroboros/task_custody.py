@@ -1563,7 +1563,8 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
                     if probe is not None:  # last: no writer of the canonical store waits while a large family's files are compared
                         if hold := probe.recheck(proof, stack.enter_context(drive_use.barrier(canonical))):
                             raise _Retained(hold)
-                    if closed() or not stands():  # the drive itself once more, after the rows
+                    goes_on = getattr(live, "goes_on", lambda: not closed())  # asked of the serving process, where the pass runs apart
+                    if not goes_on() or not stands():  # the drive itself once more, after the rows
                         raise _Retained("generation_closed" if closed() else "drive_occupant_changed")
                     with measured("rename"):
                         os.replace(base, trash)
