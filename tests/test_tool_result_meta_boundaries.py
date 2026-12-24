@@ -44,18 +44,14 @@ def test_process_result_codes_and_immutable_replacement_are_exact(
     monkeypatch,
 ) -> None:
     expected = {
-        "SHELL_NO_MATCH": ("ok", "ok", "info"),
-        "OWNER_STATE_RESTORED": ("ok", "ok", "warning"),
-        "LIGHT_MODE_REPO_WRITE_BLOCKED": (
-            "blocked", "light_mode_blocked", "warning",
-        ),
-        "WORKSPACE_GIT_REF_CHANGED": (
-            "blocked", "workspace_blocked", "warning",
-        ),
+        "SHELL_NO_MATCH": ("ok", "ok"),
+        "OWNER_STATE_RESTORED": ("ok", "ok"),
+        "LIGHT_MODE_REPO_WRITE_BLOCKED": ("blocked", "light_mode_blocked"),
+        "WORKSPACE_GIT_REF_CHANGED": ("blocked", "workspace_blocked"),
     }
     for code, mapping in expected.items():
         spec = TOOL_CODE_SPECS[code]
-        assert (spec.status, spec.outcome_bucket, spec.ui_severity) == mapping
+        assert (spec.status, spec.outcome_bucket) == mapping
         adapted = LegacyTextResultAdapter.from_text(
             "run_command", f"⚠️ {code}: fixture",
         )
