@@ -260,10 +260,11 @@ def test_the_paid_engine_lane_obeys_the_tick_of_a_manual_run_and_the_ref_of_a_pu
     ("push", "refs/heads/ouroboros", "refs/heads/ouroboros", False),
     ("pull_request", "refs/pull/42/merge", "refs/pull/42/merge", True),
 ])
-def test_a_started_engine_check_is_cut_only_by_a_newer_head_of_its_pull_request(event, ref, group, replaced):
-    """A manual run has a group of its own, so no push and no other manual run meets it."""
+def test_a_started_engine_check_is_cut_only_by_a_newer_run_of_its_pull_request(event, ref, group, replaced):
+    """A manual run has a group of its own, so no push and no other manual run meets it. Older copies of the workflow
+    cancel in the group they knew, so the name differs from theirs."""
     prefix, own = ENGINE_GATE["concurrency"]["group"].split("$", 1)
-    assert prefix == "claudexor-gate-" and str(_value("$" + own, event=event, ref=ref)) == group
+    assert prefix not in ("", "claudexor-gate-") and str(_value("$" + own, event=event, ref=ref)) == group
     assert _value(ENGINE_GATE["concurrency"]["cancel-in-progress"], event=event, ref=ref) is replaced
 
 

@@ -192,9 +192,10 @@ permissions:
 
 # A dispatched run is its own request: it neither waits for an automatic run of its ref nor cuts one, and
 # nothing cuts it. Pushes to one ref keep one run going and the newest waiting, as post-merge.yml does; only
-# a new head of a pull request replaces the run of the old one.
+# in a pull request does a newer run replace the one going. This group's name is new: a run of an older copy
+# of this file (a tag, a re-run) cancels in the group it knew, "claudexor-gate-<ref>".
 concurrency:
-  group: claudexor-gate-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  group: claudexor-platform-gate-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
