@@ -134,9 +134,10 @@ def kept_quotes(store: ChronicleStore, record: Mapping[str, Any]) -> Optional[Li
         return None
     refs = [*told.get("kept", ()), *(quote["kept"] for ref in (record.get("over") or {}).get("tellings", ()) if ref.get("kind") == "account"
                                      for quote in kept_quotes(store, store.get(ref["id"]) or {}) or ())]
-    found = {quote["address"]: {**quote, "kept": [ident, n]} for ident, n in refs  # none on a journal gap
+    spelled = chat_chain.address_text  # a quote's address may be an object: Light's own reply is its record
+    found = {spelled(quote["address"]): {**quote, "kept": [ident, n]} for ident, n in refs  # none on a journal gap
              for quote in ((store.get(ident) or {}).get("quotes") or ())[n:n + 1]}
-    own = {(quote["address"], quote["text"]) for quote in record.get("quotes") or ()}
+    own = {(spelled(quote["address"]), quote["text"]) for quote in record.get("quotes") or ()}
     return [quote for address, quote in found.items() if address not in told.get("named", ()) and (address, quote["text"]) not in own]
 
 

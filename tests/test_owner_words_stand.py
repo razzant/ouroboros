@@ -536,6 +536,22 @@ def test_a_partial_quote_is_named_as_a_loss_only_where_its_message_stands_nowher
     assert fact(tmp_path, tell(ctx, text="A wait.", over=[page])) == ({} if stands else {"partial": [_addr(his)]})
 
 
+def test_a_quote_whose_address_is_an_object_takes_nothing_from_the_view(tmp_path):
+    """Light's reply may carry the address as an object; the store verifies and keeps it as it came."""
+    from ouroboros.chat_chain import row_address
+    from ouroboros.tools.chronicle import publish_covered_page
+
+    _install(tmp_path)
+    ctx, his, mine = ctx_for(tmp_path, "close001"), say(tmp_path, 30, "is the hull dry?"), say(tmp_path, 31, "It is dry.", direction="out")
+    quotes = [{"address": row_address(row), "text": row["text"], "speaker": speaker} for row, speaker in ((his, "human"), (mine, "ouroboros"))]
+    page = publish_covered_page(tmp_path, ChronicleStore(tmp_path), shared.MIND, "1", "The hull.", span(his, mine), quotes=quotes)[0].record["id"]
+    assert his["text"] in block(story_of(tmp_path)[1], page) and his["text"] in read(ctx, call_id="page", node_id=page)
+    top = tell(ctx, text="The yard.", over=[page])["node_id"]
+    assert his["text"] in block(story_of(tmp_path)[1], top) and mine["text"] not in block(story_of(tmp_path)[1], top)
+    read(ctx, call_id="top", node_id=top)
+    assert fact(tmp_path, tell(ctx, text="It is afloat.", over=[top], told=[_addr(his)]))["named"] == [_addr(his)]
+
+
 def test_the_reason_for_a_name_that_is_told_already_gives_the_record_its_quote_stands_on(tmp_path):
     _install(tmp_path)
     ctx = ctx_for(tmp_path, "close001")

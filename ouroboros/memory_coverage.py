@@ -337,7 +337,7 @@ def judged(root: Any, quote: Any) -> Tuple[str, Any, Optional[str]]:
     try:
         row, found = chat_chain.resolve_row(root, quote["address"])
         if row is None:
-            return str(quote["address"]), None, None
+            return chat_chain.address_text(quote["address"]), None, None
         card, typed = answered_card_source(row, root)[0], str(row.get("text") or "")
         more = (row.get("type") == "quiz_closed" or row.get("kind") == "card_input" or pressed_index(card) is not None
                 or any(row.get(key) for key in ("text_placeholder", "card_press", "card_delivery", "corpus_answer"))
