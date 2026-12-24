@@ -368,7 +368,8 @@ def _run_command(args: argparse.Namespace) -> int:
     except CLIError as exc:
         exc.task_id = task_id  # type: ignore[attr-defined]
         raise
-    result = _await_cost_finality(client, task_id, result)
+    if args.jsonl or result_json_out:  # these two show the cost; an answer does not wait for it
+        result = _await_cost_finality(client, task_id, result)
     exit_code = 0 if _is_terminal_success(result) else 1
     if not args.jsonl:
         from ouroboros.task_finalization import provider_terminal_body, terminal_notice_text
@@ -396,8 +397,8 @@ def _run_command(args: argparse.Namespace) -> int:
     elif not args.patch:
         print(str(result.get("result") or ""))
     elif patch is not None:
-        text = patch.decode("utf-8", errors="replace")
-        print(text, end="" if text.endswith("\n") else "\n")
+        sys.stdout.buffer.write(patch if patch.endswith(b"\n") else patch + b"\n")  # its files may be in any encoding
+        sys.stdout.flush()
     from ouroboros.cli_rooms import safe_text
     from ouroboros.workspace_patch_rules import left_out_line
     if not args.jsonl and (left_out := left_out_line(result)):

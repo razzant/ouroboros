@@ -945,7 +945,7 @@ def use_finished_cli_task(monkeypatch, reader):
     monkeypatch.setattr(cli, "_await_cost_finality", lambda client, tid, result: result)
 
 
-def test_cli_patch_out_preserves_non_utf8_patch_bytes(tmp_path, monkeypatch, capsys):
+def test_cli_gives_a_non_utf8_patch_as_its_own_bytes_on_stdout_and_in_a_file(tmp_path, monkeypatch, capsysbinary):
     from ouroboros import cli
     from tests._task_file_http import task_file_client, use_cli_http
 
@@ -960,7 +960,7 @@ def test_cli_patch_out_preserves_non_utf8_patch_bytes(tmp_path, monkeypatch, cap
         use_finished_cli_task(monkeypatch, reader)
         assert cli.main(["run", "--no-stream", "--patch", "--patch-out", str(output), "fixture"]) == 0
     assert output.read_bytes() == captured
-    assert capsys.readouterr().out == captured.decode("utf-8", errors="replace")
+    assert capsysbinary.readouterr().out == captured  # `run --patch > fix.patch` applies
     assert [path for method, path in requests if "/artifacts/" in path] == [
         "/api/tasks/child/artifacts/workspace_patch.json", "/api/tasks/child/artifacts/workspace.patch"]
 

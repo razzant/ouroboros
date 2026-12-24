@@ -1,5 +1,7 @@
-"""What `ouroboros run` tells a person about the task it sent: its number when the command stops first, and the files that did
-not go with it. The requests, their JSON and the refusals are the real client's."""
+"""What `ouroboros run` tells a person about the task it sent: its number when the command stops first, the files that did
+not go with it, and the answer as soon as there is one. The requests, their JSON and the refusals are the real client's."""
+import json
+
 import pytest
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
@@ -72,3 +74,17 @@ def test_a_file_that_did_not_go_with_the_task_is_named(run, capsys, tmp_path, wo
     assert said.err == "Not attached to the task: tpyo.pdf\n" and "Not attached" not in said.out
     assert run(*words, "--attach", str(good), start=(200, admitted)) == 0
     assert capsys.readouterr().err == ""
+
+
+def test_an_answer_does_not_wait_for_its_cost(run, capsys, monkeypatch, tmp_path):
+    waited = []
+    monkeypatch.setattr(cli, "_await_cost_finality", lambda client, task_id, result: waited.append(task_id) or {**result, "cost_final": True})
+    look = (200, {"status": "completed", "result": "Done.", "cost_final": False})
+    assert run("--no-stream", look=look) == 0
+    assert capsys.readouterr().out == "Done.\n" and not waited
+    # The two outputs that carry the cost still wait for it.
+    assert run("--no-stream", "--jsonl", look=look) == 0
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["result"]["cost_final"] is True and waited == ["t1"]
+    saved = tmp_path / "result.json"
+    assert run("--no-stream", "--result-json-out", str(saved), look=look) == 0
+    assert json.loads(saved.read_text(encoding="utf-8"))["cost_final"] is True and waited == ["t1", "t1"]
