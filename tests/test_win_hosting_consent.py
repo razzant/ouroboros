@@ -275,7 +275,7 @@ def test_the_desktop_dialog_shows_the_servers_words_and_sends_only_on_yes(monkey
         def __exit__(self, *exc):
             return False
 
-    monkeypatch.setattr(win_hosting_consent.urllib.request, "urlopen",
+    monkeypatch.setattr(win_hosting_consent, "open_url",
                         lambda url, timeout: opened.append(url) or _Response(json.dumps(answer).encode()))
     for yes in (False, True):
         result = win_hosting_consent.request_desktop_approval(
