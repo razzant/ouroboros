@@ -195,7 +195,7 @@ The engine, Claudexor, carries delegated runs and owns the accounts they use. A 
 | DELETE | `/api/claudexor/login/{job_id}` | Cancels a sign-in that is under way |
 | POST | `/api/claudexor/login/{job_id}/input` | Passes on what my human typed for it |
 | POST | `/api/claudexor/login/{job_id}/reconcile` | Settles whether a sign-in whose end is unclear has really ended |
-| DELETE | `/api/claudexor/credential-profiles/{harness}/{profile_id}` | Removes one account from the engine |
+| DELETE | `/api/claudexor/credential-profiles/{harness}/{profile_id}` | Removes one account from the engine. The vendor's own sign-in on this computer may remain; the receipt says so. |
 | PATCH | `/api/claudexor/credential-profiles/{harness}/{profile_id}` | Switches one account on or off |
 | GET | `/api/engine-connections` | The saved engines on other computers with the last known state of each, the sessions this installation has there, and the files that still wait there. It contacts none of these computers. |
 | GET | `/api/engine-connections/ssh-hosts` | The host names in the SSH configuration of this computer |
@@ -208,7 +208,7 @@ The engine, Claudexor, carries delegated runs and owns the accounts they use. A 
 | POST | `/api/engine-connections/{name}/silent-period` | Sets how long new sessions there go on after they have lost contact with this computer. It is saved only for an engine that my human trusts, and only for the one that was shown (CLIENT_CONTRACT §13). |
 | POST | `/api/remote-sessions/{invocation}/permission` | Changes how long one running session goes on after it has lost contact with this computer. The change holds there only if `outcome` is `set`; if that computer could not be reached, it is sent again with the next renewal, and until then the old limit holds. After a Stop or Panic it is refused. |
 | POST | `/api/remote-sessions/{invocation}/release-copy` | Gives up the files of one remote session that are still on the other computer, so that the copy there, and those files with it, may be deleted |
-| GET | `/api/update/remote-impact` | What applying an update, restoring an older version or replacing my code would do to the connected computers, for the page that asks my human to confirm it |
+| GET | `/api/update/remote-impact` | What applying an update, restoring an older version or replacing my code would do to the connected computers, for the page that asks my human to confirm it. With `engine=1` it also says what would happen to the engine on this computer. |
 
 ### Routes: places, letters and linked installations
 
@@ -217,7 +217,7 @@ A **place** is an outside conversation, or all conversations of one account, tha
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/places` | The connected places, the circles and the connectors that could add a place |
-| POST | `/api/places` | Connects a place through an installed connector; a place that is already connected is refused by name |
+| POST | `/api/places` | Connects a place through an installed connector. If that place is connected already, nothing changes: the answer shows it, with 409 if the request also brought a note, a description or a circle. |
 | POST | `/api/places/{place_id}` | Changes my human's choices for one place; either all the changes are saved or none |
 | GET | `/api/places/{place_id}/rooms` | The rooms of a place from which something has arrived (§12.1). If `coverage` names an import or gaps, rooms can still be missing. |
 | DELETE | `/api/places/{place_id}` | Disconnects a place. The history of its rooms stays, but my human's choices for it do not: connected again, it starts anew (§12.1). |
@@ -236,7 +236,7 @@ A **place** is an outside conversation, or all conversations of one account, tha
 | GET | `/api/peer-links/door` | The address of the encrypted letters door, if one is running |
 | GET | `/api/peer-links/{link_id}` | The state of one link's pairing |
 | POST | `/api/peer-links/{link_id}/remote-code` | Reads the other side's code, for a link made over SSH |
-| POST | `/api/peer-links/{link_id}/confirm` | My human confirms that both sides show the same code |
+| POST | `/api/peer-links/{link_id}/confirm` | My human confirms on this side that both show the same code; before that no letter passes here. The other side needs its own confirmation, which `confirm_remote: true` gives at once for a link made over SSH. |
 | POST | `/api/peer-links/{link_id}/revoke` | Ends the link on this side. With `revoke_remote: true` it then also tries to end it on the other side, which works only for a link made over SSH from here; `remote_revoked` says whether it did. |
 | POST | `/api/peer-links/{link_id}/reconnect` | Wakes the connection of a link again and waits a few seconds. 200 does not mean that it is connected; `link` in the answer says how it stands. |
 
