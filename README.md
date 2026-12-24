@@ -567,7 +567,7 @@ The full component map, data flow, API surface, storage layout, safety boundary,
 | `/panic` | Stop the runtime and its managed processes immediately. |
 | `/restart` | Restart without automatically resuming the active owner task. |
 | `/status` | Show workers, task queue, and budget state. |
-| `/evolve on\|off` | Start or stop autonomous evolution. |
+| `/evolve on\|off` | Start or stop autonomous evolution (`/evolve pause` stops it too). |
 | `/review` | Queue a deep constitutional and architectural self-review. |
 | `/bg start\|stop\|status` | Control background consciousness. |
 

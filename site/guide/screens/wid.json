@@ -1,0 +1,124 @@
+{
+  "answers": {
+    "/api/ui/preferences": {"widget_order": [], "widget_size": {}, "widget_start_mode": {}},
+    "/api/widgets": {
+      "ui_tabs": [
+        {
+          "key": "_cards:spend",
+          "skill": "_cards",
+          "tab_id": "spend",
+          "title": {"ru": "Расходы за неделю", "en": "Spend this week"},
+          "icon": "",
+          "ws_prefix": "_cards:",
+          "render": {
+            "kind": "declarative",
+            "schema_version": 1,
+            "components": [
+              {
+                "type": "group",
+                "layout": "grid",
+                "columns": 3,
+                "components": [
+                  {"type": "metric", "label": {"ru": "Всего", "en": "Total"}, "value": "$41.80"},
+                  {"type": "metric", "label": {"ru": "Задач", "en": "Tasks"}, "value": 63},
+                  {"type": "metric", "label": {"ru": "Из кэша", "en": "Cache hits"}, "value": "94%"}
+                ]
+              },
+              {
+                "type": "chart",
+                "chart_type": "bar",
+                "label": {"ru": "Расходы по моделям", "en": "Spend by model"},
+                "labels": ["gpt-6.3-astra", "claude-opus-5-6", "gemini-4-neon", "claude-sonnet-5-6"],
+                "datasets": [{"label": "$", "data": [18.4, 12.1, 7.9, 3.4]}],
+                "unit": "$"
+              }
+            ],
+            "data": {
+              "rows": [
+                {"model": "gpt-6.3-astra", "tasks": 26, "spend": "$18.40"},
+                {"model": "claude-opus-5-6", "tasks": 18, "spend": "$12.10"},
+                {"model": "gemini-4-neon", "tasks": 12, "spend": "$7.90"},
+                {"model": "claude-sonnet-5-6", "tasks": 7, "spend": "$3.40"}
+              ]
+            }
+          },
+          "span": 2,
+          "revision": 1,
+          "pinned_card": true
+        },
+        {
+          "key": "weather:main",
+          "skill": "weather",
+          "tab_id": "main",
+          "title": {"ru": "Погода в Лондоне", "en": "Weather in London"},
+          "icon": "",
+          "ws_prefix": "weather:",
+          "render": {
+            "kind": "declarative",
+            "schema_version": 1,
+            "components": [
+              {
+                "type": "markdown",
+                "text": {
+                  "ru": "**+7° сейчас**, дождь 20%\n\n| День | Погода | °C |\n|---|---|---|\n| Чт | Облачно | +8 / +4 |\n| Пт | Небольшой дождь | +7 / +5 |\n| Сб | Ясно | +6 / +1 |",
+                  "en": "**+7° now**, rain 20%\n\n| Day | Weather | °C |\n|---|---|---|\n| Thu | Cloudy | +8 / +4 |\n| Fri | Light rain | +7 / +5 |\n| Sat | Clear | +6 / +1 |"
+                }
+              }
+            ]
+          },
+          "span": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "key": "week:main",
+          "skill": "week",
+          "tab_id": "main",
+          "title": {"ru": "Неделя", "en": "This week"},
+          "icon": "",
+          "ws_prefix": "week:",
+          "render": {
+            "kind": "declarative",
+            "schema_version": 1,
+            "components": [
+              {
+                "type": "calendar",
+                "items": [
+                  {"label": {"ru": "Синхронизация по биллингу", "en": "Billing sync"}, "start": {"ru": "Чт 11:00", "en": "Thu 11:00"}},
+                  {"label": {"ru": "Дайджест недели", "en": "Weekly digest"}, "start": {"ru": "Пт 09:00", "en": "Fri 09:00"}},
+                  {"label": {"ru": "Переключение на новую базу", "en": "Move to the new ledger"}, "start": {"ru": "Пт 09:30", "en": "Fri 09:30"}},
+                  {"label": {"ru": "Созвон с Майей", "en": "Call with Maya"}, "start": {"ru": "Пт 15:00", "en": "Fri 15:00"}}
+                ]
+              }
+            ]
+          },
+          "span": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "key": "todo:main",
+          "skill": "todo",
+          "tab_id": "main",
+          "title": {"ru": "Список дел", "en": "To do"},
+          "icon": "",
+          "ws_prefix": "todo:",
+          "render": {
+            "kind": "declarative",
+            "schema_version": 1,
+            "components": [
+              {
+                "type": "markdown",
+                "text": {
+                  "ru": "- ~~Починить двойные возвраты~~\n- ~~Ответить Майе про дату~~\n- Выложить исправление возвратов\n- Заголовок страницы запуска\n- Забронировать Лиссабон",
+                  "en": "- ~~Fix the double refunds~~\n- ~~Answer Maya about the date~~\n- Deploy the refund fix\n- Headline for the launch page\n- Book Lisbon"
+                }
+              }
+            ]
+          },
+          "span": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ]
+    }
+  },
+  "screens": {"board": {"do": [["nav"], ["tap", "[data-nav-page=\"widgets\"]"]]}}
+}
