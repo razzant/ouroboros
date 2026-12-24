@@ -72,9 +72,8 @@ class ScratchPlaceRefused(ValueError):
 
 
 def _owned_directory(base: Any, parts: Tuple[str, ...], execution: pathlib.Path) -> pathlib.Path:
-    """``base``/``parts`` as real directories, each made empty when missing and never reached through
-    a link, outside every Git working tree and apart from the execution tree, or ``ValueError``. An unfit
-    place is refused before anything is made there, so a repeated call leaves nothing behind."""
+    """``base``/``parts`` as real directories, each made empty when missing and never reached through a link, outside
+    every Git working tree and apart from the execution tree, or ``ValueError`` before anything is made in an unfit place."""
     from ouroboros.test_environment import git_ancestor
 
     if not str(base or "").strip():
@@ -91,10 +90,8 @@ def _owned_directory(base: Any, parts: Tuple[str, ...], execution: pathlib.Path)
     path.mkdir(parents=True, exist_ok=True)
     for part in parts:
         path = path / part
-        try:
+        with contextlib.suppress(FileExistsError):
             os.mkdir(path)
-        except FileExistsError:
-            pass
         if not stat.S_ISDIR(os.lstat(path).st_mode):  # a link, even to a folder, is never granted
             raise ScratchPlaceRefused(f"{path} is not a real directory")
     return path
