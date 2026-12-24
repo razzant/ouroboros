@@ -244,7 +244,8 @@ def search(ctx: Any, route: dict, query: str, execute: Callable[[str, dict], Any
     if (outcome.meta.get("physical_dispatch") is not True or outcome.meta.get("refused_step") is True
             or outcome.code in ("EXTENSION_UNAVAILABLE", "TOOL_ARG_ERROR")):  # its child refused before the adapter
         return None, outcome
-    answer = None if outcome.meta.get("settings_changed") is True else _answer(dispatch._extension_body(outcome), title)
+    answer = None if outcome.meta.get("settings_changed") is True else _answer(
+        dispatch._extension_body(outcome), title, failed=outcome.status != "ok")
     notes = {"host_notes": list(outcome.host_annotations)} if outcome.host_annotations else {}
     return {**(answer or _unknown(title)), **notes}, _run_facts(outcome.meta)
 
@@ -262,14 +263,18 @@ def _unknown(title: str) -> dict:
             "error": f"{title} web search was dispatched but its outcome is unknown; it was not sent again or to another source."}
 
 
-def _answer(body: dict, title: str) -> dict | None:
+def _answer(body: dict, title: str, *, failed: bool) -> dict | None:
     """Project typed search data only. Provider diagnostics and extra fields do not enter the model's result.
 
-    A row without a real web address is counted, never repaired: it makes a complete answer partial, and an
-    answer with nothing else unreadable. An unrecognized envelope names no outcome."""
+    ``failed`` is the runner's own typing of the call (the body said ``ok: false``). It outranks a success word in
+    the body, whose usable links stay as the failure's sources. A row without a real web address is counted, never
+    repaired: it makes a complete answer partial, and an answer with nothing else unreadable. An unrecognized
+    envelope names no outcome."""
     status = body.get("status")
     if status not in ("ok", "empty", "partial", "unparsed", "error"):
         return None
+    if failed and status != "unparsed":  # ahead of the next check: a failure of unknown outcome stays unknown
+        status = "error"
     if status in ("unparsed", "error") and body.get("reason_code") == "provider_outcome_unknown":
         return _unknown(title)
     # `empty` is evidence only when the required list is present and no supplied answer field is malformed.

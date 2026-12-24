@@ -290,6 +290,8 @@ def test_every_attempt_keeps_the_runners_record_and_only_a_readable_answer_is_a_
     stand.confirm()
     unknown = "provider_outcome_unknown"
     plans = [({"reply": {"status": "partial", "results": [ROW]}}, "ok", None),
+             ({"reply": {"ok": False, "status": "partial", "error": PRIVATE, "results": [ROW]}}, "error",
+              "provider_response_failed"),  # the same answer, typed a failure by the runner
              ({"reply": {"status": "unparsed"}}, "error", "provider_response_failed"),
              ({"fail": f"the line dropped: {PRIVATE}"}, "error", unknown),
              ({"reply": {"ok": False, "status": "error", "error": PRIVATE, "reason_code": "auth_rejected", "results": [ROW],
@@ -305,7 +307,7 @@ def test_every_attempt_keeps_the_runners_record_and_only_a_readable_answer_is_a_
         if code:
             assert answer["legs_tried"][0]["outcome"] == code
             assert answer["backend_errors"] == [answer["error"]]
-        if code == "auth_rejected":
+        if code and plan.get("reply", {}).get("results"):  # a failure keeps the links that came with it
             assert answer["sources"] == [ROW]
     assert len(stand.sent) == len(plans)
 
@@ -461,10 +463,14 @@ def test_a_call_that_names_a_model_is_refused_and_a_saved_model_is_kept_unapplie
     ({"status": "error", "reason_code": "Not A Code"}, {"status": "error", "reason_code": "provider_response_failed"}),
     ({"status": "unparsed", "reason_code": {"value": PRIVATE}, "error": PRIVATE, "sources": [ROW]},
      {"status": "unparsed", "reason_code": "provider_response_failed", "sources": [ROW]}),
-    ({"status": "later"}, None), ({}, None),
+    ({"ok": False, "status": "empty", "results": []},  # a failed search is no evidence of no matches
+     {"status": "error", "error": "Finder: The search failed.", "reason_code": "provider_response_failed"}),
+    ({"ok": False, "status": "partial", "results": [ROW], "reason_code": "provider_outcome_unknown"},
+     {"status": "error", "reason_code": "provider_outcome_unknown"}),
+    ({"status": "later"}, None), ({"ok": False, "status": "later"}, None), ({}, None),
 ])
 def test_the_answer_projects_only_typed_search_data(body, expected):
-    answer = search_sources._answer(body, "Finder")
+    answer = search_sources._answer(body, "Finder", failed=body.get("ok") is False)  # as the runner would type it
     assert answer is None if expected is None else {key: answer[key] for key in expected} == expected
     assert expected is None or ("unusable_results" in answer) == ("unusable_results" in expected)
     assert expected is None or ("details" in answer) == ("details" in expected)
