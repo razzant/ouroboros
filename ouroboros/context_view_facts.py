@@ -3,8 +3,9 @@
 A window's source and date, reserve, disagreement and retired history are shared by facts rows, Settings and size
 failures (``window_projection``); a size failure names its round's own refused request (``remember_size_refusal``).
 An integrating start's facts row also names the gate's shortest telling by kind and its heaviest rooms (``start_facts``),
-its draw kept on the captured core. The view's largest parts by producer kind and its largest single part are the facts row's, the size
-terminal's and the native room fact's one set of named sizes (``largest_parts``), said by ``largest_parts_text``."""
+from one draw kept on the captured core (``gate_ledger``), which an inspection's table of rooms reads too. The view's
+largest parts by producer kind and its largest single part are the facts row's, the size terminal's and the native room
+fact's one set of named sizes (``largest_parts``), said by ``largest_parts_text``."""
 from __future__ import annotations
 
 import pathlib

@@ -689,6 +689,21 @@ def test_threads_of_one_place_keep_their_own_rows_and_share_the_lines_that_name_
     assert rooms["2001"]["open_rows"]["arguments"]["room_id"] == "2001"
 
 
+def test_a_works_line_that_names_no_room_belongs_to_its_conversation_only_where_that_has_one():
+    group = syn.conversation(1, words=3, word_chars=900)
+    [item] = group["rooms"]
+    for word in item["words"]:  # my untold replies: the conversation stands as its line, its works by their gists
+        word.update(kind="ouroboros", rank=1)
+    row = "row:2001@2026-10-30T00:09:00+00:00#bbbbbbbbbbbb"
+    item["tasks"] = [{"task": "t1", "line": f"[{row}; host; task t1] completed; rows 3", "pos": 20_100, "last_pos": 20_109, "chars": 900,
+                      "first": row, "last": row, "ts": "2026-10-30T00:09:00+00:00",
+                      "gist": {"summary": "The list is ready. More follows.", "address": row, "room_id": "2001", "ts": ""}}]
+    alone = _rooms(syn.snapshot(room_facts=syn.room("1"), conversations=[group]))
+    assert alone["2001"]["kinds"]["far works' gists"] > 0 and "far works' gists" not in alone[None]["kinds"]
+    shared = _rooms(syn.snapshot(room_facts=syn.room("1"), conversations=[_shared_place(group, syn.conversation(2))]))
+    assert shared[None]["kinds"]["far works' gists"] > 0 and "far works' gists" not in shared["2001"]["kinds"]
+
+
 def test_a_gap_and_a_visitors_quotation_are_neither_a_record_to_open_first_nor_my_humans_words():
     gap = {**syn.pointers(1, 1)[0], "gap": "the old writer kept no rows of this period"}
     page = {**syn.placed_pages(1, 900, "3001")[0], "label": "Visitor [chat_id=3001]", "quotes": [
@@ -728,15 +743,22 @@ def test_a_start_never_asks_for_the_rooms_so_only_its_facts_row_carries_them(mon
     """The system text, the mode, the tools and every form of a start are byte for byte the same with the ledger as where
     asking for it fails the build: only the facts row, after the fit, tells the rooms."""
     import ouroboros.context_view_facts as facts
+    from tests import _memory_scale_fixture as scale
 
     window = _crowded_window(_fact(_start(_core(), 2_000_000, monkeypatch)))
-    told = _start(_core(), window, monkeypatch)
+
+    def started():
+        return cf.build_context_fit_plan(None, _core(), {"id": "room01", "usage_category": "consciousness"}, preferred_mode="max",
+            tool_schemas=scale.tools(), route_resolver=lambda *_a, **_kw: ({"provider": "test", "model": "test"},
+                                                                         ce.CapabilityEvidence(window, "confirmed", "metadata", "room-route")))
+    told = started()
     line = memory_facts(told, told.initial_mode)
     with monkeypatch.context() as patch:
         patch.setattr(facts, "kind_chars", lambda *_a, **_k: pytest.fail("a start asked for the ledger"))
-        silent = _start(_core(), window, monkeypatch)
+        silent = started()
     assert (told.start, told.initial_mode) == (silent.start, silent.initial_mode)
     for mode in mf.MODES:
+        assert told.start_schema_names(mode) == silent.start_schema_names(mode) and told.start_schema_names(told.initial_mode)
         assert json.dumps(told.messages_for(mode)) == json.dumps(silent.messages_for(mode))
         assert told.projection(mode).memory_facts == silent.projection(mode).memory_facts
         assert told.projection(mode).estimated_tokens == silent.projection(mode).estimated_tokens
