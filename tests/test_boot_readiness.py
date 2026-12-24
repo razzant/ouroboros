@@ -1160,10 +1160,10 @@ def test_a_head_start_that_cannot_start_leaves_creation_to_the_supervisor(tmp_pa
 
 
 @pytest.mark.parametrize("left", ["damaged", "emptied", "a folder in its place"])
-def test_a_start_over_settings_that_cannot_be_read_is_held_and_says_why(boot_app, monkeypatch, tmp_path, left):
+def test_a_start_over_settings_that_cannot_be_read_is_held_and_says_why(boot_app, monkeypatch, tmp_path, caplog, left):
     """The key comes from the environment, so a provider is ready. What the person chose is unknown, and the defaults
     (access Advanced, 200 $) are nobody's choice: no store, extension or work begins. The pages stay and say why, and
-    no setup is offered over the file."""
+    no setup is offered over the file. The chat, a command and the log say the same, for whoever has no screen."""
     from starlette.testclient import TestClient
 
     from ouroboros import config, server_liveness
@@ -1195,6 +1195,11 @@ def test_a_start_over_settings_that_cannot_be_read_is_held_and_says_why(boot_app
         assert client.get("/onboarding", follow_redirects=False).headers["location"] == "/"
         refused = client.get("/api/onboarding/bootstrap")
         assert (refused.status_code, refused.json()["reason_code"]) == (409, "settings_unreadable")
+        assert server_liveness.boot_notice(srv.app.app.state)[0] == f"⚠️ {boot['error']} This message was not saved."
+        command = client.post("/api/command", json={"cmd": "hello"})
+        assert (command.status_code, command.json()["error"]) == (409, boot["error"]), "it named a setup nobody has to do"
+    assert [row.getMessage() for row in caplog.records if "settings.json" in row.getMessage() and row.levelname == "ERROR"] == [
+        f"{boot['error']} ({config.SETTINGS_PATH})"], "one line of the log says it all"
     _wait(lambda: owed == [root])  # what every start owes the one before it
 
 

@@ -1087,11 +1087,20 @@ BOOT_NOTICE_TEMPLATES = {
 }
 
 
-def boot_notice(app_state: Any = None) -> Tuple[str, Dict[str, Any]]:
-    """English content plus notice fields for a chat frame that found no bridge; Reset keeps its diagnostic literal."""
+def held_reason(app_state: Any = None) -> str:
+    """Why this start is held for its owner (an interrupted Reset, settings nobody could read), ``""`` where it is not: its
+    failed step says the start's own reason, and that sentence tells what to do before a restart can help."""
     document = boot_document(None, app_state, jobs=False)
-    if reset_boot_failed(document):
-        return f"⚠️ {document['error']} This message was not saved.", {}
+    held = document["phase"] == "failed" and any(
+        step["state"] == "failed" and step["error"] == document["error"] for step in document["steps"])
+    return document["error"] if held else ""
+
+
+def boot_notice(app_state: Any = None) -> Tuple[str, Dict[str, Any]]:
+    """English content plus notice fields for a chat frame that found no bridge; a held start says its own reason."""
+    if why := held_reason(app_state):
+        return f"⚠️ {why} This message was not saved.", {}
+    document = boot_document(None, app_state, jobs=False)
     phase = f"boot_{document['phase']}"
     code = phase if phase in BOOT_NOTICE_TEMPLATES else "boot_pending"
     text, said = phrase(code, BOOT_NOTICE_TEMPLATES[code], **({"error": document["error"]} if code == "boot_failed" else {}))

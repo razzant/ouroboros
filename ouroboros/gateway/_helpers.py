@@ -180,6 +180,13 @@ def boot_precondition(body: dict) -> JSONResponse | None:
     return None
 
 
+def unopened_error(app_state: Any, setup: str) -> JSONResponse:
+    """The 409 of a door that found no open dialogue: a held start's own reason, else what ``setup`` still asks for."""
+    from ouroboros.server_liveness import held_reason
+
+    return json_error(held_reason(app_state) or setup, 409, accepted=False)
+
+
 def migrating_error(drive_root: Any) -> JSONResponse | None:
     """The write doors' 503 while the boot import owns the store (P1), else ``None``."""
     from ouroboros.store import migrating
