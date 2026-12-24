@@ -71,6 +71,10 @@ FIELD, ABSENT_FIELD = "governing_owner_words", "governing_owner_words_absent"
 ROOM_FIELD = "work_order_room_words"
 NOT_RECORDED = "not_recorded"
 REPLY_TARGET = "reply_target"  # the message my human replied to: its author's words beside theirs, never theirs
+# My human's speech in a live call is a program's recognition of it, never words they wrote (their decision, 7 Nov 2026);
+# a later recognition is a row of its own (``live_conversation.caption``). A stamp names each in place of a carrier.
+SPEECH = {"live_call": "speech in a live call as a program recognized it, not verbatim",
+          "call_transcript_revision": "a program's later recognition of the same speech, not a new message"}
 UNREAD_TARGET = "(its words are not carried here; this address reads them)"
 # A place connector names the replied message by its platform id alone: nothing the host stores answers to it.
 UNREAD_PLATFORM = "(its words are not carried: the connector named only its platform message id, no host address)"
@@ -765,7 +769,8 @@ def _chat_words(row: Mapping[str, Any], *, key: str, carrier: str, source: str, 
     carriers' one reference (its room and client id; ``key``, its address, for a row with no client id), its files
     named beside them, then the card it answers, else the message it replies to, under that message's own author
     (``answered_card_reply``: the one card projection). ``root`` reads a chat reply target; without one it rides by its
-    address. ``targets`` False leaves all unread but a selected passage's: its citation beside the words names its author."""
+    address. ``targets`` False leaves all unread but a selected passage's: its citation beside the words names its author.
+    Speech in a call keeps its own source (``SPEECH``), whoever carries the row."""
     from ouroboros import peer_letter_reply as peer_reply
     from ouroboros.owner_relay import owner_row_identity, owner_text
     from ouroboros.safety_evidence import verified_chat_mail_kind
@@ -777,7 +782,7 @@ def _chat_words(row: Mapping[str, Any], *, key: str, carrier: str, source: str, 
         reader, reference if reader is not None or reference.get("excerpt") or peer_reply.is_key(reference.get("address"))
         else {**reference, "unresolved": True}, with_source=True)
     carried = _mapping(row.get("corpus_answer"))
-    item = living or {"source": row_source(row, source, root), "content": owner_text(row),
+    item = living or {"source": recognized_speech(row) or row_source(row, source, root), "content": owner_text(row),
                       "reply_to": carried.get("reply_to") or replied,
                       "source_task_id": asker or carried.get("source_task_id"),
                       "quiz_id": _mapping(block).get("quiz_id") or carried.get("quiz_id")}
@@ -816,6 +821,26 @@ def _held_words(held: Any, drive_root: Any, task_id: str, *, context: Any = None
     return rows
 
 
+def recognized_speech(row: Any) -> str:
+    """Which recognition of my human's speech in a live call a chat row holds, by its name in ``SPEECH``; ``""`` for any
+    other row. A later one is no owner row (``dialogue_provenance.non_owner_author``), yet it corrects one."""
+    if not isinstance(row, Mapping) or row.get("direction") != "in" or row.get("source") != "live_call":
+        return ""
+    return "call_transcript_revision" if row.get("version_of") else "live_call"
+
+
+def _later_recognitions(drive_root: Any, row: Any) -> List[Dict[str, Any]]:
+    """The later recognitions of a call utterance's first row, by the names its caption gives them (``<client id>:v2``,
+    ``v3``, … without gaps)."""
+    from ouroboros import dialogue_store
+    from ouroboros.chat_chain import _row_chat_id
+
+    found, name = [], str(row.get("client_message_id") or "") if recognized_speech(row) == "live_call" else ""
+    while name and (kept := dialogue_store.rows_by_client_id(drive_root, f"{name}:v{len(found) + 2}", chat_id=_row_chat_id(row))):
+        found.append(kept[0].row)
+    return found
+
+
 def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
                 addressed: bool = False, targets: bool = True) -> Tuple[List[Dict[str, Any]], List[str]]:
     """``(rows, gap lines)`` read live at a handoff: my human's rows of the bound Project room (carrier ``room``),
@@ -835,7 +860,7 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
     from ouroboros.room_appearances import GAP_DETAILS
 
     def words(row: Any, carrier: str, source: str) -> List[Dict[str, Any]]:
-        if not quotable_owner_row(row, drive_root, accounts=accounts):
+        if not (recognized_speech(row) or quotable_owner_row(row, drive_root, accounts=accounts)):
             return []
         found = _chat_words(row, key=format_address(row_address(row)), carrier=carrier, source=source,
                             root=drive_root, addressed=addressed, targets=targets)
@@ -885,7 +910,9 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
             try:  # one mark whose target read fails costs only itself
                 target = _mapping(mark.get("target_ref"))
                 if target.get("kind") == "chat_row" and target.get("row_sha256"):
-                    rows += words(resolve_row(drive_root, dict(target))[0], "marked", "marked_message")
+                    row = resolve_row(drive_root, dict(target))[0]
+                    for said in (row, *_later_recognitions(drive_root, row)):  # the room pass meets them as its own rows
+                        rows += words(said, "marked", "marked_message")
             except Exception as exc:
                 unread(exc, f"the row that mark {mark.get('id')} targets", "memory_read reads that mark and its target")
     except Exception as exc:  # unreadable marks hide no row the tree or the room already gave
@@ -1491,6 +1518,7 @@ def words_stamp(row: Mapping[str, Any], *, typed_stamps: bool = True) -> str:
                  "not my human's words"]
     else:  # a host notice, or mail whose writer left no kind, never stands as "owner" (``safety_evidence.stamp_voice``)
         from ouroboros.safety_evidence import stamp_voice, stamp_when
+        source = SPEECH.get(source, source)
         stamp = [stamp_when(row) if typed_stamps else str(row.get("ts") or ""), stamp_voice(row) if typed_stamps else "owner",
                  f"{source} of task {task_id}" if task_id else source, carrier if carrier.startswith("went to ") else "",
                  f"answer accepted {row[ANSWER_ACCEPTED_AT]}" if ANSWER_ACCEPTED_AT in accepted_answer_stamp(row, retained=True) else "", ref]
