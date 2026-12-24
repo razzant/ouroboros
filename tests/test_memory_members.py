@@ -77,11 +77,12 @@ def members(ctx, **args) -> str:
 
 
 def install(root: pathlib.Path):
-    """A page with its lead over rows 1-2 (the lead rule recorded), then a note written without it."""
+    """A page with its lead over rows 1-2 (the lead rule recorded; my human's row 2 named as told), then a note written
+    without it."""
     rows, ctx = chat(root), ctx_for(root)
     with calls.invocation_scope({"chronicle_lead_rule": 1}):
         page = write(ctx, kind="page", text="I found the build red. Then I fixed it.",
-                     covers={"from": addr(rows[1]), "to": addr(rows[2])})
+                     covers={"from": addr(rows[1]), "to": addr(rows[2])}, told=[addr(rows[2])])
     note = write(ctx, kind="note", text="Remember the flaky test. Its name is in the log.")
     return ctx, rows, page["node_id"], note["node_id"]
 

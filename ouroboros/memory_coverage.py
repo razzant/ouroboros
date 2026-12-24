@@ -318,7 +318,7 @@ def open_words(root: Any, placed: Iterable[_Placed], lineage: Mapping[str, Any])
 def judged(root: Any, quote: Any) -> Tuple[str, Any, Optional[str]]:
     """``(address, entry, words)`` of the row a quote names: ``words`` are the row's own where the quote holds it whole.
     No quote holds a row that is more than words (a press, a card's form, a card closed, a choice beside a comment, a
-    file alone): only a name closes it."""
+    file alone): only a name closes it. ``entry`` is None where no row stands there; whose row it is, ``whose`` says."""
     from ouroboros import chat_chain
     from ouroboros.answer_facts import answered_card_source, pressed_index
     from ouroboros.dialogue_provenance import quote_words

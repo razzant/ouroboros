@@ -52,7 +52,8 @@ def owner_lines(root: Any, *records: Mapping[str, Any]) -> List[str]:
     named, partial = ([address for fact in facts for address in fact.get(key, ())] for key in ("named", "partial"))
     ignored = [f"{name} ({why})" for fact in facts for name, why in fact.get("ignored", {}).items()]
     counts = (f"my human's messages: {quoted} quoted whole, {len(named)} named as told, {sum(s['count'] for _r, s in spans)} open "
-              "in their own words" + "".join(f"; room {r}: {s['count']}, {s['from']} to {s['to']}" for r, s in spans))
+              "in their own words" + ", the ordinary outcome" * bool(spans)
+              + "".join(f"; room {r}: {s['count']}, {s['from']} to {s['to']}" for r, s in spans))
     lines = [line for line, said in (
         (counts, quoted or named or spans),
         (f"rows of people not confirmed as my human, taken as any row is: {others}", others),
@@ -75,8 +76,7 @@ def owner_lines(root: Any, *records: Mapping[str, Any]) -> List[str]:
     except Exception as exc:  # the write is saved: a list not read back never answers as an error
         return [*lines, f"their openings could not be read back ({type(exc).__name__})"]
     return [*lines, *listed, *[f"- and {len(rows) - len(listed)} more in the same stretches"] * (len(rows) > len(listed)),
-            "to tell one later, wherever it stands: chronicle_write(kind='telling', text=<what became of it>, "
-            f"told=['{spans[0][1]['from']}']), without over (that address is an example)"]
+            "to tell one later, wherever it stands: chronicle_write(kind='telling', text=…, told=['row:…']), without over"]
 
 
 def fold_receipt(saved: Optional[Mapping[str, Any]], build: Callable[[], List[str]],

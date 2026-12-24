@@ -13,7 +13,9 @@ fits, the inventory and the extensions' reader were taken again on 23.12.2026, c
 a story record yields by its newest row, not by the first of its period (pages and parts too), a record of one sentence has
 no first-sentence form, a corrected account keeps the length of its own words, one without the lead mark is counted so,
 and the facts that name these forms and this order moved with them. No text of a view, of a stage of the ladder, of a
-room or of a reader's page did.
+room or of a reader's page did. Two sections moved on 24.12.2026, compared line by line, since my human's messages stand
+until I tell them: the floor note says how theirs in other rooms leave (``alpha.fit.max.max``), and the listing of
+conversations no longer counts them among the words that await a page (``read.rooms``).
 """
 from __future__ import annotations
 
@@ -56,13 +58,13 @@ DAY0 = {
     "alpha.at.remote_all": "2cb4bc7233a30290dc72", "alpha.at.remote_last": "fc98fd3b1367278953fc",
     "alpha.at.story_openings": "72ca300c6e3deadb55b1", "alpha.at.remote_count": "9315cc095490e1d1f470",
     "alpha.at.story_count": "ff6c0d0b7f2684650737", "alpha.at.owner": "94e9cb0119392d68fdc5",
-    "alpha.fit.max.max": "7b8b8de474737661414f", "alpha.fit.low.max": "3bc2f2db6c1c5f480b68",
+    "alpha.fit.max.max": "c827bb9014f8b7f1fbb3", "alpha.fit.low.max": "3bc2f2db6c1c5f480b68",
     "alpha.fit.low.low": "7d8e47fd3f87f26bf485", "alpha.fit.nano.nano": "ea8f153a8fab59af948b",
     "child.elements": "3182d3a42494b3a86de4", "child.at.story_ordinary": "03c30bea90dd12d024ae",
     "child.at.story_openings": "e0ba550042dbce9dcf27", "child.at.story_count": "d8c071b1617c2459ecf5",
     "child.fit.max.max": "e087968881ff1f85ad90", "child.fit.low.max": "ed47001f4716d1019316",
     "child.fit.low.low": "9ddd6e0093d18201aa72", "child.fit.nano.nano": "0a370ea6f7ed2962c22c",
-    "inventory": "7a84d0cb4b9d665ae60e", "read.story": "d6e6cd137a5bd5ad34e3", "read.rooms": "697888990b08f1ae6920",
+    "inventory": "7a84d0cb4b9d665ae60e", "read.story": "d6e6cd137a5bd5ad34e3", "read.rooms": "356c4d3613d447c91031",
     "read.members": "6301e440c1c012a5a6b8", "read.nodes": "2bad9ee16a9a12588f77", "reader": "f9f44fe9ff4b8ae00f27",
     "fallback": "acc607121f29c5c89ddc",
 }

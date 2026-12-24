@@ -153,7 +153,7 @@ def _write_page(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, A
         return _arg_error(ctx, "No page was written: supply covers. " + _page_covers_hint(room))
     try:
         result, covers, facts, stamp, rows = publish_covered_page(root, store, author, room, a["text"],
-                                                            covers_arg, quotes=a["quotes"] or (), told=a["told"] or (),
+                                                            covers_arg, quotes=a["quotes"] or (), told=a.get("told") or (),
                                                             expected_sequence=a["expected_sequence"],
                                                             reader=ctx, **chronicle_lead_metadata())
     except NotShown as exc:  # a read changes only what is unread: running work stays open even when read

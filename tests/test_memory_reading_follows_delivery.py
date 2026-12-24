@@ -221,7 +221,7 @@ def test_a_terminal_reader_seals_only_the_rows_it_delivered_across_a_resumed_imp
     older = _finish(2, '1', 'writer01')
     middle = shared.msg(_ts(3), 'Between the terminal rows.', direction='out')
     newer = _finish(4, '1', 'writer01', outcome='finished')
-    unread = shared.msg(_ts(5), 'Outside the read range.')
+    unread = shared.msg(_ts(5), 'Outside the read range.', direction='out')
     store = resume_import_behind_live_rows(tmp_path, monkeypatch, first, older, [middle, newer, unread])
     writer = {**shared.MIND, 'task_id': 'writer01', 'focus': {**shared.MIND['focus'], 'task_id': 'writer01'}}
     page = store.publish_page(room_id='1', text='The opening.', author=writer,
@@ -1398,7 +1398,7 @@ def test_a_helper_conversation_page_over_a_note_it_read_alone_is_accepted(tmp_pa
 
 def test_a_fallback_page_never_seals_a_row_of_running_work(tmp_path):
     """F19 through the fallback's real input: a running work's row stays out of the covers; a finished task's row is
-    given through its task's stamp line and sealed as before."""
+    given through its task's stamp line and sealed as before; my human's message is the mind's to tell and stays open."""
     from ouroboros import memory_fallback as mf
 
     _install(tmp_path)
@@ -1414,7 +1414,7 @@ def test_a_fallback_page_never_seals_a_row_of_running_work(tmp_path):
     draft = mf.build_writer_input(tmp_path, ChronicleStore(tmp_path), mf.FallbackUnit("page", "1", "open:1",
                                                                                       segment=segment),
                                   budget_tokens=None)
-    assert draft.covers["rows"] == [entries[0][0]["row_sha256"], entries[1][0]["row_sha256"]]
+    assert draft.covers["rows"] == [entries[1][0]["row_sha256"]] and draft.told["open"]["1"]["count"] == 1
 
 
 def test_owner_rows_whole_in_a_childs_view_count_as_received(tmp_path):

@@ -349,7 +349,7 @@ def test_story_cuts_old_pages_before_fresh_retellings_without_changing_display(t
     for n in range(3):
         row = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(n), "text": f"Words {n}"}])[0]
         ids.append(write(ctx, kind="page", text=f"Page {n}. " + "p" * 8_000,
-                         covers={"from": addr(row), "to": addr(row)})["node_id"])
+                         covers={"from": addr(row), "to": addr(row)}, told=[addr(row)])["node_id"])
     part = write(ctx, kind="part", text="Fresh retelling. " + "r" * 8_000, member_ids=ids[1:],
                  expected_sequence=store.room_head("1"))["node_id"]
     snapshot = mv.capture_memory_view(tmp_path, {"id": "next0001", "chat_id": 1}, mv.ROLE_DEFAULTS["integrator"])

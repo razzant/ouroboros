@@ -236,7 +236,7 @@ def test_the_answer_lists_what_stays_open_newest_first_within_its_size_with_one_
     assert len(listed) < 120 and sum(map(len, listed)) < tool_result_limit("chronicle_write")
     assert f"- and {120 - len(listed)} more in the same stretches" in lines
     [form] = [line for line in lines if "chronicle_write(kind='telling'" in line]
-    assert form.count("row:") == 1 and _addr(rows[0]) in form  # one example, never a list to paste back
+    assert "told=['row:…']" in form and form.count("row:") == 1  # a placeholder, never a message to close by copying
     # A list that cannot be read back never turns the saved write into an error.
     record = ChronicleStore(tmp_path).records(kinds=["telling"])[-1]
     with monkeypatch.context() as broken:

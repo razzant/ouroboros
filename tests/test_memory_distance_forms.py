@@ -815,7 +815,7 @@ def _relayed_limit(root, *, quoted):
     running work with a one-line summary, quoting those words or not. The Project root's captured view."""
     import dataclasses
     import json
-    from ouroboros import dialogue_store as ds
+    from ouroboros import dialogue_store as ds, memory_inventory
     from ouroboros.chat_chain import format_address, row_address
     from ouroboros.owner_relay import owner_quote, relay_envelope
     from ouroboros.projects_registry import bind_task_to_project, create_project
@@ -839,9 +839,10 @@ def _relayed_limit(root, *, quoted):
     ds.append(root, "chat", {"chat_id": beta["chat_id"], "direction": "out", "task_id": "recipient",
                              "root_task_id": "recipient", "delegation_role": "root", "ts": "2026-10-01T00:05:00Z",
                              "text": "Working on the batch now. " + "More. " * 60})
+    his = [format_address(entry[0]) for entry in memory_inventory.open_room_rows(root, "1") if entry[1]["direction"] == "in"]
     sealed = json.loads(_chronicle_write(read_everything(_ctx(root, "root0001")), kind="page", room_id="1",
                                          text="The owner set a limit for the Beta work. Details in the rows.",
-                                         covers={"to": format_address(row_address(owner))}))
+                                         covers={"to": format_address(row_address(owner))}, told=his))
     assert sealed["ok"], sealed
     snap = mv.capture_memory_view(root, {"id": "recipient", "chat_id": beta["chat_id"]}, dataclasses.replace(
         mv.ROLE_DEFAULTS["integrator"], room_id=str(beta["chat_id"])))
