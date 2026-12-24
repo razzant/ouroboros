@@ -153,7 +153,7 @@ def test_keep_last_n_bounds_zero_short_history_and_never_beside_keep_unit_ids(tm
 def test_the_schema_says_a_turn_is_one_reply_with_all_its_calls_and_results():
     fields = get_tools()[0].schema["parameters"]["properties"]
     assert "A turn is one reply of mine with all its calls and results" in fields["keep_last_n"]["description"]
-    assert "my newest N tool turns" in fields["fold_last_n"]["description"]
+    assert "my newest N foldable tool turns" in fields["fold_last_n"]["description"]
 
 
 def test_a_refusal_names_at_most_the_newest_eight_turns():

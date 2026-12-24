@@ -1312,11 +1312,10 @@ def get_tools() -> List[ToolEntry]:
                 "description": (
                     "Puts a note of mine in place of finished steps to make room: compact_context(working_note=..., "
                     "keep_last_n=N) keeps my newest N tool turns and folds what can fold before them. Without "
-                    "keep_last_n, fold_last_n or keep_unit_ids no step folds and the note just stays. No helper "
-                    "summarizes for me. The assignment, my human's words with what they cite and messages I sent them "
-                    "stay whole; so do my earlier notes until replace_note_ids names them. Raw evidence remains "
-                    "retrievable: it is saved first. My next request is read without cache from the earliest change "
-                    "on and loses my signed reasoning after it."
+                    "keep_last_n, fold_last_n or keep_unit_ids no step folds and the note just stays. The assignment, "
+                    "my human's words with what they cite and messages I sent them stay whole; so do my earlier notes "
+                    "until replace_note_ids names them. Raw evidence remains retrievable: it is saved first. My next "
+                    "request is read without cache from the earliest change on and loses my signed reasoning after it."
                 ),
                 "parameters": {
                     "type": "object",
@@ -1332,14 +1331,14 @@ def get_tools() -> List[ToolEntry]:
                             "My newest N tool turns stay, 0 to 20; 0 folds all that can fold. A turn is one reply of "
                             "mine with all its calls and results. Notes and restored sources stay.")},
                         "fold_last_n": {"type": "integer", "minimum": 1, "description": (
-                            "The reverse: my newest N tool turns fold with all after the first of them; the older "
-                            "part and its cache stay. Not with keep_last_n or keep_unit_ids.")},
+                            "The reverse: my newest N foldable tool turns fold with all after the first; the older "
+                            "part and its cache stay, replaced notes aside. Not with keep_last_n or keep_unit_ids.")},
                         "keep_unit_ids": {"type": "array", "items": {"type": "string"}, "description": (
                             "Besides my notes only these parts stay, by unit_id from inspect; every other that can "
                             "fold does, restored sources too.")},
                         "replace_note_ids": {"type": "array", "items": {"type": "string"}, "description": (
-                            "Earlier notes or restored sources this note now covers and replaces, keeping their "
-                            "addresses; by receipt id (view:...) or inspect unit_id.")},
+                            "Earlier notes (with their fold calls) or restored sources this note now covers and "
+                            "replaces, keeping their addresses; by receipt id (view:...) or inspect unit_id.")},
                         "restore_unit_refs": {"type": "array", "items": {"type": "object", "properties": {
                             "checkpoint_ref": {"type": "object"}, "unit_id": {"type": "string"}, "raw_sha256": {"type": "string"}},
                             "required": ["checkpoint_ref", "unit_id", "raw_sha256"]}, "description": (
