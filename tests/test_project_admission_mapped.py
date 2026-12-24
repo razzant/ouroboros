@@ -1050,7 +1050,7 @@ def test_a_local_git_root_with_trailing_space_is_not_its_sibling(data, tmp_path)
 
 
 def test_an_executor_git_root_with_trailing_space_is_not_its_sibling(data, tmp_path, deploy, container):
-    from ouroboros.workspace_admission import WorkspaceRootError
+    from ouroboros.workspace_admission import WorkspaceRootError, child_source_hint
 
     host = _folder(tmp_path, "work")
     (host / "app").mkdir()
@@ -1062,6 +1062,12 @@ def test_an_executor_git_root_with_trailing_space_is_not_its_sibling(data, tmp_p
         _admit(host / "app", data)
     assert str(refused.value).endswith("/work/app ")
     assert container.calls == [(GIT_PROBE, str(host / "app"))]
+    # The repair names the root as a call can: in the service's spelling, and not at all where no mapping reaches it.
+    assert f"write_root={host / 'app '}," in child_source_hint(refused.value)
+    container.git = (0, b"false\n/\n", b"")
+    with pytest.raises(WorkspaceRootError, match="must be the git worktree root: /$") as refused:
+        _admit(host / "app", data)
+    assert child_source_hint(refused.value) == ""
 
 
 @pytest.mark.parametrize("name", ["donn\u00e9es", "\u041f\u0440\u043e\u0435\u043a\u0442 \u0401"], ids=["latin", "cyrillic"])
