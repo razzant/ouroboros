@@ -550,7 +550,8 @@ LOOPBACK_MOUNTS = {"all://127.0.0.1": None, "all://localhost": None, "all://[::1
 def reaches_directly(target: Mapping[str, Any]) -> bool:
     """Whether a send from this process, or a read about its server, reaches ``target`` through no proxy, whoever asks:
     at a loopback address; where no proxy is configured (``env_proxies_configured``) or none for the address's scheme;
-    and at an exception, ``NO_PROXY``'s or the system's own list, which httpx itself does not read.
+    and at an exception, ``NO_PROXY``'s (a network such as 10.0.0.0/8 too) or the system's own list, neither of which
+    httpx itself reads whole.
     Only such a client of the person's own server records its connections, so only there can a send be
     cut, and only there does a blank limit queue it (``model_concurrency``)."""
     from ouroboros.transport_custody import is_loopback_base_url
@@ -563,10 +564,11 @@ def reaches_directly(target: Mapping[str, Any]) -> bool:
     import urllib.request
 
     from httpx import URL
+    from requests.utils import should_bypass_proxies
 
     address, proxies = URL(str(url)), configured_proxies()
-    return not (proxies.get(address.scheme) or proxies.get("all")) or any(
-        map(urllib.request.proxy_bypass, (address.host, address.netloc.decode("ascii"))))
+    return (not (proxies.get(address.scheme) or proxies.get("all")) or should_bypass_proxies(str(url), None)
+            or bool(urllib.request.proxy_bypass(address.netloc.decode("ascii"))))
 
 
 def way_out(target: Mapping[str, Any]) -> tuple:
@@ -605,7 +607,9 @@ def configured_proxies() -> Dict[str, str]:
     from ouroboros.utils import transport_no_proxy
 
     proxies = (urllib.request.getproxies_environment if transport_no_proxy() else urllib.request.getproxies)()
-    return {scheme: url for scheme, url in proxies.items() if scheme in ("http", "https", "all")}
+    # Windows makes ``socks4://`` of a SOCKS-only setting; httpx knows no SOCKS4 and fails where a client is built.
+    return {scheme: url for scheme, url in proxies.items()
+            if scheme in ("http", "https", "all") and not str(url).lower().startswith("socks4")}
 
 
 def env_proxies_configured() -> bool:

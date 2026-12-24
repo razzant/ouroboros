@@ -537,6 +537,9 @@ def test_env_proxies_detection_ignores_no_proxy_alone(monkeypatch):
         lambda: {"no": "localhost", "https": "http://127.0.0.1:3128"},
     )
     assert net_transport.env_proxies_configured() is True
+    # What Windows makes of a SOCKS-only setting: httpx cannot build a client for it, so nothing is asked through it.
+    monkeypatch.setattr("urllib.request.getproxies", lambda: {"http": "socks4://127.0.0.1:1080"})
+    assert net_transport.env_proxies_configured() is False
 
 
 def test_system_only_proxy_with_empty_env_disables_keepalive_client(monkeypatch):
@@ -1000,6 +1003,16 @@ def test_the_queue_agrees_with_the_mount_httpx_makes_for_this_server(monkeypatch
     _sdk, client = net_transport.make_no_proxy_client(target, timeout=2)
     with client:
         assert _way(client, target["base_url"]) == ("" if direct else "proxy.invalid", direct)
+
+
+@pytest.mark.parametrize(("exceptions", "direct"), [("10.0.0.0/8,192.168.0.0/16", True), ("10.0.0.0/8", False)])
+def test_a_network_among_the_exceptions_counts_although_httpx_reads_none(monkeypatch, exceptions, direct):
+    """Docker and company machines name networks in ``NO_PROXY``; ``requests``, curl and Go read them."""
+    behind_a_proxy(monkeypatch, exceptions=exceptions)
+    target = _target() | {"base_url": "http://192.168.1.50:11434/v1"}
+    assert net_transport.reaches_directly(target) is direct
+    kept = LLMClient(api_key="fixture-key")._get_remote_client(target)
+    assert _way(kept._client, target["base_url"])[0] == ("" if direct else "proxy.invalid")
 
 
 def test_the_web_search_client_asks_the_same_rule(monkeypatch):
