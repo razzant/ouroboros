@@ -94,14 +94,12 @@ def _focus_root(ctx: ToolContext) -> pathlib.Path:
 
 
 def _place_work(ctx: ToolContext) -> bool:
-    """An independent work a confirmed place started, never the turn that answers there. Focus-only: its other journal
-    scopes stay those of work acting for a binding."""
-    from ouroboros.task_carrier import conversation_origin
+    """An independent work a confirmed place started, never the turn that answers there (it carries its event's identity).
+    Focus-only: its other journal scopes stay those of work acting for a binding."""
     from ouroboros.tool_access_roots import scoped_read_actor
 
     metadata, _task, _child, role, _root = _actor_facts(ctx)
-    return (scoped_read_actor(ctx) == "place" and role == "root" and not conversation_origin(ctx)
-            and not metadata.get("presence_event_identity"))
+    return scoped_read_actor(ctx) == "place" and role == "root" and not metadata.get("presence_event_identity")
 
 
 def may_publish_focus(ctx: ToolContext) -> bool:
