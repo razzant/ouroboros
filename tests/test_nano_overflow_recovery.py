@@ -754,6 +754,20 @@ def test_no_work_ends_at_its_own_wall_where_nothing_can_yield_nor_renew(long_wor
     assert sum("runs in Nano" in line for line in work.lines) == (2 if primary == 100_000 else 1)  # that one stood in its window's Nano before
 
 
+@pytest.mark.parametrize("spare", [False, True], ids=["alone", "beside-one-spare"])
+def test_the_hosts_rows_name_the_acting_model_in_nano_no_fallback(long_work, monkeypatch, spare):
+    """The model the work runs on is asked again, in Nano. My human reads that, without a warning, and no word of a fallback:
+    there is none, or it was not asked."""
+    from ouroboros import loop
+
+    said, run = [], loop.run_llm_loop
+    monkeypatch.setattr(loop, "run_llm_loop", lambda **kw: run(**{**kw, "emit_progress": lambda text="", **meta: said.append((text, meta))}))
+    work = long_work.begin(300_000, words=184_000, fallbacks=("small",) if spare else ())
+    work.live(lambda size, _kwargs: size <= 300_000 - 8_192 or _too_long(), loop_world.DONE)
+    [(text, meta)] = [(text, meta) for text, meta in said if text.startswith("⚡")]
+    assert text.startswith("⚡ Asking primary again, in Nano after ") and meta == {}
+
+
 def test_the_last_step_goes_by_decision_where_the_estimate_still_says_low_fits(long_work):
     """My text weighs 1.4 times what this host believes of a new model. By that estimate 150,000 tokens of my human's words
     and the whole reply go into 300,000 in Low; the provider refuses them, and nothing yields. An estimate that has just

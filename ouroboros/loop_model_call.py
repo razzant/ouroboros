@@ -269,14 +269,15 @@ def _run_cross_model_fallback_chain(
                 or last and candidate_call.active_context_mode != "nano"):  # Nano makes no room there: nothing new to ask
             restore_acting_view()
             continue
-        announce = fallback_attempt_announcer(
-            emit_progress, f"⚡ Fallback: trying {asked}{' in Nano' if last else ' (primary)' if is_primary else ''}{previous}",
+        announce = fallback_attempt_announcer(  # the model the work runs on, asked for less, is no fallback and no warning
+            (lambda text, **_incident: emit_progress(text)) if own else emit_progress, f"⚡ Asking {asked} again, in Nano{previous}" if own else
+            f"⚡ Fallback: trying {asked}{' in Nano' if last else ' (primary)' if is_primary else ''}{previous}",
             task_id=task_id, round_idx=round_idx, model=fallback_model)
         setattr(candidate_call, "_on_presend_admit", announce)
         if (candidate_call.context_fit_plan is None
                 or getattr(sys.modules.get("ouroboros.loop"), "_call_round_model", _call_round_model) is not _call_round_model):
             announce()
-        tried.append(fallback_model)
+        own or tried.append(fallback_model)
         failure_before, meta_before = accumulated_usage.get("_last_llm_failure"), accumulated_usage.get("_last_llm_call_meta")
         before_size, first_ref = accumulated_usage.get(SIZE_REFUSAL_KEY), len(accumulated_usage.get("llm_call_refs", ()))
         before_capture = _loop().last_physical_attempt_capture()
