@@ -145,7 +145,8 @@ def test_a_restore_that_refuses_a_task_that_ran_keeps_its_edits_and_its_last_tex
 
 
 def test_a_stop_of_the_whole_work_ends_what_runs_before_it_looks_at_what_is_parked(env, monkeypatch):
-    """A folder can take half a minute to save; the running root would go on working and spending meanwhile."""
+    """A folder can take half a minute to save; the running root, and the sessions of those parked, would go on working
+    and spending meanwhile."""
     from supervisor import task_lifecycle
 
     def row(task_id, parent="", depth=0):
@@ -155,8 +156,9 @@ def test_a_stop_of_the_whole_work_ends_what_runs_before_it_looks_at_what_is_park
     env.workers.RUNNING.update({"lead": {"task": row("lead")}, "helper": {"task": row("helper", "lead", 1)}})
     order = []
     monkeypatch.setattr(env.q, "cancel_task_custody", lambda task_id, **_k: order.append(task_id) or env.q.CANCEL_CANCELLED)
+    monkeypatch.setattr(task_lifecycle, "_stop_open_tree_runs", lambda *_a: order.append("(their sessions)"))
     task_lifecycle._cancel_subtree_sweep(env.q, "lead", already=set())
-    assert order == ["helper", "lead", "deeper", "parked"]
+    assert order == ["helper", "lead", "(their sessions)", "deeper", "parked"]
 
 
 @pytest.mark.parametrize("own_stop", [False, True], ids=["with-the-tree", "stopped-itself-a-moment-before"])
