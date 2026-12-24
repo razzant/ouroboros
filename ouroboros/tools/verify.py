@@ -213,9 +213,23 @@ def _readonly_verification_refusal(ctx: ToolContext, kind: str) -> str:
     )
 
 
-def _explicit_metric_expected_error(kind: str, match_mode: str, expected: Any) -> str:
-    """Refuse explicit_metric with empty expected (unless bytes_equal) before execution (BIBLE P6/P13)."""
-    if kind != "explicit_metric" or match_mode == "bytes_equal" or str(expected or "").strip():
+def _expected_operand_error(kind: str, match_mode: str, expected: Any) -> str:
+    """Refuse before the run an expectation nothing can be compared with (BIBLE P6/P13): json_equals without a JSON
+    value, exact_line without a line, explicit_metric without a metric. ``exact`` with an empty text is a claim (the
+    check prints nothing) and ``substring`` with one is the exit-code-only check: both run."""
+    if kind not in _RUN_KINDS:
+        return ""
+    text = str(expected or "").strip()
+    if match_mode == "json_equals":
+        try:
+            json.loads(text)
+        except ValueError:
+            return ("⚠️ TOOL_ARG_ERROR (verify_and_record): expected_match=json_equals compares the output with the JSON "
+                    "value in `expected`, and `expected` holds no JSON value. Nothing ran; no receipt was written.")
+    if match_mode == "exact_line" and not text:
+        return ("⚠️ TOOL_ARG_ERROR (verify_and_record): expected_match=exact_line needs the line to look for in "
+                "`expected`. For an exit-code-only check leave expected_match out. Nothing ran; no receipt was written.")
+    if kind != "explicit_metric" or match_mode == "bytes_equal" or text:
         return ""
     return (
         "⚠️ TOOL_ARG_ERROR (verify_and_record): contract_kind=explicit_metric requires a non-empty `expected` "
@@ -237,7 +251,7 @@ def verify_command_argument_error(ctx: ToolContext, args: dict[str, Any]) -> str
     if error := _verification_command(kind, args.get("check"), echo_check=echo)[1]:
         return error
     match_mode = str(args.get("expected_match") or "substring").strip().lower() or "substring"
-    return _explicit_metric_expected_error(kind, match_mode, args.get("expected"))
+    return _expected_operand_error(kind, match_mode, args.get("expected"))
 
 
 def _json_strict_equal(left: Any, right: Any) -> bool:
@@ -808,7 +822,7 @@ def _format_run_reply(
     if passed:
         cmp_fact = (
             "files_equal=true" if match_mode == "bytes_equal"
-            else f"matched={expected_s!r} ({match_mode})" if expected_s
+            else f"matched={expected_s!r} ({match_mode})" if expected_s or match_mode == "exact"
             else "no output comparison"
         )
         header = (
@@ -816,7 +830,8 @@ def _format_run_reply(
             f"root={binding.root}, cwd={binding.target_path}{src_note}{missing_note}. Receipt recorded."
         )
     else:
-        exp_note = f" expected={expected_s!r}" if expected_s else ""
+        exp_note = (f" expected={expected_s!r} ({match_mode})" if expected_s else "" if match_mode != "exact" else
+                    " expected no output (exact; for an exit-code-only check leave expected_match out)")
         header = (
             f"verify_and_record [{kind}] FAIL: exit={rc}{exp_note}; "
             f"root={binding.root}, cwd={binding.target_path}{src_note}{missing_note}. Receipt recorded."
@@ -884,7 +899,7 @@ def _verify_and_record(
     task_id = str(getattr(ctx, "task_id", "") or "")
     drive_root = getattr(ctx, "drive_root", None)
     expected_s = str(expected or "").strip()
-    if metric_error := _explicit_metric_expected_error(kind, match_mode, expected_s):
+    if metric_error := _expected_operand_error(kind, match_mode, expected_s):
         return metric_error
     if kind == "delegation_zero_run":
         # This is a typed actor-first disclosure, not a general-purpose way to
@@ -931,6 +946,8 @@ def _verify_and_record(
                 "artifact_paths=[<file_a>, <file_b>] — exactly two files to compare byte-for-byte "
                 "after the check runs."
             )
+        if match_mode == "bytes_equal":  # stated before the run: a check cut short keeps what it was going to compare
+            receipt["compared_paths"] = sorted(artifact_paths)
         from ouroboros.tools.shell import (
             _executor_can_run_cwd,
             _shell_env_for_cwd,
@@ -1045,13 +1062,13 @@ def _verify_and_record(
                 receipt["comparison_cause"] = _cmp_cause
             _cmp_detail = masked_process_or_withheld(_cmp_detail, stream=False)  # one masked text for the metadata detail and the shown note
         else:
-            matched = (not expected_s) or _expected_matches(out, expected_s, match_mode)
+            matched = _expected_matches(out, expected_s, match_mode)
         passed = (rc == 0) and matched
         shown_summary, shown, retention = check_output_views(ctx, (res.stdout or "", res.stderr or ""))  # process output only
         if match_mode == "bytes_equal":  # the comparison message is shown and recorded beside it, in neither the summary nor the source
             receipt["comparison_detail"] = _cmp_note = _bounded(receipt_line_safe(_cmp_detail), 1000)
             shown = "\n\n".join(part for part in (shown, "[bytes_equal] " + _cmp_note) if part)
-        compared = matched is not None if match_mode == "bytes_equal" else bool(expected_s)
+        compared = matched is not None if match_mode == "bytes_equal" else bool(expected_s) or match_mode == "exact"
         # `shlex.join`, never `" ".join` (v6.78.0): this text is the verification's
         # IDENTITY downstream (`_outcome_receipts.receipt_canonical_identity`), and a
         # space-join is not injective — argv `["echo","a b"]` and `["echo","a","b"]`

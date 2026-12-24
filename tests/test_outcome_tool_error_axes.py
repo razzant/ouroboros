@@ -397,6 +397,100 @@ def test_outcomes_recovery_uses_typed_artifact_flag():
     assert unregistered["unresolved"] and not unregistered["recovered"]
 
 
+def _call(tool, status="ok", *, meta=None, registered=False, exit_code=None, declared=None, **args):
+    row = {"tool": tool, "status": status, "is_error": status != "ok", "args": args}
+    return {**row, **({"tool_result_meta": meta} if meta else {}), **({"artifact_registered": True} if registered else {}),
+            **({"exit_code": exit_code} if exit_code else {}), **({"bound_declaration": declared} if declared else {})}
+
+
+def _patch(*files):
+    return "*** Begin Patch\n" + "".join(f"*** Update File: {name}\n@@\n-a\n+b\n" for name in files) + "*** End Patch"
+
+
+_POST = {"skill": "slack", "extension_generation": "g", "tool": {"name": "post", "effect": "message", "target": "channel"}}
+_LOOK = {"skill": "slack", "extension_generation": "g", "tool": {"name": "post", "effect": "read"}}
+_WROTE_A = {"changed_paths": ["a.py"], "resolved_root": "/work"}
+_ABC = [{"path": "a.py"}, {"path": "b.py"}, {"path": "c.py"}]
+_MAKE = {"cmd": ["make"], "cwd": "app"}
+
+
+@pytest.mark.parametrize(("failed", "later", "reading"), [
+    # Beside each stranger's success, which clears nothing, the success that does.
+    pytest.param(_call("github_write", "error", method="comment", target=12, body="a"),
+                 [_call("github_write", method="comment", target=15, body="b")], "loud", id="another-issue"),
+    pytest.param(_call("github_write", "error", method="comment", target=12, body="a"),
+                 [_call("github_write", method="comment", target=12, body="b")], "recovered", id="same-issue-corrected-text"),
+    pytest.param(_call("github_write", "error", method="comment", target=12, repo="a/b"),
+                 [_call("github_write", method="comment", target=12, repo="c/d")], "loud", id="same-number-another-repository"),
+    pytest.param(_call("github_write", "error", method="create_issue", title="x"),
+                 [_call("github_write", method="comment", target=15, body="b")], "loud", id="creation-then-a-comment"),
+    pytest.param(_call("tell_task", "error", task_id="A", note="x"), [_call("tell_task", task_id="B", note="x")],
+                 "loud", id="another-task"),
+    pytest.param(_call("tell_task", "error", task_id="A", note="x"), [_call("tell_task", task_id="A", note="y")],
+                 "recovered", id="same-task-corrected-text"),
+    pytest.param(_call("ext_7_r_slack_post", "error", declared=_POST, channel="C1", text="x"),
+                 [_call("ext_7_r_slack_post", declared=_POST, channel="C2", text="x")], "loud", id="skill-another-channel"),
+    pytest.param(_call("ext_7_r_slack_post", "error", declared=_POST, channel="C1", text="x"),
+                 [_call("ext_7_r_slack_post", declared=_POST, channel="C1", text="y")], "recovered", id="skill-same-channel"),
+    pytest.param(_call("send_file", "error", file_path="a.pdf"), [_call("send_file", file_path="b.pdf")], "loud", id="another-file-sent"),
+    # Files: by name, whichever editor wrote them and in however many steps.
+    pytest.param(_call("edit_batch", "error", edits=_ABC[:1]), [_call("edit_batch", edits=_ABC[1:])], "loud", id="batch-other-files"),
+    pytest.param(_call("write_file", "error", root="user_files", files=_ABC[:1]),
+                 [_call("write_file", root="user_files", files=_ABC[1:])], "loud", id="write-other-files-same-root"),
+    pytest.param(_call("apply_patch", "error", patch=_patch("a.py")), [_call("apply_patch", patch=_patch("b.py"))],
+                 "loud", id="patch-other-file"),
+    pytest.param(_call("apply_patch", "error", patch=_patch("a.py")), [_call("apply_patch", patch=_patch("b.py", "a.py"))],
+                 "recovered", id="patch-covers-the-file"),
+    pytest.param(_call("apply_patch", "error", patch="<TRUNCATED:patch:9000ch:sha=1>"),
+                 [_call("apply_patch", patch=_patch("b.py"))], "loud", id="patch-the-log-cut"),
+    pytest.param(_call("write_file", "error", path="a.py"), [_call("edit_text", path="./a.py")], "recovered", id="another-editor"),
+    pytest.param(_call("write_file", "error", path="/work/a.py"), [_call("apply_patch", patch=_patch("a.py"), meta=_WROTE_A)],
+                 "recovered", id="another-spelling"),
+    pytest.param(_call("write_file", "error", path="a.py", root="user_files"), [_call("write_file", path="a.py")],
+                 "loud", id="same-name-another-root"),
+    pytest.param(_call("write_file", "error", root="skill_payload", skill_name="one", path="SKILL.md"),
+                 [_call("write_file", root="skill_payload", skill_name="two", path="SKILL.md")], "loud", id="same-name-another-skill"),
+    pytest.param(_call("edit_batch", "error", meta=_WROTE_A, edits=_ABC),
+                 [_call("edit_text", path="b.py"), _call("write_file", path="c.py")], "recovered", id="partly-landed-then-the-rest"),
+    pytest.param(_call("edit_batch", "error", meta=_WROTE_A, edits=_ABC), [_call("edit_text", path="b.py")],
+                 "loud", id="partly-landed-one-still-missing"),
+    # Commands: a shared folder is no shared file.
+    pytest.param(_call("run_command", "artifact_output_error", outputs=["r.pdf"], **_MAKE),
+                 [_call("run_command", registered=True, cmd=["x"], cwd="app", outputs=["z.pdf"])], "loud", id="another-output"),
+    pytest.param(_call("run_command", "artifact_output_error", outputs=["r.pdf"], **_MAKE),
+                 [_call("run_script", registered=True, script="cp", outputs=["r.pdf"])], "recovered", id="same-output-registered"),
+    pytest.param(_call("run_command", "artifact_output_error", outputs=["r.pdf"], **_MAKE),
+                 [_call("write_file", path="r.pdf")], "loud", id="same-output-only-written"),
+    pytest.param(_call("run_command", "non_zero_exit", exit_code=-9, **_MAKE),
+                 [_call("run_script", registered=True, script="y", cwd="app", outputs=["q"])], "loud", id="stranger-in-the-same-folder"),
+    pytest.param(_call("run_command", "non_zero_exit", exit_code=-9, **_MAKE), [_call("run_command", timeout_sec=900, **_MAKE)],
+                 "recovered", id="same-command-more-time"),
+    # Nobody says where it went: an identical call is the same act, any other is neither its repair nor a warning.
+    pytest.param(_call("mcp_x__post", "mcp_error", channel="C1"), [_call("mcp_x__post", channel="C1")], "recovered", id="mcp-same-call"),
+    pytest.param(_call("mcp_x__post", "mcp_error", channel="C1"), [_call("mcp_x__post", channel="C2")], "details", id="mcp-other-call"),
+    pytest.param(_call("mcp_x__post", "mcp_error", channel="C1"), [_call("mcp_y__post", channel="C1")], "loud", id="mcp-another-tool"),
+    pytest.param(_call("browser_action", "error", action="click", selector="#a"),
+                 [_call("browser_action", action="click", selector="#b")], "details", id="browser-another-step"),
+    pytest.param(_call("github_write", "error", method="create_issue", title="x"),
+                 [_call("github_write", method="create_issue", title="y")], "details", id="creation-then-another-creation"),
+    # Known reads: a built-in one, and one its own declaration says.
+    pytest.param(_call("peek_task", "error", task_id="A"), [_call("peek_task", task_id="B")], "details", id="built-in-read"),
+    pytest.param(_call("ext_7_r_slack_post", "error", declared=_LOOK), [], "details", id="declared-read"),
+])
+def test_only_success_with_the_same_file_or_address_clears_an_error(failed, later, reading):
+    """Someone else's success is no repair: an error is recovered by the same file (whichever editor wrote it, in
+    however many steps), the same address, or the same call again, and stays in the record otherwise. The card warns
+    where the record shows the later success went elsewhere, or that nothing succeeded; not where nobody can tell."""
+    from ouroboros.outcomes import _classify_tool_errors, warns_without_review
+
+    found = _classify_tool_errors({"tool_calls": [failed, *later]})
+    left = [*found["unresolved"], *found["cosmetic"]]
+    assert ("recovered" if found["recovered"] and not left else "loud" if warns_without_review(left) else "details") == reading
+    assert len(found["recovered"]) + len(left) == 1
+    if reading == "recovered":
+        assert found["recovered"][0]["recovered_by_call_index"] == 1 + len(later)
+
+
 @pytest.mark.parametrize("answered", [
     {"status": "error", "is_error": True, "result": "provider error"},
     {"status": "timeout", "is_error": True, "tool_result_code": "TOOL_TIMEOUT"},
