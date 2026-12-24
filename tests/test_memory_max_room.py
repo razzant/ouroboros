@@ -668,8 +668,14 @@ def test_a_room_with_a_part_over_its_pages_keeps_both_and_names_the_heaviest_rec
     story[0].update(kind="part", id="part-0", revision="part-0@2", text="October in one part. " + syn.prose(900))
     story[0].pop("lead_rule")
     story[2].update(room_id="2001", label="Harbor [chat_id=2001]")
-    rooms = _rooms(syn.snapshot(story=story, room_facts=syn.room("1", under=2, notes=1)))
-    assert set(rooms) == {"1", "2001", None} and rooms["2001"]["label"] == "Harbor [chat_id=2001]"
+    story.append({**syn.placed_pages(1, 300)[0], "id": "telling-9", "kind": "telling", "scope": "across", "room_id": "2001",
+                  "label": "My telling across rooms", "holds": {"rows": 3, "notes": 0, "rooms": 2, "records": 0}})
+    here = syn.room("1", under=2, notes=1)
+    here["sealed_by"] = [{"id": "page-far", "revision": "page-far", "room_id": "2001", "label": "Harbor [chat_id=2001]"}]
+    rooms = _rooms(syn.snapshot(story=story, room_facts=here))
+    assert set(rooms) == {"1", "2001", None}
+    assert rooms["2001"]["label"] == "Harbor [chat_id=2001]"  # its own name, not that of a telling across rooms kept there
+    assert set(rooms["2001"]["kinds"]) == {"pages standing as leads", "tellings"}  # the line naming its page stands in Main
     assert rooms["1"]["kinds"]["this room's records"] > 0 and rooms["1"]["kinds"]["parts"] > 0 and rooms["1"]["kinds"]["my notes"] > 0
     heaviest = rooms["1"]["heaviest_record"]
     assert heaviest["id"] == "part-0" and heaviest["read"] == {
