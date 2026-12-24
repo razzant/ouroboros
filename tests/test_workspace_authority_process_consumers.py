@@ -197,30 +197,6 @@ def test_a_command_folder_and_a_file_tool_read_one_spelling_alike(tmp_path, monk
             resolve_user_file_path(ctx, spelling, operation="write")
 
 
-def test_a_home_spelling_without_a_root_names_the_home_not_a_project_folder(tmp_path, monkeypatch):
-    """``write_file(path="~/Desktop/x.txt")`` made a folder called ``~`` in the project and answered OK."""
-    home = tmp_path / "home"
-    (home / "Desktop").mkdir(parents=True)
-    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(home))
-    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
-    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
-    ctx, system, active, canonical, _task = _ctx(tmp_path)
-    registry = ToolRegistry(repo_dir=system, drive_root=canonical)
-    registry.set_context(ctx)
-
-    for tool, call in (("write_file", {"path": "~/Desktop/a.txt", "content": "one\n"}),
-                       ("edit_text", {"path": "~/Desktop/a.txt", "old_str": "one", "new_str": "one two"}),
-                       ("apply_patch", {"patch": "*** Add File: ~/Desktop/b.txt\n+three\n"})):
-        assert registry.execute_result(tool, call).status == "ok", tool
-    assert [(home / "Desktop" / name).read_text(encoding="utf-8") for name in ("a.txt", "b.txt")] == ["one two\n", "three\n"]
-    assert "one two" in registry.execute("read_file", {"path": "~/Desktop/a.txt"})
-    assert "b.txt" in registry.execute("list_files", {"path": "~/Desktop"})
-    assert not list(active.iterdir())
-    # A name that only begins with the sign is a file of the project.
-    assert registry.execute_result("write_file", {"path": "~$draft.txt", "content": "x"}).status == "ok"
-    assert (active / "~$draft.txt").is_file()
-
-
 def test_exact_non_native_skill_binding_and_service_refusal(tmp_path, monkeypatch):
     ctx, _system, active, canonical, _task = _ctx(tmp_path)
     skill = _skill(canonical)

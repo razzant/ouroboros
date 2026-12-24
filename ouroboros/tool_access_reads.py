@@ -218,11 +218,8 @@ def _under_runtime_or_serving(ctx: Any, text: str) -> bool:
 
 
 def inferred_outside_root(ctx: Any, path: str, operation: str) -> str:
-    """Fallback ``user_files`` root for an absolute path outside every finite root, serving alias, and runtime root, and
-    for ``~/…``: written without a root it is the home, as everywhere else, never a folder named ``~`` in the project."""
+    """Fallback ``user_files`` root for an absolute path outside every finite root, serving alias, and runtime root."""
     access = _access()
-    if path == "~" or path.startswith(("~/", "~\\")):
-        return "user_files"
     if not access.is_absolute_path_text(path) or _under_runtime_or_serving(ctx, path):
         return ""
     return "user_files" if host_file_reach(ctx, operation) else ""
