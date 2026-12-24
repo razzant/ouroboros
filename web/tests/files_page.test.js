@@ -7,7 +7,7 @@ import { domDouble } from './dom_double.js';
 const { doc } = domDouble({ parseHtml: true });
 const disk = { 'clients.csv': 'name;phone\nAnna;1\nBoris;2\n', 'january.csv': 'January' };
 const links = { 'latest.csv': 'january.csv' };
-let reading = null, cut = false;
+let reading = null, writing = null, cut = false;
 const opened = [], storage = { getItem: () => null, setItem() {}, removeItem() {} };
 const win = Object.assign(doc.defaultView, {
     document: doc, window: doc.defaultView, localStorage: storage, sessionStorage: storage,
@@ -25,6 +25,7 @@ const win = Object.assign(doc.defaultView, {
         }
         const sent = body ? JSON.parse(body) : {}, asked = sent.path ?? url.searchParams.get('path') ?? '.', path = links[asked] ?? asked;
         if (what === 'write') disk[path] = sent.content;
+        if (what === 'write') await writing?.();
         if (what === 'read') reading?.();
         return Response.json(what === 'list'
             ? { root_path: '/me', path: '.', parent_path: '.', breadcrumb: [], entries: [...Object.keys(disk), ...Object.keys(links)].map((name) => ({ name, path: name, type: 'file', size: 9, is_symlink: name in links })) }
@@ -71,7 +72,12 @@ test('Open externally hands over the file itself, so back in front the page show
     disk['clients.csv'] = disk['clients.csv'].replace('Boris;2', 'Boris;777');
     await back();
     type('Anna;1', 'Anna;111');
+    let meanwhile = '';
+    writing = async () => { await back(); meanwhile = status(); };  // the window comes in front while the page's own Save runs
     await press(at('#files-save'));
+    await settle();
+    writing = null;
+    assert.deepEqual([meanwhile, status()], ['Saving…', 'Saved.'], 'its own words are no other program\'s change');
     assert.equal(disk['clients.csv'], 'name;phone\nAnna;111\nBoris;777\n', 'both corrections');
     // Typed here already: the draft stays, and the page says what Save would do.
     type('Anna;111', 'Anna;5');
@@ -79,14 +85,18 @@ test('Open externally hands over the file itself, so back in front the page show
     await back();
     assert.deepEqual([status(), at('.files-editor').value], ['This file changed after this draft began; Save replaces those changes.', 'name;phone\nAnna;5\nBoris;777\n']);
     assert.equal(disk['clients.csv'], 'saved in Excel');
-    // Taken back, there is nothing to keep: the page reads the file. A letter typed while it reads is a draft again.
+    // Taken back, there is nothing to keep: the page reads the file. A letter typed during either of its two reads is a
+    // draft again, and the letters after it do not wipe the warning: it stands until the page saves or reads the file.
+    for (const during of [1, 2]) {
+        type('Anna;5', 'Anna;111');
+        let reads = 0;
+        reading = () => { if (++reads === during) type('Anna;111', 'Anna;7'); };
+        await back();
+        reading = null;
+        type('Anna;7', 'Anna;5');
+        assert.deepEqual([status(), at('.files-editor').value], ['This file changed after this draft began; Save replaces those changes.', 'name;phone\nAnna;5\nBoris;777\n'], `read ${during}`);
+    }
     type('Anna;5', 'Anna;111');
-    let reads = 0;
-    reading = () => { if (++reads === 2) type('Anna;111', 'Anna;7'); };
-    await back();
-    reading = null;
-    assert.deepEqual([status(), at('.files-editor').value], ['This file changed after this draft began; Save replaces those changes.', 'name;phone\nAnna;7\nBoris;777\n']);
-    type('Anna;7', 'Anna;111');
     await back();
     assert.equal(at('.files-editor').value, 'saved in Excel');
     // The same beginning of a file grown past what the page reads: no longer one to edit here.

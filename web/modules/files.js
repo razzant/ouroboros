@@ -319,7 +319,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             state.editorValue = mark + keepLineBreaks(state.editorValue.slice(mark.length), textarea.value, state.editorOriginal.slice(mark.length),
                 { cut, undone: event.inputType === 'historyUndo' });
             state.editorDirty = state.editorValue !== state.editorOriginal || state.editorFilename !== state.editorOriginalFilename;
-            showStatus('');
+            words.typed();
             updateEditorActions();
         });
         wrapper.appendChild(textarea);

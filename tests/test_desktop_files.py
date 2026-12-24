@@ -71,6 +71,7 @@ def test_an_edited_copy_outlives_every_cleanup_and_opens_again_with_its_changes(
     assert first == {"ok": True, "path": str(copy), "edited": False, "beside": ""} and shell.opened == [copy]
     assert copy.name == "report.docx" and copy.read_bytes() == shell.served[REPORT]
     assert copy.parent.name.startswith("report.docx-") and StorageCounter().projection(shell.data)["opened_files"] is True
+    assert os.name == "nt" or copy.parent.stat().st_mode & 0o777 == 0o700, "the person's alone, as the temporary folder was"
     copy.write_bytes(b"my words")
 
     assert _prune(shell, days_later=400, owes=False) == (0, 1) and _files(shell.data) == {str(copy.relative_to(shell.data)): b"my words"}

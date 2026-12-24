@@ -179,14 +179,16 @@ def test_nested_roots_count_once_in_their_own_place_and_siblings_land_in_the_rem
     worktrees = data / "copies"  # a configured root inside the data folder
     _write(worktrees / "wt1" / "w.bin", 19)
     _write(data / "logs" / "l.log", 23)
+    _write(data / "opened_files" / "r.docx-0123456789ab" / "r.docx", 29)
     record = _count(data, get_subagent_worktree_root=str(worktrees))
     sizes = {row["id"]: row["logical_bytes"] for row in record["places"]}
+    assert sizes["opened_files"] == 29
     assert sizes["work_folders"] == 11
     assert sizes["memory_skills"] == 13
     assert sizes["app_state"] == 2 + 17, "state minus the roots other places own"
     assert sizes["working_copies"] == 19
     assert sizes["data_other"] == 23, "the data folder minus every root above"
-    assert record["logical_bytes"] == sum(sizes.values()) == 11 + 13 + 2 + 17 + 19 + 23
+    assert record["logical_bytes"] == sum(sizes.values()) == 11 + 13 + 2 + 17 + 19 + 23 + 29
     assert [part["name"] for part in _row(record, "data_other")["parts"]] == ["logs"]
     assert [part["name"] for part in _row(record, "memory_skills")["parts"]] == ["state/skills/s"]
 
