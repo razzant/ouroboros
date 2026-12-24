@@ -201,9 +201,10 @@ export function childLineCause(frame) {
     // Beside its own error text a helper never says that no cause was recorded; with no words at all it says just that.
     const error = shortText(evt.error, 220), unrecorded = Boolean(error) && cause === taskReasonPhrase('cause_unrecorded');
     const fallback = failed ? lead || error || (evt.result || evt.trace_summary ? '' : cause) : '';
-    // The cause its own line keeps, null when none is recorded; undefined for an ending that owes its line no cause.
+    // The cause its own line keeps, null when none is recorded; undefined for an ending that owes its line no cause. Words
+    // that name none have priority 0: this frame knows no better, its attempt may (childFailureLine).
     const failure = failed || lostFiles ? primary || (fallback ? {
-        text: fallback, priority: lead ? 2 : 1, source: { kind: 'literal', value: fallback },
+        text: fallback, priority: lead ? 2 : error ? 1 : 0, source: { kind: 'literal', value: fallback },
     } : null) : undefined;
     return { detail: [unrecorded ? '' : cause, reasonCodesNote(codes)].filter(Boolean).join('\n\n'), lead: failure?.text || lead, failure };
 }
@@ -1341,7 +1342,7 @@ function summarizeChatLiveEventView(evt, known) {
             headline: subagentHeadline(role, label, evt.model),
             body: terminalCause || activity.preview || '',
             fullBody,
-            activityPreview: terminalCause || activity.preview || '',
+            activityPreview: failure?.priority === 0 ? '' : terminalCause || activity.preview || '',
             activityLead: !terminalCause && activity === resultText ? report : '',
             visible: true,
             promote: promoted,

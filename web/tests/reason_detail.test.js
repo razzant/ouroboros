@@ -925,10 +925,12 @@ test('the child shows this attempt’s required-book refusal and keeps a receipt
     assert.equal(noError.childFailure, null);
     assert.equal(noError.activityPreview, 'Partial findings.');
     assert.ok(noError.fullBody.includes(taskReasonPhrase('cause_unrecorded')), 'its details say that no cause was recorded');
-    // With no words of its own left, its line says what is known of the cause; never a bare Stopped.
+    // With no words of its own left the frame offers what is known of the cause, but last: its card may hold the attempt's
+    // report or error, and says this only without them (chat_card_row_placement.test.js); never a bare Stopped.
     for (const [reason_code, phrase] of [['', 'cause_unrecorded'], ['future_failure', 'reason_undescribed']]) {
         const wordless = summarizeChatLiveEvent({ ...evt, reason_code, completion_notice: undefined, error: '', result: '' });
-        assert.deepEqual([wordless.phase, wordless.activityPreview], ['cancelled', taskReasonPhrase(phrase)]);
+        assert.deepEqual([wordless.phase, wordless.body, wordless.childFailure.priority, wordless.childFailure.text, wordless.activityPreview],
+            ['cancelled', taskReasonPhrase(phrase), 0, taskReasonPhrase(phrase), '']);
     }
     assert.ok(!untyped.fullBody.includes(taskReasonPhrase('cause_unrecorded')), 'its error is the cause it has');
     const unknown = summarizeChatLiveEvent({ ...evt, reason_code: 'future_failure', completion_notice: undefined });

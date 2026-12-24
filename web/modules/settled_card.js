@@ -264,21 +264,23 @@ export function reconcileFailedChildDetail(record, id, detail, settleChildFrom) 
 }
 
 function noteChildFailure(record, evt, summary) {
-    const attempt = attemptOf(evt) ?? -1;
-    if (summary.terminal && attempt >= selectedChildAttempt(record)) {
-        const previous = record.childFailure;
-        if (summary.childFailure === undefined || previous?.attempt !== attempt) record.childFailure = null;
-        const failure = summary.childFailure;
-        if (failure && failure.priority >= (record.childFailure?.priority || 0)) {
-            record.childFailure = { attempt, priority: failure.priority, source: failure.source };
-        }
+    const selected = selectedChildAttempt(record), failure = summary.childFailure;
+    // An unnumbered end names no attempt's failure; words that name no cause (priority 0) it may say of the card's own.
+    const attempt = attemptOf(evt) ?? (failure?.priority === 0 ? selected : -1);
+    if (!summary.terminal || attempt < selected) return;
+    if (failure === undefined || record.childFailure?.attempt !== attempt) record.childFailure = null;
+    if (evt.result || evt.trace_summary) record.childReport = attempt;
+    if (failure && failure.priority >= (record.childFailure?.priority || 0)) {
+        record.childFailure = { attempt, priority: failure.priority, source: failure.source };
     }
 }
 
 export function childFailureLine(record) {
-    const failure = record.childFailure;
+    const failure = record.childFailure, attempt = selectedChildAttempt(record);
+    // Words that name no cause are said last: the attempt's own report, a row or a result, stands before them.
+    const reported = record.childReport === attempt || record.answerRow && (attemptOf(record.answerRow) ?? attempt) === attempt;
     return record.isSubagent && record.finished && record.phaseEl?.dataset.phase !== 'done'
-        && failure?.attempt === selectedChildAttempt(record) ? childFailureText(failure.source) : null;
+        && failure?.attempt === attempt && (failure.priority || !reported) ? childFailureText(failure.source) : null;
 }
 
 export const SUBAGENT_LIFECYCLE_EVENTS = new Set(['scheduled', 'running', 'interrupted', ...TERMINAL_SUBAGENT_EVENTS]);

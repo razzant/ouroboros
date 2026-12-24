@@ -1595,6 +1595,43 @@ test('an unnumbered live end accepted for attempt 1 keeps that attempt\'s report
     });
 });
 
+test('that no cause was recorded is said last: of an attempt that left neither a report nor an error', async () => {
+    const UNRECORDED = 'The task was cut off before it could finish, and no cause was recorded.';
+    const frame = (offset, extra) => kidRow(offset, 'Subagent reader', { role: 'system', is_progress: true, system_type: 'subagent_terminal_notice',
+        subagent_event: 'failed', status: 'failed', ...extra });
+    const note = kidRow(10, 'Reading the second source.', { is_progress: true, narration: true, task_attempt: 1 });
+    const words = { report: [{ result: 'Two of three sources were read.' }, 'Two of three sources were read.'],
+        error: [{ error: 'The socket closed.' }, 'The socket closed.'] };
+    for (const numbered of [{ task_attempt: 1 }, {}]) {
+        const wordless = (room, seconds) => room.log({ type: 'task_done', task_id: 'kid', status: 'failed', ts: AT(seconds),
+            outcome_axes: { lifecycle: { status: 'failed' } }, ...numbered });
+        await kidRoom(() => ({ messages: [note] }), async (room) => {
+            await room.refresh();
+            wordless(room, 40);
+            assert.deepEqual([room.phase(), collapsedOf(room)], ['cancelled', UNRECORDED], 'its last step is no reason');
+        });
+        for (const [kind, [extra, said]] of Object.entries(words)) for (const first of [true, false]) {
+            await kidRoom(() => ({ messages: [note] }), async (room) => {
+                await room.refresh();
+                const spoke = () => room.live(frame(30, { ...extra, task_attempt: 1 }));
+                if (first) spoke();
+                wordless(room, 40);
+                if (!first) spoke();
+                assert.equal(collapsedOf(room), said, `its ${kind} ${first ? 'before' : 'after'} a wordless end ${JSON.stringify(numbered)}`);
+                wordless(room, 50);
+                assert.equal(collapsedOf(room), said, `its ${kind}, the end told twice`);
+            });
+        }
+    }
+    // The next attempt's wordless end takes nothing from the one before it.
+    await kidRoom(() => ({ messages: [note] }), async (room) => {
+        await room.refresh();
+        room.live(frame(30, { ...words.report[0], task_attempt: 1 }));
+        room.log({ type: 'task_done', task_id: 'kid', status: 'failed', ts: AT(50), task_attempt: 2, outcome_axes: { lifecycle: { status: 'failed' } } });
+        assert.equal(collapsedOf(room), UNRECORDED);
+    });
+});
+
 test('a later attempt\'s live end takes the earlier attempt\'s report off the answer, as a reload does (#4549)', async () => {
     await kidRoom(() => ({ messages: [kidRow(20, 'KID_REPORT', { ...ENDED, task_attempt: 1 })] }), async (room) => {
         await room.refresh();
