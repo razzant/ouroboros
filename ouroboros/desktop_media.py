@@ -166,11 +166,12 @@ def _window_past_the_proxy() -> None:
     on Linux hides no other proxy settings (``loopback_http`` says where it would)."""
     from urllib.request import getproxies_environment
 
-    both = f"{os.environ.get('no_proxy', '')},{os.environ.get('NO_PROXY', '')}"  # Go programs read the capital one first
-    exceptions = [part.strip() for part in both.split(",")]
-    if set(getproxies_environment()) - {"no"} and "*" not in exceptions:
-        names = dict.fromkeys([*filter(None, exceptions), "localhost", "127.0.0.1"])
-        os.environ["no_proxy"] = os.environ["NO_PROXY"] = ",".join(names)
+    if not {"http", "all"} & set(getproxies_environment()):  # the window opens plain http
+        return
+    for name, other in (("no_proxy", "NO_PROXY"), ("NO_PROXY", "no_proxy")):  # programs differ in which they read first
+        own = [part.strip() for part in (os.environ.get(name) or os.environ.get(other) or "").split(",")]
+        if "*" not in own:
+            os.environ[name] = ",".join(dict.fromkeys([*filter(None, own), "localhost", "127.0.0.1"]))
 
 
 def prepare_linux_bundle(bundle_dir) -> None:
