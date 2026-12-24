@@ -106,7 +106,8 @@ def test_an_explicit_route_without_access_stays_unavailable_not_rerouted(install
 
 
 @pytest.mark.parametrize("dotted, direct", [("claude-opus-4.6", "claude-opus-4-6"), ("claude-opus-5.5", "claude-opus-5-5"),
-                                            ("claude-sonnet-5.5", "claude-sonnet-5-5")])
+                                            ("claude-sonnet-5.5", "claude-sonnet-5-5"),
+                                            ("claude-haiku-4.5", "claude-haiku-4-5")])
 def test_spelling_migration_onto_the_exclusive_provider_is_not_a_generation_replacement(install, dotted, direct):
     from ouroboros.llm import LLMClient
 
@@ -118,8 +119,8 @@ def test_spelling_migration_onto_the_exclusive_provider_is_not_a_generation_repl
 
 
 def test_every_shipped_direct_default_is_reached_from_the_routers_spelling_of_the_same_model():
-    """The alias tables and the shipped defaults change together: the id the router lists for a model a direct key
-    proposes (Anthropic with a dot, Z.ai as ``z-ai``) moves onto exactly that proposal."""
+    """The id the router lists for a model a direct key proposes (Anthropic with a dot, Z.ai as ``z-ai``) moves onto
+    exactly that proposal; an id that differs from the provider's own in more than the dot stays as written."""
     import re
 
     from ouroboros.provider_models import ZAI_DIRECT_DEFAULTS, migrate_model_value
@@ -130,6 +131,7 @@ def test_every_shipped_direct_default_is_reached_from_the_routers_spelling_of_th
             listed = re.sub(r"-(\d+)-(\d+)$", r"-\1.\2", native) if provider == "anthropic" else native
             assert migrate_model_value(provider, f"{vendor}/{listed}") == direct
     assert migrate_model_value("aimlapi", "aimlapi::anthropic/claude-sonnet-5.5") == "aimlapi::anthropic/claude-sonnet-5.5"
+    assert migrate_model_value("anthropic", "anthropic/claude-3.7-sonnet") == "anthropic::claude-3.7-sonnet"
 
 
 def test_saved_blank_light_and_fallbacks_keep_their_meaning_end_to_end(install, monkeypatch):
@@ -160,6 +162,8 @@ def test_the_legacy_fallback_alias_still_serves_a_process_with_no_modern_chain(m
     pytest.param({"OPENAI_API_KEY": "k"}, OPENAI, {}, id='openai-raw-empty'),
     pytest.param({"OPENROUTER_API_KEY": "k"}, SHIPPED, {"TOTAL_BUDGET": 50.0}, id='openrouter-unrelated-key'),
     pytest.param({"GIGACHAT_ACCESS_TOKEN": "k"}, ("gigachat::GigaChat-2-Max",) * 3, None, id='gigachat-launch-token'),
+    pytest.param({"ANTHROPIC_API_KEY": "k", "GIGACHAT_ACCESS_TOKEN": "k"}, ANTHROPIC, None,
+                 id='a-key-beside-that-token'),
     pytest.param({"ANTHROPIC_API_KEY": "k"}, ANTHROPIC, {"OPENAI_BASE_URL": "https://forgotten.example/v1"},
                  id='anthropic-beside-an-address-without-its-key'),
 ])

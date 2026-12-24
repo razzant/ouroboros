@@ -183,7 +183,12 @@ def test_a_launch_token_makes_only_the_built_in_gigachat_serve_and_is_never_show
     monkeypatch.setenv("GIGACHAT_ACCESS_TOKEN", "launch-token")
     settings = {CONNECTIONS_KEY: [{"kind": "gigachat", "name": "corp", "user": "only-a-user"}]}
     assert configured_connections(settings) == [("gigachat", "")]
-    assert resolve_target("gigachat::GigaChat-2-Max", settings, require_configured=True)["api_key"] == ""
+    # Beside a key or a lane on this computer it recruits nobody, and a model that names GigaChat still runs on it.
+    assert configured_connections({**settings, "ANTHROPIC_API_KEY": "k"}) == [("anthropic", "")]
+    assert configured_connections({**settings, "USE_LOCAL_MAIN": True}) == []
+    for beside in ({}, {"ANTHROPIC_API_KEY": "k"}, {"USE_LOCAL_MAIN": True}):
+        target = resolve_target("gigachat::GigaChat-2-Max", {**settings, **beside}, require_configured=True)
+        assert target["api_key"] == ""
     with pytest.raises(ConnectionUnavailable):
         resolve_target("gigachat@corp::GigaChat-2-Max", settings)
 

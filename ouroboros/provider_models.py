@@ -807,22 +807,10 @@ DIRECT_PROVIDER_REVIEW_ROLES = {
     "aimlapi": ("main",),
 }
 
-# Direct-provider id spellings (with ``migrate_model_value``), shipped: a catalog confirms a current id, never a
-# saved spelling's intent. Retire an alias only through a documented window: removing one breaks upgrades,
-# guessing one silently reroutes.
-_ANTHROPIC_MODEL_ALIASES = {
-    "claude-opus-4.6": "claude-opus-4-6",
-    "claude-opus-4.7": "claude-opus-4-7",
-    "claude-opus-4.8": "claude-opus-4-8",
-    "claude-sonnet-4.6": "claude-sonnet-4-6",
-    "claude-opus-5.5": "claude-opus-5-5",
-    "claude-sonnet-5.5": "claude-sonnet-5-5",
-}
-
-
 def normalize_anthropic_model_id(model_id: str) -> str:
-    text = str(model_id or "").strip()
-    return _ANTHROPIC_MODEL_ALIASES.get(text, text)
+    """Anthropic's own spelling of a model: routers write a generation with a dot (``claude-opus-5.5``), its API with a
+    dash. The older order (``claude-3.7-sonnet``) and dated or suffixed ids are not respelled: those differ in more."""
+    return re.sub(r"\A(claude-[a-z]+-\d+)\.(\d+)\Z", r"\1-\2", str(model_id or "").strip())
 
 
 def migrate_model_value(provider: str, value: str) -> str:

@@ -165,8 +165,10 @@ def require_connection_credential(route: RouteParts, read: Reader, rows: tuple[d
     raise unavailable(route, refusal or "missing")
 
 
-def connection_configured(route: RouteParts, read: Reader, rows: Iterable[Mapping[str, Any]]) -> bool:
-    """Whether the connection ``route`` names can serve now: enabled, with its credential/endpoint."""
+def connection_configured(route: RouteParts, read: Reader, rows: Iterable[Mapping[str, Any]], *,
+                          launch: bool = True) -> bool:
+    """Whether the connection ``route`` names can serve now: enabled, with its credential/endpoint (``launch``:
+    ``_has_credential``)."""
     from ouroboros.llm_attempt import ConnectionUnavailable
 
     rows = tuple(rows)
@@ -174,7 +176,7 @@ def connection_configured(route: RouteParts, read: Reader, rows: Iterable[Mappin
         connection_values(route, read, rows)
     except ConnectionUnavailable:
         return False
-    return _has_credential(route, read, rows)
+    return _has_credential(route, read, rows, launch=launch)
 
 
 def connection_routes(rows: Iterable[Mapping[str, Any]]) -> list[RouteParts]:
@@ -193,10 +195,18 @@ def connection_routes(rows: Iterable[Mapping[str, Any]]) -> list[RouteParts]:
 
 
 def configured_connections(settings: Mapping[str, Any] | None = None) -> list[tuple[str, str]]:
-    """``(kind, name)`` of every connection that can serve now, in owner order (``name`` '' = built-in)."""
+    """``(kind, name)`` of every connection that can serve now, in owner order (``name`` '' = built-in). GigaChat's
+    launch token is access, not a choice: it stands here where nothing else serves, no key and no lane on this computer,
+    and beside either it takes no role by itself (a model that names GigaChat still runs on it)."""
     read, rows = settings_view(settings)
-    return [(route.kind, route.connection) for route in connection_routes(rows)
-            if connection_configured(route, read, rows)]
+
+    def serving(launch: bool) -> list[tuple[str, str]]:
+        return [(route.kind, route.connection) for route in connection_routes(rows)
+                if connection_configured(route, read, rows, launch=launch)]
+
+    here = any(_text(read(key, "")).lower() in {"1", "true", "yes", "on"}
+               for key in ("USE_LOCAL_MAIN", "USE_LOCAL_LIGHT", "USE_LOCAL_FALLBACK"))
+    return serving(False) or ([] if here else serving(True))
 
 
 def model_connection_profile(model: str, settings: Mapping[str, Any] | None = None,
