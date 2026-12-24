@@ -1496,14 +1496,12 @@ def _settle_pending_record(data_dir: Any, outcome: Dict[str, Any], *, phase: str
     """Retire only a recorded, settled (for its stated scope) or unsupported outcome.
     Otherwise carry the last outcome and remaining pid/birth identities to the next pass.
     One that was not read keeps its exact bytes: whom it names is still owed."""
+    outcome.update({"pending_retired": False} if readable else {
+        "pending_retired": False, "pending_record": "unreadable", "settled": False})
+    outcome["recorded"] = recorded = _record_panic_outcome(data_dir, outcome, phase=phase)
     if not readable:
-        outcome.update(pending_record="unreadable", settled=False, pending_retired=False)
-        outcome["recorded"] = _record_panic_outcome(data_dir, outcome, phase=phase)
         return
-    pending = panic_sweep_pending_path(data_dir)
-    recorded = _record_panic_outcome(data_dir, outcome, phase=phase)
-    final = outcome.get("coverage") == COVERAGE_UNSUPPORTED
-    outcome["recorded"] = recorded
+    pending, final = panic_sweep_pending_path(data_dir), outcome.get("coverage") == COVERAGE_UNSUPPORTED
     if recorded and (outcome.get("settled") or final):
         try:
             pending.unlink(missing_ok=True)
@@ -1511,7 +1509,6 @@ def _settle_pending_record(data_dir: Any, outcome: Dict[str, Any], *, phase: str
             return
         except OSError:
             log.warning("panic sweep pending record could not be retired; it is kept", exc_info=True)
-    outcome["pending_retired"] = False
     known = _known_members(outcome)
     try:
         update_json_locked(pending, strict_existing_dict=False, mutator=lambda current: {
@@ -1535,7 +1532,8 @@ def panic_scope_census(data_dir: Any, *, exclude: Optional[Iterable[int]] = None
     excluded = set(panic_census_exclusions() if exclude is None else {int(pid) for pid in exclude})
     pending, known, readable = panic_sweep_pending_path(data_dir), [], False
     try:
-        known, readable = _saved_members(read_json_strict(pending, anew=True)), True
+        record, readable = read_json_strict(pending, anew=True), True
+        known = _saved_members(record) if _panic_record_readable(record) else []
         pending.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(pending, {"requested_at": utc_now_iso(), "marker_role": "installation",
                                     "server_pid": os.getpid(), "excluded": sorted(excluded), "known_members": known})

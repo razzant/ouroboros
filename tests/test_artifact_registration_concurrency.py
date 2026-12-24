@@ -109,13 +109,16 @@ def test_a_result_list_that_was_not_read_keeps_every_earlier_result(one_result, 
     with monkeypatch.context() as patch:
         patch.setattr(Path, "read_text", lambda *_a, **_k: (_ for _ in ()).throw(OSError("injected")))
         for ask in (lambda: artifacts.copy_file_to_task_artifacts(ctx, source),
-                    lambda: artifacts.registered_source_capture(ctx, source),
-                    lambda: artifacts.store_task_artifact_bytes(ctx.drive_root, ctx.task_id, "third.bin", b"3")):
+                    lambda: artifacts.registered_source_capture(ctx, source)):
             with pytest.raises(OSError):
                 ask()
         assert manifest.read_bytes() == before and sorted(p.name for p in root.iterdir()) == [manifest.name], "a stray copy"
+        with pytest.raises(OSError):  # a picture that was paid for: its bytes land, only the list has to be asked again
+            artifacts.store_task_artifact_bytes(ctx.drive_root, ctx.task_id, "third.bin", b"3")
+        assert manifest.read_bytes() == before and (root / "third.bin").read_bytes() == b"3"
     assert artifacts.copy_file_to_task_artifacts(ctx, source)["name"] == "second.txt"
-    assert set(json.loads(manifest.read_text())["artifacts"]) == {"first.txt", "second.txt"}
+    artifacts.store_task_artifact_bytes(ctx.drive_root, ctx.task_id, "third.bin", b"3")
+    assert set(json.loads(manifest.read_text())["artifacts"]) == {"first.txt", "second.txt", "third.bin"}
 
 
 @pytest.mark.parametrize("left", [b"", b'{"schema_version": 1, "artifacts": {"first'])
