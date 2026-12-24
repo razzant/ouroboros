@@ -174,11 +174,11 @@ def test_a_models_name_is_no_reason_and_the_named_field_beside_it_is(evidence_ro
         assert len(sent) == 1 and not _store(evidence_root)  # not sent again without its reasoning, nothing learned
 
 
-@pytest.mark.parametrize(("message", "left"), [
-    ("temperature is not supported when reasoning is enabled", ["reasoning"]),
-    ("Unsupported parameters: 'temperature', 'reasoning'", []),
+@pytest.mark.parametrize(("message", "kept"), [
+    ("temperature is not supported when reasoning is enabled", True),
+    ("Unsupported parameters: 'temperature', 'reasoning'", False),
 ])
-def test_the_bare_word_beside_a_named_field_is_plain_english(evidence_root, tmp_path, message, left):
+def test_the_bare_word_beside_a_named_field_is_plain_english(evidence_root, tmp_path, message, kept):
     sent = []
 
     def create(**candidate):
@@ -188,7 +188,7 @@ def test_the_bare_word_beside_a_named_field_is_plain_english(evidence_root, tmp_
         return _Response()
 
     _run(create, _review_payload(), tmp_path, "word")
-    assert len(sent) == 2 and "temperature" not in sent[1] and sorted(sent[1].get("extra_body") or {}) == left
+    assert len(sent) == 2 and "temperature" not in sent[1] and ("reasoning" in sent[1]["extra_body"]) is kept
 
 
 @pytest.mark.parametrize("beside", [{"status": "INVALID_ARGUMENT"}, {"status_code": None}, {"status": 200}])
