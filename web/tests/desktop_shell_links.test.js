@@ -379,7 +379,7 @@ test('the parent pywebviewready listener is released when the framed document un
 test('Open is silent, an edited copy is said and leads to its folder; a shell that clears its copies saves to Downloads', async () => {
     const prior = globalThis.window;
     const calls = [], said = [];
-    const toast = (message, tone, options = {}) => { said.push([message, tone, options.action ?? null, options.ttl, options.replace]); return `notice ${message}`; };
+    const toast = (message, tone, options = {}) => { said.push([message, tone, options.action ?? null, options.ttl, options.replace, options.translate]); return `notice ${message}`; };
     const bridge = (method, answer) => async (...args) => { calls.push([method, ...args]); return answer; };
     const gate = '/api/files/download?path=r.docx', own = '/api/tasks/t/artifacts/r.docx', name = 'r {name}.docx';
     const kept = '/data/opened_files/r-0123456789ab/r.docx';
@@ -397,9 +397,10 @@ test('Open is silent, an edited copy is said and leads to its folder; a shell th
         assert.deepEqual([calls.splice(0), said], [[['open', own, name]], []], 'the document in its program is the answer');
 
         await open(keeping(true));
-        const [message, tone, action, ttl] = said.pop();
+        const [message, tone, action, ttl, , translate] = said.pop();
         const words = `Opened your edited copy of ${name}. Download gives the original.`;
         assert.deepEqual([message, tone, action.label, ttl], [words, 'info', 'Show file', 0], 'it waits: another program is in front now');
+        assert.equal(translate, false, 'the name in it is never read as interface text');
         await action.run();
         assert.deepEqual([calls.splice(0), said], [[['open', own, name], ['show', kept]], []]);
         await open(keeping(true, { ok: false, error: 'gone' }));
@@ -416,7 +417,7 @@ test('Open is silent, an edited copy is said and leads to its folder; a shell th
         // An older launcher answers Open too, and erases that copy with its changes at its next start: never asked for it.
         assert.equal((await open(older)).native, true);
         assert.deepEqual(calls.splice(0), [['download', gate, name, true]]);
-        assert.deepEqual(said.pop().slice(0, 2), ['Saved to Downloads: r-1.docx', 'ok'], 'by the name the file took');
+        assert.deepEqual(said.pop().slice(0, 4), ['Saved to Downloads: r-1.docx', 'ok', null, 0], 'by the name the file took, and it waits as well');
     } finally {
         globalThis.window = prior;
     }
@@ -425,8 +426,8 @@ test('Open is silent, an edited copy is said and leads to its folder; a shell th
 test('the notice of earlier changes starts its time when the person is back at the window, and waits under the pointer', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const prior = globalThis.window, heard = [];
-    let over = true, closed = 0;
-    const notice = { isConnected: true, matches: () => over, querySelector: () => ({ click() { closed += 1; notice.isConnected = false; } }) };
+    let over = true, held = true, closed = 0;
+    const notice = { isConnected: true, matches: () => over, parentElement: { hasAttribute: (name) => name === 'data-held' && held }, querySelector: () => ({ click() { closed += 1; notice.isConnected = false; } }) };
     globalThis.window = { addEventListener: (...args) => heard.push(args),
         pywebview: { api: { show_file() {}, open_file_with_default_app: async () => ({ ok: true, edited: true, path: '/data/opened_files/r/r.docx' }) } } };
     try {
@@ -437,6 +438,9 @@ test('the notice of earlier changes starts its time when the person is back at t
         t.mock.timers.tick(6000);
         assert.equal(closed, 0, 'the pointer is on it');
         over = false;
+        t.mock.timers.tick(6000);
+        assert.equal(closed, 0, 'a dialog covers it');
+        held = false;
         t.mock.timers.tick(6000);
         assert.equal(closed, 1);
     } finally {

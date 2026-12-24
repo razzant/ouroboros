@@ -87,8 +87,8 @@ export async function openListedFile(path) {
 }
 
 /** What the desktop app saved, by the name the file really took (`report-1.docx` beside an older `report.docx`). */
-export function saySaved(result, filename, toast = showToast) {
-    if (result?.native) toast(fmt('Saved to Downloads: {name}', { name: String(result.path || filename).split(/[\\/]/).pop() }), 'ok', { translate: false });
+export function saySaved(result, filename, toast = showToast, options = {}) {
+    return result?.native ? toast(fmt('Saved to Downloads: {name}', { name: String(result.path || filename).split(/[\\/]/).pop() }), 'ok', { translate: false, ...options }) : null;
 }
 
 /** Another program came to the front as this was said: its time starts when the person is back at this window. */
@@ -109,8 +109,9 @@ export async function openViaHostBridge(url, filename = 'file', { browserUrl = '
     const api = shellBridgeApi(window);
     if (api) {
         // The page updates with the managed repo, the desktop app at its next start, an old package only with a new
-        // installation. One without `show_file` keeps an opened document in a temporary folder and clears it, changes included, at its next
-        // start: there the document goes to Downloads, which every launcher since v5.5.0 can save to and open from.
+        // installation. One without `show_file` keeps an opened document in a temporary folder and clears it, changes
+        // included, at its next start: there the document goes to Downloads, which every launcher since v5.5.0 can save to
+        // and open from.
         const keeps = Boolean(api.show_file && api.open_file_with_default_app);
         // With neither method (a launcher older than both) window.open would only answer through the page.
         const result = keeps ? await api.open_file_with_default_app(browserUrl || url, filename)
@@ -124,7 +125,7 @@ export async function openViaHostBridge(url, filename = 'file', { browserUrl = '
             : result.beside ? fmt('Opened {name}. You also saved {other} beside it.', { name: filename, other: result.beside }) : '';
         if (yours) editedNotice = leavesOnceSeen(toast(yours, 'info',
             { translate: false, ttl: 0, replace: editedNotice, action: { label: fmt('Show file'), run: () => showOpenedFiles(result.path, toast) } }));
-        else if (!keeps) saySaved(opened, filename, toast);
+        else if (!keeps) leavesOnceSeen(saySaved(opened, filename, toast, { ttl: 0 }));
         return opened;
     }
     // True web / non-desktop: open in a new tab. This never navigates the app

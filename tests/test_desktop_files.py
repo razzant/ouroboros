@@ -57,10 +57,11 @@ def _files(root: pathlib.Path) -> dict[str, bytes]:
     return {str(path.relative_to(root)): path.read_bytes() for path in sorted(root.rglob("*")) if path.is_file()} if root.is_dir() else {}
 
 
-def _prune(shell, days_later: float = 8, retention: int = 7) -> tuple[int, int]:
-    """The cleanup as it runs that many days from now: how many documents it removed and how many folders stand."""
+def _prune(shell, days_later: float = 8, retention: int = 7, owes: bool = True) -> tuple[int, int]:
+    """The cleanup as it runs that many days from now: how many documents it removed and how many folders stand. It owes a
+    pass of its own for what still has a term to wait, and none for what it found to be the person's."""
     report = desktop_files.prune_unchanged_copies(shell.data, retention, now=time.time() + days_later * DAY)
-    assert ("next_due" in report) is bool(report["kept"]) and report.get("next_due", time.time() + 8 * DAY) > time.time(), report
+    assert ("next_due" in report) is bool(owes and report["kept"]) and report.get("next_due", time.time() + 8 * DAY) > time.time(), report
     return report["removed"], report["kept"]
 
 
@@ -72,7 +73,7 @@ def test_an_edited_copy_outlives_every_cleanup_and_opens_again_with_its_changes(
     assert copy.parent.name.startswith("report.docx-") and StorageCounter().projection(shell.data)["opened_files"] is True
     copy.write_bytes(b"my words")
 
-    assert _prune(shell, days_later=400) == (0, 1) and _files(shell.data) == {str(copy.relative_to(shell.data)): b"my words"}
+    assert _prune(shell, days_later=400, owes=False) == (0, 1) and _files(shell.data) == {str(copy.relative_to(shell.data)): b"my words"}
     again = shell.api.open_file_with_default_app(REPORT, "report.docx")
     assert again == {"ok": True, "path": str(copy), "edited": True, "beside": ""} and copy.read_bytes() == b"my words"
     assert len(_files(shell.data)) == 1, "one copy of one document, however often it is opened"
@@ -95,7 +96,7 @@ def test_an_unchanged_copy_goes_a_term_after_it_was_last_opened_and_its_folder_a
     assert _prune(shell, days_later=6) == (0, 1) and copy.parent.is_dir(), "the emptied folder waits a term of its own"
     # A program that still held the document saves it now: it is the person's from here on.
     copy.write_bytes(b"typed for a week, saved today")
-    assert _prune(shell, days_later=400) == (0, 1) and copy.is_file()
+    assert _prune(shell, days_later=400, owes=False) == (0, 1) and copy.is_file()
     copy.unlink()
     (copy.parent.parent / ".DS_Store").write_bytes(b"Show files leads here")
     assert _prune(shell) == (0, 0) and StorageCounter().projection(shell.data)["opened_files"] is False, "with the last of them the place goes, and its row"
@@ -112,7 +113,7 @@ def test_whatever_stands_beside_a_copy_keeps_it_and_is_read_once_a_term(shell, m
     before, read, digest = _files(shell.data), [], desktop_files._digest
     monkeypatch.setattr(desktop_files, "_digest", lambda path: read.append(path) or digest(path))
     os.utime(copy.parent, (time.time() - 30 * DAY,) * 2)
-    assert _prune(shell, days_later=0) == (0, 1) and read and _files(shell.data) == before
+    assert _prune(shell, days_later=0, owes=False) == (0, 1) and read and _files(shell.data) == before
     read.clear()
     assert _prune(shell, days_later=0) == _prune(shell, days_later=6) == (0, 1) and read == []
 
@@ -129,7 +130,23 @@ def test_a_document_saved_while_the_cleanup_reads_it_stays(shell, monkeypatch):
         return read
 
     monkeypatch.setattr(desktop_files, "_digest", overtaken)
-    assert _prune(shell) == (0, 1) and copy.read_bytes() == b"my words"
+    assert _prune(shell, owes=False) == (0, 1) and copy.read_bytes() == b"my words"
+
+
+def test_the_maintenance_job_clears_the_copies_nobody_changed(shell, monkeypatch):
+    from ouroboros import maintenance_retirement
+
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(shell.data))
+    shell.served["/api/tasks/t/artifacts/other.docx"] = b"other"
+    edited, plain = (pathlib.Path(shell.api.open_file_with_default_app(f"/api/tasks/t/artifacts/{name}", name)["path"])
+                     for name in ("report.docx", "other.docx"))
+    edited.write_bytes(b"my words")
+    for copy in (edited, plain):
+        os.utime(copy.parent, (1, 1))
+    (shell.data / "state").mkdir(exist_ok=True)
+    maintenance_retirement.record_startup(shell.data, gaps=True)
+    maintenance_retirement.run(shell.data, lambda: False)
+    assert edited.read_bytes() == b"my words" and not plain.exists()
 
 
 def test_what_cannot_be_read_or_is_not_ours_is_never_taken_for_unchanged_or_changed(shell, monkeypatch):
@@ -146,7 +163,7 @@ def test_what_cannot_be_read_or_is_not_ours_is_never_taken_for_unchanged_or_chan
         return digest(path)
 
     monkeypatch.setattr(desktop_files, "_digest", held)
-    assert _prune(shell) == (0, 2) and _files(shell.data) == before
+    assert _prune(shell, owes=False) == (0, 2) and _files(shell.data) == before
     assert (shell.data / "opened_files" / "My empty folder").is_dir()
     assert shell.api.open_file_with_default_app(REPORT, "report.docx")["edited"] is False, "not known to be edited, not said to be"
 
@@ -181,14 +198,17 @@ def test_show_file_opens_the_folder_of_an_opened_copy_and_no_other_place(shell, 
     shell.opened.pop()
     hidden = shell.api.open_file_with_default_app(REPORT, ".env")
     assert pathlib.Path(hidden["path"]).name == ".env" and not pathlib.Path(hidden["path"]).parent.name.startswith("."), "a folder a file manager shows"
-    shell.opened.pop()
+    dotted = shell.api.open_file_with_default_app(REPORT, "..txt")
+    assert pathlib.Path(dotted["path"]).parent.name.startswith("txt-")
+    del shell.opened[-2:]
     gone = shell.data / "opened_files" / "gone-0123456789ab" / "gone.docx"
-    for elsewhere in (tmp_path / "elsewhere", shell.data / "settings.json", copy.parent / ".." / ".." / "memory" / "x", gone):
+    for elsewhere in (tmp_path / "elsewhere", shell.data / "settings.json", copy.parent / ".." / ".." / "memory" / "x",
+                      copy.parent / ".." / ".." / "x", gone):
         assert shell.api.show_file(str(elsewhere))["ok"] is False
     assert len(shell.opened) == 2
 
 
-@pytest.mark.parametrize("answers, opened", [(1, False), (0, True), (None, True)])
+@pytest.mark.parametrize("answers, opened", [(1, False), ("windows", False), (0, True), (None, True)])
 def test_a_file_no_program_opens_is_said_not_passed_for_opened(shell, monkeypatch, answers, opened):
     """The system's helper exits with an error when it knows no program; one that holds on has found it."""
     class Helper:
@@ -197,9 +217,14 @@ def test_a_file_no_program_opens_is_said_not_passed_for_opened(shell, monkeypatc
                 raise subprocess.TimeoutExpired("xdg-open", timeout)
             return answers
 
-    monkeypatch.setattr(desktop_files, "open_path_external", lambda _path: Helper())
+    def windows(_path):
+        raise type("WindowsError", (OSError,), {"winerror": 1155})("[WinError 1155] No application is associated with the specified file")
+
+    monkeypatch.setattr(desktop_files, "open_path_external", windows if answers == "windows" else lambda _path: Helper())
     answer = shell.api.open_file_with_default_app(REPORT, "data.parquet")
     assert answer["ok"] is opened and (opened or answer["error"] == "no program on this computer opens data.parquet")
+    folder = shell.api.show_file()
+    assert folder["ok"] is opened and (opened or folder["error"] == "The folder could not be opened.")
 
 
 def test_open_externally_opens_the_listed_file_itself_and_only_what_the_server_would_read(shell):

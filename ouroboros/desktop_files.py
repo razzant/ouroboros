@@ -99,7 +99,7 @@ def open_copy(data_root: Any, filename: Any, write: Write) -> Dict[str, Any]:
     with _whole(root, name, write) as staged:
         digest = _digest(staged)
         said = pathlib.PurePath(name)  # a leading dot would hide the folder
-        copy = root / f"{said.stem.lstrip('.')[:_STEM_CHARS]}{said.suffix[:_SUFFIX_CHARS]}-{digest}" / name
+        copy = root / f"{(said.stem[:_STEM_CHARS] + said.suffix[:_SUFFIX_CHARS]).lstrip('.')}-{digest}" / name
         copy.parent.mkdir(mode=0o700, exist_ok=True)
         try:
             publish_new(staged, copy)
@@ -117,8 +117,8 @@ def prune_unchanged_copies(data_root: Any, retention_days: Optional[int] = None,
     """Remove the copies nobody changed, a retention term after they were last opened; everything else stays.
 
     Every file in a copy's folder must still be the document delivered: an edit, a file saved beside it or an editor's lock
-    keeps them all, and they are read again a term later, not at every pass. The emptied folder waits one term more: a
-    program that still holds the document saves it by its path. With nothing left the whole place goes."""
+    keeps them all; they are read again a term later at the earliest, by a pass owed for something else. The emptied folder
+    waits one term more: a program that still holds the document saves it by its path. With nothing left the whole place goes."""
     days = get_gc_retention_days() if retention_days is None else retention_days
     cutoff, report, root = age_cutoff(days, now), {"removed": 0, "kept": 0}, pathlib.Path(data_root) / OPENED_DIR
     for folder in sorted(root.iterdir()) if root.is_dir() else ():
@@ -129,15 +129,16 @@ def prune_unchanged_copies(data_root: Any, retention_days: Optional[int] = None,
             entries = list(folder.iterdir())
             documents = [path for path in entries if path.name not in _FOLDER_LITTER]
             if folder.stat().st_mtime < cutoff:
-                if all(_unchanged(path, named[1]) for path in documents):
-                    for path in documents or entries:
-                        path.unlink()
-                    report["removed"] += len(documents)
-                    if not documents:
-                        folder.rmdir()
-                        continue
-                else:
+                if not all(_unchanged(path, named[1]) for path in documents):
                     os.utime(folder)
+                    report["kept"] += 1
+                    continue
+                for path in documents or entries:
+                    path.unlink()
+                report["removed"] += len(documents)
+                if not documents:
+                    folder.rmdir()
+                    continue
             report["kept"] += 1
             keep_until(report, folder.stat().st_mtime, days)
     with contextlib.suppress(OSError):
@@ -152,10 +153,16 @@ def prune_unchanged_copies(data_root: Any, retention_days: Optional[int] = None,
 def _hand_over(path: pathlib.Path) -> None:
     """Open a path in the system's own program for it. ``open`` and ``xdg-open`` answer at once when there is none; one
     still running has found a program."""
-    started = open_path_external(path)
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        if started is not None and started.wait(timeout=3):
-            raise OSError(f"no program on this computer opens {path.name}")
+    try:
+        started = open_path_external(path)
+        if started is None or not started.wait(timeout=3):
+            return
+    except subprocess.TimeoutExpired:
+        return
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1155:  # Windows' own answer for a kind of file no program opens
+            raise
+    raise OSError("The folder could not be opened." if path.is_dir() else f"no program on this computer opens {path.name}")
 
 
 def _said(exc: Exception) -> str:
@@ -245,8 +252,8 @@ class FileBridge:
     def show_file(self, path: str = "") -> dict:
         """Open the folder of an opened copy in the system's file manager; without ``path``, the folder of them all."""
         def act() -> Dict[str, Any]:
-            root = pathlib.Path(self._data_root) / OPENED_DIR
-            folder = pathlib.Path(path).parent if path else root
+            root = (pathlib.Path(self._data_root) / OPENED_DIR).resolve()
+            folder = pathlib.Path(path).parent.resolve() if path else root
             if folder != root and folder.parent != root:
                 raise ValueError("Only the folder of an opened document can be shown.")
             if not folder.is_dir():

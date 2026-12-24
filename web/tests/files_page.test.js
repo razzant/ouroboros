@@ -7,6 +7,7 @@ import { domDouble } from './dom_double.js';
 const { doc } = domDouble({ parseHtml: true });
 const disk = { 'clients.csv': 'name;phone\nAnna;1\nBoris;2\n', 'january.csv': 'January' };
 const links = { 'latest.csv': 'january.csv' };
+let reading = null, cut = false;
 const opened = [], storage = { getItem: () => null, setItem() {}, removeItem() {} };
 const win = Object.assign(doc.defaultView, {
     document: doc, window: doc.defaultView, localStorage: storage, sessionStorage: storage,
@@ -24,9 +25,10 @@ const win = Object.assign(doc.defaultView, {
         }
         const sent = body ? JSON.parse(body) : {}, asked = sent.path ?? url.searchParams.get('path') ?? '.', path = links[asked] ?? asked;
         if (what === 'write') disk[path] = sent.content;
+        if (what === 'read') reading?.();
         return Response.json(what === 'list'
             ? { root_path: '/me', path: '.', parent_path: '.', breadcrumb: [], entries: [...Object.keys(disk), ...Object.keys(links)].map((name) => ({ name, path: name, type: 'file', size: 9, is_symlink: name in links })) }
-            : { path, name: path, display_path: `/me/${path}`, size: disk[path].length, is_text: true, truncated: false, read_only: [], content: disk[path] });
+            : { path, name: path, display_path: `/me/${path}`, size: disk[path].length, is_text: true, truncated: cut, read_only: cut ? ['size'] : [], content: disk[path] });
     },
 });
 Object.assign(globalThis, { document: doc, window: win, fetch: win.fetch, localStorage: storage, sessionStorage: storage, matchMedia: win.matchMedia,
@@ -77,7 +79,21 @@ test('Open externally hands over the file itself, so back in front the page show
     await back();
     assert.deepEqual([status(), at('.files-editor').value], ['This file changed after this draft began; Save replaces those changes.', 'name;phone\nAnna;5\nBoris;777\n']);
     assert.equal(disk['clients.csv'], 'saved in Excel');
-    type('Anna;5', 'Anna;111');  // taken back: nothing is left to ask about
+    // Taken back, there is nothing to keep: the page reads the file. A letter typed while it reads is a draft again.
+    type('Anna;5', 'Anna;111');
+    let reads = 0;
+    reading = () => { if (++reads === 2) type('Anna;111', 'Anna;7'); };
+    await back();
+    reading = null;
+    assert.deepEqual([status(), at('.files-editor').value], ['This file changed after this draft began; Save replaces those changes.', 'name;phone\nAnna;7\nBoris;777\n']);
+    type('Anna;7', 'Anna;111');
+    await back();
+    assert.equal(at('.files-editor').value, 'saved in Excel');
+    // The same beginning of a file grown past what the page reads: no longer one to edit here.
+    cut = true;
+    await back();
+    assert.deepEqual([at('.files-editor'), at('#files-save').hidden], [null, true]);
+    cut = false;
 });
 
 test('of files dropped together the others land, and one line says how many, which did not and why', async () => {
@@ -94,4 +110,10 @@ test('of files dropped together the others land, and one line says how many, whi
     assert.equal((await drop('c.txt', 'd.txt'))[0], 'Upload complete: c.txt, d.txt in ..');
     assert.equal((await drop('a.txt', 'b.txt'))[0], 'Not uploaded: a.txt, b.txt. File already exists: a.txt');
     assert.equal((await drop('a.txt'))[0], 'File already exists: a.txt', 'one alone fails as it always did');
+});
+
+test('a browser has no program to open a file in: Download stands alone', async () => {
+    delete win.pywebview;
+    await press(row('clients.csv'));
+    assert.deepEqual([at('#files-open-external').hidden, at('#files-download').hidden], [true, false]);
 });

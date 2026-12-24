@@ -554,9 +554,10 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         const { editorPath: path, editorOriginal: original } = state;
         if (state.editorIsNew || state.editorSaving || !path) return;
         const data = await fetchJson(`/api/files/read?${new URLSearchParams({ path })}`).catch(() => null);
-        if (!data || state.editorPath !== path || state.editorOriginal !== original || (data.is_text && (data.content || '') === original)) return;
-        if (state.editorDirty) showStatus('This file changed after this draft began; Save replaces those changes.', 'warn');
-        else await loadFile(state.selectedPath, true).catch(showError);
+        if (!data || state.editorPath !== path || state.editorOriginal !== original) return;
+        if (data.is_text && (data.content || '') === original && Boolean(data.truncated) !== state.editorWritable) return;
+        if (!state.editorDirty) await loadFile(state.selectedPath, true).catch(showError);
+        if (state.editorDirty && state.editorPath === path) showStatus('This file changed after this draft began; Save replaces those changes.', 'warn');
     }
 
     // `text` is an English template (or a fact, or several) and `params` its values: names, paths and diagnostics stay as given.
