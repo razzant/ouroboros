@@ -351,11 +351,14 @@ def test_precreate_handshake_waits_only_for_unanswered_transport(setup, monkeypa
         assert all(row["state"] == "released" for row in ledger(root))
 
 
+@pytest.mark.parametrize("pressed", ["owner_stop", "owner_pause"])
 @pytest.mark.parametrize(("code", "bound"), [("daemon_starting", "startup_wait_sec"),
                                              ("daemon_recovery_only", "admission_wait_sec")])
-def test_stop_ends_the_wait_for_a_starting_engine_after_its_turn(setup, monkeypatch, code, bound):
-    """A start or a recovery may take minutes while the call has forty-five: Stop is asked between its turns."""
-    _root, gateway, client = setup
+def test_stop_and_pause_end_the_wait_for_a_starting_engine_after_its_turn(setup, monkeypatch, code, bound, pressed):
+    """A start or a recovery may take minutes while the call has forty-five: both are asked between its turns."""
+    from ouroboros import llm_attempt, owner_pause
+
+    root, gateway, client = setup
     clock = [0.0]
     monkeypatch.setattr(transport, "time", SimpleNamespace(
         monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
@@ -365,9 +368,13 @@ def test_stop_ends_the_wait_for_a_starting_engine_after_its_turn(setup, monkeypa
         raise ClaudexorUnavailable(code, "still starting", status_code=503)
 
     monkeypatch.setattr(transport, "ensure_owned_gateway", still_starting)
-    with pytest.raises(transport.ClaudexorModelNotDispatched) as stopped:
-        client.chat([], MODEL, timeout=2700, model_poll_control=lambda: "owner_stop" if clock[0] >= 1 else None)
-    assert stopped.value.code == "model_operation_interrupted" and clock[0] < 21 and not gateway.creates
+    monkeypatch.setattr(owner_pause, "scope_fence", lambda: (
+        {"state": "closed"} if pressed == "owner_pause" and clock[0] >= 1 else {}))
+    with pytest.raises((transport.ClaudexorModelNotDispatched, llm_attempt.PhysicalDispatchInterrupted)) as ended:
+        client.chat([], MODEL, timeout=2700, model_poll_control=lambda: (
+            pressed if pressed == "owner_stop" and clock[0] >= 1 else None))
+    assert ended.value.control_reason == pressed and clock[0] < 21 and not gateway.creates
+    assert [row["state"] for row in ledger(root)] == ["released"]
 
 
 @pytest.mark.parametrize(("content", "asynchronous"), [

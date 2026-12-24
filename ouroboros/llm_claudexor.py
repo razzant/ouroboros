@@ -680,7 +680,7 @@ class _ModelInvocation:
         scope = current_usage_scope()
         self.task_id = scope.task_id if scope else ""
         self.check_control()
-        from ouroboros.model_concurrency import note_engine_wait
+        from ouroboros.model_concurrency import engine_wait_turn
         started, noted, last_error = time.monotonic(), None, None
         deadline = started + self.timeout
         try:
@@ -706,7 +706,7 @@ class _ModelInvocation:
                         error.observation_timeout or error.code in {*DAEMON_UNANSWERED_CODES, "daemon_recovery_only"})
                     if not unanswered or time.monotonic() >= deadline:
                         raise
-                    last_error, noted = error, note_engine_wait(started, noted, error.code, engine)
+                    last_error, noted = error, engine_wait_turn(started, noted, error.code, engine)
                     self.close()
                     time.sleep(min(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC, max(0, deadline - time.monotonic())))
             self.admit_role()  # what this call carries must be consented for the recipient reached

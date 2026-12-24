@@ -294,15 +294,25 @@ def note_wait(started: float, noted: float | None, *said: Any, patient: bool = F
     return now
 
 
-def note_engine_wait(started: float, noted: float | None, code: str, server_engine: str = "") -> float | None:
-    """The same for a call whose own Claudexor engine did not answer yet: a live process at work on it is said at once,
-    any other silence once it has lasted a note interval. Another computer's engine is not this one's to report."""
-    if server_engine:
-        return noted
+def _end_wait_under_pause() -> None:
+    """A send that still waits has started nothing at its provider, so Pause ends its wait, whoever holds it already;
+    an unreadable fence is no Pause and names its gap."""
+    from ouroboros.llm_attempt import _PhysicalSendNotStarted
+    from ouroboros.owner_pause import RAIL_OWNER_PAUSE, scope_fence
+
+    if fence := scope_fence():
+        raise _PhysicalSendNotStarted(fence["reason"] if fence.get("state") == "unknown" else RAIL_OWNER_PAUSE)
+
+
+def engine_wait_turn(started: float, noted: float | None, code: str, server_engine: str = "") -> float | None:
+    """One more turn of a call's wait for its Claudexor engine, nothing of it sent: Pause ends the wait, and the work
+    is told of a live process at work on that engine after the first turn, of any other silence after a note interval."""
+    _end_wait_under_pause()
+    engine = f"Claudexor engine on {server_engine}" if server_engine else "local Claudexor engine"
     work = {"runtime_install_in_progress": "being installed", "daemon_starting": "still starting",
             "daemon_recovery_only": "still starting"}.get(code)
-    return note_wait(started, noted, False, f"The local Claudexor engine is {work or 'not answering'}; this request "
-                     "waits for it", patient=not work)
+    return note_wait(started, noted, False, f"The {engine} is {work or 'not answering'}; this request waits for it",
+                     patient=not work)
 
 
 @contextlib.contextmanager
@@ -424,13 +434,8 @@ class _Waiter:
             raise ModelSlotCancelled(f"Model slot wait cancelled before dispatch{self._subject()}; the request was not sent")
         if self.check is not None:
             self.check()
-            from ouroboros.owner_pause import RAIL_OWNER_PAUSE, scope_fence
-            from ouroboros.llm_attempt import _PhysicalSendNotStarted
-
-            # Accounting's executor handoff precedes this queue. A queued waiter has not started provider
-            # work, so Pause still cancels admission; an unreadable fence is no Pause and names its gap.
-            if self.path is not None and (fence := scope_fence()):
-                raise _PhysicalSendNotStarted(fence["reason"] if fence.get("state") == "unknown" else RAIL_OWNER_PAUSE)
+            if self.path is not None:  # accounting's executor handoff precedes this queue
+                _end_wait_under_pause()
         return self.time_left()
 
     def time_left(self):

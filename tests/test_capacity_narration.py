@@ -103,20 +103,30 @@ def test_a_queued_send_tells_its_work_that_it_waits_and_keeps_its_model():
     assert usage == {loop_transport.SLOT_WAITED_KEY: 780.0}
 
 
-def test_a_call_for_its_engine_says_at_once_that_it_starts_and_a_silence_after_an_interval(monkeypatch):
+def test_a_call_for_its_engine_tells_of_a_start_and_of_a_silence_after_an_interval_until_a_pause(monkeypatch):
+    from ouroboros import owner_pause
+    from ouroboros.llm_attempt import _PhysicalSendNotStarted
+
     clock, said = SimpleNamespace(now=1.0), []
     monkeypatch.setattr(mc, "time", SimpleNamespace(monotonic=lambda: clock.now))
     with mc.slot_wait_notes(loop_transport.slot_wait_note(said.append)):
-        noted = mc.note_engine_wait(0.0, None, "daemon_unreachable")
+        noted = mc.engine_wait_turn(0.0, None, "daemon_unreachable")
         assert noted is None and not said  # a moment's silence is not worth a line
-        noted = mc.note_engine_wait(0.0, noted, "daemon_starting")
-        assert mc.note_engine_wait(0.0, noted, "daemon_starting") == noted == 1.0
+        noted = mc.engine_wait_turn(0.0, noted, "daemon_starting")
+        assert mc.engine_wait_turn(0.0, noted, "daemon_starting") == noted == 1.0
         clock.now = 420.0
-        mc.note_engine_wait(0.0, noted, "daemon_not_answering")
-        assert mc.note_engine_wait(0.0, None, "daemon_starting", "another computer's engine") is None
+        mc.engine_wait_turn(0.0, noted, "daemon_not_answering")
+        mc.engine_wait_turn(0.0, None, "daemon_recovery_only", "atlas")
+        for fence, reason in (({"state": "closed"}, "owner_pause"), ({"state": "unknown", "reason": "gap"}, "gap")):
+            monkeypatch.setattr(owner_pause, "scope_fence", lambda fence=fence: fence)
+            with pytest.raises(_PhysicalSendNotStarted) as ended:
+                mc.engine_wait_turn(0.0, None, "daemon_starting")
+            assert ended.value.control_reason == reason
     assert said == [
         "🌐 The local Claudexor engine is still starting; this request waits for it (nothing sent, $0) and keeps its model.",
         "🌐 The local Claudexor engine is not answering; this request waits for it (7 min so far; nothing sent, $0) and "
+        "keeps its model.",
+        "🌐 The Claudexor engine on atlas is still starting; this request waits for it (7 min so far; nothing sent, $0) and "
         "keeps its model."]
 
 
