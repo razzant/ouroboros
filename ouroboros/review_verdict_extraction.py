@@ -240,13 +240,13 @@ def _parts_text(payload: dict, parts: tuple) -> str:
 
 def _single_reading(reply: str, parts: tuple, severity_policy: Any) -> Optional[str]:
     """Light's reply over one answer, only when it is itself a whole answer the gate can count: its refusal word, its
-    own prose around a list or a lone FAIL that lost its weight is no reading; a critical finding counts beside such a
-    row, as in the reviewer's own list. A coupling matrix is left to the gate's own check; a part the reviewer left
-    out stays left out."""
+    own prose around a list, a form that answers no question or a lone FAIL that lost its weight is no reading; a
+    critical finding counts beside such a row, as in the reviewer's own list. A coupling matrix is left to the gate's
+    own check; a part the reviewer left out stays left out."""
     payload = whole_answer(reply, parts)
     answers = parse_seat_answer({"text": reply}, parts, severity_policy=severity_policy).answers
-    if payload is None or any(answer.get("discarded") and answer["status"] != "responded"
-                              for part, answer in answers.items() if part != "coupling"):
+    if payload is None or not any(answer["status"] == "responded" for answer in answers.values()) or any(
+            answer.get("discarded") and answer["status"] != "responded" for part, answer in answers.items() if part != "coupling"):
         return None
     return _parts_text(payload, parts)
 

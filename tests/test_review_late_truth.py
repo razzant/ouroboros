@@ -48,11 +48,14 @@ def test_a_refusal_that_quotes_the_contract_is_kept_as_words_and_an_earlier_vers
     """One reviewer, one refusal with the contract's own sample: no vote, its words are the seat's saved answer under
     the card's own sentence, and the author gets them whole. The outcome an earlier version saved for the same words
     (24.12.2026, 55a2de65421: a PASS) is returned as it was saved, never scored again."""
+    from ouroboros.review_records import review_failure_facts
     from ouroboros.review_seat_outcome import uncounted_answers
     from ouroboros.tools.review_result import _findings_text
 
     run, _ctx = _produce(tmp_path, REFUSAL, ["result"])
     [actor] = run.actors
+    late = review_failure_facts({**actor, "status": actor["outcome"]["status"], "reported_cause": ""})["reported_cause"]
+    assert actor["reason"] and late.startswith("I reviewed NOTHING")  # its words, not the host's note that none were read
     raw = triad_review.parse_seat_answer({**actor, "text": actor["raw_text"]}, ["result"]).to_dict()
     facts = _facts([raw], surface="result")
     record = ledger.write_record(tmp_path, ledger.build_commit_gate_record(facts, drive_root=tmp_path))
@@ -196,6 +199,8 @@ def test_canonical_pending_settles_late_without_reparse_and_keeps_cost_and_recei
     from ouroboros.review_seat_outcome import room_seat_words
 
     assert room_seat_words(seats[0]) == "change PASS; coupling PASS"
+    unread = {**seats[0], "outcome": {**seats[0]["outcome"], "answers": {"change": {"status": "unanswered"}}}}
+    assert room_seat_words(unread) == "answered without a verdict read here; its full answer is in the retained source"
     live = ledger.build_commit_gate_record(_facts([_parsed(actor)]), record_id=record["record_id"]).to_dict()
     assert review_waiting.outcome_ids(live) == review_waiting.outcome_ids(settled)
     assert review_waiting.outcome_ids(settled)[0].endswith(":" + actor["outcome"]["outcome_id"])

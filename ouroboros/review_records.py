@@ -559,8 +559,9 @@ def review_failure_facts(row: Mapping[str, Any]) -> Dict[str, str]:
         fallback_code, explanation = defaults[status]
         code = code or fallback_code
         uncounted = next((a for a in (row.get("answers") or {}).values() if isinstance(a, dict) and a.get("error")), {})
-        words = str(row.get("error") or uncounted.get("error") or row.get("reason") or row.get("raw_text")
-                    or unvoted_words(row.get("usage"))).strip()
+        said = row.get("raw_text") or unvoted_words(row.get("usage"))
+        words = str(row.get("error") or uncounted.get("error") or (said if status == "parse_failure" else "")
+                    or row.get("reason") or said).strip()  # a late seat's ``reason`` only says that no verdict was read
         if kept := uncounted.get("discarded"):
             words = f"{words}: {kept[0].get('reason') or ''}"
         if not cause and words:

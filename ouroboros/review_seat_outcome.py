@@ -841,7 +841,7 @@ def room_seat_words(seat: dict[str, Any], saved: Optional[dict] = None) -> str:
         answers = seat["outcome"].get("answers")
     else:
         answers = parse_seat_answer({**seat, "text": raw}, parts).answers if parts else None
-    if not answers:  # its words are kept whole; no paid reading forms a verdict from them here
+    if not any(answer.get("status") == "responded" for answer in (answers or {}).values()):  # no paid reading forms one here
         return "answered without a verdict read here; its full answer is in the retained source"
     read = "; read by the Light model from its story" if read_by_light(saved or {"effective": usage}) else ""
     return "; ".join(f"{part} {answer.get('verdict') or answer.get('status')}"
