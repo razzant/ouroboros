@@ -206,7 +206,7 @@ class _Tail:
         self.shown: Optional[int] = None  # the last seq handed over; None before the first opening
         self.thread: Optional[threading.Thread] = None  # the receiver, alive while its stream is
         self.response: Any = None  # the open stream
-        self.heard: Optional[int] = None  # the open stream's cursor at the last beat
+        self.heard: Optional[int] = None  # the journal's cursor at the last beat
         self.left = False
 
     @property
@@ -214,8 +214,8 @@ class _Tail:
         return self.thread is None or not self.thread.is_alive()
 
     def quiet(self) -> bool:
-        """At a beat: whether the stream was open since the last one and brought nothing."""
-        before, self.heard = self.heard, self.read.through_seq if self.response is not None else None
+        """At a beat: whether nothing came since the last one. An opening still unanswered says neither."""
+        before, self.heard = self.heard, self.read.through_seq if self.closed or self.response is not None else None
         return self.heard is not None and self.heard == before
 
     def opened(self, response: Any) -> None:
@@ -348,11 +348,14 @@ class Feed:
 
     def tend(self, runtime: Any, run_id: str, run: Any, beat: bool) -> None:
         """One run (None: no longer held), in this order. Publish what arrived: once per beat, but a journal's last words
-        at its end and those of a task that is over at once. Let go of a stream nobody needs: its task is over, or its
-        run is no longer observed and a whole beat since brought nothing. Open the stream of an observed run of a live
-        task, after a break again; an ended journal is only kept, while its run is observed (``ended``)."""
+        at its end and those of a task that is over at once. Let go of a stream nobody needs: its task is over, custody
+        closed its run as absent, or has the run's end and a whole beat since brought nothing. Open the stream of an
+        observed run of a live task, at once, and after a break or a refusal at the next beat; an ended journal is only
+        kept, while its run is observed (``ended``)."""
+        from ouroboros import delegate_custody_current as current
+
         tail = self.tails.get(run_id)
-        entry = run.entry if run is not None else tail.entry
+        entry = run.entry if run is not None else current.run(self.root, run_id) or tail.entry
         observed, target = run is not None and run.observe, self.live.get(entry.task_id)
         if tail is None and not (observed and target):
             return
@@ -361,11 +364,11 @@ class Feed:
         if (beat or tail.read.ended or not target) and self._publish(tail):
             tail.target = target or tail.target
         words, ended = tail.read.events, tail.read.ended
-        needed = observed or words or not (ended or beat and tail.quiet())
+        needed = observed or words or not (ended or not entry.terminal_source or beat and tail.quiet())
         if not (ended and observed or target and needed and not journal_refused(entry)):
             tail.let_go()
             self.tails.pop(run_id, None)
-        elif closed and not ended and not words and self._may_open(runtime, entry):
+        elif (beat or tail.thread is None) and closed and not ended and not words and self._may_open(runtime, entry):
             self.tails[run_id] = tail
             tail.thread = threading.Thread(target=self._receive, args=(runtime, tail), name="run-speech", daemon=True)
             tail.thread.start()

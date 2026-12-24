@@ -77,11 +77,12 @@ class _Stream:
 
 class Journal:
     """Every run's journal on one engine: per run, what its successive openings serve at once (then nothing), and what
-    the run says into the open stream. ``headers``: until set, an opening waits for its answer."""
+    the run says into the open stream. ``headers``: until set, an opening waits for its answer. ``gone``: what an opening
+    meets instead, a refusal's status or, as 0, a stream that ends at once and says nothing."""
     def __init__(self, batches=None):
         self.batches, self.opens, self.lock = dict(batches or {}), [], threading.Lock()
         self.streams, self.shut, self.open_now = {}, [], 0
-        self.headers = threading.Event()
+        self.headers, self.gone = threading.Event(), None
         self.headers.set()
 
     @contextlib.contextmanager
@@ -90,6 +91,9 @@ class Journal:
             self.opens.append((run_id, after_seq))
             batches = self.batches.get(run_id) or []
             stream = self.streams[run_id] = _Stream(self, run_id, batches.pop(0) if batches else "")
+        if self.gone is not None:
+            stream.status_code, stream.read = self.gone or 200, lambda: b"{}"
+            stream.say(None)
         assert self.headers.wait(30)
         yield stream
 
@@ -643,6 +647,45 @@ def test_a_stream_nobody_needs_is_shut_down_and_not_only_closed(world, reason):
         assert journal.opens == [("run-s", 0)] and runtime.feed.tails == {}
 
 
+@pytest.mark.parametrize("answer", [404, 410, 0], ids=["404", "410", "empty"])
+@pytest.mark.parametrize("closed", ["with-its-end", "as-absent"])
+def test_a_run_that_is_gone_is_not_dialled_until_its_task_ends(world, answer, closed):
+    """The streams break and the engine no longer has the journals, while the task lives on. Once custody has a run's
+    end, one more opening at the next beat and a beat of silence are all; one closed as absent is asked nothing."""
+    ids = [f"run-{index}" for index in range(3)]
+    entries = [started(world.root, run_id, "task-s") for run_id in ids]
+    started(world.root, "run-on", "task-s")  # the parent's other run goes on, so the task is observed
+    _asleep(world, "task-s")
+    journal = Journal()
+    absent = ClaudexorUnavailable("run_not_found", "no such run", status_code=404)
+    factory = _engine(journal, details={run_id: [absent] for run_id in ids})
+    with _body(world, factory) as (runtime, tick):
+        runtime.collection_ready = lambda: False
+        _knows_the_journal(runtime, factory)
+        _beat(runtime, tick)
+        assert _until(lambda: journal.open_now == 4)
+        journal.gone = answer
+        for run_id, entry in zip(ids, entries):
+            journal.say(run_id, _speech(run_id, 1, "the last words"))
+            assert journal.taken(run_id)
+            journal.drop(run_id)
+            if closed == "with-its-end":
+                assert body.observe_run(world.root, entry, terminal(run_id))
+            else:
+                runtime._observe(entry)
+                assert current.run(world.root, run_id).settled
+        assert _until(lambda: journal.open_now == 1)
+        for _ in range(3):
+            for _ in range(5):  # the body looks more often than its beat
+                _beat(runtime, tick, beat=False)
+            _beat(runtime, tick)
+            assert _until(lambda: all(tail.closed for run_id, tail in runtime.feed.tails.items() if run_id != "run-on"))
+        assert set(runtime.feed.tails) == {"run-on"} and journal.open_now == 1
+        assert len(journal.opens) == 4 + (3 if closed == "with-its-end" else 0)
+    assert sorted((activity["run_id"], activity["through_seq"]) for activity in _activities(world)) == [
+        (run_id, 1) for run_id in ids]
+
+
 def test_a_new_body_resumes_at_the_last_retained_range_and_a_task_nobody_holds_is_not_read(world):
     started(world.root, "run-r", "task-r")
     _asleep(world, "task-r")
@@ -1060,9 +1103,9 @@ def test_one_observer_reads_every_run_at_once_and_a_quiet_run_blocks_no_speech(w
 
 @pytest.mark.parametrize("runs", [20, 60, 200])
 def test_an_engine_outage_costs_each_followed_run_one_attempt_per_beat_and_none_while_nothing_answers(world, runs, tmp_path):
-    """Every stream's transport refuses: each run tries once per beat, never in a busy loop. Once the body's own watch
-    goes unanswered too, no run dials, though the engine's process stands under its descriptor; the first answer opens
-    each stream once."""
+    """Every stream's transport refuses: each run tries once per beat, never in a busy loop, however often the body looks
+    in between. Once the body's own watch goes unanswered too, no run dials, though the engine's process stands under its
+    descriptor; the first answer opens each stream once."""
     from types import SimpleNamespace
 
     from ouroboros.gateways.claudexor_metadata import descriptor_stamp
@@ -1071,7 +1114,8 @@ def test_an_engine_outage_costs_each_followed_run_one_attempt_per_beat_and_none_
         started(world.root, f"run-{index:03d}", f"task-{index:03d}")
         _asleep(world, f"task-{index:03d}")
     attempts, journal = [], Journal()
-    factory = _engine(journal, attention=[None, None, *(_hole("observation_read_timeout") for _ in range(3))])
+    looks = 5 if runs == 20 else 1
+    factory = _engine(journal, attention=[*[None] * (2 + 2 * looks), *(_hole("observation_read_timeout") for _ in range(3))])
     (tmp_path / "engine.json").write_text("{}", encoding="utf-8")
     factory._endpoint = SimpleNamespace(descriptor_path=str(tmp_path / "engine.json"), token="t",
                                         descriptor_identity=descriptor_stamp(tmp_path / "engine.json"))
@@ -1087,6 +1131,9 @@ def test_an_engine_outage_costs_each_followed_run_one_attempt_per_beat_and_none_
         runtime._gateway = refusing
         for beat in (1, 2):
             _beat(runtime, tick)
+            assert settled()
+            for _ in range(looks):
+                _beat(runtime, tick, beat=False)
             assert settled() and len(attempts) == runs * beat
         for _ in range(3):  # the watch goes unanswered
             _beat(runtime, tick)
