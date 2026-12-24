@@ -124,16 +124,18 @@ def test_the_card_says_when_the_light_model_read_the_verdict_from_a_story(tmp_pa
     [source] = [s for s in record["rows"][0]["source_refs"] if s["role"] == "response"]
     assert ledger.read_source(tmp_path, "task-1", source).decode("utf-8") == story
     from ouroboros.review_projection import seat_verdicts
+    from ouroboros.skill_review_history import _render_ledger_review_detail
     from ouroboros.skill_review_output import render_skill_review_block
     from ouroboros.tools.review_result import _findings_text
     from ouroboros.tools.review_skill import legacy_actor_records
 
-    def told():  # what Ouroboros reads: its result's handback, a commit's seat rows, a skill's block
+    def told():  # what Ouroboros reads: its result's handback, a commit's seat rows, a skill's block, live and saved
         return [_findings_text(SimpleNamespace(task_id="task-1"), record), json.dumps(seat_verdicts(record)),
+                _render_ledger_review_detail(tmp_path, "demo", record)["markdown"],
                 render_skill_review_block({"skill_name": "demo", "status": "clean", "raw_actor_records": legacy_actor_records(record)})]
     from ouroboros.review_seat_outcome import room_seat_words
 
-    assert [("Light model" in text or '"read_by_light": true' in text) for text in told()] == [True, True, True]
+    assert [("Light model" in text or '"read_by_light": true' in text) for text in told()] == [True] * 4
     late = {**record["rows"][0], "slot_id": "seat", "raw_text": "I found nothing."}  # an ended task's room line
     assert room_seat_words(late, record["rows"][0]) == "result PASS; read by the Light model from its story"
     record["rows"][0]["effective"]["verdict_method"] = "strict"

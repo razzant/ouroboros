@@ -353,14 +353,16 @@ def ledger_seat_for_read(seat: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def read_by_light(seat: Dict[str, Any]) -> Dict[str, bool]:
-    """``{"read_by_light": True}`` of a seat whose verdict is the Light model's reading of the reviewer's story, not the
-    reviewer's own form; nothing for any other seat."""
-    return {"read_by_light": True} if (seat.get("effective") or {}).get("verdict_method") == "light_model_extraction" else {}
+    """``{"read_by_light": True}`` of a seat that answered and whose verdict is the Light model's reading of the reviewer's
+    story, not the reviewer's own form; nothing for any other seat."""
+    return {"read_by_light": True} if (seat.get("effective") or {}).get("verdict_method") == "light_model_extraction" and (
+        seat.get("status") in {"responded", "partial"}) else {}
 
 
 def light_reading_said(seats: Any) -> List[str]:
-    """The one line an author reads about those seats (``read_by_light``), or none."""
-    names = ", ".join(str(seat.get("seat_id") or seat.get("slot_id") or "?") for seat in seats if seat.get("read_by_light"))
+    """The one line an author reads about those seats, a record's rows or their projection (``read_by_light``), or none."""
+    names = ", ".join(str(seat.get("seat_id") or seat.get("slot_id") or "?") for seat in seats
+                      if seat.get("read_by_light") or read_by_light(seat))
     return [f"Verdict read by the Light model from the reviewer's own story: {names}."] if names else []
 
 
