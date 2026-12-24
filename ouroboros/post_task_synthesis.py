@@ -170,7 +170,7 @@ def build_trace_summary(llm_trace: dict) -> str:
     if _held:
         _breakdown_bits.append(f"{_held} held by Safety")
     if _passed := len(_left) - _held - _errors:
-        _breakdown_bits.append(f"{_passed} passed over")
+        _breakdown_bits.append(f"{_passed} minor failures")
     if _policy:
         _breakdown_bits.append(f"{_policy} policy-denied")
     if _recovered:

@@ -330,9 +330,11 @@ def _user_file_basenames(args: Dict[str, Any]) -> set[str]:
 # What a built-in call acts on, by argument name. The words a call carries are not here: a retry with corrected words is
 # the same act. The second row only tells two such things apart. A call addressed under any other name has an address
 # this record does not know, and unknown equals nothing: a gap in the list loses a match, it never invents one.
-_ADDRESS_ARGS = ("path", "file_path", "cmd", "script", "name", "outputs", "target", "number", "task_id", "task_ids",
-                 "run_id", "place_id", "destination", "project_id", "topic", "skill", "id", "service_id", "schedule_id")
+_ADDRESS_ARGS = ("path", "paths", "file_path", "cmd", "script", "name", "outputs", "target", "number", "pr_number", "branch",
+                 "sha", "shas", "task_id", "task_ids", "run_id", "place_id", "destination", "project_id", "topic", "skill",
+                 "id", "service_id", "schedule_id", "source_id", "server", "key")
 _PLACE_ARGS = ("root", "cwd", "repo", "bucket", "skill_name", "scope")
+_CREATED_ARGS = ("title", "objective")  # a call that makes a new thing goes nowhere yet: it is known by what it makes
 
 
 def _call_address(call: Dict[str, Any]) -> Dict[str, Any]:
@@ -346,7 +348,8 @@ def _call_address(call: Dict[str, Any]) -> Dict[str, Any]:
         return dict(target_values(effect, args)) if effect is not None and not effect.problem else {}
     if tool.startswith(("ext_", "mcp_")) or tool in {"place_reply", "call_tool", "call_mcp_tool"}:
         return {}
-    named = {key: args[key] for key in _ADDRESS_ARGS if args.get(key) not in (None, "", [])}
+    named = next((found for keys in (_ADDRESS_ARGS, _CREATED_ARGS)
+                  if (found := {key: args[key] for key in keys if args.get(key) not in (None, "", [])})), {})
     return {**named, **{key: args[key] for key in _PLACE_ARGS if args.get(key) not in (None, "")}} if named else {}
 
 
@@ -382,17 +385,24 @@ def _landed_files(call: Dict[str, Any], named: set, written: set, *, registered:
     return named | written if ok and call.get("artifact_registered") else set()
 
 
+def _whole_args(call: Dict[str, Any]) -> str | None:
+    """The call's recorded arguments, or None where the log cut or masked one: two such records may be two calls."""
+    from ouroboros.artifacts import SANITIZER_OMISSION_MARKERS
+
+    if not isinstance(call.get("args"), dict):
+        return None
+    recorded = json.dumps(call["args"], ensure_ascii=False, sort_keys=True, default=str)
+    return None if any(marker in recorded for marker in (
+        *SANITIZER_OMISSION_MARKERS, "***REDACTED", "*** REDACTED")) else recorded
+
+
 def _held_call_identity(call: Dict[str, Any]) -> tuple[str, str] | None:
     """A retrospective match needs a positive address and the whole recorded call (an MCP call's empty argument object
     included: it is its whole call); it grants no retry."""
-    from ouroboros.artifacts import SANITIZER_OMISSION_MARKERS
     from ouroboros.tool_effects import bound_declaration, effect_of, retained_descriptor, target_values, touched_addresses
 
     args, tool = call.get("args"), str(call.get("tool") or "")
-    if not isinstance(args, dict) or not (args or tool.startswith("mcp_")):
-        return None
-    recorded = json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)
-    if any(marker in recorded for marker in (*SANITIZER_OMISSION_MARKERS, "***REDACTED", "*** REDACTED")):
+    if not isinstance(args, dict) or not (args or tool.startswith("mcp_")) or (recorded := _whole_args(call)) is None:
         return None
     descriptor = retained_descriptor(call)
     if descriptor is not None:
@@ -527,7 +537,7 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
     cosmetic_items: List[Dict[str, Any]] = []
     ignored_items: List[Dict[str, Any]] = []
     policy_denials: List[Dict[str, Any]] = []
-    files, addresses = [_call_files(call) for call in calls], [_call_address(call) for call in calls]
+    files, addresses, wholes = ([read(call) for call in calls] for read in (_call_files, _call_address, _whole_args))
     for idx, item in enumerate(calls):
         if item.get("status") == HOST_INTERRUPTED:
             ignored_items.append(_tool_error_record(item))  # neither a tool failure nor evidence of success
@@ -648,8 +658,8 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
                 recovered = later_tool == tool and held_identity is not None and held_identity == _held_call_identity(later)
             else:  # every owed file, by whichever call left it; the same call again; the same address
                 later_address = addresses[later_idx - 1]
-                again = later_tool == tool and isinstance(item.get("args"), dict) and (
-                    item["args"] == later.get("args") or bool(address) and address == later_address)
+                again = later_tool == tool and (
+                    bool(address) and address == later_address or wholes[idx] is not None and wholes[idx] == wholes[later_idx - 1])
                 recovered = names_files and not owed or again and (not registration or bool(later.get("artifact_registered")))
                 indistinct = indistinct or later_tool == tool and not (names_files or address or later_address)
             if recovered:
