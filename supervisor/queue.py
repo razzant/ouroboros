@@ -1150,8 +1150,8 @@ def _consciousness_admission_block(task: Dict[str, Any], window: Optional[Dict[s
         spent = "unknown" if known is None else f"${float(known):.2f}{at_least}"
         return ("consciousness_allowance_exhausted", (
             f"{spent} of ${window['limit_usd']:.2f} "
-            f"known spend in the last 24 h{holds}; spending leaves this count 24 h after it was made, the oldest of it "
-            f"at {window['resets_at'] or 'an unknown time'}"
+            f"known spend in the last 24 h{holds}; a cost leaves this count at most 24 h after it was made, the oldest "
+            f"counted call by {window['resets_at'] or 'an unknown time'}"
         ))
     return None
 
