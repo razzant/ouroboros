@@ -307,7 +307,7 @@ def _finish_lead(root: bool) -> str:
         + (" A root's stop can be continued, by my human's Continue or by continue_task, only while its deadline and "
            "money limit are not reached: after a stop at one of them Continue is refused. An ordinary finish or a final "
            "reply without this tool cannot be continued, even when its text calls it partial." if root else ""),
-        "Ending closes the browser, this work's own connections and unkept services. "
+        "Ending closes the browser, task-session connections and unkept services. "
         + ("If this work needs my human's answer to go on, a live root waits for it with "
            "escalate(wait_for_answer=true) instead of ending. " if root else "")
         + "Writes that return a plain OK (page, note, mark, message to a task) may ride along; any other result is read first.",
