@@ -1,0 +1,156 @@
+"""What a person's file held before this work changed it.
+
+Before a file tool replaces the bytes of a person's file it keeps them in the work's own canonical store, unless they
+are already safe: this work put exactly these bytes there itself, or the project's Git has them committed. The copy is
+no result: it lies under ``source_handles``, outside every list of deliverables, lives with the work's other records
+and is never offered for release. The answer of the call that changed the file names its absolute path, which a later
+message of the same conversation (another task) can still open.
+
+Nothing is kept of a new file, of an append (the former bytes are the beginning of the file), of what Ouroboros owns
+itself, of a skill, or inside an isolated copy of a project, whose original stands untouched in its own folder. A
+file that a command changes is not seen here.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import pathlib
+import stat
+import tempfile
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+from ouroboros import work_domain
+
+FOLDER = "previous_versions"
+
+
+def remember_landed(ctx: Any, target: pathlib.Path, content: Optional[str]) -> None:
+    """This work itself left exactly ``content`` at ``target``; ``None`` when it only added to what stood there.
+
+    Kept on the work's own context, so another work's writes are never taken for this one's. A restart forgets it,
+    which costs one copy more."""
+    own = _landed(ctx)
+    if content is None:
+        own.pop(str(target), None)
+    else:
+        own[str(target)] = hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def _landed(ctx: Any) -> Dict[str, str]:
+    return vars(ctx).setdefault("_landed_whole", {})
+
+
+def keep(ctx: Any, changes: Iterable[Tuple[Any, str]]) -> Tuple[Dict[pathlib.Path, str], str]:
+    """Keep what each binding's target holds before the call gives it this text: ``(lines, refusal)``.
+
+    ``lines`` say, per target, where its previous version stands. When the bytes could not be kept (a full disk, a
+    file that cannot be read) nothing may be written yet and ``refusal`` says why; on Cyber Pro the work decides for
+    itself, so it goes on and the line says that nothing was kept."""
+    from ouroboros.consciousness_authority import task_runtime_mode
+    from ouroboros.protected_artifacts import block_reason_for_path
+    from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
+
+    lines: Dict[pathlib.Path, str] = {}
+    present: List[Tuple[Any, Dict[str, Any]]] = []
+    lost: Dict[pathlib.Path, Exception] = {}
+    for binding, text in changes:
+        target = pathlib.Path(binding.target_path)
+        try:
+            if not _persons_file(ctx, binding) or work_domain.kind(target) != "file":
+                continue
+            measured = _measure(target)
+        except Exception as exc:  # noqa: BLE001 - the person's bytes are still in place
+            lost[target] = exc
+            continue
+        if measured["sha256"] in {hashlib.sha256(text.encode("utf-8")).hexdigest(), _landed(ctx).get(str(target))}:
+            continue
+        if denied := next((reason for operation in ("read_bytes", "copy") if (
+                reason := block_reason_for_path(ctx, target, operation, binding))), ""):
+            lines[target] = f"Previous version of {target} not kept: this work may not copy it ({denied})"
+            continue
+        present.append((binding, measured))
+    committed = _committed(present)
+    for binding, measured in present:
+        target = pathlib.Path(binding.target_path)
+        if target in committed:
+            continue
+        try:
+            kept = _store(ctx, target, measured)
+        except Exception as exc:  # noqa: BLE001 - the person's bytes are still in place
+            lost[target] = exc
+            continue
+        lines[target] = (f"Previous version of {target} kept at {kept} ({measured['size']} bytes); "
+                         "copying it over the file puts it back")
+    for target, exc in lost.items():
+        problem = f"the previous version of {target} could not be kept ({type(exc).__name__}: {exc})"
+        if not mode_has_unrestricted_agency(task_runtime_mode(ctx)):
+            return {}, f"{problem}. Nothing was written"
+        lines[target] = f"⚠️ PREVIOUS_VERSION_NOT_KEPT: {problem}"
+    return lines, ""
+
+
+def _persons_file(ctx: Any, binding: Any) -> bool:
+    from ouroboros.contracts.task_constraint import normalize_task_constraint
+    from ouroboros.tool_access_user_files import ouroboros_owns
+
+    if binding.skill_name or binding.root not in {"user_files", "active_workspace"}:
+        return False
+    if binding.root == "active_workspace":
+        constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
+        if "self_worktree" in {getattr(ctx, "workspace_mode", ""), constraint.surface if constraint else ""}:
+            return False  # an isolated copy: the original stands in the project's own folder
+    return not ouroboros_owns(ctx, pathlib.Path(binding.target_path))
+
+
+def _measure(target: pathlib.Path) -> Dict[str, Any]:
+    from ouroboros.artifact_storage import stream_artifact_file
+
+    return work_domain.measure(target) if work_domain.is_work(target) else stream_artifact_file(target)
+
+
+def _committed(present: List[Tuple[Any, Dict[str, Any]]]) -> Set[pathlib.Path]:
+    """The workspace targets whose very bytes are committed, by content: an empty ``git status`` proves less (a local
+    setting hides untracked files, ``skip-worktree`` hides an edit, an outer repository says nothing of a submodule).
+    No repository, no Git or a refusal of it commits nothing."""
+    targets = [pathlib.Path(binding.target_path) for binding, _ in present if binding.root == "active_workspace"]
+    if not targets:
+        return set()
+    from ouroboros.git_observation import host_git_env
+
+    base = next(pathlib.Path(binding.base_path) for binding, _ in present if binding.root == "active_workspace")
+    names = [target.relative_to(base).as_posix() for target in targets]
+
+    def git(*command: str) -> Optional[str]:
+        answer = work_domain.run(["git", "--literal-pathspecs", *command, "--", *names], cwd=str(base),
+                                 env=host_git_env(), capture_output=True)
+        return answer.stdout.decode("utf-8", errors="surrogateescape") if answer.returncode == 0 else None
+
+    try:
+        tree, blobs = git("ls-tree", "-z", "HEAD"), git("hash-object")
+    except (OSError, ValueError):
+        return set()
+    if tree is None or blobs is None:
+        return set()
+    head = {name: row.split(" ")[2] for row, tab, name in (entry.partition("\t") for entry in tree.split("\0")) if tab}
+    return {target for target, name, blob in zip(targets, names, blobs.split()) if head.get(name) == blob}
+
+
+def _store(ctx: Any, target: pathlib.Path, measured: Dict[str, Any]) -> pathlib.Path:
+    """The copy's own file in the canonical store of this work: named by its bytes, with the permissions it had."""
+    from ouroboros.artifacts import (
+        copy_artifact_file, immutable_artifact_name, task_artifact_dir_path, task_id_for_artifacts,
+    )
+    from ouroboros.tool_access import canonical_data_root
+
+    store = task_artifact_dir_path(canonical_data_root(ctx), task_id_for_artifacts(ctx), create=True)
+    kept = store / "source_handles" / FOLDER / immutable_artifact_name(target, measured["sha256"])
+    if kept.is_file() and kept.stat().st_size == measured["size"]:
+        return kept
+    if not work_domain.is_work(target):
+        copy_artifact_file(target, kept, expected=measured)
+        return kept
+    with tempfile.TemporaryFile() as spool:  # a container's file is read out by its confined intake first
+        work_domain.measure(target, spool)
+        spool.flush()
+        copy_artifact_file(spool, kept, expected=measured, mode=stat.S_IMODE(work_domain.lstat(target).st_mode))
+    return kept
