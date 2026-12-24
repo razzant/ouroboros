@@ -149,7 +149,7 @@ def seat_state(row: Dict[str, Any]) -> Dict[str, Any]:
         or any(isinstance(a, dict) and a.get("status") == "responded" for a in (row.get("answers") or {}).values())
     )
     unavailable = (not live) and (not has_answer) and (
-        operation == "custody_lost" or bool(row.get("error")) or bool(row.get("failure_code"))
+        operation == "custody_lost" or status == "error" or bool(row.get("error")) or bool(row.get("failure_code"))
     )
     ok = row.get("ok")
     return {

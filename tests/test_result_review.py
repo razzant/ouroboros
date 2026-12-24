@@ -2097,6 +2097,20 @@ def test_records_nobody_can_open_cost_no_finished_answer(tmp_path, monkeypatch, 
     assert any("read in part: unreadable_segment" in line for line in logged), logged
 
 
+def test_a_busy_review_state_is_called_busy_and_costs_no_finished_answer(tmp_path, monkeypatch):
+    from ouroboros.tools import review_change_custody, review_result
+
+    def busy(*_args):
+        raise TimeoutError("Could not acquire review state lock")  # what ``ReviewStateLockError`` is
+
+    ctx, trace = _floor_ctx(tmp_path, monkeypatch), {"tool_calls": []}
+    monkeypatch.setattr(review_result, "required_material", lambda *_args, **_kwargs: "observed_production")
+    monkeypatch.setattr(review_change_custody, "open_change_round", busy)
+    assert review_result.result_review_at_delivery(ctx, "The summary is in summary.md.", trace, lambda _text: None) is False
+    assert trace["review_decision"]["trigger"] == "not_dispatched"
+    assert "The review state is busy; no review was sent" in trace["review_decision"]["reason"]
+
+
 @pytest.mark.parametrize("late, warning", [("PASS", ""), ("PASS", "receipt_absent"), ("FAIL", "receipt_absent")])
 def test_a_reasoned_pending_finish_warns_until_a_late_pass_of_its_exact_subject_resolves_it(tmp_path, monkeypatch, late,
                                                                                            warning):

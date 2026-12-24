@@ -274,8 +274,8 @@ def test_feedback_labels_describe_seats_without_counting_them():
     assert classify_feedback(errored) == "unavailable"
     answered = [{"slot_id": "critic", "status": "responded", "raw_text": "[]"}]
     assert classify_feedback(answered) == "received"
-    kept = [{"seat_id": "critic", "status": "error", "failure_code": "down", "answers": {"change": {"status": state}}}
-            for state in ("unanswered", "responded")]  # the ledger's compact rows, without the text
+    kept = [{"seat_id": "critic", "status": state, "answers": {"change": {"status": state}}}
+            for state in ("error", "responded")]  # the ledger's compact rows: each asked part says what its seat did
     assert [classify_feedback([row]) for row in kept] == ["unavailable", "received"]
     assert classify_feedback([]) == "unknown"
     assert classify_feedback([{"verdict": "PASS", "status": "responded", "seats": []}]) == "unknown"

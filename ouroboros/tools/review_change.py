@@ -1231,7 +1231,8 @@ def run_review_change(ctx: ToolContext, *, _new_wave_scope=contextlib.nullcontex
     except ContinuationRefused:
         raise
     except (OSError, ValueError) as exc:  # this round's own record: what it already bought is unknown, so nothing is sent
-        raise ReviewChangeArgumentError(f"The review records could not be read; no review was sent: {exc}") from exc
+        gap = "The review state is busy" if isinstance(exc, TimeoutError) else "The review records could not be read"
+        raise ReviewChangeArgumentError(f"{gap}; no review was sent: {exc}") from exc
     if rejoin is None and (rejoin_key or refused is not None):
         raise refused or ReviewChangeArgumentError("the running review named for collection has no open operation left")
     reading = (contextlib.nullcontext(identity) if single or purchase_refusal is not None else
