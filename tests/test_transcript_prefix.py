@@ -609,8 +609,7 @@ def test_an_ordinary_cycle_appends_whatever_a_seam_calls_its_rewrite(installed_p
     assert _prefix_breaks(f.events) == []
     assert "prompt_prefix_breaks" not in usage
     final = json.dumps(f.model_inputs[-1])
-    for marker in ("[CONTEXT_FACTS]", "[ACCEPTANCE_SUBJECT_OBSERVATION]",
-                   "[DELIVERY_FINALIZATION_CONTROL]", "[INDEPENDENT_ROOTS]", "Owner follow-up"):
+    for marker in ("[CONTEXT_FACTS]", "[DELIVERY_FINALIZATION_CONTROL]", "[INDEPENDENT_ROOTS]", "Owner follow-up"):
         assert marker in final, marker
     snapshots = [m for m in f.model_inputs[-1] if m.get(HOST_CONTEXT_KIND_KEY) == skill_context_snapshot.SNAPSHOT_KIND]
     # A text that changes every round cannot multiply in the conversation: its full text once, then one

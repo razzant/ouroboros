@@ -159,10 +159,11 @@ def forced_selection(tool_ctx: Any, request: dict | None, candidate: Any, *, ret
     ``consume_completion_request``'s does, and its writers are named as ``select_answer`` and ``accepted_completion``
     name a staged one's. The forced call is this attempt's own act (``_staged_by``, though nothing was staged), so a
     literal and a summary it carries are its words unless the ceiling fixed them (``written_by``), even when the
-    kept answer has the same bytes. Only the kept answer the host returned (``retained``: chosen by its digest, or kept where no request selected) keeps the record its candidate
-    left (``loop_delivery._replace_delivery_candidate``). The latest whole held response chosen by its digest names
-    no writer, as in ``select_answer``, and neither does fresh forced prose without a request, even with the bytes an
-    earlier attempt wrote: equal bytes do not record which send wrote them."""
+    kept answer has the same bytes. Only the kept answer the host returned (``retained``: chosen by its digest, or kept
+    where no request selected) keeps the record its candidate left (``loop_delivery._replace_delivery_candidate``). The
+    latest whole held response chosen by its digest names no writer, as in ``select_answer``, and neither does fresh
+    forced prose without a request, even with the bytes an earlier attempt wrote: equal bytes do not record which send
+    wrote them."""
     from ouroboros.loop_completion_schema import written_by
 
     if not isinstance(request, dict):

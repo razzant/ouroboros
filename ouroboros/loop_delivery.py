@@ -176,7 +176,8 @@ def _unread_review_updates(tool_ctx: Any, messages: List[Dict[str, Any]], *, sel
 
 
 def _effective_delivery_criteria(tool_ctx: Any) -> Any:
-    """The full requirements as the first retained answer found them: later words are the acknowledgement's matter."""
+    """The full requirements as the first retained answer found them. Whether it has read my human's later words is kept
+    apart (``delivery_seal.acknowledge_shown_words``)."""
     if (existing := getattr(tool_ctx, "_delivery_effective_criteria", None)) is not None:
         return existing
     from ouroboros.review_evidence_sections import _accept_task_contract
