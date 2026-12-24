@@ -278,14 +278,17 @@ class TestBuildSh:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="build.sh is a macOS script; its retry needs only a POSIX shell")
-def test_a_failed_disk_image_is_retried_without_touching_anybody_elses(tmp_path):
+@pytest.mark.parametrize("already_open", [True, False])
+def test_a_failed_disk_image_is_retried_without_touching_anybody_elses(tmp_path, already_open):
     """The retry used to detach any volume called Ouroboros by force and to end every disk image helper of the account.
-    Stand-ins for the tools: the first two creations fail and leave a volume of their own beside one already open."""
+    Stand-ins for the tools: the first two creations fail and leave a volume of their own, beside one already open or none."""
     src = _read("build.sh")
     start = src.rindex("for attempt in 1 2 3; do\n", 0, src.index("hdiutil create"))
     volumes, tools, said = tmp_path / "Volumes", tmp_path / "bin", tmp_path / "said"
     block = src[start:src.index("\ndone\n", start) + 6].replace("/Volumes", str(volumes))
-    (volumes / "Ouroboros").mkdir(parents=True)  # a person's open installer
+    volumes.mkdir()
+    if already_open:
+        (volumes / "Ouroboros").mkdir()  # a person's open installer
     tools.mkdir()
     (tools / "hdiutil").write_text(f"""#!/bin/bash
 echo "$@" >> '{said}'
@@ -305,7 +308,7 @@ esac
     calls = said.read_text(encoding="utf-8").splitlines()
     assert [call for call in calls if not call.startswith("create ")] == [
         f"detach {volumes}/Ouroboros 1 -force", f"detach {volumes}/Ouroboros 2 -force"], calls
-    assert [path.name for path in volumes.iterdir()] == ["Ouroboros"]
+    assert [path.name for path in volumes.iterdir()] == ["Ouroboros"] * already_open
 
 
 def test_compileall_env_neutralization_actually_seals_bytecode(tmp_path):
