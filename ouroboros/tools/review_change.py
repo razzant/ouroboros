@@ -1224,7 +1224,14 @@ def run_review_change(ctx: ToolContext, *, _new_wave_scope=contextlib.nullcontex
         round_key, purchase_refusal = change_round_key(
             ctx, root, key, request=request, panel=early, tool_name=tool_name,
             system_index=(spec.root_kind, spec.kind) == ("system_repo", "index"), refusal=refused)
-    rejoin = open_change_round(ctx, root, round_key, tool_name) if frozen_index is None and round_key is not None else None
+    from ouroboros.review_continuation import ContinuationRefused
+
+    try:
+        rejoin = open_change_round(ctx, root, round_key, tool_name) if frozen_index is None and round_key is not None else None
+    except ContinuationRefused:
+        raise
+    except (OSError, ValueError) as exc:  # this round's own record: what it already bought is unknown, so nothing is sent
+        raise ReviewChangeArgumentError(f"The review records could not be read; no review was sent: {exc}") from exc
     if rejoin is None and (rejoin_key or refused is not None):
         raise refused or ReviewChangeArgumentError("the running review named for collection has no open operation left")
     reading = (contextlib.nullcontext(identity) if single or purchase_refusal is not None else
