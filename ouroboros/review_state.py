@@ -817,7 +817,7 @@ def format_status_section(state: AdvisoryReviewState, repo_dir: Optional[pathlib
             facts = [f"status={item.status}", f"phase={phase}", f"blocked={'yes' if item.blocked else 'no'}"]
             if item.commit_message:
                 facts.append(
-                    "commit="
+                    "subject="
                     + _truncate_review_artifact(str(item.commit_message or ""), limit=_COMMIT_MSG_CAP).replace("\n", " ")
                 )
             if item.late_result_pending:

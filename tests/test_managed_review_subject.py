@@ -1084,7 +1084,7 @@ def test_review_status_message_names_subject_binding_mismatch():
         "effective_status": "stale",
     })
     assert "review_subject_binding_mismatch" in message  # the typed token stays
-    assert "The reviewed tree is not the one this commit would write" in message
+    assert "The review subject is not proven to be the tree this commit would write" in message
 
 
 # ---------------------------------------------------------------------------

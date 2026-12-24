@@ -581,19 +581,20 @@ def _review_status_message(projection: Dict[str, Any]) -> str:
             "result_unanswered": f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['result_unanswered']}. {counted}.",
             "skill_unanswered": (f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['skill_unanswered']}. {counted}, and the "
                                  "skill stays pending."),
-            "critical_findings": "Reviewers found critical issues; the attempt lists them.",
+            "critical_findings": "Reviewers found critical issues: critical_findings counts them, include_raw=true adds each seat's answer.",
             "review_quorum": "Not enough reviewers answered; the recorded seat causes follow below.",
-            "infra_failure": "An infrastructure failure, no verdict on the work; block_details holds the recorded cause.",
+            "infra_failure": "An infrastructure failure; block_details_preview holds the recorded cause.",
             "scope_blocked": "The former scope reviewer blocked this commit (history); its findings stand in the attempt.",
-            "preflight": "A deterministic preflight check failed (release metadata, syntax or staged companions). See block_details.",
-            "tests_preflight_blocked": "The tests preflight failed before review; block_details names the failures.",
+            "preflight": "A deterministic preflight check failed (release metadata, syntax or staged companions); see block_details_preview.",
+            "tests_preflight_blocked": "The tests preflight failed before review; block_details_preview names the failures.",
             "revalidation_failed": "The staged diff changed after the review, so the review does not cover it.",
             "fingerprint_unavailable": "The staged diff could not be fingerprinted: git diff failed.",
             "overlap_guard": "Another reviewed attempt was still active.",
             "attempt_cap_reached": "The same staged diff had been review-blocked repeatedly (history).",
             "identical_diff_refused": "This exact staged diff had already been review-blocked (history).",
             "review_cycles_exhausted": _spent_allowance_words(ca, projection),
-            "review_subject_binding_mismatch": "The reviewed tree is not the one this commit would write: the staged candidate differs from it.",
+            "review_subject_binding_mismatch": ("The review subject is not proven to be the tree this commit would write; "
+                                                "block_details_preview says how, and whether a panel was asked."),
         }
         label = "BLOCKED" if ca.status == "blocked" else "FAILED"
         current = (
