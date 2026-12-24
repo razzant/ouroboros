@@ -298,6 +298,7 @@ def _atomic_overwrite(path: pathlib.Path, write_temp: Callable[[pathlib.Path], N
         return staged
     except Exception:
         with contextlib.suppress(OSError):
+            os.chmod(tmp, 0o600)  # Windows deletes no read-only file, and it may have taken that mode above
             tmp.unlink()
         raise
 

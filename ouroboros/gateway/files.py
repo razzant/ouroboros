@@ -8,6 +8,7 @@ import logging
 import mimetypes
 import os
 import pathlib
+import re
 import shutil
 from contextlib import suppress
 from typing import Any
@@ -299,7 +300,8 @@ def _file_response(target: pathlib.Path, *, filename: str | None = None, media_t
 
 
 def _sanitize_upload_filename(filename: str) -> str:
-    raw = (filename or "").replace("\\", "/").strip()
+    """The name a new entry gets. A control sign, a line break too, becomes a space: no later request could name it."""
+    raw = re.sub(r"[\x00-\x1f\x7f]+", " ", filename or "").replace("\\", "/").strip()
     name = pathlib.PurePosixPath(raw).name.strip()
     if not name or name in {".", ".."}:
         raise ValueError("Invalid filename.")
@@ -687,7 +689,7 @@ async def api_files_delete(request: Request) -> JSONResponse:
             return _CONTROL_PLANE_FILES_API_ERROR
         if (managed := _managed_extension_error(target)) is not None:
             return managed
-        if not target.exists():
+        if not os.path.lexists(target):  # a link that leads nowhere is still the entry that was listed
             return JSONResponse({"error": f"Path not found: {rel_path}"}, status_code=404)
         if payload.get("type") not in (None, "dir" if target.is_dir() else "file"):  # agreed to one file, never a tree
             return json_error("Nothing was deleted. This entry changed since the folder was listed; press Refresh.", status=409)

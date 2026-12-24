@@ -362,6 +362,19 @@ def test_an_uploads_name_field_carries_the_name_a_browser_cannot_spell(monkeypat
     client = _make_client(tmp_path, monkeypatch)
     sent = {"data": {"path": ".", "name": "say \u00abhi\u00bb 100%.txt"}, "files": {"file": ("say %22hi%22 100%.txt", b"x")}}
     assert client.post("/api/files/upload", **sent).json()["name"] == "say \u00abhi\u00bb 100%.txt"
+    # A line break or another control sign would make a name no later request can say: it lands as a space.
+    for name in ("Invoice\r\nMarch.pdf", "Invoice\x02March.pdf"):
+        assert client.post("/api/files/upload", data={"path": ".", "name": name}, files={"file": ("x", b"x")}).json()["name"] == "Invoice March.pdf"
+        (tmp_path / "Invoice March.pdf").unlink()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a Windows name holds no line break")
+def test_a_folder_with_a_line_break_in_a_name_is_listed_and_the_entry_reached(monkeypatch, tmp_path):
+    (tmp_path / "two\nlines.txt").write_text("x", encoding="utf-8")
+    client = _make_client(tmp_path, monkeypatch)
+    [entry] = client.get("/api/files/list").json()["entries"]
+    assert client.get("/api/files/read", params={"path": entry["path"]}).json()["content"] == "x"
+    assert client.post("/api/files/delete", json={"path": entry["path"], "type": "file"}).status_code == 200
 
 
 # --- An entry is the one that was listed, and its bytes stay its own ---------------------------------------------------
@@ -408,6 +421,17 @@ def test_a_configured_folder_that_is_gone_is_said_and_never_replaced_by_home(mon
     assert client.get("/api/files/list").json()["root_path"] == str(home.resolve())
 
 
+@pytest.mark.skipif(os.name == "nt", reason="making a link needs a right on Windows")
+def test_a_link_that_leads_nowhere_is_deleted_like_the_entry_it_is(monkeypatch, tmp_path):
+    (tmp_path / "old").symlink_to(tmp_path / "gone")
+    client = _make_client(tmp_path, monkeypatch)
+    [entry] = client.get("/api/files/list").json()["entries"]
+    assert client.post("/api/files/upload", data={"path": "."}, files={"file": ("old", b"x")}).status_code == 409, "its name is taken"
+    assert client.post("/api/files/delete", json={"path": entry["path"], "type": entry["type"]}).json()["type"] == "symlink"
+    assert _snapshot(tmp_path) == {} and not os.path.lexists(tmp_path / "old")
+    assert client.post("/api/files/delete", json={"path": "old"}).status_code == 404
+
+
 def test_a_file_confirmed_for_deletion_never_takes_a_folder_that_stands_there_by_now(monkeypatch, tmp_path):
     """The list is minutes old and the file is a folder by now: what the person agreed to delete is not there. A client
     that does not say what it saw is served as before."""
@@ -438,6 +462,30 @@ def test_a_text_is_offered_for_editing_only_when_it_is_the_files_own(monkeypatch
     assert data["truncated"] is bool(read_only), "a client that reads only this keeps from saving it too"
     if not read_only:
         assert data["content"].encode("utf-8") == raw
+
+
+def test_a_save_that_cannot_replace_a_read_only_file_leaves_nothing_beside_it(monkeypatch, tmp_path):
+    """Windows neither replaces nor deletes a read-only file: the staging file, which took the mode, must go all the same."""
+    from ouroboros import utils
+    (tmp_path / "a.txt").write_text("old", encoding="utf-8")
+    (tmp_path / "a.txt").chmod(0o444)
+    unlink = pathlib.Path.unlink
+
+    def as_windows(path, *args, **kwargs):
+        if not path.stat().st_mode & stat.S_IWUSR:
+            raise PermissionError(errno.EACCES, "Access is denied", str(path))
+        return unlink(path, *args, **kwargs)
+
+    def refused(*_args, **_kwargs):
+        raise PermissionError(errno.EACCES, "Access is denied")
+
+    client = _make_client(tmp_path, monkeypatch)
+    monkeypatch.setattr(utils, "replace_atomic", refused)
+    monkeypatch.setattr(pathlib.Path, "unlink", as_windows)
+    assert client.post("/api/files/write", json={"path": "a.txt", "content": "new"}).status_code == 500
+    monkeypatch.undo()
+    assert _snapshot(tmp_path) == {"a.txt": b"old"}
+    (tmp_path / "a.txt").chmod(0o644)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX modes and links")
