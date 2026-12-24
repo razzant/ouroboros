@@ -49,23 +49,41 @@ def test_coerce_setting_value_rejects_non_finite_floats():
 COMMA_LISTS = ("OUROBOROS_STANDING_TOOLS", "OUROBOROS_MODEL_FALLBACKS")
 
 
-def test_a_text_setting_stored_as_json_reads_as_that_json_and_only_nothing_reads_as_nothing():
-    """``ouroboros settings set KEY false``, the Evolution tab and a seeded file store native values under text keys.
-    Each reads as its own JSON text, so its reader meets a refusal, a zero or an empty list; a text reads as written."""
+def test_a_stored_no_stays_one_where_a_blank_is_not_and_never_becomes_a_name():
+    """``ouroboros settings set KEY false``, the Evolution tab and a seeded file store native values under text keys. A
+    switch keeps its refusal; a key, an address, a model or a password stays nothing, for ``false`` is nobody's name."""
     from ouroboros import config as cfg
     from ouroboros.model_slots import MODEL_ROLE_OPTION_KEYS  # role maps parse their own
 
+    read = cfg._coerce_setting_value
     text_keys = [key for key in cfg.SETTINGS_DEFAULTS if key not in MODEL_ROLE_OPTION_KEYS
-                 and cfg._coerce_setting_value(key, " as written ") == " as written "]
-    assert {"OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "OUROBOROS_POST_TASK_EVOLUTION", "OUROBOROS_STARTER_SKILLS",
-            "OUROBOROS_SKILL_SOURCES", *COMMA_LISTS} <= set(text_keys)
+                 and read(key, " as written ") == " as written "]
+    assert {"OUROBOROS_NETWORK_PASSWORD", "OUROBOROS_EXTRA_CA_BUNDLE", "OPENAI_API_KEY", *COMMA_LISTS} <= set(text_keys)
+    switches = {key for key in text_keys if cfg.SETTINGS_DEFAULTS[key] in ("true", "false")}
+    speak = {"OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "GIGACHAT_PROFANITY_CHECK", "OUROBOROS_MAIN_WEB_SEARCH",
+             "OUROBOROS_STARTER_SKILLS", "OUROBOROS_SKILL_SOURCES", *switches}
+    assert "OUROBOROS_POST_TASK_EVOLUTION" in switches
     for key in text_keys:
-        read = lambda value: cfg._coerce_setting_value(key, value)  # noqa: E731
-        assert read(None) == read("") == "", key
-        assert [read(text) for text in ("false", "0", "[]")] == ["false", "0", "[]"], key
-        for value in (False, True, 0, 1.5, {}, {"a": [1]}):
-            assert read(value) == "" if key in COMMA_LISTS else json.loads(read(value)) == value, (key, value)
-        assert (read([]), read(["a", "b"])) == (("", "a, b") if key in COMMA_LISTS else ("[]", '["a","b"]')), key
+        assert read(key, None) == read(key, "") == "", key
+        assert [read(key, text) for text in ("false", "0", "[]")] == ["false", "0", "[]"], key
+        for no in (False, 0, [], {}):
+            assert read(key, no) == (json.dumps(no) if key in speak else ""), (key, no)
+        assert read(key, {"a": [1]}) == '{"a":[1]}' and read(key, True) == "true", key
+        assert read(key, ["a", "b"]) == ("a, b" if key in COMMA_LISTS else '["a","b"]'), key
+
+
+@pytest.mark.parametrize(("key", "sent", "in_force"), [
+    ("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", False, "false"), ("OUROBOROS_NETWORK_PASSWORD", False, None),
+    ("OUROBOROS_MODEL_FALLBACKS", ["a/b", "c/d"], "a/b, c/d"), ("OUROBOROS_MODEL_FALLBACKS", False, ""),
+    ("OUROBOROS_OR_PROVIDER", {"only": ["a"]}, '{"only":["a"]}')])
+def test_a_save_takes_effect_as_the_next_start_reads_it(key, sent, in_force):
+    """The running process got ``str(False)``: a password ``False`` until the restart, and none after it."""
+    from ouroboros import config as cfg
+
+    for value in (sent, cfg._coerce_setting_value(key, sent)):
+        environ = {}
+        cfg.apply_settings_to_env({key: value}, environ=environ, keys=[key])
+        assert environ.get(key) == in_force
 
 
 @pytest.mark.parametrize(("saved", "mutative", "evolution"), [

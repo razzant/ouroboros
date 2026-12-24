@@ -785,6 +785,11 @@ _CLOSED_CHOICES = {
     "OUROBOROS_SUBAGENTS_MODE": normalize_subagents_mode, "OUROBOROS_CONTEXT_MODE": normalize_context_mode,
 }
 _NO_VALUE = object()  # the fallback ``settings_of_document`` passes to tell a text read as written from a typo
+# Text settings whose blank is not the "no": it means Auto, the recommended list or what the launch environment says (the
+# switches among them that ship as "true" or "false" are known by that). Every other blank already is one: no model, no
+# password, no file. There a stored false stays nothing and never becomes a name.
+_BLANK_IS_NOT_NO = frozenset({"OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "GIGACHAT_PROFANITY_CHECK", "OUROBOROS_MAIN_WEB_SEARCH",
+                              "OUROBOROS_STARTER_SKILLS", "OUROBOROS_SKILL_SOURCES"})
 
 
 def _coerce_setting_value(key: str, value, *, fallback: Any = None, clamp_wake_bounds: bool = True):
@@ -829,12 +834,13 @@ def _coerce_setting_value(key: str, value, *, fallback: Any = None, clamp_wake_b
             return default if fallback is None else fallback
     if fallback is not None and key in EFFORT_RANGE_KEYS and str(value or "").strip().lower() not in EFFORT_SCALE:
         return fallback  # its range reads an unknown tier as the default (``settings_scales.effort_range``)
-    if key in ("OUROBOROS_STANDING_TOOLS", "OUROBOROS_MODEL_FALLBACKS") and not isinstance(value, str):
-        names = value if isinstance(value, (list, tuple)) else ()  # their text is a comma list; a stored false names nobody
-        return ", ".join(str(item or "").strip() for item in names if str(item or "").strip())
-    if isinstance(value, (bool, list, tuple, dict)):  # as its JSON text: false, [] and {} are choices, only None is none
+    if value is None or not value and default not in ("true", "false") and key not in _BLANK_IS_NOT_NO:
+        return ""
+    if key in ("OUROBOROS_STANDING_TOOLS", "OUROBOROS_MODEL_FALLBACKS") and isinstance(value, (list, tuple)):  # comma lists
+        return ", ".join(text for item in value if (text := str(item or "").strip()))
+    if isinstance(value, (bool, list, tuple, dict)):  # as the JSON text its reader takes
         return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return "" if value is None else str(value)
+    return str(value)
 
 
 def coerce_settings_raw(raw: Any, *, clamp_wake_bounds: bool = True) -> dict:
@@ -1196,6 +1202,8 @@ def get_mcp_tool_timeout_sec() -> int:
 
 def setting_env_text(key: str, value) -> Optional[str]:
     """How ``apply_settings_to_env`` writes one settings value into an environment; ``None`` removes the key."""
+    if isinstance(value, (bool, list, dict)):  # a save projects what it was sent: as the next read of the document types it
+        value = _coerce_setting_value(key, value)
     if value == "" and (key in EXPLICIT_BLANK_KEYS or key in {"OUROBOROS_RETURN_REASONING", "OUROBOROS_MODEL_FALLBACKS"}):
         return ""  # an effective blank that means something stays present
     if value is None or value == "":
