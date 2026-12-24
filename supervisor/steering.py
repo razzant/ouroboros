@@ -785,7 +785,7 @@ def _pay(ctx: Any, token: str) -> None:
         with store.acquisition_budget(0):
             if debt["teller"] and not debt.get("kept"):
                 if debt.get("start") and not debt.get("failed"):  # its handler may have left it as it was: then it never began
-                    reconcile_promotion_intents(ctx.DRIVE_ROOT, protected=set(), given_up=(
+                    reconcile_promotion_intents(ctx.DRIVE_ROOT, protected=set(), room=debt["room"], given_up=(
                         debt["target"], token, debt["outcome"], debt["reason"], debt["detail"]))
                 debt["letter"] = debt.get("letter") or _letter(ctx, debt)
                 with store.open_store(ctx.DRIVE_ROOT, write=True) as txn:
@@ -821,7 +821,8 @@ def owe_start(ctx: Any, evt: Dict[str, Any], outcome: Any, *, now: bool = False)
             or status in {"scheduled", "preparing"}):
         return
     detail = ": ".join(part for key in ("worker_pool_disabled_reason", "detail") if (part := str(outcome.get(key) or "")))
-    token = _owe(ctx, evt, "unknown" if status == "unconfirmed" else "refused", str(outcome.get("reason") or ""), detail)
+    token = _owe(ctx, evt, "unknown" if status == "unconfirmed" else "refused", str(outcome.get("reason") or ""), detail,
+                 room=str(outcome.get("project_id") or ""))
     if now:
         _pay(ctx, token)
 

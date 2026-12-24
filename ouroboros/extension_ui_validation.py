@@ -779,6 +779,77 @@ def _place_contribution(item: dict, manifest: Any) -> dict:
     return item
 
 
+# A skill's search service is declared in a top-level manifest block of the same name as the one tool that answers it,
+# which built-in web_search alone calls (``search_sources``). It is not a ``contributes`` entry: a core before PluginAPI
+# 2.9 refuses in preflight a release whose ``contributes`` it cannot read, and keeps a top-level key it does not know.
+SEARCH_ADAPTER = "web_search_provider"
+
+
+def declares_search(manifest: Any) -> bool:
+    """Only a proper block publishes a search, so only then is the tool of that name the hidden adapter."""
+    try:
+        return _search_row(manifest) is not None
+    except ValueError:
+        return False
+
+
+def search_endpoint(value: Any, field: str) -> str:
+    """One exact HTTP(S) address a search query goes to, as written; its host is what the owner confirms."""
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(value) if isinstance(value, str) and value.isascii() and value.isprintable() and " " not in value else None
+        named = parts is not None and parts.scheme in ("http", "https") and bool(parts.hostname) and parts.port != 0
+    except ValueError:
+        named = False
+    if not named or "@" in parts.netloc:
+        raise ValueError(f"{field} must be an http(s) address with a host and no sign-in in it")
+    return value
+
+
+def _search_contribution(item: dict, manifest: Any) -> dict:
+    """A skill's search service as a Source of built-in web_search: who receives a query is declared, never guessed."""
+    if not manifest.is_extension():
+        raise ValueError("web_search requires type: extension")
+    item["title"] = _contribution_text(item.get("title"), "title", 40)
+    _contribution_int(item.get("version"), "version", 1, 1)
+    if item.get("tool") != SEARCH_ADAPTER:
+        raise ValueError(f"tool must be {SEARCH_ADAPTER}, registered by this skill")
+    endpoint = _contribution_object(item.get("endpoint"), "endpoint", ("url", "setting"))
+    if len(endpoint) != 1:
+        raise ValueError("endpoint must name exactly one of url or setting")
+    if "url" in endpoint:
+        endpoint["url"] = search_endpoint(endpoint["url"], "endpoint.url")
+    item["endpoint"], required = endpoint, item.setdefault("required_settings", [])
+    if not isinstance(required, list):
+        raise ValueError("required_settings must be a list of this skill's settings")
+    named = [*required, *([endpoint["setting"]] if "setting" in endpoint else [])]
+    if named and ("read_settings" not in manifest.permissions or any(key not in manifest.env_from_settings for key in named)):
+        raise ValueError("endpoint.setting and required_settings need permissions: [read_settings] and env_from_settings "
+                         "naming them")
+    return item
+
+
+def _default_icon(manifest: Any) -> str:
+    try:
+        return validate_icon(getattr(manifest, "raw_extra", {}).get("icon", ""))
+    except ValueError:
+        # Staging reports the manifest icon problem; it must not hide every control/place.
+        return ""
+
+
+def _search_row(manifest: Any) -> dict | None:
+    """The publication row of the manifest's ``web_search_provider`` block (id ``search``, ``provides: web_search``),
+    checked as strictly as a contribution entry; None without the block, ValueError for an improper one."""
+    declared = getattr(manifest, "raw_extra", {}).get(SEARCH_ADAPTER)
+    if declared is None:
+        return None
+    block = _contribution_object(declared, "the block", ("title", "version", "tool", "endpoint", "required_settings"))
+    item = _search_contribution(block, manifest)
+    return {**item, "id": "search", "provides": "web_search", "label": item["title"], "icon": _default_icon(manifest),
+            "order": 0, "render": {"kind": "declarative"}}
+
+
 def _validate_contribution(entry: dict, manifest: Any, skill_dir: pathlib.Path | None) -> dict:
     common = ("id", "label", "title", "icon", "order", "render")
     fields = (("placement", "action", "source") if "placement" in entry else
@@ -787,12 +858,7 @@ def _validate_contribution(entry: dict, manifest: Any, skill_dir: pathlib.Path |
     item = _contribution_object(entry, "contribution", common + fields)
     item["label"] = _contribution_text(item.get("label"), "label", 40)
     item["title"] = _contribution_text(item.get("title", ""), "title", 200, empty=True)
-    try:
-        default_icon = validate_icon(getattr(manifest, "raw_extra", {}).get("icon", ""))
-    except ValueError:
-        # Staging reports the manifest icon problem; it must not hide every control/place.
-        default_icon = ""
-    item["icon"] = validate_icon(item.get("icon", default_icon))
+    item["icon"] = validate_icon(item.get("icon", _default_icon(manifest)))
     if type(item.get("order", 0)) is not int:
         raise ValueError("order must be an integer")
     item.setdefault("order", 0)
@@ -854,11 +920,17 @@ def _validate_contribution(entry: dict, manifest: Any, skill_dir: pathlib.Path |
 
 
 def validate_contributions(manifest: Any, *, skill_dir: pathlib.Path | None = None) -> tuple[list[dict], list[str]]:
-    """Drop only invalid entries; problems are author-facing manifest/preflight warnings."""
+    """Drop only invalid entries; problems are author-facing manifest/preflight warnings. A proper
+    ``web_search_provider`` block adds its row."""
     clean, problems = [], []
     for entry in getattr(manifest, "contributes", []):
         try:
             clean.append(_validate_contribution(entry, manifest, skill_dir))
         except ValueError as exc:
             problems.append(f"contributes.{entry.get('id', '?')}: {exc}; fix this entry or remove it")
+    try:
+        if (row := _search_row(manifest)) is not None:
+            clean.append(row)
+    except ValueError as exc:
+        problems.append(f"{SEARCH_ADAPTER}: {exc}; fix this block or remove it")
     return clean, problems

@@ -1,0 +1,94 @@
+{
+  "id": "ex-trip",
+  "example": true,
+  "name": ["Спланировать поездку", "Plan a trip"],
+  "sub": [
+    "Подбор вариантов поездки в проекте без папки, выбор в карточке с вопросом и маршрут в файле.",
+    "Trip planning in a folderless project, choosing on a question card and a final file."
+  ],
+  "min": 4,
+  "what": [
+    "Планирование поездки — это подбор маршрута в отдельном проекте без папки на диске. Ouroboros сравнивает варианты в таблице, просит выбрать вариант в карточке с вопросом и присылает готовый план файлом.",
+    "Planning a trip is research inside a project with no folder on disk. Ouroboros compares options in a table and asks for your choice on a question card. You get the final plan as a file."
+  ],
+  "need": [],
+  "when": [
+    [
+      "Нужно собрать переписку и файлы по поездке в одном проекте без папки.",
+      "You want all trip messages and files kept in a folderless project."
+    ],
+    [
+      "Нужно сравнить варианты перелёта и жилья в одной таблице.",
+      "You want flight and hotel options compared in one table."
+    ],
+    [
+      "Нужен готовый маршрут со ссылками в PDF для самостоятельного бронирования.",
+      "You want a finished itinerary with links in a PDF to book yourself."
+    ]
+  ],
+  "steps": [
+    {
+      "t": ["Создайте проект без рабочей папки", "Create a project without a folder"],
+      "p": [
+        "Нажмите плюс рядом с `Find a project` и введите название. Выберите `No folder` (без папки) и нажмите `Create project`, чтобы переписка не смешивалась с Main (главным чатом).",
+        "Click the plus next to `Find a project` and name the trip. Choose `No folder` and click `Create project` so messages stay separate from Main."
+      ]
+    },
+    {
+      "t": ["Задайте условия и бюджет поездки", "Set the trip conditions"],
+      "p": [
+        "Напишите все ограничения в одном сообщении. Например: «Лиссабон на четыре дня в марте, нас двое, до 900 €. Без ранних рейсов.»",
+        "Put all your requirements in one message. For example: “Four days in Lisbon in March, two of us, up to €900. No early flights.”"
+      ]
+    },
+    {
+      "t": ["Сравните варианты и выберите один", "Compare options and choose one"],
+      "p": [
+        "Ouroboros пришлёт таблицу вариантов и карточку с вопросом. Нажатие на кнопку сразу отправляет ответ. Если ни один вариант не подходит, впишите свои условия в поле ниже и нажмите `Send my answer`.",
+        "Ouroboros sends a table of options and a question card. Clicking an option sends your answer at once. If you want something else, type your request in the field below the options and click `Send my answer`."
+      ]
+    },
+    {
+      "t": ["Получите план и оплатите сами", "Get the plan and pay yourself"],
+      "p": [
+        "По выбранному варианту Ouroboros соберёт маршрут и приложит файл `lisbon.pdf`. Переходите по ссылкам, бронируйте и оплачивайте сами: Ouroboros ничего не покупает.",
+        "Based on your choice, Ouroboros builds the itinerary and delivers `lisbon.pdf` in chat. Follow the links to book and pay yourself: Ouroboros leaves payments to you."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "К проекту `No folder` (без папки) можно добавить папку позже через `⋯` → `Working folder…`.",
+      "You can attach a folder to a `No folder` project later via `⋯` → `Working folder…`."
+    ],
+    [
+      "Если задача в проекте задаёт вопрос, карточка с вопросом появится и в Main (главном чате).",
+      "When a project task asks a question, its question card also appears in Main."
+    ],
+    [
+      "Готовые файлы задачи остаются в списке `Files` внутри карточки задачи.",
+      "Finished files stay listed in the `Files` section of the task card."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["Ни один вариант в карточке не подходит", "None of the options on the card fit"],
+      "a": [
+        "Не нажимайте готовые кнопки: впишите свои условия в поле ниже и нажмите `Send my answer`.",
+        "None of the preset options fit. Skip the buttons, type your own terms in the box below them and click `Send my answer`."
+      ]
+    },
+    {
+      "q": ["Карточку с вопросом случайно закрыли", "You closed the question card by mistake"],
+      "a": [
+        "Если карточка закрылась без ответа, напишите своё решение обычным сообщением в том же чате проекта — Ouroboros учтёт его.",
+        "The card closed without an answer. Send your choice as a normal message in the same project chat so Ouroboros picks it up."
+      ]
+    }
+  ],
+  "rel": ["project", "files", "main", "work"],
+  "keys": [
+    "отпуск, путешествие, отель, перелёт, туризм, апартаменты, бронь",
+    "vacation, travel, hotel, airline, booking, weekend getaway, accommodation"
+  ]
+}

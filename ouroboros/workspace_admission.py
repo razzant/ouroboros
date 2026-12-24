@@ -253,7 +253,10 @@ def inspect_workspace_root(
     from ouroboros.git_observation import git_output_line
 
     root = pathlib.Path(text).expanduser()
-    in_work = work_domain.managed() and (project_picker or work_domain.is_work(root))
+    try:
+        in_work = work_domain.managed() and (project_picker or work_domain.is_work(root))
+    except work_domain.WorkDomainRefused as exc:
+        raise WorkspaceRootError(str(exc)) from exc
     if in_work:
         # Recheck the named folder without following work links, in the deployment's spelling (a configured alias,
         # an older row's link of the service's own).

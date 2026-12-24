@@ -349,6 +349,18 @@ def launch_keys() -> frozenset[str]:
     return recorded_keys() | text_keys()
 
 
+def launch_seeded_flags(document: Mapping | None) -> list[str]:
+    """The on/off settings (``config.FLAG_SETTING_KEYS``) an operator's own launch variable decides because the stored
+    ``document`` (None: there is none) leaves them unset, a JSON ``null`` too, as the loader reads them: Settings says
+    where they come from. An unreadable document proves no key unset, so its caller does not ask."""
+    from ouroboros.config import FLAG_SETTING_KEYS
+    from ouroboros.settings_integrity import SETTINGS_ENV_LOCK
+
+    with SETTINGS_ENV_LOCK:
+        seeded = operator_inputs(os.environ, keys=frozenset(FLAG_SETTING_KEYS))
+    return sorted(key for key in seeded if (document or {}).get(key) is None)
+
+
 def _launch_input(key: str, original: str) -> str | None:
     # A numeric blank is a blank in any spelling; other text must name a numeric setting value (including the
     # optional-bound vocabulary). A map is kept only as a map, canonical: a blank or unreadable one was never a choice.

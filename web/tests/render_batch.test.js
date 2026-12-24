@@ -236,7 +236,7 @@ test('sticky single-flight never swallows the post-completion resync', () => {
     // A fresh pager read carrying the reason its first asker gave (`...tags` first; the caller may add its own
     // currency guard after it), never the sticky hydration or the newest read directly. Behaviour:
     // chat_history_arrivals.test.js 'a card finish takes one read of what arrived' (real 700 ms debounce, reason 'settled').
-    assert.match(fn, /run: tags => historyPager\.read\(\{ \.\.\.tags[,} ]/);
+    assert.match(fn, /historyPager\.read\(\{ \.\.\.tags[,} ]/);
     assert.doesNotMatch(fn, /awaitInitialHydration|syncHistory\(/);
     // The pager owns recovery reads too. chat_reconnect_history.test.js drives first open, loss and return
     // through the real socket handlers and counts the resulting whole reads, including when one is outstanding.
@@ -422,7 +422,7 @@ test('the resync is read for the first reason a pending run serves, however many
 });
 
 test('chat.js hands the armed flag to the scheduler', () => {
-    assert.match(chatSource, /historyResyncScheduler\.schedule\(liveCardBound\.isArmed\(\), \{ reason, \.\.\.tags \}\);/);
+    assert.match(chatSource, /historyResyncScheduler\.schedule\(liveCardBound\.isArmed\(\), asked\);/);
 });
 
 test('chat.js wires the replay flag around the replay and keeps live callsites intact', () => {

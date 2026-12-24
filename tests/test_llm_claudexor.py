@@ -140,6 +140,7 @@ def test_sync_preserves_system_images_tool_cycle_and_native_custody(setup, monke
     ]}]
     tools = [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}]
     choice = {"type": "function", "function": {"name": "read"}}
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
     original = deepcopy(initial)
     answer, usage = client.chat(initial, MODEL, tools, tool_choice=choice, model_role="main", max_tokens=65432)
@@ -236,6 +237,8 @@ def test_same_model_roles_bind_separate_accounts_and_unlabelled_is_auto(setup, m
     _, gateway, client = setup
     gateway.results *= 4
     gateway.dispatch *= 4
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "first", "light": "second", "fallback": ["third"]}))
     for role in ("main", "light", "fallback:0", ""):
         client.chat([{"role": "user", "content": "hi"}], MODEL, model_role=role)
@@ -253,6 +256,7 @@ def test_same_model_roles_bind_separate_accounts_and_unlabelled_is_auto(setup, m
 ])
 def test_explicit_account_override_keeps_role_and_auto_semantics(setup, monkeypatch, method, override):
     _, gateway, client = setup
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "main-pin", "vision": "vision-pin"}))
     control = lambda: None
     options = {"model_poll_control": control, "model_account_override": override}
@@ -269,6 +273,21 @@ def test_explicit_account_override_keeps_role_and_auto_semantics(setup, monkeypa
     expected = f"{role}-pin" if override is None else override
     assert gateway.uploads[0][0]["account"] == ({"mode": "pin", "profileId": expected} if expected else {"mode": "auto"})
     assert usage["claudexor"]["model_role"] == role
+
+
+def test_vision_alternative_cannot_send_the_saved_pin_to_another_source(setup, monkeypatch):
+    from ouroboros.llm_attempt import ConnectionUnavailable
+
+    _, gateway, client = setup
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", "claudexor::claude=fixture-vision")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "shared-name"}))
+    images = [{"url": "data:image/png;base64,AAAA"}]
+    with pytest.raises(ConnectionUnavailable) as refused:
+        client.vision_query("describe", images, model=MODEL)
+    assert refused.value.reason == "account_pinned_on_another_source"
+    assert not gateway.uploads and not gateway.creates
+    client.vision_query("describe", images, model=MODEL, model_account_override="codex-choice")
+    assert [body["account"] for body, _ in gateway.uploads] == [{"mode": "pin", "profileId": "codex-choice"}]
 
 
 def test_lost_create_reply_rejoins_without_second_physical_attempt(setup):

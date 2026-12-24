@@ -541,7 +541,9 @@ number in its field across an inherited route change (§7); it still belongs to
 the route read when it was entered. A late confirmation applies only to the
 edit and route that were sent. Web search is its own Source and Model:
 Auto lists the routes it may use, a chosen source is strict, and skills, MCP
-and browser tools stay independent.
+and browser tools stay independent. A skill's search service can be the Source:
+it takes no Model (the saved one is kept) and gets queries only once the owner
+confirms its destination.
 
 Tabs are views of one page, never a section's pages, which are its list
 (§10 "A section with pages"); they expose one selected view and one keyboard entry point. Arrow keys and
@@ -895,26 +897,29 @@ Beside the toast for news, the other channels:
 | The program retries by itself | One phrase in the status while the person has something to wait for; otherwise nothing | Success, or the move to failed |
 
 Activity rows separate schedule lifecycle (`active`, `disabled`, `consumed once ·
-history`, `withdrawn`, `deletion pending · work in flight`) from actions
+history`, `ended · history`, `withdrawn`, `deletion pending · work in flight`) from actions
 (Disable/Enable, Restore, Delete) and the last run's outcome. The run shows its
 stored `completed`, `failed` or `cancelled`, `ran · no message` if it told nobody, or
 `outcome not observed yet` until read. Its line is the host notice, else the
 whole authored sentence or answer's end. A legacy report has no excerpt; the
 door opens that run's card in its actual room, and Details reads the saved
-report on demand without posting it. Only the host's observation says
-`previous run still open`. One-shot history implies no result. The row's name
+report on demand without posting it. A recurring row says `until` its end, or
+`no end` (`until unreadable` if the host cannot read it); on a bounded row, an
+ambiguous end or next run adds its UTC offset. Without a named zone, the row labels server cadence and
+viewer times separately. Only the host's observation says `previous run still open`.
+One-shot history implies no result. The row's name
 heads a readable, touch-expandable instruction. A Consciousness wait keeps Disable and explains Off, Panic or
 an unavailable reading inline. Details names the assignment, including unknown, separately from a known wait
 on an older task. Ordinary controls keep the assignment; the separate, confirmed “Make it my assignment”
 changes future runs only.
 Consumed and withdrawn rows remain actionable under Finished and Withdrawn. A withdrawn
 row says who withdrew it, when and why, and keeps Restore through the retention
-window once no hold remains on it; Restore cancels the withdrawal and brings
-the row back enabled, even if it was paused before, but never re-arms a one-shot
-that already fired. A consumed row keeps only Delete, since Enable on a schedule
-that cannot fire again would be a lie. A withdrawn row whose accepted work is
-known to be in flight stays in the standing list and says so; an exact hold release (Restore
-hold) stays separate and preserves the withdrawal.
+window when the host offers it. Restore cancels the withdrawal, never re-arming a fired
+one-shot; past a series' end it reads `Restore to Finished`.
+Finished rows keep Delete and any saved hold's release, which starts no run and preserves a
+withdrawal. An unsaved restriction on an ended row is never `pending`. If a series is extended
+since its history-only Restore was shown, Activity explains the refusal and reads the current
+actions. A withdrawn row with work known to be in flight stays in the standing list and says so.
 
 A record of what the owner did earlier is history, not status. A skill's
 OuroborosHub submission (the version it sent and its PR link) lives in the
@@ -1648,8 +1653,13 @@ fresh end or keeps the older passage, disclosures and selection (unless dismisse
 ↓ marked and arrivals unread. A hidden window holds the selected room's deliveries
 undrawn and settles send echoes. Main does the same while covered. On show, kept
 deliveries appear at once, with Copy and links. A room that stays visible paints even
-without focus. Show or returning focus quietly checks the newest page; a break, lost
-coverage or unfinished catch-up still needs recovery. The first answer, close or
+without focus. Show or returning focus asks history for nothing it did not miss: a
+newest read that failed or a quiet one cut short is asked again, the first return reads
+what came between the opening page and the first connection, and a connection silent
+past the server's 15 s beat has its newest page checked quietly; a break, lost
+coverage or unfinished catch-up still needs recovery. One that died within that beat shows
+the last known chat until the watchdog closes it, as a room left on screen does; the dispatch
+mark of a saved send, which no frame tells, waits for the next page. The first answer, close or
 secret cancellation after return reads the current question before sending. An old
 routing choice checks its row in this profile. A late read never replays a press, yet
 a pending jump to a card still waits for the covering read and learns from it.

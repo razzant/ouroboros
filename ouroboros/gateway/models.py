@@ -614,7 +614,7 @@ class _SubscriptionBatch:
 
     def snapshot(self):
         if not self.started.done():
-            return {"model_sources": [], **_subscription_timeout()}
+            return {"model_sources": [], "model_sources_complete": False, **_subscription_timeout()}
         discovery, jobs = self.started.result()
         return _join_subscription_catalogs(discovery, (
             job.result() if job.done() else _subscription_timeout(source) for source, job in jobs.items()))
@@ -632,7 +632,7 @@ def _subscription_model_catalog(source_id: str = "", profile_id: str = "", batch
     from ouroboros.gateway.claudexor_accounts import account_read_revision
 
     revision, started = account_read_revision(), time.monotonic_ns()
-    result = {"items": [], "errors": [], "model_sources": []}
+    result = {"items": [], "errors": [], "model_sources": [], "model_sources_complete": False}
     def forget_missing_sources(available):
         with _profile_lock:
             missing = ({source_id} if source_id else set(_profile_reads)) - available
@@ -652,8 +652,13 @@ def _subscription_model_catalog(source_id: str = "", profile_id: str = "", batch
             source_view = account_catalog_supported(operations, "/v2/model-sources")
             if isinstance(store := getattr(gateway, "store_identity", ""), str) and store.strip():
                 result["store_id"] = store.strip()  # this handshake's store, for this endpoint generation only
-            sources = gateway.list_model_sources(**({"view": "accounts"} if source_view else {})).get("sources", [])
+            sources = gateway.list_model_sources(**({"view": "accounts"} if source_view else {})).get("sources")
+            if not isinstance(sources, list) or not all(
+                isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].strip() for row in sources
+            ):
+                raise ValueError("The engine's model source list is unreadable.")
             result["model_sources"] = sources
+            result["model_sources_complete"] = True
             if sources_only:
                 return result
             if account_view:

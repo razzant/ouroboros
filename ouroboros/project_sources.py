@@ -41,12 +41,13 @@ import re
 import stat
 import subprocess
 import uuid
+from itertools import count
 from subprocess import SubprocessError
 from typing import Any, Optional
 
 from ouroboros.launch_roots import WorkRootUnavailable
 from ouroboros.platform_layer import bootstrap_process_path
-from ouroboros.project_volume import allocation_side, local_allocation_overlap
+from ouroboros.project_volume import allocation_side, local_allocation_overlap, registered_project_children
 
 log = logging.getLogger(__name__)
 
@@ -781,9 +782,8 @@ def clone_project_repo(git_url: str, dest_name: str = "", *, drive_root: Any = N
     each other; on return it tries to remove its own unpublished staging (read-only Git objects
     included) and logs a leftover. A hard stop or unconfirmed execution-domain exit can still
     leave a hidden ``.clone-*`` folder; it owns no Project row.
-    Publication never replaces an existing name, so an occupied destination (an earlier entry, a
-    sibling clone that won, an empty folder claimed meanwhile) stays untouched and this call
-    returns ``exists``; see ``_publish``. Non-interactive:
+    A registered folder name, even absent on disk, selects an unused suffix. Publication still
+    refuses an occupied destination (including a concurrent claim) with ``exists``; see ``_publish``. Non-interactive:
     ``GIT_TERMINAL_PROMPT=0`` + null askpass — a private repo fails FAST with the
     typed ``auth_required`` instead of hanging on a hidden prompt."""
     url = str(git_url or "").strip()
@@ -798,26 +798,30 @@ def clone_project_repo(git_url: str, dest_name: str = "", *, drive_root: Any = N
     name = re.sub(r"[^a-zA-Z0-9_.-]", "-", str(dest_name or "").strip()).strip("-.") or derive_repo_dir_name(url)
     try:
         projects_root = project_allocation_root()
+        mapped = work_domain.managed()
         dest, staging = projects_root / name, projects_root / f".clone-{uuid.uuid4().hex}"
+        registered = registered_project_children(projects_root, drive_root=drive_root, mapped=mapped)
+        if registered(name):
+            for suffix in count(1):
+                dest = projects_root / f"{name}_{suffix}"
+                if not registered(dest.name) and not project_allocation_occupied(dest, mapped=mapped):
+                    break
         for folder in (dest, staging):
             require_project_allocation(folder, system_repo_dir=system_repo_dir, drive_root=drive_root)
-        mapped = work_domain.managed()
         if mapped:
             backend_parent = work_domain.container_path(projects_root) if work_domain.is_work(projects_root) else ""
             if not backend_parent or any(posixpath.dirname(work_domain.container_path(p)) != backend_parent
                                          for p in (dest, staging)):
                 raise _allocation_refusal("The new project and its staging folder must share a directory in the "
                                           "deployment's execution domain")
-            if project_allocation_occupied(dest, mapped=True):
-                return "", "exists", f"destination already exists: {dest}"
+        if project_allocation_occupied(dest, mapped=mapped):
+            return "", "exists", f"destination already exists: {dest}"
     except WorkRootUnavailable as exc:
         return "", "work_root_unavailable", str(exc)
     except (OSError, RuntimeError, ValueError, SubprocessError):
         log.warning("Could not verify the clone's allocation", exc_info=True)
         return "", "work_root_unavailable", str(_allocation_refusal("Ouroboros could not verify the clone's allocation"))
     try:
-        if not mapped and project_allocation_occupied(dest, mapped=False):
-            return "", "exists", f"destination already exists: {dest}"
         work_domain.make_dirs(projects_root)
         (work_domain.make_dir if mapped else os.mkdir)(staging)  # exclusive and ordinary
     except (OSError, RuntimeError, ValueError, SubprocessError) as exc:

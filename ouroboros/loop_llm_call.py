@@ -825,6 +825,8 @@ def _record_llm_call_error(
         guidance = getattr(error, "presend_guidance", None)
         if guidance or (getattr(error, "route_withheld", False) and (guidance := getattr(error, "route_caution", None))):
             failure["presend_guidance"] = guidance
+        if getattr(error, "engine_accepted", False):
+            failure["engine_accepted"] = True  # unsent to the model, yet the engine took it: never "not sent"
     if isinstance(error, ProviderStreamError) and error.explicit_timeout:
         failure["reported_stream_timeout"] = True  # an error frame is not a known attempt end
     if not private_batch and classification.kind == "bad_request" and classification.status_code in (None, 0, 400, 422):

@@ -263,6 +263,8 @@ def test_open_projects_are_listed_oldest_first_after_dialogue_activity_and_befor
     everything = _list_projects(context(room))
     assert "closed=false" in everything and '"note": "The work is finished."' in everything
     assert "running" not in everything
+    [deleting] = [line for line in everything.splitlines() if "lifecycle=" in line]  # an active room names none
+    assert deleting.startswith("- deleted ") and deleting.endswith("lifecycle=deleting")
 
 
 @pytest.mark.parametrize("closed,oldest_first,limit", [

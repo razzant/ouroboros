@@ -139,7 +139,7 @@ def test_an_unread_catalog_answer_remembers_nothing_and_the_next_beat_reaches_th
     assert obs._SUPPORT == {} and run_events._SUPPORT == {}, "nothing remembered of an answer that was not read"
     assert run_events.route_known(gateway, run_events.RUN_EVENTS_OPERATION) is None
     assert obs.wait_many_supported(gateway, timeout_sec=1) is True
-    assert run_events.run_events_supported(gateway, timeout_sec=1) is True
+    assert run_events.route_listed(gateway, run_events.RUN_EVENTS_OPERATION, timeout_sec=1) is True
     assert obs.wait_many_supported(gateway, timeout_sec=1) is True
     assert asked.count(("GET", "/v2/operations")) == 2, "asked again once, then the readable catalog is kept"
     assert asked.count(("POST", "/v2/runs/wait-many")) == 1, "one contract probe, remembered as usual"
@@ -152,10 +152,10 @@ def test_an_answer_listing_no_route_is_unread_and_the_same_engine_recovers(tmp_p
     answer lists the routes. The older-catalog control is the remembered absence below."""
     gateway, asked = _wired(tmp_path, monkeypatch, [empty, [WAIT_MANY_ROW, EVENTS_ROW]])
     with pytest.raises(ClaudexorUnavailable) as caught:
-        run_events.run_events_supported(gateway, timeout_sec=1)
+        run_events.route_listed(gateway, run_events.RUN_EVENTS_OPERATION, timeout_sec=1)
     assert caught.value.code == "malformed_response"
     assert run_events._SUPPORT == {} and run_events.route_known(gateway, run_events.RUN_EVENTS_OPERATION) is None
-    assert run_events.run_events_supported(gateway, timeout_sec=1) is True
+    assert run_events.route_listed(gateway, run_events.RUN_EVENTS_OPERATION, timeout_sec=1) is True
     assert obs.wait_many_supported(gateway, timeout_sec=1) is True
     assert asked.count(("GET", "/v2/operations")) == 2, "asked again once, then the readable catalog is kept"
 
@@ -164,7 +164,7 @@ def test_a_readable_catalog_without_the_routes_stays_a_remembered_absence(tmp_pa
     plain = [{"method": "POST", "path": "/v2/runs"}, {"id": "get:quota", "method": "GET", "path": "/v2/quota"}]
     gateway, asked = _wired(tmp_path, monkeypatch, [plain])
     assert obs.wait_many_supported(gateway, timeout_sec=1) is False
-    assert run_events.run_events_supported(gateway, timeout_sec=1) is False
+    assert run_events.route_listed(gateway, run_events.RUN_EVENTS_OPERATION, timeout_sec=1) is False
     assert obs.wait_many_supported(gateway, timeout_sec=1) is False
     assert gateway.operations() == plain, "its other operations stay readable to their own readers"
     assert asked == [("GET", "/v2/operations")], "one read, no probe: an older engine's absence is kept"
@@ -182,16 +182,35 @@ def test_a_received_refusal_of_the_acknowledgement_is_unsupported_and_remembered
     assert len(gateway.probes) == 1 and gateway.catalog_reads == 1, "a received answer is remembered"
 
 
+@pytest.mark.parametrize("opt_in", [False, True], ids=["old-ask", "opt-in"])
+def test_a_probe_nothing_answered_propagates_like_the_catalogs_hole_and_is_asked_again(opt_in):
+    silence = ClaudexorUnavailable("daemon_unreachable", "read bound expired", observation_timeout=True,
+                                   observation_reason="observation_read_timeout")
+    gateway = FakeGateway(sha="sha-silent", **({"opt_in": silence} if opt_in else {"probe": silence}))
+    with pytest.raises(ClaudexorUnavailable) as caught:
+        obs.wait_many_supported(gateway, timeout_sec=1)
+    assert caught.value is silence and obs._SUPPORT == {}, "silence is neither yes nor no"
+    gateway.opt_in, gateway.probe = OPT_IN_REJECTED, ACCEPTED
+    assert obs.wait_many_supported(gateway, timeout_sec=1) is True and gateway.catalog_reads == 1
+
+
+def _retryable(code="store_closed"):
+    exc = ClaudexorUnavailable(code, "the store is closed for maintenance", status_code=503)
+    exc.problem = {"code": code, "message": "the store is closed for maintenance", "retryable": True}
+    return exc
+
+
 @pytest.mark.parametrize("hole", [
-    ClaudexorUnavailable("daemon_unreachable", "read bound expired", observation_timeout=True,
-                         observation_reason="observation_read_timeout"),
     ClaudexorUnavailable("daemon_busy", "local RPC timed out", status_code=503),
+    ClaudexorUnavailable("daemon_recovery_only", "the engine is recovering", status_code=503),
     ClaudexorUnavailable("daemon_stopping", "no new product request was admitted", status_code=503),
-])
-def test_a_hole_on_the_probe_leaves_support_unknown_and_is_asked_again(hole):
+    _retryable("store_closed"),
+], ids=["busy", "recovering", "stopping", "retryable"])
+def test_a_busy_answer_to_the_probe_is_no_answer_about_the_wait_and_is_asked_again(hole):
     gateway = FakeGateway(sha="sha-hole", probe=hole)
-    assert obs.wait_many_supported(gateway, timeout_sec=1) is False, "this beat reads as before"
-    assert obs._SUPPORT == {}, "nothing is remembered of a hole"
+    with pytest.raises(ClaudexorUnavailable) as caught:
+        obs.wait_many_supported(gateway, timeout_sec=1)
+    assert caught.value is hole and obs._SUPPORT == {}, "nothing is remembered of a hole"
     gateway.probe = ACCEPTED
     assert obs.wait_many_supported(gateway, timeout_sec=1) is True
     assert len(gateway.probes) == 2 and gateway.catalog_reads == 1, "the next beat asked the contract again"
@@ -205,17 +224,10 @@ def test_a_release_number_decides_nothing_about_the_route():
     assert not hasattr(obs, "WAIT_MANY_MIN_VERSION")
 
 
-def _retryable(code="store_closed"):
-    exc = ClaudexorUnavailable(code, "the store is closed for maintenance", status_code=503)
-    exc.problem = {"code": code, "message": "the store is closed for maintenance", "retryable": True}
-    return exc
-
-
 @pytest.mark.parametrize("refusal", [
     ClaudexorUnavailable("http_401", "unauthorized", status_code=401),
-    _retryable("store_closed"),
     ClaudexorUnavailable("http_500", "boom", status_code=500),
-], ids=["401", "503-retryable", "500"])
+], ids=["401", "500"])
 def test_any_other_refusal_of_the_probe_is_not_supported_this_beat_and_not_remembered(refusal):
     gateway = FakeGateway(sha="sha-refused", probe=refusal)
     assert obs.wait_many_supported(gateway, timeout_sec=1) is False, "the question never blocks the old read"
@@ -435,9 +447,11 @@ def test_the_opt_in_is_negotiated_by_the_same_probe_and_asked_only_where_answere
 
 
 def test_a_hole_on_the_opt_in_probe_remembers_nothing_and_never_reads_as_unsupported():
-    gateway = FakeGateway(sha="sha-hole-opt-in",
-                          opt_in=ClaudexorUnavailable("daemon_busy", "local RPC timed out", status_code=503))
-    assert obs.wait_many_supported(gateway, timeout_sec=1) is False and obs._SUPPORT == {}
+    busy = ClaudexorUnavailable("daemon_busy", "local RPC timed out", status_code=503)
+    gateway = FakeGateway(sha="sha-hole-opt-in", opt_in=busy)
+    with pytest.raises(ClaudexorUnavailable) as caught:
+        obs.wait_many_supported(gateway, timeout_sec=1)
+    assert caught.value is busy and obs._SUPPORT == {}
     assert gateway.probes == [], "a hole is no refusal of the opt-in: the old contract is not asked in its place"
     gateway.opt_in = ACCEPTED
     assert obs.wait_many_supported(gateway, timeout_sec=1) is True and obs.reports_blocking(gateway) is True

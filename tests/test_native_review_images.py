@@ -846,6 +846,75 @@ def test_a_framed_send_prepares_the_image_blocks_the_packet_itself_carried(tmp_p
     assert plain["messages"] == executor.assignment.request.messages and executor._frames_sent is False
 
 
+def test_claude_codes_20_images_cover_the_packets_own_and_the_authors_frames_as_one_request(tmp_path, monkeypatch):
+    """Claude Code takes 20 images in a conversation. The packet's 19 own images and 3 authored frames are one
+    request: the preparation runs once, the oldest two go (the packet's, the oldest with its caption and file kept),
+    and the note counts the 3 frames that arrive. 21 frames alone lose the oldest frame by name; another route loses
+    nothing; no frozen file is read twice."""
+    import ouroboros.artifacts as artifacts
+    from ouroboros import vision_image_limits
+    from ouroboros.review_frames import frames_for_send
+    from io import BytesIO
+
+    from PIL import Image
+
+    def tiny_png(color, size):
+        sink = BytesIO()
+        Image.new("RGB", size, color).save(sink, format="PNG")
+        return sink.getvalue()
+
+    def own(index, **facts):
+        raw = base64.b64encode(tiny_png("white", size=(3 + index, 3))).decode("ascii")
+        return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + raw}, **facts}
+
+    def request(route, own_images, frames, data):
+        monkeypatch.setattr("ouroboros.llm.LLMClient._resolve_remote_target", lambda self, model: route)
+        folder = tmp_path / f"{len(own_images)}-{frames}-{route['provider']}"
+        folder.mkdir()
+        exhibit = _authored(folder, data, {f"{index}.png": tiny_png("red", size=(6 + index, 4)) for index in range(frames)})
+        executor = _packet(exhibit, None)
+        executor._messages = [{"role": "system", "content": "rules"},
+                              {"role": "user", "content": [{"type": "text", "text": "PACKET"}, *own_images]}]
+        return executor
+
+    def seen(sent):
+        images = [part for message in sent if isinstance(message.get("content"), list)
+                  for part in message["content"] if part.get("type") == "image_url"]
+        note = next(part["text"] for part in sent[-1]["content"] if "Delivery of the author's frames" in part.get("text", ""))
+        return images, note
+
+    claude, other = ({"provider": "claudexor", "source": "claude"},
+                     {"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1"})
+    reads, preparations = [], []
+    real_read, real_prepare = artifacts.read_actor_source_bytes, vision_image_limits.prepare_route_images
+    monkeypatch.setattr(artifacts, "read_actor_source_bytes", lambda *a, **kw: reads.append(a) or real_read(*a, **kw))
+    monkeypatch.setattr(vision_image_limits, "prepare_route_images",
+                        lambda *a, **kw: preparations.append(1) or real_prepare(*a, **kw))
+    data = tmp_path / "data"
+    packet = [own(0, _caption="Settings after Save", _source_path="/work/shots/settings.png"),
+              *(own(index) for index in range(1, 19))]
+    executor = request(claude, packet, 3, data)
+    sent = frames_for_send(executor)
+    images, note = seen(sent)
+    assert len(images) == 20 and "3 of 3 frozen frames are attached" in note and "not delivered" not in note
+    assert len(reads) == 3 and len(preparations) == 1 and executor._frames_sent is True
+    words = [part.get("text", "") for part in sent[-1]["content"]]
+    assert "[image evicted: Settings after Save; path=/work/shots/settings.png]" in words  # the oldest keeps its source
+    assert sum("takes at most 20 images in a conversation" in text for text in words) == 1  # the second one's reason
+    assert [text.split(":")[0] for text in words if text.startswith("Image of frame")] == [
+        "Image of frame f1", "Image of frame f2", "Image of frame f3"]
+    reads.clear(), preparations.clear()
+    executor = request(claude, [], 21, data)
+    images, note = seen(frames_for_send(executor))
+    assert len(images) == 20 and "20 of 21 frozen frames are attached" in note and executor._frames_sent is True
+    gaps = [line for line in note.splitlines() if "not delivered to this reviewer" in line]
+    assert len(gaps) == 1 and "frame f1" in gaps[0] and "takes at most 20 images in a conversation" in gaps[0]
+    assert len(reads) == 21 and len(preparations) == 1
+    control = request(other, packet, 3, data)  # route independent: nothing is removed on another route
+    images, note = seen(frames_for_send(control))
+    assert len(images) == 22 and "3 of 3 frozen frames are attached" in note and "not delivered" not in note
+
+
 def test_frames_on_a_request_without_a_user_turn_leave_its_messages_as_they_are(tmp_path):
     from ouroboros.review_frames import frames_for_send
     from tests.test_commit_review_task_evidence import _png

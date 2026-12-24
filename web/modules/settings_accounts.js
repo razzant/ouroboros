@@ -17,6 +17,7 @@
 
 import { writeText } from './kept_rows.js';
 import { RESTART_LABEL } from './claudexor_restart.js';
+import { CLAUDE_SOURCE_ID, mountClaudeModelSource } from './claude_model_source.js';
 import { revealAccountResources } from './account_resources.js';
 import { FACET_ACCOUNTS, FACET_CATALOG, FACET_QUOTA, READ_OK, accountRows, claudexorStatus, familyLabel,
     quotaWindowCoversText, quotaWindowIsGeneral } from './claudexor_status_store.js';
@@ -26,7 +27,7 @@ import { createHarnessMaintenanceController, currentMissing, knownProgram, maint
     maintenanceOperationPending, maintenanceProblemText, maintenanceVersionLine, missingProgram, programsUnknownHtml,
     wakeWords } from './harness_maintenance.js';
 import { harnessPresentation } from './harness_presentation.js';
-import { fmtInto } from './i18n.js';
+import { fmt, fmtInto } from './i18n.js';
 import { patchMarkupRows, writeHtml } from './kept_rows.js';
 import { doorNameHtml, strokeIcon } from './page_icons.js';
 import { apiConnections, modelKeyCounts } from './route_editor_primitives.js';
@@ -76,10 +77,11 @@ const takesTurns = (row, known) => row.enabled !== false && !needsSignIn(row, kn
  * A provider page's lead: what taking turns gives its accounts, promised to none out of rotation, waiting for a
  * sign-in or refused where it runs. '' where they were not read, or where a program stands alone.
  */
-export function providerLead(rows, known = true) {
+export function providerLead(rows, known = true, agentsOnly = false) {
     if (!known) return '';
     if (!rows.length) return 'No account yet.';
     const turns = rows.filter((row) => takesTurns(row, known)).length;
+    if (agentsOnly) return fmt('Agent accounts: {turns} of {total} in rotation.', { turns, total: rows.length });
     if (turns === rows.length && turns === 1) return 'One account. Add a second one and they take turns.';
     if (turns > 1) {
         const count = turns === rows.length ? `${turns}` : `${turns} of ${rows.length}`;
@@ -606,6 +608,7 @@ function mountProvider(container, { path, ctx }) {
         <div class="accounts-service">${renderAgentsServiceBanner()}
             <div class="settings-toolbar"><button type="button" class="btn btn-default btn-sm" id="btn-harness-refresh">Refresh</button>
                 <button type="button" class="btn btn-default btn-sm" id="btn-claudexor-restart" hidden>${RESTART_LABEL}</button></div></div>
+        ${harness === CLAUDE_SOURCE_ID ? '<section class="ui-card settings-card" data-claude-model-source></section>' : ''}
         <section class="ui-card settings-card" data-provider-quota hidden>
             <p class="settings-card-note">Quota left, one bar for each account</p>
             <div class="accounts-bars" aria-hidden="true" data-provider-bars></div>
@@ -621,7 +624,7 @@ function mountProvider(container, { path, ctx }) {
         const rows = accountsUnsupported ? [] : accountRows(payload).filter((row) => row.harness === harness);
         // A program installed alone (no account family) has no account to speak of here.
         const known = reads.accountsRead === READ_OK && accountGroups(payload, { accountsUnsupported }).some((group) => group.harness === harness);
-        const lead = providerLead(rows, known);
+        const lead = providerLead(rows, known, harness === CLAUDE_SOURCE_ID);
         writeText(find('[data-provider-lead]'), lead);
         // The glance is for many accounts, over windows that were really read.
         const glance = known && reads.quotaRead === READ_OK && rows.length > 3 ? quotaBars(rows, payload, reads) : null;
@@ -635,7 +638,16 @@ function mountProvider(container, { path, ctx }) {
     void initHarnessAccounts({ family: harness, path, paintOverview, onScreen: () => ctx.onScreen?.(path) ?? true,
         mark: (facts) => accountMarkHtml(facts, store.snapshot || {}) });
     if (pressed?.harness === harness && familyAction(harness, pressed.action)) pressed = null;
+    // Claude Code's page also holds whether the engine offers it as a model source (claude_model_source.js).
+    const source = find('[data-claude-model-source]');
+    const sourceCard = source ? mountClaudeModelSource(source, { ctx, store }) : null;
+    // Refresh asks the engine for its sources again too, whether or not its version changed.
+    const refresh = find('#btn-harness-refresh');
+    const readSources = () => void sourceCard?.readSources();
+    if (sourceCard) refresh?.addEventListener('click', readSources);
     return { unmount() {
+        refresh?.removeEventListener('click', readSources);
+        sourceCard?.dispose();
         if (mine === providerMounts) destroyHarnessAccounts();
     } };
 }

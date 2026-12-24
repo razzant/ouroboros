@@ -13,14 +13,14 @@ import { FALLBACK_KEYS, fallbackEntryOnly, fallbackState } from '../modules/mode
 import { GENERIC_HARNESS_MARK, HARNESS_MARKS } from '../modules/harness_presentation.js';
 import { modelCatalog } from '../modules/model_catalog_store.js';
 import { MODEL_PROCESSING_PREFERENCES_KEY } from '../modules/route_editor_primitives.js';
-import { STALE_DISCARD, forgetSettingRows, modelNeedsRead, outcomeLine, readSettings, settingsReadSnapshot, settingsSnapshot } from '../modules/settings_controls.js';
+import { STALE_DISCARD, forgetSettingRows, modelNeedsRead, modelWritePending, outcomeLine, readSettings, settingsReadSnapshot, settingsSnapshot } from '../modules/settings_controls.js';
 import { showToast } from '../modules/toast.js';
 import { launchGpuLayers, launchPort } from '../modules/settings_local_model.js';
 import { localModelDiagnostic, localModelRefusal, localModelStatusWords } from '../modules/local_model_status.js';
 import { applyPayload, EXCLUDE_SELECTOR, flushMisses, pendingMisses } from '../modules/i18n.js';
 import { settingsPageFor } from '../modules/settings_pages.js';
 import { HAND_WRITTEN, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
-import { NodeStub, setup } from './dashboard_dom_fixture.js';
+import { NodeStub, orderedText, setup } from './dashboard_dom_fixture.js';
 import { toneOf } from './helpers/button_html.js';
 
 const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url), 'utf8'));
@@ -58,6 +58,7 @@ function fakeServer(routes, values = {}) {
         effects: Object.fromEntries([...Object.keys(server.values), LOCAL_ONLY].map((key) => [key, EFFECT_OF(key)])),
         tokens: Object.fromEntries(Object.keys(server.values).map((key) => [key, token(key)])),
         role_options_saved: Object.fromEntries(maps.map(key => [key, Object.keys(server.values[key] || {})])),
+        role_models_authored: contract.modelSlots.map(slot => slot.settingKey),
         setup_contract: { scopedModelCatalogs: true, modelSlots: contract.modelSlots } } });
     const write = (settings, precondition = {}, role) => {
         // A connection's revision is compared with that connection as it is now (owner_settings.connection_revision).
@@ -82,8 +83,8 @@ function fakeServer(routes, values = {}) {
         if (init.method !== 'POST') { server.reads += 1; return response(server.document()); }
         const body = JSON.parse(init.body);
         server.wire.push(body);
-        const { if_unchanged: precondition, role_options: role, ...settings } = body;
-        server.posts.push({ settings, precondition });
+        const { if_unchanged: precondition, role_options: role, websearch_confirmation_token: confirmation, ...settings } = body;
+        server.posts.push({ settings, precondition, ...(confirmation ? { confirmation } : {}) });
         const answer = server.answers.shift();
         return answer ? answer(settings) : write(settings, precondition, role);
     });
@@ -100,11 +101,12 @@ function fakeServer(routes, values = {}) {
     return server;
 }
 
-async function open(t, path, { values = {}, meta = {}, onScreen = null, status = null } = {}) {
+async function open(t, path, { values = {}, meta = {}, onScreen = null, routes = [], status = null } = {}) {
     forgetSettingRows();
     const env = setup(t);
     const server = fakeServer(env.routes, values);
     if (status) env.routes.set('/api/mcp/status', status);
+    for (const [url, route] of routes) env.routes.set(url, route);
     const document = server.document;
     server.document = () => { const read = document(); Object.assign(read._meta, meta); return read; };
     applyMcpSettings({ MCP_SERVERS: [] });
@@ -1730,7 +1732,8 @@ test('the Models list shows each role\'s route in the picture\'s order, and the 
     assert.deepEqual(['light', 'safety', 'vision', 'consciousness', 'websearch'].map((slot) => value(`models:${slot}`)),
         ['gpt-light', 'gpt-light · 64K window · as Light', 'Main model', 'Main model · Flex', 'Auto'],
         'empty roles surface inherited tier and window inline');
-    assert.deepEqual(rowsOf('models', { fold: false }).map((row) => row.id), ['OUROBOROS_IMAGE_INPUT_MODE', 'models:context', 'models:local', 'models:catalogue']);
+    assert.deepEqual(rowsOf('models', { fold: false }).map((row) => row.id), ['OUROBOROS_IMAGE_INPUT_MODE', 'models:context', 'models:local',
+        'models:claude-source', 'models:catalogue']);
     assert.deepEqual(rowsOf('models', { fold: true }).map((row) => row.id), ['OUROBOROS_PROMPT_CACHE_TTL', 'OUROBOROS_MODEL_MAX_CONCURRENCY', 'OUROBOROS_STANDING_TOOLS']);
     // A request over the limit waits in line and is never sent elsewhere for waiting: the queue names no clock of its own.
     const limit = page.container.querySelector('[data-setting-row="OUROBOROS_MODEL_MAX_CONCURRENCY"]').textContent;
@@ -1820,6 +1823,17 @@ test('the fallbacks\' order and windows are written together once; Remove asks b
     assert.equal(page.server.values.OUROBOROS_MODEL_FALLBACKS, 'moonshotai/kimi, anthropic::claude-a');
     assert.deepEqual(page.server.values[MODEL_CONTEXT_KEY], { light: 64000, fallback: [128000, 0, 0] }, 'the stored map stays as read');
     assert.match(page.container.querySelector('[data-entry-result]').textContent, /^Removed/);
+});
+
+test('reordering different fallback sources sends their equal pins and windows deliberately', async (t) => {
+    const chain = 'OUROBOROS_MODEL_FALLBACKS', pins = MODEL_ACCOUNTS_KEY, windows = MODEL_CONTEXT_KEY;
+    const page = await open(t, 'models', { values: { [chain]: 'claudexor::codex=one, claudexor::claude=two',
+        [pins]: { fallback: ['fixture', 'fixture'] }, [windows]: { fallback: [64000, 64000] } } });
+    await page.press(inside(head(page.container, 'fallback/2'), '[data-fallback-move]'));
+    assert.equal(page.server.wire.length, 1);
+    assert.equal(page.server.wire[0].role_options, 'fallback');
+    assert.deepEqual(page.server.posts[0].settings, { [chain]: 'claudexor::claude=two, claudexor::codex=one',
+        [pins]: { fallback: ['fixture', 'fixture'] }, [windows]: { fallback: [64000, 64000] } });
 });
 
 test('a lone fallback keeps its chevron and Remove; the order arrows come with a second and go with it', async (t) => {
@@ -2697,6 +2711,100 @@ test('Main’s guarded POST goes immediately, then merges a compatible sibling e
     await reads.answer(1);
 });
 
+test('a source change refuses a newly saved follower pin and preserves choices on an independent source', async (t) => {
+    const main = 'OUROBOROS_MODEL', path = '/api/owner/safety-model', pins = MODEL_ACCOUNTS_KEY, windows = MODEL_CONTEXT_KEY;
+    for (const role of ['light', 'vision']) {
+        const page = await mainPage(t, { OUROBOROS_MODEL_LIGHT: '', OUROBOROS_MODEL_VISION: 'claudexor::codex=own',
+            [pins]: { light: 'old-light', vision: 'old-vision' }, [windows]: { light: 64000, vision: 48000 } });
+        const write = page.routes.get(path);
+        page.routes.set(path, async (url, init) => {
+            const responseBeforeReset = await write(url, init);
+            if (!responseBeforeReset.ok) return responseBeforeReset;
+            const answer = await responseBeforeReset.json();
+            for (const key of [pins, windows]) {
+                const { light: _light, ...remaining } = page.server.values[key];
+                page.elsewhere(key, remaining);
+                answer.changes[key] = { withheld: 'structure', token: page.server.document()._meta.tokens[key] };
+            }
+            return response(answer);
+        });
+        await page.type('claudexor::claude=next');
+        page.elsewhere(pins, { ...page.server.values[pins], [role]: 'new-pin' });
+        await readSettings();  // this read may inform Save, but cannot rebase the open, dirty form
+        await page.save();
+        if (role === 'light') {
+            assert.equal(page.server.wire.length, 0);
+            assert.equal(page.server.values[main], VALUES[main]);
+            assert.equal(page.server.values[pins].light, 'new-pin');
+            assert.match(page.result(), /choice|another device/);
+        } else {
+            assert.equal(page.server.wire.length, 1);
+            assert.deepEqual(page.server.checker[0].settings, { [main]: 'claudexor::claude=next' });
+            assert.equal(page.server.checker[0].precondition[pins], `${pins}@1`);
+            assert.equal(settingsReadSnapshot()[main], 'claudexor::claude=next');
+            assert.deepEqual(settingsReadSnapshot()[pins], { vision: 'new-pin' });
+            assert.deepEqual(settingsReadSnapshot()[windows], { vision: 48000 });
+            assert.match(page.result(), /Cleared account and manual window choices for the previous source/);
+        }
+    }
+});
+
+test('a proposed Light window keeps its original guard, while an authored independent Light can merge', async (t) => {
+    const main = 'OUROBOROS_MODEL', light = 'OUROBOROS_MODEL_LIGHT', win = MODEL_CONTEXT_KEY;
+    for (const origin of ['proposed', 'older-server', 'authored']) {
+        const page = await mainPage(t, { [main]: 'openai/gpt-main', [light]: 'openai/gpt-light', [win]: { light: 64000 } },
+            { meta: { role_models_authored: origin === 'older-server' ? undefined : ['OUROBOROS_MODEL_FALLBACKS', main,
+                ...(origin === 'authored' ? [light] : [])] } });
+        await page.type('claudexor::claude=next');
+        const endpoint = '/api/owner/safety-model', write = page.routes.get(endpoint);
+        page.routes.set(endpoint, (url, init) => {
+            if (!page.server.wire.length) page.elsewhere(win, { light: 96000 });
+            return write(url, init);
+        });
+        await page.save();
+        assert.deepEqual(page.server.values[win], { light: 96000 }, origin);
+        assert.equal(page.server.wire.length, origin === 'authored' ? 2 : 1, origin);
+        assert.equal(page.server.values[main], origin === 'authored' ? 'claudexor::claude=next' : 'openai/gpt-main', origin);
+    }
+});
+
+test('a same-named pin selected on the new source still travels with a later Local save', async (t) => {
+    const main = 'OUROBOROS_MODEL', pins = MODEL_ACCOUNTS_KEY;
+    const page = await mainPage(t, { [pins]: { main: 'work' }, LOCAL_MODEL_SOURCE: 'fixture/local' });
+    await page.type('claudexor::claude=next');
+    const account = page.container.querySelector('[data-model-role-account]');
+    assert.equal(account.value || '', '');
+    account.value = 'work';
+    await account.fire('change', { target: account });
+    const local = page.container.querySelector('[data-model-local]');
+    local.checked = true;
+    await local.fire('change', { target: local });
+    await page.save();
+    assert.equal(page.server.wire.length, 1);
+    assert.equal(page.server.wire[0].role_options, 'main');
+    assert.deepEqual(page.server.wire[0].settings, { [main]: 'claudexor::claude=next', USE_LOCAL_MAIN: true, [pins]: { main: 'work' } });
+});
+
+test('a deliberately reselected pin and window with the same values travel in one scoped source write', async (t) => {
+    const main = 'OUROBOROS_MODEL', pins = MODEL_ACCOUNTS_KEY, windows = MODEL_CONTEXT_KEY;
+    const page = await mainPage(t, { [pins]: { main: 'work' }, [windows]: { main: 64000 } });
+    await page.type('claudexor::claude=next');
+    const account = page.container.querySelector('[data-model-role-account]');
+    assert.equal(account.value || '', '');
+    account.value = 'work';
+    await account.fire('change', { target: account });
+    const window = page.container.querySelector('[data-model-role-context]');
+    assert.equal(window.value || '', '');
+    window.value = '64000';
+    await window.fire('input', { target: window });
+    await page.save();
+    assert.equal(page.server.wire.length, 1);
+    assert.equal(page.server.wire[0].role_options, 'main');
+    assert.deepEqual(page.server.wire[0].settings, { [main]: 'claudexor::claude=next', [pins]: { main: 'work' }, [windows]: { main: 64000 } });
+    assert.deepEqual(settingsReadSnapshot()[pins], { main: 'work' });
+    assert.deepEqual(settingsReadSnapshot()[windows], { main: 64000 });
+});
+
 test('Main can reverse a choice its comparison found already saved before the display reads back', async (t) => {
     const main = 'OUROBOROS_MODEL';
     const page = await mainPage(t);
@@ -3279,7 +3387,9 @@ test('removing the only local fallback clears its box; a box an earlier removal 
     const network = await added();
     await network.type('moonshotai/kimi');
     await network.save();
-    assert.deepEqual(network.server.posts.map((post) => post.settings), [{ [key]: 'moonshotai/kimi', USE_LOCAL_FALLBACK: false }]);
+    // The fixture still holds a window at the removed second position. Retire that stale entry in the same save.
+    assert.deepEqual(network.server.posts.map((post) => post.settings), [{ [key]: 'moonshotai/kimi',
+        USE_LOCAL_FALLBACK: false, [MODEL_CONTEXT_KEY]: { fallback: [0] } }]);
 });
 
 test('a marker-only Save is confirmed by its actual receipt even when the follow-up GET fails', async (t) => {
@@ -4060,7 +4170,8 @@ test('a successful local-only Save rebases later typing against the observed cha
     release.resolve(); await settle();
     assert.equal(page.handle.unsaved(), true);
     await page.save();
-    assert.deepEqual(page.server.posts.map(post => post.settings), [{ [lane]: true, [LOCAL_ONLY]: true }, { [chain]: 'openai::gpt-replacement' }]);
+    assert.deepEqual(page.server.posts.map(post => post.settings), [{ [lane]: true, [LOCAL_ONLY]: true },
+        { [chain]: 'openai::gpt-replacement', [MODEL_CONTEXT_KEY]: { fallback: [0] } }]);
     assert.equal(page.server.posts[1].precondition[chain], `${chain}@1`);
 });
 
@@ -7115,4 +7226,366 @@ test('saved servers that share one ID: none is chosen, their page tells them apa
     assert.equal(own.querySelector('[data-mcp-card]').dataset.entryId, 'archive', 'a unique ID keeps its own form');
     assert.deepEqual(page.server.posts, []);
     assert.ok(!page.calls.some((url) => /sign-in|refresh|\/test|reveal/.test(url)), 'nothing started or revealed');
+});
+
+// Web search sources installed skills offer (`plugin:<slug>`): the settings read lists them (`websearch_sources`), the
+// same routes preview them (`extension_source`) and the same writer saves them, with a confirmation token.
+const SOURCE_KEY = 'OUROBOROS_WEBSEARCH_BACKEND', MODEL_KEY = 'OUROBOROS_WEBSEARCH_MODEL';
+const GIGA = { id: 'plugin:giga', title: 'GigaSearch', recipient: 'https://search.example.com (path hidden)', status: 'ready', reason: '' };
+const OLD = { id: 'plugin:old', title: 'Old search', recipient: '', status: 'unavailable', reason: 'Turn its skill on in Skills.' };
+const TWIN = { ...GIGA, id: 'plugin:Finder-East' };  // same title and visible recipient, different skill
+const previewUrl = (backend = '') => `/api/settings?websearch_preview=1${backend ? `&backend=${encodeURIComponent(backend)}` : ''}`;
+// The server's preview of one skill source, saved (no `backend`) or drafted; a test changes `found` as the server would.
+const skillRoutes = (found, urls = [previewUrl(), previewUrl(found.id)]) => urls.map((url) => [url,
+    async () => response({ legs: [], unavailable: [], extension_source: { ...found } })]);
+const searchParts = (page) => Object.fromEntries(Object.entries({ source: '#s-websearch-source', model: '#s-websearch-model',
+    key: '#s-websearch-key', unused: '[data-websearch-model-unused]', preview: '[data-websearch-preview]',
+    save: '[data-editor-save]', discard: '[data-editor-discard]', result: '[data-editor-result]' })
+    .map(([name, selector]) => [name, page.container.querySelector(selector)]));
+const chooseSource = async (page, value) => {
+    const { source } = searchParts(page);
+    source.value = value;
+    await source.fire('change', { target: source });
+    await settle();
+};
+
+test('Web search lists skills\' sources after the built-in ones; choosing one asks with its destination, saves the source with the confirmation and keeps the saved model', async (t) => {
+    orderedText(t);
+    const found = { ...GIGA, status: 'needs_confirmation', confirmation_token: 'token-1' };
+    const page = await open(t, 'models/role/websearch', { values: { [SOURCE_KEY]: 'openai', [MODEL_KEY]: 'gpt-search',
+        websearch_sources: [GIGA, OLD] } });
+    for (const [url, route] of skillRoutes(found, [previewUrl(GIGA.id)])) page.routes.set(url, route);
+    const { source, model, unused, preview, save, result } = searchParts(page);
+    assert.deepEqual(source.querySelectorAll('option').map((option) => [option.getAttribute('value'), option.textContent]).slice(-3),
+        [['deepseek', 'DeepSeek'], [GIGA.id, 'GigaSearch'], [OLD.id, 'Old search (not available)']]);
+    assert.equal(source.querySelector('optgroup').getAttribute('label'), 'From skills');
+    assert.deepEqual([source.value, model.hidden, unused.hidden], ['openai', false, true]);
+
+    await chooseSource(page, GIGA.id);
+    assert.deepEqual([model.hidden, unused.hidden, unused.textContent], [true, false, 'This source takes no model. Your saved model is kept.']);
+    assert.equal(preview.textContent, `Save asks you to confirm GigaSearch. Web search queries would then go to ${GIGA.recipient}.`);
+    assert.deepEqual(page.asked, [], 'choosing asks nothing yet');
+    await page.press(save);
+    assert.deepEqual(page.asked.map(({ title, titleParams, bodyParams, confirmLabel }) => [title, titleParams, bodyParams, confirmLabel]),
+        [['Send web search queries to {name}?', { name: 'GigaSearch' }, { recipient: GIGA.recipient }, 'Confirm and save']]);
+    assert.deepEqual(page.server.posts, [{ settings: { [SOURCE_KEY]: GIGA.id }, confirmation: 'token-1',
+        precondition: { [SOURCE_KEY]: `${SOURCE_KEY}@0`, [MODEL_KEY]: `${MODEL_KEY}@0` } }]);
+    assert.deepEqual([page.server.values[MODEL_KEY], source.value, page.handle.unsaved()], ['gpt-search', GIGA.id, false]);
+    assert.match(result.textContent, /^Saved/);
+
+    // Back to a built-in source: the kept model is in its field again and nothing is asked.
+    await chooseSource(page, 'openai');
+    assert.deepEqual([model.hidden, unused.hidden, model.value], [false, true, 'gpt-search']);
+    await page.press(save);
+    assert.deepEqual(page.server.posts.at(-1), { settings: { [SOURCE_KEY]: 'openai' },
+        precondition: { [SOURCE_KEY]: `${SOURCE_KEY}@1`, [MODEL_KEY]: `${MODEL_KEY}@0` } });
+    assert.equal(page.asked.length, 1);
+
+    // Returning to the same approved publication and address reuses that approval, with a fresh guarded Save.
+    Object.assign(found, { status: 'ready', confirmation_token: undefined });
+    await chooseSource(page, GIGA.id);
+    await page.press(save);
+    assert.equal(page.asked.length, 1);
+    assert.deepEqual(page.server.posts.at(-1), { settings: { [SOURCE_KEY]: GIGA.id },
+        precondition: { [SOURCE_KEY]: `${SOURCE_KEY}@2`, [MODEL_KEY]: `${MODEL_KEY}@0` } });
+    assert.deepEqual([page.server.values[SOURCE_KEY], page.server.values[MODEL_KEY]], [GIGA.id, 'gpt-search']);
+});
+
+test('Web search keeps the saved model and its DeepSeek key through a skill source, Discard and switching back; a model typed just before is not saved under it', async (t) => {
+    const found = { ...GIGA, status: 'needs_confirmation', confirmation_token: 'token-1' };
+    const page = await open(t, 'models/role/websearch', { values: { [SOURCE_KEY]: 'deepseek', [MODEL_KEY]: 'deepseek@team::',
+        DEEPSEEK_API_KEY: 'test-key', websearch_sources: [GIGA] }, routes: skillRoutes(found, [previewUrl(GIGA.id)]) });
+    const { source, model, key, unused, save, discard } = searchParts(page);
+    await chooseSource(page, GIGA.id);
+    assert.deepEqual([model.hidden, key.hidden, unused.hidden, model.value], [true, true, false, 'deepseek@team::']);
+    await page.press(discard);
+    assert.deepEqual([source.value, model.hidden, key.hidden, unused.hidden, page.handle.unsaved()], ['deepseek', true, false, true, false]);
+    await chooseSource(page, GIGA.id);
+    await page.press(save);
+    assert.deepEqual(page.server.posts.map((post) => post.settings), [{ [SOURCE_KEY]: GIGA.id }]);
+    assert.equal(page.server.values[MODEL_KEY], 'deepseek@team::');
+    Object.assign(found, { status: 'ready', confirmation_token: undefined });  // the server confirmed it
+    await chooseSource(page, 'deepseek');
+    assert.deepEqual([model.value, key.hidden, unused.hidden], ['deepseek@team::', false, true]);
+
+    // A model typed under a built-in source is not written by a Save under the skill's source: the stored one stays.
+    await chooseSource(page, 'openai');
+    model.value = 'gpt-typed';
+    await model.fire('input', { target: model });
+    await chooseSource(page, GIGA.id);
+    await page.press(save);
+    assert.equal(page.server.posts.length, 1, 'the source is as saved and the typed model is inapplicable');
+    assert.deepEqual([page.server.values[MODEL_KEY], model.value, page.handle.unsaved()], ['deepseek@team::', 'deepseek@team::', false]);
+    assert.equal(page.asked.length, 1, 'a confirmed source that did not change asks nothing');
+});
+
+test('Web search labels two skills with the same title and keeps the case of a whitespace-wrapped saved Source', async t => {
+    orderedText(t);
+    const found = { ...TWIN, status: 'needs_confirmation', confirmation_token: 'east-token' };
+    const page = await open(t, 'models/role/websearch', { values: { [SOURCE_KEY]: ` \t${TWIN.id}  `, [MODEL_KEY]: 'gpt-search',
+        websearch_sources: [GIGA, TWIN] }, routes: skillRoutes(found) });
+    const { source, model, preview, save, unused } = searchParts(page);
+    assert.deepEqual(source.querySelectorAll('option').slice(-2).map(option => [option.getAttribute('value'), option.textContent]),
+        [[GIGA.id, 'GigaSearch · giga'], [TWIN.id, 'GigaSearch · Finder-East']]);
+    assert.equal(source.value, TWIN.id);
+    assert.equal(model.closest('label').hidden, true);
+    assert.deepEqual([model.value, unused.hidden], ['gpt-search', false]);
+    assert.match(preview.textContent, /^Save asks you to confirm GigaSearch · Finder-East\./);
+    assert.match(page.container.querySelector('.settings-page-lead').textContent, /DuckDuckGo without a key.*installed search skill/);
+
+    await page.press(save);
+    assert.deepEqual(page.asked.map(({ title, titleParams, bodyParams }) => [title, titleParams, bodyParams]),
+        [['Send web search queries to {name}?', { name: 'GigaSearch · Finder-East' }, { recipient: TWIN.recipient }]]);
+    assert.deepEqual(page.server.posts, [{ settings: { [SOURCE_KEY]: TWIN.id }, confirmation: 'east-token',
+        precondition: { [SOURCE_KEY]: `${SOURCE_KEY}@0`, [MODEL_KEY]: `${MODEL_KEY}@0` } }]);
+    assert.equal(page.server.values[MODEL_KEY], 'gpt-search');
+});
+
+test('Web search never opens a late confirmation from a parked editor, and an already confirmed Save can finish there', async t => {
+    for (const leave of ['hidden', 'detached']) await t.test(leave, async t => {
+        const found = { ...GIGA, status: 'needs_confirmation', confirmation_token: 'token' };
+        let onScreen = true, connected = true;
+        const page = await open(t, 'models/role/websearch', { values: { websearch_sources: [GIGA], [MODEL_KEY]: 'gpt-search' },
+            routes: skillRoutes(found, [previewUrl(GIGA.id)]), onScreen: () => onScreen });
+        Object.defineProperty(page.container, 'isConnected', { get: () => connected });
+        const { source, save, discard, result } = searchParts(page);
+        await chooseSource(page, GIGA.id);
+        const entered = deferred(), preview = deferred(), url = previewUrl(GIGA.id), route = page.routes.get(url);
+        page.routes.set(url, async (...args) => { entered.resolve(); await preview.promise; return route(...args); });
+        const away = () => { if (leave === 'hidden') onScreen = false; else connected = false; };
+        const press = page.press(save); await entered.promise;
+        away(); preview.resolve(); await press;
+        assert.deepEqual([page.asked.length, page.server.posts.length, source.value, discard.hidden, page.handle.unsaved()],
+            [0, 0, GIGA.id, false, true]);
+        assert.match(result.textContent, /^Not saved yet/);
+
+        onScreen = connected = true;
+        const posted = deferred(), reply = deferred(), settings = page.routes.get('/api/settings');
+        page.routes.set('/api/settings', async (url, init = {}) => {
+            if (init.method === 'POST') { posted.resolve(); await reply.promise; }
+            return settings(url, init);
+        });
+        const afterReturn = page.press(save); await posted.promise;
+        assert.equal(page.asked.length, 1);
+        away(); reply.resolve(); await afterReturn;
+        assert.deepEqual(page.server.posts.map(post => post.settings), [{ [SOURCE_KEY]: GIGA.id }]);
+        assert.deepEqual([page.server.values[SOURCE_KEY], page.server.values[MODEL_KEY], page.handle.unsaved()], [GIGA.id, 'gpt-search', false]);
+        assert.match(result.textContent, /^Saved/);
+    });
+});
+
+test('Web search sends nothing when the question is cancelled or the source is unavailable, and says the server\'s refusal of a confirmation', async (t) => {
+    orderedText(t);
+    const found = { ...GIGA, status: 'needs_confirmation', confirmation_token: 'token-1' };
+    const page = await open(t, 'models/role/websearch', { values: { websearch_sources: [GIGA, OLD] },
+        routes: [...skillRoutes(found, [previewUrl(GIGA.id)]), ...skillRoutes(OLD, [previewUrl(OLD.id)])] });
+    const { source, model, preview, save, discard, result } = searchParts(page);
+    const ask = page.ctx.ask;
+    page.ctx.ask = async () => false;
+    await chooseSource(page, GIGA.id);
+    await page.press(save);
+    assert.deepEqual([page.server.posts, result.textContent, source.value, page.handle.unsaved()],
+        [[], 'Not saved. Confirmation was cancelled.', GIGA.id, true]);
+
+    await chooseSource(page, OLD.id);
+    assert.equal(preview.textContent, 'Old search is not available. Turn its skill on in Skills.');
+    await page.press(save);
+    assert.deepEqual([page.server.posts, result.textContent], [[], 'Not saved. Turn its skill on in Skills.']);
+
+    page.ctx.ask = ask;
+    await chooseSource(page, GIGA.id);
+    page.server.answers.push(() => response({ saved: false, error: 'The destination changed while you were confirming. Save again.' }, 409));
+    await page.press(save);
+    assert.deepEqual([page.server.posts.length, page.server.values[SOURCE_KEY], result.textContent, page.handle.unsaved()],
+        [1, 'auto', 'Not saved. The destination changed while you were confirming. Save again.', true]);
+    await page.press(discard);
+    assert.deepEqual([source.value, model.hidden, page.handle.unsaved()], ['auto', false, false]);
+});
+
+test('Web search asks again when the saved source\'s destination changes: a Save with no other change confirms it, and a lost reply does not wedge the next Save', async (t) => {
+    orderedText(t);
+    const found = { ...GIGA };
+    const page = await open(t, 'models/role/websearch', { values: { [SOURCE_KEY]: GIGA.id, [MODEL_KEY]: 'gpt-search',
+        websearch_sources: [GIGA] }, routes: skillRoutes(found) });
+    const { source, model, preview, save, result } = searchParts(page);
+    const shown = async () => { page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models/role/websearch' } }); await settle(); };
+    assert.deepEqual([source.value, model.hidden, preview.textContent], [GIGA.id, true, `Uses GigaSearch. Web search queries go to ${GIGA.recipient}.`]);
+    await page.press(save);
+    assert.deepEqual([page.asked, page.server.posts, result.textContent], [[], [], 'Nothing to save.']);
+
+    Object.assign(found, { status: 'needs_confirmation', recipient: 'https://eu.search.example.com (path hidden)',
+        reason: 'The destination changed since you confirmed it.', confirmation_token: 'token-2' });
+    await shown();
+    assert.equal(preview.textContent, 'Save asks you to confirm GigaSearch. The destination changed since you confirmed it. '
+        + 'Web search queries would then go to https://eu.search.example.com (path hidden).');
+    page.server.answers.push(() => {
+        Object.assign(found, { status: 'ready', reason: '' });
+        return response({ ok: true, status: 'saved', changes: {} });  // the confirmation changes no setting
+    });
+    await page.press(save);
+    assert.deepEqual(page.asked.map(({ title, bodyParams }) => [title, bodyParams]), [['Confirm {name} again?',
+        { reason: 'The destination changed since you confirmed it.', recipient: 'https://eu.search.example.com (path hidden)' }]]);
+    assert.deepEqual(page.server.posts, [{ settings: { [SOURCE_KEY]: GIGA.id }, confirmation: 'token-2',
+        precondition: { [SOURCE_KEY]: `${SOURCE_KEY}@0`, [MODEL_KEY]: `${MODEL_KEY}@0` } }]);
+    assert.match(result.textContent, /^Saved/);
+    assert.deepEqual([page.handle.unsaved(), page.server.values[MODEL_KEY]], [false, 'gpt-search']);
+    assert.match(preview.textContent, /^Uses GigaSearch\./);
+
+    Object.assign(found, { status: 'needs_confirmation', confirmation_token: 'token-3' });
+    page.server.answers.push(() => { Object.assign(found, { status: 'ready' }); return response({ error: 'reply lost' }, 502); });
+    await page.press(save);
+    assert.match(result.textContent, /^Save not confirmed/);
+    await page.press(save);
+    assert.deepEqual([page.server.posts.length, result.textContent], [2, 'Nothing to save.']);
+
+    // Lost and not taken: the source still needs its confirmation, so the next Save asks and sends it again.
+    Object.assign(found, { status: 'needs_confirmation', confirmation_token: 'token-4' });
+    page.server.values.websearch_sources = [{ ...GIGA, status: 'needs_confirmation' }];
+    page.server.answers.push(() => response({ error: 'reply lost' }, 502));
+    await page.press(save);
+    assert.match(result.textContent, /^Save not confirmed/);
+    assert.equal(modelWritePending('models:websearch'), true);
+    let restore;
+    page.server.answers.push(() => {
+        Object.assign(found, { status: 'ready' });
+        restore = failReads(page);
+        return response({ ok: true, status: 'saved', changes: {} });
+    });
+    await page.press(save);
+    assert.deepEqual(page.server.posts.slice(2).map((post) => [post.settings, post.confirmation]),
+        [[{ [SOURCE_KEY]: GIGA.id }, 'token-4'], [{ [SOURCE_KEY]: GIGA.id }, 'token-4']]);
+    assert.match(result.textContent, /^Saved/);
+    assert.equal(modelWritePending('models:websearch'), false, 'the successful POST settles the row without a settings read or Source change');
+    assert.equal(page.handle.unsaved(), false);
+    restore();
+
+    // Settings moved elsewhere under a confirmation alone: there is nothing typed to discard, so it says none.
+    Object.assign(found, { status: 'needs_confirmation', confirmation_token: 'token-5' });
+    page.server.answers.push(() => response({ saved: false, code: 'settings_changed_elsewhere', error: 'changed' }, 409));
+    await page.press(save);
+    assert.equal(result.textContent, 'Not saved. It changed on another device.');
+});
+
+test('a saved skill source stays chosen and named when its skill is gone, and Models says which source needs the owner', async (t) => {
+    const gone = { id: 'plugin:gone', title: '', recipient: '', status: 'unavailable', reason: 'Its skill is not installed.' };
+    const page = await open(t, 'models/role/websearch', { values: { [SOURCE_KEY]: gone.id, websearch_sources: [] },
+        routes: skillRoutes(gone) });
+    const { source, preview, save, result } = searchParts(page);
+    assert.equal(source.value, gone.id);
+    assert.equal(source.querySelectorAll('option').at(-1).textContent, 'gone (not available)');
+    assert.match(preview.textContent, /gone is not available\./);
+    await page.press(save);
+    assert.deepEqual([page.asked, page.server.posts, result.textContent], [[], [], 'Nothing to save.']);
+
+    const facts = async (sources) => {
+        const list = await open(t, 'models', { values: { [SOURCE_KEY]: sources.saved, websearch_sources: sources.listed } });
+        const row = list.container.querySelector('[data-setting-row="models:websearch"]');
+        const meta = row.querySelector('[data-setting-meta]');
+        return [row.querySelector('[data-row-value]').textContent, meta.textContent, meta.getAttribute('data-tone')];
+    };
+    assert.deepEqual(await facts({ saved: gone.id, listed: [] }),
+        ['gone (not available)', 'This source is not available now. Open it to see why.', 'warn']);
+    assert.deepEqual(await facts({ saved: GIGA.id, listed: [{ ...GIGA, status: 'needs_confirmation' }] }),
+        ['GigaSearch', 'Needs your confirmation before it gets search queries.', 'warn']);
+    const [value, , tone] = await facts({ saved: GIGA.id, listed: [GIGA] });
+    assert.deepEqual([value, tone], ['GigaSearch', null]);
+    const [twinValue, , twinTone] = await facts({ saved: `  ${TWIN.id}  `, listed: [GIGA, TWIN] });
+    assert.deepEqual([twinValue, twinTone], ['GigaSearch · Finder-East', null]);
+});
+
+test('a Save under a skill source puts the saved model back into the hidden field at once, and keeps what was typed since', async (t) => {
+    const found = { ...GIGA, status: 'needs_confirmation', confirmation_token: 'token-1' };
+    const page = await open(t, 'models/role/websearch', { values: { [SOURCE_KEY]: 'deepseek', [MODEL_KEY]: 'deepseek@team::',
+        DEEPSEEK_API_KEY: 'test-key', websearch_sources: [GIGA] }, routes: skillRoutes(found, [previewUrl(GIGA.id)]) });
+    const { source, model, save } = searchParts(page);
+    const real = page.routes.get('/api/settings');
+    let cut = false;  // every settings read fails once the Save has been answered
+    page.routes.set('/api/settings', async (url, init = {}) => {
+        if (init.method !== 'POST') return cut ? response({ error: 'unavailable' }, 503) : real(url, init);
+        const answer = await real(url, init);
+        cut = true;
+        return answer;
+    });
+    await chooseSource(page, 'openai');  // drops the DeepSeek key spelling from the draft
+    assert.equal(model.value, '');
+    await chooseSource(page, GIGA.id);
+    await page.press(save);
+    assert.equal(model.value, 'deepseek@team::', 'no later read is needed');
+    Object.assign(found, { status: 'ready', confirmation_token: undefined });
+    await chooseSource(page, 'deepseek');
+    assert.equal(model.value, 'deepseek@team::');
+    cut = false;
+    await page.press(save);
+    assert.deepEqual(page.server.posts.at(-1).settings, { [SOURCE_KEY]: 'deepseek' });
+    assert.equal(page.server.values[MODEL_KEY], 'deepseek@team::');
+
+    // Typed while the Save is out: those words stay, unsaved.
+    const held = deferred();
+    page.server.answers.push(async () => { await held.promise; return response({ ok: true, status: 'saved', changes: {} }); });
+    await chooseSource(page, GIGA.id);
+    const pressing = page.press(save);
+    await settle();
+    await chooseSource(page, 'openai');
+    model.value = 'gpt-later';
+    await model.fire('input', { target: model });
+    held.resolve();
+    await pressing;
+    assert.deepEqual([source.value, model.value, page.handle.unsaved()], ['openai', 'gpt-later', true]);
+});
+
+test('Web search words a second confirmation apart from the first, and a lost reply to it is not confirmed by the Source token moving', async (t) => {
+    orderedText(t);
+    const again = 'It was updated or its address changed after it was confirmed.';
+    const found = { ...GIGA, status: 'needs_confirmation', confirmation_token: 'token-1' };
+    const page = await open(t, 'models/role/websearch', { values: { [SOURCE_KEY]: GIGA.id, websearch_sources: [{ ...GIGA, status: 'needs_confirmation' }] },
+        routes: skillRoutes(found) });
+    const { preview, save, result } = searchParts(page);
+    const shown = async () => { page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models/role/websearch' } }); await settle(); };
+    assert.equal(preview.textContent, `Save asks you to confirm GigaSearch. Web search queries would then go to ${GIGA.recipient}.`);
+    page.ctx.ask = async (question) => { page.asked.push(question); return false; };
+    await page.press(save);
+    Object.assign(found, { reason: again });
+    page.ctx.ask = async (question) => { page.asked.push(question); return true; };
+    page.server.answers.push(() => response({ error: 'reply lost' }, 502));
+    await page.press(save);
+    const tail = 'Each web search query goes to {recipient}. You confirm the full address, including any part not shown.';
+    assert.deepEqual(page.asked.map(({ title, body }) => [title, body]),
+        [['Send web search queries to {name}?', tail], ['Confirm {name} again?', `{reason} ${tail}`]]);
+    assert.match(result.textContent, /^Save not confirmed/);
+    page.server.tokens[SOURCE_KEY] = 2;  // another device moved the Source away and back
+    await shown();
+    assert.match(result.textContent, /^Save not confirmed/);
+    assert.equal(modelWritePending('models:websearch'), true);
+    assert.match(preview.textContent, /^Save asks you to confirm GigaSearch\./);
+});
+
+test('Web search keeps an unchanged-source approval unknown when its readback and the retry read both fail', async t => {
+    orderedText(t);
+    const found = { ...GIGA, status: 'needs_confirmation', reason: 'The address changed.', confirmation_token: 'token' };
+    const page = await open(t, 'models/role/websearch', { values: { [SOURCE_KEY]: GIGA.id, [MODEL_KEY]: 'gpt-saved',
+        websearch_sources: [{ ...GIGA, status: found.status, reason: found.reason }] }, routes: skillRoutes(found) });
+    const { source, model, save, discard, result } = searchParts(page);
+    const reading = page.container.querySelector('[data-models-reading]'), [line, retry] = reading.children;
+    await chooseSource(page, 'openai');
+    model.value = 'gpt-draft'; await model.fire('input', { target: model });
+    await chooseSource(page, GIGA.id);
+    let restore;
+    page.server.answers.push(() => { restore = failReads(page); return response({ error: 'reply lost' }, 502); });
+    await page.press(save);
+    assert.match(result.textContent, /^Save not confirmed/);
+    assert.deepEqual([reading.hidden, retry.hidden, line.textContent], [false, false, 'Could not be read']);
+    await page.press(save);
+    assert.match(result.textContent, /^This Save was not sent\. The earlier Save is still unconfirmed\./);
+    assert.deepEqual([source.value, model.value, discard.hidden, page.handle.unsaved()], [GIGA.id, 'gpt-draft', false, true]);
+    assert.deepEqual([page.server.posts.length, page.asked.length], [1, 1]);
+
+    // A fresh observation of readiness can retire the pending choice, but no observer can claim that POST succeeded.
+    restore(); page.server.values.websearch_sources = [GIGA]; Object.assign(found, GIGA);
+    await retry.fire('click'); await settle();
+    assert.equal(reading.hidden, true);
+    assert.match(result.textContent, /earlier Save is still unconfirmed/);
+    assert.equal(modelWritePending('models:websearch'), false);
+    await page.press(save);
+    assert.deepEqual([page.server.posts.length, page.asked.length, result.textContent], [1, 1, 'Nothing to save.']);
+    assert.deepEqual([model.value, page.server.values[MODEL_KEY]], ['gpt-saved', 'gpt-saved']);
 });

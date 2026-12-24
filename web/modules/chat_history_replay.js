@@ -101,6 +101,10 @@ export function receiptBubble(feed, frame, chatId) {
     return matches.length === 1 ? matches[0] : null;
 }
 
+/** An owner bubble's last live routing receipt, by its order: a history page asked for before it (`readOrder`) knows no
+ * more of the route, so its row takes neither the picker nor the receipt away (chat_decision.js). */
+export const routedAt = new WeakMap();
+
 export function routingAckBubble(feed, frame, chatId, own) {
     return own ? receiptBubble(feed, frame, chatId) : chatId === 1 ? null : foreignReceiptBubble(feed, frame, chatId);
 }

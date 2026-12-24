@@ -89,11 +89,15 @@ class WatchSignInEnded(WatchDispatchRefused):
     """This read's scoped sign-in has ended."""
 
 
+class PinnedCallChanged(WatchDispatchRefused):
+    """What a pinned call was approved under no longer holds; neither its handler nor its child has started."""
+
+
 @dataclass(frozen=True, repr=False)
 class WatchSettings:
     keys: tuple[str, ...]  # what ``readable_settings_keys`` lets the skill read, in any spelling
     digest: str
-    changed: threading.Event = field(default_factory=threading.Event)
+    changed: threading.Event = field(default_factory=threading.Event, compare=False)  # its latch, not what was read
 
     @staticmethod
     def readable(keys, mapping: dict) -> dict:
@@ -153,6 +157,39 @@ _WATCH_PREFIX = "watch."
 _WATCH_TOKENS: dict[str, WatchSignIn] = {}
 _WATCH_LOCK = threading.Lock()
 _CURRENT_WATCH: ContextVar[str] = ContextVar("current_watch_skill_token", default="")
+# One host-approved call of a skill's own tool (``search_sources``): the settings its recipient was approved under, and
+# the host's reading of that whole approval, repeated before the call starts.
+_PINNED_SETTINGS: ContextVar[tuple[str, WatchSettings, Callable[[], bool], str] | None] = ContextVar(
+    "pinned_skill_settings", default=None)
+
+
+@contextmanager
+def pinned_settings(skill: str, settings: WatchSettings, holds: Callable[[], bool], *, tool_name: str):
+    """Within one call ``skill`` reads only the settings this host just checked: any other document refuses its read
+    (``WatchSettingsChanged``), in process and in a call's child alike. ``holds`` reads the approval again for
+    ``check_pinned_call``. A pin carries no sign-in and no authority."""
+    marker = _PINNED_SETTINGS.set((skill, settings, holds, tool_name))
+    try:
+        yield
+    finally:
+        _PINNED_SETTINGS.reset(marker)
+
+
+def has_pinned_settings(skill: str) -> bool:
+    pin = _PINNED_SETTINGS.get()
+    return pin is not None and pin[0] == skill
+
+
+def pinned_tool_settings(name: str) -> WatchSettings | None:
+    pin = _PINNED_SETTINGS.get()
+    return pin[1] if pin is not None and pin[3] == name else None
+
+
+def check_pinned_call(skill: str) -> None:
+    """The dispatcher's last look before a tool of ``skill`` starts, once Safety has answered. Only a pinned call has
+    something to look at again."""
+    if has_pinned_settings(skill) and not _PINNED_SETTINGS.get()[2]():
+        raise PinnedCallChanged("What this call was approved under changed before it could start.")
 
 
 @contextmanager
@@ -190,7 +227,7 @@ def _watch_scope(token: str, state_dir: Path, skill: str) -> WatchSignIn:
 def watch_settings_scope(state_dir: Path, skill: str) -> WatchSettings | None:
     if token := _CURRENT_WATCH.get():
         return _watch_scope(token, state_dir, skill).settings
-    return None
+    return _PINNED_SETTINGS.get()[1] if has_pinned_settings(skill) else None
 
 
 def watch_host_token(state_dir: Path, skill: str) -> str:

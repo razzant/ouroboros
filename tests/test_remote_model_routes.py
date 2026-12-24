@@ -152,6 +152,45 @@ def test_a_pin_of_another_computers_account_is_refused_typed_never_turned_into_a
     assert model_role_option(MODEL_CONTEXT_WINDOWS_KEY, "main", settings=doc, model=REMOTE) == 0  # unknown there
 
 
+@pytest.mark.parametrize(("model", "local", "pin", "reason"), [
+    ("claudexor@build-box::claude=another-model", False, "shared-name", ""),
+    ("claudexor@build-box::codex=alternate", False, "shared-name", "account_pinned_on_another_source"),
+    ("claudexor::claude=alternate", False, "shared-name", "account_pinned_on_another_engine"),
+    ("claudexor@build-box::missing-source", False, "shared-name", "account_pin_binding_unconfirmed"),
+    ("claudexor@build-box::codex=alternate", False, "", ""),
+    ("openai::alternate", False, "shared-name", ""),
+    ("claudexor@build-box::codex=alternate", True, "shared-name", ""),
+])
+def test_pin_stays_on_the_inherited_roles_subscription_binding(model, local, pin, reason):
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option_with_owner
+
+    # Main and Safety use different sources; the pin of the inherited Light slot is Safety's binding.
+    doc = {"OUROBOROS_MODEL": "claudexor@build-box::codex=main",
+           "OUROBOROS_MODEL_LIGHT": "claudexor@build-box::claude=light",
+           MODEL_ACCOUNTS_KEY: {"light": pin}}
+    def option():
+        return model_role_option_with_owner(MODEL_ACCOUNTS_KEY, "safety", settings=doc, model=model, use_local=local)
+
+    if reason:
+        with pytest.raises(ConnectionUnavailable) as refused:
+            option()
+        assert refused.value.reason == reason
+    else:
+        assert option() == ((pin, "light") if "claude=" in model else ("", "safety"))
+
+
+def test_unconfigured_owner_pin_allows_local_codex_and_refuses_claude():
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+
+    doc = {"OUROBOROS_MODEL": "openai::gpt-5", MODEL_ACCOUNTS_KEY: {"main": "legacy-codex"}}
+    assert model_role_option(MODEL_ACCOUNTS_KEY, "main", settings=doc, model="claudexor::codex=m") == "legacy-codex"
+    with pytest.raises(ConnectionUnavailable) as refused:
+        model_role_option(MODEL_ACCOUNTS_KEY, "main", settings=doc, model="claudexor::claude=m")
+    assert refused.value.reason == "account_pinned_on_another_source"
+
+
 def test_a_missing_or_blank_light_or_supervisor_keeps_its_pin_on_the_engine_it_follows():
     """An empty Light or Supervisor slot, missing or blank, is Main's route (``route_choice.following_route``), so its
     authored account binds on Main's engine instead of reading the shipped Light; another engine's pin still refuses."""

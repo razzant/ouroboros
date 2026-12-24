@@ -104,7 +104,7 @@ from ouroboros.extension_registry_state import (
     realtime_load_refusal,
     skill_use_lease,
     _settings_sections,  # noqa: F401 — facade re-export (extraction contract)
-    _tools,
+    _tools,  # noqa: F401 — facade re-export (extraction contract)
     _ui_tabs,  # noqa: F401 — facade re-export (extraction contract)
     _unloading,
     _ws_handlers,  # noqa: F401 — facade re-export (extraction contract)
@@ -784,9 +784,9 @@ def _load_extension_locked(skill, settings_reader, *, drive_root, skills, repo_p
             with _lock:
                 _extension_modules[skill.name] = module
                 bundle = _extensions.get(skill.name)
-                for tool_name in list(bundle.tools if bundle else []):
-                    if tool_name in _tools:
-                        _tools[tool_name]["skills_repo_path"] = str(skill.skill_dir.parent)
+                for kind, live, _label in SURFACE_KINDS:
+                    for tool_name in getattr(bundle, kind, ()) if kind in {"tools", "search_adapters"} else ():
+                        live[tool_name]["skills_repo_path"] = str(skill.skill_dir.parent)
     except ExtensionRegistrationError as exc:
         # A refused validation published nothing (abort discards the staged
         # snapshot); a post-swap attach failure DID publish — either way

@@ -57,7 +57,7 @@ def test_project_lifecycle_revision_binding_and_no_resurrection(tmp_path):
     # The existing memory folder cannot resurrect the room at startup.
     assert reconcile_projects(tmp_path) == 0
     assert get_reserved_project(tmp_path, "alpha")["lifecycle"] == "tombstoned"
-    with pytest.raises(ValueError, match="permanently reserved"):
+    with pytest.raises(RuntimeError, match="permanently reserved"):
         create_project(tmp_path, "alpha", name="Again")
 
 

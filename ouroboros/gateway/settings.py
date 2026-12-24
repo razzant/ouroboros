@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
+from ouroboros import search_sources
 from ouroboros.config import (
     DATA_DIR,
     SAVED_CHOICE_SETTINGS,
@@ -262,6 +263,8 @@ def _merge_settings_payload(current: Dict[str, Any], body: Dict[str, Any],
         # Keep legacy blanks on disk; a newly chosen local/default mode must actually override the launch mode.
         if value is None or isinstance(value, str) and not value.strip():
             value = EXPLICIT_EMPTY_CHOICES.get(key, "" if key in EXPLICIT_BLANK_KEYS else value)
+        elif key == search_sources.SOURCE_KEY and isinstance(value, str) and search_sources.is_skill_source(source := value.strip()):
+            value = source
         choices[key] = value
     if "OUROBOROS_CONTEXT_MODE" in choices:
         choices["OUROBOROS_CONTEXT_MODE"] = normalize_context_mode(choices["OUROBOROS_CONTEXT_MODE"])
@@ -298,11 +301,9 @@ def _has_running_agent_tasks() -> bool:
     # can be invisible to one snapshot. The context-mode guard tolerates it —
     # the read races the supervisor thread with or without any settings lock.
     try:
-        from supervisor.workers import PENDING, RUNNING
-        from supervisor.active_activity import get_direct_activity_registry
-        if PENDING or RUNNING:
-            return True
-        return bool(get_direct_activity_registry().snapshot())
+        from supervisor.workers import PENDING
+
+        return bool(PENDING) or _has_started_agent_tasks()
     except Exception:
         return False
 
@@ -898,7 +899,7 @@ def _settings_get_response(request: Request) -> JSONResponse:
     settings, _, _ = apply_runtime_provider_defaults(settings)
     if request.query_params.get("websearch_preview") == "1":
         from ouroboros.search_routes import resolve_web_search_route
-        return JSONResponse(resolve_web_search_route(settings=settings,
+        return JSONResponse(resolve_web_search_route(settings=settings, preview=True,
             backend=request.query_params.get("backend"), model=request.query_params.get("model")))
     if request.query_params.get("response_limit_preview") == "1":
         from ouroboros.response_limits import response_limit_preview
@@ -917,7 +918,8 @@ def _settings_get_response(request: Request) -> JSONResponse:
                 window_from=request.query_params.get("window_from", ""), window_account=request.query_params.get("window_account", "")))
         except ValueError as exc:
             return json_error(str(exc), 400)
-    safe = {k: v for k, v in settings.items() if k != "OUROBOROS_MODEL_ROUTING"}  # private routing approval record
+    safe = {k: v for k, v in settings.items() if k not in ("OUROBOROS_MODEL_ROUTING", search_sources.APPROVAL_KEY)}  # private approvals
+    safe["websearch_sources"] = search_sources.catalogue(settings.get("OUROBOROS_WEBSEARCH_BACKEND"))
     for key in SECRET_SETTING_KEYS:
         if safe.get(key):
             safe[key] = mask_settings_secret(key, safe[key])
@@ -926,15 +928,15 @@ def _settings_get_response(request: Request) -> JSONResponse:
     from ouroboros.deployment_policy import fixed_settings
     from ouroboros.secret_masking import CONFIGURED_SECRET_PLACEHOLDER
 
-    fixed = fixed_settings()
+    fixed, custom_secrets = fixed_settings(), []
     for key, value in list(safe.items()):
         if key in SECRET_SETTING_KEYS or key in _SETTINGS_DEFAULTS:
             continue
+        if custom_secret := value and is_custom_secret_setting_key(key, known_setting_keys=_SETTINGS_DEFAULTS):
+            custom_secrets.append(key)
         if key in fixed:  # the organization's value: not even a prefix of it is shown
             safe[key] = CONFIGURED_SECRET_PLACEHOLDER
-        elif is_custom_secret_setting_key(
-            key, known_setting_keys=_SETTINGS_DEFAULTS
-        ) and value:
+        elif custom_secret:
             safe[key] = mask_settings_secret(key, value)
     try:
         port = int(_port_file(request).read_text().strip()) if _port_file(request).exists() else _default_port(request)
@@ -956,20 +958,14 @@ def _settings_get_response(request: Request) -> JSONResponse:
             safe[key] = level
         else:
             safe.pop(key, None)
-    meta["custom_secret_keys"] = sorted(
-        key for key in settings
-        if key not in SECRET_SETTING_KEYS
-        and key not in _SETTINGS_DEFAULTS
-        and is_custom_secret_setting_key(key, known_setting_keys=_SETTINGS_DEFAULTS)
-        and settings.get(key)
-    )
+    meta["custom_secret_keys"] = sorted(custom_secrets)
     meta["effects"] = {key: setting_effect(key) for key in (*settings, LOCAL_FALLBACK_ONLY_KEY)}  # a Fallback Save may write it
     token_keys = tuple(key for key in settings if not (coverage_unknown and key in SUPERVISOR_AXES))
     from ouroboros.config import retained_tier_fact
     from ouroboros.model_slots import (MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY,
                                        normalize_model_role_options)
     from ouroboros.gateway.owner_authorship import saved_role_entries
-    from ouroboros.settings_launch_inputs import has_role_map_layer
+    from ouroboros.settings_launch_inputs import has_role_map_layer, launch_seeded_flags
 
     raw, retained = snapshot.get("raw"), retained_tier_fact(document)
     meta["tokens"] = setting_tokens(document, token_keys, raw=raw, effective=settings, retained=retained)
@@ -980,11 +976,11 @@ def _settings_get_response(request: Request) -> JSONResponse:
             and normalize_model_role_options(tiers, raw[tiers])[1] == settings.get(tiers)):
         meta["role_tiers_saved"] = True  # the displayed map, not a launch, migrated or policy-projected substitute
     meta["role_options_saved"] = saved_role_entries(raw or {}, settings)
+    if not unreadable and "role_models_authored" in snapshot:
+        meta["role_models_authored"] = snapshot["role_models_authored"]
+    meta["from_environment"] = [] if unreadable else launch_seeded_flags(raw)  # an operator's variable decides these
     meta["setup_contract"] = build_setup_contract("web")
-    from ouroboros.configured_subagents import (
-        configured_subagents_dict,
-        resolve_settings_subagent_candidate,
-    )
+    from ouroboros.configured_subagents import configured_subagents_dict, resolve_settings_subagent_candidate
     # Pure API/local defaults only; the editor enriches a still-clean draft
     # with connected sessions through the read-only preview endpoint.
     subagents, candidate_diagnostics = resolve_settings_subagent_candidate(settings)
@@ -1318,6 +1314,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         unset = settings_unset_keys(body)
         body = dict(body)  # normalized in place below; the empty-pool confirmation is a request flag, never a setting
         allow_empty_pool = body.pop(ALLOW_EMPTY_REVIEW_POOL, None) is True
+        search_answer = body.pop("websearch_confirmation_token", search_sources.NO_CONFIRMATION)
         undo = body.pop(UNDO_FIELD, None)
         if UNDO_FIELD in original_body and (undo_error := undo_shape_error(undo, body)):
             return unsaved_error(undo_error, 400)  # Undo's proof of the change it reverses (#5233), a request field
@@ -1485,14 +1482,14 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         landing = {key: value for key, value in without_unset({**document, **written}, unset).items() if key not in dropped}
         if (network_error := _network_settings_error(request, current, old_settings, document=document, proposed=landing)) is not None:
             return network_error
-        if code_local:
-            written.update(local_code_fields())
+        approved = search_sources.approval_for_save(old_settings, current, search_answer, lambda: settings_in_place_of(landing))
+        code_fields = local_code_fields() if code_local else {}
         receipt_choices = tuple(key for key in SUPERVISOR_AXES if key in body) if current_runtime_mode == "cyber_pro" else ()
         if catalog_saved:
             dropped.add(REVIEW_LANES_KEY)
         if fallback_edited and LOCAL_FALLBACK_ONLY_KEY not in fallback:
             dropped.add(LOCAL_FALLBACK_ONLY_KEY)
-        changes = _owner_write_settings(DecidedSettings(written, dropped), boundary=boundary,
+        changes = _owner_write_settings(DecidedSettings({**written, **approved, **code_fields}, dropped), boundary=boundary,
                                         expected_digest=digest, if_unchanged=body.get("if_unchanged"), unset=unset,
                                         **({"role_options": role_options} if role_options else {}),
                                         **({"receipt_choices": receipt_choices} if receipt_choices else {}),
@@ -1553,7 +1550,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             resp["ignored_keys"] = {k: _ENDPOINT_WRITERS.get(k, OWNER_SETTING_WRITERS.get(k, "its own endpoint")) for k in ignored}
         if agent_task_running:
             resp["agent_task_running"] = True
-        if not all_changed and not code_local and not (role_options and changes):
+        if not (all_changed or code_local or approved or (role_options and changes)):
             resp["no_changes"] = True
         restart_state = _build_restart_state({**current, mode_key: pending_runtime_mode})
         resp["restart_state"] = restart_state
@@ -1591,7 +1588,8 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         if type(e) is SettingsPreconditionFailed and retry:
             return _api_settings_post_locked(request, original_body, retry=False)
         from ouroboros.mcp_headers import MCPHeaderPlaceholderUnmatched
-        if isinstance(e, (MCPSecretIdentityAmbiguous, MCPHeaderPlaceholderUnmatched, ConnectionSecretIdentityAmbiguous)):
+        if isinstance(e, (MCPSecretIdentityAmbiguous, MCPHeaderPlaceholderUnmatched, ConnectionSecretIdentityAmbiguous,
+                          search_sources.SearchSourceRefused)):
             return unsaved_error(str(e), 409, code=e.code)
         if isinstance(e, InvalidSettingsList):
             return unsaved_error(str(e), 400, code=e.code)

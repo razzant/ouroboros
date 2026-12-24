@@ -890,7 +890,7 @@ def _room_legacy(store: ChronicleStore, record: Mapping[str, Any], units: Mappin
           else LEGACY_ROOM_LABEL if str(record.get("room_id")) == LEGACY_ROOM_ID else "")
     period, meta = memory_inventory.record_period(store, record, units), _mapping(record.get("metadata"))
     return {"id": record["id"], "revision": record["revision"], "text": str(record.get("current_text") or ""), "of": of, "transfer": bool(moved),
-            "gap": _gap_detail(store, {"node_id": record["id"]}) if record["kind"] == "gap" or meta.get("legacy_type") in ("gap", "cursor_gap") else "",
+            **({"gap": _gap_detail(store, {"node_id": record["id"]})} if record["kind"] == "gap" or meta.get("legacy_type") in ("gap", "cursor_gap") else {}),
             "period": _legacy_period(period, meta.get("legacy_range_text"))}
 
 

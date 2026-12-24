@@ -1,12 +1,40 @@
 import { accountRows, claudexorStatus, nextUpAccount, READ_OK } from './claudexor_status_store.js';
-import { apiFetch, fetchJson } from './api_client.js';
+import { apiFetch, fetchJson, withinRequestLifetime } from './api_client.js';
 import { setResult } from './ui_primitives.js';
 import { catalogEntryIdentity } from './route_editor_primitives.js';
 export const MODEL_CATALOG_TIMEOUT_MS = 25000;
 // Context discovery reads the engine operations and then its account catalogs, each with the gateway's own bound.
 const MODEL_CONTEXT_CATALOG_TIMEOUT_MS = 135000;
 let catalogRefreshSeq = 0;
+let engineCatalogEpoch = 0;
 const buttonRefreshes = new WeakMap();
+const catalogStatusOwners = new WeakMap();
+
+/** A status observation that can retire model catalogs. Quota and admission counts are not engine identity. */
+export function engineCatalogKey(store) {
+    const daemon = store.snapshot?.daemon;
+    const source = daemon?.claude_model_source;
+    return JSON.stringify([store.restarts, Boolean(store.error), daemon?.state, daemon?.self_started,
+        daemon?.ownership_problem, daemon?.engine_build_sha || daemon?.engine_version, source?.given, source?.refused]);
+}
+
+/** The window follows this engine even when its Settings page is closed, without rereading API connections. */
+export function watchEngineModelCatalog(store, { refresh = refreshEngineModelCatalog, invalidate = engineCatalogInvalidated } = {}) {
+    let key = engineCatalogKey(store);
+    let known = Boolean(store.snapshot || store.error);
+    let restarts = store.restarts;
+    return store.subscribe(() => {
+        const next = engineCatalogKey(store);
+        if (next === key) return;
+        key = next;
+        const changed = known || restarts !== store.restarts;
+        restarts = store.restarts;
+        known ||= Boolean(store.snapshot || store.error);
+        if (!changed) return;
+        invalidate();
+        if (!store.error) void refresh();  // after a lost Restart, use the ordered status read first
+    });
+}
 
 // Account login/status is the authority for subscription model discovery. Keep
 // one small signature of the confirmed account facts so a newly settled login
@@ -38,7 +66,11 @@ export function watchAccountModelCatalog(refresh = refreshModelCatalog) {
     let ready = false;
     let lastKey = null;
     let confirmed = false;
+    let engine = engineCatalogKey(claudexorStatus);
     const dispose = claudexorStatus.subscribe((view) => {
+        const nextEngine = engineCatalogKey(claudexorStatus);
+        const changed = nextEngine !== engine;
+        engine = nextEngine;
         const next = accountCatalogRefreshKey(view);
         if (!ready || next === null) {
             // An unread/failed facet resets confirmation, so reconnect refreshes
@@ -46,7 +78,7 @@ export function watchAccountModelCatalog(refresh = refreshModelCatalog) {
             lastKey = next;
             return;
         }
-        if (next === lastKey) return;
+        if (next === lastKey && !changed) return;
         lastKey = next;
         const firstConfirmation = !confirmed;
         confirmed = true;
@@ -101,11 +133,22 @@ export const catalogReadRetryable = (data = {}) => ['failed', 'transport', 'part
 export function mergeModelCatalog(previous = {}, incoming = {}) {
     const read_state = catalogReadState(incoming);
     const retain = read_state !== 'ok';
+    const current = 'current' in incoming ? incoming.current
+        : Array.isArray(incoming.items) || Array.isArray(incoming.model_sources) ? incoming : null;
+    const sourceList = current?.model_sources, sourcesComplete = current?.model_sources_complete;
+    const sourceState = !Array.isArray(sourceList) || sourcesComplete === false
+        ? (read_state === 'ok' ? 'not_read' : read_state)
+        : sourcesComplete === true ? 'ok' : read_state;
+    const ids = sourcesComplete === true && Array.isArray(sourceList) ? new Set(sourceList.map((source) => source?.id)) : null;
     const merge = (key, identity) => {
         const before = Array.isArray(previous[key]) ? previous[key] : [];
         if (!Array.isArray(incoming[key])) return before;
-        if (!retain) return incoming[key];
+        if (key === 'model_sources' ? sourceState === 'ok' : !retain && sourcesComplete !== false) return incoming[key];
         const retained = key === 'items' ? before.flatMap((item) => {
+            const source = catalogEntryIdentity(item).source;
+            const subscription = source.startsWith('subscription:');
+            if (ids && subscription && !ids.has(source.slice(13))) return [];
+            if (!retain && !subscription) return [];
             const account = (incoming.account_catalogs || []).filter((envelope) => !item.source_id || item.source_id === envelope.source)
                 .flatMap((envelope) => envelope.accounts || []).find((entry) => entry.credentialProfileId === item.credential_profile_id);
             return account?.catalog ? [] : [{ ...item, ...(account ? { availability: account.availability, problem: account.problem } : {}) }];
@@ -115,11 +158,11 @@ export function mergeModelCatalog(previous = {}, incoming = {}) {
         return [...entries.values()];
     };
     return { ...(retain ? previous : {}), ...incoming, read_state,
-        sources_read_state: Array.isArray(incoming.model_sources) ? read_state : (read_state === 'ok' ? 'not_read' : read_state),
+        sources_read_state: sourceState,
         errors: incoming.errors || (incoming.error ? [{ error: incoming.error }] : []),
         items: merge('items', (item) => JSON.stringify([item.value || item.id, item.credential_profile_id || ''])),
         model_sources: merge('model_sources', (source) => source.id),
-        current: 'current' in incoming ? incoming.current : Array.isArray(incoming.items) ? incoming : null,
+        current,
     };
 }
 
@@ -137,9 +180,22 @@ export function modelSlotCatalogQuery(source, profile = '') {
  * `read(query, { force: 'unanswered' })` reads again only what has no answer of its own yet: a scope's own read that
  * answered stays, while a view of the general list (an older core's) is always drawn from it anew. */
 export function createScopedModelCatalog({ fetchCatalog = fetchJson, onUpdate = () => {},
-    supportsScopes = () => true, legacyCatalog = () => null } = {}) {
+    supportsScopes = () => true, legacyCatalog = () => null, ownsSessionScope = () => true } = {}) {
     const snapshots = new Map();
     const requests = new Map();
+    const owned = key => key === 'view=sources' || key.startsWith('source_id=')
+        || (key.startsWith('harness_id=') && ownsSessionScope(key));
+    let epoch = engineCatalogEpoch;
+    function retireEngineReads() {
+        if (epoch === engineCatalogEpoch) return;
+        epoch = engineCatalogEpoch;
+        for (const key of new Set([...snapshots.keys(), ...requests.keys()])) {
+            if (!owned(key)) continue;
+            requests.get(key)?.controller.abort();
+            requests.delete(key);
+            snapshots.delete(key);
+        }
+    }
     // Older cores ignore unfamiliar query parameters. Only use their already read full catalog;
     // a form selecting one provider never turns its lookup into a request to every configured key.
     function fetchScope(key, signal) {
@@ -163,7 +219,7 @@ export function createScopedModelCatalog({ fetchCatalog = fetchJson, onUpdate = 
         snapshots.clear();
     }
     return {
-        get(query) { return snapshots.get(String(query)); },
+        get(query) { retireEngineReads(); return snapshots.get(String(query)); },
         invalidate(query) {
             const key = String(query);
             const pending = requests.get(key);
@@ -173,6 +229,7 @@ export function createScopedModelCatalog({ fetchCatalog = fetchJson, onUpdate = 
             return Boolean(pending);
         },
         read(query, { force = false, joinPending = false } = {}) {
+            retireEngineReads();
             const key = String(query);
             const pending = requests.get(key);
             // For what is unanswered, a scope's own read that is out joins and one that answered stays; a view stays fresh.
@@ -182,27 +239,24 @@ export function createScopedModelCatalog({ fetchCatalog = fetchJson, onUpdate = 
             if ((!force || answered) && snapshots.has(key)) return Promise.resolve(snapshots.get(key));
             pending?.controller.abort();
             const controller = new AbortController();
-            let timer;
-            const timeout = new Promise(resolve => {
-                timer = setTimeout(() => {
-                    resolve({ read_state: 'transport', errors: [{ error: 'Model catalog read timed out.' }] });
-                    controller.abort();
-                }, new URLSearchParams(key).get('contexts') === '1' ? MODEL_CONTEXT_CATALOG_TIMEOUT_MS : MODEL_CATALOG_TIMEOUT_MS);
-            });
-            const read = Promise.resolve().then(() => fetchScope(key, controller.signal)).then(data => {
+            const lifetimeMs = new URLSearchParams(key).get('contexts') === '1' ? MODEL_CONTEXT_CATALOG_TIMEOUT_MS : MODEL_CATALOG_TIMEOUT_MS;
+            const promise = withinRequestLifetime(async signal => {
+                const data = await Promise.resolve().then(() => fetchScope(key, signal));
                 const field = key === 'view=sources' ? 'model_sources' : 'items';
                 if (!Array.isArray(data?.[field])) throw new Error(data?.error || 'Model catalog response is unreadable.');
                 return data;
-            }).catch(error => ({ read_state: 'transport', errors: [{ error: error.message || String(error) }] }));
-            const promise = Promise.race([read, timeout])
+            }, { signal: controller.signal, lifetimeMs })
+                .catch(error => ({ read_state: 'transport', errors: [{ error: error?.reason === 'expired'
+                    ? 'Model catalog read timed out.' : error.message || String(error) }] }))
                 .then(data => {
+                    retireEngineReads();
                     if (requests.get(key)?.controller !== controller) return;
                     requests.delete(key);
                     const merged = mergeModelCatalog(snapshots.get(key), data);
                     snapshots.set(key, merged);
-                    onUpdate(key, merged);
+                    onUpdate(key, merged, data);
                     return merged;
-                }).finally(() => clearTimeout(timer));
+                });
             requests.set(key, { controller, promise });
             return promise;
         },
@@ -346,9 +400,42 @@ export function invalidateModelCatalogReads() {
     catalogRefreshSeq += 1;
 }
 
+function engineCatalogInvalidated() {
+    engineCatalogEpoch += 1;
+    engineCatalog.reset();
+    invalidateModelCatalogReads();
+    document.dispatchEvent(new CustomEvent('settings-model-catalog:invalidated'));
+}
+
+const engineCatalog = createScopedModelCatalog();
+/** Read only the descriptors. Callers share a pending read; no provider inventories are started here. */
+export async function readModelSources() {
+    const list = await engineCatalog.read('view=sources', { force: true, joinPending: true });
+    return list?.current ?? null;
+}
+
+/** Read the owned engine alone. The source list supplies omission evidence; its model inventories are addressed. */
+async function refreshEngineModelCatalog() {
+    const epoch = engineCatalogEpoch;
+    const publish = (data) => {
+        if (epoch === engineCatalogEpoch) document.dispatchEvent(new CustomEvent('settings-engine-catalog:updated', { detail: data }));
+    };
+    const sources = await readModelSources();
+    if (epoch !== engineCatalogEpoch) return;
+    if (sources?.model_sources_complete !== true) return;
+    publish(sources);
+    await Promise.all(sources.model_sources.map(async ({ id }) => {
+        const read = await engineCatalog.read(modelSlotCatalogQuery(`subscription:${id}`));
+        publish({ source: id, read: read?.current || read, store_id: sources.store_id });
+    }));
+}
+
+if (typeof globalThis.document?.dispatchEvent === 'function') watchEngineModelCatalog(claudexorStatus);
+
 export async function refreshModelCatalog({ button } = {}) {
     const refreshSeq = ++catalogRefreshSeq;
     const statusEl = document.getElementById('settings-model-catalog-status');
+    if (statusEl) catalogStatusOwners.set(statusEl, refreshSeq);
     setCatalogStatus(statusEl, 'Refreshing model catalog...', 'muted');
     if (button) {
         buttonRefreshes.set(button, refreshSeq);
@@ -399,6 +486,10 @@ export async function refreshModelCatalog({ button } = {}) {
         return { items: [], errors: [{ provider_id: 'catalog', error: String(message) }] };
     } finally {
         clearTimeout(timeoutId);
+        if (statusEl && catalogStatusOwners.get(statusEl) === refreshSeq) {
+            catalogStatusOwners.delete(statusEl);
+            if (refreshSeq !== catalogRefreshSeq) setCatalogStatus(statusEl, 'Catalog read interrupted. Press Read again.', 'warn');
+        }
         // Global freshness governs data, not a particular button's busy lease.
         if (button && buttonRefreshes.get(button) === refreshSeq) {
             buttonRefreshes.delete(button);

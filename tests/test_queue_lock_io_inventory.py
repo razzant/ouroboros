@@ -585,12 +585,12 @@ def test_drive_settlement_opens_zero_wait_write_barrier_before_move(tmp_path, mo
     """Audit the direct barrier site as well as the ordinary inventory's read wrappers."""
     import contextlib
 
-    from ouroboros import store, task_custody
+    from ouroboros import drive_use, store
 
     settlement = tmp_path / "settlement"
     data = (settlement / "data").resolve()
     layout = data / "state" / "headless_tasks"
-    actual_open, actual_move = task_custody.open_store, os.replace
+    actual_open, actual_move = drive_use.open_store, os.replace
     steps = []
 
     @contextlib.contextmanager
@@ -609,7 +609,7 @@ def test_drive_settlement_opens_zero_wait_write_barrier_before_move(tmp_path, mo
             steps.append("move")
         return actual_move(source, destination)
 
-    monkeypatch.setattr(task_custody, "open_store", open_store)
+    monkeypatch.setattr(drive_use, "open_store", open_store)
     monkeypatch.setattr(os, "replace", move)
     _drive_settlement(settlement)
     assert steps == ["barrier", "move", "released"]

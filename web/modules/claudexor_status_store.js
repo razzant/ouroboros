@@ -73,11 +73,14 @@ import { createObservationReads, resourceCapabilitiesRead } from './claudexor_ob
 export const STATUS_ENDPOINT = '/api/claudexor/status';
 export const WAKE_ENDPOINT = '/api/claudexor/wake';
 export const RESTART_ENDPOINT = '/api/claudexor/restart';
+/** A typed refusal stopped nothing; any other answer to a restart, or none, may hide one that ran. */
+export const restartRefused = (httpStatus, answer) => Boolean(answer?.error) && (httpStatus === 400
+    || ([409, 503].includes(httpStatus) && typeof answer.code === 'string' && Boolean(answer.code)));
 export const DEFAULT_POLL_MS = 5000;
 
 // Full status may read the daemon's facets and then its model catalogs. Allow for both read rounds and the
-// response body. Expiry bounds this client's wait; it says nothing about whether the daemon is running. The passive
-// view keeps the same lifetime wherever it is read: here, Costs › Subscriptions and the Settings home's roster.
+// response body. Restart uses the same bound for its POST and body together. Expiry says nothing about the effect
+// or whether the daemon is running. The passive view shares this bound across Settings and Costs › Subscriptions.
 export const STATUS_READ_LIFETIME_MS = 150_000;
 
 export const READ_OK = 'ok';
@@ -748,6 +751,8 @@ export function createClaudexorStatusStore({
         loading: false,
         everSettled: false,
         generation: 0,
+        // Restart requests that may have restarted the engine: its facts may then read the same as before.
+        restarts: 0,
         // Full discovery keeps requested models; fast observations leave that facet intact.
         includeModels: false,
         snapshotHasModels: false,
@@ -1080,11 +1085,18 @@ export function createClaudexorStatusStore({
             try {
                 if (pendingRead) await pendingRead.then(() => {}, () => {});
                 const stamp = observations.ticket();
-                const resp = await fetchImpl(restarting ? RESTART_ENDPOINT : WAKE_ENDPOINT, restarting
-                    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: restartToken }) }
-                    : { method: 'POST' });
-                const body = await resp.json().catch(() => null);
+                const exchange = async signal => {
+                    const resp = await fetchImpl(restarting ? RESTART_ENDPOINT : WAKE_ENDPOINT, restarting
+                        ? { method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ token: restartToken }) }
+                        : { method: 'POST' });
+                    return { resp, body: await resp.json().catch(() => null) };
+                };
+                const { resp, body } = restarting
+                    ? await withinRequestLifetime(exchange, { lifetimeMs: readLifetimeMs }) : await exchange();
                 const data = restarting ? body?.status : body;
+                const mayHaveRestarted = restarting && !restartRefused(resp?.status, body);
+                if (mayHaveRestarted) inner.restarts += 1;
                 if (inner.disposed) return { ok: false, error: 'store disposed' };
                 if (resp && resp.ok && statusPayloadValid(data)) {
                     inner.loading = false;
@@ -1106,25 +1118,27 @@ export function createClaudexorStatusStore({
                         httpStatus: resp ? resp.status : 0,
                         data: body,
                     };
-                    const stop = body?.restart?.stop;
-                    if (restarting && resp?.ok && (stop === 'stopped' || stop === 'nothing_to_stop')) {
-                        // The former child's startup facts cannot stand for this one, even if the new start failed.
-                        if (inner.snapshot?.daemon) inner.snapshot = { ...inner.snapshot,
-                            daemon: { ...inner.snapshot.daemon, extra_ca: null } };
-                        inner.everSettled = true;
-                        inner.snapshotHasModels = false;
-                        inner.error = outcome.error;
-                        inner.errorStamp = observations.ticket();
-                        inner.generation += 1;
-                        readAfterRestart = true;
-                    }
+                    // An explicit unconfirmed stop is its own receipt. A lost reply gives no such evidence:
+                    // retire the former child's startup facts just as on a confirmed stop with missing status.
+                    readAfterRestart = mayHaveRestarted && body?.restart?.stop !== 'unconfirmed';
                 }
             } catch (err) {
-                outcome = { ok: false, error: String(err?.message || err || 'request failed') };
+                if (restarting) { inner.restarts += 1; readAfterRestart = true; }
+                outcome = { ok: false, error: restarting && err?.name === 'StateReadEnded' && err.reason === 'expired'
+                    ? 'timed out' : String(err?.message || err || 'request failed') };
             } finally {
                 inner.wakeInFlight = null;
             }
             if (!inner.disposed) {
+                if (readAfterRestart) {
+                    if (inner.snapshot?.daemon) inner.snapshot = { ...inner.snapshot,
+                        daemon: { ...inner.snapshot.daemon, extra_ca: null, claude_model_source: null } };
+                    inner.everSettled = true;
+                    inner.snapshotHasModels = false;
+                    inner.error = outcome.error;
+                    inner.errorStamp = observations.ticket();
+                    inner.generation += 1;
+                }
                 // Re-arm the poll on EVERY settle, refusal included. A tick
                 // that fired during the POST disarmed itself and joined the
                 // wake; re-arming only on success left a visible panel with no
@@ -1332,6 +1346,7 @@ export function createClaudexorStatusStore({
         get loading() { return inner.loading; },
         get everSettled() { return inner.everSettled; },
         get generation() { return inner.generation; },
+        get restarts() { return inner.restarts; },
         // PER-FACET provenance — the primary question. `reads` is the whole map;
         // the three convenience getters are the questions each surface asks.
         get reads() { return reads(); },
