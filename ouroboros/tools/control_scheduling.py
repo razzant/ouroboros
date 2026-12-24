@@ -57,7 +57,7 @@ from ouroboros.tools.control_delegation import (
     profile_from_task_constraint,
     record_depth_limit_refusal,
     resolve_cooperative_write_root,
-    schedule_delegation_refusal,
+    schedule_delegation_refusal, writer_folder_refusal,
 )
 from ouroboros.tools.control_events import _SCHEDULE_EMIT_LOCK, _emit_control_event
 from ouroboros.tools.control_subagent_spec import (
@@ -492,6 +492,9 @@ def _build_acting_constraint(
             "⚠️ TOOL_ARG_ERROR (schedule_subagent): write_surface=external_workspace "
             "requires write_root (the external project directory) or a parent workspace."
         )
+    source = {"external_workspace": resolved_write_root, "self_worktree": parent_workspace_root}.get(write_surface)
+    if refusal := writer_folder_refusal(ctx, source, copy=write_surface == "self_worktree"):
+        return refusal
     return {
         "mode": ACTING_SUBAGENT_MODE,
         "surface": write_surface,
@@ -791,7 +794,9 @@ def _child_workspace(ctx, metadata, params):
 
     parent_workspace = capture_parent_workspace(ctx)
     unavailable = parent_workspace.get("availability") == "unavailable"
-    selected_folder = str(params.get("workspace_root") or "").strip()
+    selected_folder, written = (str(params.get(name) or "").strip() for name in ("workspace_root", "write_root"))
+    if written and parent_workspace.get("root") and not Path(written).expanduser().is_absolute():
+        params["write_root"] = str(Path(parent_workspace["root"]) / written)  # read from the parent's folder, as workspace_root is
     if own_body_copy and unavailable and not selected_folder:
         return "", workspace_mode, parent_workspace, (
             "⚠️ TOOL_ARG_ERROR (schedule_subagent): self_worktree needs an available parent folder "
