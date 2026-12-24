@@ -166,7 +166,7 @@ def land_bytes(ctx: ToolContext, target: pathlib.Path, content: str, *, append: 
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
             write_text_atomic(target, content)
-        remember_landed(ctx, target, content)
+        remember_landed(ctx, target, hashlib.sha256(content.encode("utf-8")).hexdigest())
         return None
     remember_landed(ctx, target, None)
     if work_domain.is_work(target):

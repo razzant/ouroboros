@@ -229,6 +229,15 @@ def test_raw_test_streams_may_go_but_only_by_the_authors_exact_choice(finished):
     assert _propose(root, files=[{"path": stream, "role": "the run's full stdout", "loss": "its exact log"}])["ok"]
 
 
+def test_a_persons_earlier_version_may_go_by_the_same_exact_choice(finished):
+    """The bytes are the person's, not a record of the work: a presentation rewritten every day must have a way out."""
+    root, store_dir, _ = finished
+    kept = "source_handles/previous_versions/deck-" + "0" * 64 + ".pptx"
+    (store_dir / kept).parent.mkdir(parents=True, exist_ok=True)
+    (store_dir / kept).write_bytes(b"p" * 90_000)
+    assert _propose(root, files=[{"path": kept, "role": "the deck before the change", "loss": "its former slides"}])["ok"]
+
+
 def _material(store_dir, data: bytes, *, digest=None, mode=0o444):
     sha = digest or hashlib.sha256(data).hexdigest()
     rel = f"source_handles/tool_results/result-material-{sha[:16]}-{sha}.bin"

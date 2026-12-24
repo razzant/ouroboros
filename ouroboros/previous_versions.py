@@ -2,13 +2,13 @@
 
 Before a file tool replaces the bytes of a person's file it keeps them in the work's own canonical store, unless they
 are already safe: this work put exactly these bytes there itself, or the project's Git has them committed. The copy is
-no result: it lies under ``source_handles``, outside every list of deliverables, lives with the work's other records
-and is never offered for release. The answer of the call that changed the file names its absolute path, which a later
-message of the same conversation (another task) can still open.
+no result: it lies under ``source_handles``, outside every list of deliverables, and lives with the work's other
+records until the person frees it (``payload_release``). The answer of the call that changed the file names its absolute
+path, which a later message of the same conversation (another task) can still open.
 
 Nothing is kept of a new file, of an append (the former bytes are the beginning of the file), of what Ouroboros owns
-itself, of a skill, or inside an isolated copy of a project, whose original stands untouched in its own folder. A
-file that a command changes is not seen here.
+itself, of a skill, or inside an isolated copy of a project, whose original stands untouched in its own folder. Of what
+a command changes only the files it declared as ``outputs`` are seen here (``keep_before_command``).
 """
 
 from __future__ import annotations
@@ -17,23 +17,22 @@ import hashlib
 import pathlib
 import stat
 import tempfile
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 from ouroboros import work_domain
 
 FOLDER = "previous_versions"
 
 
-def remember_landed(ctx: Any, target: pathlib.Path, content: Optional[str]) -> None:
-    """This work itself left exactly ``content`` at ``target``; ``None`` when it only added to what stood there.
-
-    Kept on the work's own context, so another work's writes are never taken for this one's. A restart forgets it,
-    which costs one copy more."""
+def remember_landed(ctx: Any, target: pathlib.Path, digest: Optional[str]) -> None:
+    """This work itself left the bytes of ``digest`` (SHA-256) at ``target``; ``None`` when it only added to what stood
+    there. Kept on the work's own context, so another work's writes are never taken for this one's. A restart forgets
+    it, which costs one copy more."""
     own = _landed(ctx)
-    if content is None:
+    if digest is None:
         own.pop(str(target), None)
     else:
-        own[str(target)] = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        own[str(target)] = digest
 
 
 def _landed(ctx: Any) -> Dict[str, str]:
@@ -79,14 +78,43 @@ def keep(ctx: Any, changes: Iterable[Tuple[Any, str]]) -> Tuple[Dict[pathlib.Pat
         except Exception as exc:  # noqa: BLE001 - the person's bytes are still in place
             lost[target] = exc
             continue
-        lines[target] = (f"Previous version of {target} kept at {kept} ({measured['size']} bytes); "
-                         "copying it over the file puts it back")
+        lines[target] = _kept(target, kept, measured["size"])
     for target, exc in lost.items():
-        problem = f"the previous version of {target} could not be kept ({type(exc).__name__}: {exc})"
         if not mode_has_unrestricted_agency(task_runtime_mode(ctx)):
-            return {}, f"{problem}. Nothing was written"
-        lines[target] = f"⚠️ PREVIOUS_VERSION_NOT_KEPT: {problem}"
+            return {}, f"{_problem(target, exc)}. Nothing was written"
+        lines[target] = f"⚠️ PREVIOUS_VERSION_NOT_KEPT: {_problem(target, exc)}"
     return lines, ""
+
+
+def keep_before_command(ctx: Any, outputs: Mapping[str, Tuple[bool, int, str]], project: Optional[pathlib.Path]) -> List[str]:
+    """Keep the declared outputs of a command that already stand as files, by what was measured of them just before it.
+
+    A document that is no text (a spreadsheet, a PDF) is changed by a script. A command is never refused over a copy:
+    what could not be kept is said. Nothing is kept inside ``project``, the Git checkout it runs in, where a build makes
+    its products again and Git has what was committed; and nothing of a folder's members."""
+    from ouroboros.tool_access_user_files import ouroboros_owns
+
+    checkout = work_domain.settle(project) if project is not None else None
+    lines: List[str] = []
+    for name, (exists, size, digest) in outputs.items():
+        target = pathlib.Path(name)
+        if (not exists or _landed(ctx).get(name) == digest or ouroboros_owns(ctx, target)
+                or checkout is not None and target.is_relative_to(checkout)):
+            continue
+        try:
+            if work_domain.kind(target) != "dir":
+                lines.append(_kept(target, _store(ctx, target, {"size": size, "sha256": digest}), size))
+        except Exception as exc:  # noqa: BLE001 - the command runs all the same, and its result says so
+            lines.append(f"⚠️ PREVIOUS_VERSION_NOT_KEPT: {_problem(target, exc)}")
+    return lines
+
+
+def _kept(target: pathlib.Path, copy: pathlib.Path, size: int) -> str:
+    return f"Previous version of {target} kept at {copy} ({size} bytes); copying it over the file puts it back"
+
+
+def _problem(target: pathlib.Path, exc: Exception) -> str:
+    return f"the previous version of {target} could not be kept ({type(exc).__name__}: {exc})"
 
 
 def _persons_file(ctx: Any, binding: Any) -> bool:

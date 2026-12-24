@@ -5,6 +5,7 @@ import os
 import pathlib
 import re
 import shutil
+import sys
 
 import pytest
 
@@ -163,6 +164,51 @@ def test_a_version_that_cannot_be_kept_stops_the_change_or_is_said(place, monkey
         assert present == "first\nsecond\n" and "Nothing was written" in result, result
     else:  # there the work decides for itself, and reads what it did not keep
         assert present == "first\nsecond changed\n" and "PREVIOUS_VERSION_NOT_KEPT" in result, result
+
+
+def test_a_document_a_command_changes_is_kept_before_it_runs(place, monkeypatch):
+    """A spreadsheet or a PDF is changed by a script that declares it as its result; the original was nowhere."""
+    base, registry = place
+    folder = base / "home" / "Reports"
+    folder.mkdir()
+    report = folder / "q3.bin"
+    report.write_bytes(b"\x00as the person left it")
+
+    def run(work, data, tail="", cwd=folder):
+        code = f"open('q3.bin', 'wb').write({data!r}){tail}"
+        return work.execute_result("run_command", {"cmd": [sys.executable, "-c", code], "cwd": str(cwd), "outputs": ["q3.bin"]})
+
+    def kept(result):
+        return [pathlib.Path(copy).read_bytes() for _path, copy, _size in KEPT.findall(result.text)]
+
+    work = registry("monday")
+    changed = run(work, b"\x00first")
+    assert changed.status == "ok" and kept(changed) == [b"\x00as the person left it"], changed.text
+    assert kept(run(work, b"\x00second")) == []  # its own version by now
+    report.write_bytes(b"\x00the person again")
+    failed = run(work, b"\x00half", "; raise SystemExit(3)")
+    assert failed.code == "SHELL_EXIT_ERROR" and kept(failed) == [b"\x00the person again"], failed.text
+
+    # A command is never refused over a copy that could not be made; its result says so.
+    real = artifacts.copy_artifact_file
+
+    def full(source, destination, **kwargs):
+        if "previous_versions" in str(destination):
+            raise OSError(28, "No space left on device")
+        return real(source, destination, **kwargs)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(artifacts, "copy_artifact_file", full)
+        said = run(registry("tuesday"), b"\x00third")
+    assert said.status == "ok" and "PREVIOUS_VERSION_NOT_KEPT" in said.text and report.read_bytes() == b"\x00third", said.text
+
+    # Inside a project under Git a build makes its products again; a plain folder has nobody else to keep them.
+    for name, expected in (("under-git", []), ("plain", [b"\x00built before"])):
+        project = git_repository(base / name) if name == "under-git" else base / name
+        project.mkdir(exist_ok=True)
+        (project / "q3.bin").write_bytes(b"\x00built before")
+        built = run(registry(name, project), b"\x00built again", cwd=project)
+        assert built.status == "ok" and kept(built) == expected, built.text
 
 
 def test_a_failed_replacement_tried_again_evicts_no_distinct_version(place, monkeypatch):
