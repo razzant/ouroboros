@@ -9,7 +9,7 @@ import os
 import pathlib
 import re
 import subprocess
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from ouroboros.evolution_checkpoints import (
     append_cycle_outcome_tag,
@@ -973,22 +973,19 @@ def verify_restart(env: Any, git_sha: str) -> None:
         tx_history.append(dict(tx))
         campaign["transaction_history"] = tx_history[-50:]
 
-    def _commit_reachable(commit_sha: str, observed_sha: str) -> bool:
+    def _commit_reachable(commit_sha: str, observed_sha: str) -> Optional[bool]:
+        """None where Git gave no answer (a timeout, a refusal): that is no proof that the commit is lost."""
         if commit_sha and observed_sha and commit_sha == observed_sha:
             return True
         try:
             repo_dir = getattr(env, "repo_dir", None) or env.repo_path(".").parent
-            result = subprocess.run(
-                ["git", "merge-base", "--is-ancestor", commit_sha, observed_sha or "HEAD"],
-                cwd=repo_dir,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=10,
-            )
-            return result.returncode == 0
+            for args in (("rev-parse", "--verify", "--quiet", f"{commit_sha}^{{commit}}"),
+                         ("merge-base", "--is-ancestor", commit_sha, observed_sha or "HEAD")):
+                if code := subprocess.run(["git", *args], cwd=repo_dir, capture_output=True, timeout=10).returncode:
+                    return False if code == 1 else None
+            return True
         except Exception:
-            return False
+            return None
 
     def _restart_authority_error(
         campaign: Dict[str, Any], tx: Dict[str, Any], *,
@@ -1037,9 +1034,9 @@ def verify_restart(env: Any, git_sha: str) -> None:
                 if isinstance(snapshot.get("active_transaction"), dict) else {}
             )
             snapshot_sha = str(snapshot_tx.get("commit_sha") or "").strip()
-            snapshot_reachable = bool(
-                snapshot_sha and _commit_reachable(snapshot_sha, observed_sha)
-            )
+            snapshot_reachable = _commit_reachable(snapshot_sha, observed_sha) if snapshot_sha else False
+            if snapshot_reachable is None:
+                return  # the cycle waits, open, for a start that can tell
             # #1539: a commit its task's body candidate still holds awaits adoption; read like
             # reachability, outside the lock (None: unreadable, which never proves it lost).
             snapshot_task, snapshot_held = str(snapshot_tx.get("task_id") or ""), None
@@ -1259,7 +1256,7 @@ def verify_restart(env: Any, git_sha: str) -> None:
             if lock_fd is None:
                 mark_error["reason"] = "state_lock_unavailable"
                 return False
-            campaign = read_json_strict(campaign_path) or {}  # not read: the claim waits for a start that can read it
+            campaign = read_json_strict(campaign_path, anew=True) or {}  # not read: the claim waits for a start that can
             tx = campaign.get("active_transaction") if isinstance(campaign.get("active_transaction"), dict) else {}
             if not tx:
                 if claim is not None:
@@ -1419,7 +1416,8 @@ def verify_restart(env: Any, git_sha: str) -> None:
                 f"{pending_path.stem}.claimed.*{pending_path.suffix}"
             ))
             if not claimed_paths:
-                _reconcile_dangling_campaign_transaction(git_sha)
+                if not pending_path.exists():  # one that is there and could not be taken waits for the next start
+                    _reconcile_dangling_campaign_transaction(git_sha)
                 return
             from ouroboros.platform_layer import pid_is_alive
 

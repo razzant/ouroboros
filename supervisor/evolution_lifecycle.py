@@ -55,6 +55,7 @@ def _read_evolution_campaign(drive_root: Optional[pathlib.Path] = None) -> Dict[
 # state flag and whether or not cancellation finished. Only an owner-sourced successful
 # ``start_evolution_campaign`` clears them.
 _STOP_LATCH = {"stopped": False}
+_CAMPAIGN_UNREAD = {"said": ""}  # the failure the idle tick last logged: said once, not at every tick
 _OWNER_START_SOURCES = frozenset({"owner", "owner_chat"})
 
 
@@ -171,8 +172,10 @@ def enqueue_evolution_task_if_needed() -> None:
         campaign = read_json_strict(_evolution_campaign_path()) or {}
     except JsonDamaged:  # it says nothing any more, and a new campaign is not written over it
         campaign, damaged = {}, True
-    except OSError:  # not read is no campaign that ended: nothing is turned off below, and the next tick asks again
-        log.warning("Evolution waits: its campaign was not read", exc_info=True)
+    except OSError as exc:  # not read is no campaign that ended: nothing is turned off below, and the next tick asks again
+        if _CAMPAIGN_UNREAD["said"] != str(exc):
+            _CAMPAIGN_UNREAD["said"] = str(exc)
+            log.warning("Evolution waits: its campaign was not read: %s", exc)
         return
     if evolution_stop_reason(campaign):
         return
