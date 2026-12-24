@@ -119,7 +119,7 @@ Verify extracted ZIPs/installs (`-ExtractedRoot`) or outer Setup (`-Executable`)
 ARCHITECTURE §8 and `.github/workflows/ci.yml` own the artifact pipeline; keep these invariants:
 
 - Valid tags start builds and signing beside tests; red tests still spend notarization/eSigner signings and record attestations, publishing no Release.
-- Proof/notes log every job conclusion plus `FLAKY` and `ACCEPTED` tests; no tag waives a lane.
+- Record every job conclusion. `test-verdict` checks reports against the run plan. The notes and `release-evidence.json` name missing reports, including gaps in newer archives, and carry `FLAKY` and `ACCEPTED` tests. Earlier reports with unverified current status are counted in the notes and named in the evidence. An absent or malformed gap list leaves coverage unknown. Every required job must succeed; `FAILED` and never-run tests block release.
 - Releases are draft-first with per-tag concurrency, revalidating the remote annotated tag against the event SHA before drafting/publishing; reruns never overwrite published releases.
 - Vendor smokes report separately (only the RED OS CI image fetch uses its registry CA) and never gate release.
 - Native Linux needs Jammy x86_64 and authenticated sources. Missing versions fail capture. CI retains partials for 30 days. Release requires the matching archive, build checksum and verified upload. Other builders keep the host backend.
