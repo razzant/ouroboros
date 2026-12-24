@@ -9,6 +9,8 @@ roster (``peer_roster``) draws the same tails from the same one read, made only 
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from tests._cost_meter import CostMeter, tagged
@@ -167,6 +169,23 @@ def test_a_sender_filed_under_another_tree_is_retired_for_the_display_and_still_
     assert [row["kind"] for row in _admission(tmp_path, monkeypatch, "paused-a")] == ["model_handoff"]
 
 
+def test_a_retired_send_of_a_damaged_member_is_answered_for_the_display_and_still_holds_continue(tmp_path, monkeypatch):
+    """The display reads the retirement row alone; an admission cannot read the member it belongs to, and waits."""
+    from ouroboros.model_wait import retire_model_consumers
+    from ouroboros.store import open_store
+
+    _trees(tmp_path)
+    chains = _templates(tmp_path)
+    chains["sent"] = [{**row, **BOUND} for row in chains["dispatched"]]
+    _seed(tmp_path, chains, [("sent", 1, "paused-a", "paused-a-c0")])
+    retire_model_consumers(tmp_path, "paused-a-c0", {"consumer-1": 2})
+    with open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body='{' WHERE task_id='paused-a-c0'")
+    plural, single, *_tails = _answers(tmp_path)
+    assert plural["paused-a"] == single["paused-a"] == []
+    assert [row["kind"] for row in _admission(tmp_path, monkeypatch, "paused-a")] == ["model_handoff"]
+
+
 def _sent_trees(root, count):
     """``count`` trees whose member sent two requests: one receiver retired, one still held."""
     from ouroboros.model_wait import retire_model_consumers
@@ -213,10 +232,13 @@ def test_the_sends_retirements_are_read_by_their_key(tmp_path, monkeypatch):
     from supervisor import tree_census
 
     trees, statements, real = _sent_trees(tmp_path, 2), [], store_capture.capture
+    again = [{**row, **BOUND, "local_answer_consumer_id": "tree-00-gone"} for row in _templates(tmp_path)["dispatched"]]
+    _seed(tmp_path, {"again": again}, [("again", 2, "tree-00", "tree-00-c0")])  # three sends one receiver was to take
     monkeypatch.setattr(store_capture, "capture", lambda conn, sql, params, *a, **k: statements.append((sql, params))
                         or real(conn, sql, params, *a, **k))
     tree_census.trees_model_handoffs(tmp_path, trees)
     (sql, params), = [row for row in statements if "task_handoffs" in row[0]]
+    assert sorted(json.loads(params[0])) == [[f"{tree}-c0", f"{tree}-{name}"] for tree in trees for name in ("gone", "held")]
     with open_store(tmp_path, write=False) as txn:
         plan = [str(row[-1]) for row in txn.conn.execute(f"EXPLAIN QUERY PLAN {sql}", params)]
     assert any("SEARCH" in step and "(task_id=? AND op_id=?)" in step for step in plan), plan

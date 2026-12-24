@@ -397,9 +397,9 @@ def _retirements(custody_root: Any, attempts: Iterable[Dict[str, Any]]) -> Dict[
     from ouroboros.store import open_store
     from ouroboros.store_capture import capture
 
-    keys = [(str(attempt.get("task_id") or ""),
-             str(attempt.get("local_answer_consumer_id") or f"{UNBOUND_KEY}{attempt.get('attempt_id')}"))
-            for attempt in attempts]
+    keys = sorted({(str(attempt.get("task_id") or ""),
+                    str(attempt.get("local_answer_consumer_id") or f"{UNBOUND_KEY}{attempt.get('attempt_id')}"))
+                   for attempt in attempts})
     if not keys:
         return {}
     with open_store(pathlib.Path(custody_root), write=False) as txn:
@@ -415,9 +415,9 @@ def _retirements(custody_root: Any, attempts: Iterable[Dict[str, Any]]) -> Dict[
 
 
 def model_handoffs(custody_root, predecessor, *, member_results=None, for_continue=False, attempts=None):
-    """Read the same unresolved model recipients for admission and display. Never repairs.
-    ``attempts``: the caller's in-flight sends (``None``: read the tree's model custody here). ``member_results``:
-    an admission's own census rows (``None``: a display, which reads only its sends' retirements)."""
+    """One tree's unresolved model recipients, for admission and display. Never repairs. ``attempts``: the caller's sends
+    in flight (``None``: read here). ``member_results``: an admission's own census rows (``None``: a display, which reads
+    its sends' retirements alone, so a retired send of a damaged or misfiled record is over for it, not for admission)."""
     blockers = []
     try:
         from ouroboros.owner_pause import tree_model_custody
