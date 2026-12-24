@@ -300,8 +300,10 @@ test('routePreferencesPresentation stays empty when no preferences exist and for
     const rows = routePreferencesPresentation([
         { route: 'openrouter::z-ai/glm-5.3', options: { ignore: ['baidu'], allow_fallbacks: true }, by: 'mind', why: 'Avoid 0% cache', updated_at: '2026-12-05T20:00:00Z' },
         { route: 'openrouter::qwen/qwen3', options: { only: ['wafer/us'] }, by: 'owner_words', updated_at: '2026-12-05T21:00:00Z' },
+        { route: 'openrouter::demo/by-hand', options: { zdr: true } },
     ]);
-    assert.equal(rows.length, 2);
+    assert.equal(rows.length, 3);
+    assert.equal(rows[2].meta, '', 'nobody says who saved it');
     assert.equal(rows[0].route, 'openrouter::z-ai/glm-5.3');
     assert.equal(rows[0].summary, 'ignore: baidu · allow_fallbacks: true');
     assert.equal(rows[0].meta, 'Saved by Ouroboros · Avoid 0% cache · 2026-12-05');

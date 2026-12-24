@@ -599,8 +599,9 @@ def test_a_row_this_version_cannot_use_is_kept_and_holds_only_its_own_route(isol
     assert whose.value.code == "owner_words_protected"
     listed = sp.list_serving_preferences_view(drive_root=isolated_root)
     assert [(row["route"], row.get("unusable")) for row in listed] == [("openrouter::a/b", None), (SAID, True)]
-    with pytest.raises(RoutingRefusal):
+    with pytest.raises(RoutingRefusal) as held:
         sent_openrouter_routing(_openrouter_target(SAID), [], drive_root=isolated_root)
+    assert held.value.presend_guidance.endswith(f" was not asked. {sp.ROW_UNUSABLE_WORDS}"), "the others still answer"
     other = {**_openrouter_target("openrouter::a/b"), "resolved_model": "a/b"}
     assert sent_openrouter_routing(other, [], drive_root=isolated_root)["ignore"] == ["Baidu"]
     assert sp.clear_serving_preference(SAID, drive_root=isolated_root)["cleared"] is True  # the page's Clear of that one row

@@ -335,7 +335,7 @@ export function routePreferencesPresentation(rows, unread = '') {
     if (unread) return [{ route: '*', label: 'Can’t be read', summary: String(unread), meta: '', clear: 'Clear all' }];
     if (!Array.isArray(rows) || !rows.length) return [];
     return rows.filter((row) => row && typeof row.route === 'string' && row.route.trim()).map((row) => {
-        const byLabel = row.by === 'owner_words' ? 'From your instruction' : 'Saved by Ouroboros';
+        const byLabel = { owner_words: 'From your instruction', mind: 'Saved by Ouroboros' }[row.by] || '';
         const updated = String(row.updated_at || '').slice(0, 10);
         const meta = [byLabel, String(row.why || '').trim(), updated].filter(Boolean).join(' · ');
         const refusal = row.observed_refusal && typeof row.observed_refusal === 'object' ? row.observed_refusal : null;

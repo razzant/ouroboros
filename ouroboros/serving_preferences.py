@@ -37,6 +37,9 @@ UNREADABLE = "serving_preferences_unreadable"  # the store is there and says not
 UNREADABLE_WORDS = ("Saved provider preferences for OpenRouter can't be read, and they may limit who receives your messages, so "
                     "no conversation is sent there. Clear them in Dashboard › Costs › Provider preferences and tell Ouroboros again "
                     "what you still want, or repair state/serving_preferences.json.")
+ROW_UNUSABLE_WORDS = ("This version can't use the provider preference saved for this model, and it may limit who receives your "
+                      "messages. Clear it in Dashboard › Costs › Provider preferences and tell Ouroboros again what you still "
+                      "want, or repair state/serving_preferences.json.")
 
 log = logging.getLogger(__name__)
 
@@ -173,7 +176,7 @@ def get_serving_preference(route: str, drive_root: Any = None) -> Optional[Dict[
     if route_key not in entries:
         return None
     if not _usable(entries[route_key]):
-        raise RouteOptionsError(UNREADABLE, UNREADABLE_WORDS)
+        raise RouteOptionsError(UNREADABLE, ROW_UNUSABLE_WORDS)
     return {**copy.deepcopy(entries[route_key]), "route": route_key}
 
 
@@ -454,9 +457,9 @@ def prepare_dispatch_refusal_layers(
         try:
             owner_words_opts, standing_opts, standing_refused = resolve_standing_layers_for_dispatch(
                 route_key, drive_root=drive_root, connection_revision=conn_rev)
-        except Exception:  # said in the provenance (``stamp_refusal_drop_provenance``): a request with it does not leave
+        except Exception as exc:  # said in the provenance (``stamp_refusal_drop_provenance``): a request with it does not leave
             log.warning("Provider preferences of %s could not be established", route_key, exc_info=True)
-            standing_refused = {"code": UNREADABLE}
+            standing_refused = {"code": UNREADABLE, "message": exc.message if isinstance(exc, RouteOptionsError) else UNREADABLE_WORDS}
     work_refused = None
     if work_by != "owner_words" and work_opts and (work_refused := is_work_refused(route_key, work_opts, conn_rev)):
         work_opts = None
@@ -471,7 +474,7 @@ def stamp_refusal_drop_provenance(
     """Stamp ``_drop_code='serving_layer_refused'`` when a mind layer yielded due to an observed refusal, and
     ``UNREADABLE``, before anything else, when nobody could read what is saved for this route."""
     if (standing_refused or {}).get("code") == UNREADABLE:
-        provenance.update(_dropped_layer="standing", _drop_code=UNREADABLE, _drop_message=UNREADABLE_WORDS)
+        provenance.update(_dropped_layer="standing", _drop_code=UNREADABLE, _drop_message=standing_refused["message"])
         return
     refused = work_refused or standing_refused
     if refused and "_drop_code" not in provenance:
