@@ -703,7 +703,8 @@ def test_a_stopped_parked_helpers_session_ends_before_its_folder_is_saved(world,
     monkeypatch.setattr(ended_work_helpers.time, "sleep", sleep)
     acting = dict(workspace_root=str(path), workspace_mode="self_worktree", parent_task_id="parent", root_task_id="parent",
                   delegation_role="subagent",
-                  task_constraint=dict(mode="acting_subagent", surface="self_worktree", write_root=str(path)))
+                  task_constraint=dict(mode="acting_subagent", surface="self_worktree", write_root=str(path),
+                                       base_sha=sw._records(data)[0]["base_sha"]))
     write_task_result(data, "parent", "running")
     write_task_result(data, "acting", "running", started_at="2026-12-24T10:00:00+00:00", **acting)
     assert custody.record_started(data, custody.RunCustody(
