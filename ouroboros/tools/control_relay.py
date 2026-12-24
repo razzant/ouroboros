@@ -33,34 +33,23 @@ def _hand_arrival(ctx, target: str, selector) -> str:
 def _door_check(ctx, event: dict) -> tuple[str, str]:
     """``(how the answer names the target, why it can take no note or "")``, from the target's own record read once.
 
-    A settled record or a helper's refuses on the spot, and so does a work that its record, or for a record naming no
-    place its published queue row, shows is not the sending place's (as for a place's reads and cancels). An absent,
-    unreadable or open record refuses nothing here: the supervisor judges the live work when the note arrives."""
-    from types import SimpleNamespace
-
-    from ouroboros.dialogue_provenance import is_presence_task, presence_metadata_relation, presence_queue_task
+    A settled record or a helper's refuses on the spot; where either work began refuses nothing. An absent, unreadable
+    or open record is no refusal here: the supervisor judges the live work when the note arrives."""
     from ouroboros.promotion_intent import named_work
     from ouroboros.task_results import load_task_result
     from ouroboros.task_status import SETTLED_STATUSES
     from ouroboros.tool_access import canonical_data_root
 
-    root, target, place = canonical_data_root(ctx), event["target_task_id"], "presence_binding_id" in event
+    root, target = canonical_data_root(ctx), event["target_task_id"]
     named = target
     try:
         record = load_task_result(root, target) or {}
-        named = named_work(target, {} if place else record)  # whose work it is may be judged only when the note arrives
+        named = named_work(target, record)
         if record.get("status") in SETTLED_STATUSES:
             never = (record.get("promotion_admission") or {}).get("status") in {"rejected", "not_started"}
             return named, "target_not_started" if never else "target_finished"
         if record.get("delegation_role") == "subagent":
             return named, "subagent_target"
-        if record and place and not is_presence_task(record):
-            from supervisor.steering import _presence_target_refused  # the one reading of whose work this is
-
-            names_place = presence_metadata_relation(record.get("metadata")) is not None
-            row = record if names_place else presence_queue_task(root, target)
-            if row and _presence_target_refused(SimpleNamespace(DRIVE_ROOT=root), event, row):
-                return named, "presence_work_not_related"
     except Exception:
         log.debug("tell_task: the record of %s was not read at the door", target, exc_info=True)
     return named, ""
@@ -68,7 +57,8 @@ def _door_check(ctx, event: dict) -> tuple[str, str]:
 
 def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, summary: str = "", arrival: bool | str = False) -> str:
     from ouroboros.owner_relay import quote_rows
-    from ouroboros.dialogue_provenance import presence_caller_binding, presence_sender_origin
+    from ouroboros.dialogue_provenance import presence_caller_binding
+    from ouroboros.note_signature import note_sender
     from ouroboros.project_dialogue import AGENT_RECEIPT_ID_PREFIX
     from ouroboros.tools.control_routing import (
         ISSUER_OWNER_TURN, RETURN_PROMISE, _attach_client_surface, _routing_issuer, send_act,
@@ -123,11 +113,9 @@ def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, sum
              "chat_id": room,
              "client_message_id": primary.get("client_message_id") or f"{AGENT_RECEIPT_ID_PREFIX}{relay_id}",
              "issuer": {**_routing_issuer(ctx), "task_id": str(getattr(ctx, "task_id", "") or "")},
-             "ts": utc_now_iso()}
+             "ts": utc_now_iso(), "sender_origin": note_sender(ctx)}
     _attach_client_surface(ctx, event)
-    if (binding := presence_caller_binding(ctx)) is not None:
-        event.update(presence_binding_id=binding, sender_origin=presence_sender_origin(ctx))
-    replyable = event["issuer"]["kind"] == ISSUER_OWNER_TURN and binding is None
+    replyable = event["issuer"]["kind"] == ISSUER_OWNER_TURN and presence_caller_binding(ctx) is None
     work, reason = _door_check(ctx, event)
     detail = ""
     if not reason:

@@ -5,7 +5,7 @@ returns the same facts; both read them on every request, with or without a count
 removers (``PLACE_REMOVERS``): the maintenance child's job rows (``maintenance_jobs``: the row's state,
 ``last_error`` while its last run threw, ``record_compression``'s totals for the plane in that place and,
 beside Archives, its log plane's typed holds; a job that counts nothing released carries no ``released``), the
-server's five retirer passes (drive settlement, private copies, review checkouts, session scratch, engine
+five retirer passes (drive settlement, private copies, review checkouts, session scratch, engine
 program copies: ``maintenance_jobs.record_pass`` rows with ``released`` and typed ``holds`` since when) and,
 for the engine place, the engine's last retention pass (the read-only ``GET /v2/maintenance/gc``, which
 never starts one; answered within a wall bound, connect and read together, the read itself ended by a
