@@ -119,7 +119,7 @@ def test_assignment_retains_pending_when_claim_authority_raises(qenv, monkeypatc
     from supervisor import state, workers
 
     task_id = "claim-authority-failure"
-    pending = [{"id": task_id, "type": "task", "chat_id": 1, "depth": 0}]
+    pending = [{"id": task_id, "type": "task", "chat_id": 1, "depth": 0, "admitted_dispatch": "none"}]
     delivered: list[dict] = []
     worker = affirm_ready(types.SimpleNamespace(
         wid=1,
@@ -787,7 +787,7 @@ def test_drop_cancelled_pending_defers_when_intent_vanishes_before_settle(
     from supervisor import queue, state, workers
 
     task_id = "drop-intent-race"
-    pending = [{"id": task_id, "type": "task", "chat_id": 1, "depth": 0}]
+    pending = [{"id": task_id, "type": "task", "chat_id": 1, "depth": 0, "admitted_dispatch": "none"}]
     delivered: list[dict] = []
     worker = affirm_ready(types.SimpleNamespace(
         wid=1,

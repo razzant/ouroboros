@@ -114,7 +114,7 @@ def test_a_stop_lands_when_the_look_fails_and_says_the_files_failed(env, tmp_pat
     env.q.drive_cancel_intent_scope(TASK)
     ended = load_task_result(env.root, TASK)
     assert (ended["status"], ended["artifact_status"]) == ("cancelled", "failed"), ended
-    assert "did not complete" in ended["artifact_error"] and not ci.active_intent(env.root, TASK)
+    assert "could not be saved when it was stopped" in ended["artifact_error"] and not ci.active_intent(env.root, TASK)
 
 
 def test_a_restore_that_refuses_a_task_that_ran_keeps_its_edits_and_its_last_text(env, tmp_path_factory):
