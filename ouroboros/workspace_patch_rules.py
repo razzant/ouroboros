@@ -483,7 +483,8 @@ def left_out_rows(manifest: Any, held: Iterable[str] = (), made: Callable[[str],
 def left_out_line(result: dict) -> str:
     """The files of this task that its result does not hold, in the words of the card's Files row
     (``web/modules/result_files.js::leftOutHtml``), for a reader who has a terminal and no card."""
-    record = next((row for row in result.get("artifacts") or () if row.get("kind") == "workspace_patch_manifest"), {})
+    record = next((row for row in result.get("artifacts") or ()
+                   if isinstance(row, dict) and row.get("kind") == "workspace_patch_manifest"), {})
     rows = record.get("left_out") or ()
     names = [row["path"] + (f" ({row['files']:,} files)" if row.get("files") else "") for row in rows[:8]]
     if (more := (record.get("left_out_total") or len(rows)) - len(names)) > 0:

@@ -257,7 +257,7 @@ def test_a_terminal_reads_the_sentence_of_the_card():
             for index in range(9)]
     record = {"kind": "workspace_patch_manifest", "left_out": rows, "left_out_total": 12}
     names = ", ".join(["a<b>.env", "big1.bin (2 files)", *(f"big{index}.bin" for index in range(2, 8))])
-    assert left_out_line({"artifacts": [{"kind": "workspace_patch"}, record]}) == (
+    assert left_out_line({"artifacts": [None, {"kind": "workspace_patch"}, record]}) == (
         f"Not included in the result: {names}, … 4 more")
     assert left_out_line({"artifacts": [{**record, "left_out": rows[:1], "left_out_total": 1}]}) == (
         "Not included in the result: a<b>.env")
