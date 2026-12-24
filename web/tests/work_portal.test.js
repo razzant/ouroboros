@@ -295,6 +295,31 @@ test('a portal says why its work was cut off while the wrap-up runs; an answered
     } finally { f.close(); }
 });
 
+// An answer still owed to its room when the app stopped: the census lists the work no more, and its own record, read
+// after every census, keeps its wrap-up open. The word never stands alone, not even while that record is being read.
+test('a portal no census lists any more says why from its own record, and keeps it between the reads', async () => {
+    const details = { 'w-1': { task_id: 'w-1', status: 'failed', task_attempt: 1, task_phase: 'finalizing', terminal_origin: 'model_final',
+        reason_code: 'finalization_incomplete', finalization_recovery: { cause: 'app_stop', answer: 'owed', attempt: 1, delivery_bound: false },
+        outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed', reason_code: 'finalization_incomplete' } } } };
+    const f = fixture({ details }), why = TASK_CAUSE_PHRASES.finalization_incomplete;
+    const said = () => [status(f)[0], f.part('w-1', 'live-activity').textContent];
+    try {
+        f.frame(startedAudit);
+        f.state({});
+        await settle();
+        assert.deepEqual([...said(), status(f)[2]], ['Stopped', why, 'Finalizing…']);
+        for (let poll = 0; poll < 2; poll += 1) {
+            f.state({});
+            assert.deepEqual(said(), ['Stopped', why], 'the next census names it no more, and blanks nothing');
+            await settle();
+            assert.deepEqual(said(), ['Stopped', why]);
+        }
+        // It is listed again and runs: the line is its own, not an ending's.
+        f.state(partial([work(audit)], [{ ...audit, task_attempt: 2, last_line: 'Comparing the source notes.' }]));
+        assert.equal(said()[1], 'Comparing the source notes.');
+    } finally { f.close(); }
+});
+
 // The copy of a delivered answer whose packaging was cut off (a stop of the app) names no recovery: read alone, its axes
 // would say that nothing came. The host's own reading travels on it (tests/test_project_completion_mirror.py builds it).
 for (const [phase, heading, artifacts, cause] of [

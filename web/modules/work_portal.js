@@ -228,8 +228,10 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
         const row = activity(record), restored = card.restore(record, row?.project_admission_hold);
         const facts = censusTaskFacts(detail);
         if (!facts.outcome) return restored;
+        noteObservedEnding(record, { observedOutcome: facts.outcome, observedCause: facts.cause });
         facts.outcome = observePortalOutcome(record, detail, facts.outcome);
-        return syncParkedPhase(record, facts.finalizing ? 'finalizing' : record.censusPhase, row || undefined, facts) || restored;
+        const changed = syncParkedPhase(record, facts.finalizing ? 'finalizing' : record.censusPhase, row || undefined, facts) || restored;
+        return (facts.cause && dropLine(record)) || changed;
     }
 
     function summary(record, source, view) {
@@ -241,9 +243,11 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
             ...(observedOutcome === told && cause !== undefined ? { activityPreview: cause } : {}) };
     }
 
-    // Replace the live census line with the closing sentence or held cause, as on the finished card.
+    // Replace the live census line with the closing sentence or held cause, as on the finished card. An ending no census
+    // lists any more, its wrap-up still open in its own record, keeps the cause of the word it says between the reads.
     function dropLine(record) {
-        const line = closingLine(record);
+        const { finished, observedOutcome, observedCause } = record;
+        const line = finished ? closingLine(record) : (observedCause?.outcome === observedOutcome && observedCause?.text) || '';
         record.collapsedActivity = line;
         return renderCollapsedActivity(record, line);
     }
