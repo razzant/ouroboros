@@ -227,66 +227,85 @@ def test_a_work_leaves_a_windows_nano_in_a_real_low_view_on_the_first_route_that
     assert _on_window(tmp_path, monkeypatch, chosen, rows, 1_000_000, "nano", "chosen")[1] == "nano"
 
 
-def test_the_return_is_judged_as_a_start_with_its_room_for_work_and_never_by_the_transcript(tmp_path, monkeypatch):
-    """The edge, to the token: the smallest window that holds my shortest Low start beside the whole reply reserve and the
-    room a start is promised. One token less and the work stays in Nano although Low itself would still go in, so it does
-    not come back only to meet the wall. The answer is the same for a short and a long transcript: nothing flaps."""
+def _edge(plan):
+    """``(holds, window)``: whether a window of so many tokens holds a Low start of ``plan``'s work at a count, and the
+    smallest that does at a count of one, by the token."""
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.window_learning import holds_low_start
+
+    def holds(window, plan=plan, ratio=1.0):
+        limit = WindowLimit(window, "total", "local_health", "2026-12-23T00:00:00+00:00")
+        return holds_low_start(plan, WindowRecord("r", total=limit, reserve=65_536, declared=(limit,)), window, ratio=ratio,
+                               output_reserve=65_536, tool_schemas=[])
+
+    less, edge = 80_000, 1_000_000
+    while edge - less > 1:
+        less, edge = (less, middle) if holds(middle := (less + edge) // 2) else (middle, edge)
+    return holds, edge
+
+
+def test_one_eighth_beside_a_low_start_decides_both_ways_to_the_token_and_never_by_the_transcript(tmp_path, monkeypatch):
+    """One question and one room for every focus, here for a root whose own start is promised two eighths. The smallest
+    window that holds my shortest Low start beside the whole reply reserve and one eighth keeps a running work in Low,
+    however long it grew, and takes one out of Nano; one token less and both are Nano, though Low itself would still go in.
+    So a root an older body left in Nano where Low leaves its work less than two eighths is back in Low, as every new root
+    starts there."""
     import math
 
     from ouroboros.context_budget import RECLAIM_LOW_WATER_DIVISOR
-    from ouroboros.context_window import WindowLimit, WindowRecord
-    from ouroboros.window_learning import holds_low_start
+    from tests._context_fit_fixtures import _built
 
-    start, rows = _started(tmp_path, monkeypatch)
-    narrow, mode = _on_window(tmp_path, monkeypatch, start, rows, 80_000, "max", "narrow")
-    assert mode == "nano"
+    _core, plan_on = _built(tmp_path / "w", monkeypatch, ratio=1.0, page_chars=120_000)
+    start = plan_on(1_000_000)
+    rows = [*start.messages_for(start.initial_mode), {"role": "user", "content": "word " * 400_000}]
+    narrow, mode = _on_window(tmp_path, monkeypatch, start, list(rows[:2]), 80_000, "max", "narrow")
+    assert mode == "nano" and narrow.core.memory_view.spec.work_room_levels == 2
 
-    def holds(window, plan=narrow):
-        limit = WindowLimit(window, "total", "local_health", "2026-12-23T00:00:00+00:00")
-        return holds_low_start(plan, WindowRecord("r", total=limit, reserve=65_536, declared=(limit,)), window, ratio=1.0,
-                               output_reserve=65_536, tool_schemas=[])
+    def bare(window, eighths):  # the start alone beside so many eighths of its window
+        return narrow.reproject_for_route(
+            window_tokens=window - eighths * math.ceil(window / RECLAIM_LOW_WATER_DIVISOR), known_window=True, ratio=1.0,
+            output_reserve=65_536, tool_schemas=[], start_mode="low", current_messages=rows[:2]).initial_mode
 
-    low, high = 80_000, 1_000_000
-    while high - low > 1:
-        low, high = (low, middle) if holds(middle := (low + high) // 2) else (middle, high)
-    assert _on_window(tmp_path, monkeypatch, narrow, list(rows), high, "nano", "holds")[1] == "low"
-    assert _on_window(tmp_path, monkeypatch, narrow, list(rows), high - 1, "nano", "short")[1] == "nano"
-    room = math.ceil(high / RECLAIM_LOW_WATER_DIVISOR) * narrow.core.memory_view.spec.work_room_levels
-    bare = narrow.reproject_for_route(window_tokens=high - room, known_window=True, ratio=1.0, output_reserve=65_536,
-                                      tool_schemas=[], start_mode="low", current_messages=rows[:2])
-    assert bare.initial_mode == "low"  # a window a whole work room smaller still takes Low's own start
+    holds, edge = _edge(narrow)
+    between = edge + edge // 12
+    assert (bare(edge - 1, 0), bare(edge, 1), bare(between, 2), plan_on(between).initial_mode) == ("low", "low", "nano", "low")
+    for window, form in ((edge - 1, "nano"), (edge, "low"), (between, "low")):
+        assert _on_window(tmp_path, monkeypatch, start, list(rows), window, "max", f"stays-{window}")[1] == form, window
+        assert _on_window(tmp_path, monkeypatch, narrow, list(rows[:2]), window, "nano", f"back-{window}")[1] == form, window
     long = replace(narrow, low_projection=replace(narrow.low_projection, continuation_messages_json=json.dumps(
         [{"role": "user", "content": "word " * 2_000_000}])))
-    assert (holds(high, long), holds(high - 1, long)) == (True, False)
+    assert (holds(edge, long), holds(edge - 1, long)) == (True, False)
 
 
-def test_a_running_root_keeps_low_beside_one_eighth_and_comes_back_only_to_the_two_a_start_is_promised(tmp_path, monkeypatch):
-    """The two directions ask different room of one window. A root's start is promised two eighths; a running view at its
-    wall is given one back by its passes. Where a window leaves this work's Low start between the two, a work that runs in
-    Low there stays in Low, however long it grew (a 706K start on 1M, chosen reads: it had 228K left, and Nano would have
-    given it 57K more), and one that stands in Nano there does not come back. Below one eighth both are Nano, as before."""
-    from ouroboros.context_window import WindowLimit, WindowRecord
-    from ouroboros.window_learning import holds_low_start
+def test_a_count_that_moves_by_a_hair_at_the_edge_turns_no_work_back_and_forth(tmp_path, monkeypatch):
+    """A window that holds my Low start and its eighth at one count and no longer at one 2 % heavier. A wall a shorter memory
+    answers leaves no no behind: asked at the heavier count the work stays in Low, and its next wall asks again, at the
+    count its answers have proved by then. A yes stands while the route acts: past its length, at the heavier count again,
+    the work is still in Low. A no that did throw it down is taken back at the first count that proves more room. So at the
+    very worst a work makes one detour through Nano on a route, and ends in Low."""
+    from ouroboros import context_fit
 
-    start, rows = _started(tmp_path, monkeypatch, words=400_000)
-    narrow, mode = _on_window(tmp_path, monkeypatch, start, list(rows[:2]), 80_000, "max", "narrow")
-    assert mode == "nano" and start.core.memory_view.spec.work_room_levels == 2
+    start, _rows = _started(tmp_path, monkeypatch)
+    first = start.messages_for(start.initial_mode)
+    holds, edge = _edge(_on_window(tmp_path, monkeypatch, start, list(first), 80_000, "max", "narrow")[0])
+    window, heavy, asked, ask = edge + 250, 1.02, [], context_fit.holds_low_start
+    assert holds(window) and not holds(window, ratio=heavy)
+    monkeypatch.setattr(context_fit, "holds_low_start", lambda *a, **kw: asked.append(ask(*a, **kw)) or asked[-1])
+    works = [*first, {"role": "user", "content": "word " * 2_000}]
+    outlived, mode = _on_window(tmp_path, monkeypatch, start, works, window, "low", "outlived", ratio=heavy)
+    assert (mode, asked, outlived.low_start, outlived.low_room) == ("low", [False], None, None)
 
-    def least(running):  # the smallest window that says yes
-        def holds(window):
-            limit = WindowLimit(window, "total", "local_health", "2026-12-23T00:00:00+00:00")
-            return holds_low_start(narrow, WindowRecord("r", total=limit, reserve=65_536, declared=(limit,)), window, ratio=1.0,
-                                   output_reserve=65_536, running=running, tool_schemas=[])
-        low, high = 80_000, 1_000_000
-        while high - low > 1:
-            low, high = (low, middle) if holds(middle := (low + high) // 2) else (middle, high)
-        return high
+    def wall(plan, ratio):  # as a round's memory pass asks it, of a transcript no memory can make room for
+        return plan.reproject_for_route(
+            window_tokens=window, known_window=True, admitted=True, ratio=ratio, output_reserve=65_536, tool_schemas=[],
+            start_mode="low", current_messages=[*works, {"role": "user", "content": "word " * 40_000}], refused_tokens=1, telling_floor=True)
 
-    going, coming = least(True), least(False)
-    assert going < coming
-    for window, stays, back in ((going - 1, "nano", "nano"), (going, "low", "nano"), (coming - 1, "low", "nano"), (coming, "low", "low")):
-        assert _on_window(tmp_path, monkeypatch, start, list(rows), window, "max", f"stays-{window}")[1] == stays, window
-        assert _on_window(tmp_path, monkeypatch, narrow, list(rows[:2]), window, "nano", f"back-{window}")[1] == back, window
+    held = wall(outlived, 1.0)
+    assert (held.initial_mode, held.low_start, wall(held, heavy).initial_mode, asked) == ("low", True, "low", [False, True])
+    fallen = wall(outlived, heavy)
+    assert (fallen.initial_mode, fallen.low_start) == ("nano", False) and fallen.low_room
+    back, mode = _on_window(tmp_path, monkeypatch, fallen, list(works), window, "nano", "back")
+    assert (mode, back.low_start, back.low_room) == ("low", True, None)
 
 
 def test_a_work_only_its_length_took_to_nano_comes_back_when_that_length_fits(tmp_path, monkeypatch):

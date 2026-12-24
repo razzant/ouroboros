@@ -167,29 +167,25 @@ def route_schema_trials(tools, messages, resident, mode, model, use_local, *, re
     return lambda target: selected(target == "nano")
 
 
-def _work_room(plan, record, total, running=False) -> int:
-    """The room for its work beside a Low start in this window: what a start of ``plan`` is promised (its focus's eighths), or,
-    for a view already ``running``, the one eighth its passes give back at a wall."""
+def _work_room(record, total) -> int:
+    """The room for the work beside a Low start in this window: the one eighth the passes of a wall give back."""
     from ouroboros.context_budget import RECLAIM_LOW_WATER_DIVISOR
 
-    snapshot = plan.core.memory_view
-    return math.ceil(min(record and record.boundary or total, total) / RECLAIM_LOW_WATER_DIVISOR) * (
-        1 if running or snapshot is None else snapshot.spec.work_room_levels)
+    return math.ceil(min(record and record.boundary or total, total) / RECLAIM_LOW_WATER_DIVISOR)
 
 
-def holds_low_start(plan, record, window_tokens, *, ratio, output_reserve, reasoning_effort="", rows=None, running=False,
-                    **tools) -> bool:
+def holds_low_start(plan, record, window_tokens, *, ratio, output_reserve, reasoning_effort="", rows=None, **tools) -> bool:
     """Whether this route's window holds a Low START of this work: its core, its assignment, Low's tools and my memory at the
-    shortest forms it lawfully has, beside the whole reply reserve and room for the work (its required handbook too). The fit
-    itself answers, on the start's own rows and never on the transcript, so the answer is the same however long the work
-    grew. ``running``: a Low or Max view that met its wall keeps out of Nano wherever its passes can go on giving the work one
-    eighth back; a small window that cannot takes it to Nano, where that work has room. A return to Low asks a start's own
-    room instead, never less, so no work comes back only to leave again. ``rows``: the same question of this transcript, for a
-    work only its length took to Nano. ``record``: the window's stated limits, else ``window_tokens`` is the frame."""
+    shortest forms it lawfully has, beside the whole reply reserve and one eighth of the window for the work (its required
+    handbook too). One question for every focus and both ways: a running view goes to Nano only on a no, and a yes takes a
+    work out of it. A route is asked once and a yes stands while it acts, so an estimate that moves by a hair at the edge
+    turns no work back and forth. The fit itself answers, on the start's own rows and never on the transcript, so the answer
+    is the same however long the work grew. ``rows``: the same question of this transcript, for a work only its length took
+    to Nano. ``record``: the window's stated limits, else ``window_tokens`` is the frame."""
     total = record.total_equivalent if record is not None else window_tokens
     start = replace(plan, low_projection=replace(plan.low_projection, continuation_messages_json=None))
     return start.reproject_for_route(
-        window_tokens=total - _work_room(plan, record, total, running) - math.ceil(plan.core.required_book_tokens() * ratio),
+        window_tokens=total - _work_room(record, total) - math.ceil(plan.core.required_book_tokens() * ratio),
         known_window=True, ratio=ratio, output_reserve=output_reserve, start_mode="low", reasoning_effort=reasoning_effort,
         current_messages=rows, **tools).initial_mode == "low"
 
@@ -199,7 +195,7 @@ def _low_room(plan, record, ratio, rows=None) -> int:
     from ouroboros.context_measurement import estimate_context_prompt_tokens
 
     total = record.total_equivalent
-    room = total - plan.output_reserve_tokens - _work_room(plan, record, total)
+    room = total - plan.output_reserve_tokens - _work_room(record, total)
     return math.floor(room / max(ratio, 0.01)) - (estimate_context_prompt_tokens(list(rows[1:]), []) if rows else 0)
 
 
@@ -210,12 +206,12 @@ def in_nano(plan, record, ratio, rows=None):
 
 
 def asked_low(plan, asked, mode, record, ratio) -> dict:
-    """What a fit leaves on its plan of the question it put to this route (``asked``, at most once): the answer and, where a no
-    took the running view to Nano, the room Low had then."""
-    if asked is None or not asked.cache_info().currsize:
+    """What a fit leaves on its plan of the question it put to this route (``asked``, at most once): a yes, which stands while
+    the route acts, or the no that took the running view to Nano, with the room Low had then. A no Low outlived decides
+    nothing: its next wall asks anew, at the density the answers have proved by then."""
+    if asked is None or not asked.cache_info().currsize or not asked() and mode != "nano":
         return {}
-    room = {"low_room": _low_room(plan, record, ratio)} if mode == "nano" and not asked() and record is not None else {}
-    return {"low_start": asked(), **room}
+    return {"low_start": True} if asked() else {"low_start": False, "low_room": _low_room(plan, record, ratio) if record is not None else None}
 
 
 def started_in_nano(record, reserve, ratio) -> dict:

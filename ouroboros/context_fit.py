@@ -166,7 +166,7 @@ class ContextFitPlan:
         return replace(self, max_projection=max_projection, low_projection=low_projection, nano_projection=nano_projection,
                        initial_mode=initial_mode, start=start, first_contact_normal=None)
 
-    low_start: Optional[bool] = None  # whether this route's window holds a Low start of this work, once a fit asked
+    low_start: Optional[bool] = None  # this route holds a Low start of this work, or the no that took it to Nano (``window_learning.asked_low``)
     low_room: Optional[int] = None  # in a Nano nobody chose: the room for Low it had then (``window_learning.in_nano``)
     requested_load_window: Optional[int] = None  # the selected physical load, including Auto (0)
     route_api_surface: str = ""
@@ -256,7 +256,7 @@ class ContextFitPlan:
 
             if admitted and known_window and self.preferred_mode != "nano" and not long_to_nano:
                 low_start = cache(lambda: self.low_start if self.low_start is not None else holds_low_start(self, own, window_tokens, ratio=ratio,
-                    running=True, output_reserve=output_reserve, tool_schemas=tool_schemas, low_tools=low_tools, tool_frames=tool_frames, reasoning_effort=reasoning_effort))
+                    output_reserve=output_reserve, tool_schemas=tool_schemas, low_tools=low_tools, tool_frames=tool_frames, reasoning_effort=reasoning_effort))
             shown = self.projection(start)
             schemas, extra = tool_frames(start) if tool_frames else (tool_schemas or [], [])
             names = [schema["function"]["name"] for schema in schemas]
