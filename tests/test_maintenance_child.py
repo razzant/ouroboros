@@ -442,6 +442,12 @@ def _setup_job(name, data, monkeypatch):
         write_task_result(data, "older", "completed", result="answer")
         with store.open_store(data, write=True) as txn:  # an older writer left the hot columns unset
             txn.conn.execute("UPDATE tasks SET owner_pause_state=NULL WHERE task_id='older'")
+    elif name == "list_order":
+        from ouroboros import store
+
+        write_task_result(data, "older-child", "completed", result="answer", child_drive_root=str(data / "gone"))
+        with store.open_store(data, write=True) as txn:  # an older rule held a child uncertain for naming its drive
+            txn.conn.execute("UPDATE tasks SET list_stable=0 WHERE task_id='older-child'")
 
 
 @pytest.mark.parametrize("name", maintenance.JOB_NAMES)

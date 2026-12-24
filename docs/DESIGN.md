@@ -2057,9 +2057,9 @@ Anatomy, top to bottom:
    Shift+Enter breaks the line (§3 "Controls and editable choices"). No option
    ever has to be the least wrong one: the text rides with an option click as
    the owner's remark, or goes alone as the owner's own answer. It uses the
-   card's own ink and surface tokens (never the legacy chat input), is capped
-   by the shared Python↔JS constant (`MAX_DECISION_COMMENT`), and disappears
-   the moment the card settles.
+   card's own ink and surface tokens (never the legacy chat input), takes text
+   of any length, as the chat composer does, and disappears the moment the card
+   settles.
    Origin-local drafts and frozen attempts persist across closure only with a
    persistent browser profile (older private WebViews erase them: Appearance above).
    Restore reads, never resends; storage failure warns to keep/copy words.
@@ -2686,7 +2686,9 @@ the field returns the place to that.
 “Your accounts here” uses status: “It writes here as {label}
 · reads as {labels}”. Only users match confirmed accounts: unconfirmed senders
 offer “This is my account” via “This is me”; confirmed senders say “It writes here as
-you ({label})”, revoked by account-list Remove. Bots say “It writes here as the
+you ({label})”, revoked by account-list Remove. It takes back the pressed confirmation alone: one person
+on one account. Someone confirmed for several accounts has a row for each, then named with its account,
+and the done line says so when they still count here. Bots say “It writes here as the
 Ouroboros bot ({label})”, never “as you” or the confirm action. Pending/failed/
 malformed/undeclared identity adds nothing; reader-only names its readers. A confirmed
 account saved without a name shows the provider's name its senders here carry (username
