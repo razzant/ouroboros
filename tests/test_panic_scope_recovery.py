@@ -173,6 +173,19 @@ def test_new_panic_is_still_broad_and_replaces_corrupt_pending(world, tmp_path):
     assert not pending.exists()
 
 
+def test_a_second_panic_keeps_whom_the_first_still_owes_when_it_cannot_read_that_record(world, tmp_path, monkeypatch):
+    """The members in it dropped their marker, so no new search finds them. This Panic runs at once on what it can see,
+    and leaves the record, byte for byte, to the pass that reads it."""
+    _, _, signalled, pending, _ = world
+    before, real = pending.read_bytes(), Path.read_text
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
+                      if self == pending else real(self, *a, **k))
+        result = ps.panic_scope_census(tmp_path)
+    assert signalled and (result["settled"], result["pending_retired"]) == (False, False)
+    assert result["pending_record"] == "unreadable" and pending.read_bytes() == before
+
+
 def test_only_the_launchers_observed_panic_exit_requests_installation_completion():
     launcher = ast.parse((REPO / "launcher.py").read_text())
     calls = [node for node in ast.walk(launcher) if isinstance(node, ast.Call)

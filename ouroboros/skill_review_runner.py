@@ -65,7 +65,7 @@ from ouroboros.skill_review_status import (
     STATUS_WARNINGS,
     normalize_skill_review_status,
 )
-from ouroboros.utils import append_jsonl, atomic_write_json, read_json_dict, update_json_locked, utc_now_iso
+from ouroboros.utils import append_jsonl, atomic_write_json, read_json_dict, read_json_strict, update_json_locked, utc_now_iso
 from ouroboros.tool_access import (
     ResolvedResourceBinding,
     build_resolved_resource_binding,
@@ -664,7 +664,7 @@ def _call_review_with_lifecycle_guard(
              "_skill_review_resolved_binding", "_skill_review_source", "_skill_review_state_root")
     previous = {name: getattr(ctx, name, sentinel) for name in names}
     state_root = pathlib.Path(drive_root or ctx.drive_root)
-    job_data = _read_review_job(review_job_state_path(state_root, skill_name))
+    job_data = read_json_strict(review_job_state_path(state_root, skill_name), anew=True) or {}  # before anything is paid
     setattr(ctx, "_skill_review_panel", dict(panel.facts) if panel is not None else {})
     setattr(ctx, "_skill_review_composed_panel", panel)
     setattr(ctx, "_skill_review_panel_request", panel_request)
@@ -721,22 +721,22 @@ def _can_persist_review_outcome(
     *,
     expected_job_id: str = "",
 ) -> bool:
-    data = _read_review_job(review_job_state_path(pathlib.Path(drive_root), skill_name))
+    data, unread = {}, ""
+    try:
+        data = read_json_strict(review_job_state_path(pathlib.Path(drive_root), skill_name), anew=True) or {}
+    except OSError as exc:  # whose review this is now is unknown: the verdict stays in the ledger, for the next call
+        unread = f"the review job could not be read ({exc})"
     status = str(data.get("status") or "")
     job_hash = str(data.get("content_hash") or "")
     job_id = str(data.get("job_id") or "")
 
     def _skip(reason: str) -> bool:
-        _emit_review_persist_skipped(
-            pathlib.Path(drive_root),
-            skill_name,
-            content_hash,
-            reason=reason,
-            job_status=status,
-            job_id=job_id,
-        )
+        _emit_review_persist_skipped(pathlib.Path(drive_root), skill_name, content_hash, reason=reason,
+                                     job_status=status, job_id=job_id)
         return False
 
+    if unread:
+        return _skip(unread)
     if activation_blocks_setup(drive_root, skill_name):
         return _skip(ACTIVATION_UNSETTLED)
     if expected_job_id and job_id and job_id != expected_job_id:

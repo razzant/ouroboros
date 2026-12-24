@@ -578,16 +578,12 @@ def _paid_view(drive: Any, rid: str, inputs: dict, supplied: Any, *, root: Any, 
     return history
 
 
-def wave_preparation(ctx: Any, frozen: Any, supplied: Any = (), *, drive: Any, own: Any, task: str,
-                     surface: str = "change", exclude: str = "") -> dict:
+def wave_preparation(ctx: Any, frozen: Any, supplied: Any, *, drive: Any, own: Any, task: str, surface: str,
+                     exclude: str) -> dict:
     """A new wave's reading of the task's one dispute, bound to nothing: every record found cold with both data
     folders (the canonical ledger ``drive`` and the task's ``own``, where its commit gate writes), ``series_heads`` of
     the frozen subject's own checkout and the Git comparison against them and the author's named review (code
-    alone). The gate binds it (``prepare_history``); the public brief renders it as it is (Astra RA2: the cold public
-    brief lost the task folder's attempt and the comparison), without a tool context (``ctx`` None)."""
-    from types import SimpleNamespace
-
-    ctx = SimpleNamespace(drive_root=drive, task_id=task) if ctx is None else ctx
+    alone). The gate binds it (``prepare_history``)."""
     root = frozen.spec.root if frozen is not None else getattr(ctx, "repo_dir", None)
     history = review_dispute_history(supplied, drive_root=drive, repo_root=None, task_id=task, exclude_record_id=exclude,
                                      attempts_root=own, discover=True, series_root=root, series_surface=surface)
