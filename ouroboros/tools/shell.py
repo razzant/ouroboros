@@ -457,7 +457,7 @@ def _run_shell_impl(
             # reach the spawn-error handler and overwrite its measured facts.
             undeclared_user_outputs, audit_error = [], type(exc).__name__
         undeclared_note = undeclared_outputs_note(undeclared_user_outputs)
-        registration: Dict[str, Any] = {}  # ``captured_as_found``, read by the finish door (Q10), and ``outputs_saved``
+        registration: dict = {}  # ``captured_as_found``, read by the finish door (Q10), and ``outputs_saved``
         artifact_note, artifact_failed, artifact_registered = _register_process_outputs(
             ctx,
             outputs,
