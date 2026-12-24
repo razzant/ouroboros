@@ -324,6 +324,8 @@ def test_a_selected_member_of_a_terminal_root_consumes_the_closed_fence_from_its
     handoff = sent[0]["_budget_pause_resume"]
     assert budget_pause.budget_pause_row(tmp_path, CHILD)["grant"]["owner_pause_fence_id"] == fence["fence_id"]
     assert start_view_facts(monkeypatch, tmp_path, dict(sent[0])).get("peak_bytes", 0) > 0  # its start's read, no send
+    ungranted = {key: value for key, value in sent[0].items() if key != "_budget_pause_resume"}
+    assert "OwnerPauseRefused" in start_view_facts(monkeypatch, tmp_path, ungranted)["captured_here"]
     assert not budget_pause.budget_pause_row(tmp_path, CHILD)["grant"].get("consumed_at")
 
     _consume(monkeypatch, ctx, limit_ctx, handoff)

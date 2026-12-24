@@ -13,9 +13,9 @@ So a pool worker (``JOBS_SINCE``) has ``held_view`` capture in a child that live
 The child takes its task's record, says it is born, and reads once it is told to: one byte, sent under the owner's
 Pause's own exclusion with the grant the task's own row carries: a start is built before its loop takes that grant, so
 the return of a sleeper and of a resumed task read through their job while their fence still stands, and a Pause without
-such a grant, or pressed meanwhile, leaves the job told nothing. One that was told nothing or cannot be born (it could
-not start, this process's own source changed on disk since it started, a nested capture) leaves the capture to this
-process, named in the log and on the build's receipt. A child that was told to read and did not deliver the whole view
+such a grant, or a new one pressed meanwhile, leaves the job told nothing. One that was told nothing or cannot be born
+(it could not start, this process's own source changed on disk since it started) leaves the capture to this process,
+named in the log and on the build's receipt; a nested capture is this process's own from the start. A child that was told to read and did not deliver the whole view
 loses the attempt (``ViewJobFailed``, with the child's own reason): nothing it sent is used and no second capture
 follows, since what killed it would meet this process next. The server's inline turns, tools and tests capture in
 their own process. Emergency Stop reaches the job through ``stop_jobs``, and from
