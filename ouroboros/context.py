@@ -563,8 +563,8 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         }
     if str(runtime_mode).lower() == "light":
         runtime_data["runtime_mode_rule"] = (
-            "light forbids Ouroboros repo mutation and control-plane edits; Observe writes its own task_drive and "
-            "artifact_store only." if observes else
+            "light forbids Ouroboros repo mutation and control-plane edits; with file tools Observe writes its own task_drive "
+            "and artifact_store only, and memory and project notes keep their own tools." if observes else
             "light forbids Ouroboros repo mutation and control-plane edits, not user files: "
             "use user_files, artifact_store, task_drive, process outputs=[...], and "
             "skill_payload only for explicit scoped skill-payload work/repair (never runtime_data/uploads)."
