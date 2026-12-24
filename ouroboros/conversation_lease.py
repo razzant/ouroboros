@@ -425,7 +425,7 @@ def author_intake_accepting(drive_root: Any, task_id: str, conversation_key: str
         row = json.loads(_intake_path(drive_root, task_id).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    if not row.get("accepting") or (conversation_key and row.get("conversation_key") != conversation_key):
+    if not isinstance(row, dict) or not row.get("accepting") or (conversation_key and row.get("conversation_key") != conversation_key):
         return False
     if attempt is not None and row.get("attempt") != attempt:
         return False

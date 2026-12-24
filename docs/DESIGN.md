@@ -2377,8 +2377,8 @@ the ledges are hidden from assistive technology, and a column fanned at the bott
 room that does not fit scrolls its first card under the header, folding returning to the
 front card (a follower of the newest message keeps following it). Owner's choice, 25 Oct 2026: «Стопка как принято», not the 24 Oct upward edges.
 Telegram receives only a relay that passes his words, as plain text. Main keeps
-its one receipt line. A letter to the owner's other Ouroboros stays in its work's room: one state line, unstacked notes
-for its question, the answer and only a reply addressed to it. The row menu (right-click, Shift+F10, ContextMenu on the focused
+its one receipt line. A letter to the owner's other Ouroboros stays in its work's room with one state line and unstacked
+notes. The row menu (right-click, Shift+F10, ContextMenu on the focused
 row, long press on touch) offers Reply, Copy, Open project and a work card's
 Turn into project, Resume, Pause and Stop… exactly when the card does (Turn into project
 is gated by the server's `convertible_to_project` rule on unbound convertible Main roots). Esc/outside press closes it
@@ -2388,6 +2388,14 @@ On touch the row sinks a little while held and lifts over the dimmed feed while 
 menu is open; a line with its own Reply inside a card takes the quiet tone instead, since the card clips a lift.
 A line waiting for its save owns its menu. A line with neither a saved address nor a pending save opens its nearest card's
 controls without Reply and does not swipe.
+
+The row menu offers a whole Reply on each open part of a letter, older letters too: the outgoing
+letter, the other Ouroboros's question, this side's answer to it, and the reply it gave, empty included. An open part
+waiting to be saved enables Reply when its row receipt arrives. Long words open for Reply after **Read letter** or
+**Read full reply** succeeds; held words need a release. The composer says **Reply here** for local delivery and
+**Quoting** before the writer's name. Sending to the other installation takes an explicit ask. The quote shows
+the selected part's author (this Ouroboros, or the other by its place name) and words; pressing it lands on that row and
+part, even with several questions on one letter. Copy remains; passage quotes and extension message actions stay off.
 
 Reading, setup and dialogs support familiar host actions to copy links and selected text and edit fields
 (owner, 2 Nov 2026); a disabled native menu is insufficient. Text buttons share one clipboard path,

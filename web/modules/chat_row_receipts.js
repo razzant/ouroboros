@@ -6,6 +6,7 @@ import { conflictsStoredIdentity, historyNodeIsHeld, matchesTimelineStoredRow, p
     waitingCardEdits } from './chat_history_replay.js';
 import { bindInteractionRelease } from './selection_lifecycle.js';
 import { updateLiveCardCount } from './task_phase_chip.js';
+import { nameLetter, waitingLetters } from './peer_letter_card.js';
 
 const FIELDS = ['row_address', 'stored_history_id', 'reply_author_label', 'reply_author_default', 'reply_excerpt_disabled',
     'room_revisions'];
@@ -70,10 +71,10 @@ export function createRowReceipts({ messagesDiv: feed, chatId, ws, onWs: on, isM
     };
     function forWaiting(visit) {
         if (!ledger.size) return;
-        const byCard = new Map();
+        const byCard = new Map(), letters = waitingLetters(feed);
         for (const [key, entry] of ledger) {
             if (deferred.has(key)) continue;
-            if (waitingBubble(key) || media.hasPendingRow?.(key)) { visit(key, entry); continue; }
+            if (letters.has(key) || waitingBubble(key) || media.hasPendingRow?.(key)) { visit(key, entry); continue; }
             const record = cardFor(key, entry.task);
             if (record && !byCard.has(record)) {
                 const keys = waitingCardEdits(record);
@@ -195,6 +196,12 @@ export function createRowReceipts({ messagesDiv: feed, chatId, ws, onWs: on, isM
     function apply(receipt, key = receipt.pending_row) {
         const active = globalThis.document?.activeElement;
         const changed = Boolean(write(() => {
+            const letters = waitingLetters(feed).get(key);  // every part this one row states
+            if (letters) {
+                for (const note of letters) nameLetter(note, receipt, replies);
+                finish(key);
+                return true;
+            }
             const confirmed = media.confirmRow?.(receipt);
             const twin = textCopy(receipt);
             // Only a merge explicitly deferred by its owner returns null. No text twin is an ordinary save.

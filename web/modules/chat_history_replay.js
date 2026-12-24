@@ -839,12 +839,24 @@ export const historyStamps = root => [['[data-history-id]', 'historyId'], ['[dat
  * protected: read before any row leaves, all in one layout. */
 export function classifyHistoryStamps(feed, ids, retained, protect) {
     const byId = new Map();
+    const due = new Set([...ids].filter(id => !retained.has(id)));
     const stamps = historyStamps(feed);
-    for (const [key, node] of stamps) {
+    for (const stamp of stamps) {
+        const [id, node] = stamp;
+        const sources = node.letterHistory;
+        if (sources && id === node.dataset.historyId) {
+            for (const source of sources.keys()) if (!retained.has(source)) sources.delete(source);
+            // Keep the mounted part while another retained row draws it. Its Reply still names its own source.
+            if (due.has(id) && sources.size) {
+                const [next, position] = sources.entries().next().value;
+                stampHistoryNode(node, next, position);
+                stamp[0] = next;
+            }
+        }
+        const key = stamp[0];
         if (!byId.has(key)) byId.set(key, []);
         byId.get(key).push(node);
     }
-    const due = new Set([...ids].filter(id => !retained.has(id)));
     return { byId, due, held: protect(stamps) };
 }
 
