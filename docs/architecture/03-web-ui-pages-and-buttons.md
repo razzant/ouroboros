@@ -185,7 +185,7 @@ A widget that may start does so when its card is put on a visible board. A widge
 
 The chart library is bundled with the app (`web/chart.umd.min.js`) and never loaded from elsewhere. The rules are in CREATING_SKILLS, DESIGN "Widgets board" and DEVELOPMENT ("Embedded surfaces declare geometry and refresh semantics", "Declarative widgets").
 
-**Beautiful Context** is an optional widget (`beautiful_context`). It shows what a request to the model contained. My human exports a JSON file with `python -m ouroboros.context_attempt_reader` (`context_attempt_reader.py`, [MODEL_SEND_OBSERVABILITY](../MODEL_SEND_OBSERVABILITY.md)) and opens it in the widget. The widget shows `context-report.html`, a page without an origin and without a bridge, whose scripts are fixed by their hashes. In the desktop app on Windows, **Open recent requests** in Logs opens the recent requests of a room without an export, in a separate local window (`context_report_archive.py`).
+**Beautiful Context** is an optional widget (`beautiful_context`). It shows what a request to the model contained. My human exports a JSON file with `python -m ouroboros.context_attempt_reader` (`context_attempt_reader.py`, [MODEL_SEND_OBSERVABILITY](../MODEL_SEND_OBSERVABILITY.md)) and opens it in the widget. The widget shows `context-report.html`, a page without an origin and without a bridge, whose scripts are fixed by their hashes. This window stays English in every interface language; only its dates follow the device. In the desktop app on Windows, **Open recent requests** in Logs opens the recent requests of a room without an export, in a separate local window (`context_report_archive.py`).
 
 #### Declarative widgets
 
