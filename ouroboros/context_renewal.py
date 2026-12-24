@@ -46,7 +46,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
-from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_ROW_KINDS, REQUIRED_BOOK_UNFIT_KEY, bound_host_row
+from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, NANO_MIN_HEADROOM_TOKENS, OWNER_ROW_KINDS, REQUIRED_BOOK_UNFIT_KEY, bound_host_row
 
 RENEWAL_RECORD_NAME = "ouroboros_view_renewal"
 #: The built-in server's counts one renewal may ask for, each one slot try never waited for: the view (for a required
@@ -459,7 +459,7 @@ def renew_after_refusal(limit_ctx: Any, tools: Any, *, before_nano: bool = False
     def ordinary_fine(rows):  # the physical cut's ``fine``: those rows' characters, unrounded, of the same request shape
         return estimate_context_prompt_tokens(ordinary_rows(rows), schemas, chars=True, **shape)
 
-    usable = capacity - reserve if capacity is not None else None
+    usable = capacity - (min(reserve, NANO_MIN_HEADROOM_TOKENS) if before_nano else reserve) if capacity is not None else None  # Nano may hold a chosen read Low cannot
     refusal = size_refusal(usage, limit_ctx.round_idx) or {}
     refusal = refusal if plan is not None and refusal.get("route_fp") == plan.route_fp else {}  # this route's own
     held = max(int(refusal.get("reserve") or 0), int(refusal.get("reply_limit") or 0))  # the reply it was charged

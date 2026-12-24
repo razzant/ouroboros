@@ -267,6 +267,16 @@ def nano_follows(ctx, plan, mode) -> bool:
             and step_route(plan) != ctx.accumulated_usage.get(NANO_STEP_KEY))
 
 
+def read_room(ctx, fit) -> int | None:
+    """The input a read I chose must fit in alone to stay whole (None: an unknown window): beside the reply of the smallest form
+    that may still follow, for a read Low cannot hold may stand whole in Nano."""
+    from ouroboros.context_budget import NANO_MIN_HEADROOM_TOKENS
+
+    window, reply = fit.measurement.capacity_total_tokens, fit.measurement.response_reserve_tokens
+    return None if window is None else window - (
+        min(reply, NANO_MIN_HEADROOM_TOKENS) if nano_follows(ctx, ctx.context_fit_plan, ctx.active_context_mode) else reply)
+
+
 def stopped_by_size(ctx, plan, mode) -> bool:
     """Whether its size alone stopped the round's own request above Nano, so that its last step comes next: nothing is left
     unknown, and more is measured to be too much than a handbook this task requires, which is its owner's to resolve."""
@@ -344,13 +354,12 @@ def past_estimate(ctx, failed, fit, opened, *rounds) -> tuple:
     from ouroboros.context_source_view import chosen_read_units
 
     plan, measurement, refused = ctx.context_fit_plan, fit.measurement, getattr(failed, "predicted_free_tokens", None) is None
-    record, window = getattr(plan, "window_record", None), measurement.capacity_total_tokens
+    record = getattr(plan, "window_record", None)
     silent = (getattr(plan, "provider", "") == "openai-compatible" and getattr(record, "load", None) is None
               and getattr(getattr(record, "limiting", None), "source", "") != "refusal")
     if (failed is opened if refused else silent or ctx.past_estimate == measurement.route_fp
             or 0 < (measurement.capacity_deficit_tokens or 0) <= measurement.required_book_tokens) or not chosen_read_units(
-            ctx.messages, context_units(ctx.messages, scope="tool"), density=measurement.measurement_density,
-            usable_input=None if window is None else window - measurement.response_reserve_tokens):
+            ctx.messages, context_units(ctx.messages, scope="tool"), density=measurement.measurement_density, usable_input=read_room(ctx, fit)):
         return ()
     for kept in rounds:
         kept.difference_update({key for key in kept if measurement.round_id in (key, key[0])})

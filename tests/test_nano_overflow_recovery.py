@@ -1063,6 +1063,21 @@ def test_a_renewal_in_low_comes_before_any_other_model(long_work):
     assert {row.model for row in sent} == {"primary"} and sent[-1].mode == "low" and work.refused
 
 
+@pytest.mark.parametrize("provider,form", [("openrouter", "low"), ("openai-compatible", "nano")],
+                         ids=["its-provider-takes-it", "a-server-nobody-may-ask"])
+def test_a_file_i_chose_that_low_cannot_hold_is_not_cut_by_an_estimate(long_work, monkeypatch, provider, form):
+    """I ask for a part of a file and move to a narrower model in the same breath, so nobody has shown me that part yet. Beside
+    Low's whole reply it fits that window not even alone, beside Nano's it does. No estimate sends it to its address: the
+    provider is asked with it whole, and where a server may not be asked, that round's last step stands the work in Nano
+    with it whole."""
+    monkeypatch.setitem(loop_world.WINDOWS, "small", 145_000)
+    work = long_work.begin(1_000_000, provider=provider)
+    read, move = work.readings(1, size=330_000)[0], loop_world._move("small")
+    both = {**read, "tool_calls": [*read["tool_calls"], *move["tool_calls"]]}
+    sent = work.live(lambda *_a: None, both, loop_world.DONE)
+    assert [(row.model, row.mode) for row in sent[1:]] == [("small", form)] and _whole(sent[-1], 1) == [0] and work.refused
+
+
 @pytest.mark.parametrize("ends", ["a-short-failure", "a-word-about-the-reply-alone", "a-word-about-its-price"])
 def test_a_work_at_its_wall_outlives_an_end_of_the_asked_request_that_is_no_word_on_its_size(long_work, ends):
     """At the wall this host stops a request before it is sent; what goes out then, cut or past the estimate, is the first one
