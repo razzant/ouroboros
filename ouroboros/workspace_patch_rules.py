@@ -96,7 +96,7 @@ def store_folder_reason(rel: str, environments: Iterable[str] = ()) -> str:
             return _NESTED_STORE + name
         if name in _YARN_STORES and depth and parts[depth - 1] == ".yarn":
             return f"{_NESTED_STORE}.yarn/{name}"
-        if (folder := "/".join(parts[:depth + 1])) in environments:
+        if environments and (folder := "/".join(parts[:depth + 1])) in environments:
             return (_NESTED_STORE if depth else _TOP_LEVEL_STORE) + folder
     return ""
 
