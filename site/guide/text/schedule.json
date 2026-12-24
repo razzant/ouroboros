@@ -1,0 +1,139 @@
+{
+  "id": "schedule",
+  "name": ["Расписание и напоминания", "Schedules and reminders"],
+  "sub": [
+    "Напоминания, повторяющиеся задачи и регулярные проверки данных из инструментов.",
+    "One-time reminders, recurring tasks, and periodic checks on tool data."
+  ],
+  "min": 3,
+  "what": [
+    "Расписание — это запуск напоминаний, задач и наблюдений в нужное время или по графику. Напоминание присылает заметку в чат без запуска модели. Запланированная задача сама запускает работу, а наблюдение следит за инструментом и действует при изменении.",
+    "Schedules are timed reminders, recurring tasks, and tool watches managed by Ouroboros. A reminder posts a note in chat without running a model. A scheduled task runs work, while a watch checks a tool on a schedule and starts a task when a condition is met."
+  ],
+  "need": [
+    [
+      "Ouroboros должен работать в нужное время — окно при этом можно закрыть.",
+      "Ouroboros must be running at the set time, even with its window closed."
+    ],
+    [
+      "Для наблюдений нужный [[skills|навык]] или [[mcp|инструмент (MCP)]] должен оставаться включённым.",
+      "For watches, the watched [[skills|skill]] or [[mcp|MCP server]] must stay enabled."
+    ]
+  ],
+  "when": [
+    [
+      "Нужно напомнить о чём-то в нужное время без запуска модели.",
+      "You want a reminder in chat at a set time without running a model."
+    ],
+    [
+      "Отчёт или проверка должны запуститься один раз позже или идти по графику.",
+      "A report or check should run once later or on a recurring schedule."
+    ],
+    [
+      "Нужно следить за ценой, статусом или новыми записями и реагировать на изменения.",
+      "You want to monitor a price, status, or new items and act on changes."
+    ]
+  ],
+  "table": {
+    "title": ["Напоминание, задача и наблюдение", "Reminder, scheduled task, and watch"],
+    "head": [
+      ["", ""],
+      ["Напоминание", "Reminder"],
+      ["Задача", "Scheduled task"],
+      ["Наблюдение", "Watch"]
+    ],
+    "rows": [
+      [
+        ["Что делает", "What it does"],
+        ["Отправляет текст в чат в нужное время", "Posts a note in chat at the set time"],
+        ["Запускает задачу один раз или по графику", "Runs a task once or on a schedule"],
+        ["Проверяет инструмент и запускает задачу", "Checks a tool and starts a task"]
+      ],
+      [
+        ["Пример запроса", "Example request"],
+        ["«Напомни завтра в 10:00 позвонить врачу»", "“Remind me tomorrow at 10:00 to call”"],
+        ["«Каждую пятницу в 9:00 собирай дайджест»", "“Every Friday at 9:00, build a digest”"],
+        ["«Следи за статусом сборки и напиши при сбое»", "“Watch the build status and tell me if it fails”"]
+      ]
+    ]
+  },
+  "steps": [
+    {
+      "t": ["Попросите об этом в сообщении", "Ask for it in a message"],
+      "p": [
+        "Напишите в Main (главном чате) или проекте, что, когда или с каким условием нужно сделать. Ouroboros создаст запись в расписании и подтвердит параметры.",
+        "Write in Main or a project chat what should happen, when, or under what condition. Ouroboros creates the entry and confirms the details."
+      ]
+    },
+    {
+      "t": ["Откройте расписания в `Activity`", "Find it in `Activity`"],
+      "p": [
+        "Откройте `Dashboard` → `Activity` и пролистайте до блока `Scheduled`. В нём видны активные и ожидающие записи, время следующего запуска и результат последнего.",
+        "Open `Dashboard` → `Activity` and scroll to `Scheduled`. The block shows active and waiting entries, the next run time and the last outcome."
+      ]
+    },
+    {
+      "t": ["Приостановите или удалите запись", "Pause, inspect, or delete it"],
+      "p": [
+        "Нажмите `Details`, чтобы увидеть текст задания, а для паузы или удаления используйте `Disable` и `Delete`. Чтобы изменить условие, попросите об этом в чате заново.",
+        "Click `Details` to view the instruction, or use `Disable` and `Delete` to pause or remove future runs. To change the rules, ask in chat again."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Пока компьютер спит или Ouroboros закрыт, расписание не срабатывает. После пробуждения выполняется только один пропущенный запуск.",
+      "Nothing runs while the computer sleeps or Ouroboros is closed. On wake, a recurring schedule catches up with at most one missed run."
+    ],
+    [
+      "Кнопки `Disable` и `Delete` отменяют только будущие запуски. Уже начатую задачу останавливают в `Running & queued`.",
+      "`Disable` and `Delete` stop future runs, not a task that already started. Stop an active run under `Running & queued`."
+    ],
+    [
+      "Записи, которые создал сам Ouroboros, выполняются только при включённой [[consciousness|фоновой работе]] (`Consciousness`). Перевести такую запись на себя можно кнопкой `Make it my assignment`.",
+      "Entries created by Ouroboros run only while [[consciousness|background work]] (`Consciousness`) is on. Take one over anytime with `Make it my assignment`."
+    ],
+    [
+      "События личного календаря относятся к навыку календаря в `Widgets`, а не к блоку `Scheduled`.",
+      "Personal calendar events belong to the calendar skill in `Widgets`, not `Scheduled`."
+    ],
+    [
+      "Чтобы расписание работало и после перезагрузки компьютера, включите `Start when I sign in` в `Settings` → `Host computer`.",
+      "To keep schedules working after the computer restarts, turn on `Start when I sign in` in `Settings` → `Host computer`."
+    ]
+  ],
+  "fix": [
+    {
+      "q": [
+        "Запись не сработала и ждёт включения `Consciousness`",
+        "A schedule did not run and is waiting for `Consciousness`"
+      ],
+      "a": [
+        "Эту запись создал сам Ouroboros, а фоновая работа выключена или остановлена кнопкой `Panic`. Включите фоновую работу в `Dashboard` → `Consciousness` или нажмите `Make it my assignment`.",
+        "Ouroboros created this entry, and Consciousness is off or halted by `Panic`. Switch it on in `Dashboard` → `Consciousness`, or click `Make it my assignment`."
+      ]
+    },
+    {
+      "q": [
+        "Ночное расписание не сработало при закрытой крышке ноутбука",
+        "A nightly schedule did not run while the laptop was closed"
+      ],
+      "a": [
+        "Когда компьютер спит, все программы остановлены. Отключите сон и включите `Keep running when the window is closed` в `Settings` → `Host computer`.",
+        "Programs pause when the computer sleeps. Keep the machine awake and turn on `Keep running when the window is closed` in `Settings` → `Host computer`."
+      ]
+    },
+    {
+      "q": ["У наблюдения не видно времени следующей проверки", "A watch shows no next check time"],
+      "a": [
+        "Наблюдение недавно изменили, ставили на паузу или перезапускали Ouroboros. Подождите ближайшую проверку, и время появится само.",
+        "The watch was recently paused, changed, or Ouroboros restarted. Wait for one check cycle and the next time will appear."
+      ]
+    }
+  ],
+  "rel": ["consciousness", "stop", "ex-digest", "ex-night"],
+  "keys": [
+    "крон, таймер, будильник, периодические задачи, отложенный запуск, трекер, дедлайн",
+    "cron, timer, alarm, recurring job, periodic task, follow-up, tracker"
+  ]
+}

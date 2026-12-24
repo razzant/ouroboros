@@ -11,6 +11,8 @@ Ouroboros publishes self-reported benchmark results with status labels and links
 ## Start here
 
 - [Install](https://ouroboros-agent.ai/install/): Packaged downloads for normal use; clone the source only for development.
+- [User guide](https://ouroboros-agent.ai/guide/): Step-by-step lessons on setup, projects and tasks, Telegram and Slack, scheduled and background work, extensions, limits and troubleshooting.
+- [User guide in Russian](https://ouroboros-agent.ai/guide/ru/): The same lessons in Russian.
 - [Technical report](https://ouroboros-agent.ai/paper/): Paper metadata, authors, citation, code, and public evidence links.
 - [Community and research](https://ouroboros-agent.ai/community/): Projects adapting Ouroboros code and ideas, and papers that cite it.
 - [About](https://ouroboros-agent.ai/about/): What Ouroboros is and how it works.

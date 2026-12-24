@@ -1,0 +1,128 @@
+{
+  "id": "evolution",
+  "name": ["Evolution: изменение собственного кода", "Evolution: changing its own code"],
+  "sub": [
+    "Режим доработки собственного кода и инструкций Ouroboros через тесты и проверки.",
+    "Mode where Ouroboros improves its own code and prompts through tests and checks."
+  ],
+  "min": 4,
+  "what": [
+    "Evolution — это режим, в котором Ouroboros сам дорабатывает свой код и инструкции. Правки готовятся в отдельной копии, проходят тесты и проверки и вступают в силу после перезапуска. Запускать доработку можно вручную, после ваших задач или как проверку без внесения правок.",
+    "Evolution is a mode where Ouroboros improves its own code and prompts. Changes are prepared in a separate copy, pass tests and checks, and take effect after a restart. You can run campaigns manually, after tasks, or as read-only checks."
+  ],
+  "need": [
+    [
+      "[[access|Уровень доступа]] `Advanced`, `Pro` или `Cyber Pro` и перезапуск после смены.",
+      "[[access|Access level]] `Advanced`, `Pro`, or `Cyber Pro`, plus a restart if changed."
+    ],
+    [
+      "Настроенная модель и [[costs|лимит расходов]] или активная подписка.",
+      "A working model and available [[costs|spending limit]] or subscription."
+    ]
+  ],
+  "when": [
+    [
+      "Вы хотите, чтобы Ouroboros сам улучшал свой код и инструкции.",
+      "You want Ouroboros to improve its own code and prompts."
+    ],
+    [
+      "После ваших задач Ouroboros должен оценивать, стоит ли себя улучшить.",
+      "You want Ouroboros to check after your tasks if an improvement cycle helps."
+    ],
+    [
+      "Нужна глубокая проверка системы без изменений.",
+      "You want a deep system check without making changes."
+    ],
+    [
+      "Нужно откатить изменение самого Ouroboros к прежней версии.",
+      "You need to roll back a self-change to an earlier version."
+    ]
+  ],
+  "steps": [
+    {
+      "t": ["Проверьте уровень доступа", "Check the access level"],
+      "p": [
+        "Откройте `Settings` → `Permissions and checks` и убедитесь, что выбран уровень выше `Light`. Если вы сменили уровень доступа, сначала перезапустите Ouroboros.",
+        "Open `Settings` → `Permissions and checks` and check that the access level is above `Light`. If you changed it, restart Ouroboros first."
+      ]
+    },
+    {
+      "t": ["Запустите кампанию улучшений", "Start a campaign"],
+      "p": [
+        "Откройте `Dashboard` → `Evolution` и нажмите `Start campaign…`. Введите цель или оставьте поле пустым, чтобы Ouroboros выбрал цель сам, затем нажмите `Start campaign`.",
+        "Open `Dashboard` → `Evolution` and click `Start campaign…`. Enter an objective or leave it empty for Ouroboros to pick, then click `Start campaign`."
+      ]
+    },
+    {
+      "t": ["Следите за циклами и ставьте паузу", "Follow cycles and pause"],
+      "p": [
+        "На графике `How Ouroboros changed` видны правки, а `Run review…` запускает проверку системы без изменений. Кнопка `Pause` отменяет идущий цикл и закрывает кампанию.",
+        "Watch edits on `How Ouroboros changed`, or click `Run review…` for a read-only system check. `Pause` cancels the running cycle and closes the campaign."
+      ]
+    },
+    {
+      "t": ["Вернитесь к прежней версии", "Return to an earlier version"],
+      "p": [
+        "Если правка мешает работе, откройте `Dashboard` → `Updates` и раскройте `Recovery`. Нажмите `Restore` рядом с прежней версией, чтобы вернуться к ней и перезапустить программу.",
+        "If a change causes issues, open `Dashboard` → `Updates` and expand `Recovery`. Click `Restore` beside an earlier version to roll back and restart."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Если оставить поле цели пустым и нажать `Start campaign`, кампания запустится с целью, которую выберет сам Ouroboros. Для отмены закройте окно кнопкой `Cancel`.",
+      "Leaving the objective empty and clicking `Start campaign` starts with Ouroboros’s own goal. Press `Cancel` to close without starting."
+    ],
+    [
+      "По умолчанию для `Cycles after your tasks` выбрано `Never`. Поле `Start only above` задаёт минимальный остаток лимита для старта цикла, а не лимит на один цикл.",
+      "`Cycles after your tasks` defaults to `Never`. `Start only above` sets the minimum remaining budget needed to start a cycle, not a per-cycle cap."
+    ],
+    [
+      "Кнопка `Pause` отменяет идущий цикл и закрывает кампанию, а не откладывает её. Циклы после задач тоже не запускаются, пока вы не начнёте новую кампанию.",
+      "`Pause` cancels the running cycle and closes the campaign rather than putting it on hold. Post-task cycles also stay off until you start a new campaign."
+    ],
+    [
+      "Степень самостоятельности `Acts` в `Consciousness` (фоновой работе) не меняет код программы (нужна `Changes itself`). Ручная кампания работает и при выключенной фоновой работе.",
+      "In `Consciousness`, `Acts` does not change its code (`Changes itself` is required). A manual campaign still works with background work off."
+    ],
+    [
+      "Поле `What to work on` задаёт постоянное направление для всех циклов. Если оно пустое, тему выбирает Ouroboros.",
+      "The `What to work on` field sets a standing direction for every cycle. If it is empty, Ouroboros picks the topic."
+    ],
+    [
+      "Изменения своего кода Ouroboros хранит на этом компьютере. Чтобы копия была и на GitHub, настройте `GitHub code copy` в `Settings` → `Accounts and keys`.",
+      "Ouroboros keeps changes to its own code on this computer. To keep a copy on GitHub too, set up `GitHub code copy` in `Settings` → `Accounts and keys`."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["Кнопка запуска кампании неактивна", "The campaign start button is disabled"],
+      "a": [
+        "В `Access` выбран уровень `Light`, который запрещает менять код. Откройте `Settings` → `Permissions and checks`, выберите уровень выше и перезапустите Ouroboros.",
+        "`Access` is set to `Light`, which blocks self-changes. Open `Settings` → `Permissions and checks`, select a higher level, and restart Ouroboros."
+      ]
+    },
+    {
+      "q": ["Циклы после задач не запускаются автоматически", "Post-task cycles do not start after tasks"],
+      "a": [
+        "Выбран `Light`, остаток в `Costs` ниже `Start only above` или раньше нажимали `Pause`. Проверьте `Access` и `Total budget` в `Costs` или нажмите `Start campaign…`.",
+        "`Access` is `Light`, remaining `Total budget` in `Costs` is below `Start only above`, or `Pause` stopped cycles. Check `Access` and `Costs`, or click `Start campaign…`."
+      ]
+    },
+    {
+      "q": [
+        "После изменения собственного кода программа работает хуже или не запускается",
+        "A self-change caused errors or startup failure"
+      ],
+      "a": [
+        "Откройте `Dashboard` → `Updates` → `Recovery` и нажмите `Restore` у прежней версии. Если программа не открывается совсем, она сама вернётся на запасную версию.",
+        "Open `Dashboard` → `Updates` → `Recovery` and click `Restore` on a prior version. If startup fails completely, Ouroboros falls back to the recovery version on its own."
+      ]
+    }
+  ],
+  "rel": ["access", "updates", "consciousness", "stop"],
+  "keys": [
+    "самообучение, самодоработка, автоизменение, рефакторинг себя, апгрейд, эволюция",
+    "auto-evolve, self-upgrade, refactor itself, codebase improvement, continuous improvement"
+  ]
+}

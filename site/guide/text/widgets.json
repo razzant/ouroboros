@@ -1,0 +1,103 @@
+{
+  "id": "widgets",
+  "name": ["Карточки и виджеты", "Cards and widgets"],
+  "sub": [
+    "Графики и таблицы в чате, закрепление карточек и доска виджетов.",
+    "Charts and tables in chat, pinned cards and the Widgets board."
+  ],
+  "min": 3,
+  "what": [
+    "Карточки и виджеты — это таблицы, графики, кнопки и мини-программы прямо в чате, с которыми можно работать. Полезные карточки с данными удобно закрепить на странице `Widgets`, где собраны и виджеты навыков.",
+    "Cards and widgets are tables, charts, buttons and mini-apps inside chat that you can interact with. Useful data cards can be pinned to the `Widgets` page alongside widgets from installed skills."
+  ],
+  "need": [],
+  "when": [
+    [
+      "Вы хотите увидеть данные как график, таблицу или удобную форму вместо текста.",
+      "You want data shown as a chart, table or form instead of plain text."
+    ],
+    [
+      "Полезную карточку из чата хочется закрепить на отдельной странице.",
+      "You want to pin a useful chat card on its own page for quick access."
+    ],
+    [
+      "Вы хотите превратить игру или инструмент из чата в постоянный виджет.",
+      "You want to turn a game or tool from chat into a permanent skill widget."
+    ]
+  ],
+  "steps": [
+    {
+      "t": ["Попросите карточку, график или таблицу", "Ask for a chart or table"],
+      "p": [
+        "Напишите в чате, какие данные показать графиком, таблицей или мини-программой. Ouroboros пришлёт карточку с данными и пометкой `Ouroboros made this`. Если мини-программа не запущена, нажмите `Open`.",
+        "Ask in chat to show data as a chart, table or mini-app. Ouroboros replies with an `Ouroboros made this` card. If the mini-app is not open, click `Open`."
+      ]
+    },
+    {
+      "t": ["Закрепите карточку на `Widgets`", "Pin a card to `Widgets`"],
+      "p": [
+        "Чтобы сохранить карточку с данными, нажмите `Keep on Widgets`. Если это мини-программа или игра, кнопка `Make it a skill` подготовит запрос на создание навыка.",
+        "Click `Keep on Widgets` to save a data card. For an interactive mini-app or game, click `Make it a skill` to prepare a request that turns it into a skill."
+      ]
+    },
+    {
+      "t": ["Управляйте доской на странице `Widgets`", "Organize cards on the `Widgets` page"],
+      "p": [
+        "На странице `Widgets` собраны закреплённые карточки и виджеты навыков: перетаскивайте их в нужном порядке, а в меню `⋯` меняйте размер. Закреплённую карточку из чата там же убирают пунктом `Remove`.",
+        "The `Widgets` page holds pinned cards and skill widgets: drag to reorder them or open `⋯` to resize. You can remove a pinned chat card there with `Remove`."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Карточки с таблицами и кнопками закрепляются сразу через `Keep on Widgets`, а мини-программы сначала превращаются в навык.",
+      "Cards with tables or controls pin directly via `Keep on Widgets`, while mini-apps must first be turned into a skill."
+    ],
+    [
+      "В меню `⋯` виджета можно выбрать режим `Keep running`, чтобы он не останавливался при переходе на другие страницы.",
+      "In a widget’s `⋯` menu, `Keep running` keeps it active when you switch to other pages."
+    ],
+    [
+      "У простых карточек с данными нет кнопок `Start` и `Keep running`: они загружаются сами, когда вы открываете `Widgets`.",
+      "Simple data cards have no `Start` or `Keep running` buttons: they load automatically whenever you open `Widgets`."
+    ],
+    [
+      "Навыки могут добавлять кнопки в чат. Лишнюю скрывает пункт `Shown in chat` в меню `⋯` карточки навыка.",
+      "Skills can add buttons to the chat. To hide one, use `Shown in chat` in the `⋯` menu of the skill’s card."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["Вместо мини-программы в чате осталась кнопка `Open`", "A card in chat only shows an `Open` button"],
+      "a": [
+        "Одновременно в чате открываются не больше трёх мини-программ, чтобы окно работало плавно. Нажмите `Open`, чтобы загрузить карточку.",
+        "Chat keeps at most three mini-apps open at once while scrolling. Click `Open` on the card to display it."
+      ]
+    },
+    {
+      "q": [
+        "После нажатия кнопки на карточке ответ не ушёл",
+        "Clicking a button on a chat card warns it was not delivered"
+      ],
+      "a": [
+        "Действие сохранилось, но ответ не дошёл до чата. Нажмите ту же кнопку ещё раз, чтобы завершить отправку без дубликата.",
+        "Your action was saved, but delivery was not confirmed. Click the same button again to finish sending without creating a duplicate."
+      ]
+    },
+    {
+      "q": [
+        "Виджет на странице `Widgets` остановился с ошибкой",
+        "A widget on the `Widgets` page stopped with an error"
+      ],
+      "a": [
+        "Во время работы виджета произошёл сбой. Откройте `⋯` на карточке, чтобы увидеть подробности, и нажмите `Start again` в шапке.",
+        "The widget stopped with an error. Open `⋯` on the card to read the details, then click `Start again` in the header."
+      ]
+    }
+  ],
+  "rel": ["ex-report", "skills", "files", "tour"],
+  "keys": [
+    "дашборд, диаграммы, визуализация, закладки, апплеты, плитки, сетка, макет, блоки",
+    "dashboard, diagrams, visualization, bookmarks, applets, tiles, grid, layout, embeds"
+  ]
+}

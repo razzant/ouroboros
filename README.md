@@ -43,6 +43,8 @@ Desktop downloads bundle CPython 3.12.15 and SQLite 3.53.1. In-app Update replac
 
 **Android (experimental, Magisk-rooted ARM64):** [Installation and qualification guide](docs/ANDROID_INSTALL.md). Its USB setup requires Python and adb.
 
+New to Ouroboros? The [user guide](https://ouroboros-agent.ai/guide/) ([in Russian](https://ouroboros-agent.ai/guide/ru/)) goes from the setup wizard to everyday work, step by step.
+
 Files named `SHA256SUMS`, `release-evidence.json`, `release-smoke-*.json`, and `sbom-*.cdx.json` are verification evidence, not additional installers.
 
 ### macOS quick start
