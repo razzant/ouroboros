@@ -102,6 +102,7 @@ PROXY = 'http://proxy.invalid:3128'
      ['localhost,127.0.0.1', 'intranet.invalid,localhost,127.0.0.1']),
     ({'http_proxy': PROXY, 'no_proxy': 'localhost', 'NO_PROXY': '*'}, ['localhost,127.0.0.1', '*']),
     ({'http_proxy': PROXY, 'NO_PROXY': '*'}, [None, '*']),
+    ({'http_proxy': PROXY, 'no_proxy': '', 'NO_PROXY': '*'}, ['localhost,127.0.0.1', '*']),  # empty is said, not absent
     ({'https_proxy': PROXY}, [None, None]),  # the window opens plain http
     ({}, [None, None]),
 ])

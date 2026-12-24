@@ -168,8 +168,8 @@ def _window_past_the_proxy() -> None:
 
     if not {"http", "all"} & set(getproxies_environment()):  # the window opens plain http
         return
-    for name, other in (("no_proxy", "NO_PROXY"), ("NO_PROXY", "no_proxy")):  # programs differ in which they read first
-        own = [part.strip() for part in (os.environ.get(name) or os.environ.get(other) or "").split(",")]
+    for name, other in (("no_proxy", "NO_PROXY"), ("NO_PROXY", "no_proxy")):  # programs differ in which they read
+        own = [part.strip() for part in os.environ.get(name, os.environ.get(other, "")).split(",")]
         if "*" not in own:
             os.environ[name] = ",".join(dict.fromkeys([*filter(None, own), "localhost", "127.0.0.1"]))
 
