@@ -448,8 +448,8 @@ def read_json_strict(path: pathlib.Path, *, anew: bool = False) -> Optional[Dict
     """The JSON object in ``path``, read afresh; None only where there is no file. A read that fails raises its own
     ``OSError``: the file may be whole, and the next try may read it. A file that holds no object raises
     ``JsonDamaged``; for a record that then starts ``anew`` it is none."""
-    try:
-        data = json.loads(read_text_across_replace(path))
+    try:  # only Windows refuses a reader during a replace; elsewhere a refusal is an answer, and waiting changes nothing
+        data = json.loads(read_text_across_replace(path) if os.name == "nt" else pathlib.Path(path).read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError(f"a JSON {type(data).__name__}, not an object")
         return data
