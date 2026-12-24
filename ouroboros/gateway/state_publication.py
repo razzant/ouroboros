@@ -444,6 +444,7 @@ class Publisher:
         checkout identities, Presence authors, live folder waits and the extension model catalog."""
         from ouroboros.conversation_lease import live_presence_roots
         from ouroboros.extension_routing import model_routing_catalog
+        from supervisor.consciousness_carriers import observed_allowance
 
         with self._lock:
             held, settings_revision = self.held, self._settings_revision
@@ -467,6 +468,8 @@ class Publisher:
         produced = produce(direct, checkout, authors, folder_waits, model_catalog)
         bindings = produced.pop("task_bindings") or {}
         roots, verified = _owned_dependencies(produced.get("roots") or (), self.drive_root)
+        # A read of the spend that landed since the probe may stand in this body: then the key is not its own.
+        verified = verified and ("consciousness_allowance", observed_allowance(self.drive_root)) in key
         with self._lock:
             self._generation += 1
             self.productions += 1

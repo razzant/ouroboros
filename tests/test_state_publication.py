@@ -1855,6 +1855,30 @@ def test_a_spent_days_returned_room_and_a_failed_reads_retry_reach_a_quiet_page_
     assert alarm.polls(424)[1:] == (5.0, "available")
 
 
+def test_a_read_that_lands_while_a_body_is_built_never_stays_under_the_sum_it_was_asked_with(alarm, serving, monkeypatch):
+    """The probe names 9.0; the read it left behind fails before the body is built, which says so. A minute later the
+    ledger answers 9.0 again: the key is the old one, the body is not."""
+    from tests.fixtures_usage_store import _settle
+
+    alarm.spend(9.0, -60)
+    assert alarm.polls(0)[1:] == (9.0, "available")
+    describe = serving.app.state.describe_bg_consciousness_state
+
+    def after_the_read(on):
+        for thread in threading.enumerate():
+            if thread.name == "consciousness-allowance":
+                thread.join(10)
+        return describe(on)
+
+    serving.app.state.describe_bg_consciousness_state = after_the_read
+    _settle(serving.root, cost=1.0, cost_final=True, task_id="other", root_task_id="other", category="task")
+    with monkeypatch.context() as patch:
+        patch.setattr("ouroboros.consciousness.allowance_window", lambda *_a, **_k: {
+            "status": "allowance_unknown", "limit_usd": 10.0, "settled_usd": None})
+        assert alarm.polls(61)[1:] == (None, "allowance_unknown")
+    assert alarm.polls(125)[1:] == (9.0, "available")
+
+
 def test_a_clock_answers_only_for_its_own_installation(alarm, serving, tmp_path):
     def shown(root):
         return next(part[1] for part in publication.probe(str(root)) if part[0] == "consciousness_allowance")
