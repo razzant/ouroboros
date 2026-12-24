@@ -157,3 +157,53 @@ def test_an_ended_task_gives_its_worker_back_while_the_store_is_held(terminal_ho
     assert not host.ctx.RUNNING and host.worker.busy_task_id is None and host.jobs.empty()
     assert task["id"] in obligations.members(host.root, "pending_drives"), "owed still, for the next start"
     assert obligations.drive_finished(host.root, task) and not obligations.members(host.root, "pending_drives")
+
+
+@pytest.mark.parametrize("window", ["before the job", "while the job reads the files"])
+@pytest.mark.parametrize("slot", ["dead", "taken by a timeout", "alive", "replaced", "running again"])
+def test_a_worker_that_died_after_its_result_is_replaced_though_its_row_has_gone(terminal_host, monkeypatch, window, slot):
+    """The process ends right after it sent its result. The health look reserves its dead slot, and the ending takes the
+    row before the reaper comes to the job, or while the job prepares the files. The slot is then replaced, once, what
+    the dead process held is given back, and the ending is told once. A slot a timeout took (it lets it go and brings its
+    own job), a living process, another worker in the slot and a row of the same id stay as they are."""
+    host = terminal_host
+    task = {"id": "host-terminal", "type": "task", "chat_id": 0, "_attempt": 1}
+    write_task_result(host.root, task["id"], "completed", result="kept", artifact_status="ready", _terminal_observed=True)
+    headless.finalize_task_artifacts(host.root, task)
+    host.ctx.RUNNING[task["id"]] = {"task": task, "worker_id": 0, "attempt": 1}
+    workers.ensure_workers_healthy()
+    job = host.jobs.get_nowait()
+    assert job["kind"] == "confirmed_dead_worker" and host.worker.reaping
+
+    def ending():
+        events_task_done._handle_task_done({"type": "task_done", "task_id": task["id"], "worker_id": 0, "chat_id": 0,
+                                            "status": "completed", "_files_prepared_attempt": 1}, host.ctx)
+        assert not host.ctx.RUNNING and host.worker.reaping and host.worker.busy_task_id == task["id"]
+        if slot == "taken by a timeout":
+            host.worker.busy_task_id = None
+        elif slot == "alive":
+            host.worker.proc.is_alive = lambda: True
+        elif slot == "replaced":
+            host.ctx.WORKERS[0] = SimpleNamespace(wid=0, proc=host.worker.proc, busy_task_id=None, reaping=False)
+        elif slot == "running again":
+            host.ctx.RUNNING[task["id"]] = {"task": {**task, "_attempt": 2}, "worker_id": 1, "attempt": 2}
+
+    if window == "before the job":
+        ending()
+    else:
+        prepare = headless.prepare_terminal_task_files
+
+        def read(*args, **kwargs):
+            prepared = prepare(*args, **kwargs)
+            ending()
+            return prepared
+
+        monkeypatch.setattr(headless, "prepare_terminal_task_files", read)
+    given_back = []
+    monkeypatch.setattr(worker_health, "owe_worker_exit", lambda worker, root=None: given_back.append(worker))
+    worker_health.recover_confirmed_dead_worker(job)
+    dead = slot == "dead"
+    assert host.respawned == ([0] if dead else []) and given_back == ([host.worker] if dead else [])
+    assert host.worker.busy_task_id == (None if dead or slot == "taken by a timeout" else task["id"])
+    assert set(host.ctx.RUNNING) == ({task["id"]} if slot == "running again" else set())
+    assert [row["status"] for row in host.pushed if row.get("type") == "task_done"] == ["completed"]
