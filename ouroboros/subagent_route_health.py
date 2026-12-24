@@ -144,9 +144,9 @@ def family_admission(gateway: Any, model: str, request: Any = None, *, harness: 
     return "" if "strictModel" in keys else "model_context_unsupported"
 
 
-_ROUTE_BLOCKED = ("This delegated route cannot run now, and this call sent nothing. The reason stands beside these words, and "
-                  "reset_at says when the route opens again where that is known. An API model in its place would spend "
-                  "metered money: a choice to make, never an automatic fallback.")
+_ROUTE_BLOCKED = ("This delegated route cannot run now, and this call started nothing. The reason stands beside these words; "
+                  "reset_at, where it is known, is a time to check again. Another route can cost metered money: a choice "
+                  "to make, never an automatic fallback.")
 _FAMILY_REFUSED = {
     "model_family_unsupported": "This engine does not resolve model families, so the row's family/<key> model was "
                                 "NOT sent (it would run as an unknown native id). Update the engine, or pick an exact "

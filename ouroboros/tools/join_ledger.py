@@ -958,7 +958,7 @@ def get_tools() -> list[ToolEntry]:
                 "task_id": {"type": "string"},
                 "reason": {"type": "string", "default": "", "description": "Why you are stopping it (recorded for the tree + review)."},
                 "stop_action_id": {"type": "string", "maxLength": 200, "description": "Stable ID for this Stop action: reuse after an uncertain response; use a new ID for a later intended Stop. Omission preserves legacy behavior without exact-retry deduplication."},
-                "close_expired": {"type": "string", "description": "Exact offer from the host's deadline reminder. Do not omit it to retry a refused Close."},
+                "close_expired": {"type": "string", "description": "Exact offer from the host's deadline reminder, for that saved Pause alone. Omitted, the call asks for an ordinary Stop."},
             }, "required": ["task_id"]},
         }, _cancel_task),
         ToolEntry("peek_task", {

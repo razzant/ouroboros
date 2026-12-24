@@ -110,8 +110,8 @@ def _remind(q, task_id, original, parent, key, marker):
         words = (f"The deadline expired while your direct child {task_id} was paused. It cannot Resume. "
                  f"If you still need its result, you can start a new separate task instead. "
                  f"To close this saved park and keep its materials, call cancel_task(task_id={task_id!r}, "
-                 f"close_expired={token!r}). Without close_expired that call is an ordinary Stop: it also ends whatever "
-                 f"{task_id} runs by then, its helpers included.")
+                 f"close_expired={token!r}). Without close_expired that call asks for an ordinary Stop, which can also end "
+                 f"whatever {task_id} runs by then, its helpers included.")
         settled = bool(write_task_message(drive, words, parent, source_task_id=task_id, provenance="system",
                                           msg_id=f"expired-park:{token}", work_attention={
                                               "kind": "deadline_expired", "task_id": task_id,
@@ -723,7 +723,7 @@ def _close_late_root(q, binding, claim, row, limit, group, token):
     return CANCEL_ALREADY_SETTLED
 
 
-_NOT_CLOSED = ("not closed: the saved park changed and nothing was closed. An ordinary Stop would end whatever that work "
+_NOT_CLOSED = ("not closed: the saved park changed and nothing was closed. An ordinary Stop can also end whatever that work "
                "runs now, its helpers included")
 _CLOSED = "closed; its materials are kept"
 _KEPT = "not closed: it had already ended by itself and its own result is kept"
