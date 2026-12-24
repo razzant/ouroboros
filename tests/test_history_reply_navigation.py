@@ -215,7 +215,7 @@ def test_pinned_main_and_origin_notices_keep_their_authoritative_home(tmp_path, 
 
 
 def test_a_project_works_main_notice_is_found_in_main_and_its_project_and_homes_there(tmp_path):
-    """One row in two rooms (ARCHITECTURE §3 "Room contract"): found where asked in either; from an
+    """One row in two rooms (ARCHITECTURE §3.1 "Room contract"): found where asked in either; from an
     unrelated room its home is its work's Project, never ambiguous."""
     project, other = create_project(tmp_path, "bound"), create_project(tmp_path, "other")
     bind_task_to_project(tmp_path, "bound-task", project["id"], origin={"absent": "system"})

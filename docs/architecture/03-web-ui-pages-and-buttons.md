@@ -39,7 +39,7 @@ Works, questions and cards (§3.1)
   project_activity.js, work_status.js, status_mark.js — the marks and words for rooms, from the server's `rooms` and `works`
   room_work.js, project_read_state.js, chat_header.js, consciousness_status.js — the list of works under the header, what was read, Panic and Restart, the chip of Consciousness and its shade
   model_wait.js — what to do when a model is awaited (§6.2)
-  delegated_activity.js, verification_presentation.js, task_activity_types.js — what an outside agent does (§6.3); failed checks, live and from history (`ToolVerificationFact`, §6.1)
+  delegated_activity.js, verification_presentation.js, task_activity_types.js — what an outside agent does (§6); failed checks, live and from history (`ToolVerificationFact`, §6.1)
   review_command.js — `/review`
   review_presentation.js, review_opinions.js, review_record_card.js, review_dom_patch.js, plan_record_presentation.js — reviews and plans on a card, to read only
   harness_presentation.js, executor_card_facts.js — the only place that names and marks the outside agents; who carries out a work

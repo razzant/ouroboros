@@ -8,7 +8,7 @@ Every request to my server passes one gate before a handler sees it, `NetworkAut
 
 **Does the request come from a page of another site?** Any page my human has open can make the browser send requests to this computer, even though it cannot read the answers. The browser says where a request comes from in `Origin` and `Sec-Fetch-Site`, so `ouroboros/browser_boundary.py` refuses a foreign one with 403, and a WebSocket with the close code 4403. This holds on this computer too. Files that only show something still pass: the interface and setup pages with their static files, the sign-in form, the script for widget frames and the captured files of skills. The CLI and other programs send neither header and pass. The check limits the danger and does not remove it: a server reached by plain HTTP under an ordinary host name gets no such headers for a GET, so a foreign GET then looks like one of a program.
 
-**Does it carry the key of a linked Ouroboros?** The key in `X-Ouroboros-Link` opens the letter routes and nothing else, and an invitation opens only `POST /api/peer-links/introduce`. A linked installation on another computer comes in by a listener of its own, the letters door, which serves just these routes and `POST /api/letters/channel` (§12, `PEER_DOOR_ENDPOINTS`).
+**Does it carry the key of a linked Ouroboros?** The key in `X-Ouroboros-Link` opens the letter routes and nothing else, and an invitation opens only `POST /api/peer-links/introduce`. A linked installation on another computer comes in by a listener of its own, the letters door, which serves just these routes and `POST /api/letters/channel` (§12.1, `PEER_DOOR_ENDPOINTS`).
 
 **Does it know the password?** This question is asked only if my human has set a network password and the request comes from another computer. `OUROBOROS_NETWORK_PASSWORD` in the environment wins over the saved setting; if neither is there, whoever reaches the port is let in. A browser signs in once and keeps a signed cookie. A program may send the password with each request instead. Without either a request gets 401 and a WebSocket the close code 4401. Health, the sign-in page with its files and the script for widget frames stay open (CLIENT_CONTRACT §3).
 
@@ -177,13 +177,13 @@ The engine, Claudexor, carries delegated runs and owns the accounts they use. A 
 
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/claudexor/status` | Whether the engine runs, why it last ended and how much memory it takes (`last_exit`, `memory`, §9), its accounts, and what is known of the models each can use (§3). It never wakes the engine. |
+| GET | `/api/claudexor/status` | Whether the engine runs, why it last ended and how much memory it takes (`last_exit`, `memory`, §9), its accounts, and what is known of the models each can use (§3.2). It never wakes the engine. |
 | POST | `/api/claudexor/wake` | Starts the engine if it does not run, then answers like the status |
-| GET | `/api/claudexor/restart` | Shows which runs a restart would end (§3) |
+| GET | `/api/claudexor/restart` | Shows which runs a restart would end (§3.2) |
 | POST | `/api/claudexor/restart` | Stops the engine with every run on it, also runs of other programs, then starts it. It needs the `token` of that preview; if the runs have changed since, nothing is stopped and a fresh preview comes back. 200 with `restart.serving: false` means that the engine stopped and did not start. |
-| POST | `/api/claudexor/quota/refresh` | Reads the quota of one account, or of all, afresh from the vendor. A request made while the same one is under way joins it (§3). |
-| POST | `/api/claudexor/account-resets` | Spends one saved limit reset of exactly the account it names (§3). The same `Idempotency-Key` with the same body gets the same receipt, so a lost reply never costs a second reset. |
-| GET | `/api/claudexor/account-resets/{operation_id}` | The receipt of that reset (§3) |
+| POST | `/api/claudexor/quota/refresh` | Reads the quota of one account, or of all, afresh from the vendor. A request made while the same one is under way joins it (§3.2). |
+| POST | `/api/claudexor/account-resets` | Spends one saved limit reset of exactly the account it names (§3.2). The same `Idempotency-Key` with the same body gets the same receipt, so a lost reply never costs a second reset. |
+| GET | `/api/claudexor/account-resets/{operation_id}` | The receipt of that reset (§3.2) |
 | GET | `/api/owner/claudexor/account-credits` | Whether an account may go on with paid credits after its subscription limit, read from a running engine only (CLIENT_CONTRACT §13) |
 | PATCH | `/api/owner/claudexor/account-credits` | My human gives or withdraws that consent for the revision shown. After a lost reply the page reads it again instead of repeating the change. |
 | GET | `/api/claudexor/maintenance/harnesses` | The agent programs the engine runs: the version in use, the newest one, what can be done and the last receipt. `checkLatest` is the one exception to passive here: it asks the vendors over HTTPS. |
@@ -202,7 +202,7 @@ The engine, Claudexor, carries delegated runs and owns the accounts they use. A 
 | POST | `/api/engine-connections/{name}/check` | Looks whether that engine runs, through the open tunnel or over SSH. It never starts one. |
 | POST | `/api/engine-connections/{name}/disconnect` | Closes the tunnel at this end; the engine and its runs go on |
 | GET | `/api/engine-connections/{name}/catalog` | What that engine offers, through a tunnel that is already open. Without one the answer is `offline`, not an empty list. |
-| POST | `/api/engine-connections/{name}/test-session` | Runs one tiny read-only session there. It is a real run: it can use up subscription quota, and an engine that can refuse a second start of the same run guards it like any other (§6.3). |
+| POST | `/api/engine-connections/{name}/test-session` | Runs one tiny read-only session there. It is a real run: it can use up subscription quota, and an engine that can refuse a second start of the same run guards it like any other (§6). |
 | POST | `/api/engine-connections/{name}/preflight` | Reads what an install there would meet: the folder, the user and the exact build. It installs nothing there; a missing Claudexor command on this computer may be prepared first. |
 | POST | `/api/engine-connections/{name}/install` | After my human's press for the build shown (its digest), Claudexor installs itself there without `sudo` and starts nothing |
 | POST | `/api/engine-connections/{name}/silent-period` | How long a new session there goes on by itself when this computer falls silent, saved for the engine that was shown and is trusted (CLIENT_CONTRACT §13) |
@@ -212,24 +212,24 @@ The engine, Claudexor, carries delegated runs and owns the accounts they use. A 
 
 ### Routes: places, letters and linked installations
 
-§12 explains places, circles and links. A linked Ouroboros reaches only the letter routes, with the key of its link, and `introduce`, with a one-time invitation. Every other route here is for my human, and a link's key does not open it. The handlers are in `ouroboros/gateway/places_api.py` and `peer_letters_api.py`.
+§12.1 explains places, circles and links. A linked Ouroboros reaches only the letter routes, with the key of its link, and `introduce`, with a one-time invitation. Every other route here is for my human, and a link's key does not open it. The handlers are in `ouroboros/gateway/places_api.py` and `peer_letters_api.py`.
 
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/places` | The connected places, the circles and the connectors that could add a place |
 | POST | `/api/places` | Connects a place through an installed connector; a place that is connected already is refused by name |
 | POST | `/api/places/{place_id}` | Changes my human's choices for one place, all or none |
-| GET | `/api/places/{place_id}/rooms` | The rooms of a place from which something has arrived (§12) |
+| GET | `/api/places/{place_id}/rooms` | The rooms of a place from which something has arrived (§12.1) |
 | DELETE | `/api/places/{place_id}` | Disconnects a place and keeps the history of its rooms |
 | POST | `/api/circles` | Adds a circle |
 | POST | `/api/circles/{circle_id}` | Renames or rewords it |
 | DELETE | `/api/circles/{circle_id}` | Deletes it. Its places stay connected and leave the circle. |
-| POST | `/api/letters` | Takes a letter from a linked Ouroboros: work to do, an answer to a letter of mine, or a message. One letter id has one outcome, so after a 503 the same letter is sent again (§12). |
+| POST | `/api/letters` | Takes a letter from a linked Ouroboros: work to do, an answer to a letter of mine, or a message. One letter id has one outcome, so after a 503 the same letter is sent again (§12.1). |
 | GET | `/api/letters/{letter_id}` | How that letter stands, with a question addressed to its sender |
 | GET | `/api/letters/{letter_id}/state` | Its state alone, which a sender reads back after a Stop, also while the link is paused |
 | GET | `/api/letters/{letter_id}/result` | Its result once it is done; until then 409 |
 | POST | `/api/letters/{letter_id}/cancel` | The sender stops the work its letter began, with its helpers. It cannot stop work of my human. |
-| POST | `/api/peer-links/invite` | Makes a one-time invitation for another Ouroboros (§12) |
+| POST | `/api/peer-links/invite` | Makes a one-time invitation for another Ouroboros (§12.1) |
 | POST | `/api/peer-links/accept` | Shows or accepts an invitation that my human received |
 | POST | `/api/peer-links/connect-ssh` | Does both ends of the introduction over SSH |
 | POST | `/api/peer-links/introduce` | The other side's half of an introduction, admitted by the token of the invitation |
@@ -242,7 +242,7 @@ The engine, Claudexor, carries delegated runs and owns the accounts they use. A 
 
 ### Routes: Windows hosting
 
-These routes prepare a Windows computer to be reached from others (§12, CLIENT_CONTRACT §11). They exist on every platform, but elsewhere the status answers `supported: false` and every change is refused with 501. A change is made only after my human approved its **preview**: the server's own description of that one change. The approval is given in the desktop app on that computer and is used up by the change. For my human's own keys and passkeys it can also be given from another device with a passkey, but the first passkey needs the desktop app. The handlers are in `ouroboros/gateway/win_hosting.py` and `win_hosting_passkeys.py`; each change is written to the owner audit log (`owner_audit`).
+These routes prepare a Windows computer to be reached from others (§12.1, CLIENT_CONTRACT §11). They exist on every platform, but elsewhere the status answers `supported: false` and every change is refused with 501. A change is made only after my human approved its **preview**: the server's own description of that one change. The approval is given in the desktop app on that computer and is used up by the change. For my human's own keys and passkeys it can also be given from another device with a passkey, but the first passkey needs the desktop app. The handlers are in `ouroboros/gateway/win_hosting.py` and `win_hosting_passkeys.py`; each change is written to the owner audit log (`owner_audit`).
 
 | Method | Path | What it does |
 |---|---|---|
@@ -276,7 +276,7 @@ These routes prepare a Windows computer to be reached from others (§12, CLIENT_
 | GET | `/api/tasks/{task_id}/reviews/skill/{job_id}` | One saved skill review of the task as text |
 | GET | `/api/tasks/{task_id}/reviews/{record_id}/{seat_id}` | The saved words of one reviewer, chosen by their checksum and never by a path |
 | GET | `/api/tasks/{task_id}/events` | The events of a task as a stream, continued from a number (`cursor`) |
-| POST | `/api/tasks/{task_id}/events` | The same, continued from the full cursor of the last event handled. It changes nothing (§3). |
+| POST | `/api/tasks/{task_id}/events` | The same, continued from the full cursor of the last event handled. It changes nothing (§3.1). |
 | GET | `/api/tasks/{task_id}/artifacts/{name}` | One file that belongs to the task, from its own store or from that of its helper. The path is opened without following links (relative handles on Windows), and the right to read is checked before the store of a helper is looked at. An SVG is shown in a sandbox and a web page or XML file is offered only as a download, so neither can act as a page of mine (`gateway/task_archive.py`). |
 | POST | `/api/tasks/{task_id}/cancel` | Stop (§5). 202 means that the Stop is saved and the work has not ended yet. |
 | POST | `/api/tasks/{task_id}/hurry` | Asks a running task to finish soon, without words in the chat (§5) |
@@ -285,7 +285,7 @@ These routes prepare a Windows computer to be reached from others (§12, CLIENT_
 | POST | `/api/tasks/{task_id}/continue` | Starts a successor to a work that ended unfinished (§6). A timeout is not a refusal: repeat it with the same `action_nonce`. |
 | POST | `/api/tasks/{task_id}/resume` | Lets a paused work go on under the same id. If the answer is lost, read the task before anything else (CLIENT_CONTRACT §8). |
 | POST | `/api/tasks/{task_id}/owner-keep` | Keeps or releases the files of exactly this task (`OwnerKeepRequest`) |
-| POST | `/api/call/open` | Begins a live call as a turn of the room, or joins the one that runs, while Calls (beta) is on (§13) |
+| POST | `/api/call/open` | Begins a live call as a turn of the room, or joins the one that runs, while Calls (beta) is on (§13.1) |
 | POST | `/api/decisions` | My human's answer to a question or a press on a card. The answer is saved apart from what is done with it (§5), and a press keeps apart what was chosen, what a field held and what was typed anew ([CLIENT_CONTRACT](../CLIENT_CONTRACT.md) §7). |
 | POST | `/api/decisions/secret` | The form in which my human gives a skill's secret. The value goes to Settings and nowhere else. |
 | GET | `/api/cards/{card_id}` | The present body and presses of a living card |
@@ -299,7 +299,7 @@ These routes prepare a Windows computer to be reached from others (§12, CLIENT_
 | POST | `/api/command` | A command such as `/restart`, or a note that a program leaves for a room under its own name. All but Panic are queued, so 200 means accepted and not done. Panic is never queued: `persisted: true` says that it is saved for the next start as well. |
 ### Routes: Projects and conversations
 
-A Project is a room with a folder and works of its own (§3), and every conversation is read by the number of its chat. The handlers are in `ouroboros/gateway/projects.py`, `history.py`, `chat_receipts.py`, `chat_archive.py`, `chat_search.py` and `recall.py`.
+A Project is a room with a folder and works of its own (§3.1), and every conversation is read by the number of its chat. The handlers are in `ouroboros/gateway/projects.py`, `history.py`, `chat_receipts.py`, `chat_archive.py`, `chat_search.py` and `recall.py`.
 
 | Method | Path | What it does |
 |---|---|---|
@@ -405,8 +405,8 @@ A skill's own process speaks to me through a second listener on this computer, n
 | GET | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/chat/operations/{operation_ref:path}` | Grant `inject_chat`. What became of one message the same skill brought, from waiting to its end. |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/chat/cancel` | Grant `inject_chat`. Asks to stop the work that such a message began, and says whether it was stopped, had already ended or could not be confirmed. |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/chat/decision` | Grant `inject_chat`. Passes on my human's answer to a question, through the same code as `POST /api/decisions` (`task_decision.answer_decision`). Only the bundled Telegram bridge can also attach a file from the reply, or ask what the earlier answer was (`rejoin_decision`). |
-| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/call/open` | Grant `call_peer`. Joins a call that is under way. To begin a new call from a place it needs `presence` as well (§12). |
-| WS | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/call/{call_id}/peer` | Grant `call_peer`. The sound and pictures of a meeting the skill has joined (§12). |
+| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/call/open` | Grant `call_peer`. Joins a call that is under way. To begin a new call from a place it needs `presence` as well (§12.1). |
+| WS | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/call/{call_id}/peer` | Grant `call_peer`. The sound and pictures of a meeting the skill has joined (§12.1). |
 | GET | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/place` | Grant `presence`. How a place of this connector stands. |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/place` | Grant `presence`. Checks again whether a private chat may be reached. |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/turn` | Grant `presence`. Brings me something that happened in a place. It is recorded before anything decides whether I wake for it. |
@@ -424,7 +424,7 @@ A skill's own process speaks to me through a second listener on this computer, n
 
 ### What `GET /api/state` tells
 
-The interface asks `GET /api/state` again and again to show what goes on. The answer holds the open questions (`current_questions`), what needs my human now (`main_attention`), the works and their rooms (`works`, `rooms`) and the works that are active in a chat (`active_chat_activities`). That last list counts roots, so a helper is not one more activity. When something could not be read, the answer names the gap and does not call its list complete, so a work that is missing from it may still be running (§3).
+The interface asks `GET /api/state` again and again to show what goes on. The answer holds the open questions (`current_questions`), what needs my human now (`main_attention`), the works and their rooms (`works`, `rooms`) and the works that are active in a chat (`active_chat_activities`). That last list counts roots, so a helper is not one more activity. When something could not be read, the answer names the gap and does not call its list complete, so a work that is missing from it may still be running (§3.1).
 
 Reading the state searches no conversation and changes no work. An answer to a question goes to `POST /api/decisions`, and Stop, Pause and the rest go to the routes of the task.
 
