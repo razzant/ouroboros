@@ -529,9 +529,10 @@ class ReviewActorRecord:
 
 def unvoted_words(usage: Any) -> str:
     """What a reviewer whose two answers were read without one verdict said (``paired_output``): its final answer, then
-    its earlier report; "" for any other seat."""
+    its earlier report, each in its words or as the gap that kept it unread; "" for any other seat."""
     paired = (usage if isinstance(usage, dict) else {}).get("paired_output") or {}
-    final, earlier = (str((paired.get(key) or {}).get("text") or "") for key in ("final", "earlier"))
+    final, earlier = (str(row.get("text") or (f"(not read: {row['gap']})" if row.get("gap") else ""))
+                      for row in (paired.get(key) or {} for key in ("final", "earlier")))
     return "\n\n".join(said for said in (final, f"Its earlier report:\n\n{earlier}" if earlier else "") if said)
 
 
@@ -558,10 +559,11 @@ def review_failure_facts(row: Mapping[str, Any]) -> Dict[str, str]:
 
         fallback_code, explanation = defaults[status]
         code = code or fallback_code
-        uncounted = next((a for a in (row.get("answers") or {}).values() if isinstance(a, dict) and a.get("error")), {})
-        said = row.get("raw_text") or unvoted_words(row.get("usage"))
-        words = str(row.get("error") or uncounted.get("error") or (said if status == "parse_failure" else "")
-                    or row.get("reason") or said).strip()  # a late seat's ``reason`` only says that no verdict was read
+        answers = row.get("answers") or (row.get("outcome") or {}).get("answers") or {}  # a late seat's stand in its outcome
+        uncounted = next((a for a in answers.values() if isinstance(a, dict) and a.get("error")), {})
+        said = row.get("raw_text") or unvoted_words(row.get("usage"))  # beside it ``reason`` only says no verdict was read
+        words = str(row.get("error") or uncounted.get("error") or (
+            said or "It returned an empty answer." if status == "parse_failure" else row.get("reason") or said)).strip()
         if kept := uncounted.get("discarded"):
             words = f"{words}: {kept[0].get('reason') or ''}"
         if not cause and words:
