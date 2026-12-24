@@ -382,11 +382,8 @@ def append_sent_acts(root: Path, messages: list, ctx: Any) -> bool:
     """Tell this work once what became of each act it queued (``control_events.send_act``, read by its exact token even
     where no owner message carries it), then read that act no more. A refused or unknown note or start is told by its
     letter (``supervisor.steering``), so it only leaves this list. An act without one tells its refusal here: a move, or
-    an act in a wait saved before there were letters, unless a boot wrote one with its verdict on that start. A place
-    reads a note's target by id alone, whichever version kept the act."""
-    from ouroboros.dialogue_provenance import presence_caller_binding
-
-    told, place = [], presence_caller_binding(ctx) is not None
+    an act in a wait saved before there were letters, unless a boot wrote one with its verdict on that start."""
+    told = []
     for ref in getattr(ctx, "unconfirmed_routing_acts", None) or []:
         if not isinstance(ref, dict) or ref.get("told"):
             continue
@@ -397,8 +394,6 @@ def append_sent_acts(root: Path, messages: list, ctx: Any) -> bool:
             if not settled.get("status") or settled.get("reason") == "confirmation_timeout":
                 continue  # nothing recorded yet: it is still queued
             act = routing_act_fields(row, settled)
-            if place and act["action"] == "steer_task":
-                act["target_label"] = ""
             queued = settled.get("queue_snapshot_persisted") is True  # admitted, whatever its receipt line did
             if act["status"] == "scheduled" or queued:
                 act.update(_landed_start_facts(root, act["target"], settled), status="scheduled")

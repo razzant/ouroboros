@@ -12,7 +12,6 @@ import copy
 import logging
 import os
 import pathlib
-import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -681,28 +680,19 @@ def check_worktree_readiness(
     *, information: "list[str] | None" = None,
 ) -> "list[str]":
     """Run cheap deterministic pre-advisory checks; never crash."""
-    from ouroboros.git_observation import host_git_env
+    from ouroboros.commit_admission import changed_worktree_paths
     repo_dir = Path(repo_dir)
     warnings: list = []
 
     # 1. Uncommitted changes.
-    status_result = None
+    touched: "list[str]" = []
     try:
-        path_args = (["--"] + list(paths)) if paths else []
-        status_result = subprocess.run(
-            ["git", "status", "--porcelain"] + path_args,
-            cwd=str(repo_dir), capture_output=True, text=True, timeout=10, env=host_git_env(),
-        )
-        if status_result.returncode != 0:
-            stderr_text = (status_result.stderr or "").strip()
-            warnings.append(f"git status failed (rc={status_result.returncode}): {stderr_text}")
-        else:
-            status_output = (status_result.stdout or "").strip()
-            if not status_output:
-                warnings.append("No uncommitted changes detected — nothing to review.")
-                return warnings  # Blocking: no point running advisory on clean worktree
-    except Exception:
-        pass  # Skip this check on error
+        touched = changed_worktree_paths(repo_dir, paths, strict=True)
+        if not touched:
+            warnings.append("No uncommitted changes detected — nothing to review.")
+            return warnings  # Blocking: no point running advisory on clean worktree
+    except Exception as exc:  # unread is not clean: the checks below still run
+        warnings.append(str(exc) if isinstance(exc, RuntimeError) else f"git status did not answer: {exc}")
 
     # 2. Version-sync.
     try:
@@ -722,7 +712,6 @@ def check_worktree_readiness(
 
         inventory = collect_size_ratchet_inventory(repo_dir) if information is not None else None
         if information is not None and inventory is not None:
-            touched = parse_changed_paths_from_porcelain(status_result.stdout or "") if status_result is not None else []
             information.extend(size_headroom_lines(inventory, paths=touched))
         for finding in validate_size_ratchet(repo_dir, inventory=inventory):
             warnings.append(f"official CI will enforce: {finding}")
@@ -817,16 +806,12 @@ from ouroboros.tools.review_file_pack import (  # noqa: E402, F401 -- intentiona
     _raw_bytes_binary,
     build_touched_file_pack,
     format_name_status_for_preflight,
-    iter_repo_pack_entries,
     list_changed_paths_from_git_status,
     list_git_tracked_paths,
     pack_exclusion_note,
     pack_omission_note,
-    parse_changed_paths_from_porcelain,
     parse_changed_paths_from_porcelain_z,
     parse_git_name_status,
-    paths_from_name_status,
-    paths_from_porcelain_line,
     span_only_release_carriers,
     triad_pack_exclusions,
 )

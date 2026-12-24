@@ -135,8 +135,7 @@ def test_ws_letter_reply_accepts_path_text_and_refuses_commands_before_acceptanc
     with client.websocket_connect("/ws") as socket:
         for command in ({"type": "command", "cmd": "/status", "reply_to": target},
                         {**submitted, "content": "/status"},
-                        {**submitted, "content": "/status/report.txt"},
-                        {**submitted, "content": "/review the file"}):
+                        {**submitted, "content": "/review fable"}):
             socket.send_json(command)
             notice = socket.receive_json()
             assert notice["system_type"] == "initialization_notice" and notice["chat_id"] == 1
@@ -148,16 +147,16 @@ def test_ws_letter_reply_accepts_path_text_and_refuses_commands_before_acceptanc
         invalid = socket.receive_json()
         assert invalid["reason_code"] == invalid["notice"]["code"] == "peer_letter_reply_invalid"
         assert invalid["client_message_id"] == submitted["client_message_id"]
-        socket.send_json({**submitted, "content": "/tmp/report.txt"})
+        socket.send_json({**submitted, "content": "/status/report.txt"})  # a path, not the command it begins like
         assert published.wait(5), "the literal path never received its saved-row echo"
     [accepted] = host.live
-    assert accepted["content"] == "/tmp/report.txt" and accepted["ingress_accepted"] is True
+    assert accepted["content"] == "/status/report.txt" and accepted["ingress_accepted"] is True
     assert accepted["reply_to"]["row_address"] == target["row_address"]
     assert accepted["reply_to"]["letter_part"] == "letter"
     routed = []
     monkeypatch.setattr(server, "_route_owner_message", lambda _bridge, _ctx, message: routed.append(message))
     _drain(host)
-    assert [message["text"] for message in routed] == ["/tmp/report.txt"]
+    assert [message["text"] for message in routed] == ["/status/report.txt"]
     assert routed[0]["task_metadata"]["reply_reference"]["address"] == accepted["reply_to"]["address"]
 
 
@@ -211,10 +210,10 @@ def test_a_malformed_press_is_refused_and_panic_still_goes_first(host, monkeypat
     assert host.bridge.get_updates(0, timeout=0) == [], "no refused command entered the queue"
     assert asked == ["/panic"] * 3, "Panic outranks the Reply and boot checks"
     with _app(WebSocketRoute("/ws", ws.ws_endpoint)).websocket_connect("/ws") as socket:
-        # Even a path with the reserved prefix reaches the independent stop, before quote validation.
-        socket.send_json({"type": "chat", "content": "/panic/reports", "reply_to": letter})
+        # Panic with words after it reaches the independent stop too, before quote validation.
+        socket.send_json({"type": "chat", "content": "/panic now", "reply_to": letter})
         assert socket.receive_json() == {"type": "panic_accepted", "persisted": True}
-    assert asked == ["/panic"] * 3 + ["/panic/reports"]
+    assert asked == ["/panic"] * 3 + ["/panic now"]
     assert not host.live and host.bridge.get_updates(0, timeout=0) == []
 
 

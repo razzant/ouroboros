@@ -433,11 +433,11 @@ def test_tell_task_reaches_any_local_accepting_author_and_refuses_the_rest_truth
     written = {"status": "written", "reason": ""}
     assert seen["control"] == written and seen["guard_names"] is True
     assert seen["unmoved"] == written and seen["moved"] == written and seen["same_binding"] == written
-    assert seen["other_binding"] == {"status": "refused", "reason": "presence_work_not_related"}
+    assert seen["other_binding"] == written, "where the sender began refuses nothing"
     # A live turn is never called finished or gone: each refusal names what is true.
     assert seen["closed"] == seen["out_of_loop"] == {"status": "refused", "reason": "presence_author_closed"}
     assert seen["unreadable"] == {"status": "refused", "reason": "presence_author_unreadable"}
-    assert seen["mail"] == [f"relay:{label}:{task_id}" for label in ("unmoved", "same-binding", "moved")]
+    assert seen["mail"] == [f"relay:{label}:{task_id}" for label in ("unmoved", "same-binding", "other-binding", "moved")]
     # The control: once the turn ended, it is no longer running, as the owner reads it.
     assert _tell(root, task_id, "ended") == {"status": "refused", "reason": "target_unknown"}
     assert routing_refusal_cause("steer_task", "needs_manual_target", "presence_author_closed") == (
