@@ -1476,9 +1476,9 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
         if retry_msg is None and (sized and ctx.accumulated_usage.get("_last_llm_error_kind") == "request_too_large" or cited_limit_refusal(
                 ctx.accumulated_usage, _loop().last_physical_attempt_capture(), fit.measurement, ctx.context_fit_plan)):
             ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow"
-        if retry_msg is None and ctx.accumulated_usage.get("_last_llm_error_kind") == "request_too_large":
-            ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow"  # of the reply alone: it cuts nothing, and the miss that
-            break  # opened this recovery stays the round's, for a renewal and its last step
+        if retry_msg is None and ctx.accumulated_usage.get("_last_llm_error_kind") in ("request_too_large", "quota_exhausted"):
+            ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow"  # of the reply alone, or of the price: it cuts nothing, and
+            break  # the miss that opened this recovery stays the round's, for a renewal and its last step, which asks for less
         if retry_msg is not None or str(ctx.accumulated_usage.get("_last_llm_error_kind") or "") != "context_overflow":
             return (retry_msg, cost, ctx.active_context_mode) if retry_msg is not None else lapse_round_refusal(ctx, cost)
         refused = ctx.accumulated_usage.get(REFUSED_CANDIDATE_KEY)

@@ -858,26 +858,28 @@ def test_a_renewed_work_waits_for_no_spare_the_network_could_not_reach(long_work
     assert renewed and all(renewed) and waited == [] and (sent[-1].model, sent[-1].mode) == ("primary", "low")
 
 
-@pytest.mark.parametrize("ends", ["a-short-failure", "a-word-about-the-reply-alone"])
+@pytest.mark.parametrize("ends", ["a-short-failure", "a-word-about-the-reply-alone", "a-word-about-its-price"])
 def test_a_work_at_its_wall_outlives_an_end_of_the_asked_request_that_is_no_word_on_its_size(long_work, ends):
     """At the wall this host stops a request before it is sent; what goes out then, cut or past the estimate, is the first one
     the provider sees in that round. An overloaded server is asked again, as of any first request. An answer that only the reply
-    is too large for the room left says nothing of my reads: they stand, and the refusal that opened the recovery is still
-    the round's, so its last step takes the work on in Nano."""
+    is too large for the room left, or that the money left does not cover this request, says nothing of my reads: they stand,
+    and the refusal that opened the recovery is still the round's, so its last step takes the work on in Nano, whose request
+    is smaller and asks for a smaller reply."""
     work, met = long_work.begin(300_000), []
 
     def turn(size, _kwargs):
-        if ends == "a-word-about-the-reply-alone" and size + (8_192 if work.sent[-1].mode == "nano" else 65_536) > 300_000:
-            _refuse(400, "invalid_request_error", "The requested max_tokens is too large for the remaining space.")
+        if ends.startswith("a-word") and size + (8_192 if work.sent[-1].mode == "nano" else 65_536) > 300_000:
+            _no_money() if "price" in ends else _refuse(400, "invalid_request_error", "The requested max_tokens is too large for the remaining space.")
         if ends == "a-short-failure" and work.refused and size not in met and (not met or size > 300_000 - 65_536):
             met.append(size)
             _refuse(503, "overloaded", "The server is overloaded, try again.")
 
-    sent = work.live(turn, *work.readings(6 if ends == "a-short-failure" else 4, size=199_000), loop_world.DONE)
+    look = loop_world.call("list_files", {"path": "."}, "list")  # and it still works after that round, not only wraps up
+    sent = work.live(turn, *work.readings(6 if ends == "a-short-failure" else 4, size=199_000), look, loop_world.DONE)
     if met:  # once a cut request, once a whole one past the estimate
         assert met[0] <= 300_000 - 65_536 < met[1] and "nano" not in {row.mode for row in sent} and work.lines == []
     else:
-        assert sent[-1].mode == "nano" and _whole(sent[-1], 4) == [0, 1, 2, 3]
+        assert [row.mode for row in sent[-2:]] == ["nano", "nano"] and _whole(sent[-1], 4) == [0, 1, 2, 3]
 
 
 def test_a_server_that_counts_exactly_only_the_second_time_has_refused_by_its_own_word(long_work, monkeypatch):
