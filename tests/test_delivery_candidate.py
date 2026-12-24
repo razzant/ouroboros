@@ -739,41 +739,49 @@ def test_quiz_answer_and_parent_message_reopen_a_sealed_root_for_owner_follow_up
     """P1-6(g), pinned at the production seam (loop_delivery's post-answer admission
     drain): an owner quiz answer at a root and a parent's task message to a child grow
     the directive corpus, so a sealed root (``_release_for_owner_followup``) is reopened
-    and another round runs; a host system frame (a settled plan wave) changes nothing."""
+    and another round runs; a host system frame (a settled plan wave) changes nothing.
+    The release runs inside the admission lock and is told so (the lock is not recursive);
+    local intake reopens only while the agent is still busy with this task."""
     import threading
 
     from ouroboros.owner_mailbox import KIND_QUIZ_ANSWER, write_owner_message, write_task_message
     from tests.test_delivery_forced_finalization import _forced_test_context
 
-    def run(write_followups):
+    def run(write_followups, *, busy=True):
         loop, registry, ctx, trace = _forced_test_context(tmp_path / str(len(released_runs)))
         drive = ctx.drive_root
         monkeypatch.setattr(loop, "_compute_subagent_handoff", lambda *_a, **_k: None)
         monkeypatch.setattr(loop, "_maybe_inject_finalization_nudges", lambda *_a, **_k: False)
         monkeypatch.setattr("ouroboros.tools.review_result.result_review_at_delivery", lambda *_a, **_k: False)
-        released = []
-        monkeypatch.setattr(loop, "_release_for_owner_followup",
-                            lambda *a, **k: released.append((a, k)))
+        released, lock = [], threading.Lock()
+        monkeypatch.setattr("ouroboros.delivery_seal._release_for_owner_followup",
+                            lambda *_a, **k: released.append((lock.locked(), k)))
         registry._ctx._task_acceptance_sealed_fence_token = "sealed-root"
-        registry._ctx.owner_message_admission_lock = threading.Lock()
-        registry._ctx.owner_message_admission_agent = SimpleNamespace(
-            _accepting_owner_messages=True, _busy=True, _current_task_id="parent1")
+        registry._ctx.owner_message_admission_lock = lock
+        registry._ctx.owner_message_admission_agent = agent = SimpleNamespace(
+            _accepting_owner_messages=True, _busy=busy, _current_task_id="parent1")
         registry._ctx.budget_drive_root = str(drive)
         registry._ctx.task_attempt = 1
         write_followups(drive)
         result = loop._no_tool_final_answer("Final answer.", ctx, trace, registry, queue.Queue(), set(), lambda _m: None)
         released_runs.append(released)
         # A grown corpus forces another round (None); an unchanged one delivers the answer.
-        return released, [row["source"] for row in getattr(registry._ctx, "_owner_directives", [])], result
+        return (released, [row["source"] for row in getattr(registry._ctx, "_owner_directives", [])], result,
+                agent._accepting_owner_messages)
 
     released_runs: list = []
+    under_the_lock = [(True, {"admission_locked": True})]
     quiz = "[Owner quiz answer] quiz q1 — asked t0, answered t1.\nThe owner chose option 2: postgres"
-    calls, sources, result = run(lambda drive: write_owner_message(drive, quiz, task_id="parent1", msg_id="qa-1", kind=KIND_QUIZ_ANSWER))
-    assert len(calls) == 1 and sources == ["owner_quiz_answer"] and result is None
-    calls, sources, result = run(lambda drive: write_task_message(drive, "Use the Q3 numbers only", "parent1",
-                                                                  source_task_id="root-0", msg_id="pm-1"))
-    assert len(calls) == 1 and sources == ["principal_task_message"] and result is None
-    calls, sources, result = run(lambda drive: write_task_message(
+
+    def answer_quiz(drive):
+        write_owner_message(drive, quiz, task_id="parent1", msg_id="qa-1", kind=KIND_QUIZ_ANSWER)
+
+    assert run(answer_quiz) == (under_the_lock, ["owner_quiz_answer"], None, True)
+    assert run(answer_quiz, busy=False) == (under_the_lock, ["owner_quiz_answer"], None, False)
+    calls, sources, result, accepting = run(lambda drive: write_task_message(drive, "Use the Q3 numbers only", "parent1",
+                                                                             source_task_id="root-0", msg_id="pm-1"))
+    assert (calls, sources, result, accepting) == (under_the_lock, ["principal_task_message"], None, True)
+    calls, sources, result, accepting = run(lambda drive: write_task_message(
         drive, "Plan review wave abcd1234: 3 released reviewer slot(s) settled", "parent1",
         source_task_id="parent1", provenance="system", msg_id="sys-1"))
-    assert calls == [] and sources == [] and result is not None
+    assert calls == [] and sources == [] and result is not None and accepting is False

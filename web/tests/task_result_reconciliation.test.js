@@ -1154,7 +1154,7 @@ test('a nested child settles alone; its open parent child keeps working', async 
         await fx.start();
         fx.child('grandchild', 'child');
         await fx.hydrate();
-        assert.deepEqual([fx.chip('grandchild'), fx.chip('child')], [['1', 'Failed'], ['0', 'Working']]);
+        assert.deepEqual([fx.chip('grandchild'), fx.chip('child')], [['1', 'Stopped'], ['0', 'Working']]);
         assert.deepEqual([fx.readsOf('grandchild'), fx.readsOf('child')], [1, 0]);
     } finally { fx.close(); }
 });
@@ -1242,7 +1242,7 @@ for (const newer of ['activity', 'listed', 'finished', 'destroyed', 'disconnecte
             if(newer==='disconnected') {fx.connected=false;fx.handlers.get('close')();}
             fx.gate=null; release(); await tick(); await tick();
             assert.equal(child.dataset.finished,newer==='finished'?'1':'0');
-            if(newer==='finished') assert.equal(fx.chip('child')[1],'Failed');
+            if(newer==='finished') assert.equal(fx.chip('child')[1],'Stopped');
             if(newer==='activity') {await fx.hydrate();assert.equal(fx.chip('child')[0],'1');}
         } finally {Date.now=priorNow; release?.();fx.close();}
     });

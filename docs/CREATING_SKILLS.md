@@ -2620,9 +2620,9 @@ Inside the router's call, and inside a tool call made for a task:
   "truncated", "usage"}` (`usage`: `input_tokens`, `output_tokens`, `cost_usd`, each `None` when unknown), paid from
   the calling work's budget.
 - `api.read_source(ref, *, start=0, limit=None)` (permission `read_sources`) reads `"work"` or a granted ref from
-  this invocation. Join `text` slices via `next` before parsing JSON. A message read can give a verified Reply ref;
-  read that target separately and use its kind to distinguish published terms from a recorded answer. Non-text
-  files report `text_unavailable`. Use the source contract above for page fields and further references.
+  this invocation. Join `text` slices via `next` before parsing JSON. Read a message's verified Reply ref separately;
+  its kind distinguishes published terms from a recorded answer. MultiBrain letter parts give no ref (`reply` gap).
+  Non-text files report `text_unavailable`. See the source contract above for page fields and links.
 
 Both calls are synchronous; call them off the event loop in process. Bindings end when the handler returns, including
 in a child before async cleanup, and expired calls cannot answer. Registration, routes, WebSocket handlers,

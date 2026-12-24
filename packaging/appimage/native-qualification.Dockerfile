@@ -27,9 +27,9 @@ RUN curl -fLsS https://github.com/astral-sh/uv/releases/download/0.13.13/uv-x86_
     && echo 'f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9  /tmp/uv.tar.gz' | sha256sum -c - \
     && tar -xzf /tmp/uv.tar.gz -C /opt && ln -s /opt/uv-x86_64-unknown-linux-gnu/uv /usr/local/bin/uv
 FROM common AS desktop
-# libGL/libEGL/libGLESv2 (libglvnd), Mesa, gbm and drm are the declared host
-# graphics ABI. The shipped libepoxy aborts when a non-GLX GLES2 context needs
-# libGLESv2.so.2 and dlopen fails (run 39636484833 had no libgles2).
+# libGL/libEGL/libGLESv2 (libglvnd), Mesa, gbm, drm and the C++ runtime and Wayland
+# client that Mesa brings are the declared host graphics ABI. Without libGLESv2.so.2
+# the shipped libepoxy aborts (run 39636484833 had no libgles2).
 RUN apt-get install -y --no-install-recommends xvfb openbox wmctrl x11-utils x11-apps \
     dbus-x11 fonts-dejavu-core libgl1-mesa-dri libgl1 libegl1 libgles2 libgbm1 libdrm2 imagemagick \
     && for package in libwebkit2gtk-4.1-0 libgtk-3-0 gir1.2-webkit2-4.1 python3-gi; do \

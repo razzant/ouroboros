@@ -46,7 +46,7 @@ I extend frozen client and code contracts (§11.1, `ouroboros/contracts/`) by ex
 | `SkillManifest` — frontmatter (`parse_skill_manifest_text()`, warning-only `validate()`), `scheduled_tasks`, `conflicts`, `presence:` (`presence_profile.py`), granted `context_snapshot` (§6), `always_in_context`, `secret_fields` | `ouroboros/contracts/skill_manifest.py` | `tests/test_contracts.py` |
 | `record_contract` — JSONL passport (`RECORD_CONTRACT_VERSION`, correlation ids, planes, rotation, replica and money rules) | `ouroboros/contracts/record_contract.py` | `tests/test_record_contract.py`, `tests/test_monitoring_examples.py` |
 | `schema_versions` — opt-in `_schema_version` (`with_schema_version`/`read_schema_version`) on extension `health.json`, projects registry/bindings, presence bindings | `ouroboros/contracts/schema_versions.py` | `tests/test_contracts.py` |
-| Reply — `reply_to` target + optional `reply_excerpt` (`reply_to.excerpt`: sender text + UTF-16 offset) | `ouroboros/chat_references.py` | `tests/test_reply_transports.py`, `tests/test_chat_references.py` |
+| Reply — `reply_to` row or letter part; row-only `reply_excerpt` (text + UTF-16 offset in `reply_to.excerpt`) | `ouroboros/chat_references.py`, `ouroboros/peer_letter_reply.py` | `tests/test_reply_transports.py`, `tests/test_chat_references.py`, `tests/test_peer_letter_reply.py` |
 
 ### 11.2 What is NOT frozen (intentionally)
 

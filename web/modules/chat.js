@@ -35,7 +35,7 @@ import { createMainWaiting } from './main_waiting.js';
 import { createHostStart } from './host_starting_status.js';
 import { createModelWaitController, isModelWaitReference } from './model_wait.js';
 import { acceptLiveFrame, applyCardEnding, attemptOf, childFailureLine, childLifecycleWriter, SUBAGENT_LIFECYCLE_EVENTS, reconcileFailedChildDetail, cardDetailReader, cardMetricFacts, closingLine, foldCardMetrics, grantStop, hydrateOpenSettledChild, hydrateRevealedCard, hydrateRevealedChildren, lateEnding, markBusy, newerSince, noteCardGap, noteCardLane, noteHandoverAttempt, outlivesStop, owesToolProof, readCardDetail, readLineFull, readMissingCardDetail, refreshSettledCardDetail, releaseStop, replayedTerminalRecords, revokeStop, scopeQualifies, syncClosingSentence, syncSettledItems, terminalChildFrame } from './settled_card.js';
-import { createQuietCards, noteOrigin, paintOrigin, resayOrigin } from './task_origin.js';
+import { createQuietCards, noteOrigin, noteQuiet, paintOrigin, quietFacts, resayOrigin } from './task_origin.js';
 import { createChatReadingPosition } from './chat_reading_position.js';
 import { createRowSleep } from './chat_row_sleep.js';
 import { onRefit } from './text_fit.js';
@@ -61,6 +61,7 @@ import {
     taskDoneIsTerminal,
     taskTerminalSummary,
     taskTerminalPhase,
+    toldNobody,
 } from './log_events.js';
 import { admissionRefusalRow, cardExecutorChip, keepStickyExecutorChip } from './executor_card_facts.js';
 import {
@@ -144,6 +145,8 @@ import {
     formatMsgTime,
     getOrCreateChatSessionId,
     isForegroundLiveCard,
+    noteObservedEnding,
+    observedCauseOf,
     isReplayEvidenceRow,
     isTerminalTaskPhase,
     bindLiveCardTimeline,
@@ -767,7 +770,8 @@ export function createChatInstance({
     // or its sole head (owner 01.11, A); a held cause stays.
     function syncCardHeadline(record) {
         const title = cardTitle(record);
-        const line = record.finished && !record.isSubagent && record.wakeSummary ? closingLine(record, title) : record.collapsedActivity;
+        const line = record.finished && !record.isSubagent && record.wakeSummary ? closingLine(record, title)
+            : observedCauseOf(record) || record.collapsedActivity;
         if (record.titleEl.textContent !== title) { record.titleEl.textContent = title; portals.relabel(record); }
         paintOrigin(record);  // the name may already say the place
         const failure = childFailureLine(record);
@@ -894,13 +898,14 @@ export function createChatInstance({
             const anchored = markReviewAnchor(record);
             if (record.cancelPendingPolicy) return anchored;
             const view = taskTerminalSummary({ ...fact, task_phase: 'finalizing' });
-            record.observedOutcome = portals.summary(record, fact, view).observedOutcome || record.observedOutcome;
+            noteObservedEnding(record, portals.summary(record, fact, view));
             record.finalizingHold = true;
             const desired = desiredLiveCardPhase(record);
             const phased = setLiveCardPhase(
                 record, desired.phase, desired.text, desired.className, desired.secondary,
             );
-            return Boolean(anchored || phased);
+            const said = syncCardHeadline(record);
+            return Boolean(anchored || phased || said);
         });
     }
 
@@ -1614,7 +1619,7 @@ export function createChatInstance({
         if (summary.continueRequester) record.continueRequester = summary.continueRequester;
 
         // Only task facts own the outcome chip under a hold; failed tools are diagnostics.
-        if (summary.observedOutcome && !record.finished) record.observedOutcome = summary.observedOutcome;
+        noteObservedEnding(record, summary);
         const desiredPhase = desiredLiveCardPhase(record, closedPhase || (record.finished ? summary.phase || 'done' : ''));
         setLiveCardPhase(record, desiredPhase.phase, desiredPhase.text, desiredPhase.className,
             desiredPhase.secondary);
@@ -1710,7 +1715,7 @@ export function createChatInstance({
         const wasFinished = record.finished;
         record.finished = true;
         record.finalizingHold = false;
-        const presentation = taskPresentation(phase || 'done', record.quietEffective ?? record.historicalTerminal?.quiet_effective);
+        const presentation = taskPresentation(phase || 'done', toldNobody(record));
         setLiveCardPhase(record, presentation.phase, presentation.headline);
         syncCardHeadline(record); renderLiveCardMeta(record);
         settleLiveCard(record, wasFinished);
@@ -1734,7 +1739,7 @@ export function createChatInstance({
         const finalizing = msg?.task_phase === 'finalizing' || msg?.outcome_final === false;
         // `currentOutcome` marks the host's composed selected ending: the count it carries is a record.
         changed = noteToolMetrics(taskId, msg, rawTs, { recorded: currentOutcome }) || changed;
-        msg = { quiet_effective: record.quietEffective ?? record.historicalTerminal?.quiet_effective, ...msg };
+        msg = { ...quietFacts(record), ...msg };
         const view = portals.summary(record, msg, taskTerminalSummary(msg));
         changed = noteTaskDetails(record, msg) || changed;
         if (finalizing && !record.finished) record.finalizingHold = true;
@@ -1915,8 +1920,10 @@ export function createChatInstance({
         return updated;
     }
 
+    const drawLetter = row => letterRow(row, messagesDiv, addMessage, liveCardRecords, replies, roomVisit);
     function updateLiveCardFromLogEvent(evt) {
         if (!evt) return false;
+        if (drawLetter(evt)) return true;
         const eventType = evt.type || evt.event || '';
         const progress = eventType === 'send_message' && evt.is_progress === true;
         if (evt.system_type === 'task_checkpoint' || (progress && evt.card_row)) {
@@ -2162,7 +2169,7 @@ export function createChatInstance({
                         addStoredRow(msg, taskId, { evidenceRef: cardRowEvidenceRef(msg) });
                         continue;
                     }
-                    if (letterRow(msg, messagesDiv, addMessage, liveCardRecords)) continue;
+                    if (drawLetter(msg)) continue;
                     if (msg.is_progress) {
                         // Progress-only/failed tasks still anchor at their first event.
                         insertCardIfNeeded(taskId);
@@ -2219,7 +2226,7 @@ export function createChatInstance({
                     _historyRow = detail;
                     applyCardEnding(record, stamp, readOrder);
                     if (knownChild(tid)) { routeSubagentTerminalToCard(tid, detail, false, phase); continue; }
-                    record.quietEffective = detail.quiet_effective ?? record.quietEffective;
+                    noteQuiet(record, detail);
                     insertCardIfNeeded(tid);
                     if (rich) appendTaskSummaryToLiveCard(detail, { currentOutcome: true, drawn });
                     else { applySuggestedName(detail, tid);
@@ -2438,9 +2445,8 @@ export function createChatInstance({
             forceStick: true, reply,
             attachments: views,
         });
-        // Only the host's saved echo proves acceptance: every message's frame stays (a bare slash command is a
-        // command); a queued one is the socket queue's until it is written.
-        if (views.length || frame.reply_excerpt || !text.startsWith('/')) unconfirmed.track({ ...frame, client_message_id: result.clientMessageId },
+        // Keep letter Replies until saved, even when their text looks like a command.
+        if (views.length || frame.reply_excerpt || frame.reply_to?.letter_part || !text.startsWith('/')) unconfirmed.track({ ...frame, client_message_id: result.clientMessageId },
             { views, reply, ts: sentTs, queued: result?.status === 'queued' });
         // Chat sends carry their minted client_message_id.
         const pendingId = result?.clientMessageId || '';
@@ -3051,7 +3057,7 @@ export function createChatInstance({
                 return settled(Boolean(portals.row(msg, msg.content, { taskId: explicitTaskId })));
             }
             learnSubagentLineage(msg);
-            if (letterRow(msg, messagesDiv, addMessage, liveCardRecords)) return settled(true);
+            if (drawLetter(msg)) return settled(true);
             if (msg.is_progress) {
                 showTaskIncidentToast(msg);
                 if (SUBAGENT_LIFECYCLE_EVENTS.has(String(msg.subagent_event || '').toLowerCase())) reread();  // members

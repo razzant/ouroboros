@@ -256,8 +256,10 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
         return root?.hidden ? episodeCard(root) : record?.isSubagent || root?.dataset.rowAddress === address ? root : null;
     }
 
-    // A task quote lands on that card; an exact row must instead land on the line itself.
-    function exact(address, id = '') {
+    // A task quote lands on that card; an exact row must instead land on the line itself. What no row's address names
+    // (a letter's part) is found by its own `find`.
+    function exact(address, id = '', find = null) {
+        if (find) return reveal(find());
         if (address.startsWith('task:')) { stand(records.get(address.slice(5))); return reveal(cardOf(address)); }
         // A row is drawn under its address's first 12 hex. A longer digest names it only through the host's read, which
         // matches all of it (chat_chain.resolve_row) and brings back that row's id (`id`, from its caller's anchor):
@@ -265,7 +267,7 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
         const hash = address.startsWith('row:') ? address.lastIndexOf('#') : -1;
         const drawnAs = hash < 0 || address.length <= hash + 13 ? address : id ? address.slice(0, hash + 13) : '';
         const opened = new Map();
-        function find() {
+        function drawn() {
             const nodes = [...feed.querySelectorAll('[data-row-address], [data-history-id]')].filter(node =>
                 !elsewhere(node) && node.dataset.portal !== '1');
             // A gallery tile owns both identities and includes its filename and caption; its wrapper may hold other rows.
@@ -273,7 +275,7 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
             return matches.find(node => node.matches?.('.chat-gallery-item, .chat-file-item')) || matches[0]
                 || (id && nodes.find(node => node.dataset.historyId === id && !node.dataset.rowAddress)) || null;
         }
-        let target = find();
+        let target = drawn();
         if (!target) {
             // A collapsed child card keeps an evolving System line by its source row (`sourceHistoryId`) and the
             // address a Reply to it names (`replyAddress`), never by `historyId` once the page is read again.
@@ -290,7 +292,7 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
                 if (!throughMap(owner.root, holder)) disclose(owner, opened);
                 if (owner.episodeDisclosure) owner.episodeDisclosure.open = true;
             }
-            target = find();
+            target = drawn();
         }
         return reveal(target, opened);
     }
@@ -315,14 +317,15 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
         // Reply's caller claims once before any I/O and carries that intent across destination lookup.
         // Task references keep their work-card semantics; only row references require an exact node.
         // A failed read keeps its typed error (the host's reason code); `left`: a page was drawn without it.
-        async reference(address, isCurrent, prepared = null) {
-            const result = await read(isCurrent, wanted => pager.around(address, wanted, prepared), false);
+        // `ready(page, signal)` reads what the landing needs beyond that page, before it is drawn (pager `around`).
+        async reference(address, isCurrent, prepared = null, find = null, ready = null) {
+            const result = await read(isCurrent, wanted => pager.around(address, wanted, prepared, ready), false);
             if (!result) return null;
             if (result.status === 'anchor') return result.anchor;
             if (result.status === 'error') return { state: 'unknown', error: result.error };
             if (result.status !== 'applied') return { state: 'unknown' };
             const target = address.startsWith('task:') ? landing(address.slice(5), result.anchor)
-                : result.anchor?.row_address === address ? exact(address, result.anchor.history_id) : null;
+                : result.anchor?.row_address === address ? exact(address, result.anchor.history_id, find) : null;
             return target ? { target } : { state: 'unavailable', left: true };
         },
         // Where a return goes: the passage on screen, the page of the reader's chain that holds it (read again

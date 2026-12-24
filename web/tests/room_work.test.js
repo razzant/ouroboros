@@ -2311,6 +2311,30 @@ for (const asPanel of [false, true]) for (const [words, expected] of [
     } finally { shade?.destroy(); restoreDom(prior); }
 });
 
+test('a Project\'s latest task that was cut off says why while its wrap-up still runs, never its last step', () => {
+    const { prior, mount } = installDom();
+    let shade;
+    try {
+        const node = (cls, parent) => { const el = document.createElement('div'); el.className = cls; parent.appendChild(el); return el; };
+        const panel = node('project-panel', mount), page = node('page', panel), header = node('project-panel-bar', page);
+        page.closest = selector => selector === '.project-panel' ? panel : null;
+        const titleRow = node('app-page-title-row', node('app-page-title-block', header));
+        const badge = node('status-badge', node('app-page-actions', header)), messages = node('chat-messages', page);
+        const record = { root: node('chat-live-card', messages), groupId: 't-run', phase: 'working', finalizingHold: true, collapsedActivity: 'Reading the map.',
+            observedOutcome: 'cancelled', observedCause: { outcome: 'cancelled', text: 'The workers restarted.' } };
+        shade = createRoomWork({ page, statusBadge: badge, messagesDiv: messages, asPanel: true,
+            ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} },
+            works: () => workState([]), liveCardRecords: new Map([['t-run', record]]), pendingSubmissions: new Map() });
+        titleRow.children.find(el => el.classList.contains('rw-trigger')).click();
+        const list = header.children.find(el => el.classList.contains('rw-shade-anchor')).children[0].querySelector('.rw-list');
+        const focus = () => list.querySelector('.rw-focus');
+        assert.deepEqual([focus().textContent, focus().hidden], ['The workers restarted.', false]);
+        Object.assign(record, { finalizingHold: false, observedOutcome: '', observedCause: null });
+        shade.update(); nextFrame();
+        assert.equal(focus().hidden, true, 'a task still at work says no closing words');
+    } finally { shade?.destroy?.(); restoreDom(prior); }
+});
+
 test('a settled row of a work named by its closing sentence says the longer line once, as its name; another name keeps its line', () => {
     const line = 'Проверил оба формата, в т. ч. таблицы.';
     const cut = 'Проверил оба формата, в т.';
