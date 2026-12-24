@@ -581,7 +581,7 @@ def test_a_long_selection_runs_its_xdist_pass_in_parts_that_hold_every_test_once
 
 def test_the_post_merge_check_owes_every_part_of_the_xdist_pass(tmp_path):
     """A part is a pass of its own there: its reds are read, one that did not run is a problem, and while a part is
-    unaccounted for no expected failure settles, since a test of that part may share its public id."""
+    unaccounted for this run settles no expected failure, since a test of that part may share its public id."""
     from scripts import post_merge_check as pmc
     from tests.test_post_merge_check import HEAD, _bound_inventory, _identified, _row, _selection, _whole, _xfail
 

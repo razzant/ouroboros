@@ -51,7 +51,7 @@ LINT_ARGS = ("check", "--select", "F", "--output-format", "json", "--exit-zero")
 SIZE_DECLARATIONS = (r"^[[:space:]]*@pytest\.mark\.size_ratchet([^[:alnum:]_]|$)",
                      r"^[[:space:]]*pytestmark[[:space:]]*[:=].*pytest\.mark\.size_ratchet([^[:alnum:]_]|$)")
 ZERO_SHA = "0" * 40
-# Retry, probe and re-check sessions keep the per-test bound of both selected passes
+# Retry, probe and re-check sessions keep the per-test bound of the selected passes
 # (ouroboros/preflight_runner.py SERIAL_PASS_FLAGS). On Linux SIGALRM fails only the hung test;
 # on Windows the thread method ends the session, whose journal still names the test that was
 # running. Either way a hang ends as a named failure instead of the job's timeout, and a module
@@ -921,7 +921,7 @@ def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, s
                                                  all(value == "success" for value in outcomes_by_lane.values())):
         record["problems"].append("the battery outcome disagrees with its passes (read the inventory/floor diagnostics)")
     if not record["problems"] and not any(calls.values()):
-        record["problems"].append("both selected passes collected zero tests")
+        record["problems"].append("the selected passes collected zero tests")
     record["selection_executed"] = not record["problems"] and not record["not_run"]
     findings = lint() if lint is not None else {}
     record["lint_checked"] = lint is not None and findings is not None

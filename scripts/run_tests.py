@@ -370,7 +370,7 @@ def _retain_selected_evidence(root: pathlib.Path) -> None:
 
 def _parts(files) -> dict:
     """The xdist pass of a selected run by label: whole, or in parts of at most ``_PASS_MODULES`` modules that run one after
-    another, each in workers of its own. Every part takes each n-th module, so that they last about as long."""
+    another, each in workers of its own. Every part takes each n-th module, so that they hold as many."""
     from ouroboros.preflight_runner import _preflight_pass_specs
 
     workers = _preflight_pass_specs()[0].parallel  # the one-process rollback (OUROBOROS_PREFLIGHT_SERIAL) has none to fill
