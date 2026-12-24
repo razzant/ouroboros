@@ -16,7 +16,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import drive_pass, headless, maintenance, maintenance_jobs, store, store_import, task_custody, task_results
+from ouroboros import (drive_pass, headless, maintenance, maintenance_jobs, store, store_connections, store_import,
+                       task_custody, task_results)
 from ouroboros.store import StoreBusy
 from supervisor import queue, queue_transitions, workers
 from tests._store_shared import seed_result
@@ -92,7 +93,9 @@ def test_a_real_child_moves_what_ended_and_keeps_what_this_process_knows_to_live
     from tests.test_evidence_packs import REPO
 
     done, read = _finished(root, "done"), _finished(root, "read")
-    task_results.write_task_result(read, "read", "completed", ts=OLD)  # a store of its own, which this process reads
+    task_results.write_task_result(read, "read", "completed", ts=OLD)  # a store of its own, which this process reads ...
+    store_connections.close_connections_under(read)  # ... with nothing left in its log: only this process can say it does
+    assert not store._has_wal_frames(store.store_path(read))
     works = _finished(root, "works")
     helper = _finished(root, "helper", root_task_id="lead", parent_task_id="lead")
     seed_result(root, "lead", {"status": "completed", "ts": OLD})
@@ -327,6 +330,9 @@ def test_a_pass_that_failed_is_owed_until_one_ends(root):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr("ouroboros.task_store.DRIVE_RETENTION_BATCH", 0)
         assert maintenance.due(root, lane=drive_pass.LANE) == ["drive_settlement"], "many of them do: a pass records its place"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(store, "TERMINAL_WRITES", "a counter that is gone")
+        assert maintenance.due(root, lane=drive_pass.LANE) == ["drive_settlement"], "no count says what was written since"
     task_results.write_task_result(root, "worked", "completed", result="done")
     assert maintenance.due(root, lane=drive_pass.LANE) == ["drive_settlement"]
     drive_pass.run_pass(root)
@@ -499,6 +505,30 @@ def test_words_only_the_server_may_settle_are_asked_of_it(root, monkeypatch):
             outcome = _settle(root, "helper", drive, server)
         assert (outcome["status"], drive.exists()) == (status, status == "retained"), outcome
         assert outcome["reason"] == ("owner_receipt_owed" if said is None else "")
+
+
+def test_the_update_door_waits_for_an_answer_under_way(root, monkeypatch):
+    """The door ends the child; its lane may be writing a receipt for it, or hold the queue lock for it, a moment longer."""
+    from ouroboros import unanswered_owner_mail
+
+    asked, answer, child = threading.Event(), threading.Event(), _Child()
+    child.pid = 1
+    monkeypatch.setattr(unanswered_owner_mail, "settle_unanswered_owner_words",
+                        lambda *_a, **_k: asked.set() or answer.wait(60) and 0)
+    monkeypatch.setattr(maintenance, "due", lambda *_a, **_k: ["drive_settlement"])
+    monkeypatch.setattr(maintenance, "spawn_maintenance_job", lambda *_a, **_k: child)
+    lanes = maintenance.MaintenanceChildren()
+    lanes.request(lane=drive_pass.LANE)
+    assert lanes.drives.tick(root, Path.cwd(), owed_only=True)
+    child.questions.write(b'{"ask":"words","task":"done"}\n')
+    child.questions.close()
+    assert asked.wait(30)
+    child.gone.set()
+    assert lanes.settle(0) == [drive_pass.LANE]
+    answer.set()
+    lanes.drives._thread.join(30)
+    assert lanes.settle(0) == []
+    child.answers.close()
 
 
 def test_a_closing_server_lets_nothing_more_move(root):

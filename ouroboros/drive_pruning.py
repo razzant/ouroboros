@@ -65,11 +65,12 @@ def layout_at_rest(parent: pathlib.Path, base: pathlib.Path, rest: Dict[str, Any
         return True
     days = _resolve_retention_days(None)
     basis, cutoff = layout_basis(parent, base, days), age_cutoff(days, None)
-    if (_moved_inputs(rest.get("basis"), basis) == {"terminal"}
-            and int(basis["terminal"] or 0) - rest["basis"]["terminal"] <= DRIVE_RETENTION_BATCH
-            and not _changed_drives(base, parent, rest["basis"]["terminal"])):
-        basis = rest["basis"]
-    return _rests(rest, basis, cutoff)
+    if _rests(rest, basis, cutoff):
+        return True
+    if _moved_inputs(rest.get("basis"), basis) != {"terminal"} or not _rests(rest, rest["basis"], cutoff):
+        return False
+    seen = rest["basis"]["terminal"]
+    return 0 <= int(basis["terminal"] or 0) - seen <= DRIVE_RETENTION_BATCH and not _changed_drives(base, parent, seen)
 
 
 def record_drive_arrival(canonical: pathlib.Path, base: pathlib.Path, task_id: str) -> bool:

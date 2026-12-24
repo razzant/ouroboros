@@ -715,10 +715,11 @@ class MaintenanceChild:
 
     def unsettled(self) -> bool:
         """Something of this lane can still run or launch: a published child whose handle reports no exit, or a
-        launch in flight. A lane thread reading job facts, a report or a log row is neither."""
+        launch in flight. A lane thread reading job facts, a report or a log row is neither; the drives lane's answers its
+        child, writes receipts for it and can hold the queue lock for it: it has settled once it lets go of the child."""
         with self._lock:
             process, launching = self._process, self._launching
-        return launching or (process is not None and process.poll() is None)
+        return launching or (process is not None and (process.poll() is None or self._lane == drive_pass.LANE))
 
     def bind_hold(self, held: Callable[[], bool]) -> None:
         """One lane takes the binding like the collection (``MaintenanceChildren.bind_hold``)."""
@@ -890,8 +891,8 @@ class MaintenanceChildren:
     def settle(self, window_sec: float) -> List[str]:
         """The update door's handoff, called with the hold already in force and before any author is interrupted.
         Every published child is asked to end, all of them before any wait; then one window for all lanes waits
-        for exactly what can still run or launch (``MaintenanceChild.unsettled``), never for a lane thread, a
-        report or a log row. Returns the lanes still unsettled, [] on a quiet install without waiting. Nothing
+        for exactly what can still run or launch (``MaintenanceChild.unsettled``), never for a lane thread that
+        only reads a report or writes a log row. Returns the lanes still unsettled, [] on a quiet install without waiting. Nothing
         here latches: the terminal ``stop`` stays the only one-way door."""
         for lane in self._lanes:
             lane.end_for_update()
