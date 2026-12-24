@@ -188,7 +188,7 @@ def provider_slot_proposals(settings: dict, *, by_key_only: bool = False) -> dic
     routed local while Main is not, whose shipped id is then a route the install runs (for
     Fallbacks the only chain entry). The same blanks, whatever the access, while Main names a
     named row that is gone (``_main_row_gone``: its removal recruits no other key) or runs local
-    beside several named keys and no built-in one. Otherwise the shipped defaults. Each proposal
+    under an id that names none of several named keys. Otherwise the shipped defaults. Each proposal
     names its kind's ``proposal_connection`` (the built-in key first, else the only named one).
     Several named ones and no built-in: the key the owner's Main names; before that choice the shipped
     spelling, which no key here runs, while Settings asks for it (``main_connection_choice``).
@@ -203,7 +203,7 @@ def provider_slot_proposals(settings: dict, *, by_key_only: bool = False) -> dic
 
     subscription = {} if by_key_only else subscription_slot_defaults(settings)
     local_main, off = _truthy_setting(settings.get("USE_LOCAL_MAIN")), {}
-    if _main_row_gone(settings) or (name is None and local_main):  # Main runs on no key the two could follow
+    if _main_row_gone(settings) or (name is None and local_main):  # Main names no key the two could follow
         off = _network_lanes_off(settings, local_main=local_main)
     if provider:  # its connection's own profile: an OpenAI one on Responses proposes that profile
         defaults = direct_provider_defaults(provider, settings, name)
@@ -236,8 +236,8 @@ def _main_row_gone(settings: dict) -> bool:
 
 
 def _proposal_connection(settings) -> tuple[str, str, str | None]:
-    """``(exclusive direct provider or '', the kind proposals use, its proposal_connection)``; where several named
-    connections leave that None, the serving one Main's route names, if any: a local Main's unused id names none."""
+    """``(exclusive direct provider or '', the kind proposals use, its proposal_connection)``; where
+    several named connections leave that None, the serving one Main's route names, if any."""
     from ouroboros.provider_connections import configured_connections
     from ouroboros.provider_models import parse_model_route, proposal_connection
 
@@ -245,7 +245,7 @@ def _proposal_connection(settings) -> tuple[str, str, str | None]:
     kind = provider or "openrouter"
     name = proposal_connection(kind, settings)
     main = parse_model_route(_setting_text(settings, "OUROBOROS_MODEL"),
-                             use_local=_truthy_setting(settings.get("USE_LOCAL_MAIN")))
+                             use_local=None if _truthy_setting(settings.get("USE_LOCAL_MAIN")) else False)
     if name is None and main.valid and main.kind == kind and (kind, main.connection) in configured_connections(settings):
         name = main.connection  # the owner's Main chose the key; its Light and Fallbacks follow it
     return provider, kind, name

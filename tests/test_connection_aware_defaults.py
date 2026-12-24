@@ -169,23 +169,19 @@ def test_a_local_main_lends_the_helpers_no_router_key_its_id_still_names():
     assert [remote[row_id] for row_id in ids] == [f"openrouter@byok::{model}" for model in models]
 
 
-@pytest.mark.parametrize(("rows", "main"), [
-    ((WORK, HOME), "openai@home::gpt-5.6-sol"),
-    ((BYOK, {**BYOK, "name": "home"}), "openrouter@home::google/gemini-4-hydrogen"),
+@pytest.mark.parametrize(("rows", "connection"), [
+    ((WORK, HOME), "openai@home::"), ((BYOK, {**BYOK, "name": "home"}), "openrouter@home::"),
 ], ids=["direct-keys", "router-keys"])
-def test_a_local_mains_unused_id_picks_no_paying_key_for_light_and_fallbacks(rows, main):
-    """Among several named keys the one a network Main runs on pays for the roles nobody chose. A local Main runs on
-    none of them, whatever id it was chosen under: Light follows it onto this computer and no spare model is named,
-    rather than an id no key here runs. One key alone needs no choice."""
-    connection = main.partition("::")[0] + "::"
-
-    def roles(*rows, local):
-        proposals = provider_slot_proposals(_doc(*rows, OUROBOROS_MODEL=main, USE_LOCAL_MAIN=local, LOCAL_MODEL_SOURCE="/m.gguf"))
+def test_a_local_main_that_names_none_of_several_keys_keeps_light_beside_it(rows, connection):
+    """Beside a local Main under its own name nothing says which of several named keys pays: Light follows Main onto
+    this computer and no spare model is named, rather than ids on a built-in key the install does not hold. An id Main
+    still keeps on one of the keys names that key, and one key alone needs no naming."""
+    def roles(main, *rows):
+        proposals = provider_slot_proposals(_doc(*rows, OUROBOROS_MODEL=main, USE_LOCAL_MAIN=True, LOCAL_MODEL_SOURCE="/m.gguf"))
         return [proposals[key] for key in MODEL_SLOTS[1:]]
 
-    assert roles(*rows, local=True) == ["", ""]
-    assert all(model.startswith(connection) for model in roles(*rows, local=False))
-    assert all(model.startswith(connection) for model in roles(rows[1], local=True))
+    assert roles("qwen", *rows) == ["", ""]
+    assert all(model.startswith(connection) for model in (*roles(f"{connection}fixture", *rows), *roles("qwen", rows[1])))
 
 
 def test_no_row_stands_in_for_a_network_main_that_a_row_would_run_on_this_computer():
