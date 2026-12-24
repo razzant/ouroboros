@@ -53,13 +53,18 @@ def test_has_startup_ready_provider_accepts_any_remote_key_or_local_routing():
 
 def test_a_gigachat_launch_token_alone_starts_the_built_in_connection(monkeypatch):
     """A headless GigaChat holds nothing but the token its client sends with: that is access, so the install starts and
-    every role nobody chose runs there. A blank token and a built-in connection switched off are none."""
+    every role nobody chose runs there. A blank token and a built-in connection switched off are none, and a read bound
+    to another environment asks that one."""
+    from ouroboros.settings_integrity import settings_read_environ
+
     built_in_off = {"OUROBOROS_CONNECTIONS": [{"kind": "gigachat", "name": "default", "enabled": False}]}
     monkeypatch.setenv("GIGACHAT_ACCESS_TOKEN", "launch-token")
     assert has_startup_ready_provider({}) and not has_startup_ready_provider(built_in_off)
     loaded = _loaded({})
     assert [loaded[key] for key in _SLOTS] == ["gigachat::GigaChat-2-Max"] * 3
     assert "launch-token" not in json.dumps(loaded)
+    with settings_read_environ({}):  # another install's document read here: this process's token is no access of its own
+        assert not has_startup_ready_provider({}) and _loaded({})["OUROBOROS_MODEL"] == SETTINGS_DEFAULTS["OUROBOROS_MODEL"]
     for blank in ("", "  "):
         monkeypatch.setenv("GIGACHAT_ACCESS_TOKEN", blank)
         assert not has_startup_ready_provider({})

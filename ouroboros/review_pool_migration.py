@@ -844,8 +844,11 @@ def input_sha256(document: Mapping[str, Any]) -> str:
     fact left out would replay another document's outcome."""
     facts = {key: document.get(key) for key in _SHA_VALUE_KEYS if key in document}
     facts["_present"] = sorted(key for key in _SHA_PRESENCE_KEYS if _text(document, key))
+    from ouroboros.credential_refusal import gigachat_auth_ready
     from ouroboros.provider_connections import configured_connections, connection_rows
 
+    if gigachat_auth_ready({}):  # access the document cannot show: the environment this read is bound to holds it
+        facts["_launch_token"] = True
     if connection_rows(document.get(CONNECTIONS_KEY)):  # without rows the presence keys say it all (same digest)
         # Which connections serve (identity, enabled, ready; never a secret): enabling a named one is a new input.
         facts["_connections"] = configured_connections(document)

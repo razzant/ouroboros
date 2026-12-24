@@ -791,6 +791,20 @@ def test_an_earlier_document_runs_on_its_one_key_and_a_save_writes_that_down(ins
     as_it_runs()
 
 
+def test_each_read_of_an_old_document_takes_the_access_of_its_own_environment(install, monkeypatch):
+    """A comma-list document names no reviewer: its rows come from the access of the read. GigaChat's launch token is
+    access only where the bound environment holds it, and one process reads under more than one, so the decision kept
+    for one read never answers the other."""
+    from ouroboros.settings_integrity import settings_read_environ
+
+    _write(install, {"OUROBOROS_REVIEW_MODELS": "openai/a,openai/b"})
+    monkeypatch.setenv("GIGACHAT_ACCESS_TOKEN", "k")
+    for _again in range(2):
+        assert _pool_targets(cfg.load_settings()) == ["gigachat::GigaChat-2-Max"]
+        with settings_read_environ({}):
+            assert _pool_targets(cfg.load_settings())[0] == SHIPPED[0]
+
+
 # --- C / 3A / 4A: the factory catalog over the effective configuration -------------------
 
 

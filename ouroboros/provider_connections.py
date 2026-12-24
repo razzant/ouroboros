@@ -135,8 +135,8 @@ def _profile_refusal(route: RouteParts, rows: tuple[dict, ...]) -> str:
 
 
 def _has_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...], *, launch: bool = True) -> bool:
-    """Whether the connection carries its credential/endpoint, enabled or not. The built-in GigaChat also has the token
-    its client takes from this process's launch (``credential_refusal``: the one rule both ask), which is no setting:
+    """Whether the connection carries its credential/endpoint, enabled or not. The built-in GigaChat also has the launch
+    token its client would send with (``credential_refusal``: the one rule both ask), which is no setting:
     ``launch=False`` asks what ``read`` alone holds."""
     if _profile_refusal(route, rows):
         return False
