@@ -194,7 +194,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | MCP_TOOL_TIMEOUT_SEC | 60 | Per listing/tool call |
 | OUROBOROS_HUB_CATALOG_URL | `https://raw.githubusercontent.com/razzant/OuroborosHub/main/catalog.json` | Derives two hub rows (non-GitHub raw URL needs `OUROBOROS_SKILL_SOURCES`) |
 | OUROBOROS_CLAWHUB_REGISTRY_URL | `https://clawhub.ai/api/v1` | ClawHub URL |
-| OUROBOROS_SKILL_SOURCES | "" | Skill sources (§13; empty = derived, unwritten) |
+| OUROBOROS_SKILL_SOURCES | "" | Skill sources (§13; absent/`""` = derived, unwritten; `[]`/`"[]"` = none) |
 | OUROBOROS_SKILL_SOURCE_SUGGESTIONS | "" | Build Add-source suggestions (never auto-connected) |
 | OUROBOROS_STARTER_SKILLS | "" | Starter ids (absent/`""` = recommended; `[]`/`"[]"` = none; built-ins before git) |
 | OUROBOROS_STARTER_SKILLS_TURN_ON | true | Enable starter installs when ready (owner Off persists) |
