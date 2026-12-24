@@ -5,7 +5,7 @@ owner-only:
 
 1. ``ouroboros.config.save_settings`` chokepoint refuses elevation without
    ``allow_elevation=True`` (compares on-disk old vs incoming new mode).
-2. ``ouroboros.tools.core._data_write`` refuses writes whose resolved
+2. The file tools refuse writes whose resolved
    absolute path matches ``SETTINGS_PATH`` (handles symlinks /
    case-insensitive filesystems).
 3. ``gateway/settings.py::_merge_settings_payload`` drops ``OUROBOROS_RUNTIME_MODE``
@@ -150,7 +150,7 @@ def test_save_settings_initial_setup_uses_default_baseline(isolated_settings):
 
 
 # ---------------------------------------------------------------------------
-# 2. _data_write block on settings.json
+# 2. File-tool block on settings.json
 # ---------------------------------------------------------------------------
 
 
@@ -165,7 +165,7 @@ def _make_drive_ctx(tmp_path):
 
 def test_data_write_blocks_settings_json(tmp_path, monkeypatch):
     from ouroboros import config as cfg
-    from ouroboros.tools.core import _data_write
+    from tests._file_tools import data_write as _data_write
 
     drive_root = tmp_path / "data"
     drive_root.mkdir()
@@ -182,7 +182,7 @@ def test_data_write_blocks_settings_json(tmp_path, monkeypatch):
 
 def test_data_write_blocks_skill_grants_json(tmp_path, monkeypatch):
     from ouroboros import config as cfg
-    from ouroboros.tools.core import _data_write
+    from tests._file_tools import data_write as _data_write
 
     drive_root = tmp_path / "data"
     drive_root.mkdir()
@@ -200,7 +200,7 @@ def test_data_write_blocks_skill_grants_json(tmp_path, monkeypatch):
 
 
 def test_data_read_supports_line_ranges(tmp_path):
-    from ouroboros.tools.core import _data_read
+    from tests._file_tools import data_read as _data_read
 
     ctx = _make_drive_ctx(tmp_path)
     target = ctx.drive_root / "skills" / "external" / "demo" / "notes.txt"
@@ -215,7 +215,7 @@ def test_data_read_supports_line_ranges(tmp_path):
 
 
 def test_data_read_does_not_slice_memory_by_default(tmp_path):
-    from ouroboros.tools.core import _data_read
+    from tests._file_tools import data_read as _data_read
 
     ctx = _make_drive_ctx(tmp_path)
     target = ctx.drive_root / "memory" / "identity.md"
@@ -225,12 +225,11 @@ def test_data_read_does_not_slice_memory_by_default(tmp_path):
 
     result = _data_read(ctx, "memory/identity.md")
 
-    assert result == body
-    assert "lines 1–2000" not in result
+    assert result.startswith("# memory/identity.md — lines 1–2105 of 2105\n") and result.endswith("\tline-2104\n")
 
 
 def test_data_read_cognitive_bad_line_args_are_tolerant(tmp_path):
-    from ouroboros.tools.core import _data_read
+    from tests._file_tools import data_read as _data_read
 
     ctx = _make_drive_ctx(tmp_path)
     target = ctx.drive_root / "memory" / "identity.md"
@@ -239,12 +238,12 @@ def test_data_read_cognitive_bad_line_args_are_tolerant(tmp_path):
 
     result = _data_read(ctx, "memory/identity.md", start_line="abc", max_lines="bad")
 
-    assert result == "alpha\nbeta\n"
+    assert result.endswith("     1\talpha\n     2\tbeta\n"), result
 
 
 def test_data_write_marks_new_external_skill_self_authored(tmp_path, monkeypatch):
     from ouroboros import config as cfg
-    from ouroboros.tools.core import _data_write
+    from tests._file_tools import data_write as _data_write
 
     drive_root = tmp_path / "data"
     drive_root.mkdir()
@@ -287,7 +286,7 @@ def test_malformed_self_authored_marker_is_not_trusted(tmp_path, monkeypatch):
 
 def test_data_write_blocks_self_authored_state_marker(tmp_path, monkeypatch):
     from ouroboros import config as cfg
-    from ouroboros.tools.core import _data_write
+    from tests._file_tools import data_write as _data_write
 
     drive_root = tmp_path / "data"
     drive_root.mkdir()
@@ -302,7 +301,7 @@ def test_data_write_blocks_self_authored_state_marker(tmp_path, monkeypatch):
 
 def test_data_write_blocks_missing_native_payload_creation(tmp_path, monkeypatch):
     from ouroboros import config as cfg
-    from ouroboros.tools.core import _data_write
+    from tests._file_tools import data_write as _data_write
 
     drive_root = tmp_path / "data"
     drive_root.mkdir()
@@ -347,21 +346,22 @@ def test_write_file_preserves_ordinary_content_json(tmp_path, monkeypatch, body)
 
 
 def test_str_replace_blocks_self_authored_marker(tmp_path, monkeypatch):
-    from ouroboros.tools.git import _str_replace_editor
+    from ouroboros.tools.core import _edit_text
 
     ctx = _make_drive_ctx(tmp_path)
     marker = ctx.drive_root / "skills" / "external" / "demo" / ".self_authored.json"
     marker.parent.mkdir(parents=True)
+    (marker.parent / "SKILL.md").write_text("---\nname: demo\n---\n", encoding="utf-8")
     marker.write_text('{"origin":"self_authored"}\n', encoding="utf-8")
 
-    result = _str_replace_editor(
+    result = _edit_text(
         ctx,
         "skills/external/demo/.self_authored.json",
         "self_authored",
         "evil",
     )
 
-    assert "STR_REPLACE_BLOCKED" in result
+    assert result.startswith("⚠️ EDIT_TEXT_BLOCKED: marketplace provenance, launcher seed and self-authored markers"), result
     assert "self_authored" in marker.read_text(encoding="utf-8")
 
 
@@ -370,7 +370,7 @@ def test_str_replace_blocks_self_authored_marker(tmp_path, monkeypatch):
 ])
 def test_data_write_blocks_skill_trust_state_json(filename, tmp_path, monkeypatch):
     from ouroboros import config as cfg
-    from ouroboros.tools.core import _data_write
+    from tests._file_tools import data_write as _data_write
 
     drive_root = tmp_path / "data"
     drive_root.mkdir()
@@ -388,7 +388,7 @@ def test_data_write_blocks_skill_trust_state_json(filename, tmp_path, monkeypatc
 
 def test_data_read_allows_skill_review_json(tmp_path, monkeypatch):
     from ouroboros import config as cfg
-    from ouroboros.tools.core import _data_read
+    from tests._file_tools import data_read as _data_read
 
     drive_root = tmp_path / "data"
     review_path = drive_root / "state" / "skills" / "weather" / "review.json"
@@ -405,7 +405,7 @@ def test_data_read_allows_skill_review_json(tmp_path, monkeypatch):
 
 def test_data_write_blocks_skill_grants_case_variants(tmp_path, monkeypatch):
     from ouroboros import config as cfg
-    from ouroboros.tools.core import _data_write
+    from tests._file_tools import data_write as _data_write
 
     drive_root = tmp_path / "data"
     drive_root.mkdir()
@@ -423,7 +423,7 @@ def test_data_write_blocks_skill_grants_case_variants(tmp_path, monkeypatch):
 
 def test_data_write_blocks_skill_trust_state_under_symlinked_skill_dir(tmp_path, monkeypatch):
     from ouroboros import config as cfg
-    from ouroboros.tools.core import _data_write
+    from tests._file_tools import data_write as _data_write
 
     drive_root = tmp_path / "data"
     link_target = drive_root / "memory" / "linkstate"
@@ -449,7 +449,7 @@ def test_data_write_blocks_skill_trust_state_under_symlinked_skill_dir(tmp_path,
 def test_data_write_allows_other_data_files(tmp_path, monkeypatch):
     """Defense doesn't break legitimate data writes."""
     from ouroboros import config as cfg
-    from ouroboros.tools.core import _data_write
+    from tests._file_tools import data_write as _data_write
 
     drive_root = tmp_path / "data"
     drive_root.mkdir()
@@ -464,7 +464,7 @@ def test_data_write_allows_other_data_files(tmp_path, monkeypatch):
 def test_data_write_blocks_settings_via_symlink(tmp_path, monkeypatch):
     """Symlink obfuscation: agent writes to ``alias.json`` which points to settings.json."""
     from ouroboros import config as cfg
-    from ouroboros.tools.core import _data_write
+    from tests._file_tools import data_write as _data_write
 
     drive_root = tmp_path / "data"
     drive_root.mkdir()
@@ -486,7 +486,7 @@ def test_data_write_blocks_settings_via_env_override(tmp_path, monkeypatch):
     """OUROBOROS_SETTINGS_PATH override: SETTINGS_PATH is computed at module
     load, so monkeypatch the live constant directly."""
     from ouroboros import config as cfg
-    from ouroboros.tools.core import _data_write
+    from tests._file_tools import data_write as _data_write
 
     drive_root = tmp_path / "data"
     drive_root.mkdir()
@@ -916,8 +916,6 @@ def test_every_settings_writer_routes_through_the_shared_prologue():
             "points the isolated review at the host settings (or the drive's unwritten default path) "
             "and hashes them for the integrity pin; its one write is the drive's isolation record "
             "(contributor-review-isolation.json), never a settings document.",
-        ("ouroboros/tools/core.py", "_data_write"):
-            "names SETTINGS_PATH only to REFUSE agent writes to it.",
         ("ouroboros/session_scratch_allocation.py", "foreground_settings_scratch"):
             "writes the private workspace's custody record, not the Settings document.",
         ("ouroboros/tools/process_facts.py", "_materialize_settings_files"):
@@ -1421,7 +1419,7 @@ def test_data_write_blocks_settings_case_variants(variant, tmp_path, monkeypatch
     this. Parametrize over multiple case variants so a future regression
     that touches only one branch is caught."""
     from ouroboros import config as cfg
-    from ouroboros.tools.core import _data_write
+    from tests._file_tools import data_write as _data_write
 
     drive_root = tmp_path / "data"
     drive_root.mkdir()

@@ -10,12 +10,13 @@ import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from ouroboros.tools import edit_ops
+from ouroboros.tools import edit_ops, git_repo_edit
 from ouroboros.tools.edit_ops import (
     _apply_hunks_to_text,
     _parse_patch,
     _syntax_check,
 )
+from tests._file_tools import repo_write
 from tests._workspace_git import git_repository, world_git
 from tests._worlds import clone_repository, world
 
@@ -249,7 +250,7 @@ def _fake_resolver(ctx):
             return None, "", None, f"⚠️ {error_tag}: path is required."
         try:
             target = ctx.repo_path(path)
-            binding = SimpleNamespace(target_path=target, base_path=ctx.repo_dir,
+            binding = SimpleNamespace(target_path=target, base_path=ctx.repo_dir, state_drive_root=ctx.repo_dir,
                                       root="active_workspace", source="active_workspace", skill_name="")
             return target, safe_relpath(path), binding, ""
         except ValueError as e:
@@ -315,6 +316,17 @@ def test_edit_batch_counted_replace(ws):
     text = (ws.repo_dir / "s.py").read_text()
     assert "ddd(" not in text
     assert text.count("aaa(") == 4
+
+
+@pytest.mark.parametrize("source_tool", ["edit_batch", "edit_text"])
+def test_an_edit_without_its_new_text_deletes_nothing(ws, source_tool):
+    """A missing or null ``new_str`` read as an empty one: the match was deleted and the answer was OK."""
+    before = (ws.repo_dir / "s.py").read_text(encoding="utf-8")
+    for extra in ({}, {"new_str": None}, {"new_str": 5}):
+        result = edit_ops._edit_batch(ws, [{"path": "s.py", "old_str": "def ddd", "new_str": "def aaa"},
+                                           {"path": "s.py", "old_str": "return", "count": 2, **extra}], source_tool=source_tool)
+        assert "new_str is required" in result and "NOTHING was written" in result, result
+    assert (ws.repo_dir / "s.py").read_text(encoding="utf-8") == before
 
 
 def test_edit_batch_count_mismatch_is_atomic(ws):
@@ -411,39 +423,31 @@ def _ws_ctx(tmp_path):
 
 
 def test_repo_write_blocks_broken_python(tmp_path):
-    from ouroboros.tools.git import _repo_write
-
     ctx, ws = _ws_ctx(tmp_path)
     before = (ws / "mod.py").read_text()
-    out = _repo_write(ctx, path="mod.py", content="def f(:\n    broken\n")
+    out = repo_write(ctx, path="mod.py", content="def f(:\n    broken\n")
     assert "WRITE_BLOCKED_SYNTAX" in out
     assert (ws / "mod.py").read_text() == before
 
 
 def test_repo_write_force_bypasses_syntax_guard(tmp_path):
-    from ouroboros.tools.git import _repo_write
-
     ctx, ws = _ws_ctx(tmp_path)
-    out = _repo_write(ctx, path="broken_fixture.py", content="def f(:\n", force=True)
+    out = repo_write(ctx, path="broken_fixture.py", content="def f(:\n", force=True)
     assert out.startswith("✅")
     assert (ws / "broken_fixture.py").exists()
 
 
 def test_repo_write_overwrite_appends_diff(tmp_path):
-    from ouroboros.tools.git import _repo_write
-
     ctx, ws = _ws_ctx(tmp_path)
-    out = _repo_write(ctx, path="mod.py", content="def f():\n    return 2\n")
+    out = repo_write(ctx, path="mod.py", content="def f():\n    return 2\n")
     assert out.startswith("✅")
     assert "Diff vs the previous version" in out
     assert "-    return 1" in out and "+    return 2" in out
 
 
 def test_repo_write_new_file_has_no_diff_section(tmp_path):
-    from ouroboros.tools.git import _repo_write
-
     ctx, ws = _ws_ctx(tmp_path)
-    out = _repo_write(ctx, path="fresh.py", content="X = 1\n")
+    out = repo_write(ctx, path="fresh.py", content="X = 1\n")
     assert out.startswith("✅")
     assert "Diff vs the previous version" not in out
 
@@ -477,10 +481,10 @@ def test_tool_policy_and_smoke_registration():
 def test_mutations_invalidate_advisory(tmp_path, monkeypatch):
     # P3: every worktree-mutating tool must mark the advisory snapshot stale.
     calls = []
-    from ouroboros.tools import commit_gate
+    from ouroboros.tools import git
 
     monkeypatch.setattr(
-        commit_gate, "_invalidate_advisory",
+        git, "_invalidate_advisory",
         lambda ctx, **kw: calls.append(kw.get("source_tool")),
     )
     repo = tmp_path / "ws"
@@ -497,10 +501,8 @@ def test_mutations_invalidate_advisory(tmp_path, monkeypatch):
 
 def test_repo_write_force_bypass_is_disclosed(tmp_path):
     # P3: silent bypass is forbidden — a forced write of invalid content names it.
-    from ouroboros.tools.git import _repo_write
-
     ctx, ws = _ws_ctx(tmp_path)
-    out = _repo_write(ctx, path="fixture_broken.py", content="def f(:\n", force=True)
+    out = repo_write(ctx, path="fixture_broken.py", content="def f(:\n", force=True)
     assert out.startswith("✅")
     assert "SYNTAX_GUARD_BYPASSED" in out
 
@@ -579,14 +581,14 @@ def _workspace_guard_registry(tmp_path, monkeypatch):
 def test_repo_batch_tool_explicit_system_binding_mutates_only_system_and_invalidates_it(
     tmp_path, monkeypatch, tool,
 ):
-    from ouroboros.tools import commit_gate
+    from ouroboros.tools import git
 
     registry, _ctx, system, project = _workspace_guard_registry(tmp_path, monkeypatch)
     (system / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
     (project / "mod.py").write_text("VALUE = 9\n", encoding="utf-8")
     invalidations = []
     monkeypatch.setattr(
-        commit_gate,
+        git,
         "_invalidate_advisory",
         lambda _ctx, **kwargs: invalidations.append(kwargs),
     )
@@ -706,6 +708,87 @@ def test_edit_batch_shared_path_reaches_every_write_guard(tmp_path, monkeypatch)
     assert (project / "other.py").read_text(encoding="utf-8") == "C = 3\n"
 
 
+@pytest.mark.parametrize("mode", ["advanced", "cyber_pro"])
+def test_every_writer_gives_one_verdict_about_one_target(tmp_path, monkeypatch, mode):
+    """Where a file tool may write is one rule. write_file and the editors kept separate copies: an editor refused a
+    person's own node_modules as skill provenance while write_file took it, and write_file alone refused the
+    project store on Cyber Pro."""
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", mode)
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path / "home"))
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *args, **kwargs: (True, ""))
+    registry, _repo = _guard_registry(tmp_path)
+    drive = tmp_path / "drive"
+    monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", drive / "settings.json")
+    (drive / "skills" / "external" / "demo").mkdir(parents=True)
+    (drive / "skills" / "external" / "demo" / "SKILL.md").write_text("---\nname: demo\n---\n", encoding="utf-8")
+    own = {  # Ouroboros's or its owner's record: no file tool writes it below Cyber Pro
+        ("runtime_data", "settings.json"), ("runtime_data", "projects/p1/facts.json"),
+        ("runtime_data", "skills/external/demo/node_modules/x.js"), ("runtime_data", "skills/external/demo/.clawhub.json"),
+        ("runtime_data", "state/skills/demo/grants.json"), ("runtime_data", "state/workspace_executor_processes/p.json"),
+    }
+    ordinary = {("user_files", "site/node_modules/x.js"), ("runtime_data", "uploads/site/__pycache__/x.js"),
+                ("runtime_data", "skills/external/demo/plugin.py"), ("task_drive", "node_modules/x.js"),
+                ("runtime_data", "skills/external/demo/projects/list.json")}  # a skill's own folder of that name
+    from ouroboros.tool_access import resource_root_path
+
+    for root, path in sorted(own | ordinary):
+        base = tmp_path / "home" if root == "user_files" else resource_root_path(registry._ctx, root)
+        target = pathlib.Path(base) / path
+        verdicts = {}
+        for tool in ("write_file", "edit_text", "edit_batch", "apply_patch"):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("P1 honest\n", encoding="utf-8")
+            args = {"path": path, "content": "P1 loose\n"} if tool == "write_file" else _protected_call(tool, path)
+            result = registry.execute(tool, {"root": root, **args})
+            verdicts[tool] = target.read_text(encoding="utf-8") == "P1 loose\n"
+            assert verdicts[tool] is ("BLOCKED" not in result and "ACCESS_DENIED" not in result), (tool, path, result)
+        assert set(verdicts.values()) == {mode == "cyber_pro" or (root, path) in ordinary}, (path, verdicts)
+
+
+def test_a_result_names_the_file_it_changed_and_no_folder_it_did_not(tmp_path, monkeypatch):
+    """The address in a result is one a read takes back. A skill edited by path from the body read as a file of the
+    repository, and a file outside home came with the home as its resolved root."""
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path / "home"))
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *args, **kwargs: (True, ""))
+    registry, _repo = _guard_registry(tmp_path)
+    skill = tmp_path / "drive" / "skills" / "external" / "demo"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: demo\n---\n", encoding="utf-8")
+    (skill / "plugin.py").write_text("A = 1\n", encoding="utf-8")
+    (tmp_path / "elsewhere").mkdir()
+    outside = tmp_path / "elsewhere" / "x.md"
+
+    edited = registry.execute("edit_text", {"path": "skills/external/demo/plugin.py", "old_str": "A = 1", "new_str": "A = 2"})
+    assert edited.startswith("✅ Replaced in runtime_data:skills/external/demo/plugin.py (line 1)."), edited
+    assert f"Resolved root: {skill.resolve()} (source=external)" in edited
+    assert "A = 2" in registry.execute("read_file", {"root": "runtime_data", "path": "skills/external/demo/plugin.py"})
+
+    for tool, args in (("write_file", {"content": "one\n"}), ("edit_text", {"old_str": "one", "new_str": "two"})):
+        result = registry.execute(tool, {"root": "user_files", "path": str(outside), **args})
+        assert str(outside.resolve()) in result.splitlines()[0] and "Resolved root" not in result, result
+
+
+def test_an_edit_outside_the_repository_leaves_its_early_reviews_fresh(tmp_path, monkeypatch):
+    """Editing a note marked every checkout's early look at a change as stale: the marker had no checkout to name."""
+    from ouroboros.tools import git
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *args, **kwargs: (True, ""))
+    registry, repo = _guard_registry(tmp_path)
+    stale = []
+    monkeypatch.setattr(git, "_invalidate_advisory", lambda _ctx, **kwargs: stale.append(kwargs["source_tool"]))
+    assert registry.execute("write_file", {"root": "task_drive", "path": "n.md", "content": "P1 honest\n"}).startswith("OK")
+    for tool in ("edit_text", "edit_batch", "apply_patch"):
+        (tmp_path / "drive" / "task_drives").mkdir(exist_ok=True)
+        assert registry.execute("write_file", {"root": "task_drive", "path": "n.md", "content": "P1 honest\n"})
+        assert registry.execute(tool, {"root": "task_drive", **_protected_call(tool, "n.md")}).startswith("✅")
+    assert stale == []
+    (repo / "mod.py").write_text("P1 honest\n", encoding="utf-8")
+    assert registry.execute("edit_text", {"root": "system_repo", **_protected_call("edit_text", "mod.py")}).startswith("✅")
+    assert stale == ["edit_text"]
+
+
 @pytest.mark.parametrize("tool", ["write_file", "apply_patch", "edit_batch"])
 def test_acting_subagent_without_workspace_cannot_touch_the_live_repo(tmp_path, tool):
     """An acting child with no isolated workspace must not reach the live repo.
@@ -754,17 +837,17 @@ def test_patch_target_paths_come_from_the_real_parser():
 def test_unified_diff_reports_a_final_newline_change():
     # The rail exists so the agent can VERIFY an overwrite: claiming "no textual
     # changes" for a file whose bytes changed is the one unacceptable answer.
-    out = edit_ops._unified_diff("f.txt", "value\n", "value")
+    out = git_repo_edit._unified_diff("f.txt", "value\n", "value")
     assert "No newline at end of file" in out
     assert out != "(no textual changes)"
-    assert edit_ops._unified_diff("f.txt", "value", "value\n").startswith("\\ Newline added")
-    assert edit_ops._unified_diff("f.txt", "same\n", "same\n") == "(no textual changes)"
+    assert git_repo_edit._unified_diff("f.txt", "value", "value\n").startswith("\\ Newline added")
+    assert git_repo_edit._unified_diff("f.txt", "same\n", "same\n") == "(no textual changes)"
 
 
 def test_syntax_check_names_the_format_it_checked():
     # compile() raises a bare ValueError on a NUL byte; calling that "not valid
     # JSON" for a .py file sends the fix in the wrong direction.
-    message = edit_ops._syntax_check("mod.py", "x = 1\x00\n")
+    message = git_repo_edit._syntax_check("mod.py", "x = 1\x00\n")
     assert message and "JSON" not in message
     assert "Python" in message
 
@@ -779,11 +862,11 @@ def test_partial_write_marks_advisory_stale_and_says_so(tmp_path, monkeypatch):
     If the advisory snapshot stayed fresh, commit_reviewed would accept them
     against a pre-review taken before they existed.
     """
-    from ouroboros.tools import commit_gate
+    from ouroboros.tools import git
 
     invalidated = []
     monkeypatch.setattr(
-        commit_gate, "_invalidate_advisory",
+        git, "_invalidate_advisory",
         lambda ctx, **kw: invalidated.append(tuple(kw.get("changed_paths") or ())),
     )
     repo = tmp_path / "ws"
@@ -793,14 +876,14 @@ def test_partial_write_marks_advisory_stale_and_says_so(tmp_path, monkeypatch):
     (repo / "three.py").write_text("C = 1\n", encoding="utf-8")
     ctx = _FakeCtx(repo)
     monkeypatch.setattr(edit_ops, "_resolve_edit_target", _fake_resolver(ctx))
-    real_write = edit_ops.write_text
+    real_write = git_repo_edit.write_text_atomic
 
     def flaky(target, content):
         if target.name == "two.py":
             raise OSError("disk full")
         return real_write(target, content)
 
-    monkeypatch.setattr(edit_ops, "write_text", flaky)
+    monkeypatch.setattr(git_repo_edit, "write_text_atomic", flaky)
     result = edit_ops._apply_patch(
         ctx,
         "*** Update File: one.py\n-A = 1\n+A = 2\n*** Update File: two.py\n-B = 1\n+B = 2\n"
@@ -877,7 +960,7 @@ def test_partial_write_is_an_execution_failure_not_a_policy_denial():
 def test_pro_mode_protected_edit_announces_itself(tmp_path, monkeypatch, tool):
     """A pro-mode protected write is ALLOWED; the notice is what keeps it visible.
 
-    git._repo_write and _str_replace_editor both append it, so a repo-write tool
+    Every writer appends it, so a repo-write tool
     that stays silent makes a protected edit look like an ordinary one.
     """
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
@@ -912,3 +995,14 @@ def test_managed_update_resolver_keeps_its_exemption(tmp_path, monkeypatch):
     }))
     assert result.startswith("✅"), result[:200]
     assert (repo / "BIBLE.md").read_text() == "P1 resolved\n"
+
+
+def test_the_lines_of_many_places_are_counted_as_the_reader_counts_them():
+    """The text is split once for all places of an edit, not once for each: fifty thousand places in a table of fifty
+    thousand lines kept the call busy for minutes."""
+    from ouroboros.tools import edit_ops
+
+    for text in ("a\r\nbb\x0ccc\n\n\u2028last", "one line", "ends\n", ""):
+        for offset in range(len(text) + 1):
+            assert edit_ops._edited_lines(text, [offset]) == f"line {edit_ops.edit_source_line(text, offset)}", (text, offset)
+    assert edit_ops._edited_lines("x\n" * 9, list(range(0, 18, 2))) == "lines 1, 2, 3, 4, 5 and 4 more"
