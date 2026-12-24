@@ -327,13 +327,13 @@ def judged(root: Any, quote: Any) -> Tuple[str, Any, Optional[str]]:
         row, found = chat_chain.resolve_row(root, quote["address"])
         if row is None:
             return str(quote["address"]), None, None
-        typed = str(row.get("text") or "")
-        more = (not typed.strip() or row.get("type") == "quiz_closed" or pressed_index(answered_card_source(row, root)[0]) is not None
+        card, typed = answered_card_source(row, root)[0], str(row.get("text") or "")
+        more = (row.get("type") == "quiz_closed" or pressed_index(card) is not None or not (card or typed.strip())
                 or any(row.get(key) for key in ("text_placeholder", "card_press", "corpus_answer")))
         printed_or_typed = () if more else (quote_words(row, root), typed)
         return (chat_chain.format_address(found["address"]),
                 (found["address"], row, chat_chain.stream_position_of(root, found["address"]) or 0),
-                next((words for words in printed_or_typed if same_words(quote["text"], words)), None))
+                next((words.strip() for words in printed_or_typed if same_words(quote["text"], words)), None))
     except (KeyError, TypeError, ValueError):  # no address or no text: the store's own check refuses it
         return "", None, None
 
@@ -341,10 +341,9 @@ def judged(root: Any, quote: Any) -> Tuple[str, Any, Optional[str]]:
 def owner_words(root: Any, author: Mapping[str, Any], lineage: Optional[Mapping[str, Any]], entries: Iterable[_Placed] = (),
                 *, quotes: Iterable[Any] = (), told: Iterable[Any] = (), held: Iterable[Any] = (),
                 unread: Iterable[_Placed] = ()) -> Tuple[List[_Placed], List[_Placed], List[Any], Dict[str, Any]]:
-    """``(taken, standing, quotes, fact)``: every writer's one filter behind its read floor. A message of my human's
-    leaves the open conversation when a quote of the record holds it whole (stored as its row spells it) or my own
-    call names it in ``told``, by its printed address or the ``#…`` that ends it (owner, 22 Dec 2026). Any other stays
-    open, its ordinary state. A helper names none.
+    """``(taken, standing, quotes, fact)``: every writer's one filter behind its read floor (owner, 22 Dec 2026). A
+    message of my human's leaves the open conversation when a quote of the record holds it whole (stored as its row
+    spells it) or my own call names it in ``told``, by its address or the ``#…`` that ends it. A helper names none.
 
     ``held``: records the write takes out of view. Their whole quotes of my human stay beside it by reference (``kept``:
     ``memory_view_account.kept_quotes``) unless quoted or named again; ``partial``: messages whose last trace in view

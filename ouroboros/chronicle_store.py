@@ -902,9 +902,9 @@ class ChronicleStore(RecordRules):
             target = self._get(db, account_id)
             if target is None:
                 return refuse("target_missing", conflict_ids=(str(account_id),))
-            record = {"kind": "selection", "room_id": target["room_id"], "target_id": target["id"], "shown": shown,
-                      "replaces": [str(r) for r in (replaces or ())], "reason": reason, "author": author, "metadata": metadata or {}}
-            return self._commit(db, [record])
+            record = {"kind": "selection", "room_id": target["room_id"], "target_id": target["id"],
+                      "replaces": [str(r) for r in (replaces or ())], "shown": shown, "reason": reason, "author": author}
+            return self._commit(db, [{**record, **({"metadata": metadata} if metadata else {})}])
 
     def correct(self, target_id: str, text: str, author: Dict[str, Any], *,
                 expected_revision: Optional[str] = None, expected_sequence: Optional[int] = None) -> PublishResult:

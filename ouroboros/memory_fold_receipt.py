@@ -39,9 +39,8 @@ def unmarked_fact(record: Mapping[str, Any]) -> List[str]:
 
 
 def owner_lines(root: Any, *records: Mapping[str, Any]) -> List[str]:
-    """My human's messages under one write, from its records' own facts (``metadata.told``: ``memory_coverage.owner_words``):
-    quoted whole, named, open in their own words. With ``root`` also those open there now, newest first, each by its
-    address, size and opening, in half of the tool's answer. Open is a message's ordinary state, never a debt."""
+    """What a write made of my human's messages, from its records' own facts (``memory_coverage.owner_words``); with
+    ``root`` also those open there now, newest first, each by address, size and opening, in half of the tool's answer."""
     from ouroboros import chat_chain, memory_coverage as coverage
     from ouroboros.chronicle_import import row_lineage
     from ouroboros.dialogue_provenance import render_row_text
@@ -62,16 +61,19 @@ def owner_lines(root: Any, *records: Mapping[str, Any]) -> List[str]:
         ("messages whose last quote in view held only a part: " + ", ".join(partial), partial)) if said]
     if root is None or not spans:
         return lines
-    placed = ((room, entry) for room, span in spans for entry in chat_chain.iter_room_rows(
-        root, room, from_addr=span["from"], to_addr=span["to"]))
-    rows = {entry[0]["row_sha256"]: entry for _room, entry in coverage.open_words(root, placed, row_lineage(root))}
     listed, space = [], tool_result_limit("chronicle_write") // 2
-    for address, row, _pos in sorted(rows.values(), key=lambda entry: -entry[2]):
-        text = render_row_text(row, root=root).strip()
-        listed.append(f"- {chat_chain.format_address(address)} ({len(text)} chars): {text.partition(chr(10))[0][:120]}")
-        space -= len(listed[-1])
-        if space < 0:
-            break
+    try:
+        placed = ((room, entry) for room, span in spans for entry in chat_chain.iter_room_rows(
+            root, room, from_addr=span["from"], to_addr=span["to"]))
+        rows = {entry[0]["row_sha256"]: entry for _room, entry in coverage.open_words(root, placed, row_lineage(root))}
+        for address, row, _pos in sorted(rows.values(), key=lambda entry: -entry[2]):
+            text = render_row_text(row, root=root).strip()
+            listed.append(f"- {chat_chain.format_address(address)} ({len(text)} chars): {text.partition(chr(10))[0][:120]}")
+            space -= len(listed[-1])
+            if space < 0:
+                break
+    except Exception as exc:  # the write is saved: a list not read back never answers as an error
+        return [*lines, f"their openings could not be read back ({type(exc).__name__})"]
     return [*lines, *listed, *[f"- and {len(rows) - len(listed)} more in the same stretches"] * (len(rows) > len(listed)),
             "to tell one later, wherever it stands: chronicle_write(kind='telling', text=<what became of it>, "
             f"told=['{spans[0][1]['from']}']), without over (that address is an example)"]
