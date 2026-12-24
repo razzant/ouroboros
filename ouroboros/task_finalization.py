@@ -1526,7 +1526,7 @@ def resource_refusal_cause(record: Dict[str, Any], reason: str) -> str:
 
 
 def build_swarm_efficiency(env: Any, task: Dict[str, Any]) -> Dict[str, Any] | None:
-    """Observed fan-out from the root row, plus current subtree depth.
+    """Observed fan-out from the root row.
 
     Swarm intent with no observed fan-out stays explicit; requested counts and
     lanes never claim actual concurrency, dispatch lanes or child-wait time.
@@ -1576,21 +1576,6 @@ def build_swarm_efficiency(env: Any, task: Dict[str, Any]) -> Dict[str, Any] | N
             "fanout_interval_sec_total": round(facts.get("fanout_interval_sec_total", 0), 3),
             "lanes_requested": facts.get("lanes_requested", []),
         }
-        try:
-            # A depth read failure must not erase observed fan-out.
-            from ouroboros.depth_evidence import build_depth_summary
-            from ouroboros.task_status import find_child_tasks
-
-            canonical = pathlib.Path(task.get("budget_drive_root") or drive_root)
-            rollup["depth"] = build_depth_summary(
-                task.get("task_contract"),
-                find_child_tasks(
-                    canonical, parent_task_id=task_id, root_task_id=task_id,
-                    scope="subtree", materialize_artifacts=False,
-                ),
-            )
-        except Exception:
-            log.debug("swarm depth summary failed", exc_info=True)
         if swarm_intent:
             rollup["intent_source"] = "swarm"
             rollup["requested_count"] = facts.get("requested_count", 0)

@@ -1,10 +1,9 @@
 """Production-shaped deterministic checks for host-visible depth-three trees.
 
-The real control plane schedules and assigns a depth-three chain; the root's host-visible
-subtree and its depth summary (``depth_evidence.build_depth_summary``, which the swarm
-rollup embeds) read the canonical results; a saturated pool waits for a worker slot; a real
-depth refusal reads as a capability reduction; split-root receipts reconcile in host time
-order. The per-root acceptance-review wallet, its capacity projection and the acceptance
+The real control plane schedules and assigns a depth-three chain, and every child's own row
+keeps how deep it was asked, allowed, started and reached; a saturated pool waits for a worker
+slot; a real depth refusal says so on the refused child's row; split-root receipts reconcile
+in host time order. The per-root acceptance-review wallet, its capacity projection and the acceptance
 subtree snapshot are retired with task acceptance.
 """
 
@@ -18,7 +17,6 @@ from types import SimpleNamespace
 from ouroboros import task_tree_ledger
 from ouroboros.contracts.task_constraint import normalize_task_constraint
 from ouroboros.contracts.task_contract import build_task_contract
-from ouroboros.depth_evidence import build_depth_summary
 from ouroboros.headless import copy_child_task_result
 from ouroboros.outcome_receipt_store import merge_verification_receipts
 from ouroboros._outcome_receipts import unreconciled_failed
@@ -43,12 +41,12 @@ from tests.worker_pool_support import affirm_ready
 
 
 def _subtree(drive_root, root_task_id="root"):
-    """The root's host-visible subtree from the canonical results (the swarm rollup's read)."""
+    """The root's host-visible subtree from the canonical results."""
     return find_child_tasks(drive_root, parent_task_id=root_task_id, root_task_id=root_task_id,
                             exclude_task_id=root_task_id, scope="subtree", materialize_artifacts=False)
 
 
-def test_depth3_control_plane_reaches_the_root_depth_summary(tmp_path, monkeypatch):
+def test_depth3_control_plane_records_each_childs_own_depth(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
 
@@ -365,13 +363,10 @@ def test_depth3_control_plane_reaches_the_root_depth_summary(tmp_path, monkeypat
     terminal_rows = _subtree(tmp_path)
     assert {row["task_id"] for row in terminal_rows} == {l1["id"], l2["id"], l3["id"]}
     assert all(row["status"] == STATUS_COMPLETED for row in terminal_rows)
-    assert build_depth_summary(root_contract, terminal_rows) == {
-        "requested_depth": 3,
-        "permitted_depth": 3,
-        "attempted_depth": 3,
-        "achieved_depth": 3,
-        "status": "achieved",
-        "host_visible_only": True,
+    assert {row["task_id"]: row["depth_provenance"] for row in terminal_rows} == {
+        child["id"]: {"requested_depth": 3, "permitted_depth": 3,
+                      "attempted_depth": depth, "achieved_depth": depth}
+        for depth, child in enumerate((l1, l2, l3), start=1)
     }
 
 
@@ -493,7 +488,7 @@ def test_depth3_waits_for_worker_slot_then_uses_active_cap_reservation(
     assert worker_map[3].busy_task_id == "l3"
 
 
-def test_real_over_cap_refusal_reaches_the_root_depth_summary(tmp_path, monkeypatch):
+def test_real_over_cap_refusal_says_so_on_the_refused_childs_row(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
     monkeypatch.setenv("OUROBOROS_MAX_SUBAGENT_DEPTH", "2")
@@ -516,9 +511,6 @@ def test_real_over_cap_refusal_reaches_the_root_depth_summary(tmp_path, monkeypa
             }),
         },
     )
-    root_contract = build_task_contract({
-        "delegation_budget": {"depth_remaining": 3},
-    })
     parent_provenance = {
         "requested_depth": 3,
         "permitted_depth": 2,
@@ -600,13 +592,9 @@ def test_real_over_cap_refusal_reaches_the_root_depth_summary(tmp_path, monkeypa
     assert {row["task_id"] for row in statuses} == {
         "depth-one", "depth-two", refused_id,
     }
-    assert build_depth_summary(root_contract, statuses) == {
-        "requested_depth": 3,
-        "permitted_depth": 2,
-        "attempted_depth": 3,
-        "achieved_depth": 2,
-        "status": "capability_reduced",
-        "host_visible_only": True,
+    [refused_row] = [row for row in statuses if row["task_id"] == refused_id]
+    assert refused_row["depth_provenance"] == {
+        "requested_depth": 3, "permitted_depth": 2, "attempted_depth": 3, "achieved_depth": None,
     }
 
 

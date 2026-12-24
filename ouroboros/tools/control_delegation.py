@@ -270,7 +270,7 @@ def depth_provenance_for_schedule(
             max(0, int(new_depth) - 1) + max(0, remaining),
         )
     inherited_permitted = _bounded_permitted_depth(inherited.get("permitted_depth"))
-    if inherited_permitted is None:
+    if inherited_permitted is None or cap == 0:  # the global zero stops an admitted lineage too (``admitted_depth_cap``)
         permitted = current_permitted
     else:
         # A persisted admission fact survives ordinary Settings changes, but
