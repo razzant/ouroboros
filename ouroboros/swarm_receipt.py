@@ -211,6 +211,19 @@ def refresh_for_task(root, task, *, _refreshed=None):
         log.warning("swarm receipt revision unavailable (%s)", type(exc).__name__)
 
 
+def repair_open_receipt(root, task_id):
+    """After a write of fields no receipt reads (a task's file and mail custody). A fold there can only carry what an
+    earlier publication missed, so a provisional receipt gets it; a closed tree is not folded again for each helper."""
+    from ouroboros.task_store import receipt_closed
+
+    try:
+        if receipt_closed(root, str(task_id)):
+            return
+    except Exception as exc:  # unknown is not closed: the refresh below answers for itself
+        log.warning("swarm receipt state unavailable (%s)", type(exc).__name__)
+    refresh_for_task(root, task_id)
+
+
 def usage_changed(root, task_ids):
     """One committed usage transaction can name a task and its receipt root."""
     refreshed = {}
