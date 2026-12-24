@@ -16,6 +16,8 @@ from ouroboros.store import StoreError
 OWNER_EVIDENCE = "owner_evidence"  # ``call_tool``'s own key, beside the target's arguments
 SHOWN = "shown_owner_row"  # a source of Safety's bundle outside ``owner_words.OWNER_SOURCES``: it answers no card
 _SHOWN_CHARS = 64 * 1024  # what the shown rows may take of one check's request
+_NOT_THEIRS = ("that row is not my human's own message or answer (another author's, a program's, a post of my own, a forward, an "
+               "imported earlier message, speech heard in a call, or an account its place does not confirm as theirs)")
 
 
 def _mapping(value: Any) -> Mapping[str, Any]:
@@ -85,6 +87,8 @@ def _opened(ctx: Any, address: str, accounts: Mapping[str, Any], cache=None) -> 
             return None, False, f"no stored row has that address ({found['status']})"
         if row_provenance(row) == "place" and not str(row.get("text") or "").strip():  # a bare photo is no stranger's for that
             return None, False, "that message holds no words, only a file or a gesture"
+        if row.get("source") == "live_call" or not quotable_owner_row(row, root, accounts=accounts) or sent_by_program(row):
+            return None, False, _NOT_THEIRS
         linked, posts = (None if cache is not None else since_it_was_sent(root, row, found["seq"])) or (None, None)
         told = message_now(root, row, found["seq"], cache, linked)
         # The original tells whose a message is, also when a later edit forgets to say so.
@@ -94,10 +98,8 @@ def _opened(ctx: Any, address: str, accounts: Mapping[str, Any], cache=None) -> 
         return None, False, "the linked revisions exceed the addressed read bound; the standing words are unverified"
     except (StoreError, OSError) as exc:
         return None, False, f"that room's history cannot be read now ({type(exc).__name__}); try again"
-    if (row.get("source") == "live_call" or not quotable_owner_row(row, root, accounts=accounts) or sent_by_program(row)
-            or not (own and first)):
-        return None, False, ("that row is not my human's own message or answer (another author's, a program's, a post of my own, a "
-                             "forward, speech heard in a call, or an account its place does not confirm as theirs)")
+    if not (own and first):
+        return None, False, _NOT_THEIRS
     if words != str(row.get("text") or "").strip() or not last:  # nor when another hand put their old words back
         return None, False, f"that message was changed or deleted later, by {format_address(row_address(now))}"
     if gap := next((mark for mark in (own, first, last) if isinstance(mark, str)), ""):
@@ -174,9 +176,10 @@ def _answers(row: Mapping[str, Any]) -> Optional[Dict[str, str]]:
 
 def _sent_files(root: Any, row: Mapping[str, Any]) -> List[Dict[str, Any]]:
     """The files of a place's message as saved uploads, the one form a quote's files take (its card, their delivery, a
-    helper, a Continue): one copy per content however often it is quoted. One that is gone or never came is named."""
+    helper, a Continue): one copy per content however often it is quoted, and a new one beside a copy somebody edited
+    since. One that is gone or never came is named."""
     from ouroboros.artifacts import copy_artifact_file, held_attachment_manifest
-    from ouroboros.chat_uploads import measure_upload, safe_upload_name, unavailable_ref, uploads_dir
+    from ouroboros.chat_uploads import measure_upload, safe_upload_name, store_upload, unavailable_ref, uploads_dir
     from ouroboros.presence_message_facts import unreceived_attachments
 
     try:
@@ -189,7 +192,8 @@ def _sent_files(root: Any, row: Mapping[str, Any]) -> List[Dict[str, Any]]:
             upload = f"{item['sha256'][:32]}_{safe_upload_name(item['label'])}"
             if not (uploads_dir(root) / upload).exists():
                 copy_artifact_file(item["abs_path"], uploads_dir(root) / upload, expected=item)
-            files.append(measure_upload(upload, root))
+            ref = measure_upload(upload, root)
+            files.append(ref if ref["sha256"] == item["sha256"] else store_upload(item["abs_path"], item["label"], data_dir=root)[1])
         except (KeyError, OSError, ValueError):
             files.append(unavailable_ref(item.get("label")))
     missed = unreceived_attachments(_mapping(row.get("transport")).get("message"))
@@ -214,7 +218,8 @@ def quotable_at(ctx: Any, handles: Iterable[Any], held: Dict[str, Any]) -> Tuple
         if not address:
             if not is_address(handle):
                 return None, (f"QUOTE_NOT_HELD: {handle!r} is neither one of owner_quote_handles nor the row address of a message "
-                              f"of my human's, as memory_read shows it. Held now: {json.dumps(list(held), ensure_ascii=False)}")
+                              f"of my human's, as memory_read shows it. Listed now: "
+                              + json.dumps(list(dict.fromkeys([*held, *opening_address(ctx)])), ensure_ascii=False))
             row, refusal = row_at(ctx, handle)
             if row is not None and answered_card_source(row, root)[0]:
                 row, refusal = None, ("that row answers a question card, and only the work that received the answer quotes it; "

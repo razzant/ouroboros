@@ -1144,9 +1144,9 @@ def _opening_message(root, ref, text, metadata: dict) -> dict:
 def _relay_owner_inputs(root, entry: dict, accounts_by_root):
     """Yield the retained inputs, their uploads and their kind for this render, verified against each source store."""
     from ouroboros.chat_references import corpus_reply_target
-    from ouroboros.owner_relay import origin_files, owner_row_identity, owner_text, row_attachments
+    from ouroboros.owner_held_state import owner_row_identity, place_clock
+    from ouroboros.owner_relay import origin_files, owner_text, row_attachments
     from ouroboros.work_reply import verified_relay_rows
-
     for _index, row, source_root, address in verified_relay_rows(root, entry, accounts_by_root):
         item = (living := card_input(row, source_root)) or carried_form_reading(row)
         if row.get("corpus_answer") and not row.get("card_press") and item.get("reply_to"):
@@ -1159,7 +1159,7 @@ def _relay_owner_inputs(root, entry: dict, accounts_by_root):
                     **{k: carried[k] for k in ("source_task_id", "quiz_id") if carried.get(k)},
                     **({"reply_to": target} if target else {})}
         files = [{**ref, "_owner_source_root": str(source_root)} for ref in row_attachments(row, source_root)]
-        ids = {"msg_id": address, "ts": row.get("ts") or "", "row_sha256": owner_row_identity(row)["row_sha256"],
+        ids = {"msg_id": address, "ts": row.get("ts") or "", **place_clock(row), "row_sha256": owner_row_identity(row)["row_sha256"],
                **({"mail_kind": kind} if (kind := verified_chat_mail_kind(row, item["source"], living)) else {}),
                **({"attachments": refs} if (refs := origin_files({**row, "_owner_source_root": source_root}, root)) else {})}
         yield (with_answer_limits(carded({**item, **ids}, row, source_root), row.get(AFTER_ANSWER)), files,

@@ -12,7 +12,7 @@ import pytest
 
 from ouroboros import places
 from ouroboros.loop_round_limits import _drain_incoming_messages
-from ouroboros.owner_citation import event_address, opening_address
+from ouroboros.owner_citation import event_address, heard_address, opening_address
 from ouroboros.presence_bindings import conversation_key
 from ouroboros.tools.control_relay import _tell_task
 from ouroboros.utils import utc_now_iso
@@ -96,6 +96,8 @@ def test_what_is_not_my_humans_own_words_is_refused_with_the_reason(desk, said, 
     refused = _tell_task(turn, site.task_id, "Please wait.", quote=[_address(desk.root)])
     assert refused.startswith("QUOTE_NOT_HELD: row:") and why in refused, refused
     assert "neither one of owner_quote_handles" in _tell_task(turn, site.task_id, "", quote=["what he said"])
+    shown = door.place_turn(desk, MINE, sid="e-3")
+    assert _address(desk.root, "e-3") in _tell_task(shown, site.task_id, "", quote=["e-3"]), "the refusal names what was listed"
     desk.catch_up()
     assert desk.mail(site.task_id) == [] and _orders(site) == []
 
@@ -106,6 +108,7 @@ def test_words_changed_while_the_turn_was_thinking_are_refused_and_so_is_a_withd
     site, turn = door.started(desk, door.owner_turn(desk), "Site"), door.place_turn(desk, MINE, text="Deploy it")
     door.heard(desk.root, MINE, sid="e-1b", text="Do not deploy", message_id="e-1", edited_at=utc_now_iso())
     standing = _address(desk.root, "e-1b")
+    assert heard_address(turn, "e-1b") == standing, "a later message is named by its own event"
     refused = _tell_task(turn, site.task_id, "Go.", quote=opening_address(turn))
     assert f"changed or deleted later, by {standing}" in refused, refused
 
@@ -116,9 +119,9 @@ def test_words_changed_while_the_turn_was_thinking_are_refused_and_so_is_a_withd
     assert "Owner words quoted verbatim" not in text and _orders(site) == [] and "He changed his mind." in text
 
 
-def test_what_the_message_answers_and_its_photo_go_with_it_and_survive_an_interruption(desk, tmp_path):  # noqa: F811
-    """"Take this one" is nothing without the message it answers and the picture under it. The answered words stay their
-    author's, the room is named, and one copy of the file serves every quote."""
+def test_what_the_message_answers_and_its_files_go_with_it_and_are_kept_for_a_continue(desk, tmp_path):  # noqa: F811
+    """"Take this one" is nothing without the message it answers, the passage selected in it and the picture under it. The
+    answered words stay their author's, the room is named, and one copy of the file serves every quote."""
     from ouroboros.chat_uploads import uploads_dir
     from ouroboros.owner_continue import declared_inputs, owner_sources
 
@@ -128,7 +131,7 @@ def test_what_the_message_answers_and_its_photo_go_with_it_and_survive_an_interr
     first, second = (door.started(desk, door.owner_turn(desk), name) for name in ("Site", "Shop"))
     turn = door.place_turn(desk, MINE, text="Take this one", files=[photo], attachments=[
         {"name": "logo.txt"}, {"name": "clip.mov", "status": "too_large"}],
-        reply_to_message={"message_id": 7, "from": {"first_name": "Kate"}, "text": "Which logo?"})
+        reply_to_message={"message_id": 7, "from": {"first_name": "Kate"}, "text": "Which logo?"}, quote={"text": "logo?"})
     [address] = opening_address(turn)
     for work in (first, second):
         assert "Queued for" in _tell_task(turn, work.task_id, "", quote=[address])
@@ -136,7 +139,8 @@ def test_what_the_message_answers_and_its_photo_go_with_it_and_survive_an_interr
         room = address.partition("@")[0].removeprefix("row:")
         assert f"handle {address}]\nTake this one" in text and _orders(work) == ["Take this one"]
         assert "Which logo?" in text and "Kate" in text and f"platform message 7 in room {room}" in text, text
-        assert "logo.txt" in text and "clip.mov" in text, "a file that never came is named"
+        assert 'Quotes from it: "logo?"' in text, "the passage they selected"
+        assert "logo.txt" in text and "clip.mov" in text and "too large" in text, "a file that never came is named with its reason"
         [row] = work._held_owner_messages.values()
         copy = desk.root / "task_results/artifacts" / work.task_id / "attachments" / row["attachments"][0]["upload"]
         assert copy.read_text(encoding="utf-8") == "the new logo"
@@ -145,9 +149,33 @@ def test_what_the_message_answers_and_its_photo_go_with_it_and_survive_an_interr
     record = {"origin_message_text": "Do it", "origin_message_ref": {}, "owner_mailbox": {"rows": [], "read_complete": True}}
     kept = owner_sources(desk.root, record, first.task_id)
     [later] = kept["later"]
-    assert later["content"] == "Take this one" and later["reply_to"]["text"] == "Which logo?" and "Kate" in later["reply_to"]["author"]
+    assert later["msg_id"] == address and later["content"] == "Take this one" and later["reply_to"]["text"] == "Which logo?" and "Kate" in later["reply_to"]["author"]
     staged = [item for item in declared_inputs(first.task_id, record, kept) if item["status"] == "staged"]
     assert [Path(item["abs_path"]).read_text(encoding="utf-8") for item in staged] == ["the new logo"]
+
+
+def test_a_message_quoted_on_goes_as_whole_as_it_came(desk, tmp_path):  # noqa: F811
+    """A work opened from the quoted message passes it to a third one, after somebody edited the saved copy of its file."""
+    from ouroboros.chat_uploads import uploads_dir
+
+    door.place(desk.root)
+    logo = tmp_path / "logo.txt"
+    logo.write_text("the new logo", encoding="utf-8")
+    main = door.owner_turn(desk)
+    turn = door.place_turn(desk, MINE, text="Take this one", files=[logo],
+                           reply_to_message={"message_id": 7, "from": {"first_name": "Kate"}, "text": "Which logo?"})
+    [address] = opening_address(turn)
+    assert "Queued for" in _tell_task(turn, main.task_id, "", quote=[address])
+    _heard(desk, main)
+    [saved] = [path for path in uploads_dir(desk.root).iterdir() if path.name.endswith("logo.txt")]
+    build, shop = door.started(desk, main, "Build", owner_source=address), door.started(desk, main, "Shop")
+    saved.write_text("something else", encoding="utf-8")
+    assert "Queued for" in _tell_task(build, shop.task_id, "", quote=[address])
+    text = _heard(desk, shop)
+    assert _orders(shop) == ["Take this one"] and "Which logo?" in text and f"handle {address}]" in text
+    [row] = shop._held_owner_messages.values()
+    copy = desk.root / "task_results/artifacts" / shop.task_id / "attachments" / row["attachments"][0]["upload"]
+    assert copy.read_text(encoding="utf-8") == "the new logo" and saved.read_text(encoding="utf-8") == "something else"
 
 
 def test_an_answer_goes_back_only_to_a_room_my_human_reads(desk):  # noqa: F811
@@ -182,7 +210,7 @@ def test_handing_my_humans_message_to_a_work_of_another_room_quotes_it(desk):  #
     desk.catch_up()
     assert desk.mail(site.task_id) == []
     told = _tell_task(door.place_turn(desk, MINE), site.task_id, "Said in the group.", arrival=True)
-    assert "of another conversation" in told and "Queued for" in told, told
+    assert "quoted, as your human's own words" in told and "Queued for" in told, told
     text = _heard(desk, site)
     assert _orders(site) == ["hello"] and f"handle {_address(desk.root)}]\nhello" in text and "Said in the group." in text
 
@@ -201,8 +229,19 @@ def test_a_post_of_mine_from_their_account_is_no_word_of_theirs(desk):  # noqa: 
     assert "a post of my own" in refused, refused
 
 
-def test_a_message_that_arrived_late_shows_when_it_was_written(desk):  # noqa: F811
+def test_a_late_message_shows_when_it_was_written_and_when_it_came(desk):  # noqa: F811
+    """"Publish it", written before "not yet" and heard after it: neither the work nor its Safety check may take it for the
+    later word. An edit's words are as old as the edit."""
+    from ouroboros.owner_words import safety_sources
+
     door.place(desk.root)
-    site, turn = door.started(desk, door.owner_turn(desk), "Site"), door.place_turn(desk, MINE, sent_at=None, sent_at_epoch=1766600000)
+    site = door.started(desk, door.owner_turn(desk), "Site")
+    turn = door.place_turn(desk, MINE, text="Publish it", sent_at=None, sent_at_epoch=1766600000)
     assert "Queued for" in _tell_task(turn, site.task_id, "", quote=opening_address(turn))
     assert "[Owner words quoted verbatim; 2025-12-24T18:13:20+00:00; Admin · group;" in _heard(desk, site)
+    [word] = [row for row in safety_sources(site) if row.get("content") == "Publish it"]
+    assert word["sent_at"] == "2025-12-24T18:13:20+00:00" and word["received"] == word["ts"] > word["sent_at"]
+
+    edited = door.place_turn(desk, MINE, sid="e-2", text="Use red", sent_at="2026-12-03T10:00:00+00:00", edited_at="2026-12-24T09:00:00Z")
+    assert "Queued for" in _tell_task(edited, site.task_id, "", quote=opening_address(edited))
+    assert "[Owner words quoted verbatim; 2026-12-24T09:00:00+00:00; Admin · group;" in _heard(desk, site)

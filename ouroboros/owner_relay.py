@@ -1,7 +1,7 @@
 """Exact owner quotes and contextual notes share one idempotent mailbox entry.
 
-Quote authority is possession of a host-retained ingress row, never the teller's
-lane. The mailbox is the durable delivery owner; ACK follows saved cognition.
+Quote authority is a host-stored ingress row the teller holds or opened by its address
+(``owner_citation.quotable_at``), never its lane. The mailbox is the durable delivery owner; ACK follows saved cognition.
 Return addresses are retained by the recipient independently of the teller.
 How a member comes to hold my human's rows lives here too: the host's carriage of a
 work's rows down its tree at receipt (``carry_at_receipt``) and each drain's catch-up
@@ -331,15 +331,14 @@ def owner_quote(root, row: dict, *, address: str = "") -> dict:
     from ouroboros.owner_quiz import late_answer_ref, recorded_answer_frame, resolved_late_quiz
     from ouroboros.owner_words import answered_card_source
     from ouroboros import peer_letter_reply as peer_reply
-    from ouroboros.owner_citation import sent_time
     from ouroboros.projects_registry import list_reserved_projects
     root = row.get("_owner_source_root") or root
     labels = {int(p["chat_id"]): p["name"] for p in list_reserved_projects(root)}
-    chat_id = _row_chat_id(row)
+    chat_id, clock = _row_chat_id(row), owner_held_state.place_clock(row)  # an edit's words are as old as the edit
     if chat_id not in labels and row_provenance(row) == "place":
         labels[chat_id] = RoomLabelResolver(root).label(row).partition(" [chat_id=")[0]
     quote = {"text": owner_text(row), "attachments": copy.deepcopy(row.get("attachments") or []),
-             "source": {"chat_id": chat_id, "label": labels.get(chat_id, "Main"), "ts": sent_time(row) or str(row.get("ts") or ""),
+             "source": {"chat_id": chat_id, "label": labels.get(chat_id, "Main"), "ts": clock.get("edited_at") or clock.get("sent_at") or str(row.get("ts") or ""),
                         "address": address or owner_row_address(row),
                         "client_message_id": str(row.get("client_message_id") or "")},
              "owner_row": copy.deepcopy(_uncarried(row))}
@@ -558,7 +557,7 @@ def _quote_body(row: dict, line: str, living: dict | None = None, root=None, *,
     ``cited``: the replied row's words stand in a source row above (``reply_source``), or a text bounds them here."""
     from ouroboros.answer_facts import (card_input, card_reference_view, host_written_card, press_record, row_words,
                                         submitted_fields_line, unrecorded_entry_input, wordless_press)
-    from ouroboros.dialogue_provenance import excerpt_citation
+    from ouroboros.dialogue_provenance import excerpt_citation, place_message_facts
     from ouroboros.owner_words import OWNER_PRESS, answered_card_source
     from ouroboros.reply_source import quote_context
 
@@ -586,6 +585,8 @@ def _quote_body(row: dict, line: str, living: dict | None = None, root=None, *,
         body += quote_context({k: v for k, v in reply.items() if k != "excerpt"}, cited)
         if citation := excerpt_citation(reply):
             body += "\n" + citation
+    if facts := place_message_facts(row, parent_reader="the reference above" if isinstance(reply, dict) and reply.get("text") else ""):
+        body += "\n" + facts  # a selected passage, a link behind a word, an album: what its own room shows beside the words
     if card and card.get("text") and not row.get("late_answer"):
         frame = (f"{card.get('author')}: {card['text']}"
                  + (f"\n[Host note: {card['note']}]" if card.get("note") else "")) if living else rebuilt_card_frame(card, carried)
@@ -714,7 +715,7 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
                                      origin={"source_task_id": author or teller, "relayed_from_task_id": teller if author else None,
                                              "quiz_id": (answered or {}).get("quiz_id") or carried_answer.get("quiz_id"),
                                              "client_message_id": row.get("client_message_id"),
-                                             "chat_id": str(_row_chat_id(row)), "ts": row.get("ts"),
+                                             "chat_id": str(_row_chat_id(row)), "ts": row.get("ts"), **owner_held_state.place_clock(row),
                                              **(accepted_answer_stamp(reading, retained=True) or accepted_answer_stamp(answered)),
                                              "mail_kind": verified_chat_mail_kind(row, source, living),
                                              "row_sha256": owner_row_identity(row)["row_sha256"],

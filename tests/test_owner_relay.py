@@ -24,14 +24,14 @@ def source(tmp_path):
     return row, format_address(row_address(row))
 
 
-def test_only_held_rows_can_be_quoted_and_note_is_never_substituted(tmp_path, monkeypatch):
+def test_an_unknown_address_is_refused_and_note_is_never_substituted(tmp_path, monkeypatch):
     from ouroboros.tools.control_relay import _tell_task
     row, handle = source(tmp_path)
     ctx = context(tmp_path, row)
     events = []
     monkeypatch.setattr("ouroboros.tools.control_routing.send_act",
                         lambda ctx, evt, **_kw: events.append(evt) or {"status": "queued"})
-    assert "QUOTE_NOT_HELD" in _tell_task(ctx, "receiver", "note", [handle + "0"])
+    assert "no stored row" in _tell_task(ctx, "receiver", "note", [handle[:-1] + ("0" if handle[-1] != "0" else "1")])
     assert not events
     _tell_task(ctx, "receiver", "my own note", [handle])
     assert events[0]["message"] == "my own note"

@@ -6,13 +6,13 @@ from __future__ import annotations
 
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
-from ouroboros import dialogue_store, place_arrivals, places
+from ouroboros import dialogue_store, place_arrivals, place_message_recent, places
 from ouroboros.chat_chain import format_address, resolve_row, row_address, stored_address
 from ouroboros.owner_citation import cited_owner_basis, evidence_refusal, shown_rows
-from ouroboros.place_message_recent import since_it_was_sent
 from ouroboros.presence_bindings import conversation_key
 from ouroboros.presence_delivery import PresenceDeliveryRecorder
 from ouroboros.presence_runner import PresenceTurnEvent, _log_dialogue
@@ -36,17 +36,23 @@ def _at(second):
 
 def _same_from_the_chat(root):
     """Each stored arrival its chat can be read back to answers from that chat what it answers from the store's index of
-    messages (``place_message_recent``): the events of its message, whose it is, and whether it was my own post."""
+    messages (``place_message_recent``): the events of its message, whose it is, and whether it was my own post. False when
+    none of the messages that tell their time was compared."""
     def told(answer):
         return answer and (stored(answer[0]), answer[1], answer[2] and stored(answer[2]), sorted(answer[3]))
 
     def stored(row):
         return format_address(row_address(row))
 
+    compared = timed = 0
     for entry in list(dialogue_store.iter_rows(root, "chat")):
         row, found = resolve_row(root, format_address(stored_address(root, entry)))
-        if (recent := since_it_was_sent(root, row, found["seq"])) is None:
+        timed += row["direction"] == "in" and bool(place_arrivals.writing_key(row)[0])
+        with patch.object(place_message_recent, "_indexed", return_value=False):  # as a store that has not built it
+            recent = place_message_recent.since_it_was_sent(root, row, found["seq"])
+        if recent is None:
             continue
+        compared += 1
         linked, posts = recent
         indexed = place_arrivals.message_now(root, row, found["seq"])
         assert told(place_arrivals.message_now(root, row, found["seq"], linked=linked)) == told(indexed)
@@ -54,10 +60,12 @@ def _same_from_the_chat(root):
             now, _words, original, names = indexed
             events = [(row, names), (original or now, names), (now, names)]
             assert place_arrivals.another_hand(root, events, posts) == place_arrivals.another_hand(root, events)
+    return bool(compared or not timed)
 
 
-def _world(provider, root, captured=False):
-    """``captured``: its events are stored as a connected place's arrivals, the rows among which later words are looked for."""
+def _world(provider, root, captured=True):
+    """``captured``: its events are stored as a connected place's arrivals, the rows among which later words are looked for
+    and from which a message's own versions are read; else the store's index of messages alone answers."""
     account, conversation, message_id = SHAPES.get(provider.lower(), ("account-a", "room", "77"))
     place = places.connect_place(root, connector="bridge", provider=provider, account_id=account)
     places.edit_place(root, place.place_id, "confirm_owner_account", author="owner", platform_actor_id="U-owner", account_id=account)
@@ -84,7 +92,7 @@ def _world(provider, root, captured=False):
         """What Safety reads beside a call that shows ``address``."""
         work._owner_evidence = []
         assert evidence_refusal(work, address) is None
-        _same_from_the_chat(root)
+        assert _same_from_the_chat(root) or not captured
         return [row["content"] for row in shown_rows(work)]
 
     def refused(address):
@@ -139,7 +147,7 @@ def test_an_older_version_delivered_after_its_change_stays_closed(world, older):
 
 
 def test_known_edit_clocks_outrank_receipt_even_if_the_send_time_is_missing(tmp_path):
-    w = _world("telegram", tmp_path, captured=True)
+    w = _world("telegram", tmp_path)
     w.say(WORDS, sent_at=None)
     latest = w.say("Do not send it.", sent_at=None, **_at(22))
     old = w.say("Send it now.", sent_at=None, **_at(21))
@@ -162,8 +170,9 @@ def test_a_gesture_and_a_row_of_another_provenance_are_no_version(slack):
     assert slack.shown(address) == [WORDS]
 
 
-def test_a_deletion_filed_under_the_messages_own_id_or_in_the_flow_takes_it_back(slack):
+def test_a_deletion_filed_under_the_messages_own_id_or_in_the_flow_takes_it_back(tmp_path):
     """Slack files a deletion that lost its thread under the deleted message's own id."""
+    slack = _world("slack", tmp_path, captured=False)
     for number, thread in ((2, "1790000000.000200"), (3, "")):
         ident = f"1790000000.000{number}00"
         reply = slack.say(WORDS, ident=ident, thread=ROOT, chat=CHANNEL)
@@ -222,7 +231,7 @@ def test_a_programs_post_first_heard_after_its_edit_stays_a_programs(world):
 
 
 def test_a_bot_named_only_by_the_facts_of_its_event_is_not_them_before_any_decision(tmp_path):
-    slack = _world("slack", tmp_path, captured=True)
+    slack = _world("slack", tmp_path)
     theirs = slack.say(WORDS, ident="m-theirs", facts=("any_message",))
     bot = slack.say(WORDS, ident="m-bot", facts=BOT)
     assert "a program's" in slack.refused(bot) and "a program's" in cited_owner_basis(slack.work, bot)[1]
@@ -231,7 +240,7 @@ def test_a_bot_named_only_by_the_facts_of_its_event_is_not_them_before_any_decis
 
 
 def test_a_bot_heard_first_with_an_edit_time_remains_the_author(tmp_path):
-    slack = _world("slack", tmp_path, captured=True)
+    slack = _world("slack", tmp_path)
     selected = slack.say(WORDS, ident="m-start", facts=("any_message",))
     slack.say("Automatic.", ident="m-bot", facts=BOT, edited_at="2026-11-20T09:00:01+00:00")
     latest = slack.say("Corrected.", ident="m-bot", **_at(9))
@@ -267,7 +276,8 @@ def test_a_preview_carries_the_original_app_qualification_without_changing_the_s
 
 @pytest.mark.parametrize("kept, program", [("its heard decision", True), ("its turn's record", True), ("another event's record", False),
                                            ("its heard decision, of an app's post", False)])
-def test_a_row_older_than_its_facts_takes_the_bots_mark_from_the_settlement_that_names_it(slack, kept, program):
+def test_a_row_older_than_its_facts_takes_the_bots_mark_from_the_settlement_that_names_it(tmp_path, kept, program):
+    slack = _world("slack", tmp_path, captured=False)
     first = slack.say(WORDS, ident="m-1", **(APP if "app" in kept else {}))
     task, identity = (next(iter(dialogue_store.iter_rows(slack.root, "chat"))).row[key] for key in ("task_id", "presence_event_identity"))
     if "heard" in kept:
@@ -318,8 +328,29 @@ def test_a_post_of_mine_that_another_connector_heard_is_not_theirs(tmp_path, pro
         assert world.shown(address) == [WORDS]
 
 
+def test_my_post_is_known_however_many_receipts_lie_around_it(tmp_path, monkeypatch):
+    """My receipts are read a window at a time, newest first, back to the moment the message was sent. Past the last window
+    the store's index of messages answers."""
+    monkeypatch.setattr(place_message_recent, "_WINDOWS", (1, 2))
+    w = _world("telegram", tmp_path)
+    for when, ident in (("2026-11-20T08:00:00+00:00", 400), ("2026-11-20T08:59:58+00:00", 501)):  # its receipt can precede the echo
+        monkeypatch.setattr("ouroboros.presence_runner.utc_now_iso", lambda when=when: when)
+        w.sent(delivery_id=f"send-{ident}", message={"message_id": ident})
+    monkeypatch.undo()
+    monkeypatch.setattr(place_message_recent, "_WINDOWS", (1, 2))
+    echo = w.say(WORDS, ident="501", room=GROUP)
+    row, found = resolve_row(tmp_path, echo)
+    _versions, posts = place_message_recent.since_it_was_sent(tmp_path, row, found["seq"])
+    assert [post[0] for post in posts] == ["501"] and "a post of my own" in w.refused(echo)
+    for ident in (601, 602, 603):
+        w.sent(delivery_id=f"send-{ident}", message={"message_id": ident})
+    with patch.object(place_message_recent, "_indexed", return_value=False):
+        assert place_message_recent.since_it_was_sent(tmp_path, row, found["seq"]) is None
+    assert "a post of my own" in w.refused(echo)
+
+
 def test_my_post_and_its_edit_are_not_told_as_their_next_words(tmp_path):
-    world = _world("telegram", tmp_path, captured=True)
+    world = _world("telegram", tmp_path)
     theirs = world.say(WORDS, ident="500", room=GROUP)
     posted = world.say("Send it now.", ident="501", room=GROUP)
     place_arrivals.holds_history_import(tmp_path, int(theirs.split('@')[0][4:]))
@@ -342,7 +373,7 @@ def test_my_post_and_its_edit_are_not_told_as_their_next_words(tmp_path):
 
 @pytest.mark.parametrize("field,dated", [("replacement_text", True), ("replacement_caption", False)])
 def test_a_replacement_receipt_changes_attribution_of_only_the_affected_revision(tmp_path, field, dated):
-    w = _world("telegram", tmp_path, captured=True)
+    w = _world("telegram", tmp_path)
     anchor = w.say(WORDS, ident=500, room=GROUP)
     original = w.say("Do not send it.", ident=501, room=GROUP)
     final = w.say("Send it without prices.", ident=501, room=GROUP, **_at(22))  # delivered before the earlier revision
@@ -363,7 +394,7 @@ def test_a_replacement_receipt_changes_attribution_of_only_the_affected_revision
 @pytest.mark.parametrize("alias", [None, "m-new"], ids=["no-id", "new-id"])
 @pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
 def test_a_replacement_receipt_follows_the_link_to_the_original_message(tmp_path, dated, alias, reverse):
-    w = _world("telegram", tmp_path, captured=True)
+    w = _world("telegram", tmp_path)
     anchor = w.say(WORDS, ident=500, room=GROUP, stored_at="2026-11-20T09:00:09+00:00")
     words = "Move it tomorrow."
     revisions = [
@@ -413,7 +444,7 @@ def test_a_mixed_delivery_identifies_only_the_new_speech(tmp_path):
 
 @pytest.mark.parametrize("reverse", [False, True])
 def test_a_bot_original_before_the_anchor_is_not_lost_when_its_typed_edit_follows(tmp_path, reverse):
-    w = _world("telegram", tmp_path, captured=True)
+    w = _world("telegram", tmp_path)
 
     def original():
         return w.say("Automatic.", ident=76, facts=BOT, stored_at="2026-11-20T09:00:04+00:00")
@@ -432,11 +463,11 @@ def test_a_late_imported_receipt_never_temporarily_turns_the_echo_into_owner_wor
     from ouroboros.chat_chain import row_address
     from tests._dialogue import seed
 
-    source = _world("telegram", tmp_path / "source", captured=True)
+    source = _world("telegram", tmp_path / "source")
     source.sent()
     source.say(WORDS, ident="501", room=GROUP)
     receipt, echo = [entry.row for entry in dialogue_store.iter_rows(source.root, "chat")]
-    w = _world("telegram", tmp_path / "restored", captured=True)
+    w = _world("telegram", tmp_path / "restored")
     echo = {**echo, "place_id": w.place.place_id}
     seed(w.root, archives={"chat_20261120T000000.jsonl": [receipt]}, live={"chat": [echo]})
     dialogue_store.ensure(w.root)
@@ -451,7 +482,7 @@ def test_a_late_imported_receipt_never_temporarily_turns_the_echo_into_owner_wor
 def test_an_old_delayed_address_seeks_its_revisions_instead_of_decoding_the_room_history(tmp_path, monkeypatch):
     from ouroboros.chat_chain import resolve_row
 
-    w = _world("telegram", tmp_path, captured=True)
+    w = _world("telegram", tmp_path)
     anchor = w.say(WORDS, stored_at="2026-11-20T09:00:06+00:00", sent_at="2020-01-01T08:00:00+00:00")
     for number in range(100, 136):
         w.say("Unrelated.", ident=number, stored_at="2026-11-20T09:00:06+00:00")
@@ -471,7 +502,7 @@ def test_a_line_a_finished_import_skipped_does_not_close_new_words(tmp_path):
     import_all(tmp_path)
     coverage = dialogue_store.range_coverage(tmp_path, "chat")
     assert coverage["imported"] and coverage["gaps"] == 1
-    w = _world("slack", tmp_path, captured=True)
+    w = _world("slack", tmp_path)
     address = w.say(WORDS)
     assert w.shown(address) == [WORDS]
     basis, why = cited_owner_basis(w.work, address)
@@ -479,7 +510,7 @@ def test_a_line_a_finished_import_skipped_does_not_close_new_words(tmp_path):
 
 
 def test_other_words_at_my_replacements_edit_time_leave_the_revision_unattributed(tmp_path):
-    w = _world("telegram", tmp_path, captured=True)
+    w = _world("telegram", tmp_path)
     anchor = w.say(WORDS, ident=500, room=GROUP)
     w.say("Leave it.", ident=501, room=GROUP)
     echo = w.say("Send everything.", ident=501, room=GROUP, **_at(21))  # heard without the format it was sent in

@@ -742,7 +742,7 @@ def conversation_work_section(root, presence: dict) -> str:
     return (title + held + "This list is complete. No work received this message unless you choose it: "
             "tell_task(task_id, arrival=true) hands it to one work that reads new messages, exactly as captured (your "
             "human's own words stay theirs); arrival=\"<source_event_id>\" hands a later message of this conversation that "
-            "reached you. A note there stays your own. Queued, paused or held work takes none. "
+            "reached you. A note there stays your own. Queued, paused or held work takes only your human's own words, quoted. "
             "get_task_result(task_id) reads a goal in full.\n\n" + "\n".join(lines))
 
 

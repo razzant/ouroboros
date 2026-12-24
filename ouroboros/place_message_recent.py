@@ -30,15 +30,22 @@ def _my_posts(conn: Any, here: Tuple[str, ...], since: str, names: List[str]) ->
     return None
 
 
+def _indexed(root: Any) -> bool:
+    """Whether this store has built its index of messages (``place_arrivals._address_indexes``): a few seeks answer then."""
+    with dialogue_store.transaction(root, write=False) as conn:
+        return conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN "
+                            "('dialogue_place_message','dialogue_place_previous')").fetchone()[0] == 2
+
+
 def since_it_was_sent(root: Any, row: Mapping[str, Any], seq: int) -> Optional[Tuple[Tuple[Dict[int, Any], set, bool], List[Any]]]:
-    """``(its versions, my posts under its ids)`` for this stored place row, or None where the chat cannot tell: no sending
-    time, more since then than one check reads (``place_arrivals.CHAT_ROW_CAP``), or the message as it was sent, or an event a
-    change names, is not among what was read. The index of messages answers then."""
+    """``(its versions, my posts under its ids)`` for this stored place row, or None where the store's index of messages is
+    to answer: it is built, or the chat cannot tell (no sending time, more since then than one check reads,
+    ``place_arrivals.CHAT_ROW_CAP``, or the message as it was sent, or an event a change names, is not among what was read)."""
     from ouroboros.presence_history import instant
 
     here, message, names = arrivals._told(row)
     sent = instant(arrivals.writing_key(row)[0]) if here else None
-    if sent is None or not arrivals._dialogue_indexes(root):
+    if sent is None or not arrivals._dialogue_indexes(root) or _indexed(root):
         return None
     since = (sent - _CLOCKS).isoformat()
     stored, whole = arrivals._chat_since(root, row, here, since)
