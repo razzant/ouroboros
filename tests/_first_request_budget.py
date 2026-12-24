@@ -1,9 +1,9 @@
 """The assembled first request (``messages`` and ``tools[]``) of one small fixed task, as text, for the pairwise size rule.
 
 Each revision assembles it in Low, Max and Nano with its OWN code: the change as the checkout stands, its base from an
-offline ``git archive``. The request also states facts of the computer that builds it: other servers' pids, the power
-source, free disk, the length of its own folder's path. One revision read twice would differ by them and the rule would
-blame the change, so both are unpacked into folders of one shape, no program is asked and no sensor is read.
+offline ``git archive``. The request also states facts of the computer that builds it: the hour, other servers' pids, the
+power source, free disk, the length of its own folder's path. One revision read twice would differ by them and the rule
+would blame the change, so both are unpacked into folders of one shape, no program is asked and every sensor stands still.
 """
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ import io
 import json
 import os
 import pathlib
-import re
 import shutil
 import subprocess
 import sys
@@ -78,25 +77,28 @@ def measure(tmp_root):
     os.environ["OUROBOROS_PYTEST_ACTIVE"] = "1"
     os.environ["TZ"] = "UTC"
 
+    # What this computer says at the moment of the reading is not the change's. No program answers here (git, pgrep, ps),
+    # and the readings that need none stand still, the clock first, before a module takes it by name.
+    def no_program(self, args, *_a, **_kw):
+        raise FileNotFoundError(2, "a measured request asks no program", str(args)[:80])
+    subprocess.Popen.__init__ = no_program
+    disk = {"observed_at": "2026-01-01T00:00:00Z", "free_bytes": 100_000_000_000, "free_gb": 100.0}
+    for name, reading, still in (("utils", "utc_now_iso", lambda *_a, **_kw: "2026-01-01T00:00:00.000000+00:00"),
+                                 ("stay_awake", "on_mains", lambda: True),
+                                 ("context_runtime_facts", "disk_view", lambda *_a, **_kw: disk)):
+        try:
+            module = importlib.import_module(f"ouroboros.{name}")
+        except ImportError:  # a base from before this fact does not state it
+            continue
+        getattr(module, reading)  # renamed since: an error, never a pin that holds nothing
+        setattr(module, reading, still)
+
     from ouroboros import context, context_fit, llm_messages, loop, loop_messages, send_clock
     from ouroboros.context_measurement import measure_main_fit
     from ouroboros.memory import Memory
     from ouroboros.settings_integrity import task_settings_scope, task_settings_snapshot
     from ouroboros.tool_policy import initial_tool_schemas
     from ouroboros.tools.registry import ToolContext, ToolRegistry
-
-    # What this computer says at the moment of the reading is not the change's. No program answers here (git, pgrep, ps),
-    # and the two readings that need none stand still; a base older than such a fact does not state it.
-    def no_program(self, args, *_a, **_kw):
-        raise FileNotFoundError(2, "a measured request asks no program", str(args)[:80])
-    subprocess.Popen.__init__ = no_program
-    disk = {"observed_at": "2026-01-01T00:00:00Z", "free_bytes": 100_000_000_000, "free_gb": 100.0}
-    for name, reading, still in (("stay_awake", "on_mains", lambda: True),
-                                 ("context_runtime_facts", "disk_view", lambda *_a, **_kw: disk)):
-        try:
-            setattr(importlib.import_module(f"ouroboros.{name}"), reading, still)
-        except ImportError:
-            pass
 
     env = SimpleNamespace(
         repo_dir=repo_dir,
@@ -124,13 +126,6 @@ def measure(tmp_root):
         SimpleNamespace(route_fp="ratchet-route", status="asserted", stale=False, window_tokens=1_000_000),
     )
     context_fit._route_calibration_ratio = lambda *_a, **_kw: 1.0
-
-    unsent = getattr(llm_messages, "HOST_ONLY_MESSAGE_KEYS", ())  # the host's own marks on a message
-
-    def sent(value):
-        if isinstance(value, list):
-            return [sent(item) for item in value]
-        return {key: sent(item) for key, item in value.items() if key not in unsent} if isinstance(value, dict) else value
 
     results = {}
     with task_settings_scope(snapshot):
@@ -162,7 +157,8 @@ def measure(tmp_root):
                 )
                 if clock_note:
                     msgs.append({"role": "user", "content": clock_note})
-            results[mode] = json.dumps({"messages": sent(msgs), "tools": schemas}, ensure_ascii=False, sort_keys=True)
+            sent = llm_messages.project_wire_messages(msgs)  # without the host's own marks on a message
+            results[mode] = json.dumps({"messages": sent, "tools": schemas}, ensure_ascii=False, sort_keys=True)
     return results
 
 print(json.dumps(measure(pathlib.Path(sys.argv[2]).resolve())))
@@ -200,15 +196,13 @@ def _measure_tree(tree_dir: pathlib.Path, label: str) -> dict[str, str] | None:
         return None
     if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
         raise UnmeasuredText(f"{label}: unexpected first-request payload: {str(data)[:200]}")
-    # The two folders' random names and the clock's digits are this reading's own; replaced, they keep the text's length.
-    names = [pathlib.Path(profile).name, tree_dir.parent.name]
-    return {mode: re.sub(r"\d", "0", functools.reduce(lambda text, name: text.replace(name, "-" * len(name)), names, text))
+    names = (pathlib.Path(profile).name, tree_dir.parent.name)  # random, of one length: a reading's own, not the change's
+    return {mode: functools.reduce(lambda text, name: text.replace(name, "-" * len(name)), names, text)
             for mode, text in data.items()}
 
 
-# What no request reads stays out of both folders: the trees beside the product, and the books' pictures and pages.
-_UNREAD = ("tests/", "site/", "android/", "packaging/", "devtools/", ".github/", "assets/", "web/", "scripts/", "notebooks/",
-           "ouroboros/mermaid_env/", "docs/assets/", "docs/llm-rating/", "docs/ui/", "docs/examples/", "docs/fonts/")
+# The large trees no request reads stay out of both folders.
+_UNREAD = ("tests/", "web/", "site/", "devtools/")
 
 
 def _unread(name: str) -> bool:
@@ -228,8 +222,7 @@ def _unpack(repo: pathlib.Path, ref: str, folder: pathlib.Path) -> None:
         listed = git("ls-tree", "-z", "--name-only", ref, "./", "web/package.json").decode("utf-8").split("\0")
         raw = git("archive", "--format=tar", ref, "--", *(name for name in listed if name and not _unread(name)))
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tar:
-            safe = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
-            tar.extractall(folder, members=[member for member in tar.getmembers() if not _unread(member.name)], **safe)
+            tar.extractall(folder, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
         return
     for name in git("ls-files", "-z", "--cached", "--others", "--exclude-standard").decode("utf-8").split("\0"):
         if name and not _unread(name) and (repo / name).is_file():  # a deleted file may still be in the index
@@ -238,7 +231,9 @@ def _unpack(repo: pathlib.Path, ref: str, folder: pathlib.Path) -> None:
 
 
 @functools.lru_cache(maxsize=8)
-def _revision_texts(repo: pathlib.Path, ref: str) -> dict[str, str] | None:
+def first_request_texts(repo: pathlib.Path, ref: str = "") -> dict[str, str] | None:
+    """The first request by mode (``low``, ``max``, ``nano``) as the checkout stands or at ``ref``; ``None`` for a
+    revision that has no such assembler, ``UnmeasuredText`` for one that has it and fails."""
     with tempfile.TemporaryDirectory(prefix="ob-ratchet-", suffix=".noindex") as root:
         folder = pathlib.Path(root) / "repo"
         folder.mkdir()
@@ -247,12 +242,6 @@ def _revision_texts(repo: pathlib.Path, ref: str) -> dict[str, str] | None:
         except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError) as exc:
             raise UnmeasuredText(f"{ref or 'working tree'}: could not be unpacked: {exc}") from exc
         return _measure_tree(folder, ref or "working tree")
-
-
-def first_request_texts(repo: pathlib.Path, ref: str = "") -> dict[str, str] | None:
-    """The first request by mode (``low``, ``max``, ``nano``) as the checkout stands or at ``ref``; ``None`` for a
-    revision that has no such assembler, ``UnmeasuredText`` for one that has it and fails."""
-    return _revision_texts(pathlib.Path(repo).resolve(), ref)
 
 
 def request_parts(text: str) -> dict[str, int]:
