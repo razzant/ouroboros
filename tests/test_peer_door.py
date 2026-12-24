@@ -132,10 +132,10 @@ def test_t1_door_refuses_owner_routes_without_network_password(tmp_path, monkeyp
             assert resp.json()["refusal_code"] == "peer_route_forbidden"
 
         # 4. Owner password header or valid session cookie never grants owner authority on the door.
-        from ouroboros.server_auth import AUTH_COOKIE_NAME, _session_value
+        from ouroboros.server_auth import AUTH_COOKIE_NAME, _session_value, password_digest
 
         monkeypatch.setenv("OUROBOROS_NETWORK_PASSWORD", "top-secret-pw")
-        cookie = _session_value("top-secret-pw")
+        cookie = _session_value(password_digest("top-secret-pw"))
         for hdrs in (
             {"X-Ouroboros-Password": "top-secret-pw"},
             {"Authorization": "Bearer top-secret-pw"},

@@ -112,7 +112,7 @@ Nobody tells an unmarked page to reload. A new choice reaches it when someone ne
 
 ## 3. Authentication
 
-**When the gate applies.** The network auth gate applies only when two things are true: the core has a network password (`OUROBOROS_NETWORK_PASSWORD`), and the core sees the request as coming from a non-loopback address. Loopback requests and cores without a password are not gated. Behind a reverse proxy, the core trusts `X-Forwarded-For` and `X-Forwarded-Proto` only from the addresses named in uvicorn's `FORWARDED_ALLOW_IPS` (default `127.0.0.1`):
+**When the gate applies.** The network auth gate applies only when two things are true: the core has a network password (`OUROBOROS_NETWORK_PASSWORD`), and the core sees the request as coming from a non-loopback address. Loopback requests and cores without a password are not gated. A core that cannot read its settings keeps the last password it knew, or the open door it had; one that knows of a password and not which closes sign-in from the network, answers `/auth/login` with 401 and says in `error` how to open it. Behind a reverse proxy, the core trusts `X-Forwarded-For` and `X-Forwarded-Proto` only from the addresses named in uvicorn's `FORWARDED_ALLOW_IPS` (default `127.0.0.1`):
 - **Same-machine proxy:** it must send `X-Forwarded-For`. Otherwise every remote visitor looks like loopback and passes without a password. Have the proxy overwrite the header with the real peer address, rather than trusting a visitor's claim to be loopback.
 - **Proxy on another machine:** it must be named in `FORWARDED_ALLOW_IPS` for TLS to be recognised.
 

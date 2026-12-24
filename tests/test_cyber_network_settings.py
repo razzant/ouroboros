@@ -31,7 +31,6 @@ def _post(monkeypatch, path, initial, payload, *, bound_host):
     app = _settings_app(monkeypatch, path)
     app.state.bind_host = bound_host
     monkeypatch.setattr(settings, "_apply_settings_to_env", config.apply_settings_to_env)
-    monkeypatch.setattr(server_auth, "load_settings", config.load_settings)
     return TestClient(app).post("/api/settings", json=payload)
 
 
