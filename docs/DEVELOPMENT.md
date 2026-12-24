@@ -1,6 +1,6 @@
 # DEVELOPMENT.md — Development Principles & Module Guide
 
-Rules by change class name their enforcement (or its absence). The first chapter fixes authority beside BIBLE, ARCHITECTURE, DESIGN and CHECKLISTS. Update the affected node, not a changelog. On the official line, leave BIBLE, the prompts and the rendered Body Map no larger and keep each book chapter within one default read ("Documentation contract").
+Rules by change class name their enforcement (or its absence). The first chapter fixes authority beside BIBLE, ARCHITECTURE, DESIGN and CHECKLISTS. Update the affected node, not a changelog. On the official line, leave the first request a mind is sent, and the prompts outside it, no larger, and keep each book chapter within one default read ("Documentation contract").
 
 ## Chapters
 
