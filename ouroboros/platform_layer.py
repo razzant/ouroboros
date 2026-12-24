@@ -867,7 +867,7 @@ def _proc_boot_id() -> str:
 
 def process_start_time(pid: int) -> str:
     """Birth token: Linux boot-qualified ticks, the macOS kernel's own start, Windows FILETIME; ``ps``'s date only where
-    none of them answers. Mint order, cross-boot limits, downgrade fields: ARCHITECTURE §1 "Platform substrate"."""
+    none of them answers. What each can prove, and the downgrade field: ARCHITECTURE §1 "Platform substrate"."""
     if pid <= 0:
         return ""
     if IS_WINDOWS:

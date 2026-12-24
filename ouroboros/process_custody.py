@@ -1482,7 +1482,11 @@ def reap_orphaned_processes(
             measured.append(entry)  # ended below, with the others, in one pass
             continue
         try:
-            (stopping if signal_recorded(entry, retained_roots) else survivors).append(entry)
+            if signal_recorded(entry, retained_roots):
+                stopping.append(entry)
+                continue
+            log.warning("Ledgered process %s (%s) is not proven ours, so not stopped; its record is kept", pid, purpose)
+            survivors.append(entry)
         except Exception:
             log.warning("Failed to reap ledgered process %s", pid, exc_info=True)
             survivors.append(entry)
