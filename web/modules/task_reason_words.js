@@ -53,6 +53,7 @@ export const TASK_CAUSE_PHRASES = {
     plan_review_unreadable: "The plan record could not be read, so the state of the plan review is unknown.",
     host_child_status_suffix: "A child task had not settled when the answer was delivered",
     invalid_delivery_control_after_repair: "Ouroboros's final delivery instruction could not be read even after repair, so the answer stands as delivered.",
+    calls_disabled: "Calls (beta) were switched off",
     budget_exhausted: "The task ran out of budget before it could finish cleanly",
     billing_authority_unreadable: "Ouroboros could not read this task's billing authority, so it admitted no further paid call; budget exhaustion was not established",
     billing_authority_refused: "This task's billing lineage was missing or not its own, so it admitted no further paid call; budget exhaustion was not established",

@@ -184,7 +184,7 @@ def _count(ctx: Any, reason: str, message: str, record_id: str = "") -> None:
         return {**current, "count": int(current.get("count") or 0) + 1, "recent": recent[-10:]}
 
     try:
-        update_json_locked(ctx.drive_root / COUNTER_REL, bump)  # the count and `recent` stay on the drive that decided; only `landed` is the install's
+        update_json_locked(ctx.drive_root / COUNTER_REL, bump, strict_existing_dict=False)  # the count and `recent` stay on the drive that decided; only `landed` is the install's
     except Exception:
         log.warning("Failed to persist advisory override visibility", exc_info=True)
 
@@ -287,7 +287,7 @@ def note_override_landing(ctx: Any, commit_sha: str) -> None:
             return {**current, "landed": [*kept, row][-LANDED_KEPT:]}
 
         try:
-            update_json_locked(canonical_data_root(ctx) / COUNTER_REL, land)  # where restart and adoption read it
+            update_json_locked(canonical_data_root(ctx) / COUNTER_REL, land, strict_existing_dict=False)  # where restart and adoption read it
         finally:  # the work's card counts it whatever happened to the counter
             landing = {"sha": row["sha"], "at": at}
             _keep_on_work(ctx, lambda fact: {**fact, "landed": _more(fact.get("landed"), landing)})
