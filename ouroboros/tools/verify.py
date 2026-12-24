@@ -349,10 +349,10 @@ def exit_masking_note(reasons: List[str]) -> str:
     """What a run tool and ``verify_and_record`` say, at call time, beside an exit 0 whose command text can hide a
     failure: the shape of that text (a category: ``|| :`` counts as ``|| true``) and what was not recorded, never
     what the run did."""
-    found = ", ".join(f"a pipe into {name}" if (name := reason.removeprefix("pipeline_")) != reason else f"`{reason}`"
-                      for reason in reasons)
+    found = ", ".join(f"a pipe into {name}" if (name := reason.removeprefix("pipeline_")) != reason else
+                      f"{reason} or its like" for reason in reasons)
     return (f"EXIT_MASKING_NOTE: exit_code=0, and the command has a shape that can hide an earlier failure ({found}). "
-            "The exits of its single stages were not recorded: if they matter, run it without that part.")
+            "The exits of its individual stages were not recorded: if they matter, run it without that part.")
 
 
 _OBSERVABLE_EXTRA_ROOTS = ("subagent_projects", "deliverables", "artifact_store", "task_drive")

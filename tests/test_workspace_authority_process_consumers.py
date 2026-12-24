@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import sys
 from types import SimpleNamespace
 
@@ -147,7 +148,8 @@ def test_a_folder_refusal_says_why_and_offers_only_folders_the_chooser_takes(tmp
         build_resolved_resource_binding(ctx, operation="shell", process_cwd=str(tmp_path))
     message = shell_cwd_block_message(ctx, str(tmp_path), error=refused.value)
     assert "unless it holds or belongs to Ouroboros" in message
-    offered = dict(entry.split("=", 1) for entry in message.partition("tool/profile: ")[2].partition(";")[0].split(", "))
+    assert "root=active_workspace" not in message  # a command has no such argument
+    offered = dict(re.findall(r"(\w+) \(([^()]+)\)", message.partition("as cwd: ")[2].partition(";")[0]))
     assert set(offered) == {"active_workspace", "system_repo", "task_drive", "artifact_store", "user_files"}, message
     assert str(tmp_path) not in offered.values()
     assert not any(pathlib.Path(offered[root]).exists() for root in ("task_drive", "artifact_store", "user_files")), "advice creates nothing"
@@ -180,7 +182,7 @@ def test_a_command_folder_and_a_file_tool_read_one_spelling_alike(tmp_path, monk
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
     ctx, *_rest = _ctx(tmp_path)
 
-    for spelling in ("~/proj", "~someone/proj"):
+    for spelling in ("~/proj", "~someone/proj", "~someone\\proj", "~/other/../proj"):
         binding = build_resolved_resource_binding(ctx, operation="shell", process_cwd=spelling)
         assert binding.target_path == (home / "proj").resolve() == resolve_user_file_path(ctx, spelling), spelling
     if os.name == "nt":

@@ -225,10 +225,9 @@ def user_files_path_block_reason(
                 capture_hint = _delegated_capture_read_hint(ctx, resolved)
                 if capture_hint:
                     return capture_hint
-                return (
-                    "path overlaps the Ouroboros repo/runtime workspace; use "
-                    "root=active_workspace, root=task_drive, root=artifact_store, "
-                    "or root=skill_payload instead"
+                return "path overlaps the Ouroboros repo/runtime workspace" + (
+                    "" if operation in {"shell", "service"} else  # a process has a cwd, not a root
+                    "; use root=active_workspace, root=task_drive, root=artifact_store, or root=skill_payload instead"
                 )
 
     if operation in _tool_access()._READ_OPS:
@@ -262,14 +261,17 @@ def deliverables_process_roots(ctx: Any) -> list[pathlib.Path]:
 def expand_user_home(text: str, home: pathlib.Path) -> pathlib.Path:
     """What ``~`` names, for a file tool and for a command's folder alike: the CONFIGURED user_files home (the jail),
     NOT the operating system's, or OUROBOROS_USER_FILES_ROOT isolation would end at a ``~/...`` path. A jail has a
-    single home, so ``~name/sub`` is ``<home>/sub`` there; without one ``~name`` is that account's own home."""
+    single home, so ``~name/sub`` is ``<home>/sub`` there; without one ``~name`` is that account's own home. Where the
+    path may lead is judged by the caller, like any absolute path."""
     name, _slash, rest = text[1:].replace("\\", "/").partition("/")
-    if name and home == pathlib.Path.home().resolve(strict=False):
+    if name and not (os.environ.get("OUROBOROS_USER_FILES_ROOT") or "").strip():
         try:
-            return pathlib.Path(text).expanduser().resolve(strict=False)
+            home = pathlib.Path(f"~{name}").expanduser()
         except RuntimeError:
-            raise UserFilesPathBlockedError(f"~{name} names no account here: use ~/ for the home, or an absolute path") from None
-    return (home / _tool_access().safe_relpath(rest)).resolve(strict=False) if rest else home.resolve(strict=False)
+            home = None
+        if home is None or not home.is_dir():  # Windows spells any name as a folder beside the current account's
+            raise UserFilesPathBlockedError(f"~{name} names no account here: use ~/ for the home, or an absolute path")
+    return (home / rest.lstrip("/")).resolve(strict=False)
 
 
 def foreign_path_reason(text: str) -> str:

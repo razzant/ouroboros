@@ -455,26 +455,26 @@ def profile_readable_root_paths(ctx: Any, *, operation: Operation = "read") -> l
 
 
 def shell_cwd_block_message(ctx: Any, cwd: str = "", *, operation: Operation = "shell", error: Exception | None = None) -> str:
-    """Why a process folder was refused, and the names of the folders a command can start in (a name makes its own)."""
-    offered, also = [], ""
+    """Why a process folder was refused, and where a command can start: a name works before its folder exists."""
+    names, other = [], ""
     try:
         from ouroboros.tool_access_reads import outside_home_allowed
 
         roots = dict.fromkeys(_side_effect_free_process_roots(ctx, operation))
-        offered = [f"{label}={root}" for label, root in roots if label != "user_files"]
+        names = [f"{label} ({root})" for label, root in roots if label != "user_files"]
         if home := next((root for label, root in roots if label == "user_files"), None):
             container = _deliverables_root()  # what the name means; the home itself often holds Ouroboros and is refused
-            offered += [] if user_files_path_block_reason(ctx, container) else [f"user_files={container}"]
+            names += [] if user_files_path_block_reason(ctx, container) else [f"user_files ({container})"]
             limited = user_files_path_block_reason(ctx, resource_root_path(ctx, "system_repo"))  # not on Cyber Pro
-            also = (f"; also the path of any existing folder{'' if outside_home_allowed(ctx) else f' under {home}'}"
-                    + (", unless it holds or belongs to Ouroboros or keeps credentials" if limited else ""))
+            other = (f"; or give the path of any existing folder{'' if outside_home_allowed(ctx) else f' under {home}'}"
+                     + (", unless it holds or belongs to Ouroboros or keeps credentials" if limited else ""))
     except Exception:
         pass  # what was gathered stays true: a refusal never fails on its own advice
-    hint = f"Allowed cwd roots for this tool/profile: {', '.join(offered)}" if offered else "No process cwd root is available to this tool/profile"
+    hint = f"Name one of these as cwd: {', '.join(names)}{other}" if names else "No process cwd root is available to this tool/profile"
     detail = f" ({type(error).__name__}: {error})" if error is not None else ""
     return (
         f"⚠️ SHELL_CWD_BLOCKED: CWD_BLOCKED: cwd {str(cwd or '.')} was refused for {operation}{detail}. "
-        f"{hint}{also}. Use one of those names as cwd (or root=task_drive/artifact_store/user_files in file tools)."
+        f"{hint}. For files use root=task_drive/artifact_store/user_files in the file tools."
     )
 
 
@@ -598,7 +598,7 @@ def _select_process_target(
             refuse_unusable_work_root(base)  # the container would resolve a replaced folder into another one
         selected = _settle(target)  # a work path keeps its admitted spelling; any other path resolves as before
         if label == "user_files":
-            reason = user_files_path_block_reason(ctx, selected)
+            reason = user_files_path_block_reason(ctx, selected, operation=operation)
             if reason:
                 raise ValueError(reason)
         if materialize and label in {"task_drive", "artifact_store"}:
@@ -625,6 +625,8 @@ def _select_process_target(
                 raise ValueError(f"cwd escapes {label}")
             return _finish(record, target)
         raise ValueError(f"profile={profile} cannot {operation} root={reserved_root}")
+    if reason := foreign_path_reason(text):
+        raise ValueError(reason)
     physical_candidates = (
         [expand_user_home(text, _user_files_root())] if text.startswith("~") else
         [pathlib.Path(text).resolve(strict=False)] if is_absolute_path_text(text) else
@@ -633,8 +635,6 @@ def _select_process_target(
     )
     if aliased := docker_process_alias_target(ctx, operation, text, candidate_records, physical_candidates[0]):
         return _finish(*aliased)  # Identity mounts and unmapped host paths use normal roots below.
-    if reason := foreign_path_reason(text):
-        raise ValueError(reason)
     refused: ValueError | None = None
     for target in physical_candidates:
         for record in candidate_records:
@@ -652,7 +652,7 @@ def _select_process_target(
         profile=profile, root="user_files", operation=operation,
     ).allow:
         for target in physical_candidates:
-            if reason := user_files_path_block_reason(ctx, target):
+            if reason := user_files_path_block_reason(ctx, target, operation=operation):
                 refused = refused or ValueError(reason)
                 continue
             record = ("user_files", target, "user_files", "")
