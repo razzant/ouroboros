@@ -2738,18 +2738,24 @@ def test_a_project_task_is_an_observed_event_not_a_wake_cause(tmp_path):
     _result(tmp_path, "card-task", ts=since - 100, status="running",
             quizzes={"q1": {"state": "expired_terminal", "asked_at": _iso(since - 50),
                               "question": "Should the audit continue?"}})
-    # Works that share one opening are told apart by their own names: the authored title first, then the coined one.
+    # Works that share one opening are told apart by the names their cards show. A run nobody named wears its own closing
+    # sentence, which the line already says: that one is told by its assignment.
     opening = "Work order of the same series, with the same long preamble. " * 4
     _write(tmp_path, "named", status="completed", ts=_iso(since + 11), updated_at=_iso(since + 11), description=opening,
-           title="Check the backups", suggested_name="Another label")
+           title="Check the backups", suggested_name="Check the backups")
     _write(tmp_path, "coined", status="completed", ts=_iso(since + 12), updated_at=_iso(since + 12), description=opening,
-           suggested_name="Read the invoices")
+           suggested_name="Read the invoices", model_coined_name="Read the invoices")
+    _write(tmp_path, "unnamed", status="completed", ts=_iso(since + 13), updated_at=_iso(since + 13),
+           description="Look whether the backups restore.", suggested_name="All three restore.",
+           wake_summary="All three restore. The oldest is from 3 December.")
     observation = _observe(tmp_path, since=since)
     assert observation.trigger == "- wake cause: the scheduled wake time; events never move it, they are listed as observed"
     assert any("finished" in line and "audit completed" in line for line in _lines(observation))
     for task_id, name in (("named", "Check the backups"), ("coined", "Read the invoices")):
         [line] = [line for line in _lines(observation) if f"task {task_id} " in line]
         assert f": {name}" in line and "same long preamble" not in line, line
+    [line] = [line for line in _lines(observation) if "task unnamed " in line]
+    assert ": Look whether the backups restore.: All three restore. The oldest" in line, line
     card = observation.outstanding[0]
     assert card.startswith("- owner card q1 on task card-task: Unanswered · task finished")
     text = observation.full_text()
