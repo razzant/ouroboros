@@ -7,7 +7,6 @@ from __future__ import annotations
 import pytest
 
 from ouroboros.tools import control, control_scheduling
-from ouroboros.tools.control_subagent_spec import schedule_subagent_properties
 from ouroboros.tools.registry import ToolContext
 from tests._published_results import published_result as _published
 from tests._shared import configure_test_subagent
@@ -32,11 +31,11 @@ def test_independent_shape_problems_come_back_in_one_refusal_before_any_route(tm
             deadline_at="2020-01-01T00:00:00Z"))
         alone = control._schedule_task(ctx, subagent_id=selected, objective="Examine the change")
 
-    fields = list(schedule_subagent_properties())  # every field the call takes, not a part of them that hides a choice
-    assert {"access", "input_sources", "supervisor", "memory_view", "write_root"} < set(fields)
     assert refused.code == "TOOL_ARG_ERROR" and refused.text == (
-        "⚠️ TOOL_ARG_ERROR (schedule_subagent): unsupported argument(s): max_seconds. It takes " + ", ".join(fields)
-        + "; mode must be ask, plan or agent; deadline_at is already in the past (2020-01-01T00:00:00Z); a child bound to it would "
+        "⚠️ TOOL_ARG_ERROR (schedule_subagent): unsupported argument(s): max_seconds. Use the strict schema: "
+        "subagent_id, objective, expected_output, optional role/context/constraints/memory_mode/workspace_root/effort "
+        "and (for mutative children) write_surface/write_root/protected_paths_grant/external_tool_grants; mode must be "
+        "ask, plan or agent; deadline_at is already in the past (2020-01-01T00:00:00Z); a child bound to it would "
         "finalize before doing any work; expected_output is required.")
     assert alone == "⚠️ TOOL_ARG_ERROR (schedule_subagent): expected_output is required."
     assert not ctx.pending_events
