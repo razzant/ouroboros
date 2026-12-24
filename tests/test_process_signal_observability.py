@@ -14,7 +14,7 @@ for an expired wait with no comparison, never Stop now), and ``resolved_runtime`
 (present ONLY when the interpreter resolver substituted the physical
 executable — the Stream-A seam ``ctx._process_resolved_runtime``). Both FIXED
 projections (``_outcome_receipts.verification_receipt_ledger_row`` and
-``review_evidence._accept_verification_summary``) carry the new keys; receipt
+``review_evidence_sections._accept_verification_summary``) carry the new keys; receipt
 IDENTITY and reconciliation are untouched.
 
 D7/R6 (Q2-2=A) — a run_command/run_script SIGNAL DEATH (typed meta:
@@ -517,7 +517,7 @@ def test_build_verification_ledger_entry_carries_new_keys():
 
 
 def test_accept_summary_carries_latest_disclosure_keys():
-    from ouroboros.review_evidence import _accept_verification_summary
+    from ouroboros.review_evidence_sections import _accept_verification_summary
 
     summary = _accept_verification_summary([{
         "status": "fail", "check": "node --test", "returncode": -9,
@@ -554,7 +554,7 @@ def test_reconciliation_and_identity_unchanged_by_disclosure_keys():
     """Regression (R4): a red receipt carrying duration/signal/resolved_runtime
     reconciles EXACTLY as before — the new keys never enter the identity."""
     from ouroboros._outcome_receipts import receipt_identity
-    from ouroboros.review_evidence import _accept_verification_summary
+    from ouroboros.review_evidence_sections import _accept_verification_summary
 
     red = {
         "status": "fail", "check": "pytest -q", "check_rendering": "shlex_join",

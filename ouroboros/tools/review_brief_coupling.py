@@ -781,9 +781,7 @@ def _retrieving_brief(
         part1 = _PART_ONE + build_triad_session_task(
             goal_section=goal_section, scope_section=scope_section,
             checklist_section=checklist_section, rebuttal_section=rebuttal_section,
-            review_history_section=history_section, governance=governance,
-            subject=brief.managed_subject, layer=layer,
-            subject_root=repo_dir if layer != "body" else None,
+            review_history_section=history_section, governance=governance, layer=layer,
             subject_section=_SUBJECT_SLOT.format(touched=touched_slot, diff=diff_slot,
                                                  words=words_section + "\n\n" if words_section else ""),
         )
