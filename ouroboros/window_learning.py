@@ -247,18 +247,42 @@ def low_unasked(plan, usage, rows, read=lambda: False) -> bool:
         plan.low_room is None or _low_room(plan, record, ratio, rows if plan.low_start else None) > plan.low_room)
 
 
-NANO_STEP_KEY = "_nano_step"  # the routes a round's last step asks in Nano, by decision
+NANO_STEP_KEY = "_nano_step"  # the route whose last step this round took: in Nano, by decision
 
 
 def step_route(plan) -> str:
-    """The name that step keeps a route by: its model on this very account, for one model may have another window on each."""
+    """The name of a route there: its model on this very account, for one model may have another window on each."""
     return str(getattr(plan, "route_fp", "") or getattr(plan, "model", ""))
 
 
+def in_walk(ctx) -> bool:
+    """Whether this call is one of the walk over the other models, or of the card after it. It has no round of its own to go again:
+    the transcript's length decides its form as it is prepared, and the work's next request there is the first to ask for Low."""
+    return getattr(ctx, "defer_resource_wait", None) is not None
+
+
+def nano_follows(ctx, plan, mode) -> bool:
+    """Whether the round's own request above Nano still has its last step ahead: the same request in Nano."""
+    return (not in_walk(ctx) and "nano" not in (mode, getattr(plan, "preferred_mode", "nano"))
+            and step_route(plan) != ctx.accumulated_usage.get(NANO_STEP_KEY))
+
+
+def stopped_by_size(ctx, plan, mode) -> bool:
+    """Whether its size alone stopped the round's own request above Nano, so that its last step comes next: nothing is left
+    unknown, and more is measured to be too much than a handbook this task requires, which is its owner's to resolve."""
+    from ouroboros.transport_custody import RESTORED_UNKNOWN_ROUND_KEY
+
+    usage = ctx.accumulated_usage
+    excess, book = usage.get("_context_capacity_deficit_tokens") or 0, usage.get("_context_required_book_tokens") or 0
+    return (usage.get("_last_llm_error_kind") == "context_overflow" and nano_follows(ctx, plan, mode)
+            and not (usage.get("_pending_transport_outcome") or usage.get(RESTORED_UNKNOWN_ROUND_KEY))
+            and (not book or excess > book))
+
+
 def last_step(limit_ctx, tools) -> bool:
-    """After a round nobody answered and whose own size stood in the way above Nano (``limit_ctx.step_ahead``): this very round
-    again, as any request of it. In a fresh Low view that leaves my human's rows whole, else in Nano, by decision and not by an
-    estimate (owner, 23.12.2026: no work ends or waits because Nano was passed over)."""
+    """A round its own size stopped above Nano goes again before any other model is asked (``limit_ctx.step_ahead``), as any
+    request of it: in a fresh Low view that leaves my human's rows whole, else in Nano, by decision and not by an estimate
+    (owner, 23.12.2026: no work ends or waits because Nano was passed over)."""
     from ouroboros import loop
     from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
     from ouroboros.context_renewal import renew_after_refusal
@@ -266,31 +290,13 @@ def last_step(limit_ctx, tools) -> bool:
     usage, slot = limit_ctx.accumulated_usage, tools._ctx
     if not getattr(limit_ctx, "step_ahead", False):
         return False
-    if renew_after_refusal(limit_ctx, tools, before_nano=True):
-        usage.pop(NANO_STEP_KEY, None)  # the other models too are judged anew, by the shorter view
-    else:
-        usage[NANO_STEP_KEY] = [*usage.get(NANO_STEP_KEY, ()), step_route(slot.context_fit_plan)]
+    if not renew_after_refusal(limit_ctx, tools, before_nano=True):
+        usage[NANO_STEP_KEY] = step_route(slot.context_fit_plan)
         loop._rebind_context_fit_plan(slot.context_fit_plan, tools, limit_ctx.messages, model=limit_ctx.active_model, start_mode=slot.active_context_mode,
                                       use_local=limit_ctx.active_use_local, tool_schemas=limit_ctx.tool_schemas)
         usage.pop(CONTEXT_REFUSAL_ROUND_KEY, None)  # only the new request's own refusal counts from here on
     slot._context_overflow_retries, slot._context_overflow_changed = set(), set()  # a pass belongs to the view it walked
     return True
-
-
-def nano_follows(usage, plan, mode) -> bool:
-    """Whether a route its size stopped above Nano still has the round's last step ahead of it: the same request in Nano."""
-    return "nano" not in (mode, getattr(plan, "preferred_mode", "nano")) and step_route(plan) not in usage.get(NANO_STEP_KEY, ())
-
-
-def stopped_by_size(usage, plan, mode) -> bool:
-    """Whether the round's last failure is this route's own size above Nano, so that its last step is still ahead: nothing is
-    left unknown, and more is measured to be too much than a handbook this task requires, which is its owner's to resolve."""
-    from ouroboros.transport_custody import RESTORED_UNKNOWN_ROUND_KEY
-
-    excess, book = usage.get("_context_capacity_deficit_tokens") or 0, usage.get("_context_required_book_tokens") or 0
-    return (usage.get("_last_llm_error_kind") == "context_overflow" and nano_follows(usage, plan, mode)
-            and not (usage.get("_pending_transport_outcome") or usage.get(RESTORED_UNKNOWN_ROUND_KEY))
-            and (not book or excess > book))
 
 
 def leave_nano(ctx) -> None:
@@ -300,13 +306,13 @@ def leave_nano(ctx) -> None:
     from ouroboros.capability_evidence import is_known
     from ouroboros.loop_model_call import _route_now
 
-    if ctx.active_context_mode != "nano" or step_route(ctx.context_fit_plan) in ctx.accumulated_usage.get(NANO_STEP_KEY, ()):
-        return
     plan = ctx.context_fit_plan
+    if ctx.active_context_mode != "nano" or in_walk(ctx) or step_route(plan) == ctx.accumulated_usage.get(NANO_STEP_KEY):
+        return
     route = dict(model=ctx.active_model, use_local=ctx.active_use_local, model_role=ctx.model_role or getattr(plan, "model_role", "") or "main")
     if low_unasked(plan, ctx.accumulated_usage, ctx.messages, lambda: is_known(_route_now(plan, ctx.tools, **route)[1], require_fresh=True)):
         ctx.context_fit_plan, ctx.active_context_mode = loop._rebind_context_fit_plan(
-            plan, ctx.tools, ctx.messages, start_mode="nano", tool_schemas=ctx.tool_schemas, publish=ctx.fallback_source is None, **route)
+            plan, ctx.tools, ctx.messages, start_mode="nano", tool_schemas=ctx.tool_schemas, **route)
 
 
 ASKED, HEARD = ("past_estimate",), ("provider_refusal",)
@@ -381,7 +387,7 @@ def note_nano(ctx) -> None:
     try:
         facts = plan.projection(ctx.active_context_mode).memory_facts or {} if getattr(plan, "core", None) is not None else {}
         slot._nano_told = getattr(slot, "_nano_told", "") if nano else ""
-        if (not facts or plan.preferred_mode == "nano" or facts.get("role") in DELEGATED_FOCUS_ROLES or nano and slot._nano_told == plan.model
+        if (not facts or plan.preferred_mode == "nano" or facts.get("role") in DELEGATED_FOCUS_ROLES or nano and (in_walk(ctx) or slot._nano_told == plan.model)
                 or (root := canonical_data_root(slot)) is None):
             return
         path, model = pathlib.Path(root) / "state" / LOW_START_EPISODE, f"nano:{plan.model}:"

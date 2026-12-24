@@ -1431,7 +1431,7 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
     mode = str(ctx.active_context_mode or "max")
     before = plan.projection(mode)
     capacity = measurement.capacity_total_tokens
-    from ouroboros.window_learning import route_schema_trials
+    from ouroboros.window_learning import in_walk, route_schema_trials
     trials = (route_schema_trials(ctx.tools, ctx.messages, ctx.tool_schemas, mode, plan.model, plan.provider == "local")
               if capacity is not None else None)
     unread = start_unread(ctx.tools._ctx, getattr(ctx, "accumulated_usage", None))
@@ -1446,7 +1446,8 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
             refused_tokens=(int(saving) if saving or (saving == 0 and slack)
                             else max(1, int(measurement.capacity_deficit_tokens or 0))),
             **({"slack_tokens": int(room)} if room else {}),
-            unsent_start=unread, **{name: True for name, asked in (("telling_floor", telling_floor), ("tellings_only", tellings_only)) if asked},
+            unsent_start=unread, **{name: True for name, asked in (
+                ("telling_floor", telling_floor), ("tellings_only", tellings_only), ("long_to_nano", in_walk(ctx))) if asked},
         )
     def carried(view):  # what a request holds of memory: its system text and the program data row beside the transcript
         return view.system_content_json, getattr(view, "room_data", "")

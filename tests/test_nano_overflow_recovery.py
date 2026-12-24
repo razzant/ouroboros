@@ -327,13 +327,13 @@ def test_a_count_that_moves_by_a_hair_at_the_edge_turns_no_work_back_and_forth(t
 
 
 def test_a_work_only_its_length_took_to_nano_comes_back_when_that_length_fits(tmp_path, monkeypatch):
-    """A route that holds a Low start keeps a work too long for it in Low: its own rows are what yields. Only a wrap-up
-    (``long_to_nano``) or a round's last step stands it in Nano for its length, and then a return waits for that length: the same
-    transcript or a longer one is not asked about, a shorter one that still leaves no start's room stays with its new
-    length on record, and one that does goes on in Low. The work never loses the one form it is answered in."""
+    """A route that holds a Low start keeps a work too long for it in Low: its own rows are what yields. Only a round's last step
+    stands it in Nano for its length, and then a return waits for that length: the same transcript or a longer one is not
+    asked about, a shorter one that still leaves no start's room stays with its new length on record, and one that does goes
+    on in Low. The work never loses the one form it is answered in."""
     from ouroboros.loop_model_call import _rebind_context_fit_plan
     from ouroboros.tools.registry import ToolRegistry
-    from ouroboros.window_learning import low_unasked, only_long
+    from ouroboros.window_learning import NANO_STEP_KEY, low_unasked, only_long, step_route
 
     start, rows = _started(tmp_path, monkeypatch, words=200_000)  # 250,000 tokens of words nothing may take away
     kept, mode = _on_window(tmp_path, monkeypatch, start, long := list(rows), 300_000, "max", "kept")
@@ -347,8 +347,10 @@ def test_a_work_only_its_length_took_to_nano_comes_back_when_that_length_fits(tm
         return _rebind_context_fit_plan(plan, registry, transcript, model="m2", use_local=False, start_mode=mode,
                                         tool_schemas=[], **kwargs)
 
-    alone, mode = again(start, rows, "max", long_to_nano=True)
+    registry._ctx._accumulated_usage = {NANO_STEP_KEY: step_route(kept)}
+    alone, mode = again(start, rows, "max")
     assert (mode, alone.low_start) == ("nano", True)
+    registry._ctx._accumulated_usage = {}
     assert not low_unasked(alone, {}, rows) and not low_unasked(alone, {}, [*rows, {"role": "user", "content": "more"}])
     assert only_long(alone, kept) and not only_long(alone, replace(kept, route_fp="the same model on another account"))
     shorter = [rows[0], {"role": "user", "content": "word " * 170_000}]
@@ -671,90 +673,66 @@ def test_a_provider_that_refuses_everything_gets_a_request_a_reading_at_most_and
     assert stated or refused[-2] == [4]
 
 
-@pytest.mark.parametrize("second", ["narrow", "wide"])
-def test_each_trial_of_a_walk_makes_its_own_room_on_its_own_copy(long_work, monkeypatch, second):
-    """A Codex work that has to go to Claude, in small: 185,000 tokens of pages I have read, and a fallback of 300,000 that
-    counts my text 1.4 times. Its trial sends the oldest pages to their addresses on its own copy and goes out in Low, only
-    to be refused for its account. A second fallback as narrow finds none of its passes spent by the first and makes its
-    own room; a wide one gets every page whole, for nothing a failed trial cut leaves its copy. Neither stands in Nano."""
+def _counts_more(monkeypatch, model, times):
+    """``model`` counts my text ``times`` as many tokens, and this host knows it."""
     from ouroboros import capability_evidence as ce, context_fit
 
-    dense = lambda model: 1.4 if model in ("small", "narrow") else 1.0
-    monkeypatch.setitem(loop_world.WINDOWS, "narrow", 300_000)
-    monkeypatch.setitem(loop_world.WINDOWS, "wide", 1_000_000)
-    monkeypatch.setattr(context_fit, "_route_calibration_ratio", lambda _root, _fp, model, _size, **_kw: dense(model))
-    monkeypatch.setattr(ce, "resolve_main_token_density", lambda _root, _fp, model, *_a, **_kw: (dense(model), "fresh_model_usage"))
-    whole, count = {}, 5
-    work = long_work.begin(1_000_000, fallbacks=("small", second))
+    dense = lambda name: times if name == model else 1.0
+    monkeypatch.setattr(context_fit, "_route_calibration_ratio", lambda _root, _fp, name, _size, **_kw: dense(name))
+    monkeypatch.setattr(ce, "resolve_main_token_density", lambda _root, _fp, name, *_a, **_kw: (dense(name), "fresh_model_usage"))
+
+
+@pytest.mark.parametrize("later", [False, True], ids=["at-once", "after-its-first-model-made-room"])
+def test_a_work_a_fallback_took_over_in_nano_makes_its_room_and_is_in_low_with_the_next_request(long_work, monkeypatch, later):
+    """A Codex work that has to go to Claude, in small: the account of its model is refused, and the only fallback is narrower
+    and counts my text 1.4 times. For this one request the length decides, so it is answered in Nano, with every page I
+    have read still whole. From the next one on it is the model the work runs on: my oldest pages go to their addresses, the
+    work stands in Low, and my human reads no line about a Nano that lasted one request."""
+    _counts_more(monkeypatch, "small", 1.4)
+    monkeypatch.setitem(loop_world.WINDOWS, "small", 250_000 if later else 300_000)
+    whole, count = [], 8 if later else 5
+    work = long_work.begin(300_000 if later else 1_000_000, fallbacks=("small",))
 
     def turn(_size, kwargs):
-        text = json.dumps(kwargs["messages"][1:], ensure_ascii=False)
-        whole[kwargs["model"]] = [n for n in range(count) if text.count(f"part {n}: one ordinary measured line") > 1_000]
-        if kwargs["model"] == "small" or kwargs["model"] == "primary" and len(work.sent) > count:
+        whole.append(_whole(work.sent[-1], count))
+        if kwargs["model"] == "primary" and (work.refused if later else len(work.sent) > count):
             _refuse(401, "invalid_api_key", "This account may not use the model.")
 
-    sent = work.live(turn, *work.readings(count, chosen=False), loop_world.DONE)
-    assert whole["primary"] == list(range(count)) and 0 < len(whole["small"]) < count
-    assert whole[second] == (whole["small"] if second == "narrow" else whole["primary"])
-    assert (sent[-1].model, sent[-1].mode) == (second, "low" if second == "narrow" else "max")
-    assert "nano" not in {row.mode for row in sent} | {refused.rendered_mode for refused in work.refused} and work.lines == []
-
-
-def test_a_trial_makes_room_although_the_model_it_leaves_spent_the_passes_of_the_round(long_work, monkeypatch):
-    """The primary meets its own wall, sends its oldest pages to their addresses, and only then is refused for its account,
-    all in one round. The fallback counts my text 1.4 times and needs still more room. The passes are once a round for a
-    view, not for the round: its copy walks its own and goes out in Low with fewer pages, never in Nano."""
-    from ouroboros import capability_evidence as ce, context_fit
-
-    dense = lambda model: 1.4 if model == "small" else 1.0
-    monkeypatch.setitem(loop_world.WINDOWS, "small", 250_000)
-    monkeypatch.setattr(context_fit, "_route_calibration_ratio", lambda _root, _fp, model, _size, **_kw: dense(model))
-    monkeypatch.setattr(ce, "resolve_main_token_density", lambda _root, _fp, model, *_a, **_kw: (dense(model), "fresh_model_usage"))
-    whole, count = {}, 8
-    work = long_work.begin(300_000, fallbacks=("small",))
-
-    def turn(_size, kwargs):
-        text = json.dumps(kwargs["messages"][1:], ensure_ascii=False)
-        if kwargs["model"] == "primary" or "small" not in whole:  # the primary's last request and the fallback's first
-            whole[kwargs["model"]] = [n for n in range(count) if text.count(f"part {n}: one ordinary measured line") > 1_000]
-        if kwargs["model"] == "primary" and work.refused:  # this very round's first candidate met the wall
-            _refuse(401, "invalid_api_key", "This account may not use the model.")
-
-    sent = work.live(turn, *work.readings(count, chosen=False), loop_world.DONE)
-    assert (sent[-1].model, sent[-1].mode) == ("small", "low") and 0 < len(whole["small"]) < len(whole["primary"]) < count
-    assert "nano" not in {row.mode for row in sent} | {refused.rendered_mode for refused in work.refused} and work.lines == []
+    look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(2)]
+    sent = work.live(turn, *work.readings(count, chosen=False), *look, loop_world.DONE)
+    at = [row.model for row in sent].index("small")
+    assert [(row.model, row.mode) for row in sent[at:]] == [("small", "nano")] + [("small", "low")] * (len(sent) - at - 1) and len(sent) > at + 1
+    assert whole[at] == whole[at - 1] and 0 < len(whole[at + 1]) < len(whole[at]) and work.lines == []
 
 
 @pytest.mark.parametrize("wider", [False, True], ids=["the-only-fallback", "a-wider-one-behind-it"])
 def test_no_work_ends_because_its_fallback_is_too_small_for_it_in_low(long_work, wider):
-    """The primary fails with no Retry-After on a work whose 200,000 tokens of my human's words nothing may take away. Its
-    fallback of 300,000 tokens holds a Low start of this work, not this length: it is passed over while a wider one stands
-    behind it, which takes the work as it is. Where it is the only one it is asked last of all in Nano: the work is
-    answered there in the same round, goes on there without trying Low every round, my human reads one line about it, and
-    it neither ends nor waits."""
-    unsent = []
+    """The primary fails with no Retry-After on a work whose 200,000 tokens of my human's words nothing may take away. The first
+    fallback, 300,000 tokens, holds a Low start of this work, not this length: it is asked in Nano at once and answers, as
+    before this rule, a wider one behind it or not. The next request tries Low there once, for nothing else can yield, and
+    that round's last step stands the work in Nano for its length: from then on nobody asks again, and my human reads one line."""
+    tried = []
     work = long_work.begin(1_000_000, fallbacks=("small", "other") if wider else ("small",), words=160_000)
 
     def turn(size, kwargs):  # every model refuses what its own window cannot hold beside the least reply
         if kwargs["model"] == "primary" and len(work.sent) > 1:
             _refuse(401, "invalid_api_key", "This account may not use the model.")
-        unsent.append([refused.rendered_mode for refused in work.refused])
+        tried.append(len(work.refused))
         if size > loop_world.WINDOWS[kwargs["model"]] - 8_192:
             _too_long()
 
     look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(3)]
     sent = work.live(turn, *look, loop_world.DONE)
-    after = [(row.model, row.mode) for row in sent if row.model != "primary"]
-    assert after == [("other", "max") if wider else ("small", "nano")] * 3
-    assert [line.partition(" (")[0] for line in work.lines] == ([] if wider else [
-        f"Task {loop_world.TASK} runs in Nano, the reduced form, until the window of small"])
-    assert unsent[0] == [] and set(unsent[-3]) == {"low"} and unsent[-3:] == [unsent[-1]] * 3  # Low was tried in that walk alone
+    assert [(row.model, row.mode) for row in sent if row.model != "primary"] == [("small", "nano")] * 3
+    assert [line.partition(" (")[0] for line in work.lines] == [f"Task {loop_world.TASK} runs in Nano, the reduced form, until the window of small"]
+    assert "the work itself is too long for that" in work.lines[0]
+    assert tried[1] == 0 < tried[2] == tried[3] and {refused.rendered_mode for refused in work.refused} == {"low"}
 
 
 def test_a_route_that_said_no_is_asked_again_once_its_answers_prove_the_text_lighter(long_work, monkeypatch):
-    """A fallback of 145,000 tokens is new here, and a cold estimate counts my text at twice its tokens: by that it holds no
-    Low start of this work, which goes on there in Nano. Its first answer reports the true count, once: now it has more
-    room for a Low start than when it said no, so the next request asks again and goes out in Low, with nobody asking."""
+    """I move to a model of 145,000 tokens that is new here, and a cold estimate counts my text at twice its tokens: by that it
+    holds no Low start of this work, which goes on there in Nano. Its first answer reports the true count, once: now it has
+    more room for a Low start than when it said no, so the next request asks again and goes out in Low, with nobody asking."""
     from ouroboros import capability_evidence as ce, context_fit
     from ouroboros.context_measurement import estimate_context_prompt_tokens
 
@@ -762,16 +740,11 @@ def test_a_route_that_said_no_is_asked_again_once_its_answers_prove_the_text_lig
     monkeypatch.setitem(loop_world.WINDOWS, "small", 145_000)
     monkeypatch.setattr(context_fit, "_route_calibration_ratio", lambda _root, _fp, model, _size, **_kw: dense(model))
     monkeypatch.setattr(ce, "resolve_main_token_density", lambda _root, _fp, model, *_a, **_kw: (dense(model), "cold_estimate"))
-    work = long_work.begin(1_000_000, fallbacks=("small",), words=20_000)
+    work = long_work.begin(1_000_000, words=20_000)
     work.tokens = lambda kwargs: estimate_context_prompt_tokens(kwargs["messages"], kwargs["tools"], provider="openrouter")
-
-    def turn(_size, kwargs):
-        if kwargs["model"] == "primary" and len(work.sent) > 1:
-            _refuse(401, "invalid_api_key", "This account may not use the model.")
-
-    look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(3)]
-    sent = work.live(turn, *look, loop_world.DONE)
-    assert [(row.model, row.mode) for row in sent if row.model != "primary"] == [("small", "nano"), ("small", "low"), ("small", "low")]
+    look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(2)]
+    sent = work.live(lambda *_a: None, loop_world._move("small"), *look, loop_world.DONE)
+    assert [(row.model, row.mode) for row in sent[1:]] == [("small", "nano"), ("small", "low"), ("small", "low")]
     assert len(work.lines) == 1 and "(145,000 tokens) or a wider one holds it in Low: by the counts so far what it starts with" in work.lines[0]
 
 
@@ -802,8 +775,8 @@ def test_no_work_ends_at_its_own_wall_where_nothing_can_yield_nor_renew(long_wor
 
 @pytest.mark.parametrize("spare", [False, True], ids=["alone", "beside-one-spare"])
 def test_no_row_of_the_host_calls_the_acting_model_in_nano_a_fallback(long_work, monkeypatch, spare):
-    """The model the work runs on is asked again, in Nano, as in any request of the round. My human reads no row about a
-    fallback but the one of the model that is one, and could not be sent."""
+    """The model the work runs on is asked again, in Nano, as in any request of the round, and before any fallback. My human
+    reads no row about one."""
     from ouroboros import loop
 
     said, run = [], loop.run_llm_loop
@@ -811,8 +784,62 @@ def test_no_row_of_the_host_calls_the_acting_model_in_nano_a_fallback(long_work,
     work = long_work.begin(300_000, words=184_000, fallbacks=("small",) if spare else ())
     sent = work.live(lambda size, _kwargs: size <= 300_000 - 8_192 or _too_long(), loop_world.DONE)
     assert [(row.model, row.mode) for row in sent] == [("primary", "nano")]
-    assert [text for text in said if text.startswith("⚡")] == (
-        ["⚡ Fallback: the request to small was not sent because it did not fit that context window."] if spare else [])
+    assert [text for text in said if text.startswith("⚡")] == []
+
+
+@pytest.mark.parametrize("spare", ["a-wide-one-paid-by-use", "a-server-that-may-cut-in-silence"])
+def test_no_other_model_is_asked_while_my_own_one_holds_the_work(long_work, monkeypatch, spare):
+    """My human's long message fills the window of the model they chose for me: it holds the work in Nano, not in Low. A wide model
+    they pay by use would take it as it is, and keep it to its end at their cost; a small private server whose window nobody
+    could read would answer on a history it cut. Neither is asked: the work stays where it was put, both here and on every
+    later request."""
+    from ouroboros import context
+
+    work, routed = long_work.begin(300_000, fallbacks=("other",)), context._context_fit_route
+
+    def resolve(task, **kwargs):
+        route, evidence = routed(task, **kwargs)
+        if task["model"] == "other" and "silence" in spare:
+            route = {**route, "provider": "openai-compatible"}
+            evidence.status, evidence.stale, evidence.window_tokens = "failed", True, 0
+        return route, evidence
+
+    monkeypatch.setattr(context, "_context_fit_route", resolve)
+
+    def turn(size, _kwargs):
+        if len(work.sent) == 1:
+            work.incoming.put({"text": "word " * 160_000, "msg_id": "long"})
+        assert size <= 300_000 - 8_192
+
+    look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(3)]
+    sent = work.live(turn, *look, loop_world.DONE)
+    assert [(row.model, row.mode) for row in sent[1:]] == [("primary", "nano")] * 3 and all("word " * 160_000 in row.text for row in sent[1:])
+
+
+def test_a_work_my_human_calls_back_to_its_own_model_stays_there_in_nano(long_work, monkeypatch):
+    """Its account was refused once, and a wide model paid by use took the work. My human calls it back ("Return to primary", the
+    act of ``switch_model``). Its own window holds the work in Nano, not in Low: it answers there from that request on, and
+    the paid model does not take the work back in that very round."""
+    from ouroboros import loop
+
+    def settings_name_the_primary(**kwargs):  # whatever model acts
+        monkeypatch.setattr(type(kwargs["llm"]), "default_model", lambda _self: "primary")
+        return run(**kwargs)
+
+    run = loop.run_llm_loop
+    monkeypatch.setattr(loop, "run_llm_loop", settings_name_the_primary)
+    work, refused = long_work.begin(300_000, fallbacks=("other",)), []
+
+    def turn(_size, kwargs):
+        if len(work.sent) == 2:
+            work.incoming.put({"text": "word " * 160_000, "msg_id": "long"})
+        if kwargs["model"] == "primary" and len(work.sent) == 2:
+            refused.append(1)
+            _refuse(401, "invalid_api_key", "This account may not use the model.")
+
+    look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(3)]
+    sent = work.live(turn, *look, loop_world.call("switch_model", {"primary": "return"}, "back"), loop_world.call("list_files", {"path": "."}, "on"), loop_world.DONE)
+    assert refused and [row.model for row in sent[2:5]] == ["other"] * 3 and [(row.model, row.mode) for row in sent[5:]] == [("primary", "nano")] * 2
 
 
 def test_the_last_step_goes_by_decision_where_the_estimate_still_says_low_fits(long_work):
@@ -832,14 +859,12 @@ def test_the_last_step_goes_by_decision_where_the_estimate_still_says_low_fits(l
     assert [row.mode for row in sent][-2:] == ["nano", "nano"] and "word " * 120_000 in sent[-1].text and len(work.lines) == 1
 
 
-@pytest.mark.parametrize("began,window,forms", [
-    ("max", 250_000, ["max", "max", "max"]), ("max", 110_000, ["nano", "nano", "nano"]), ("nano", 1_000_000, ["nano", "nano", "low"])],
-    ids=["it-holds-the-form-it-gets", "it-refuses-all-but-nano", "read-again-a-round-later"])
+@pytest.mark.parametrize("began,window,forms", [("max", 250_000, ["max", "max", "max"]), ("nano", 1_000_000, ["nano", "nano", "low"])],
+                         ids=["it-holds-the-form-it-gets", "read-again-a-round-later"])
 def test_a_fallback_whose_window_nobody_read_gets_the_form_the_work_has_until_something_is_known(long_work, monkeypatch, began, window, forms):
     """The account of the primary is refused, and what the fallback holds nobody could read. So nothing here stops the form
-    the work runs in: the fallback answers it, or its refusal is what is known of it, and the round's last step asks it in
-    Nano. A work that came in the Nano of a narrow primary goes on in it, and is back in Low with the first request after the
-    window was read."""
+    the work runs in, and the fallback answers it. A work that came in the Nano of a narrow primary goes on in it, and is back
+    in Low with the first request after the window was read."""
     from ouroboros import context
 
     monkeypatch.setitem(loop_world.WINDOWS, "small", window)
@@ -995,10 +1020,10 @@ def test_nor_does_the_renewal_after_a_request_its_provider_refused(long_work, mo
     assert sent[-1].mode == "low" and "[ROUND_LIMIT]" not in sent[-1].text and work.refused == []
 
 
-def test_after_a_renewal_every_model_is_judged_anew_by_the_shorter_view(long_work):
-    """My own prose is too long in Low for the model the work runs on and for its fallback. The view is renewed, still in that
-    round, and now the provider of the first refuses it all the same. The fallback was too small for the longer view alone: it
-    is asked in Low again, holds it, and the work goes on there, not in Nano."""
+def test_a_fallback_asked_after_my_own_last_step_takes_the_work_in_low_where_it_holds_it(long_work):
+    """My own prose is too long in Low for the model the work runs on. The view is renewed, still in that round, and its provider
+    refuses it all the same, in Low and in Nano. Only now a fallback of the same window is asked: it holds the renewed view
+    in Low, beside room to work, and the work goes on there so, not in the Nano its first model was asked in last."""
     work = long_work.begin(300_000, fallbacks=("small",))
 
     def turn(size, kwargs):
@@ -1008,67 +1033,17 @@ def test_after_a_renewal_every_model_is_judged_anew_by_the_shorter_view(long_wor
 
     prose = [{**loop_world.call("list_files", {"path": "."}, f"list-{n}"), "content": "I weigh one more case of my own. " * 8_000} for n in range(3)]
     sent = work.live(turn, *prose, loop_world.DONE)
-    assert {row.route_fp.split("-")[0] for row in work.refused} == {"primary", "small"}
-    assert (sent[-1].model, sent[-1].mode) == ("small", "low") and "nano" not in {row.mode for row in sent}
+    assert {row.route_fp.split("-")[0] for row in work.refused} == {"primary"} and ("primary", "nano") in [(row.model, row.mode) for row in sent]
+    assert (sent[-1].model, sent[-1].mode) == ("small", "low")
 
 
-@pytest.mark.parametrize("ends", ["its-key-has-no-money", "it-refuses-a-field"])
-def test_the_end_names_a_fallback_asked_in_low_and_then_in_nano_once_and_as_sent(long_work, cards, monkeypatch, ends):
-    """The account of the primary is refused. Its only fallback cannot hold the work in Low, which this host sees before it sends
-    anything, and refuses it in Nano. A work that may not ask my human ends there. Its end names that fallback once among
-    those it tried, and never as one that was not sent."""
-    from ouroboros import loop_transport, model_wait, transport_custody
-    from ouroboros.context_view_facts import SIZE_REFUSAL_KEY
-
-    # This bench has no ledger: what its receipts would say of a request this host stopped, and of one that was answered.
-    read = loop_transport.fallback_trial_evidence
-    monkeypatch.setattr(loop_transport, "fallback_trial_evidence", lambda usage, *args, **kwargs: (
-        (True, {"size": usage[SIZE_REFUSAL_KEY]}, {}) if usage["_last_llm_error_kind"] == "context_overflow" else read(usage, *args, **kwargs)))
-    monkeypatch.setattr(transport_custody, "received_terminal_failure", bool)
-    monkeypatch.setattr(model_wait.TaskModelWait, "waits_allowed", property(lambda _self: False))
-    work = long_work.begin(1_000_000, fallbacks=("small",), words=168_000)
-
-    def turn(_size, kwargs):
-        if kwargs["model"] == "small":
-            _no_money() if "money" in ends else _refuse(400, "invalid_request_error", "Unknown parameter: 'reasoning'.")
-        if len(work.sent) > 1:
-            _refuse(401, "invalid_api_key", "This account may not use the model.")
-
-    with pytest.raises(AssertionError, match="never asked for"):
-        work.live(turn, loop_world.call("list_files", {"path": "."}, "list"), loop_world.DONE)
-    assert [(row.model, row.mode) for row in work.sent[1:3]] == [("primary", "max"), ("small", "nano")] and work.refused
-    usage = work.ctx._accumulated_usage
-    assert "was not sent" not in usage["terminal_provider_notice"]
-    assert "money" not in ends or usage["resource_refusal"]["fallbacks_tried"] == ["small"]
-
-
-def test_a_renewed_work_waits_for_no_spare_the_network_could_not_reach(long_work, monkeypatch, no_sleep):
-    """My own prose fills the window of the model the work runs on, and its fallback is out of reach. The renewal moves my prose
-    aside, so nothing is left to wait for: the model the work runs on was never away, and is asked at once, whatever end the
-    walk left last (here that of a fallback that refused the size and could not be reached with less)."""
-    from ouroboros import loop, loop_transport
-
-    monkeypatch.setitem(loop_world.WINDOWS, "small", 1_000_000)
-    waited, walk, renewed = [], loop._run_cross_model_fallback_chain, []
-
-    def walked(**kwargs):
-        ended = walk(**kwargs)
-        renewed.append(ended[0] is None)
-        kwargs["accumulated_usage"]["_last_llm_error_kind"] = "transport_unavailable"
-        return ended
-
-    monkeypatch.setattr(loop, "_run_cross_model_fallback_chain", walked)
-    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda seconds, *_a, **_kw: waited.append(seconds) or False)
-    work = long_work.begin(300_000, fallbacks=("small",))
-
-    def turn(size, kwargs):
-        assert size <= loop_world.WINDOWS[kwargs["model"]] - 8_192
-        if kwargs["model"] == "small":
-            _cut_off(httpx.ConnectError("All connection attempts failed"), "released")
-
+def test_a_renewal_in_low_comes_before_any_other_model(long_work):
+    """My own prose fills the window of the model the work runs on, and a wide one paid by use stands ready. The renewal moves my
+    prose aside and costs nothing: the work goes on in Low where it ran, and nobody else is asked."""
+    work = long_work.begin(300_000, fallbacks=("other",))
     prose = [{**loop_world.call("list_files", {"path": "."}, f"list-{n}"), "content": "I weigh one more case of my own. " * 8_000} for n in range(4)]
-    sent = work.live(turn, *prose, loop_world.DONE)
-    assert renewed and all(renewed) and waited == [] and (sent[-1].model, sent[-1].mode) == ("primary", "low")
+    sent = work.live(lambda size, _kwargs: size <= 300_000 - 8_192 or _too_long(), *prose, loop_world.DONE)
+    assert {row.model for row in sent} == {"primary"} and sent[-1].mode == "low" and work.refused
 
 
 @pytest.mark.parametrize("ends", ["a-short-failure", "a-word-about-the-reply-alone", "a-word-about-its-price"])
@@ -1154,13 +1129,13 @@ def test_a_server_that_counts_exactly_only_the_second_time_has_refused_by_its_ow
     assert "nano" not in {row.mode for row in sent} and work.lines == [] and 0 < len(_whole(sent[-1], 5)) < 5
 
 
-@pytest.mark.parametrize("chosen,form", [("small", ["nano"]), ("narrow", ["low", "nano"]), ("other", ["max"])],
+@pytest.mark.parametrize("chosen,form", [("small", "nano"), ("narrow", "nano"), ("other", "max")],
                          ids=["the-same-one-again", "a-narrower-one", "a-wider-one"])
-def test_a_card_answered_inside_the_last_step_keeps_the_work_alive_on_whatever_my_human_chooses(long_work, monkeypatch, chosen, form):
+def test_a_card_answered_inside_a_fallbacks_request_keeps_the_work_alive_on_whatever_my_human_chooses(long_work, monkeypatch, chosen, form):
     """The primary is refused for its account, and its only fallback holds this work in Nano alone. That very request meets a
     key without money: a card opens in it, and my human pays and presses Retry, or chooses another model there. The request
-    is prepared anew inside the same call: for the same model still in Nano, by the step's decision; for another one in Low or
-    Max, and where its window is too narrow for this length there, in Nano right after it."""
+    is prepared anew inside the same call, from the view the work had, in the form that holds this length on the model they
+    chose: Nano again for the same one or one as narrow, Max for a wide one."""
     from ouroboros import loop, loop_model_call
 
     monkeypatch.setitem(loop_world.WINDOWS, "narrow", 280_000)
@@ -1181,13 +1156,13 @@ def test_a_card_answered_inside_the_last_step_keeps_the_work_alive_on_whatever_m
 
     look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(2)]
     sent = work.live(turn, *look, loop_world.DONE)
-    assert answered == [("small", "nano"), (chosen, form[0])] and (sent[-1].model, sent[-1].mode) == (chosen, form[-1])
+    assert answered == [("small", "nano"), (chosen, form)] and (sent[-1].model, sent[-1].mode) == (chosen, form)
 
 
-def test_a_card_after_the_walk_asks_the_last_step_once_more(long_work, cards, monkeypatch):
-    """Both configured models hold this work in Nano alone, so both are asked last. The first has no money left on its key and
-    is kept for a card while the second is still to be asked; the second's account is refused. My human pays and presses
-    Retry: the request goes out as that step's again, in Nano, and is answered."""
+def test_a_card_after_the_walk_asks_that_model_in_nano_once_more(long_work, cards, monkeypatch):
+    """Both configured models hold this work in Nano alone. The first has no money left on its key and is kept for a card while
+    the second is still to be asked; the second's account is refused. My human pays and presses Retry: the request goes out
+    in Nano again, and is answered."""
     monkeypatch.setitem(loop_world.WINDOWS, "narrow", 300_000)
     work = long_work.begin(1_000_000, fallbacks=("small", "narrow"), words=168_000)
 
@@ -1201,19 +1176,18 @@ def test_a_card_after_the_walk_asks_the_last_step_once_more(long_work, cards, mo
     assert cards == ["small"] and [(row.model, row.mode) for row in sent[2:]] == [("small", "nano"), ("narrow", "nano"), ("small", "nano")]
 
 
-@pytest.mark.parametrize("asks,answer,window,counts,form", [
-    ("other", "chosen", 285_000, 1.0, "nano"), ("other", "chosen", 350_000, 1.0, "low"), ("other", "chosen", 350_000, 1.2, "nano"),
-    ("other", "chosen", 1_000_000, 1.0, "max"), ("other", "Retry", 350_000, 1.2, "nano"),
-    ("primary", "chosen", 285_000, 1.0, "nano"), ("primary", "chosen", 350_000, 1.2, "nano")])
-def test_the_model_a_card_after_the_walk_leaves_works_on_in_the_fullest_form_it_holds(
-        long_work, cards, monkeypatch, asks, answer, window, counts, form):
+@pytest.mark.parametrize("asks,answer,window,form", [
+    ("other", "chosen", 285_000, "nano"), ("other", "chosen", 350_000, "low"), ("other", "chosen", 1_000_000, "max"), ("other", "Retry", 285_000, "nano"),
+    ("primary", "chosen", 285_000, "nano"), ("primary", "Retry", 285_000, "nano")])
+def test_a_card_after_the_walk_gives_its_model_the_fullest_form_that_holds_this_length(long_work, cards, monkeypatch, asks, answer, window, form):
     """One model has no money left and the accounts of all the others are refused. My human chooses another model on the card, or
-    pays and presses Retry. Its window may be too small for this work in Low, or its provider counts more in it. The work acts
-    on that model now, so its own last step holds the work in Nano, and my human is asked once."""
+    pays and presses Retry. That request has no round to go again, so it goes out at once in the fullest form its window
+    holds this very work in, every row whole, and my human is asked once."""
     chosen = "chosen" if answer == "chosen" else asks
-    for name, size in {"far": 1_000_000, "other": 1_000_000, chosen: window}.items():
+    windows = {"primary": 1_000_000, "far": 1_000_000, "other": 1_000_000, chosen: window}
+    for name, size in windows.items():
         monkeypatch.setitem(loop_world.WINDOWS, name, size)
-    work, cards.switch = long_work.begin(1_000_000, fallbacks=("other", "far"), words=168_000), answer.removeprefix("Retry")
+    work, cards.switch = long_work.begin(windows["primary"], fallbacks=("other", "far"), words=168_000), answer.removeprefix("Retry")
 
     def turn(size, kwargs):
         model, reply = kwargs["model"], 8_192 if work.sent[-1].mode == "nano" else 65_536
@@ -1222,49 +1196,37 @@ def test_the_model_a_card_after_the_walk_leaves_works_on_in_the_fullest_form_it_
                 _no_money()
             if model != "primary" or len(work.sent) > 1:
                 _refuse(401, "invalid_api_key", "This account may not use the model.")
-        elif size * counts + reply > window:
-            _too_long()
+        assert size + reply <= loop_world.WINDOWS[model]
 
     sent = work.live(turn, loop_world.call("list_files", {"path": "."}, "list"), loop_world.DONE)
     assert cards == [asks] and (sent[-1].model, sent[-1].mode) == (chosen, form)
 
 
-def test_a_last_step_on_one_account_says_nothing_of_the_same_model_on_another(long_work, cards, monkeypatch):
-    """One model on two accounts: the first has a window of 1,000,000 tokens and no money left, the second one of 300,000, holds
-    the work in Nano alone and is refused. My human pays for the first and presses Retry. The step in Nano was the second
-    account's: the first is asked in Max, as before."""
+def test_a_last_step_on_one_account_says_nothing_of_the_same_model_on_another(long_work, monkeypatch):
+    """One model on two accounts: the one the work runs on has a window of 300,000 tokens, holds the work in Nano alone and is
+    refused there; the other, configured behind it, has 1,000,000. That step in Nano was the first account's: the second one
+    is asked in Low, which it holds."""
     from ouroboros import context, model_slots
 
     bound, routed = model_slots.route_binding, context._context_fit_route
     monkeypatch.setattr(model_slots, "route_binding", lambda model, local, role, **kw: (
         *bound(model, local, role, **kw)[:2], "second" if role == "fallback:0" else "first"))
-    work = long_work.begin(1_000_000, fallbacks=("primary",), words=168_000)
+    work = long_work.begin(300_000, fallbacks=("primary",), words=168_000)
 
     def resolve(task, **kwargs):
         route, evidence = routed(task, **kwargs)
         if task.get("model_role") == "fallback:0":
-            evidence.window_tokens, evidence.route_fp = 300_000, "primary-on-the-second-account"
+            evidence.window_tokens, evidence.route_fp = 1_000_000, "primary-on-the-second-account"
         return route, evidence
 
     monkeypatch.setattr(context, "_context_fit_route", resolve)
 
     def turn(_size, _kwargs):
-        if work.sent[-1].route == "primary-on-the-second-account":
+        if work.sent[-1].route != "primary-on-the-second-account":
             _refuse(401, "invalid_api_key", "This account may not use the model.")
-        if len(work.sent) > 1 and not cards:
-            _no_money()
 
     sent = work.live(turn, loop_world.call("list_files", {"path": "."}, "list"), loop_world.DONE)
-    assert cards == ["primary"] and [(row.route.removeprefix("primary-"), row.mode) for row in sent] == [
-        ("route", "max"), ("route", "max"), ("on-the-second-account", "nano"), ("route", "max")]
-
-
-def test_no_card_of_a_fallback_comes_before_the_last_step(long_work, cards):
-    """My human's message is too long for Low where the work runs, and the one wider model has no money on its key. Nobody asks
-    my human about that key: the model the work runs on still has its last step in Nano, and answers."""
-    work = long_work.begin(300_000, words=184_000, fallbacks=("other",))
-    sent = work.live(lambda _size, kwargs: kwargs["model"] == "other" and _no_money(), loop_world.call("list_files", {"path": "."}, "list"), loop_world.DONE)
-    assert cards == [] and [(row.model, row.mode) for row in sent] == [("other", "low"), ("primary", "nano"), ("primary", "nano")]
+    assert [(row.route.removeprefix("primary-"), row.mode) for row in sent] == [("route", "nano")] + [("on-the-second-account", "low")] * 2
 
 
 def test_a_retry_of_the_acting_models_own_last_step_is_no_change_of_route(long_work, cards, monkeypatch):
@@ -1291,8 +1253,8 @@ def test_a_retry_of_the_acting_models_own_last_step_is_no_change_of_route(long_w
 
 def test_a_model_chosen_on_the_card_after_the_last_step_runs_the_work_in_low_where_it_holds_it(long_work, cards):
     """The model the work runs on and its only fallback hold my human's long message in Nano alone, and neither key has money
-    left. On the one card they choose a model of 1,000,000 tokens. The last step was made for the one that asked; the chosen
-    one is asked whether it holds this work in Low, and it does: at once, from then on, and with no line about its window."""
+    left. On the one card they choose a model of 1,000,000 tokens. That Nano was the others': the chosen one is asked whether it
+    holds this very work in Low, and it does: at once, from then on, and with no line about its window."""
     work, cards.switch = long_work.begin(300_000, fallbacks=("small",)), "other"
 
     def turn(_size, _kwargs):
