@@ -908,6 +908,21 @@ def test_the_last_step_costs_no_round(long_work, monkeypatch):
     assert [row.mode for row in sent] == ["max", "nano"] and "[ROUND_LIMIT]" not in sent[-1].text
 
 
+@pytest.mark.parametrize("words,marked", [(211_000, False), (184_000, True)], ids=["no-room-for-another-round", "room-for-one"])
+def test_the_last_steps_request_buys_a_cache_entry_only_with_room_for_another_round(long_work, words, marked):
+    """The round was refused for its size, and its last step in Nano is a retry after that refusal like any other. An hour's cache
+    entry costs twice the plain price, and pays only where the next request still extends those bytes: with my human's message
+    leaving less than one ordinary round, none is bought; with more, the transcript is marked."""
+    work = long_work.begin(300_000)
+
+    def turn(_size, _kwargs):
+        if len(work.sent) == 1:
+            work.incoming.put({"text": "word " * words, "msg_id": "long"})
+
+    sent = work.live(turn, loop_world.call("list_files", {"path": "."}, "list"), loop_world.DONE)
+    assert sent[-1].mode == "nano" and any("cache_control" in row for row in sent[-1].rows[1:]) is marked
+
+
 def test_no_word_of_my_human_leaves_the_view_while_nano_still_holds_them_all(long_work):
     """120,000 tokens of my human's words, a sentence of mine, 90,000 more: too long for Low, not for Nano. A renewal could
     move the first message to its address and go on in Low. My own work may leave so, their words may not: both messages
