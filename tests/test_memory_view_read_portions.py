@@ -43,7 +43,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import chat_chain as cc, chronicle_store, dialogue_store as ds, memory_inventory as mi, memory_view as mv
-from ouroboros import memory_view_job as job, store
+from ouroboros import memory_view_conversations as mvc, memory_view_events as mve, memory_view_job as job, store
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.context_timing import counted, measured_sections, section_spans
 from ouroboros.dialogue_provenance import in_reading_order, rooms_read_by_time
@@ -533,6 +533,165 @@ def test_a_capture_yields_the_view_the_reads_as_they_were_give(history, monkeypa
     assert captured() == paged, "a second capture in this process reads the same view"
     if spec.role in ("integrator", "consciousness"):
         assert max(asked) > 1_000, "the capture read more rows at once than two pages hold"
+
+
+# --- the words of the other conversations, built as each body is parsed: those built from all bodies together -------
+
+def _all_bodies(root, addresses, *, stream="chat"):
+    """``chat_chain.rows_by_address`` as it was: every body of the selection parsed, then each address answered."""
+    wanted = {}
+    for address in addresses:
+        norm = cc._normalized(address)
+        wanted.setdefault(str(address["row_sha256"]), []).append(norm)
+    norms = [norm for listed in wanted.values() for norm in listed]
+    seqs = [norm["hint"]["seq"] for norm in norms if type(norm["hint"].get("seq")) is int]
+    pairs = [cc._legacy_hint(norm) for norm in norms if type(norm["hint"].get("seq")) is not int and cc._legacy_hint(norm)]
+    at, legacy, found = ds.rows_at(root, stream, seqs), ds.legacy_candidates_of(root, pairs), {}
+    for key, listed in wanted.items():
+        for norm in listed:
+            seq = norm["hint"].get("seq")
+            hinted = ([at[seq]] if seq in at else []) if type(seq) is int else legacy.get(cc._legacy_hint(norm), [])
+            row = next((entry.row for entry in hinted if cc._hint_answers(entry.row, norm)), None)
+            if row is None:
+                row, _found = cc.resolve_row(root, norm, stream=stream)
+            if row is not None:
+                found[key] = row
+                break
+    return found
+
+
+def _lines_of_all_bodies(shown, event_rooms, texts, root):
+    """``memory_view_conversations._write_lines`` as it was, over every body at once."""
+    from ouroboros.host_notice import coalesce_room_host_items
+    from ouroboros.unanswered_owner_mail import annotate_unanswered_words
+
+    for room in event_rooms:
+        mve.finish_capture(room["events"], texts)
+    by_room = {}
+    for item, entry, author, earlier in shown:
+        heading = {**author, "label": author["in_room"]} if "in_room" in author else None
+        word = mv._spoken(entry, author, texts, root, heading=heading, reaction_excerpt=False)
+        if earlier is not None:
+            first, where = cc.format_address(earlier[0]), earlier[1] or item["room_id"]
+            same = "the same words as" if earlier[1] is None else f"the same row as in room {where}:"
+            word.update(again=first, again_room=where, line=f"{word['head']} delivered again: {same} {first}; "
+                        f"memory_read(room_id='{where}', rows=true, from='{first}', to='{first}')")
+        built = {**word, "id": f"{item['room_id']}:{word['address']}", "rank": author["rank"],
+                 "counted": author.get("counted", False)}
+        by_room.setdefault(id(item), (item, []))[1].append((entry[0]["row_sha256"], built))
+    annotate_unanswered_words(root, [word for _item, pairs in by_room.values() for _sha, word in pairs])
+    for item, pairs in by_room.values():
+        item["words"].extend(coalesce_room_host_items(pairs, texts))
+
+
+def _knotted(root):
+    """Main and Beta as Alpha's focus reads them, with every row whose words need more than its own body or have none: a
+    host notice repeated across the pages of a read, a room of arrivals alone, words delivered twice, one row two rooms
+    hold, rows under the addresses an import gave them, and a row the store no longer has."""
+    from ouroboros import host_notice
+    from ouroboros.project_dialogue import build_owner_message_ref
+    from ouroboros.projects_registry import bind_task_to_project
+    from tests.test_memory_waiting import _event_row
+
+    rooms, ts = shared.world(root), "2026-09-08T00:{:02d}:00+00:00".format
+    drift = host_notice.notice("worker_checkout_drift", step="restart", details="state baseline 6fbb, observed cc93")
+    opening = "Start beta with the second inventory"
+    for minute in range(24):
+        ds.append(root, "chat", shared.msg(ts(minute), f"слово {minute} \U0001f642", client_message_id=f"k{minute}",
+                                           chat_id=(1, rooms["beta"])[minute % 2]))
+        if minute % 8 == 0:
+            ds.append(root, "chat", {"ts": ts(minute), "direction": "system", "chat_id": 1, "notice": drift, "task_id": "",
+                                     "type": "worker_readiness_notice", "text": "Recorded commit could not be compared."})
+    for minute in (30, 31):
+        ds.append(root, "chat", _event_row("harbor", "two", minute, "Ann", text="sent twice", chat_id=rooms["beta"]))
+        ds.append(root, "chat", _event_row("harbor", "one", minute))
+    ds.append(root, "chat", shared.msg(ts(40), opening, client_message_id="origin-b"))
+    ref = build_owner_message_ref(chat_id=1, client_message_id="origin-b", ts=ts(40), text=opening)
+    bind_task_to_project(root, "second", "beta", origin={"ref": ref, "text": opening, "snapshot": {"projectable": True}})
+    gone = ds.append(root, "chat", shared.msg(ts(41), "erased since", client_message_id="gone")).seq
+    ds.append(root, "chat", shared.msg(ts(42), "last word", client_message_id="last"))
+    assert mi.fill_tail(root, lambda: False)["state"] == "done"
+    with ds.transaction(root, write=True) as conn:
+        conn.execute("DELETE FROM dialogue WHERE stream='chat' AND seq=?", (gone,))
+    return rooms
+
+
+def test_words_built_as_each_body_is_parsed_are_those_built_from_all_of_them(tmp_path, monkeypatch):
+    """The other conversations of a focus, over pages of three rows: the same view as when every body of the selection
+    was held at once. When a body is parsed none parsed before it is alive but the last one, the rows an event room
+    samples and the host's notices, which are compared whole after the last."""
+    rooms, pages_at, row_of, write = _knotted(tmp_path), ds._pages_at, ds._row, mvc._write_lines
+    alive, most, writing = [], [], []
+    spec = dataclasses.replace(mv.ROLE_DEFAULTS["integrator"], room_id=str(rooms["alpha"]))
+    monkeypatch.setattr(ds, "_pages_at", lambda conn, stream, seqs, size=500: pages_at(conn, stream, seqs, min(size, 3)))
+
+    def captured():
+        mv._STORIES.clear()
+        view = mv.capture_memory_view(tmp_path, {"id": "turn0001", "chat_id": rooms["alpha"]}, spec)
+        assert view.active, view.store_status
+        return view
+
+    class Body(dict):
+        """A parsed row, which a weak reference reaches."""
+
+    def parsed(record):
+        entry = row_of(record)
+        if not writing:  # a label's or this room's own read
+            return entry
+        most.append(sum(ref() is not None for ref in alive))
+        body = Body(entry.row)
+        if entry.row.get("direction") != "system" and not str(entry.row.get("source")).startswith("presence:"):
+            alive.append(weakref.ref(body))
+        return entry._replace(row=body)
+
+    with monkeypatch.context() as watched:
+        watched.setattr(ds, "_row", parsed)
+        watched.setattr(mvc, "_write_lines", lambda *args: writing.append(1) or write(*args))
+        view = captured()
+    assert len(alive) > 20 and max(most) <= 2, most
+    words = [word for group in view.conversations for room in group["rooms"] for word in room["words"]]
+    lines = "\n".join(word["line"] for word in words)
+    assert "the same words as" in lines and "the same row as in room" in lines
+    assert lines.count("(row unreadable by its address)") == 1 and "erased since" not in lines
+    assert [len(word["positions"]) for word in words if word.get("positions")] == [3], "one notice stands for three"
+    [event] = [room["events"] for group in view.conversations for room in group["rooms"] if room.get("events")]
+    assert event["count"] == 2 and event["first"]["opening"] == "one title"
+    with monkeypatch.context() as control:
+        control.setattr(cc, "read_by_address", _all_bodies)
+        control.setattr(mvc, "_write_lines", _lines_of_all_bodies)
+        assert mv.snapshot_json(captured()) == mv.snapshot_json(view)
+
+
+def test_an_addressed_read_is_over_before_its_first_body_is_parsed(tmp_path, monkeypatch):
+    """Its rows come one at a time from one snapshot: no lock is held while a caller prints them, and a row that does not
+    parse fails where it is asked for, after the rows before it."""
+    rooms, transaction, row_of, held = _knotted(tmp_path), ds.transaction, ds._row, []
+
+    @contextlib.contextmanager
+    def tracked(*args, **kwargs):
+        with transaction(*args, **kwargs) as conn:
+            held.append(1)
+            try:
+                yield conn
+            finally:
+                held.pop()
+
+    addresses = [entry[0] for entry in mi.open_rows_by_room(tmp_path)[str(rooms["beta"])]]
+    monkeypatch.setattr(ds, "transaction", tracked)
+    monkeypatch.setattr(ds, "_row", lambda record: pytest.fail("parsed under the lock") if held else row_of(record))
+    rows = cc.read_by_address(tmp_path, addresses)
+    assert dict(rows) == _all_bodies(tmp_path, addresses) and len(addresses) > 10
+
+    def torn(record):
+        if record["seq"] == max(address["hint"].get("seq", 0) for address in addresses):
+            raise _Damaged(record["seq"])
+        return row_of(record)
+
+    monkeypatch.setattr(ds, "_row", torn)
+    rows, taken = cc.read_by_address(tmp_path, addresses), []
+    with pytest.raises(_Damaged):
+        taken.extend(rows)
+    assert taken, "the rows before the damaged one were given"
 
 
 # --- the chronicle and the stored tail read in pages: the view, the sequence and the counts the whole reads gave ---
