@@ -754,8 +754,10 @@ def _kept_shared_tree(data_dir: Any, root_id: str) -> tuple[str, str]:
     A Continue is a new root of the same work and names the first one (``continuation.work_id``). A missing tree is
     named and never replaced: an empty folder in its place would look like the work's own. Work that shared a tree
     before its address was kept has it only in the grants of its helpers, under whichever episode scheduled them: one
-    such tree is adopted, several are named, and none found while an episode could not be read is no answer."""
+    such tree is adopted, several are named. While an episode cannot be read, one is used but not kept (that episode may
+    name another), and none is no answer."""
     from ouroboros.genesis_project import genesis_head
+    from ouroboros.project_facts import project_folder_basename
     from ouroboros.task_store import read_document, select_lineage
     from supervisor.continuation_admission import continuation_ancestry
 
@@ -771,7 +773,7 @@ def _kept_shared_tree(data_dir: Any, root_id: str) -> tuple[str, str]:
     if not shared:
         granted, episodes = {}, continuation_ancestry(data_dir, root_id)
         for episode in dict.fromkeys((work_id, *reversed(episodes))):
-            minted = re.compile(re.escape(f"coop_{episode[:12]}") + r"(_\d+)?")
+            minted = re.compile(re.escape(project_folder_basename(f"coop_{episode[:12]}")) + r"(_\d+)?")
             for child in select_lineage(data_dir, episode, episode):
                 grant = child.get("task_constraint") or {}
                 root = pathlib.Path(str(grant.get("write_root") or ""))
@@ -784,7 +786,7 @@ def _kept_shared_tree(data_dir: Any, root_id: str) -> tuple[str, str]:
             if work_id not in episodes:  # the walk back ended before the first one
                 raise LookupError(f"not every earlier episode of work {work_id!r} could be read")
             return work_id, ""
-        shared = _keep_shared_tree(data_dir, work_id, *granted)
+        shared = _keep_shared_tree(data_dir, work_id, *granted) if work_id in episodes else next(iter(granted))
     if not genesis_head(shared):
         return work_id, _coop_error(f"this work's shared folder {shared} is missing or is no longer a Git repository, "
                                     "and nothing was created in its place")

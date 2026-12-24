@@ -146,13 +146,16 @@ def test_an_episode_that_cannot_be_read_mints_no_second_folder(place):
     assert refused.startswith("⚠️ COOP_WORKSPACE_ERROR") and "write_root" in refused and _folders(place) == []
 
 
-@pytest.mark.parametrize("episode,found", [(FIRST, 1), (FIRST, 2), ("middle-root", 1)])
-def test_a_work_begun_before_addresses_were_kept_keeps_its_folder(place, episode, found):
+@pytest.mark.parametrize("episode,found", [(FIRST, 1), (FIRST, 2), ("middle-root", 1), ("release-123-candidate", 1)])
+def test_a_work_begun_before_addresses_were_kept_keeps_its_folder(place, monkeypatch, episode, found):
     """The two rows as the version before this one stored them: only the helper's own grant names the folder,
-    whichever episode of the work had scheduled it."""
+    whichever episode of the work had scheduled it. A folder's name drops the hyphen a cut id ends with."""
+    from ouroboros.project_facts import project_folder_basename
+    from supervisor import continuation_admission
+
     saved = json.loads(OLD.read_text(encoding="utf-8"))
     old = json.loads(json.dumps(saved).replace(saved["tmp"], place.as_posix()).replace(FIRST, episode))
-    helper, folder = old["helper"], place / "projects" / f"coop_{episode[:12]}"
+    helper, folder = old["helper"], place / "projects" / project_folder_basename(f"coop_{episode[:12]}")
     if episode != FIRST:
         _continue(place, episode)
     write_task_result(place / "data", episode, "running", **{k: v for k, v in old["root"].items()
@@ -168,6 +171,15 @@ def test_a_work_begun_before_addresses_were_kept_keeps_its_folder(place, episode
                           **{k: v for k, v in row.items() if k not in ("task_id", "status")})
     assert COOPERATIVE_WORKSPACE not in read_document(place / "data", FIRST)
     _continue(place, "continued-root", episode)
+
+    def broken(*_args):
+        raise OSError("fixture: the store is busy")
+
+    if (episode, found) == (FIRST, 1):  # an episode nobody could read may name another folder: used, not kept for good
+        with monkeypatch.context() as failing:
+            failing.setattr(continuation_admission, "_stored_result", broken)
+            assert shared_root(_worker(place, "continued-root"), "continued-root") == str(folder)
+        assert COOPERATIVE_WORKSPACE not in read_document(place / "data", FIRST)
     answer = shared_root(_worker(place, "continued-root"), "continued-root")
     if found == 1:
         assert answer == str(folder) == read_document(place / "data", FIRST)[COOPERATIVE_WORKSPACE]
