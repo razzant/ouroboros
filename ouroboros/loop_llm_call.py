@@ -626,6 +626,8 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     printed = "" if answer.validator_echo else safe
     said = "\n".join(text for _, text, history in answer.said if not history)
     low = (said or printed).lower()
+    # A connection that broke or never opened brought no words of the provider's; the counts it prints are no codes.
+    broken = not status_code and not said and (outcome_unknown_on_chain(exc) or is_pre_dispatch_transport_failure(exc))
     if size_family and provider_code.lower() in _STRUCTURED_CONTEXT_OVERFLOW_CODES:
         return LlmErrorClassification("context_overflow", False, status_code, provider_code, basis="typed",
                                       said=(size_refusal(answer, status_code, [provider_code]) or (*[""] * 2, *answer.innermost()))[2:])
@@ -644,7 +646,7 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     if provider_kind and (provider_code, provider_kind) != ("400", "bad_request"):
         return LlmErrorClassification(provider_kind, False, status_code, provider_code)
     if (provider_code.lower() in _RETRYABLE_PROVIDER_CODES or status_code == 429
-            or (not status_code and _is_rate_limit_text(low))):
+            or (not status_code and not broken and _is_rate_limit_text(low))):
         return LlmErrorClassification("provider_transient", True, status_code, provider_code, retry_after_sec=retry_after)
     if size := size_refusal(answer, status_code, printed=printed):  # size evidence outranks output words on the same answer
         return LlmErrorClassification("context_overflow", False, status_code, size[1] or provider_code, basis=size[0], said=size[2:])
@@ -666,10 +668,7 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     if provider_kind:
         return LlmErrorClassification(provider_kind, False, status_code, provider_code, untyped=untyped)
     server_side = status_code == 408 or (status_code is not None and 500 <= status_code <= 599)
-    # Words name a refusal only where nothing firmer speaks: not a server's own failure, and not the printout of a
-    # connection that broke or never opened (its byte counts are no codes). A provider's phrase without a status counts.
-    broken = not status_code and not said and (outcome_unknown_on_chain(exc) or is_pre_dispatch_transport_failure(exc))
-    if not server_side and not broken:
+    if not server_side and not broken:  # words name a refusal only where nothing firmer speaks
         for kind, markers in _NON_RETRYABLE_PROVIDER_MARKERS.items():
             # A known final status is the status: digits inside a sentence (a count like 4026546) never restate it.
             if any(not status_code and re.search(rf"\b{marker}\b", low) if marker.isdigit() else marker in low

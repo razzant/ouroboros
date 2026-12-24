@@ -645,7 +645,7 @@ def test_a_servers_own_failure_is_known_by_its_status_before_any_word(status, wo
     assert (found.kind, found.retry_same_request) == (kind, kind == "provider_transient")
 
 
-@pytest.mark.parametrize("received", [4021, 4031, 14005, 4121])
+@pytest.mark.parametrize("received", [402, 4031, 14005, 429, 4121])
 def test_a_byte_count_in_a_broken_connection_is_no_status(received):
     """The outcome stays unknown, so a possible bill stays open, whatever digits the printout carries."""
     import httpx
