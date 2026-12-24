@@ -20,7 +20,7 @@ from dataclasses import asdict
 from datetime import datetime
 from typing import Any, Dict, List, TYPE_CHECKING
 
-from ouroboros.review_execution_projection import ledger_seat_executions, ledger_seat_for_read, ledger_seat_model, plan_ledger_quorum, plan_panel_availability, plan_saved_tally, saved_compact_actor
+from ouroboros.review_execution_projection import ledger_seat_executions, ledger_seat_for_read, ledger_seat_model, plan_ledger_quorum, plan_panel_availability, plan_saved_tally, read_by_light, saved_compact_actor
 from ouroboros.review_records import review_slot_awaiting, review_slot_unresolved
 
 # A slot released at the dispatch barrier has no transport or parse event:
@@ -337,18 +337,6 @@ def _ledger_seat_provider(seat: dict, model: str, executions: List[Dict[str, str
     return _sub().provider_for_model(model) if model else "unknown"
 
 
-def read_by_light(seat: Dict[str, Any]) -> Dict[str, bool]:
-    """``{"read_by_light": True}`` of a seat whose verdict is the Light model's reading of the reviewer's story, not the
-    reviewer's own form; nothing for any other seat."""
-    return {"read_by_light": True} if (seat.get("effective") or {}).get("verdict_method") == "light_model_extraction" else {}
-
-
-def light_reading_said(seats: Any) -> List[str]:
-    """The one line an author reads about those seats (``read_by_light``), or none."""
-    names = ", ".join(str(seat.get("seat_id") or seat.get("slot_id") or "?") for seat in seats if seat.get("read_by_light"))
-    return [f"Verdict read by the Light model from the reviewer's own story: {names}."] if names else []
-
-
 def _ledger_seat_actor(seat: Dict[str, Any], record: Dict[str, Any]) -> Dict[str, Any]:
     """One ledger seat as a card reviewer: the parts it was asked, each part's answer
     with its findings COUNTED (the bodies ride once, bounded, in ``findings``), and the
@@ -390,8 +378,7 @@ def _ledger_seat_actor(seat: Dict[str, Any], record: Dict[str, Any]) -> Dict[str
                                 if status not in _LEDGER_PARSE else ""),
         "executions": executions,
     }
-    actor.update(read_by_light(seat))
-    actor.update({key: _sub().redact_projection(seat[key]).value for key in _sub().TYPED_FAILURE_FACT_KEYS if seat.get(key) not in (None, "")})
+    actor.update(read_by_light(seat) | {key: _sub().redact_projection(seat[key]).value for key in _sub().TYPED_FAILURE_FACT_KEYS if seat.get(key) not in (None, "")})
     # The browser gets a selector, never a filesystem path. The source door
     # re-reads the owning record/seat and verifies the exact saved source.
     actor["sources"] = [

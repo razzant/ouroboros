@@ -713,8 +713,8 @@ def _outcome_lines(ctx: Any, record: Dict[str, Any], fresh: Optional[set] = None
 
     lines += _seat_gap_lines(row for row in record.get("rows") or ()
                              if isinstance(row, dict) and (fresh is None or str(row.get("seat_id") or "") in fresh))
+    from ouroboros.review_execution_projection import light_reading_said, read_by_light
     from ouroboros.review_ledger import ledger_root
-    from ouroboros.review_projection import light_reading_said, read_by_light
     from ouroboros.review_seat_outcome import uncounted_answers
 
     lines += [f"{row['said']}\n{row['words']}".rstrip() for row in uncounted_answers(lambda: ledger_root(ctx), record, fresh)]
