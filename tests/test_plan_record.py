@@ -161,6 +161,22 @@ def test_an_objections_id_stays_as_its_writer_wrote_it():
     assert {item["id"] for item in pr.open_objections(record)} == {"возражение 1", "o_1", "o 2"}
 
 
+def test_an_objection_the_previous_version_stored_is_closed_by_the_id_its_record_shows():
+    """The reply as 55a2de65421 stored it for the ids ``lock order`` and ``#1``: one rewritten, one dropped and named.
+    A participant is shown the stored id and withdraws by it; its first spelling closes nothing and is flagged."""
+    stored = {"prose": "Two things.", "objections": [{"id": "lock_order", "text": "two locks"}], "withdrawn": [],
+              "ignored": [{"key": "objections", "index": 1, "id": "#1", "reason": "no usable id"}]}
+
+    def open_after(said):
+        record = _record([_participant(SEAT_A, reply=stored)],
+                         [_participant(SEAT_A, reply=pr.parse_reply(json.dumps({"withdrawn": [{"id": said, "why": "one lock"}]}))[0])])
+        return [item["id"] for item in pr.open_objections(record)], [
+            item["id"] for item in pr.fold_objections(record) if item.get("unknown_withdrawal")]
+
+    assert pr.not_taken(stored) == ["objections[1]: no usable id"]
+    assert open_after("lock_order") == ([], []) and open_after("lock order") == (["lock_order"], ["lock order"])
+
+
 def test_a_quoted_object_in_a_preamble_is_not_the_reply_and_a_malformed_item_is_named_not_voided():
     """Scope R1 — C1 (Opus) + Fable 2: the reply is an object carrying prose, objections or
     withdrawn; a preamble quoting a done_when row (the delivery renders them as fenced JSON) or any
