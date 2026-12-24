@@ -34,8 +34,8 @@ def capture(root, selectors):
     with POST_TASK_SYNTHESIS_LOCK:
         synthesis = [[path, tid] for (path, tid) in POST_TASK_SYNTHESIS_INFLIGHT]
     census, lifecycle = live_overlays(selectors["cursor"], selectors["around"])
-    # A page with the owner census waits for Q twice and releases it before any store read: the server's own build would
-    # wait for it too, and then build among the server's threads. An older page and a jump to a row never wait for Q.
+    # A page with the owner census waits for Q at both samples and releases it before any store read: the server's own
+    # build would wait for it too, and then build among the server's threads. An older page and a jump to a row never do.
     custody = copy_queue_custody_inputs(root, wait=census)
     activities = None
     if census:
