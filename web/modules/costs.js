@@ -332,7 +332,7 @@ const formatPreferenceOptions = (options) => {
 /** Pure projection for saved per-route provider preferences: empty list stays hidden on Costs. */
 export function routePreferencesPresentation(rows, unread = '') {
     // Saved and not read: one row says why nothing goes through OpenRouter, with the act that starts them anew.
-    if (unread) return [{ route: '*', label: 'Not read', summary: String(unread), meta: '', clear: 'Clear all' }];
+    if (unread) return [{ route: '*', label: 'Can’t be read', summary: String(unread), meta: '', clear: 'Clear all' }];
     if (!Array.isArray(rows) || !rows.length) return [];
     return rows.filter((row) => row && typeof row.route === 'string' && row.route.trim()).map((row) => {
         const byLabel = row.by === 'owner_words' ? 'From your instruction' : 'Saved by Ouroboros';
@@ -343,6 +343,7 @@ export function routePreferencesPresentation(rows, unread = '') {
             ? (Number.isInteger(refusal.status) ? `Yielding · HTTP ${refusal.status}` : 'Yielding')
             : '';
         const refusalWords = refusal ? String(refusal.words || '').trim() : '';
+        if (row.unusable) return { route: row.route.trim(), meta: '', summary: 'This version can’t use what is saved here, so it doesn’t ask this model through OpenRouter.' };
         return {
             route: row.route.trim(),
             summary: formatPreferenceOptions(row.options),

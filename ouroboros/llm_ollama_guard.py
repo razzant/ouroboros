@@ -65,7 +65,7 @@ def store_checked(root: Any = None) -> Mapping[str, Any]:
     path = ce._store_path(root if root is not None else ce.canonical_evidence_root())
     try:
         return json_snapshot(path, strict=True) or {}
-    except (OSError, ValueError):
+    except ValueError:
         return read_json_strict(path, anew=True) or {}
 
 

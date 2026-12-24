@@ -523,6 +523,8 @@ def test_a_running_process_goes_on_with_the_preferences_it_last_read(isolated_ro
     sp.save_serving_preference(SAID, {"zdr": True}, by="owner_words", owner_words="never keep it", drive_root=isolated_root)
     sp.preferences_path(isolated_root).write_text("{", encoding="utf-8")
     assert llm_routing.openrouter_chat_routing(_openrouter_target(SAID), [], drive_root=isolated_root)["zdr"] is True
+    with pytest.raises(sp.RouteOptionsError):  # a new process is refused now, and the page must say so and offer to clear
+        sp.list_serving_preferences_view(drive_root=isolated_root)
 
 
 def test_nobody_writes_over_saved_preferences_they_did_not_read_but_my_human_can_start_them_anew(unread):
@@ -563,8 +565,12 @@ def test_a_row_this_version_cannot_use_is_kept_and_holds_only_its_own_route(isol
     path.write_text(json.dumps({"schema_version": 1, "routes": {SAID: later}}), encoding="utf-8")
     sp.save_serving_preference("openrouter::a/b", {"ignore": ["Baidu"]}, by="mind", drive_root=isolated_root)
     assert json.loads(path.read_bytes())["routes"][SAID] == later
-    assert [row["route"] for row in sp.list_serving_preferences(drive_root=isolated_root)] == ["openrouter::a/b"]
+    listed = sp.list_serving_preferences_view(drive_root=isolated_root)
+    assert [(row["route"], row.get("unusable")) for row in listed] == [("openrouter::a/b", None), (SAID, True)]
     with pytest.raises(RoutingRefusal):
         sent_openrouter_routing(_openrouter_target(SAID), [], drive_root=isolated_root)
     other = {**_openrouter_target("openrouter::a/b"), "resolved_model": "a/b"}
     assert sent_openrouter_routing(other, [], drive_root=isolated_root)["ignore"] == ["Baidu"]
+    sp.clear_serving_preference(SAID, drive_root=isolated_root)  # the page's Clear of that one row
+    assert sent_openrouter_routing(_openrouter_target(SAID), [], drive_root=isolated_root) is not None
+    assert [row["route"] for row in sp.list_serving_preferences(drive_root=isolated_root)] == ["openrouter::a/b"]

@@ -33,8 +33,9 @@ SCHEMA_VERSION = 1
 MAX_SERVING_PREFERENCES = 256
 PREFERENCES_REL_PATH = pathlib.Path("state") / "serving_preferences.json"
 UNREADABLE = "serving_preferences_unreadable"  # the store is there and says nothing: never "no preferences"
-UNREADABLE_WORDS = ("The saved provider preferences (state/serving_preferences.json) can't be read, and they may limit where "
-                    "a request goes. Repair the file, or clear them all in Dashboard › Costs › Provider preferences.")
+UNREADABLE_WORDS = ("Saved provider preferences for OpenRouter can't be read, and they may limit who receives your messages, so "
+                    "nothing is sent there. Clear them in Dashboard › Costs › Provider preferences, or repair "
+                    "state/serving_preferences.json.")
 
 log = logging.getLogger(__name__)
 
@@ -141,15 +142,14 @@ def _settings_digest_pinned() -> bool:
 
 
 def list_serving_preferences(drive_root: Any = None) -> List[Dict[str, Any]]:
-    """List all saved standing per-route serving preferences (sorted by route key)."""
+    """All saved standing per-route serving preferences (sorted by route key) as the file holds them now, whatever this
+    process remembers: the page they are cleared on must show what holds a request elsewhere. One this version cannot
+    use is ``{"route", "unusable": true}``."""
     path = preferences_path(drive_root)
     with _LOCK:
-        entries = _read_store_unlocked(path)
-    rows: List[Dict[str, Any]] = []
-    for route_key in sorted(entries):
-        if _usable(entry := entries[route_key]):
-            rows.append({"route": route_key, **copy.deepcopy(entry)})
-    return rows
+        entries = _read_store_unlocked(path, bypass_memo=True)
+    return [{"route": route_key, **(entries[route_key] if _usable(entries[route_key]) else {"unusable": True})}
+            for route_key in sorted(entries)]
 
 
 def get_serving_preference(route: str, drive_root: Any = None) -> Optional[Dict[str, Any]]:
