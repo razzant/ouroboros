@@ -40,12 +40,7 @@ _CODE_CONTRACTS = {
 def test_process_code_specs_adapter_and_legacy_residuals_are_total():
     for code, (outcome_bucket, _loop_status) in _CODE_CONTRACTS.items():
         spec = TOOL_CODE_SPECS[code]
-        assert (spec.status, spec.outcome_bucket, spec.ui_severity) == (
-            "blocked",
-            outcome_bucket,
-            "warning",
-        )
-        assert spec.recovery
+        assert (spec.status, spec.outcome_bucket) == ("blocked", outcome_bucket)
         result = LegacyTextResultAdapter.from_text(
             "run_command",
             f"⚠️ {code}: fixture denial.",

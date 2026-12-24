@@ -81,7 +81,6 @@ def test_tool_result_vocabulary_is_frozen_total_and_five_status() -> None:
         assert code and code == code.upper()
         assert isinstance(spec, ToolCodeSpec)
         assert spec.outcome_bucket
-        assert isinstance(spec.recovery, str) and not callable(spec.recovery)
     with pytest.raises(TypeError):
         TOOL_CODE_SPECS["NEW"] = TOOL_CODE_SPECS["OK"]  # type: ignore[index]
     with pytest.raises(FrozenInstanceError):

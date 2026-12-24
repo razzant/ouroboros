@@ -204,14 +204,28 @@ def test_size_passes_spare_an_unread_return_as_they_spare_a_chosen_read(tmp_path
     assert chosen_read_units(answered, answered_units) == set()
 
 
-def test_the_return_asks_to_check_its_sources_before_any_exit():
-    from ouroboros.safety_records import MIND_DECIDES
-    from ouroboros.tools.tool_result import TOOL_CODE_SPECS
+@pytest.mark.parametrize(("status", "exit_"), [
+    ("SUSPICIOUS", "After checking the sources named above, you decide: drop the call, change it for a new reading, "
+                   "or act by issuing the identical call in a later step."),
+    ("DANGEROUS", "In this mode a DANGEROUS reading waits for your human. If you still judge it right, ask them "
+                  "privately on a card"),
+], ids=["the_mind_decides", "my_humans_card"])
+def test_the_return_asks_to_check_its_sources_before_any_exit(supervisor, tmp_path, status, exit_):
+    """The text of the dispatched call's own result, which is what the mind reads: whichever exit it states, it asks
+    to compare the call's text, account and recipient with the sources it copies before any repeat."""
+    from ouroboros.tools.registry import ToolEntry, ToolRegistry
 
-    assert TOOL_CODE_SPECS["SAFETY_RETURNED"].recovery == (
-        "check the sources named in the return (text, account, recipient), then change or drop the call, or use the "
-        "exit this return states")
-    assert MIND_DECIDES.startswith("After checking the sources named above, you decide:")
+    h, sent = supervisor, []
+    registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    registry.register(ToolEntry("remote_write", {"name": "remote_write", "parameters": {"type": "object"}},
+                                lambda _ctx, **args: sent.append(args) or "sent"))
+    _approved(SimpleNamespace(ctx=registry._ctx))
+    h.replies.append({"status": status, "reason": "not the approved text"})
+    returned = registry.execute_result("remote_write", {"text": SENT, "to": "D1"})
+    assert returned.code == "SAFETY_RETURNED" and sent == []
+    head, _, copy = returned.text.partition("\n\n")
+    assert exit_ in head and APPROVED in copy
+    assert "Before any repeat, compare the text, the account and the recipient of your call with them:\n" in copy
 
 
 @pytest.mark.parametrize("name", ["remote_write", "run_command"])
