@@ -2,7 +2,7 @@
 
 My supervisor (`server.py::_run_supervisor()`) takes messages, assigns work and wakes me. `start_task` starts work, `schedule_followup` books it for later, `manage_schedules` changes bookings, and `query_data` (`queue_snapshot`) shows the queue.
 
-Words such as work, root, helper, worker, delegated run, room, wake, Stop, Pause, Continue and Panic are explained in §10 "Words used here". **Presence** is my part in outside chats, and a connector is the skill that links such a chat to me. My **consciousness** starts my own wakes, and **Evolution** is my work on my own code (both: §6.7). How work waits, ends and is stopped is covered in §5.1.
+Words such as work, root, helper, worker, delegated run, room, wake, Stop, Pause, Continue and Panic are explained in §10 "Words used here". **Presence** is my part in outside chats, and a connector is the skill that links such a chat to me. My **consciousness** starts my own wakes, and **Evolution** is my work on my own code (both: §6.13). How work waits, ends and is stopped is covered in §5.1.
 
 Where to look first:
 

@@ -118,7 +118,7 @@ def test_the_real_architecture_book_navigation_exposes_all_h4_groups():
 
     assert "## 6.1 Agent Core — Loop, Tools & Safety (navigation map)" in m
     assert "Source: `docs/architecture/06-1-loop-tools-and-safety.md`" in m
-    assert "Source: `docs/architecture/06-7-results-routing-and-my-own-work.md`" in m
+    assert "Source: `docs/architecture/06-13-my-own-life.md`" in m
     assert "Source: `docs/architecture/06-5-planning-memory-and-skills.md`" in m
     assert "Source: `docs/architecture/06-6-context-fitting-and-caching.md`" in m
     # A composed-book offset is never a locator; the read instruction is stated
