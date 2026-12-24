@@ -180,7 +180,7 @@ def test_a_writer_named_a_folder_inside_git_is_answered_by_the_call_and_every_la
         start_registry, monkeypatch, surface):
     """One helper per corner of my own Git folder was the week's usual refused start, and it came later, as a failed
     child each. The call answers now, with the folder that works, and schedules nothing. The worktree root, an ordinary
-    folder (a relative name too), a reader in the same corner and a Git that cannot be asked now go on to admission."""
+    folder, a reader in the same corner and a Git that cannot be asked now go on to admission."""
     from ouroboros import workspace_admission
 
     registry, args, home, _repo, _data, _outside = start_registry
@@ -196,11 +196,10 @@ def test_a_writer_named_a_folder_inside_git_is_answered_by_the_call_and_every_la
     def start(folder, **more):
         return registry.execute_result("schedule_subagent", {**args, "write_surface": surface, key: str(folder), **more})
 
-    for named in (corner, "docs/api"):
-        refused = start(named)
-        assert refused.code == "TOOL_ARG_ERROR" and not registry._ctx.pending_events, refused
-        assert f"{corner} lies inside the Git worktree {root}, so no writing child can take it and none was scheduled" in refused.text
-        assert f"{key}={root}" in refused.text and "with the subfolder named in its objective" in refused.text
+    refused = start(corner)
+    assert refused.code == "TOOL_ARG_ERROR" and not registry._ctx.pending_events, refused
+    assert f"{corner} lies inside the Git worktree {root}, so no writing child can take it and none was scheduled" in refused.text
+    assert f"{key}={root}" in refused.text and "with the subfolder named in its objective" in refused.text
     assert start(root).status == "ok"
     if surface == "external_workspace":
         # Named twice, the corner is still answered once: the repair says what to do with the other argument.
@@ -208,17 +207,14 @@ def test_a_writer_named_a_folder_inside_git_is_answered_by_the_call_and_every_la
         assert f"write_root={root}, workspace_root the same or omitted" in both.text, both.text
         assert start(root, workspace_root=str(root)).status == "ok"
         registry._ctx.workspace_root = str(plain)
-        for more in ({}, {"workspace_root": "italy"}):  # a relative name is read from my own folder in both fields
-            assert start("italy", **more).status == "ok"
-            assert registry._ctx.pending_events[-1]["task_constraint"]["write_root"] == str(plain / "italy")
+        assert start(plain / "italy").status == "ok"
     else:  # a clone in my own task drive is a lawful copy source: its corner is answered like any other
         clone = resource_root_path(registry._ctx, "task_drive") / "clone"
         (clone / "docs").mkdir(parents=True)
         subprocess.run(["git", "init", "--quiet", str(clone)], check=True, capture_output=True)
         assert f"workspace_root={clone}" in start(clone / "docs").text and start(clone).status == "ok"
-    for unused in ({}, {"write_root": "~no_such_user/x"}):  # a reader's write_root names nothing
-        reader = registry.execute_result("schedule_subagent", {**args, "workspace_root": str(corner), **unused})
-        assert reader.status == "ok" and registry._ctx.pending_events[-1]["workspace_root"] == str(corner), reader
+    reader = registry.execute_result("schedule_subagent", {**args, "workspace_root": str(corner)})
+    assert reader.status == "ok" and registry._ctx.pending_events[-1]["workspace_root"] == str(corner)
     # My human's home under Git (dotfiles) holds Ouroboros too: its root is no folder a child can take, so it is not offered.
     subprocess.run(["git", "init", "--quiet", str(_repo.parent)], check=True, capture_output=True)
     alone = start(plain / "italy")

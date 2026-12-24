@@ -789,16 +789,12 @@ def _child_workspace(ctx, metadata, params):
     from ouroboros import body_candidate
     from ouroboros.workspace_copies import same_directory
 
-    surface = str(params.get("write_surface") or "").strip().lower()
-    own_body_copy = surface == "self_worktree"
+    own_body_copy = str(params.get("write_surface") or "").strip().lower() == "self_worktree"
     from ouroboros.tool_access_reads import admit_child_start_folder, capture_parent_workspace
 
     parent_workspace = capture_parent_workspace(ctx)
     unavailable = parent_workspace.get("availability") == "unavailable"
     selected_folder = str(params.get("workspace_root") or "").strip()
-    written = _mapped_param_write_root(ctx, params) if surface == "external_workspace" else ""  # no other surface uses it
-    if written and parent_workspace.get("root") and not (written.startswith("~") or Path(written).is_absolute()):
-        params["write_root"] = str(Path(parent_workspace["root"]) / written)  # read from the parent's folder, as workspace_root is
     if own_body_copy and unavailable and not selected_folder:
         return "", workspace_mode, parent_workspace, (
             "⚠️ TOOL_ARG_ERROR (schedule_subagent): self_worktree needs an available parent folder "
