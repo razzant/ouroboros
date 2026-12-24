@@ -114,3 +114,26 @@ test('Costs retains a route’s row, text and control across another route’s e
     assertSurvivor();
     assert.equal(exactSummary.textContent, 'only: First/Exact, Second-Provider');
 });
+
+test('Costs says why saved preferences were not read and starts them anew in one press', async (t) => {
+    let costs;
+    t.after(() => costs?.destroy());
+    const { mount, routes, ws } = setup(t);
+    costs = initCosts({ mount, state: { activePage: 'dashboard' }, ws });
+    const card = mount.querySelector('#costs-route-prefs');
+    const list = card.querySelector('[data-costs-route-prefs]');
+    routes.set('/api/cost-breakdown', response({ route_preferences: [], route_preferences_error: 'Nothing is sent. Repair the file.',
+        total_calls: 0, accounting: { available: true, settled_usd: 0, confirmed_usd: 0, estimated_usd: 0, reserved_usd: 0,
+            unresolved_upper_bound_usd: 0, unknown_unmetered: 0 } }));
+    ws.emit('ui_preferences_changed', { keys: ['route_preferences'] });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(card.hidden, false);
+    assert.equal(list.children[0].querySelector('.costs-pref-summary').textContent, 'Nothing is sent. Repair the file.');
+    const clear = list.children[0].querySelector('[data-clear-route]');
+    assert.equal(clear.textContent, 'Clear all');
+    let asked = '';
+    routes.set('/api/route-preferences?route=*', (url) => { asked = url; return response({ route_preferences: [] }); });
+    await card.fire('click', { target: clear });
+    assert.equal(asked, '/api/route-preferences?route=*');
+    assert.equal(card.hidden, true);
+});

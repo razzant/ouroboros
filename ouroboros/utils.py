@@ -500,9 +500,10 @@ def json_snapshot(path: pathlib.Path, *, strict: bool = False) -> Optional[Dict[
     """The JSON object at ``path``, parsed once per file identity and shared: no reader mutates it.
 
     For read-mostly state its writers replace by rename (``atomic_write_json``); a writer reads
-    its own fresh copy (``read_json_dict``). ``None`` when absent. A malformed or non-object
+    its own fresh copy (``read_json_strict``). ``None`` when absent. A malformed or non-object
     document is ``None``, with ``strict`` a ``ValueError`` (also once a lenient read remembered
-    it); an unreadable file is ``None``, with ``strict`` its ``OSError``, never remembered.
+    it); an unreadable file, a link whose volume is away among them, is ``None``, with ``strict``
+    its ``OSError``, never remembered.
     A file changed within ``_RACY_NS`` of its read is read again and parsed only if its bytes moved.
     """
     key = str(path)
@@ -526,6 +527,10 @@ def json_snapshot(path: pathlib.Path, *, strict: bool = False) -> Optional[Dict[
             racy = max(info.st_mtime_ns, info.st_ctime_ns) >= started - _RACY_NS
             held = _JSON_SNAPSHOTS[key] = (file_identity(info), data, error, raw if racy else None)
     except FileNotFoundError:
+        if strict:
+            from ouroboros.installation_stop import confirm_absent
+
+            confirm_absent(path)
         return None
     except OSError:
         if strict:
