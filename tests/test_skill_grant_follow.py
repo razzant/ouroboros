@@ -8,6 +8,7 @@ not block by itself; a covered but denied key still blocks.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -324,6 +325,26 @@ def test_a_grant_on_edited_files_reaches_those_files_only(root, monkeypatch, aut
     assert status["granted_keys"] == (["FIXTURE_KEY", "LATER_KEY"] if auto_grant else [])
     assert load_skill_grants(root, "demo")["content_hash"] == (find_skill(root, "demo").content_hash if auto_grant
                                                                else edited)
+
+
+def test_a_grant_is_never_written_over_grants_that_were_not_read(root, monkeypatch):
+    """Not read: the earlier approval stays and this one says it was not saved. Damaged: the page can still approve,
+    and asks again for what the file no longer says."""
+    from ouroboros.skill_grant_follow import _grant_path
+
+    one, two = "OPENROUTER_API_KEY", "OPENAI_API_KEY"
+    approve = lambda key: save_skill_grants(root, "demo", [key], content_hash="ab" * 32, requested_keys=[one, two])  # noqa: E731
+    approve(one)
+    path, real = _grant_path(root, "demo"), Path.read_text
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
+                      if self == path else real(self, *a, **k))
+        with pytest.raises(OSError, match="injected"):
+            approve(two)
+    assert load_skill_grants(root, "demo")["granted_keys"] == [one]
+    path.write_text(f'{{"granted_keys": ["{one}"', encoding="utf-8")
+    approve(two)
+    assert load_skill_grants(root, "demo")["granted_keys"] == [two]
 
 
 def test_an_installed_builtin_rebinds_once_and_reinstalling_exact_bytes_keeps_the_grant_file(root, tmp_path):

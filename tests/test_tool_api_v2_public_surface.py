@@ -1910,7 +1910,7 @@ def test_python_cwd_failure_emits_canonical_cwd_message(tmp_path, monkeypatch):
     )
     assert "SHELL_CWD_BLOCKED" in result
     assert "PYTHON_INTERPRETER_UNAVAILABLE" not in result
-    assert "task_drive=" in result  # label=path root list (v6.54.3)
+    assert "task_drive (" in result  # the names a command can start in, each with its folder
 
 
 def test_service_cwd_failure_emits_canonical_cwd_message(tmp_path, monkeypatch):
@@ -1926,7 +1926,7 @@ def test_service_cwd_failure_emits_canonical_cwd_message(tmp_path, monkeypatch):
     )
     assert "SHELL_CWD_BLOCKED" in result
     assert "SERVICE_CWD_ERROR" not in result
-    assert "task_drive=" in result
+    assert "task_drive (" in result
 
 
 def test_preflight_review_rename_keeps_a_callable_unadvertised_alias(tmp_path):
