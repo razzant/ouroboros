@@ -379,10 +379,10 @@ def test_an_attempt_outcome_this_pass_did_not_prove_keeps_its_last_reason(env, m
 def test_a_failing_gateway_close_is_logged_once_per_change(env, monkeypatch, caplog):
     from types import SimpleNamespace
 
-    from tests.test_usage_abandoned_reconciliation import _attempt
+    from tests.test_usage_abandoned_reconciliation import _attempt, _remote_request
 
     child(env)
-    _attempt(env, provider="claudexor")
+    _remote_request(env, _attempt(env, provider="claudexor"), "operation")  # an engine is asked only about an operation
     closes = []
 
     def close():
