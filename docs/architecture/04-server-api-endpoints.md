@@ -98,14 +98,14 @@ One writer saves settings, whichever route asks (§7). With `POST /api/settings`
 
 ### Routes: interface memory, language and the desktop
 
-These choices belong to the installation, so every page and device sees the same ones. The handlers are in `ouroboros/gateway/contributions.py`, `ui_preferences.py`, `ui_holds.py`, `ui_i18n.py` and `desktop_autostart.py`; `ouroboros/server_web.py` answers `/api/ui/config`.
+These choices belong to the installation, so every page and device sees the same ones. The Light model makes missing translations in the background with paid requests: choosing a language other than English starts this, and so do reported phrases, an import and a regeneration. The handlers are in `ouroboros/gateway/contributions.py`, `ui_preferences.py`, `ui_holds.py`, `ui_i18n.py` and `desktop_autostart.py`; `ouroboros/server_web.py` answers `/api/ui/config`.
 
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/ui/contributions` | What skills add to the interface now: controls, speech providers and offers, with my human's choices about them |
 | GET | `/api/ui/config` | The `OUROBOROS_UI_PUBLIC_*` values that the server's operator publishes to its pages. The server reads them once at the start, whichever interface is served, and the reply is never cached (CLIENT_CONTRACT §2). |
-| GET | `/api/ui/preferences` | Saved preferences of the interface. A page that names the version it holds gets 304 while nothing has changed (CLIENT_CONTRACT §9). If the file cannot be read, the page still gets an answer, and the log gets one warning until it can be read again. |
-| POST | `/api/ui/preferences` | Saves the preferences it names and tells the other open pages |
+| GET | `/api/ui/preferences` | Saved preferences of the interface. A page that names the version it holds gets 304 while nothing has changed (CLIENT_CONTRACT §9). If the file cannot be read, the answer holds defaults with `unreadable: true`, which nobody chose, and the log gets one warning until it can be read again. |
+| POST | `/api/ui/preferences` | Saves the preferences it names. Other open pages are told only when the contributions or the pinned models change; the rest they see at their next read. |
 | POST | `/api/ui/holds` | A page names the skill code or app card that it did not start, because the last page that started it froze or crashed. The host records that once, as a System row in the room that owns the item. |
 | GET | `/api/ui/i18n` | The language of the interface and the saved translations. It never makes a translation. |
 | POST | `/api/ui/i18n/language` | Sets the language of the installation (`OUROBOROS_UI_LANGUAGE`) and tells every open page (`ui_language_changed`). It takes a tag, a name or a description; a name the host does not know costs one paid request to the small Light model. |
@@ -113,14 +113,14 @@ These choices belong to the installation, so every page and device sees the same
 | POST | `/api/ui/i18n/import` | Replaces the imported translations with those in a file |
 | GET | `/api/ui/i18n/export` | The translations of one language as a file; English has none and answers 404 |
 | POST | `/api/ui/i18n/regenerate` | Drops the translations a model made and has them made again in the background. My human's own words and imported ones stay. |
-| GET | `/api/desktop/autostart` | Whether the app starts when my human signs in to the computer |
+| GET | `/api/desktop/autostart` | Whether the app starts when my human signs in to the computer; `unavailable` with the reason without the desktop app |
 | POST | `/api/desktop/autostart` | Changes in the operating system itself whether the app starts at sign-in. No setting holds a copy of this, and the owner audit log records the change (`owner_audit`) |
-| GET | `/api/desktop/background` | Whether I keep running when the window is closed |
+| GET | `/api/desktop/background` | Whether I keep running when the window is closed; `unavailable` with the reason where the host has no such choice, as on Linux or without the desktop app |
 | POST | `/api/desktop/background` | Saves whether I keep running when the window is closed, as `OUROBOROS_DESKTOP_KEEP_RUNNING` and in the owner audit log |
 
 ### Routes: skills, widgets and skill sources
 
-§13 covers what each gate of a skill proves. Every action that changes an installed skill waits in one queue, so two of them never work on the same files at once; `GET /api/skills/lifecycle-queue` shows it. The handlers are in `ouroboros/gateway/extensions.py`, `widgets.py`, `widget_assets.py`, `contributions.py`, `marketplace.py`, `skill_sources.py`, `skill_my_skills.py`, `skill_publish.py` and `sign_in.py`.
+§13 covers what each gate of a skill proves. Installing, updating, removing, reviewing, granting and switching a skill wait in one queue, so two of them never work on the same files at once; `GET /api/skills/lifecycle-queue` shows it. While the models of a review read, the next ones go ahead. The handlers are in `ouroboros/gateway/extensions.py`, `widgets.py`, `widget_assets.py`, `contributions.py`, `marketplace.py`, `skill_sources.py`, `skill_my_skills.py`, `skill_publish.py` and `sign_in.py`.
 
 | Method | Path | What it does |
 |---|---|---|
@@ -128,48 +128,48 @@ These choices belong to the installation, so every page and device sees the same
 | GET | `/api/extensions/{skill}/manifest` | The manifest of one skill |
 | GET | `/api/extensions/{skill}/module/{entry:path}` | One reviewed `.js` or `.mjs` file of a live widget, from the text captured when the widget was registered. Any origin may load it (`Access-Control-Allow-Origin: *`), because the frame of a widget has no origin of its own. |
 | GET | `/api/extensions/{skill}/ui/{revision}/{path:path}` | One captured file of a skill's page module, for the live revision only |
-| GET | `/api/extensions/{skill}/settings_section` | The fields a skill adds to Settings |
-| ANY | `/api/extensions/{skill}/{rest:path}` | A route of the skill itself (§13). A page that was made for an earlier load of the skill gets 409. |
+| GET | `/api/extensions/{skill}/settings_section` | The fields that a loaded skill adds to Settings. For a skill that is not loaded the list is empty. |
+| ANY | `/api/extensions/{skill}/{rest:path}` | A route of the skill itself (§13). If the skill should run but is not loaded, the call loads it first. A page that was made for an earlier load of the skill gets 409. |
 | GET | `/api/widgets` | Passive. The live widgets and the cards pinned beside them; never cached (`Cache-Control: no-store`) |
 | POST | `/api/widgets/fault` | A page reports that a widget failed. The size and the number of such rows are limited. |
 | GET | `/api/widget-bridge.js` | The script through which a widget's own page talks to the page around it. It is public and grants nothing. |
-| POST | `/api/widgets/asset-leases` | The page around a widget opens a lease: an address under which the frame reads the widget's files, or its own skill's routes, read only, without my human's session. A lease for routes can later be opened again with the same token; a lease for files always gets a new one. |
+| POST | `/api/widgets/asset-leases` | The page around a widget opens a lease: an address under which the frame reads the widget's files, or its own skill's routes, read only, without my human's session. It ends after two minutes unless it is renewed. A lease for routes can be opened again under its old token until it is revoked or my human signs out; a lease for files always gets a new one. |
 | POST | `/api/widgets/asset-leases/{op}` | Renews or revokes a lease, as `op` says |
 | GET | `/api/skills/daemons` | The companion processes of skills and their state |
-| GET | `/api/skills/lifecycle-queue` | What the queue is doing and what it did last |
-| POST | `/api/skills/{skill}/toggle` | Switches a skill on, if its review, grants and packages allow it, or off |
-| POST | `/api/skills/{skill}/delete` | Deletes a skill that was made or edited here, with its files and its state, for good (§13) |
-| POST | `/api/skills/{skill}/uninstall` | Removes a skill that was installed from a source, with its files (§13) |
-| POST | `/api/skills/{skill}/update` | Updates the skill from its source: it replaces the skill's files, skips this release or merges the release with local changes. Replacing answers at once with the started job; the other two answer when they are done. |
-| POST | `/api/skills/{skill}/review` | Starts a review of the skill's current files or joins the one that runs. If the request names a review that has stopped, only its stopped reviewers continue, over the files that were recorded for that review. |
+| GET | `/api/skills/lifecycle-queue` | What the queue is doing and what it did last since this server started. A job that is missing after a restart may have ended either way. |
+| POST | `/api/skills/{skill}/toggle` | Switches a skill on or off. Switching on needs its review and its grants and installs its packages; if the skill then cannot start, a first switch-on is taken back. |
+| POST | `/api/skills/{skill}/delete` | Deletes a skill that was made on this computer, with its files, its grants and its sign-ins, for good. A skill that came from a source is refused, also when it was edited here; the next route removes it (§13). |
+| POST | `/api/skills/{skill}/uninstall` | Removes a skill that was installed from a source or came with me, with its files. Its grants and its sign-ins to services stay (§13). |
+| POST | `/api/skills/{skill}/update` | Brings the release that the skill's source offers. `replace` starts a job that replaces the files, `merge` starts a work of mine that joins the release with the local changes, and `keep` only skips this release. The answer names what was started, not a finished update. |
+| POST | `/api/skills/{skill}/review` | Has models review the skill's current files, which costs money, or joins the review of these files that already runs. 200 does not mean that it passed (`status`). A review that admits the files also installs the packages and switches on a skill that waited for it. If the request names a review that has stopped, only its stopped reviewers continue, over the files that were recorded for that review. |
 | GET | `/api/skills/{skill}/review-history/{job_id}` | One finished review, for its row in the chat. It comes from the review ledger, and for a review older than the ledger from the end of `review_history.jsonl`. |
 | POST | `/api/owner/skills/{skill}/attest-review` | My human accepts the skill instead of a review by models. The checks that need no model still run and can refuse. |
-| POST | `/api/skills/{skill}/grants` | Grants what the current manifest asks for and nothing else |
+| POST | `/api/skills/{skill}/grants` | Grants the keys and permissions the request names; the current manifest must ask for each of them. A skill that was waiting for them can be switched on by this. |
 | GET | `/api/skills/{skill}/mcp-connect` | Passive. Shows what connecting the MCP server of a skill would change |
-| POST | `/api/skills/{skill}/mcp-connect` | Connects the MCP server of a skill after one confirmation of the preview |
-| POST | `/api/skills/{skill}/reconcile` | Checks again whether an installed skill may load |
+| POST | `/api/skills/{skill}/mcp-connect` | Connects the MCP server of a skill after one confirmation of the preview and switches MCP on. If other servers would start with it, the request must confirm them too. |
+| POST | `/api/skills/{skill}/reconcile` | Checks again whether an installed skill may load, also after an earlier failure, and loads or unloads it accordingly |
 | POST | `/api/skills/{skill}/publish-preflight` | Says whether the skill can be published and where it would go. Changes nothing. |
 | POST | `/api/skills/{skill}/publication/clear` | Deletes the local record of a publication; the pull request and the files stay |
 | GET | `/api/marketplace/clawhub/search` | Searches the ClawHub registry over the network |
 | GET | `/api/marketplace/clawhub/info/{slug:path}` | One skill of ClawHub |
-| GET | `/api/marketplace/clawhub/preview/{slug:path}` | The files of one ClawHub skill, before an install |
+| GET | `/api/marketplace/clawhub/preview/{slug:path}` | What the registry says about one ClawHub skill before an install. Its files are neither fetched nor checked. |
 | GET | `/api/marketplace/clawhub/installed` | The skills installed from it |
 | GET | `/api/marketplace/ouroboroshub/installed` | The skills installed from the hub, in an older format that no longer changes, for older clients |
-| POST | `/api/marketplace/clawhub/install` | Installs a skill of that registry |
-| POST | `/api/marketplace/clawhub/update/{name}` | Updates a skill installed from ClawHub |
+| POST | `/api/marketplace/clawhub/install` | Installs a skill of ClawHub and has models review it, which costs money, unless `auto_review` is false. It answers when all this is done; whether the review passed stands in `review_status`. |
+| POST | `/api/marketplace/clawhub/update/{name}` | Updates a skill installed from ClawHub and has models review it again, which costs money |
 | POST | `/api/marketplace/clawhub/uninstall/{name}` | Removes a skill installed from ClawHub |
-| GET | `/api/skill-sources` | The sources of skills and the trust each has |
+| GET | `/api/skill-sources` | The sources of skills, the trust each has and the state of its local copy. An old copy starts a fetch in the background. |
 | POST | `/api/skill-sources` | Adds a source. The address is read once before it is saved, and a repository is then fetched in the background. |
-| POST | `/api/skill-sources/my-skills` | Makes a GitHub repository of my human's a source, creating it if needed |
-| POST | `/api/skill-sources/probe` | Inspects an address and saves nothing |
+| POST | `/api/skill-sources/my-skills` | Makes the repository `ouroboros-skills` of my human's GitHub account a trusted source, and creates it there, private, if it does not exist |
+| POST | `/api/skill-sources/probe` | Reads an address or a folder once and saves nothing. If it cannot be read, the answer is still 200, with `error`. |
 | POST | `/api/skill-sources/{source_id}` | Changes a source or its trust; skills installed from it stay as they are |
 | POST | `/api/skill-sources/{source_id}/remove` | Removes a source; its installed skills keep working |
 | POST | `/api/skill-sources/{source_id}/refresh` | Starts a fetch in the background and answers at once |
 | GET | `/api/skill-catalog` | What all sources offer, from the local copy. An old copy, or `refresh=1`, starts a fetch in the background. |
-| GET | `/api/skill-catalog/search` | Searches what all sources offer. ClawHub needs the network, and its failure is reported beside the other results. |
-| GET | `/api/skill-catalog/item/{source_id}/{name}` | One offered skill in detail |
-| POST | `/api/skill-catalog/install` | Installs one offered skill and answers with the started job |
-| POST | `/api/sign-in` | One step of a skill's sign-in to a service: begin, complete or sign out (§13) |
+| GET | `/api/skill-catalog/search` | Searches the local copy of what all sources offer and starts a fetch of the sources in the background. ClawHub is asked over the network, and its failure is reported beside the other results. |
+| GET | `/api/skill-catalog/item/{source_id}/{name}` | One offered skill in detail. What the local copy does not hold is fetched first, from the author's repository or from ClawHub. |
+| POST | `/api/skill-catalog/install` | Installs one offered skill and answers with the started job. The skill is switched on as soon as it may run, unless `turn_on_when_ready` is false. If its source is not trusted, models review it first, which costs money. |
+| POST | `/api/sign-in` | One step of a skill's sign-in to a service: begin, complete, cancel, forget the account here or also revoke it at the service. It also saves and removes the clients my human registered at a service. A refused step is still 200, with `ok: false` (§13). |
 | GET | `/api/sign-in/status` | Passive. The accounts that are signed in. If the saved record cannot be read, it answers 503 and never an empty list (§13). |
 ### Routes: the engine, its accounts and remote engines
 
