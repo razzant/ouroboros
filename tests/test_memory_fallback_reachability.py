@@ -7,7 +7,7 @@ from ouroboros import memory_fallback as mf
 from ouroboros import memory_inventory as mi
 from ouroboros.chronicle_store import ChronicleStore
 from tests import _memory_inventory_shared as shared
-from tests.test_memory_fallback import _consciousness, _Light, _mind_page, _run, _shortage
+from tests.test_memory_fallback import _ann, _consciousness, _Light, _mind_page, _run, _shortage
 from tests.test_memory_fallback import light as _light
 
 light = _light
@@ -16,13 +16,11 @@ light = _light
 def test_rejected_fitted_page_reaches_untouched_row_suffix(tmp_path, monkeypatch, light):
     shared.world(tmp_path)
     _consciousness(monkeypatch, False)
-    _mind_page(tmp_path, "1", 10, 19)
-    for n in range(4):
-        shared.append(tmp_path / "logs/chat.jsonl", shared.msg(
-            f"2026-09-04T00:0{n}:00+00:00", f"UNTOUCHED-{n}: " + "x" * 1800,
-            client_message_id=f"row-{n}"))
+    _mind_page(tmp_path, "777", 15, 15)
+    for n in range(4):  # another person's words in a messenger chat: my human's own are not Light's to read
+        shared.append(tmp_path / "logs/chat.jsonl", _ann(10 + n, f"UNTOUCHED-{n}: " + "x" * 1800))
     store = ChronicleStore(tmp_path)
-    trace = _shortage("1", 23, tmp_path)
+    trace = _shortage("777", 23, tmp_path)
     unit = next(mf.candidate_units(tmp_path, store, mi.shortage_from_trace(trace), allow_legacy=False))
     segment = mf.replace(unit.segment, rows=unit.segment.rows[:1], to_addr=unit.segment.rows[0][0])
     single = mf.build_writer_input(tmp_path, store, mf.replace(unit, segment=segment), budget_tokens=None)
@@ -31,11 +29,9 @@ def test_rejected_fitted_page_reaches_untouched_row_suffix(tmp_path, monkeypatch
     assert first.outcome == "published"
     assert store.get(first.record_id)["covers"]["count"] == 1
     assert store.decide(first.record_id, False, shared.MIND, "The helper misattributed that first row.").ok
-    shared.append(tmp_path / "logs/chat.jsonl", shared.msg(
-        "2026-09-04T00:04:00+00:00", "A later owner turn must not make untouched history unreachable.",
-        client_message_id="later-owner"))
+    shared.append(tmp_path / "logs/chat.jsonl", _ann(14, "A later turn must not make untouched history unreachable."))
     llm = _Light()
-    second = _run(tmp_path, llm, direct=True, trace=_shortage("1", 24, tmp_path))
+    second = _run(tmp_path, llm, direct=True, trace=_shortage("777", 24, tmp_path))
     assert second.outcome == "published", "unattempted row suffix must stay reachable"
     assert len(llm.prompts) == 1
     assert "UNTOUCHED-1" in llm.prompts[0] and "UNTOUCHED-0" not in llm.prompts[0]

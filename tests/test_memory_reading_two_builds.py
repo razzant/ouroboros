@@ -109,8 +109,9 @@ def test_two_real_builds_credit_each_capture_once_and_a_write_on_the_next_uses_b
     assert accept(two) == after and len(drawn_calls) == 2  # and this capture too is credited once
 
     # --- a write on the next build stands over what both builds showed and what was read ----------------------
+    his = [chat_chain.format_address(address) for address, row, _at in chat_chain.iter_room_rows(root, "1") if row["direction"] == "in"]
     told = json.loads(_chronicle_write(ctx, kind="telling", text="The crates: forty counted, two missing; alpha's export.",
-                                       over=[{"to": _addr(later)}, page, {"room_id": alpha, "note_ids": [note]}]))
+                                       over=[{"to": _addr(later)}, page, {"room_id": alpha, "note_ids": [note]}], told=his))
     assert told["ok"], told
     record = store.get(told["node_id"])
     taken = set(record["over"]["rooms"]["1"])

@@ -1419,7 +1419,7 @@ def cleanup_task_mailbox(drive_root: pathlib.Path, task_id: str, *, canonical_ro
     host-layout owner. ``carry_inputs=False`` copies and hashes nothing (the loop thread): a
     mailbox with inputs to carry or verify is kept for an off-loop owner, whose generation
     ``stop()`` fences every copy, write and unlink. ``bridge`` is that caller's live bus for the receipts this
-    settlement moves (``unanswered_owner_mail``): the drive-custody sweep passes the serving process's, others none.
+    settlement moves (``unanswered_owner_mail``): the reconcile sweep passes the serving process's, others none.
     ``lane`` marks a caller
     that is the supervisor's event FIFO itself (its settlement is ordered past the turn's answers)."""
     from ouroboros.task_custody import custody_anchor, settle_task_mailbox
@@ -1539,7 +1539,7 @@ def sweep_settled_owner_mailboxes(drive_root: pathlib.Path, *, stop: Any = None,
     """Off-loop sweep of canonical mailboxes whose task settled without a cleanup (CPL4-C18:
     a task that never reached the task_done dispatch - crash, lost event, hard kill - leaked
     its mailbox forever) or whose cleanup the loop thread declined because unread rows carry
-    inputs to verify or copy (carried here). The drive-custody pass calls it. A
+    inputs to verify or copy (carried here). The reconcile sweep calls it. A
     mailbox goes only with a settled result, settled post-task work, no pending input copy and
     every unread row in verified canonical custody. No result keeps it. ``stop()`` (the
     maintenance generation) is asked before each mailbox and fences its cleanup's copies,

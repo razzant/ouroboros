@@ -104,7 +104,8 @@ def test_note_page_and_part_keep_their_own_rule_through_old_writer_and_rebuild(t
     rows = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(1), "text": "Keep the result."}])
     with calls.invocation_scope({"chronicle_lead_rule": 1}):
         note = write(ctx, kind="note", text="The result needs a page. Detail.")
-        page = write(ctx, kind="page", text="The result is retained. Detail.", covers={"from": addr(rows[0]), "to": addr(rows[0])})
+        page = write(ctx, kind="page", text="The result is retained. Detail.", covers={"from": addr(rows[0]), "to": addr(rows[0])},
+                     told=[addr(rows[0])])
         part = write(ctx, kind="part", text="The result has settled. Detail.", member_ids=[page["node_id"]],
                      expected_sequence=store.room_head("1"))
     old = write(ctx, kind="note", text="Old focus wrote this late. Detail.")
@@ -118,7 +119,7 @@ def test_note_page_and_part_keep_their_own_rule_through_old_writer_and_rebuild(t
     assert direct.ok and "lead_rule" not in direct.record.get("metadata", {})
     later = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(2), "text": "A later closed arc."}])
     old_page = write(ctx, kind='page', text='An old attempt sealed this arc. Detail.',
-                     covers={'from': addr(later[0]), 'to': addr(later[0])})
+                     covers={'from': addr(later[0]), 'to': addr(later[0])}, told=[addr(later[0])])
     assert old_page['ok'], old_page
     stored_old_page = store.get(old_page['node_id'])
     assert 'lead_rule' not in stored_old_page.get('metadata', {})
@@ -140,7 +141,8 @@ def test_a_signed_correction_stands_beside_every_lead_and_opening_and_is_priced_
     heads = {"page": "The rollout succeeded.", "kept": "The audit is complete.", "member": "The release shipped.",
              "part": "The release settled.", "note": "The migration is safe.", "opening": "The backup ran"}
     with calls.invocation_scope({"chronicle_lead_rule": lead.LEAD_RULE_VERSION}):
-        ids = {name: write(ctx, kind="page", text=heads[name] + detail, covers={"from": addr(row), "to": addr(row)})["node_id"]
+        ids = {name: write(ctx, kind="page", text=heads[name] + detail, covers={"from": addr(row), "to": addr(row)},
+                            told=[addr(row)])["node_id"]
                for name, row in (("page", rows[0]), ("kept", rows[1]), ("member", rows[2]))}
         ids["part"] = write(ctx, kind="part", text=heads["part"] + detail, member_ids=[ids["member"]],
                             expected_sequence=store.room_head("1"))["node_id"]
@@ -262,7 +264,7 @@ def _written(tmp_path, rule):
     rows = chat(tmp_path / "memory", [{"chat_id": 1, "direction": "in", "ts": ts(1), "text": "Keep the result."}])
     with calls.invocation_scope({"chronicle_lead_rule": rule}):
         page = write(ctx, kind="page", text="The result is retained. Detail.",
-                     covers={"from": addr(rows[0]), "to": addr(rows[0])})
+                     covers={"from": addr(rows[0]), "to": addr(rows[0])}, told=[addr(rows[0])])
         part = write(ctx, kind="part", text="The result has settled. Detail.", member_ids=[page["node_id"]],
                      expected_sequence=store.room_head("1"))
         note = write(ctx, kind="note", text="The result needs a page. Detail.")
