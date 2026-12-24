@@ -797,19 +797,19 @@ class _ProviderRoutingMixin:
 
     @staticmethod
     def _remote_client_key(target: Dict[str, Any]) -> tuple:
-        """Separate SDK clients by profile, redirect policy and whether an original must be held.
+        """Separate SDK clients by profile, redirect policy, the way out and whether an original must be held.
 
         A profiled client cannot stand in for a plain one at the same endpoint and key, nor
         can the SDK fallback for a send without an original serve one that carries it.
         """
-        from ouroboros.net_transport import extra_ca_bundle
+        from ouroboros.net_transport import extra_ca_bundle, way_out
         from ouroboros.tools.vision_media import INLINE_ORIGINAL_TARGET_KEY
 
         headers = tuple(sorted((str(k), str(v)) for k, v in dict(target.get("default_headers") or {}).items()))
         return (str(target.get("provider") or ""), str(target.get("base_url") or ""), str(target.get("api_key") or ""),
                 headers, extra_ca_bundle(), bool(target.get("keyless")), single_physical_send_active(),
                 tuple(sorted((target.get("sdk_account") or {}).items())), target.get("profile"),
-                target.get("follow_redirects") is False, bool(target.get(INLINE_ORIGINAL_TARGET_KEY)))
+                target.get("follow_redirects") is False, bool(target.get(INLINE_ORIGINAL_TARGET_KEY)), way_out(target))
 
     @staticmethod
     def _client_holding_originals(get: Any, target: Dict[str, Any], messages: List[Dict[str, Any]]):

@@ -564,9 +564,15 @@ def reaches_directly(target: Mapping[str, Any]) -> bool:
 
     from httpx import URL
 
-    address, proxies = URL(str(url)), urllib.request.getproxies()
+    address, proxies = URL(str(url)), configured_proxies()
     return not (proxies.get(address.scheme) or proxies.get("all")) or any(
         map(urllib.request.proxy_bypass, (address.host, address.netloc.decode("ascii"))))
+
+
+def way_out(target: Mapping[str, Any]) -> tuple:
+    """The way a send to ``target`` takes now, as part of a kept client's identity: a client keeps the way it was built
+    for, while a person switches the system's proxy on and off under a living process."""
+    return () if reaches_directly(target) else tuple(sorted(configured_proxies().items()))
 
 
 def sdk_http_client(target: Mapping[str, Any], async_client: bool = False, *, follow_redirects: bool = True):
@@ -581,9 +587,9 @@ def sdk_http_client(target: Mapping[str, Any], async_client: bool = False, *, fo
     return keepalive_http_client(async_client=async_client, follow_redirects=follow_redirects, target=target)
 
 
-def env_proxies_configured() -> bool:
-    """True when any proxy httpx would honor is configured. A child forked on macOS reads the environment alone: asking
-    the system kills it (``utils.transport_no_proxy``, the spawner's word).
+def configured_proxies() -> Dict[str, str]:
+    """Every proxy httpx would honor, by scheme, as it is set now. A child forked on macOS reads the environment alone:
+    asking the system kills it (``utils.transport_no_proxy``, the spawner's word).
 
     Mirrors httpx (``get_environment_proxies`` builds its mounts from
     ``urllib.request.getproxies()``): that includes not only the
@@ -599,7 +605,12 @@ def env_proxies_configured() -> bool:
     from ouroboros.utils import transport_no_proxy
 
     proxies = (urllib.request.getproxies_environment if transport_no_proxy() else urllib.request.getproxies)()
-    return any(scheme in ("http", "https", "all") for scheme in proxies)
+    return {scheme: url for scheme, url in proxies.items() if scheme in ("http", "https", "all")}
+
+
+def env_proxies_configured() -> bool:
+    """Whether any proxy is configured (``configured_proxies``)."""
+    return bool(configured_proxies())
 
 
 def redirect_free_sdk_client() -> bool:

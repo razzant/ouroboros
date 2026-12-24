@@ -962,6 +962,26 @@ def test_every_client_of_a_provider_goes_the_way_of_mains_cached_one(monkeypatch
             assert model_concurrency._local_engine(False, stated) is direct
 
 
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_kept_client_follows_the_proxy_a_person_switches_under_a_living_process(monkeypatch, asynchronous):
+    """A proxy program is quit or started between two turns of a conversation: the next send takes the way there is."""
+    router = LLMClient(api_key="fixture-key")
+
+    def kept():
+        client = (router._get_async_remote_client if asynchronous else router._get_remote_client)(_target())
+        return client, _way(client._client, _target()["base_url"])[0]
+
+    behind_a_proxy(monkeypatch, system=True)
+    through, way = kept()
+    assert way == "proxy.invalid" and kept()[0] is through  # one client while nothing changes
+    behind_a_proxy(monkeypatch, system=True, schemes=())
+    assert kept()[1] == ""
+    behind_a_proxy(monkeypatch, "http://other.invalid:3128", system=True)
+    assert kept()[1] == "other.invalid"
+    behind_a_proxy(monkeypatch, system=True)
+    assert kept()[0] is through
+
+
 @pytest.mark.parametrize(("schemes", "exceptions", "direct"), [
     (("https",), "", True), (("http",), "", False), (("all",), "", False),
     (("http",), "192.168.1.50", True), (("http",), "192.168.1.50:11434", True), (("http",), "192.168.1.50:8080", False),
