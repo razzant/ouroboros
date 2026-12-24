@@ -228,10 +228,8 @@ def test_the_note_never_names_a_reader_the_turn_does_not_hold(tmp_path):
     ({"reason": "owner", "quiz_id": "q1"}, "While your private question to your human was open", "your work still fits."),
     ({"reason": "owner_pause"}, "While the Pause kept your work parked", "your work still fits."),
 ])
-def test_a_returning_author_reads_what_parked_it_and_a_lifted_allowance_once(
-        tmp_path, monkeypatch, checkpoint, opened, closed):
-    """The real wait around a lent conversation: the note names a review only to an author that left one, and the
-    owner's Resume that moved a turn off its producer allowance is said by that return alone."""
+def test_a_returning_author_reads_what_parked_it(tmp_path, monkeypatch, checkpoint, opened, closed):
+    """The real wait around a lent conversation: the note names a review only to an author that left one."""
     from ouroboros import owner_quiz
 
     _append(tmp_path, _row(KEY, "before"))
@@ -241,14 +239,12 @@ def test_a_returning_author_reads_what_parked_it_and_a_lifted_allowance_once(
     monkeypatch.setattr(owner_quiz, "quiz_states", lambda *_: {"q1": contact})
     monkeypatch.setattr(pc, "_yield_conversation", lambda *_: True)
     monkeypatch.setattr(pc, "_custody_blockers", lambda *_args, **_kwargs: [])
-    ctx = SimpleNamespace(task_id=binding.task_id, task_contract={"capability_ceiling": None},
-                          task_metadata={"producer_allowance_lifted": {"ceiling_usd": 2.5}})
+    ctx = SimpleNamespace(task_id=binding.task_id, task_contract={"capability_ceiling": None}, task_metadata={})
     messages = []
     assert pc.presence_review_wait(binding, ctx, checkpoint, messages) == "answered"
     note = messages[-1]["content"]
     assert note.startswith("[PRESENCE CONVERSATION RESUMED]\n" + opened) and closed in note
     assert ("the review" in note) is ("review_binding" in checkpoint)
-    assert note.count("off its $2.50 producer allowance") == (checkpoint["reason"] == "owner_pause")
 
 
 # --- finding 1: the projection a successor reads is durable, and a lost pointer is rebuilt ---------

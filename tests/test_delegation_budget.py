@@ -61,6 +61,8 @@ def test_compose_subagent_text_surfaces_budget():
     # no budget -> no section (back-compat with callers that don't pass one)
     txt2 = _compose_subagent_text("obj", role="r", expected_output="out", constraints="", context="")
     assert "[DELEGATION BUDGET]" not in txt2
+    # Depth is no measure of strength; no field of the call asks for a stronger model lane, so none is offered.
+    assert "never how strong a descendant is" in txt2 and "lane you need" not in txt2
 
 
 def test_absorption_full_then_whole_pointer_and_grandchild_rollup():

@@ -241,7 +241,7 @@ def presence_review_wait(binding: ReviewWaitBinding, ctx: Any, checkpoint: dict,
         # A moved author's warm park under the owner's Pause while critics it started still run (#2566): its own
         # tools, processes and services settle first (Stop ends this wait), then it lends the conversation.
         from ouroboros.mcp_task_session import close_context_sessions
-        from ouroboros.presence_carrier import _HOLD_POLL_SEC, allowance_lift_line  # the cold park's cadence and words
+        from ouroboros.presence_carrier import _HOLD_POLL_SEC  # the cold park's cadence, and its scope memory
 
         # Its task-session MCP servers carry its task scope: they end here, not with the loop; Resume starts anew.
         close_context_sessions(ctx, reason="its author parked under the owner's Pause", retire=False)
@@ -272,8 +272,7 @@ def presence_review_wait(binding: ReviewWaitBinding, ctx: Any, checkpoint: dict,
         ctx._presence_conversation_lost = reason if reason in HARD_STOPS else (stop.reason or "cancelled")
         return outcome
     observation = {}
-    note = reentry_note(binding, ctx, parked_by=parked_by, observation=observation)
-    messages.append({"role": "user", "content": note + (allowance_lift_line(ctx) if parked_by == "pause" else "")})
+    messages.append({"role": "user", "content": reentry_note(binding, ctx, parked_by=parked_by, observation=observation)})
     record_reentry_contribution(ctx, messages[-1], observation)
     binding.restored = False
     return outcome
