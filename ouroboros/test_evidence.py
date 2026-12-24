@@ -702,10 +702,10 @@ class FileOutput:
 
 
 class CapturedPass(tuple):
-    """The existing three-value lane API, plus independent diagnostic status and the lane's token."""
-    def __new__(cls, returncode, output, containment_error, evidence_errors=(), containment_token=""):
+    """The existing three-value lane API, plus independent diagnostic status, the lane's token and its peak memory."""
+    def __new__(cls, returncode, output, containment_error, evidence_errors=(), containment_token="", peak_rss_bytes=0):
         result = super().__new__(cls, (returncode, output, containment_error))
-        result.evidence_errors, result.containment_token = list(evidence_errors), containment_token
+        result.evidence_errors, result.containment_token, result.peak_rss_bytes = list(evidence_errors), containment_token, peak_rss_bytes
         return result
 
 
