@@ -669,7 +669,7 @@ def test_a_queued_stop_after_the_entry_captures_the_entered_tree_beside_the_earl
     entered = load_task_result(data, "queued-stop")
     parked = {"id": "queued-stop", "admitted_dispatch": "possible", "workspace_root": entered["workspace_root"]}
     write_task_result(data, "queued-stop", "cancelled", _cancel_observed=True, **cancelled_after_look(
-        SimpleNamespace(DRIVE_ROOT=data), parked, "queued-stop", result="Stopped."))
+        SimpleNamespace(DRIVE_ROOT=data, _task_drive_for_task=lambda *_a: data), parked, "queued-stop", result="Stopped."))
     row = load_task_result(data, "queued-stop")
     assert row["status"] == "cancelled" and row["artifact_status"].startswith("ready"), row
     assert manifest.is_file() and str(manifest) in {
