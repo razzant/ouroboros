@@ -467,50 +467,6 @@ def cached_prompt_blocks(stable_text: str, dynamic_text: str = "", *, ttl: str |
     return blocks
 
 
-# The canonical governance corpus a packed review surface owes IN FULL. Two of
-# the five are reference-book entrypoints, so their chapters are canonical too:
-# `is_canonical_governance_path` is the one predicate that answers for both
-# forms, and `canonical_governance_sources` resolves the actual population of a
-# given tree. Four surfaces used to keep their own copy of this list.
-CANONICAL_GOVERNANCE_DOCS = (
-    "BIBLE.md",
-    "docs/DEVELOPMENT.md",
-    "docs/DESIGN.md",
-    "docs/ARCHITECTURE.md",
-    "docs/CHECKLISTS.md",
-)
-
-
-def is_canonical_governance_path(path: str) -> bool:
-    """One of the canonical five, or a chapter of one of the two books."""
-    from ouroboros.reference_books import book_path_role
-
-    normalized = str(path or "").replace("\\", "/").lstrip("./")
-    return normalized in CANONICAL_GOVERNANCE_DOCS or book_path_role(normalized) == "chapter"
-
-
-def canonical_governance_sources(repo_dir: Path) -> tuple[str, ...]:
-    """Every canonical path a packed review inlines in full for THIS tree.
-
-    The five documents plus the chapters each book's entrypoint declares, so a
-    pack that inlined a composed book does not ALSO owe its chapters as
-    separate snapshots. A book that cannot be read contributes its entrypoint
-    alone — the reader that assembles it reports the failure; this resolver
-    must not turn an unreadable book into a claim of wider coverage.
-    """
-    from ouroboros.reference_books import BOOK_ENTRYPOINTS, load_reference_book
-
-    root = Path(repo_dir)
-    resolved = [doc for doc in CANONICAL_GOVERNANCE_DOCS if (root / doc).is_file()]
-    for book_id, entrypoint in BOOK_ENTRYPOINTS.items():
-        if entrypoint in resolved:
-            try:
-                resolved.extend(c.source_path for c in load_reference_book(root, book_id).chapters)
-            except (OSError, ValueError):
-                pass
-    return tuple(dict.fromkeys(resolved))
-
-
 def load_governance_doc(
     repo_dir: Path,
     rel_path: str,
@@ -810,7 +766,6 @@ def _run_review_preflight_tests(ctx: "Any", timeout: Optional[int] = None, *, fo
 # here so this facade stays the single import surface for callers and tests.
 from ouroboros.tools.review_prompt_text import (  # noqa: E402, F401 -- intentional public re-exports
     REPO_ANTI_PATTERN_LOCK_GUARD,
-    REPO_ANTI_PATTERN_LOCK_GUARD_CORE,
     REVIEW_PREAMBLE,
     REVIEW_PREAMBLE_CORE,
     REVIEW_REPAIR_JUDGMENT,
@@ -818,7 +773,6 @@ from ouroboros.tools.review_prompt_text import (  # noqa: E402, F401 -- intentio
     _HISTORY_VERIFICATION_ONLY_RULE,
     _OBLIGATION_SUFFIX_RE,
     _make_fence,
-    anti_pattern_lock_guard,
     author_questions_block,
     build_anti_thrashing_rules_section,
     build_rebuttal_section,
