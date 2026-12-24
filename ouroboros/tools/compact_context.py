@@ -10,6 +10,7 @@ import math
 import threading
 from collections import Counter
 from dataclasses import asdict
+from itertools import accumulate
 from pathlib import Path
 from typing import List
 
@@ -600,6 +601,7 @@ def _ordinary_memory(ctx, observed, *, continuation_page):
     from ouroboros.memory_view_job import view_sha256
     from ouroboros.memory_form_facts import ordinary_composition
     from ouroboros.memory_floor import FORMS_VERSION
+    from ouroboros.tool_capabilities import tool_result_limit
 
     plan = getattr(ctx, "context_fit_plan", None)
     snapshot = getattr(getattr(plan, "core", None), "memory_view", None)
@@ -677,9 +679,10 @@ def _ordinary_memory(ctx, observed, *, continuation_page):
             source = store_actor_source_bytes(root, ctx.task_id, category="context_checkpoints",
                                              source_id="ordinary-memory", data=data, extension="json")
         read_actor_source_bytes(Path(ctx.drive_root), ctx.task_id, source)
-        read = {"tool": "read_file", "arguments": {**source["read"]["arguments"], "start_line": 2, "max_lines": len(table)}}
-        by_room = {"count": sum(row["room_id"] is not None for row in rooms), "heaviest": heaviest_rooms(rooms),
-                   "basis": ROOMS_BASIS, "read": read} if table else {"status": "unavailable"}
+        page = sum(size <= tool_result_limit("compact_context") for size in accumulate(map(len, table)))  # rows one page holds
+        read = {"tool": "read_file", "arguments": {**source["read"]["arguments"], "start_line": 2, "max_lines": max(1, page)}}
+        by_room = {"count": sum(row["room_id"] is not None for row in rooms), "table_lines": [2, 1 + len(table)],
+                   "heaviest": heaviest_rooms(rooms), "basis": ROOMS_BASIS, "read": read} if table else {"status": "unavailable"}
         result = {"identity": identity, "rooms": by_room,
                   "blocks": totals, "largest": largest, "estimated_tokens": composition["estimated_tokens"],
                   "max_room_comparison": comparison, "source": source,

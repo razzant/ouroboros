@@ -692,7 +692,6 @@ def test_threads_of_one_place_keep_their_own_rows_and_share_the_lines_that_name_
     assert rooms[None]["kinds"]["far conversations as lines"] > 0  # the line that names both threads is neither's
     alone = _rooms(syn.snapshot(room_facts=here, conversations=[syn.conversation(1, words=2, owner=True)]))
     assert alone["2001"]["kinds"]["far conversations as lines"] > 0  # an only room owns its conversation's line
-    assert rooms["2001"]["open_rows"]["arguments"]["room_id"] == "2001"
 
 
 def test_a_works_line_that_names_no_room_belongs_to_its_conversation_only_where_that_has_one():
@@ -707,25 +706,41 @@ def test_a_works_line_that_names_no_room_belongs_to_its_conversation_only_where_
     alone = _rooms(syn.snapshot(room_facts=syn.room("1"), conversations=[group]))
     assert alone["2001"]["kinds"]["far works' gists"] > 0 and "far works' gists" not in alone[None]["kinds"]
     shared = _rooms(syn.snapshot(room_facts=syn.room("1"), conversations=[_shared_place(group, syn.conversation(2))]))
-    assert shared[None]["kinds"]["far works' gists"] > 0 and "far works' gists" not in shared["2001"]["kinds"]
+    assert shared[None]["kinds"]["far works' gists"] > 0 and not {"2001", "2002"} & set(shared)  # neither owns a line of its own
 
 
 def test_a_gap_and_a_visitors_quotation_are_neither_a_record_to_open_first_nor_my_humans_words():
+    """A gap is named as one by the story alone: this room's page draws its text as it draws an old retelling."""
     gap = {**syn.pointers(1, 1)[0], "gap": "the old writer kept no rows of this period"}
+    mine = {**gap, "id": "gap-here", "room_id": "1", "label": "Main"}
+    here = syn.room("1", legacy=1, legacy_chars=100)
+    here["legacy"].append({**here["legacy"][0], "id": "gap-here", "text": "No rows were kept. " * 40})
     page = {**syn.placed_pages(1, 900, "3001")[0], "label": "Visitor [chat_id=3001]", "quotes": [
         {"speaker": "human", "address": "row:3001@2026-12-01T00:00:00+00:00#a", "text": "I need the parcel by Friday. " * 9}]}
-    rooms = _rooms(syn.snapshot(room_facts=syn.room("1"), story=[gap, page]))
+    rooms = _rooms(syn.snapshot(room_facts=here, story=[gap, mine, page]))
     assert rooms["1000"]["kinds"] == {"old story": rooms["1000"]["estimated_tokens"]} and "heaviest_record" not in rooms["1000"]
+    assert rooms["1"]["heaviest_record"]["id"] == here["legacy"][0]["id"]
     assert _his(rooms["3001"]) == 0 and rooms["3001"]["heaviest_record"]["id"] == page["id"]
     assert rooms["3001"]["estimated_tokens"] > mf.tokens_of(len(page["quotes"][0]["text"]))  # the quotation stands in its record
 
 
-def test_a_projects_sealed_words_are_my_humans_in_that_room():
+def test_a_projects_sealed_words_are_my_humans_there_and_a_notice_of_a_gap_is_not():
     room = syn.room("2001", label="Harbor [chat_id=2001]", lane1=[syn.said(0, "ouroboros", "Done.", "2001")])
     sealed = syn.said(1, "human", "Ship it on Friday. " * 20, "2001", owner_side=True)
-    room["project_words"] = [{**sealed, "short": "an address"}, {"line": "[Host fact: a row could not be read]", "gap": True}]
+    notice = {"line": "[Host fact: a retained opening of this project could not be verified] " * 4, "gap": True}
+    room["project_words"] = [notice, {**notice}]
+    assert _his(_rooms(syn.snapshot(room_facts=room))["2001"]) == 0  # nothing of theirs is here, only the host's notices
+    room["project_words"] = [{**sealed, "short": "an address"}, notice]
     rooms = _rooms(syn.snapshot(room_facts=room))
-    assert _his(rooms["2001"]) >= mf.tokens_of(len(sealed["line"])) and rooms["2001"]["label"] == "Harbor [chat_id=2001]"
+    assert abs(_his(rooms["2001"]) - mf.tokens_of(mv.json_chars(sealed["line"]))) <= 2
+    assert rooms["2001"]["label"] == "Harbor [chat_id=2001]"
+
+
+def test_a_room_all_of_whose_records_are_retold_is_no_row_and_the_memory_without_a_room_has_no_chat_id():
+    story = [{**page, "room_id": room, "label": label, **told} for page, room, label, told in zip(syn.placed_pages(3, 900), (
+        "3001", "1", "legacy"), ("Quiet [chat_id=3001]", "Main", "Unknown provenance"), ({"told_by": "page-001"}, {}, {"kind": "legacy"}))]
+    rooms = _rooms(syn.snapshot(room_facts=syn.room("1"), story=story))
+    assert set(rooms) == {"1", "legacy", None} and rooms["legacy"]["label"] == "Unknown provenance"
 
 
 def test_a_childs_list_of_older_pages_over_two_rooms_is_no_rooms_and_their_quotes_stay_with_their_records():
@@ -771,12 +786,53 @@ def test_a_start_never_asks_for_the_rooms_so_only_its_facts_row_carries_them(mon
     assert "; by room: Main [chat_id=1] " in line and "by room" not in json.dumps(told.messages_for(told.initial_mode))
 
 
-def test_every_reader_the_ledger_prints_opens_what_it_names(tmp_path):
-    """On a real store, executed literally: a heaviest record by its id, and each room's open stretch from its first
-    row to its last."""
+def test_a_failure_after_the_ledger_drops_the_composition_and_never_the_facts_row(monkeypatch):
+    import ouroboros.context_view_facts as facts
+
+    plan = _start(_core(), _crowded_window(_fact(_start(_core(), 2_000_000, monkeypatch))), monkeypatch)
+    for name in ("telling_parts", "heaviest_rooms"):
+        with monkeypatch.context() as patch:
+            patch.setattr(facts, name, lambda *_a, **_k: (_ for _ in ()).throw(KeyError(name)))
+            line = memory_facts(plan, "low")
+        assert line.startswith("Max room in this captured build: ") and "by room" not in line and "pages whole " not in line
+    assert "; by room: Main [chat_id=1] " in memory_facts(plan, "low")
+
+
+def test_the_words_of_the_table_name_the_reader_that_lists_every_untold_row(tmp_path):
+    """A far room whose replies a finish read and folded, stored in another order than sent: the reader the table's words
+    name lists all five rows, by runs whose own readers return them."""
+    from ouroboros import dialogue_store as ds
+    from ouroboros.context_view_facts import ROOMS_BASIS
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+    from tests import _memory_inventory_shared as shared
+
+    rooms, far = shared.world(tmp_path), 87436
+    for minute, text, direction, extra in ((2, "First in storage.", "out", {"delegation_role": "root"}),
+                                           (1, "First by send time.", "out", {"delegation_role": "root"}),
+                                           (3, "Last in both orders.", "out", {"delegation_role": "root"}),
+                                           (4, "Finished.", "system", {"type": "task_summary", "fold_read": True,
+                                            "summary_kind": "terminal_root_projection", "wake_summary": "The three replies settled."})):
+        ds.append(tmp_path, "chat", shared.msg(f"2026-09-10T00:0{minute}:00Z", text, chat_id=far, direction=direction,
+                                              source="presence:test", task_id="fold0001", **extra))
+    ds.append(tmp_path, "chat", shared.msg("2026-09-10T00:00:00Z", "Imported arrival.", chat_id=far, source="presence:test",
+                                          type="place_arrival", historical_import={"authorship": "platform_account"}))
+    snapshot = mv.capture_memory_view(tmp_path, {"id": "look0001", "chat_id": rooms["beta"]},
+                                      dataclasses.replace(mv.ROLE_DEFAULTS["integrator"], room_id=str(rooms["beta"])))
+    assert _rooms(snapshot)[str(far)]["estimated_tokens"] > 0
+    registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    registry._ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="look0001", current_chat_id=rooms["beta"])
+    [printed] = re.findall(r"memory_read\(room_id='…', members=true\)", ROOMS_BASIS)
+    listed = registry.execute("memory_read", {"room_id": str(far), "members": True})
+    assert printed and "untold rows: 5 in " in listed
+    shown = "".join(registry.execute("memory_read", {"room_id": str(far), "rows": True, "from": first, "to": last}) for first, last in
+                    set(re.findall(r"rows=true, from='([^']+)', to='([^']+)'", listed)))
+    assert all(text in shown for text in ("First in storage.", "First by send time.", "Last in both orders.", "Finished.", "Imported arrival."))
+
+
+def test_the_heaviest_record_opens_by_the_reader_the_ledger_prints(tmp_path):
     from ouroboros.context_view_facts import heaviest_rooms, kind_chars
     from ouroboros.tools.registry import ToolContext, ToolRegistry
-    from tests.test_memory_view_room import MAIN_TASK, _install, _returned, _view
+    from tests.test_memory_view_room import MAIN_TASK, _install, _view
 
     rooms, _rows = _install(tmp_path)
     snapshot, _text = _view(tmp_path, MAIN_TASK)
@@ -788,8 +844,3 @@ def test_every_reader_the_ledger_prints_opens_what_it_names(tmp_path):
     assert f"memory_read(node_id='{record['id']}')" in heaviest_rooms(kind_chars(snapshot)[2])
     assert "Old Main talk." in registry.execute("memory_read", {"node_id": record["id"]})
     assert "Old Main talk." in registry.execute(record["read"]["tool"], record["read"]["arguments"])
-    for row in listed.values():
-        if stretch := row.get("open_rows"):
-            args = stretch["arguments"]
-            found, text = _returned(registry, args["room_id"], args["from"], args["to"])
-            assert found and args["from"] in text and args["to"] in text, row["label"]

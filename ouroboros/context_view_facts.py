@@ -804,7 +804,8 @@ _ROOM = {"work": "finished works standing as lines", "task_gist": "task gist lin
          "room_rows": "this room's rows by count", "conversation_gist": "far works' gists"}
 _PIECES = {"owner_words": "my human's words for this work", "late_reviews": "late reviews", "marks": "marks"}
 _RECORDS = {"story_record", "story_quotes", "account", "legacy", "room_record", "note", "conversation_note"}
-ROOMS_BASIS = "estimated tokens of my memory in my shortest tellings, by room; what stands, not what a telling would free"
+ROOMS_BASIS = ("estimated tokens of my memory in my shortest tellings, by room; what stands, not what a telling would free; "
+               "memory_read(room_id='…', members=true) lists a room's records and its untold rows as exact runs")
 
 
 def telling_parts(snapshot: mv.MemoryViewSnapshot, telling: int, chars: Optional[Tuple[Any, ...]] = None) -> List[List[Any]]:
@@ -841,6 +842,7 @@ def kind_chars(snapshot: mv.MemoryViewSnapshot, key: Any = None) -> Optional[Tup
     except ValueError:  # the parts do not cover the renderer's text: no itemized measure, never a guessed one
         return None
     ledger, records = ({}, {}), {}  # each block's characters by kind and room; each room's heaviest standing record
+    gaps = {entry["id"] for entry in snapshot.story if entry.get("gap")}  # named as such there, not on a room's page
     for kinds, block, last in zip(ledger, (blocks["story"], blocks["room"]), ("", "this room's headings and facts")):
         for row in block["parts"]:
             home, sources = None, row.get("sources") or ()
@@ -848,7 +850,7 @@ def kind_chars(snapshot: mv.MemoryViewSnapshot, key: Any = None) -> Optional[Tup
                 piece = block["pieces"][row["piece"]]
                 last = _story_kind(row) if block is blocks["story"] else _room_kind(row, piece)
                 home = _part_room(row, piece, snapshot)
-            if (row["kind"] in _RECORDS and row["form"] != "gap" and len(sources) == 1
+            if (row["kind"] in _RECORDS and len(sources) == 1 and sources[0]["id"] not in gaps
                     and row["json_chars"] > records.get(home, (0,))[0]):
                 records[home] = row["json_chars"], sources[0]
             homes = kinds.setdefault(last, {})
@@ -873,14 +875,12 @@ def _part_room(row: Mapping[str, Any], piece: Any, snapshot: mv.MemoryViewSnapsh
 def _room_rows(snapshot: mv.MemoryViewSnapshot, ledger: Any, records: Mapping[Any, Any]) -> List[Dict[str, Any]]:
     """The ledger by room, the heaviest first and last what no one room owns, in tokens split as the kinds are: the rooms
     of a kind sum to that kind, all rows to the two blocks (``ROOMS_BASIS``). A room names its heaviest standing record
-    and the stretch of its open rows with their readers."""
-    from ouroboros.memory_view_work import stored_row_extents
-
-    live = {str(room["room_id"]): room for room in (*([snapshot.room] if snapshot.room else ()), *(
-        room for group in snapshot.conversations for room in group["rooms"]))}
+    with its reader."""
     names = {str(entry["room_id"]): entry["label"] for entry in snapshot.story
-             if entry["kind"] != "account" and entry.get("scope") != "across"} | {home: room["label"] for home, room in live.items()}
-    held: Dict[Any, Dict[str, int]] = {home: {} for home in names}
+             if entry["kind"] != "account" and entry.get("scope") != "across"}
+    names |= {str(room["room_id"]): room["label"] for room in (*([snapshot.room] if snapshot.room else ()), *(
+        room for group in snapshot.conversations for room in group["rooms"]))}
+    held: Dict[Any, Dict[str, int]] = {}  # from the ledger alone: a room nothing stands for is no row
     for kinds in ledger:
         sizes = {kind: sum(homes.values()) for kind, homes in kinds.items()}
         for kind, tokens in _split(sizes, floor.tokens_of(sum(sizes.values()))):
@@ -888,16 +888,14 @@ def _room_rows(snapshot: mv.MemoryViewSnapshot, ledger: Any, records: Mapping[An
                 held.setdefault(home, {})[kind] = held.get(home, {}).get(kind, 0) + share
     rows = []
     for home, kinds in held.items():
-        name, own, room = names.get(home, "room"), f"[chat_id={home}]", live.get(home, {})
-        row = {"room_id": home, "label": "not one room's" if home is None else name if own in name else f"{name} {own}",
+        name, own = names.get(home, "room"), f"[chat_id={home}]"
+        row = {"room_id": home, "label": "not one room's" if home is None else name if own in name or home == mv.LEGACY_ROOM_ID
+               else f"{name} {own}",
                "estimated_tokens": sum(kinds.values()), "kinds": {kind: tokens for kind, tokens in kinds.items() if tokens}}
         if home in records:
             chars, source = records[home]
             row["heaviest_record"] = {"id": source["id"], "estimated_tokens": floor.tokens_of(chars),
                                       "read": source.get("read") or source.get("navigation")}
-        if words := [*room.get("words", room.get("lane1", ())), *room.get("tasks", room.get("lane2", ()))]:
-            (_, first), (_, last) = stored_row_extents(words)
-            row["open_rows"] = {"tool": "memory_read", "arguments": {"room_id": home, "rows": True, "from": first, "to": last}}
         rows.append(row)
     return sorted(rows, key=lambda row: (row["room_id"] is None, -row["estimated_tokens"], str(row["room_id"])))
 
@@ -905,7 +903,7 @@ def _room_rows(snapshot: mv.MemoryViewSnapshot, ledger: Any, records: Mapping[An
 def heaviest_rooms(rows: Iterable[Mapping[str, Any]]) -> str:
     """The three heaviest rooms of ``_room_rows`` in words, the first with the way into its heaviest record."""
     said: List[str] = []
-    for row in [row for row in rows if row["room_id"] is not None and row["estimated_tokens"]][:3]:
+    for row in [row for row in rows if row["room_id"] is not None][:3]:
         his, record = sum(n for kind, n in row["kinds"].items() if kind.startswith("my human's words")), row.get("heaviest_record")
         facts = ([f"my human's words {his:,}"] if his else []) + ([
             f"heaviest record {record['estimated_tokens']:,}: memory_read(node_id='{record['id']}')"] if record and not said else [])
@@ -935,6 +933,8 @@ def _room_kind(row: Mapping[str, Any], key: Any) -> str:
                     "my human's words in this room" if any(s.get("owner_side") for s in sources) else
                     "reactions in this room" if sources and all(s.get("kind") == "place_fact" for s in sources)
                     else "words here not recorded as mine or my human's")
+        if row["kind"] == "project_words" and not any(s.get("address") for s in sources):  # a gap's notice, no row of theirs
+            return "this room's headings and facts"
         if row["kind"] == "task_fact":  # a work's line whole: its telling stands here, no reply of it in this room
             return "works with a gist but no reply here" if row["form"] == "whole" and any(
                 s.get("gist_source") for s in sources) else "task fact lines"
@@ -973,13 +973,17 @@ def gate_ledger(core: Any, snapshot: mv.MemoryViewSnapshot) -> Optional[Tuple[An
 
 def start_facts(plan: Any, snapshot: mv.MemoryViewSnapshot, receipt: Mapping[str, Any]) -> str:
     """The composition of the gate's shortest telling by kind, then its heaviest rooms, where this projection's Max room
-    fact priced a telling, else "". The telling's tokens are read from this projection's fact every time."""
+    fact priced a telling, else "". The telling's tokens are read from this projection's fact every time. A failure drops
+    the composition, never the facts row."""
     fact = receipt.get("max_room") if isinstance(receipt.get("max_room"), Mapping) else {}
-    if not fact.get("telling") or not (chars := gate_ledger(plan.core, snapshot)):
+    try:
+        if not fact.get("telling") or not (chars := gate_ledger(plan.core, snapshot)):
+            return ""
+        kinds = ", ".join(f"{kind} {tokens:,}" for kind, tokens in telling_parts(snapshot, int(fact["telling"]), chars))
+        rooms = heaviest_rooms(chars[2])
+        return kinds + (f"; by room: {rooms}; every room: compact_context(inspect=true)" if rooms else "")
+    except Exception:  # the composition is a segment of the facts row: its failure drops it alone
         return ""
-    kinds = ", ".join(f"{kind} {tokens:,}" for kind, tokens in telling_parts(snapshot, int(fact["telling"]), chars))
-    rooms = heaviest_rooms(chars[2])
-    return kinds + (f"; by room: {rooms}; every room: compact_context(inspect=true)" if rooms else "")
 
 
 # The names a refused request's parts carry (``context_start_bound`` and ``context_fit``'s refusals).

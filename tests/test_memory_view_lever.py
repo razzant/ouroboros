@@ -9,7 +9,7 @@ from ouroboros import memory_view as mv, memory_floor as floor
 from ouroboros.context_fit import ContextCore, ContextFitPlan, ContextFitProjection, _system_blocks, _governance_blocks
 from ouroboros.tools.compact_context import record_context_view, _compact_context
 from ouroboros.loop_round_limits import _run_round_compaction
-from tests._memory_view_synthetic import snapshot, room, spoken, pages
+from tests._memory_view_synthetic import snapshot, room, spoken, pages, conversation
 from tests.test_context_view_tool import _context
 
 
@@ -645,7 +645,7 @@ def test_the_retained_document_opens_with_every_room_at_the_read_page_one_prints
     listed, rows = summary["rooms"], kind_chars(snapshot)[2]
     assert (listed["count"], listed["heaviest"]) == (len({r["room_id"] for r in rows} - {None}), heaviest_rooms(rows))
     assert listed["heaviest"].startswith("Main [chat_id=1] ") and listed["basis"] == ROOMS_BASIS
-    assert listed["read"]["tool"] == "read_file"
+    assert listed["read"]["tool"] == "read_file" and listed["table_lines"] == [2, 1 + listed["read"]["arguments"]["max_lines"]]
     shown = _read_file(ctx, **listed["read"]["arguments"])
     lines = "".join(shown[start:end] for start, end, _ in display_source_segments(ctx.last_read_view, shown)).splitlines()
     assert [json.loads(line.removesuffix(",")) for line in lines] == rows
@@ -653,6 +653,29 @@ def test_the_retained_document_opens_with_every_room_at_the_read_page_one_prints
     whole = json.loads(_read_whole(tmp_path, ctx, summary["source"]))
     assert next(iter(whole)) == "rooms" and whole["rooms"] == rows and whole["schema_version"] == 3
     assert {key: whole[key] for key in document} == document
+
+
+def test_a_long_table_is_read_a_page_at_a_time_and_says_where_it_ends(tmp_path):
+    """Five hundred rooms: the printed call asks for the lines one page of this tool holds, never for the whole table, and
+    the lines it names lead through the rest of it."""
+    from ouroboros.context_view_facts import kind_chars
+    from ouroboros.tool_capabilities import tool_result_limit
+    from ouroboros.tools.core_file_tools import _read_file, display_source_segments
+
+    ctx, _messages, snapshot = _ordinary_context(tmp_path)
+    snapshot = canonical_view(replace(snapshot, conversations=tuple(conversation(i, words=1) for i in range(500))))
+    ctx.context_fit_plan = replace(ctx.context_fit_plan, core=replace(ctx.context_fit_plan.core, memory_view=snapshot))
+    rooms = json.loads(_compact_context(ctx, inspect=True))["ordinary_memory"]["rooms"]
+    rows, args = kind_chars(snapshot)[2], rooms["read"]["arguments"]
+    first, last = rooms["table_lines"]
+    assert rooms["count"] >= 500 and (first, last - first + 1) == (args["start_line"], len(rows)) and 1 < args["max_lines"] < len(rows)
+    read, start = [], first
+    while start <= last:
+        shown = _read_file(ctx, **{**args, "start_line": start, "max_lines": min(args["max_lines"], last + 1 - start)})
+        lines = "".join(shown[a:b] for a, b, _ in display_source_segments(ctx.last_read_view, shown)).splitlines()
+        assert sum(map(len, lines)) <= tool_result_limit("compact_context") + len(lines)
+        read, start = read + [json.loads(line.removesuffix(",")) for line in lines], start + len(lines)
+    assert read == rows
 
 
 def _read_whole(root, ctx, source):
