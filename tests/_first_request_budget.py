@@ -219,22 +219,26 @@ def first_request_texts(repo: pathlib.Path, ref: str = "") -> dict[str, str]:
         return _measure_tree(folder, ref or "working tree")
 
 
+def message_texts(request: dict) -> list[tuple[str, str]]:
+    """``(role, text)`` of each block of the messages a measured request sends."""
+    return [(message["role"], str(block.get("text", ""))) for message in request["messages"] for block in
+            (message["content"] if isinstance(message["content"], list) else [{"text": message["content"]}])]
+
+
 def request_parts(text: str) -> dict[str, int]:
     """The bytes of a measured request by its parts, which add up to it: each section of its messages by its heading, each
-    tool by its name, and the JSON around them."""
+    tool by its name, and what JSON writes around them and for their line breaks and quotes."""
     parts: collections.Counter = collections.Counter()
     request = json.loads(text)
-    for message in request["messages"]:
-        blocks = message["content"] if isinstance(message["content"], list) else [{"text": message["content"]}]
-        for block in blocks:
-            section = f"the {message['role']} message"
-            for line in str(block.get("text", "")).splitlines(keepends=True):
-                section = line.strip("# \n") if line.startswith(("# ", "## ")) else section
-                parts[section] += len(line.encode("utf-8"))
+    for role, words in message_texts(request):
+        section = f"the {role} message"
+        for line in words.splitlines(keepends=True):
+            section = line.strip("# \n") if line.startswith(("# ", "## ")) else section
+            parts[section] += len(line.encode("utf-8"))
     for tool in request["tools"]:
         described = tool.get("function") or tool
         parts[f"tool {described.get('name')}"] += len(json.dumps(tool, ensure_ascii=False, sort_keys=True).encode("utf-8"))
-    return {**parts, "JSON": len(text.encode("utf-8")) - sum(parts.values())}
+    return {**parts, "JSON (line breaks, quotes, brackets)": len(text.encode("utf-8")) - sum(parts.values())}
 
 
 def first_difference(one: str, other: str) -> str:

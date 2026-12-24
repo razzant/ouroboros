@@ -19,6 +19,7 @@ growth``). Every local surface reports the sizes without blocking (BIBLE P3 c5).
 """
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import subprocess
@@ -27,9 +28,9 @@ import sys
 import pytest
 
 from ouroboros.reference_books import (
-    BOOK_ENTRYPOINTS, UnmeasuredText, chapters_over_one_read, ruled_text_sizes,
+    BOOK_ENTRYPOINTS, UnmeasuredText, body_map, chapters_over_one_read, load_reference_book, ruled_text_sizes,
 )
-from tests._first_request_budget import _measure_tree, first_difference, first_request_texts, request_parts
+from tests._first_request_budget import _measure_tree, first_difference, first_request_texts, message_texts, request_parts
 from tests._reference_book_fixtures import BODY, CHAPTER, _book_repo
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -48,7 +49,8 @@ def measures_one_change(environ) -> bool:
 
 
 def growth_base(repo: pathlib.Path, ref: str | None) -> str:
-    """The commit this change is measured from; ``""`` when the rule does not apply.
+    """The commit this change is measured from: where HEAD left ``ref``. A target that moved on since lends the change
+    neither its growth nor its cuts. ``""`` when the rule does not apply.
 
     A run without a resolvable event base skips: a local or manual run has none, a tag push
     carries all zeros, and HEAD's parent is not where a multi-commit change began.
@@ -56,8 +58,8 @@ def growth_base(repo: pathlib.Path, ref: str | None) -> str:
     ref = (ref or "").strip()
     if not ref:
         return ""
-    resolved = _git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False)
-    return resolved.stdout.decode("ascii").strip() if resolved.returncode == 0 else ""
+    fork = _git(repo, "merge-base", "HEAD", ref, check=False)
+    return fork.stdout.decode("ascii").strip() if fork.returncode == 0 else ""
 
 
 def first_requests(ref: str = "") -> dict[str, dict[str, int]]:
@@ -105,7 +107,8 @@ def _assert_no_unapproved_growth(capsys, path: str, measure, paid=lambda base: 0
     try:
         after, before, free = measure(""), measure(base), paid(base)
     except UnmeasuredText as exc:
-        pytest.fail(f"The growth since {base[:12]} is unknown: {exc}")
+        pytest.fail(f"The growth since {base[:12]} is unknown: {exc}. A change that renamed what the reading calls teaches it "
+                    "both names (tests/_first_request_budget.py).")
     faults: list[str] = []
     for name, parts in after.items():
         passes, message = growth_verdict(name, before[name], parts, mode, free)
@@ -208,14 +211,12 @@ def test_words_moved_out_of_system_cost_the_other_prompts_nothing(a_measured_cha
 
 
 def test_a_request_is_told_by_the_parts_that_add_up_to_it():
-    import json
-
     text = json.dumps({"messages": [{"role": "system", "content": [{"text": "I am.\n## Tools\nУм\n"}, {"text": "# BIBLE.md\nP0\n"}]},
                                     {"role": "user", "content": "go"}],
                        "tools": [{"function": {"name": "read_file", "lines": 2000}}]}, ensure_ascii=False)
     parts = request_parts(text)
     assert sum(parts.values()) == len(text.encode("utf-8"))
-    assert {name: size for name, size in parts.items() if name not in ("JSON", "tool read_file")} == {
+    assert {name: size for name, size in parts.items() if not name.startswith(("JSON", "tool "))} == {
         "the system message": 6, "Tools": 14, "BIBLE.md": 14, "the user message": 2}
 
 
@@ -231,9 +232,15 @@ def test_one_revision_read_twice_is_the_same_request(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", os.pathsep.join([str(tmp_path), os.environ["PATH"]]))
     changed = _git(REPO, "status", "--porcelain").stdout.strip()  # uncommitted work is not in HEAD: the checkout again
     second = first_request_texts.__wrapped__(REPO, "" if changed else "HEAD")
-    for mode in ("low", "max", "nano"):  # the whole request, never a fallback view of it
-        assert all(part in first[mode] for part in ("# BIBLE.md", "## Body map", "## Connections", '"tools": [{'))
+    whole = {path: (REPO / path).read_text(encoding="utf-8").strip() for path in ("BIBLE.md", "prompts/SYSTEM.md")}
+    whole["the Body Map"] = body_map(*(load_reference_book(REPO, book) for book in ("architecture", "development")))[0].text.strip()
+    for mode in ("low", "max", "nano"):
         assert first[mode] == second[mode], f"{mode}: read as two requests: {first_difference(first[mode], second[mode])}"
+        request = json.loads(first[mode])
+        words = "\n".join(text for _role, text in message_texts(request))
+        # A text only this reading loses would count as a saving, and could then grow unseen.
+        assert [name for name, text in whole.items() if text not in words] == [], f"{mode}: not whole in the measured request"
+        assert "## Connections" in words and "connections map could not be built" not in words and request["tools"], mode
 
 
 def test_a_revision_the_reading_cannot_assemble_is_unmeasured_and_says_why(tmp_path):
@@ -269,7 +276,7 @@ def test_a_chapter_past_one_read_is_named_and_an_unreadable_book_is_an_error(tmp
         chapters_over_one_read(repo, "architecture")
 
 
-def test_growth_base_is_the_event_base_and_nothing_else(tmp_path):
+def test_growth_base_is_where_the_change_left_the_named_commit(tmp_path):
     _git(tmp_path, "init", "-q")
     shas = []
     for text in ("one\n", "one\ntwo\n"):
@@ -281,6 +288,9 @@ def test_growth_base_is_the_event_base_and_nothing_else(tmp_path):
     assert growth_base(tmp_path, f" {shas[0][:12]} ") == shas[0]
     for absent in (None, "", "   ", "0" * 40, "f" * 40):
         assert growth_base(tmp_path, absent) == "", absent
+    _git(tmp_path, "checkout", "-q", "-b", "change", shas[0])
+    _git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "mine")
+    assert growth_base(tmp_path, shas[1]) == shas[0]  # the target moved on: what it did since is not this change's
 
 
 @pytest.mark.parametrize(("environ", "applies"), [
