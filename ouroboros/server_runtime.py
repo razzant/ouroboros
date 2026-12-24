@@ -287,11 +287,16 @@ def start_settings(reader) -> tuple[dict, str]:
             return skill_settings(reader, strict=True), ""
         except SettingsDocumentUnknown as exc:
             log.warning("The settings in %s could not be read", config.SETTINGS_PATH, exc_info=True)
-            cause = getattr(exc.__cause__, "strerror", None) or str(exc.__cause__ or exc)
+            cause = exc.__cause__ or exc
+    if isinstance(cause, OSError):  # the file may be whole: nobody is told to replace it
+        why, help_with = cause.strerror or str(cause), "Let Ouroboros read the file"
+    elif not str(getattr(cause, "doc", "?")).strip("\0 \r\n\t"):  # what a power loss leaves: nothing in it to lose
+        why, help_with = "it is empty", "Restore a copy of it in the data folder, or delete it to set Ouroboros up again"
+    else:
+        why, help_with = str(cause), "Repair it or restore a copy of it in the data folder"
     return skill_settings(reader), (
-        f"Ouroboros could not read settings.json ({cause}), so it did not start to work: your limits, model and rules are in "
-        "that file. Repair it or restore a copy of it in the data folder, then restart Ouroboros. If there is no copy, delete "
-        "it, restart and set Ouroboros up again: the keys and the network password were in it too.")
+        f"Ouroboros could not read settings.json ({why}), so it did not start to work: your limits, model and rules are in "
+        f"that file. {help_with}, then restart Ouroboros.")
 
 
 def has_startup_ready_provider(settings: dict) -> bool:

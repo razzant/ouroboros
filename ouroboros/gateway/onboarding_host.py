@@ -132,15 +132,15 @@ async def read_onboarding_draft(request: Request) -> Dict[str, Any] | JSONRespon
 async def onboarding_page(_request: Request) -> Response:
     if _reset_interrupted_response(_request) is not None:
         return RedirectResponse("/", status_code=303)
+    try:
+        _settings, bootstrap = _live_setup(_request)
+    except SettingsDocumentUnreadable:  # no page sets anything up over them, a selected one included
+        return RedirectResponse("/", status_code=303)
     served_ui = getattr(_request.app.state, "served_ui", None)
     if served_ui is not None and _request.query_params.get("builtin") != "1":
         page = served_ui.custom_page("onboarding.html")
         if page is not None:
             return HTMLResponse(page, headers=_NO_STORE)
-    try:
-        _settings, bootstrap = _live_setup(_request)
-    except SettingsDocumentUnreadable:  # as above: the main page says why no work starts
-        return RedirectResponse("/", status_code=303)
     head = served_ui.appearance_meta(_request.headers) if served_ui is not None else ""
     return HTMLResponse(render_onboarding_html(bootstrap, head), headers=_NO_STORE)
 

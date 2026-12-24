@@ -1159,7 +1159,7 @@ def test_a_head_start_that_cannot_start_leaves_creation_to_the_supervisor(tmp_pa
     assert server_boot.wait_event_queue(lambda: False) is True and fresh_bus._EVENT_Q_MANAGER is None
 
 
-@pytest.mark.parametrize("left", ["damaged", "a folder in its place"])
+@pytest.mark.parametrize("left", ["damaged", "emptied", "a folder in its place"])
 def test_a_start_over_settings_that_cannot_be_read_is_held_and_says_why(boot_app, monkeypatch, tmp_path, left):
     """The key comes from the environment, so a provider is ready. What the person chose is unknown, and the defaults
     (access Advanced, 200 $) are nobody's choice: no store, extension or work begins. The pages stay and say why, and
@@ -1174,8 +1174,8 @@ def test_a_start_over_settings_that_cannot_be_read_is_held_and_says_why(boot_app
     monkeypatch.setattr(server_liveness, "BOOT", document)
     monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
     monkeypatch.setattr(srv, "load_settings", config.load_settings)  # the real reader of a start
-    if left == "damaged":
-        config.SETTINGS_PATH.write_text('{"TOTAL_BUDGET": 5,', encoding="utf-8")
+    if left != "a folder in its place":
+        config.SETTINGS_PATH.write_text('{"TOTAL_BUDGET": 5,' if left == "damaged" else "", encoding="utf-8")
     else:
         config.SETTINGS_PATH.mkdir()
     owed = []
@@ -1185,19 +1185,29 @@ def test_a_start_over_settings_that_cannot_be_read_is_held_and_says_why(boot_app
     monkeypatch.setattr(srv, "_run_supervisor", lambda *_a, **_kw: pytest.fail("work began on limits nobody chose"))
     with TestClient(srv.app) as client:
         boot = _health(client)["boot"]
-        cause = "Expecting property name" if left == "damaged" else "Permission denied" if os.name == "nt" else "Is a directory"
+        cause = {"damaged": "Expecting property name", "emptied": "it is empty"}.get(
+            left, "Permission denied" if os.name == "nt" else "Is a directory")
         assert boot["phase"] == "failed" and f"could not read settings.json ({cause}" in boot["error"]
+        assert ("delete it" in boot["error"]) is (left == "emptied"), "only a file with nothing in it may be given up"
         assert str(tmp_path) not in boot["error"], "this answer is open to anybody: the path stays in the log"
         assert client.get("/api/state").json()["supervisor_ready"] is False
         assert client.get("/api/onboarding").status_code == 204
         assert client.get("/onboarding", follow_redirects=False).headers["location"] == "/"
         refused = client.get("/api/onboarding/bootstrap")
         assert (refused.status_code, refused.json()["reason_code"]) == (409, "settings_unreadable")
-        # Repaired, then saved in the page: this start pinned the access from the defaults, so only a restart begins work.
-        (config.SETTINGS_PATH.unlink if left == "damaged" else config.SETTINGS_PATH.rmdir)()
-        config.SETTINGS_PATH.write_text('{"TOTAL_BUDGET": 5}', encoding="utf-8")
-        assert srv._start_supervisor_if_needed({}) is False
     _wait(lambda: owed == [root])  # what every start owes the one before it
+
+
+def test_a_failed_boot_begins_no_work_until_a_restart(monkeypatch):
+    """The settings were repaired and saved in the page: that start pinned the access from the defaults."""
+    import server as srv
+    from ouroboros.server_liveness import BootDocument
+
+    monkeypatch.setattr(srv, "BOOT", BootDocument())
+    monkeypatch.setattr(srv, "has_startup_ready_provider", lambda _settings: True)
+    monkeypatch.setattr(srv, "threading", None)  # no generation may even be made
+    srv.BOOT.fail("held")
+    assert srv._start_supervisor_if_needed({}) is False
 
 
 def test_providerless_boot_does_not_prepare_a_transport(boot_app, monkeypatch, fresh_bus):
