@@ -29,7 +29,7 @@ from ouroboros.extension_ui_validation import WIDGET_START_MODES
 from ouroboros.installation_stop import confirm_absent
 from ouroboros.store import StoreError
 from ouroboros.gateway._helpers import json_error, request_drive_root, request_json_or
-from ouroboros.utils import JsonDamaged, atomic_write_json, read_json_dict, read_json_strict
+from ouroboros.utils import atomic_write_json, read_json_dict, read_json_strict
 
 log = logging.getLogger(__name__)
 _READ_HEADERS = {"Cache-Control": "private, no-store"}
@@ -446,11 +446,8 @@ def _stored_preferences(path: pathlib.Path) -> dict[str, Any]:
 
 def _preferences_to_change(path: pathlib.Path) -> dict[str, Any]:
     """What a write starts from. A read that failed raises its ``OSError``: from the defaults the write would keep its
-    own group and lose every other choice. What is no object holds none of them, and the defaults it is."""
-    try:
-        return _preferences_of(read_json_strict(path))
-    except JsonDamaged:
-        return _preferences_of(None)
+    own group and lose every other choice. A damaged file holds none of them, and starts anew."""
+    return _preferences_of(read_json_strict(path, anew=True))
 
 
 def _preferences_of(stored: dict[str, Any] | None) -> dict[str, Any]:
