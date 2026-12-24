@@ -23,6 +23,7 @@ re-read before every step. Every guard below is pinned in both directions.
 from __future__ import annotations
 
 import os
+import pathlib
 import threading
 import time
 from types import SimpleNamespace
@@ -886,7 +887,7 @@ def _quiet_reconcile_steps(monkeypatch, sm, done: list, *, heal=None):
     monkeypatch.setattr("ouroboros.projects_registry.reconcile_projects", step("projects"))
     monkeypatch.setattr(sm, "_resume_interrupted_project_deletions", step("deletions"))
     monkeypatch.setattr(sm, "_run_reconcile_prunes", step("prunes"))
-    monkeypatch.setattr(sm, "_run_drive_custody_pass", step("drives"))
+    monkeypatch.setattr(sm, "_sweep_settled_mailboxes", step("mailboxes"))
     monkeypatch.setattr(sm, "_tick_maintenance_child", step("maintenance"))
     from ouroboros import maintenance
 
@@ -913,6 +914,9 @@ def test_a_slow_reconcile_block_never_holds_the_loop_tick(quiet_tick, monkeypatc
         return 2
 
     _quiet_reconcile_steps(monkeypatch, sm, done, heal=slow_heal)
+    left = pathlib.Path(sm.DATA_DIR) / "state" / "custody_staging" / "gone-0123456789ab"
+    left.mkdir(parents=True)
+    os.utime(left, (1, 1))
     marker = [0.0]
     try:
         started = time.monotonic()
@@ -930,9 +934,13 @@ def test_a_slow_reconcile_block_never_holds_the_loop_tick(quiet_tick, monkeypatc
             thread.join(5)
     assert all(not thread.is_alive() for thread in threads)
     assert healed == ["reconcile-maintenance"]
-    assert [name for name, _ in done] == ["review_jobs", "projects", "deletions", "prunes", "drives", "maintenance"]
+    assert [name for name, _ in done] == ["review_jobs", "projects", "deletions", "prunes", "mailboxes", "maintenance"]
     assert {thread for _, thread in done} == {"reconcile-maintenance"}
     assert marker[0] > 0.0 and not sm._RECONCILE_SWEEP_LOCK.locked(), "stamped, then released"
+    from ouroboros import maintenance
+
+    assert maintenance.child.drives._owed, "the pass over finished drives is a lane's, asked for at the end of each block"
+    assert not left.exists(), "staging a killed settlement left goes by its age, whatever the layouts rest on"
 
 
 def test_history_sized_steps_stay_off_the_cancel_sweep(quiet_tick, monkeypatch):
@@ -960,7 +968,7 @@ def test_history_sized_steps_stay_off_the_cancel_sweep(quiet_tick, monkeypatch):
     sm._periodic_supervisor_maintenance([time.time()], [0.0])  # the 300 s block alone
     for thread in threads:
         thread.join(5)
-    assert [name for name, _ in done] == ["review_jobs", "orphans", "projects", "deletions", "prunes", "drives", "maintenance"]
+    assert [name for name, _ in done] == ["review_jobs", "orphans", "projects", "deletions", "prunes", "mailboxes", "maintenance"]
     assert [thread.name for thread in threads if thread.name not in {"cold-custody", "schedule-admission"}] == [
         *(duty.name for duty in sm.TWENTY_SECOND_DUTIES), "reconcile-maintenance"]
 
@@ -990,7 +998,7 @@ def test_a_closed_generation_stops_the_reconcile_block_before_its_next_mutation(
     _quiet_reconcile_steps(monkeypatch, sm, done)
     assert sm._RECONCILE_SWEEP_LOCK.acquire(blocking=False)
     sm._run_periodic_reconcile_sweep(marker, threading.Event())
-    assert [n for n, _ in done] == ["review_jobs", "orphans", "projects", "deletions", "prunes", "drives", "maintenance"]
+    assert [n for n, _ in done] == ["review_jobs", "orphans", "projects", "deletions", "prunes", "mailboxes", "maintenance"]
 
     done.clear()
     closed = threading.Event()
@@ -1070,7 +1078,7 @@ def test_drive_custody_rides_the_reconcile_pass_bounded_and_never_startup(tmp_pa
     ``drive_settlement`` job row: a restart continues the lap); the startup sweep copies and
     hashes no child store (readiness waits on nothing); the moved drives wait in the custody
     trash for the maintenance child, which deletes them off the serving process."""
-    from ouroboros import headless, maintenance, maintenance_jobs, server_maintenance as sm
+    from ouroboros import drive_pass, headless, maintenance, maintenance_jobs, server_maintenance as sm
     from ouroboros.task_custody import custody_trash_entries
     from ouroboros.task_results import load_task_result, write_task_result
     from ouroboros.startup_migrations import prepare_startup_state
@@ -1099,12 +1107,12 @@ def test_drive_custody_rides_the_reconcile_pass_bounded_and_never_startup(tmp_pa
     sm._startup_prune_sweeps()
     assert sorted(p.name for p in base.iterdir()) == ["d1", "d2", "d3"], "startup settles no drive"
 
-    sm._run_drive_custody_pass()
+    drive_pass.run_pass(tmp_path)
     assert sorted(p.name for p in base.iterdir()) == ["d3"]
     assert maintenance_jobs.job(tmp_path, "drive_settlement")["cursor"]["headless"] == "d2"
     assert len(interlocks) == 2
     assert len(custody_trash_entries(tmp_path)) == 2, "the server moved the drives; it deleted nothing"
-    sm._run_drive_custody_pass()
+    drive_pass.run_pass(tmp_path)
     assert list(base.iterdir()) == [] and maintenance_jobs.job(tmp_path, "drive_settlement")["cursor"]["headless"] == "d3"
     assert all(load_task_result(tmp_path, name)["status"] == "cancelled" for name in ("d1", "d2", "d3"))
     assert "custody_trash" in maintenance.due(tmp_path)
@@ -1115,7 +1123,7 @@ def test_drive_custody_rides_the_reconcile_pass_bounded_and_never_startup(tmp_pa
     closed.set()
     drive = headless.prepare_task_drive(tmp_path, "d4", "empty")
     write_task_result(tmp_path, "d4", "cancelled", result="x", delegation_role="subagent", child_drive_root=str(drive))
-    sm._run_drive_custody_pass(closed)
+    drive_pass.run_pass(tmp_path, stop=closed.is_set)
     assert drive.is_dir(), "a closed generation settles nothing"
 
 
@@ -1130,7 +1138,7 @@ def test_startup_sweeps_only_the_script_fallback_and_the_temp_walk_is_the_childs
 
     monkeypatch.setattr(sm, "DATA_DIR", tmp_path)
     monkeypatch.setattr(sm, "_periodic_zombie_reconcile", lambda **kwargs: None)
-    monkeypatch.setattr(sm, "_run_drive_custody_pass", lambda stop_event=None: None)
+    monkeypatch.setattr(sm, "_sweep_settled_mailboxes", lambda stop_event=None: None)
     monkeypatch.setattr(sm, "_tick_maintenance_child", lambda: None)
     aged = time.time() - 7200
     script = tmp_path / "tmp_scripts" / f"script_{'e' * 32}.py"

@@ -419,8 +419,14 @@ def counted_unread_lines(group, data, part=None):
     return lines
 
 
-def _counted_text(groups, owners, aggregate_unread, *, index=None, part=None):
+def _counted_text(groups, owners, aggregate_unread, aggregate_owned=False, *, index=None, part=None):
     from ouroboros.memory_view import _rooms_line
+    def by_count(kind, words, said, tail=""):  # one line for every such word of these rooms, and the directory that reads them
+        days = sorted(str(word["ts"])[:10] for _room, word in words)
+        line = (f"Emergency window form: {len(words)} {said}, {len({room['room_id'] for room, _word in words})} rooms, "
+                f"{days[0]} → {days[-1]}{tail}; memory_read(room_id='*')")
+        return part([line], kind, [{"room_id": room["room_id"], "address": word["address"], "id": word["id"]}
+                                   for room, word in words], "count") if part else [line]
     index = index if index is not None else {g["key"]: _sources(g) for g in groups}
     sources = {rid: data for g in groups for rid, data in index[g["key"]]["rooms"].items()}
     rooms = [room for group in groups for room in group["rooms"]]
@@ -436,18 +442,16 @@ def _counted_text(groups, owners, aggregate_unread, *, index=None, part=None):
     if unread and aggregate_unread:
         latest, author, opening = _latest_unread([word for _room, word in unread], first_line=False)
         people = len({_person(word) for _room, word in unread})
-        days = sorted(str(word["ts"])[:10] for _room, word in unread)
-        line = (f"Emergency window form: {len(unread)} words without recorded consideration, "
-            f"{people} {'person' if people == 1 else 'people'}, "
-            f"{len({room['room_id'] for room, _word in unread})} rooms, {days[0]} → {days[-1]}; "
-            f"latest by {author} at {latest['ts']}: {opening}; memory_read(room_id='*')")
-        unread_sources = [{"room_id": room["room_id"], "address": word["address"], "id": word["id"]} for room, word in unread] if part else ()
-        lines += part([line], "conversation_unread", unread_sources, "count") if part else [line]
+        lines += by_count("conversation_unread", unread, "words without recorded consideration, "
+                          f"{people} {'person' if people == 1 else 'people'}", f"; latest by {author} at {latest['ts']}: {opening}")
     elif unread:
         for group in groups:
             lines += counted_unread_lines(group, index[group["key"]], part=part)
-    for room in rooms:
-        for word in sources[room["room_id"]]["owner"]:
+    owned = [(room, word) for room in rooms for word in sources[room["room_id"]]["owner"]]
+    if owned and aggregate_owned:
+        lines += by_count("conversation_rows", owned, "messages of my human's I have not told")
+    else:
+        for room, word in owned:
             line = owner_pointer(word) if word["id"] in owners else word["line"]
             lines += part([line], "conversation_row", [word], "address" if word["id"] in owners else "whole", room["room_id"]) if part else [line]
     return "\n".join(lines)
@@ -474,14 +478,15 @@ def pieces(groups: List[Mapping[str, Any]], gone: Mapping[str, Iterable[str]],
     counted = [group for group in groups if group["key"] in counts]
     states = [(group, local_key(group, choices, index[group["key"]])) for group in groups]
     reader = any(_has_compact_rows(group, index[group["key"]], state, "unread" in counts) for group, state in states)
-    addressed = any(word["id"] in owners for group in groups for word in index[group["key"]]["owners"])
+    addressed = "owner" not in counts and any(word["id"] in owners for group in groups for word in index[group["key"]]["owners"])
     parts = [piece(("conversations", "head", reader, addressed), lambda: "\n".join([
         "## Other conversations", "", f"{AUTHORITY} {AUDIENCE}", _INTRO + (" " + row_reader() if reader or addressed else "")
         + (" " + OWNER_ADDRESSES if addressed else "")]))]
     if counted:
         ids = {w["id"] for g in counted for w in index[g["key"]]["owners"]}
         parts.append(piece(("conversations", "counted", tuple(g["key"] for g in counted), frozenset(ids & owners),
-                            "unread" in counts), lambda: _counted_text(counted, owners, "unread" in counts, index=index, part=part)))
+                            "unread" in counts, "owner" in counts), lambda: _counted_text(
+                                counted, owners, "unread" in counts, "owner" in counts, index=index, part=part)))
     for group, key in states:
         if group["key"] in counts:
             continue
@@ -514,9 +519,9 @@ def drawn_whole(snapshot, gone: Mapping[str, Iterable[str]]) -> Dict[str, List[i
 
 
 def _owing(word) -> bool:
-    """An untold word someone of mine was shown or said: my human's, my reply, or a word an act of mine counted as
-    read (the capture's ``counted`` fact, never its rank: a row without a recorded speaker ranks with the considered)."""
-    return not word.get("again") and bool(word.get("owner_side") or word.get("counted") or (
+    """An untold word of mine, or one an act of mine counted as read (the capture's ``counted`` fact, never its rank: a
+    row without a recorded speaker ranks with the considered). My human's stand until I tell them: no page is owed."""
+    return not word.get("again") and not word.get("owner_side") and bool(word.get("counted") or (
         word.get("kind") == "ouroboros" and word.get("via") != "own_account"))
 
 
@@ -542,8 +547,8 @@ def _awaiting(room):
 
 
 def owed(groups: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    """Open conversations holding untold words of my human, mine, or a person's an act of mine counted as read, in an
-    engaged room, overheard ones too (``_owes``); rooms and words nobody was shown carry host facts, not a page debt.
+    """Open conversations holding untold words of mine, or a person's an act of mine counted as read, in an engaged
+    room, overheard ones too (``_owes``); rooms and words nobody was shown carry host facts, not a page debt.
     Oldest open word first (``memory_waiting``'s class)."""
     found = []
     for group in groups:
@@ -562,19 +567,19 @@ def folded_rooms(groups: Iterable[Mapping[str, Any]], gone: Mapping[str, Iterabl
     considered. Unread words, reactions and repeats are host facts wherever they yield: alone (F6w), in their room's
     or conversation's line, or in the window's global count. A group line owes a telling unless that count names the
     room's unread words; past that the room owes one for a yielded word that is not unread, a reaction or a repeat.
-    Standalone host notices, repeats and reactions are host facts too: a room holding only those owes no telling."""
+    Host notices, repeats and reactions alone owe no telling, nor do my human's words, which stand until I tell them."""
     words = {ident.removeprefix("bare:") for ident in gone.get("F6w", ())}
     lined = {g["key"] for g in groups if group_form(g, gone) or g["key"] in gone.get("F6a", ())}
     def needs_telling(group, room):
         in_f6a = group["key"] in gone.get("F6a", ())
         if in_f6a and any(_fold_owing(f) for f in folds(room)):
             return True
-        if all(_kind(word) in ("host", "fixed") for word in room["words"]):
+        if all(_kind(word) in ("host", "fixed", "owner") for word in room["words"]):
             return False
         counted = in_f6a and "unread" in gone.get("F6a", ())
         if group["key"] in lined and not counted:
             return True
-        return any(_kind(word) in ("owner", "told", "untold") and (group["key"] in lined or word["id"] in words)
+        return any(_kind(word) in ("told", "untold") and (group["key"] in lined or word["id"] in words)
                    for word in room["words"])
     return [room for _first, room in sorted(
         (item["first"], item["room_id"]) for group in groups for item in group["rooms"]
