@@ -513,6 +513,9 @@ flowchart LR
   through import, handler waits and cleanup. The async form polls
   cooperatively, so it never blocks the ASGI loop; nested scopes and
   unwrapped child work remain unsupported rather than inheriting a lease.
+  A live conversation session (`register_live_conversation`) lasts minutes and, like a
+  supervised task, is not one of these handlers: your routes answer while it runs, and
+  a second call can run beside it, so guard state that both sessions write.
 - **Enable** flips `enabled.json` after the files are admitted and [blocking grants](#grants-for-protected-keys-and-host-permissions) are in place, installing
   the declared packages itself when they are missing, failed or stale (idempotent: Enable on an
   enabled skill repairs it; a refusal is typed, `code` + one sentence + `detail`). The
