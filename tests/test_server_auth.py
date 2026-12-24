@@ -523,27 +523,39 @@ def install(monkeypatch, tmp_path):
     return _Install(monkeypatch, tmp_path)
 
 
-def _damage(settings):
-    settings.write_bytes(settings.read_bytes()[:-3])
+def _damage(install):
+    install.settings.write_bytes(install.settings.read_bytes()[:-3])
 
 
-def _put_a_folder_there(settings):  # every platform refuses to open it as a file
-    settings.unlink()
-    settings.mkdir()
+def _put_a_folder_there(install):  # every platform refuses to open it as a file
+    install.settings.unlink()
+    install.settings.mkdir()
+
+
+def _refuse_to_open_it(install):  # the file is whole, and the system does not hand it over
+    opened = pathlib.Path.open
+    install._patch.setattr(pathlib.Path, "open", lambda self, *args, **how: (_ for _ in ()).throw(PermissionError(13, "in use"))
+                           if self == install.settings else opened(self, *args, **how))
 
 
 def _ask(client, **headers):
     return client.get("/api/secret", headers={name.replace("_", "-"): value for name, value in headers.items()}).status_code
 
 
-def _move_to_a_volume_that_is_away(settings):
+def _move_to_a_volume_that_is_away(install):
     if os.name == "nt":
         pytest.skip("making a link needs a privilege there")
-    settings.unlink()
-    settings.symlink_to(settings.with_name("away") / settings.name)
+    install.settings.unlink()
+    install.settings.symlink_to(install.root / "away" / install.settings.name)
 
 
-@pytest.mark.parametrize("spoil", [_damage, _put_a_folder_there, _move_to_a_volume_that_is_away])
+def _left(install):
+    """The settings file and whatever lies beside it, without opening any of it."""
+    found = [install.root / name for name in sorted(os.listdir(install.root)) if name.startswith("settings")]
+    return [(path.name, os.lstat(path).st_mode, os.lstat(path).st_size, os.lstat(path).st_mtime_ns) for path in found]
+
+
+@pytest.mark.parametrize("spoil", [_damage, _put_a_folder_there, _refuse_to_open_it, _move_to_a_volume_that_is_away])
 def test_settings_that_cannot_be_read_leave_the_door_as_it_was(install, spoil):
     """The next start cannot read the settings: that is not an install without a password. The same password signs in,
     whoever was signed in stays (Panic is theirs), a stranger is refused, this computer stays open."""
@@ -552,23 +564,39 @@ def test_settings_that_cannot_be_read_leave_the_door_as_it_was(install, spoil):
         assert _ask(visitor) == 401
         assert visitor.post("/auth/login", json={"password": "secret"}).status_code == 200
         session = f"{server_auth.AUTH_COOKIE_NAME}={visitor.cookies[server_auth.AUTH_COOKIE_NAME]}"
-    spoil(install.settings)
+    spoil(install)
+    left = _left(install)
     with install.start() as visitor:
         assert _ask(visitor) == 401, "the door opened to the network"
         assert (_ask(visitor, x_ouroboros_password="wrong"), _ask(visitor, cookie=session)) == (401, 200)
         assert visitor.post("/auth/login", json={"password": "secret"}).status_code == 200
     with install.start(THIS_COMPUTER) as local:
         assert _ask(local) == 200
+    assert _left(install) == left, "the file was touched"
 
 
-@pytest.mark.parametrize("spoil", [_damage, _put_a_folder_there, _move_to_a_volume_that_is_away])
+@pytest.mark.parametrize("spoil", [_damage, _put_a_folder_there, _refuse_to_open_it, _move_to_a_volume_that_is_away])
 def test_an_install_without_a_password_keeps_its_door_while_its_settings_cannot_be_read(install, spoil):
     install.save("")
     with install.start() as visitor:
         assert _ask(visitor) == 200
     # A browser that brings a session of an earlier install here makes this one mint a session key of its own.
     (install.root / "state" / "auth_secret.key").write_text("01" * 32 + "\n", encoding="utf-8")
-    spoil(install.settings)
+    spoil(install)
+    with install.start() as visitor:
+        assert _ask(visitor) == 200
+
+
+def test_no_password_read_after_a_start_that_could_only_guess_it_is_remembered(install):
+    """Nothing was known and the settings did not read: open, as it was. Once they read, "no password" is an answer, and a
+    session key that appears later does not close the only door of an install that never had one."""
+    install.settings.write_text("{", encoding="utf-8")
+    with install.start() as visitor:
+        assert _ask(visitor) == 200
+        install.save("")
+        assert _ask(visitor) == 200
+    (install.root / "state" / "auth_secret.key").write_text("01" * 32 + "\n", encoding="utf-8")
+    _damage(install)
     with install.start() as visitor:
         assert _ask(visitor) == 200
 
@@ -580,7 +608,7 @@ def test_a_start_keeps_the_answer_before_anybody_visits(install):
     assert server_auth.get_network_auth_startup_warning("0.0.0.0", shown=True) is None
     assert not (install.root / "state" / "network_password.digest").exists()
     assert server_auth.get_network_auth_startup_warning("0.0.0.0") is None
-    _damage(install.settings)
+    _damage(install)
     with install.start() as visitor:
         assert (_ask(visitor), _ask(visitor, x_ouroboros_password="secret")) == (401, 200)
 
@@ -590,7 +618,7 @@ def test_a_start_over_unread_settings_says_so_and_never_that_no_password_is_conf
     install.save("")
     assert "without OUROBOROS_NETWORK_PASSWORD" in server_auth.get_network_auth_startup_warning("0.0.0.0")
     assert not said(), "a healthy start has nothing to say about reading"
-    _damage(install.settings)
+    _damage(install)
     line = server_auth.get_network_auth_startup_warning("0.0.0.0")
     assert "could not read its settings" in line and "without OUROBOROS_NETWORK_PASSWORD" not in line
     assert len(said()) == 1 and server_auth.get_network_auth_startup_warning("0.0.0.0", shown=True) == line
@@ -626,13 +654,13 @@ def test_a_running_server_goes_by_what_it_heard_not_by_an_older_kept_answer(inst
                             lambda *_: (_ for _ in ()).throw(OSError("the disk is full")))
         install.save("second")
         assert _ask(visitor, x_ouroboros_password="second") == 200
-        _damage(install.settings)
+        _damage(install)
         assert [_ask(visitor, x_ouroboros_password=word) for word in ("first", "second")] == [401, 200]
 
 
 def test_the_first_start_of_this_version_over_unread_settings_goes_by_what_the_earlier_one_left(install, monkeypatch):
-    """No answer was kept yet. The earlier version made its session key only where somebody signed in with a password:
-    there the door closes and says how to open it, elsewhere an install keeps the only door it has."""
+    """No answer was kept yet. The session key is the only trace of the earlier version, which made one where the sign-in
+    form was sent: there the door closes and says how to open it, elsewhere an install keeps the only door it has."""
     install.settings.write_text("{", encoding="utf-8")
     with install.start() as visitor:
         assert _ask(visitor) == 200

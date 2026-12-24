@@ -89,7 +89,8 @@ def _answer_path() -> pathlib.Path:
 
 def _kept_answer() -> str | None:
     """The answer the gate last kept: a digest, ``""`` for no password, None where it cannot say. Before any was kept
-    the session key speaks: earlier versions made it only where somebody signed in with a password."""
+    the session key is the only trace of an earlier version: it made one for a sign-in form that was sent, or for a
+    browser that brought an old session, and none for a password only programs send."""
     path = _answer_path()
     try:
         text = path.read_text(encoding="utf-8").strip()
@@ -110,9 +111,11 @@ def _keep_answer(digest: str) -> None:
         log.warning("The network sign-in could not keep its last answer in %s", path, exc_info=True)
 
 
-def password_in_force(heard: str | None = None, *, keep: bool = True) -> tuple[str | None, Exception | None]:
+def password_in_force(heard: str | None = None, *, keep: bool = True,
+                      inferred: bool = False) -> tuple[str | None, Exception | None]:
     """The digest a visitor from the network must prove, ``""`` where there is no password, None where nothing says; and
-    the failure where the settings were not read for it. An answer that was read and is not the one ``heard`` is kept.
+    the failure where the settings were not read for it. An answer that was read is kept where it is not the one
+    ``heard``, or where that one was ``inferred`` while the settings could not be read.
 
     While the settings cannot be read the last answer decides, the one this server ``heard`` or an earlier one kept:
     who is signed in stays in, the same password signs in, an install that had none keeps its open door. None is the
@@ -121,13 +124,13 @@ def password_in_force(heard: str | None = None, *, keep: bool = True) -> tuple[s
         digest = password_digest(get_configured_network_password())
     except Exception as exc:
         return (_kept_answer() if heard is None else heard), exc
-    if keep and digest != heard:
+    if keep and (inferred or digest != heard):
         _keep_answer(digest)
     return digest, None
 
 
 def _say_unread(failure: Exception) -> None:
-    log.warning("The settings could not be read: sign-in from the network goes by the last answer it kept", exc_info=failure)
+    log.warning("The settings could not be read: sign-in from the network goes by what was known before", exc_info=failure)
 
 
 # Said on the sign-in page and at the start of a server that knows of a password and not which.
@@ -789,7 +792,7 @@ class NetworkAuthGate:
                     with contextlib.suppress(RuntimeError):  # no thread can start: the next change is kept instead
                         _READER.submit(functools.partial(_keep_answer, digest))
             else:
-                digest, unread = await _off_loop(functools.partial(password_in_force, self._answer))
+                digest, unread = await _off_loop(functools.partial(password_in_force, self._answer, inferred=self._unread is not None))
                 if unread is not None and self._unread is None:
                     _say_unread(unread)
             self._answer, self._unread = digest, unread
