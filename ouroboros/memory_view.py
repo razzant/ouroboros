@@ -871,7 +871,7 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
     if spec.room_lanes and entries:
         facts["since"] = _minute(facts["facts"]["earliest"])  # the rows' first stored time, not the first row read
         facts["lane1"], facts["lane2"] = _lanes(root, entries, lineage, summaries)
-        if any(r["owner_side"] for r in facts["lane1"]):  # which of their words came after my last reply, told or not
+        if store.sealed_row_refs(room) and any(r["owner_side"] for r in facts["lane1"]):  # my last reply may be a told one
             facts["replied"] = chat_chain.last_reply_position(root, room, lineage)
     if sealed and project:  # never Main: my human's project rows that left the open conversation, whole and dated
         from ouroboros.owner_words import project_words

@@ -10,7 +10,8 @@ import json
 import pytest
 
 from ouroboros import context_fit as cf, memory_floor as mf, memory_inventory as mi, memory_view as mv, places
-from ouroboros.chat_chain import format_address, row_address
+from ouroboros.chat_chain import format_address, last_reply_position, row_address, stream_position_of
+from ouroboros.chronicle_import import row_lineage
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.memory_view_account import kept_quotes
 from ouroboros.tools.chronicle import _chronicle_write, _memory_read, _signed_author
@@ -808,3 +809,12 @@ def test_only_a_reply_of_my_own_in_this_room_is_my_last_one_whether_open_or_told
     told = write(ctx, "telling", over=[span(answered, kid)])
     assert told["ok"] and {sha(answered), sha(waits)} <= open_in(tmp_path) and not {sha(mine), sha(kid)} & open_in(tmp_path)
     assert newer() == {_addr(waits)}  # the reply I told answered the first; a helper's report and another room do not count
+
+
+@pytest.mark.parametrize("after", [0, 3, 11])  # in the last stretch the search reads, the one before it, the first of all
+def test_my_last_reply_is_found_however_far_back_it_lies(tmp_path, after):
+    _install(tmp_path)
+    mine = say(tmp_path, 30, "The north one.", direction="out")
+    for n in range(after):
+        say(tmp_path, 31 + n, f"{n} " + "And one more thing. " * 25_000)
+    assert last_reply_position(tmp_path, "1", row_lineage(tmp_path)) == stream_position_of(tmp_path, row_address(mine))
