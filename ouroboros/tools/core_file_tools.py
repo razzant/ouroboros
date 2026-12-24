@@ -859,18 +859,15 @@ def _read_file(
         return _publish_tool_result(ctx, ToolResult(status="ok", code="LEGACY_WARNING", text=(
             f"⚠️ NOT_FOUND: {_root_display_path(normalized, opened)} is a directory, not a file. List it:\n"
             f"  {call})")))
-    if normalized in {"active_workspace", "system_repo", "runtime_data"}:
-        reader, display_path = ((partial(_data_read, end_window=_end_window), _root_display_path(normalized, path))
-                                if normalized == "runtime_data" else
-                                (_repo_read, f"{target} (project room)" if binding.source == "project_room"
-                                 else _root_display_path(normalized, opened)))
-        try:
-            rendered = reader(ctx, path, binding, display_path, max_lines=max_lines, start_line=start_line,
-                              start_char=start_char, extent=extent, max_chars=max_chars)
-        except UnicodeDecodeError as exc:
-            return not_text_refusal(ctx, _root_display_path(normalized, path), normalized, path, target, exc, selectors)
-        return _stamp_read_view(ctx, target, opened, opened_root, extent, rendered)
     try:
+        if normalized in {"active_workspace", "system_repo", "runtime_data"}:
+            reader, display_path = ((partial(_data_read, end_window=_end_window), _root_display_path(normalized, path))
+                                    if normalized == "runtime_data" else
+                                    (_repo_read, f"{target} (project room)" if binding.source == "project_room"
+                                     else _root_display_path(normalized, opened)))
+            return _stamp_read_view(ctx, target, opened, opened_root, extent, reader(
+                ctx, path, binding, display_path, max_lines=max_lines, start_line=start_line,
+                start_char=start_char, extent=extent, max_chars=max_chars))
         from ouroboros.task_source_views import logical_virtual_path
 
         content = _read_source_text(target, extent, logical_virtual_path(ctx, binding, target))

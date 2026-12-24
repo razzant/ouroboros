@@ -330,8 +330,7 @@ def write_block_reason(ctx: ToolContext, binding: Any, path: str, *, operation: 
                     "Skills UI toggle or the grant flow")
         if is_skill_owner_state_alias(target, data_root):
             return "this file is another name of a skill's review, enablement or grant state"
-        if (_is_workspace_executor_control_state_path(target, binding.base_path)
-                or _is_workspace_executor_control_state_path(target, data_root)):
+        if any(_is_workspace_executor_control_state_path(target, item) for item in runtime_data_roots(ctx)):
             return ("workspace executor process records are owner/runtime control-plane state; use process and service "
                     "lifecycle tools instead of writing state/workspace_executor_processes directly")
         if root == "runtime_data" and not binding.skill_name and (  # a skill's own ``projects/`` folder is no store

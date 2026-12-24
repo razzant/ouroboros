@@ -2710,8 +2710,7 @@ def test_non_repo_write_file_batch_preserves_receipts_from_item_outcomes(tmp_pat
         ],
     })
     assert unchanged_and_rejected["is_error"] is True, unchanged_and_rejected
-    assert unchanged_and_rejected["result"].startswith("⚠️ WRITE_FILE_BATCH_PARTIAL_FAILURE"), unchanged_and_rejected
-    assert "WRITE_BLOCKED" in unchanged_and_rejected["result"], unchanged_and_rejected
+    assert unchanged_and_rejected["result"].startswith("⚠️ WRITE_BLOCKED: new content for 'summary.md'"), unchanged_and_rejected
     assert (shelf / "summary.md").read_bytes() == long_summary.encode("utf-8")
     shelf_meta = unchanged_and_rejected["tool_result_meta"]
     assert shelf_meta.get("operation_outcome") != "completed_no_effect", shelf_meta
@@ -2745,8 +2744,8 @@ def test_non_repo_write_file_batch_preserves_receipts_from_item_outcomes(tmp_pat
             ],
         })
     assert capture_partial["is_error"] is True, capture_partial
-    assert capture_partial["result"].startswith("⚠️ WRITE_FILE_BATCH_PARTIAL_FAILURE"), capture_partial
-    assert "ARTIFACT_OUTPUT_ERROR" in capture_partial["result"] and "ARTIFACT_OUTPUTS:" in capture_partial["result"]
+    assert capture_partial["result"].startswith("⚠️ ARTIFACT_OUTPUT_ERROR: notes/first.md WAS written"), capture_partial
+    assert "ARTIFACT_OUTPUTS:" in capture_partial["result"], capture_partial
     assert (user_root / "notes" / "first.md").read_bytes() == first_body.encode("utf-8")
     assert (user_root / "notes" / "second.md").read_bytes() == second_body.encode("utf-8")
     user_meta = capture_partial["tool_result_meta"]

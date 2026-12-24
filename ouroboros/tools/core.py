@@ -182,7 +182,7 @@ def _write_file(
                      "bucket": bucket, "skill_name": skill_name},
         )
         if refusal:
-            return refusal
+            return publish_no_effect(ctx, refusal, tool_name="write_file")
     items = files or [{"path": path, "content": content}]
     lacking = [f"file {number} has no {key}" if item.get(key) in (None, "") else f"file {number}: {key} must be a string"
                for number, item in enumerate(items, 1) for key in ("path", "content")
@@ -210,24 +210,22 @@ def _write_file(
         return with_argument_notes(ctx, result, notes)
     begun = new_skill_targets(binding_items)
     tracker = NonRepoWriteReceipt(ctx, normalized, binding_items)
-    results, written, failed, broken = [], 0, False, ""
+    results, faults, written = [], [], 0
     try:
         for item, binding in zip(items, binding_items):
             line, stands = _land_write_item(ctx, tracker, binding, item["path"], item["content"],
                                             append=mode == "append", force=force)
             if stands and binding in begun:
                 record_self_authored_skill(ctx, binding, "write_file")
-            results += [line] if line else []
+            (results if stands else faults).extend([line] if line else [])
             written += bool(line and stands)
-            failed = failed or not stands
     except Exception as exc:  # the disk's answer, not a refusal of the call: it keeps the failure's own family
-        failed, broken = True, f"⚠️ FILE_WRITE_ERROR on '{item['path']}': {type(exc).__name__}: {exc}"
+        faults.insert(0, f"⚠️ FILE_WRITE_ERROR on '{item['path']}': {type(exc).__name__}: {exc}")
         if later := [other["path"] for other in items[items.index(item) + 1:]]:
-            broken += f"\nNot attempted: {', '.join(later)}."
-    text = "\n".join([*([broken] if broken else []), *results, *(resolved_root_line(binding_items, tracker.base) if written else [])])
-    if files and failed and not broken:
-        text = "⚠️ WRITE_FILE_BATCH_PARTIAL_FAILURE: one or more writes failed.\n" + text
-    return with_argument_notes(ctx, tracker.publish(text, failed=failed), notes)
+            faults[0] += f"\nNot attempted: {', '.join(later)}."
+    # A failure speaks first and in its own words: they decide what kind of failure the call is, a batch's too.
+    text = "\n".join([*faults, *results, *(resolved_root_line(binding_items, tracker.base) if written else [])])
+    return with_argument_notes(ctx, tracker.publish(text, failed=bool(faults)), notes)
 
 
 def _edit_text(
