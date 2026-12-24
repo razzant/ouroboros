@@ -629,7 +629,7 @@ test('isCardConvertible fails closed; leavesMain names only work no conversation
             task_id: 'presence-detail', status: 'completed', outcome_phase: 'done', outcome_final: true,
             outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok' }, objective: { status: 'solved', warnings: [warning] } },
         });
-        assert.equal(sum.activityPreview, undefined, `${warning} leaves the line to the work's own words`);
+        assert.equal(sum.activityPreview, '', `${warning} leaves the line to the work's own words`);
         assert.ok(sum.body, `${warning} is said in Details`);
         assert.equal(sum.materialCause, false, `detail-only ${warning} holds no card`);
         const bg = makeRec({ ...quiet, placeOrigin: { placeId: 'tg:1' }, causeHeld: true });
@@ -645,7 +645,7 @@ test('isCardConvertible fails closed; leavesMain names only work no conversation
         },
     });
     assert.equal(prevRevSum.materialCause, false);
-    assert.equal(prevRevSum.activityPreview, undefined);
+    assert.equal(prevRevSum.activityPreview, '');
     assert.match(prevRevSum.body, /approved an earlier version/);
 
     // Real material caveats (open_obligations, artifacts_unavailable, partial_result, plan_review_awaiting) keep it.

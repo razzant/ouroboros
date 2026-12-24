@@ -1143,7 +1143,7 @@ export function taskTerminalSummary(evt = {}) {
         notes: [reasonCodesNote(codes), heldCallsLine(record?.outcome_axes?.execution), terminal ? savedTerminalRowNote(evt) : ''].filter(Boolean) };
     const body = tail ? terminalBody(tail, reason.detail) : '';
     const line = taskReasonView(evt, [], { includeDetails: false });
-    const cause = terminal && reason ? line.detail : '';
+    const cause = terminal && reason.detail ? line.detail : undefined;  // '': what the record holds is said in Details alone
     const materialCause = terminal && Boolean(line.detail);
     // An ending known before its wrap-up closes says its cause at once, unless it is a success.
     const observedCause = !terminal && ['error', 'cancelled'].includes(observedOutcome) ? line.detail : '';
@@ -1153,7 +1153,7 @@ export function taskTerminalSummary(evt = {}) {
             visible: true, promote: true, terminal,
             dedupeKey: `task_done|${evt.task_id || ''}`,
             // A task that ends with a cause states it on the collapsed line (DESIGN, activity block).
-            ...(cause ? { activityPreview: cause } : {}),
+            activityPreview: cause,
         }),
         ...(terminal || reason?.remainderReason ? { hostProjection: {
             ...(terminal ? { terminalQuiet: toldNobody(evt) } : {}),

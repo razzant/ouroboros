@@ -338,6 +338,21 @@ for (const [phase, heading, artifacts, cause] of [
     } finally { f.close(); }
 });
 
+// A copy saved before 23 Dec 2026 stores such a fact as its cause; a later one stores none. The page reads the typed facts of either.
+for (const stored of [TASK_CAUSE_PHRASES.receipt_absent, '']) test(`a portal says the closing sentence where the record holds only a fact for Details (${
+    stored ? 'stored as the cause' : 'no cause stored'})`, () => {
+    const f = fixture();
+    try {
+        f.frame(startedAudit);
+        f.state(partial([work(audit)], [{ ...audit, task_attempt: 1, last_line: 'Comparing the source notes.' }]));
+        f.frame({ role: 'system', system_type: 'project_completion_summary', task_id: 'w-1', project_id: 'p-1', project_name: 'Audit',
+            task_attempt: 1, status: 'completed', completion_answer: 'The audit is complete.', wake_summary: 'Forty sources agree.', ts: '2026-10-10T12:00:20Z',
+            outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok' }, objective: { status: 'pass', warnings: ['receipt_absent'] } },
+            completion_notice: { neutral: false, detail: '', phase: 'done', salvage: '', cause: stored, undescribed: [] } });
+        assert.deepEqual([status(f)[0], f.part('w-1', 'live-activity').textContent], ['Done', 'Forty sources agree.']);
+    } finally { f.close(); }
+});
+
 test('a portal keeps its own words for an ending it reads as the host does, and takes the host\'s where it has none', () => {
     const said = 'Модель не дала ответа.', byAgent = 'Stopped by Ouroboros · no longer needed.';
     applyPayload({ language: 'ru', english: false, revision: 1, entries: { [`${CODE_PREFIX}task.cause.provider_unavailable`]: { text: said } } });
