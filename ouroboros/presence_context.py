@@ -262,7 +262,7 @@ def _started_work_section(drive_root: Path, value: Mapping[str, Any], task_id: s
         "result row leads). Being listed says nothing about whether its result reached anyone. Where your "
         "tools include them, get_task_result(task_id, presence_scope=\"own_binding\") reads one exactly, "
         "tell_task gives it new facts as this task's own message, and presence_cancel_work requests its "
-        "cancellation. Work of other places and the owner's other tasks are not addressable from here.\n\n"
+        "cancellation. Other running work takes your notes too, but is not cancelled from here.\n\n"
         + "\n".join(lines)
     )
 

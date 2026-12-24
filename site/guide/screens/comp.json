@@ -1,0 +1,93 @@
+{
+  "state": {"processing_tiers": {"main": "", "default": "standard"}, "main_chat": {"model_choice": {"kind": "main"}, "processing_choice": ""}},
+  "answers": {
+    "/api/ui/preferences": {
+      "model_recents": [{"model": "anthropic/claude-opus-5-6", "use_local": false}, {"model": "google/gemini-4-neon", "use_local": false}],
+      "model_pins": [{"model": "claudexor::codex=gpt-6.2-sol", "use_local": false}]
+    }
+  },
+  "screens": {
+    "context": {
+      "rooms": {"1": ["Morning. What did I miss?", "Three things while you were away. The…"]},
+      "do": [["end"], ["tap", "#page-chat .chat-context-head"], ["end"]]
+    },
+    "effort": {
+      "rooms": {"1": ["Morning. What did I miss?", "Three things while you were away. The…"]},
+      "do": [["end"], ["tap", "#page-chat .chat-effort-head"], ["end"]]
+    },
+    "model": {
+      "rooms": {"1": ["Morning. What did I miss?", "Three things while you were away. The…"]},
+      "answers": {
+        "/api/model-catalog": {
+          "model_sources": [{"id": "codex", "label": "Codex", "credentialHarness": "codex"}],
+          "items": [
+            {
+              "provider_id": "claudexor",
+              "source_id": "codex",
+              "id": "gpt-6.3-astra",
+              "name": "GPT-6.3 Astra",
+              "value": "claudexor::codex=gpt-6.3-astra",
+              "credential_profile_id": "home",
+              "availability": "available",
+              "max_context_window": 1050000
+            },
+            {
+              "provider_id": "claudexor",
+              "source_id": "codex",
+              "id": "gpt-6.2-sol",
+              "name": "GPT-6.2 Sol",
+              "value": "claudexor::codex=gpt-6.2-sol",
+              "credential_profile_id": "home",
+              "availability": "available",
+              "max_context_window": 1050000
+            },
+            {
+              "provider_id": "openrouter",
+              "id": "anthropic/claude-opus-5-6",
+              "name": "claude-opus-5-6",
+              "value": "anthropic/claude-opus-5-6",
+              "max_context_window": 1000000,
+              "availability": "available"
+            },
+            {
+              "provider_id": "openrouter",
+              "id": "google/gemini-4-neon",
+              "name": "gemini-4-neon",
+              "value": "google/gemini-4-neon",
+              "max_context_window": 2000000,
+              "availability": "available"
+            },
+            {
+              "provider_id": "openrouter",
+              "id": "z-ai/glm-5.3",
+              "name": "GLM 5.3",
+              "value": "z-ai/glm-5.3",
+              "max_context_window": 512000,
+              "availability": "available"
+            },
+            {
+              "provider_id": "openrouter",
+              "id": "moonshotai/kimi-k3",
+              "name": "Kimi K3",
+              "value": "moonshotai/kimi-k3",
+              "max_context_window": 512000,
+              "availability": "available"
+            }
+          ]
+        },
+        "/api/settings": {
+          "OUROBOROS_MODEL": "claudexor::codex=gpt-6.3-astra",
+          "USE_LOCAL_MAIN": false,
+          "OUROBOROS_MODEL_ACCOUNTS": {},
+          "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {},
+          "_meta": {"connections": [{"id": "openrouter", "configured": true, "revision": "openrouter#r1"}], "tokens": {}}
+        }
+      },
+      "do": [["end"], ["tap", "#page-chat .chat-model-head"], ["end"]]
+    },
+    "subagents": {
+      "rooms": {"1": ["Morning. What did I miss?", "Three things while you were away. The…"]},
+      "do": [["end"], ["tap", "#page-chat .chat-subagents-mode"], ["end"]]
+    }
+  }
+}
