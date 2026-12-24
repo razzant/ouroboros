@@ -417,8 +417,9 @@ def _daemon_env(
         if not _explicit_driver_node(env):
             _write_driver_node(env, prior_carried, selected=True)
     env["CLAUDEXOR_CONFIG_DIR"] = str(config_dir)
-    # Loopback-only ephemeral port is the engine default; scrub operator-level overrides that cross homes.
-    for crossing in ("CLAUDEXOR_DAEMON_SOCK", "CLAUDEXOR_CONTROL_PORT"):
+    # Loopback-only ephemeral port is the engine default; scrub operator-level overrides that cross homes. The
+    # Claude Code model source comes only from the owner's setting, at our own start (claudexor_model_source.carry).
+    for crossing in ("CLAUDEXOR_DAEMON_SOCK", "CLAUDEXOR_CONTROL_PORT", "CLAUDEXOR_CLAUDE_MODEL_SOURCE"):
         env.pop(crossing, None)
     if command:
         command_bin = pathlib.Path(command[0]).parent
@@ -588,6 +589,7 @@ class OwnedClaudexorDaemon:
             "engine_build_sha": self._engine_build_sha,
             "self_started": self_started,
             "extra_ca": getattr(proc, "_ouroboros_extra_ca", None) if self_started else None,
+            "claude_model_source": getattr(proc, "_ouroboros_claude_source", None) if self_started else None,
             "runtime": runtime,
             "last_error": self._last_error or None,
             # Typed foreign-home disclosure ('' = ours): a marker naming another
@@ -791,12 +793,14 @@ class OwnedClaudexorDaemon:
         env = _daemon_env(config_dir, command=selected.command, shed_run_scopes=True)
         log_path = config_dir / "daemon.log"
         from ouroboros.claudexor_ca import engine_trust
+        from ouroboros.claudexor_model_source import carry, start_fact
         from ouroboros.config import DATA_DIR
         from ouroboros.process_custody import spawn_supervised
         from ouroboros.platform_layer import subprocess_new_group_kwargs
 
         log.info("Spawning owned claudexord under %s from %s on %s", config_dir, selected.source, selected.command[0])
         extra_ca = engine_trust(env)  # the owner's certificates as Settings reads now, for this start only
+        claude_source = start_fact(env, carry(env))  # and the owner's Claude Code model source choice
         _write_ownership_marker()
         with self._lock:
             self._check_start_generation(generation)
@@ -817,7 +821,7 @@ class OwnedClaudexorDaemon:
                     drive_root=pathlib.Path(DATA_DIR),
                     purpose=CUSTODY_PURPOSE,
                     scope="daemon",
-                    on_spawn=lambda child: self._publish_child(child, extra_ca),
+                    on_spawn=lambda child: self._publish_child(child, extra_ca, claude_source),
                     env=env,
                     stdin=subprocess.DEVNULL,
                     stdout=sink,
@@ -828,9 +832,9 @@ class OwnedClaudexorDaemon:
         if selected.source == "preserved":  # a child was spawned (a join returned above): said once, rowed once
             self._supervisor_row(served_runtime.fallback_start_row(selected))
 
-    def _publish_child(self, proc, extra_ca: Optional[Dict[str, Any]]) -> None:
-        """Expose the owned handle and its CA facts before custody I/O; retire a raced Panic spawn."""
-        proc._ouroboros_extra_ca = extra_ca
+    def _publish_child(self, proc, extra_ca: Optional[Dict[str, Any]], claude_source: Optional[dict] = None) -> None:
+        """Expose the owned handle and its start facts before custody I/O; retire a raced Panic spawn."""
+        proc._ouroboros_extra_ca, proc._ouroboros_claude_source = extra_ca, claude_source
         self._proc = proc
         if self._panic_requested:
             self.panic_stop(request_only=True)

@@ -662,7 +662,8 @@ def _execute_single_tool(
 
         with staged_read_delivery_scope():
             host_refusal = host_refusal or evidence_refusal(getattr(tools, "_ctx", None), tc.get(OWNER_EVIDENCE))
-            tool_result = host_refusal if host_refusal is not None else tools.execute_result(fn_name, args)
+            tool_result = host_refusal if host_refusal is not None else tools.execute_result(
+                fn_name, args, **({"check_types": True} if invocation.get("_check_types") else {}))
         if host_refusal is None and (tc.get("via") or tool_result.status == "error"):
             tool_result = with_gateway_schema(tools, fn_name, tool_result, via=tc.get("via"), args=args)
         from ouroboros.place_words import with_destination_facts  # another place's words, for the next model request

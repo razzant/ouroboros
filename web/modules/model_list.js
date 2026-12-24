@@ -92,6 +92,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
     el.setAttribute('aria-label', 'Models');
     el.id ||= `${id}-list`;
 
+    const availabilityTag = (said) => said?.available === false ? '<span class="chat-model-row-tag">Unavailable</span>' : '';
     // One row: the mark, the model and its facts in the pick cell; its Pin in a cell of its own (none for Main's row,
     // a source or a door). A model whose catalog states a price its context pays says it where "paid by key" stood.
     const rowMarkup = (key, said, { tag = '', selected = false, extra = '', facts = '', pin = null, kind = '', name = '', mark = '', edit = false } = {}) => {
@@ -127,9 +128,8 @@ export function createModelList({ el, input, id, store, main, current, recents, 
             if (shown.has(key)) return;
             shown.add(key);
             picks.set(key, { route });
-            const unavailable = said.available === false ? '<span class="chat-model-row-tag">Unavailable</span>' : '';
             parts.push(rowMarkup(key, said, { selected: here, ...options,
-                extra: unavailable, pin: store.isPinned(route) }));
+                extra: availabilityTag(said), pin: store.isPinned(route) }));
         };
         const note = (words) => parts.push(`<p class="chat-model-note" role="presentation">${esc(words)}</p>`);
         const section = (words, literal = false) => parts.push(`<p class="chat-model-section" role="presentation"${literal ? ' data-i18n-skip' : ''}>${esc(words)}</p>`);
@@ -144,7 +144,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
                 picks.set('main', { main: true, route: mainRoute });
                 const scope = mainFacts?.() || fmt('Follows Main · {model}', { model: said.short });
                 parts.push(rowMarkup('main', said, { name: tr('model.row.main', 'Main'), selected: following, kind: 'main',
-                    facts: [scope, planWords(said)].filter(Boolean).join(' · ') }));
+                    facts: [scope, planWords(said)].filter(Boolean).join(' · '), extra: availabilityTag(said) }));
             }
             const ruled = rules?.();
             if (ruled) {

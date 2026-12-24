@@ -204,9 +204,9 @@ _ADDED_OWNERS = {
     "normalize_model_role_options": model_slots,
     "model_role_option": model_slots,
     "model_role_option_with_owner": model_slots,
-    # A role's pin and window are its configured route's engine's own (the Remote switch places routes elsewhere).
+    # Subscription pins and windows belong to the role's configured source on its engine.
     "_authored_role_option": model_slots,
-    "_configured_engine": model_slots,
+    "_configured_option_route": model_slots,
     # The reviewer's own slot role, and the catalog id Main's reviewer carries.
     "reviewer_model_role": model_slots,
     "_CATALOG_MAIN_REVIEW_ROLE": model_slots,

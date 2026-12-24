@@ -2731,7 +2731,8 @@ def test_declared_input_refuses_an_outside_resolution_before_read_or_delivery(tm
 
 
 ROSTER = {"profiles": [
-    {"profile": {"harness_id": "codex", "profile_id": "remote-main", "display_name": "Remote main", "enabled": True},
+    {"profile": {"harness_id": "codex", "profile_id": "remote-main", "display_name": "Remote main", "enabled": True,
+                 "credential_kind": "config_dir_login"},
      "status": {"verification": "passed", "availability": "available"}},
     {"profile": {"harness_id": "codex", "profile_id": "remote-spare", "enabled": False},
      "status": {"verification": "not_run", "availability": "unknown"}}], "accountPools": []}
@@ -2746,7 +2747,7 @@ def test_a_remote_catalog_carries_that_engines_own_roster_and_never_an_empty_one
     assert catalog["accounts_state"] == "ok" and catalog["sources"][0]["credentialHarness"] == "codex"
     assert catalog["accounts"] == [
         {"harness_id": "codex", "profile_id": "remote-main", "label": "Remote main", "enabled": True,
-         "verification": "passed", "availability": "available"},
+         "verification": "passed", "availability": "available", "credential_kind": "config_dir_login"},
         {"harness_id": "codex", "profile_id": "remote-spare", "label": "remote-spare", "enabled": False,
          "verification": "not_run", "availability": "unknown"}]
     host.state["profiles_error"] = True

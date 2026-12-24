@@ -928,20 +928,18 @@ def _settings_get_response(request: Request) -> JSONResponse:
     from ouroboros.deployment_policy import fixed_settings
     from ouroboros.secret_masking import CONFIGURED_SECRET_PLACEHOLDER
 
-    fixed = fixed_settings()
-    custom_secrets = []
+    fixed, custom_secrets = fixed_settings(), []
     for key, value in list(safe.items()):
         if key in SECRET_SETTING_KEYS or key in _SETTINGS_DEFAULTS:
             continue
-        custom_secret = value and is_custom_secret_setting_key(key, known_setting_keys=_SETTINGS_DEFAULTS)
-        if custom_secret:
+        if custom_secret := value and is_custom_secret_setting_key(key, known_setting_keys=_SETTINGS_DEFAULTS):
             custom_secrets.append(key)
         if key in fixed:  # the organization's value: not even a prefix of it is shown
             safe[key] = CONFIGURED_SECRET_PLACEHOLDER
         elif custom_secret:
             safe[key] = mask_settings_secret(key, value)
     try:
-        port = int(_port_file(request).read_text().strip())
+        port = int(_port_file(request).read_text().strip()) if _port_file(request).exists() else _default_port(request)
     except (ValueError, OSError):
         port = _default_port(request)
     meta = _build_network_meta(_current_bind_host(request), port)
@@ -967,7 +965,7 @@ def _settings_get_response(request: Request) -> JSONResponse:
     from ouroboros.model_slots import (MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY,
                                        normalize_model_role_options)
     from ouroboros.gateway.owner_authorship import saved_role_entries
-    from ouroboros.settings_launch_inputs import has_role_map_layer
+    from ouroboros.settings_launch_inputs import has_role_map_layer, launch_seeded_flags
 
     raw, retained = snapshot.get("raw"), retained_tier_fact(document)
     meta["tokens"] = setting_tokens(document, token_keys, raw=raw, effective=settings, retained=retained)
@@ -978,11 +976,11 @@ def _settings_get_response(request: Request) -> JSONResponse:
             and normalize_model_role_options(tiers, raw[tiers])[1] == settings.get(tiers)):
         meta["role_tiers_saved"] = True  # the displayed map, not a launch, migrated or policy-projected substitute
     meta["role_options_saved"] = saved_role_entries(raw or {}, settings)
+    if not unreadable and "role_models_authored" in snapshot:
+        meta["role_models_authored"] = snapshot["role_models_authored"]
+    meta["from_environment"] = [] if unreadable else launch_seeded_flags(raw)  # an operator's variable decides these
     meta["setup_contract"] = build_setup_contract("web")
-    from ouroboros.configured_subagents import (
-        configured_subagents_dict,
-        resolve_settings_subagent_candidate,
-    )
+    from ouroboros.configured_subagents import configured_subagents_dict, resolve_settings_subagent_candidate
     # Pure API/local defaults only; the editor enriches a still-clean draft
     # with connected sessions through the read-only preview endpoint.
     subagents, candidate_diagnostics = resolve_settings_subagent_candidate(settings)

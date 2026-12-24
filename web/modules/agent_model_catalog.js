@@ -119,6 +119,8 @@ export function createAgentModelCatalog({ state, saved, rows, readApiCatalog, ap
             canDiscoverAccounts: expectsWork() && Boolean(pin) && auto?.partial !== false };
     }
     const scoped = createScopedModelCatalog({ supportsScopes, legacyCatalog: () => saved ? modelCatalog.catalog() : state.modelCatalog,
+        // An owned-engine gap tells us nothing about the separate work engine already named by this form.
+        ownsSessionScope: (query) => !(expectsWork() && query.startsWith('harness_id=cursor&') && isContextRead(query)),
         fetchCatalog: (url, init) => (readApiCatalog && new URLSearchParams(url.split('?')[1]).has('provider_id') ? readApiCatalog : fetchJson)(url, init),
         onUpdate: (query, data) => {
             const before = contextScope();
