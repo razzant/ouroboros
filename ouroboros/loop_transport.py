@@ -285,7 +285,8 @@ def continue_unknown_transport(episode: TransportWaitEpisode, *, llm: Any, tools
         return False
     role, account = task_model_binding({"model_role": getattr(ctx, "model_role", ""),
         "task_metadata": getattr(ctx, "task_metadata", {})},
-        context_fit_plan=getattr(ctx, "context_fit_plan", None), overrides=waiter.overrides if waiter else None)
+        context_fit_plan=getattr(ctx, "context_fit_plan", None), overrides=waiter.overrides if waiter else None,
+        send_route=(model, use_local))
     live = live_retry_binding(_acting_binding(ctx, model, use_local=use_local))
     expected = previous.get("route") or {}
     matches = (previous.get("model", model) == model and previous.get("model_role", role) in ("", role)
@@ -649,13 +650,17 @@ def _last_recorded_round(usage: dict) -> Optional[int]:
 
 
 def _acting_binding(ctx: Any, model: str, *, use_local: Optional[bool] = None) -> tuple:
+    from ouroboros.llm_attempt import ConnectionUnavailable
     from ouroboros.model_slots import kept_route_binding, task_model_binding
     from ouroboros.model_wait import current_model_wait
 
     overrides = getattr(current_model_wait(), "overrides", None)
     local = bool(getattr(ctx, "active_use_local", False)) if use_local is None else use_local
-    role, pin = task_model_binding({"model_role": getattr(ctx, "model_role", ""), "task_metadata": getattr(ctx, "task_metadata", {})},
-                                   context_fit_plan=getattr(ctx, "context_fit_plan", None), overrides=overrides)
+    try:
+        role, pin = task_model_binding({"model_role": getattr(ctx, "model_role", ""), "task_metadata": getattr(ctx, "task_metadata", {})},
+            context_fit_plan=getattr(ctx, "context_fit_plan", None), overrides=overrides, send_route=(model, local))
+    except ConnectionUnavailable:
+        return ()
     return kept_route_binding(model, local, role, overrides={role: {"model_account_override": pin}} if pin is not None else overrides)
 
 
@@ -1042,7 +1047,7 @@ def _provider_terminal_text(
             skipped_for_size = None
             if displaced and displaced.get("trailing_skip", True):
                 last = (displaced.get("skipped") or [{"size": True}])[-1]
-                skipped_for_size = bool(last.get("size"))
+                skipped_for_size = None if "ended" in last else bool(last.get("size"))
             timeout_settled = (failure.get("attempt_custody_state") == "settled"
                                if failure.get("reported_stream_timeout") else None)
             line = server_terminal_phrase(refusal, words=words, timeout_settled=timeout_settled,
@@ -1283,7 +1288,8 @@ def fallback_trial_evidence(usage, before_size, first_ref, before_capture, captu
             guidance = failure.get("presend_guidance")
             words = guidance or f"The route ended with {_failure_words(failure.get('failure_code'))} before dispatch. {_DIAGNOSTIC_POINTER}"
             restore = keep_request_refusal and failure.get("provider_not_dispatched") is True
-            return restore, {"words": words}, {}
+            ended = {"ended": f"did not start generation. {words}"} if failure.get("engine_accepted") else {}
+            return restore, {"words": words, **ended}, {}
     if fresh and (locally_sized or _unsent_call(failure)):
         return False, None, next((row for row in reversed(trial) if not _unsent_call(row)), {})
     return False, None, failure if fresh else {}
@@ -1363,6 +1369,8 @@ def fallback_reason_text(accumulated_usage: Dict[str, Any], model: str, use_loca
     failure = accumulated_usage["_last_llm_failure"] if own else {}
     kind = failure.get("failure_code") or (accumulated_usage.get("_last_llm_error_kind") if own or entry else "")
     route = f" on {local_lane_label(model, use_local)}" if named else ""
+    if failure.get("engine_accepted"):  # the engine's own words name its settings, not where the owner acts
+        return f" after the request{route} did not start generation. {failure['presend_guidance']}"
     if reported_failure_cause(failure):
         return f"{route}." + provider_failure_hint(accumulated_usage, failure=failure)
     after = {"auth_error": "; sign-in is still needed there",

@@ -188,6 +188,7 @@ def _dispatch_mcp_tool_result(
     ctx: Any,
     name: str,
     args: Dict[str, Any],
+    check_types: bool = False,
 ) -> ToolResult:
     """Run one MCP tool while preserving provider-owned result facts."""
     from ouroboros.safety import check_safety as _mcp_check_safety
@@ -208,7 +209,8 @@ def _dispatch_mcp_tool_result(
         from ouroboros.mcp_client import _call_mcp_tool_result as _mcp_call
 
         admit_tool_dispatch(ctx)
-        result = _mcp_call(name, args or {}, ctx)  # the calling task owns returned images
+        result = _mcp_call(name, args or {}, ctx,  # the calling task owns returned images
+                           **({"check_types": True} if check_types else {}))
     except (PhysicalDispatchInterrupted, OwnerPauseRefused, ModelWaitInterrupted, UsageAccountingError):
         raise
     except Exception as exc:

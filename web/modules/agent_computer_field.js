@@ -9,7 +9,7 @@ import { APP_SETTINGS_ORIGIN } from './api_client.js';
 import { AGENT_COMPUTERS_KEY, LOCAL, ORDER_SENTENCE, THIS_COMPUTER, agentComputerOptions, computerLabel, computersFromSettings, isLocal, readRemoteEngines, withAgentComputer } from './computers.js';
 import { saveCheckerSettings } from './consciousness_api.js';
 import { apiRouteParts } from './harness_presentation.js';
-import { ROUTE_KIND_AGENT_SESSION, remoteCatalogItems, routeModelFields, routeSupportsAccount, sameEngineAs, selectHtml, serializeRouteSpec, subagentEngineKey } from './route_editor_primitives.js';
+import { ROUTE_KIND_AGENT_SESSION, engineModelSources, remoteCatalogItems, routeModelFields, routeSupportsAccount, sameEngineAs, selectHtml, serializeRouteSpec, subagentEngineKey } from './route_editor_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
 /** The field's `computers` from the settings document Settings adopted (Setup passes none). */
@@ -168,8 +168,9 @@ export function readFieldEngines(state, settings, adopted, read = readRemoteEngi
 export function awayModels(row, computers, remoteEngines, { session = false, source = '', harness = '', label = '' } = {}) {
     const engine = awayEngine(row, computers), where = computerLabel(engine, computers);
     const entry = (remoteEngines || []).find((item) => item?.name === engine);
-    const served = entry?.state === 'connected' && !session && (entry.sources || []).some((item) => item?.id === source);
-    const items = served ? remoteCatalogItems([entry], { source })
+    const sources = engineModelSources(entry), descriptor = session ? null : sources?.find((item) => item?.id === source);
+    if (descriptor) label = descriptor.label || source;
+    const items = descriptor ? remoteCatalogItems([entry], { source })
         .map((item) => ({ ...item, value: `claudexor::${source}=${item.id}` })) : [];
     const named = 'the named model is sent there as written';
     const note = !remoteEngines ? `What ${where} serves is not read yet; ${named}.`
@@ -177,8 +178,9 @@ export function awayModels(row, computers, remoteEngines, { session = false, sou
         : entry.state !== 'connected' ? `${where} could not be read (${entry.state}); ${named}.`
         : session ? ((entry.harnesses || []).includes(harness) ? `${where} runs ${label} and lists no models for its sessions; ${named}.`
             : `${where} does not list ${label} among its programs.`)
-        : !served ? `${where} does not serve ${label}.` : items.length ? '' : `${where} lists no ${label} models; ${named}.`;
-    return { items, noteHtml: `<span class="ui-field-help" data-subagent-model-note${note ? '' : ' hidden'}>${escapeHtml(note)}</span>` };
+        : !sources ? `${where}'s model sources have not been checked; ${named}.`
+        : !descriptor ? `${where} does not serve ${label}.` : items.length ? '' : `${where} lists no ${label} models; ${named}.`;
+    return { items, sources, descriptor, noteHtml: `<span class="ui-field-help" data-subagent-model-note${note ? '' : ' hidden'}>${escapeHtml(note)}</span>` };
 }
 
 /** A late engine read patches the Model field's note where the form already stands (its fields and caret stay). */

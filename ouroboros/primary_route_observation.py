@@ -162,7 +162,7 @@ def _prepared_binding(tool_ctx, model: str, use_local: bool, role: str, waiter) 
     name, local, account = route_binding(model, use_local, role, overrides=overrides)
     if provider_for_model(name, use_local=local) == "claudexor":
         _, bound = task_model_binding({"model_role": role, "task_metadata": getattr(tool_ctx, "task_metadata", {})},
-                                     overrides=overrides)
+                                     overrides=overrides, send_route=(name, local))
         if bound is not None:
             account = bound.strip()
     return name, local, account

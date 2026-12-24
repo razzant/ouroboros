@@ -893,6 +893,8 @@ class SettingsMeta(SettingsNetworkMeta, SettingsTiming, total=False):  # `_meta`
     retained_tier: RetainedTier  # only while a retired global tier is kept: what a role's page fills on its route
     role_tiers_saved: Literal[True]  # displayed map is on disk, including {}, without a retired global tier beside it
     role_options_saved: dict[str, list[str]]  # displayed entries verified against storage; presence advertises scoped saves
+    role_models_authored: list[str]  # model setting keys chosen on disk or by launch rather than proposed; absent when unreadable
+    from_environment: list[str]  # on/off keys an operator's launch variable decides, the document read and naming none of them
     known_spend_gaps: list[str]  # display labels of groups with unknown prices (pricing.spend_coverage), e.g. model roles, Web search or Agents
     partly_counted_spend: list[Dict[str, str]]  # {name, condition}: counted only under a price condition (the same), e.g. off_peak_usd or usd
 
@@ -907,9 +909,7 @@ class SettingsSaveResponse(SettingsReceipt, total=False):  # `POST /api/settings
     next_task_changed: bool
     warnings: list[str]
     ignored_keys: Dict[str, str]
-    # True when the save landed while an agent task was already STARTED: that task keeps its start-time reviewers,
-    # subagents, context and effort; models, accounts and keys reach work that follows them at its next call.
-    agent_task_running: bool
+    agent_task_running: bool  # On save, started tasks keep reviewers, agents, context and effort; followed models/accounts/keys change next call.
     connection_references: list[Dict[str, str]]  # rows naming a connection that cannot serve them (they refuse): {setting, entry?, route, connection, reason}
 
 

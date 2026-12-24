@@ -58,6 +58,7 @@ function fakeServer(routes, values = {}) {
         effects: Object.fromEntries([...Object.keys(server.values), LOCAL_ONLY].map((key) => [key, EFFECT_OF(key)])),
         tokens: Object.fromEntries(Object.keys(server.values).map((key) => [key, token(key)])),
         role_options_saved: Object.fromEntries(maps.map(key => [key, Object.keys(server.values[key] || {})])),
+        role_models_authored: contract.modelSlots.map(slot => slot.settingKey),
         setup_contract: { scopedModelCatalogs: true, modelSlots: contract.modelSlots } } });
     const write = (settings, precondition = {}, role) => {
         // A connection's revision is compared with that connection as it is now (owner_settings.connection_revision).
@@ -1730,7 +1731,8 @@ test('the Models list shows each role\'s route in the picture\'s order, and the 
     assert.deepEqual(['light', 'safety', 'vision', 'consciousness', 'websearch'].map((slot) => value(`models:${slot}`)),
         ['gpt-light', 'gpt-light · 64K window · as Light', 'Main model', 'Main model · Flex', 'Auto'],
         'empty roles surface inherited tier and window inline');
-    assert.deepEqual(rowsOf('models', { fold: false }).map((row) => row.id), ['OUROBOROS_IMAGE_INPUT_MODE', 'models:context', 'models:local', 'models:catalogue']);
+    assert.deepEqual(rowsOf('models', { fold: false }).map((row) => row.id), ['OUROBOROS_IMAGE_INPUT_MODE', 'models:context', 'models:local',
+        'models:claude-source', 'models:catalogue']);
     assert.deepEqual(rowsOf('models', { fold: true }).map((row) => row.id), ['OUROBOROS_PROMPT_CACHE_TTL', 'OUROBOROS_MODEL_MAX_CONCURRENCY', 'OUROBOROS_STANDING_TOOLS']);
     // A request over the limit waits in line and is never sent elsewhere for waiting: the queue names no clock of its own.
     const limit = page.container.querySelector('[data-setting-row="OUROBOROS_MODEL_MAX_CONCURRENCY"]').textContent;
@@ -1820,6 +1822,17 @@ test('the fallbacks\' order and windows are written together once; Remove asks b
     assert.equal(page.server.values.OUROBOROS_MODEL_FALLBACKS, 'moonshotai/kimi, anthropic::claude-a');
     assert.deepEqual(page.server.values[MODEL_CONTEXT_KEY], { light: 64000, fallback: [128000, 0, 0] }, 'the stored map stays as read');
     assert.match(page.container.querySelector('[data-entry-result]').textContent, /^Removed/);
+});
+
+test('reordering different fallback sources sends their equal pins and windows deliberately', async (t) => {
+    const chain = 'OUROBOROS_MODEL_FALLBACKS', pins = MODEL_ACCOUNTS_KEY, windows = MODEL_CONTEXT_KEY;
+    const page = await open(t, 'models', { values: { [chain]: 'claudexor::codex=one, claudexor::claude=two',
+        [pins]: { fallback: ['fixture', 'fixture'] }, [windows]: { fallback: [64000, 64000] } } });
+    await page.press(inside(head(page.container, 'fallback/2'), '[data-fallback-move]'));
+    assert.equal(page.server.wire.length, 1);
+    assert.equal(page.server.wire[0].role_options, 'fallback');
+    assert.deepEqual(page.server.posts[0].settings, { [chain]: 'claudexor::claude=two, claudexor::codex=one',
+        [pins]: { fallback: ['fixture', 'fixture'] }, [windows]: { fallback: [64000, 64000] } });
 });
 
 test('a lone fallback keeps its chevron and Remove; the order arrows come with a second and go with it', async (t) => {
@@ -2697,6 +2710,100 @@ test('Main’s guarded POST goes immediately, then merges a compatible sibling e
     await reads.answer(1);
 });
 
+test('a source change refuses a newly saved follower pin and preserves choices on an independent source', async (t) => {
+    const main = 'OUROBOROS_MODEL', path = '/api/owner/safety-model', pins = MODEL_ACCOUNTS_KEY, windows = MODEL_CONTEXT_KEY;
+    for (const role of ['light', 'vision']) {
+        const page = await mainPage(t, { OUROBOROS_MODEL_LIGHT: '', OUROBOROS_MODEL_VISION: 'claudexor::codex=own',
+            [pins]: { light: 'old-light', vision: 'old-vision' }, [windows]: { light: 64000, vision: 48000 } });
+        const write = page.routes.get(path);
+        page.routes.set(path, async (url, init) => {
+            const responseBeforeReset = await write(url, init);
+            if (!responseBeforeReset.ok) return responseBeforeReset;
+            const answer = await responseBeforeReset.json();
+            for (const key of [pins, windows]) {
+                const { light: _light, ...remaining } = page.server.values[key];
+                page.elsewhere(key, remaining);
+                answer.changes[key] = { withheld: 'structure', token: page.server.document()._meta.tokens[key] };
+            }
+            return response(answer);
+        });
+        await page.type('claudexor::claude=next');
+        page.elsewhere(pins, { ...page.server.values[pins], [role]: 'new-pin' });
+        await readSettings();  // this read may inform Save, but cannot rebase the open, dirty form
+        await page.save();
+        if (role === 'light') {
+            assert.equal(page.server.wire.length, 0);
+            assert.equal(page.server.values[main], VALUES[main]);
+            assert.equal(page.server.values[pins].light, 'new-pin');
+            assert.match(page.result(), /choice|another device/);
+        } else {
+            assert.equal(page.server.wire.length, 1);
+            assert.deepEqual(page.server.checker[0].settings, { [main]: 'claudexor::claude=next' });
+            assert.equal(page.server.checker[0].precondition[pins], `${pins}@1`);
+            assert.equal(settingsReadSnapshot()[main], 'claudexor::claude=next');
+            assert.deepEqual(settingsReadSnapshot()[pins], { vision: 'new-pin' });
+            assert.deepEqual(settingsReadSnapshot()[windows], { vision: 48000 });
+            assert.match(page.result(), /Cleared account and manual window choices for the previous source/);
+        }
+    }
+});
+
+test('a proposed Light window keeps its original guard, while an authored independent Light can merge', async (t) => {
+    const main = 'OUROBOROS_MODEL', light = 'OUROBOROS_MODEL_LIGHT', win = MODEL_CONTEXT_KEY;
+    for (const origin of ['proposed', 'older-server', 'authored']) {
+        const page = await mainPage(t, { [main]: 'openai/gpt-main', [light]: 'openai/gpt-light', [win]: { light: 64000 } },
+            { meta: { role_models_authored: origin === 'older-server' ? undefined : ['OUROBOROS_MODEL_FALLBACKS', main,
+                ...(origin === 'authored' ? [light] : [])] } });
+        await page.type('claudexor::claude=next');
+        const endpoint = '/api/owner/safety-model', write = page.routes.get(endpoint);
+        page.routes.set(endpoint, (url, init) => {
+            if (!page.server.wire.length) page.elsewhere(win, { light: 96000 });
+            return write(url, init);
+        });
+        await page.save();
+        assert.deepEqual(page.server.values[win], { light: 96000 }, origin);
+        assert.equal(page.server.wire.length, origin === 'authored' ? 2 : 1, origin);
+        assert.equal(page.server.values[main], origin === 'authored' ? 'claudexor::claude=next' : 'openai/gpt-main', origin);
+    }
+});
+
+test('a same-named pin selected on the new source still travels with a later Local save', async (t) => {
+    const main = 'OUROBOROS_MODEL', pins = MODEL_ACCOUNTS_KEY;
+    const page = await mainPage(t, { [pins]: { main: 'work' }, LOCAL_MODEL_SOURCE: 'fixture/local' });
+    await page.type('claudexor::claude=next');
+    const account = page.container.querySelector('[data-model-role-account]');
+    assert.equal(account.value || '', '');
+    account.value = 'work';
+    await account.fire('change', { target: account });
+    const local = page.container.querySelector('[data-model-local]');
+    local.checked = true;
+    await local.fire('change', { target: local });
+    await page.save();
+    assert.equal(page.server.wire.length, 1);
+    assert.equal(page.server.wire[0].role_options, 'main');
+    assert.deepEqual(page.server.wire[0].settings, { [main]: 'claudexor::claude=next', USE_LOCAL_MAIN: true, [pins]: { main: 'work' } });
+});
+
+test('a deliberately reselected pin and window with the same values travel in one scoped source write', async (t) => {
+    const main = 'OUROBOROS_MODEL', pins = MODEL_ACCOUNTS_KEY, windows = MODEL_CONTEXT_KEY;
+    const page = await mainPage(t, { [pins]: { main: 'work' }, [windows]: { main: 64000 } });
+    await page.type('claudexor::claude=next');
+    const account = page.container.querySelector('[data-model-role-account]');
+    assert.equal(account.value || '', '');
+    account.value = 'work';
+    await account.fire('change', { target: account });
+    const window = page.container.querySelector('[data-model-role-context]');
+    assert.equal(window.value || '', '');
+    window.value = '64000';
+    await window.fire('input', { target: window });
+    await page.save();
+    assert.equal(page.server.wire.length, 1);
+    assert.equal(page.server.wire[0].role_options, 'main');
+    assert.deepEqual(page.server.wire[0].settings, { [main]: 'claudexor::claude=next', [pins]: { main: 'work' }, [windows]: { main: 64000 } });
+    assert.deepEqual(settingsReadSnapshot()[pins], { main: 'work' });
+    assert.deepEqual(settingsReadSnapshot()[windows], { main: 64000 });
+});
+
 test('Main can reverse a choice its comparison found already saved before the display reads back', async (t) => {
     const main = 'OUROBOROS_MODEL';
     const page = await mainPage(t);
@@ -3279,7 +3386,9 @@ test('removing the only local fallback clears its box; a box an earlier removal 
     const network = await added();
     await network.type('moonshotai/kimi');
     await network.save();
-    assert.deepEqual(network.server.posts.map((post) => post.settings), [{ [key]: 'moonshotai/kimi', USE_LOCAL_FALLBACK: false }]);
+    // The fixture still holds a window at the removed second position. Retire that stale entry in the same save.
+    assert.deepEqual(network.server.posts.map((post) => post.settings), [{ [key]: 'moonshotai/kimi',
+        USE_LOCAL_FALLBACK: false, [MODEL_CONTEXT_KEY]: { fallback: [0] } }]);
 });
 
 test('a marker-only Save is confirmed by its actual receipt even when the follow-up GET fails', async (t) => {
@@ -4060,7 +4169,8 @@ test('a successful local-only Save rebases later typing against the observed cha
     release.resolve(); await settle();
     assert.equal(page.handle.unsaved(), true);
     await page.save();
-    assert.deepEqual(page.server.posts.map(post => post.settings), [{ [lane]: true, [LOCAL_ONLY]: true }, { [chain]: 'openai::gpt-replacement' }]);
+    assert.deepEqual(page.server.posts.map(post => post.settings), [{ [lane]: true, [LOCAL_ONLY]: true },
+        { [chain]: 'openai::gpt-replacement', [MODEL_CONTEXT_KEY]: { fallback: [0] } }]);
     assert.equal(page.server.posts[1].precondition[chain], `${chain}@1`);
 });
 

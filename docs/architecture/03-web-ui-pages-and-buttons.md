@@ -35,7 +35,7 @@ web/modules/ — selected browser modules (all §3; other owners noted; live lis
   settings_models.js — Models, roles and Web search pages
   model_routing.js, settings_model_rules.js — opening-model facts, rules and skill model settings
   model_roles.js, model_role_values.js, model_chooser.js — Settings/setup/wait role editor, saved-value maps and route chooser; catalogs never assign (§3 Navigation)
-  subagents_settings.js, agent_reasoning_facets.js, subagent_status_primitives.js, route_editor_primitives.js, harness_account*.js, account_resources.js, account_credits.js, harness_login_{cards,facts,observed,steps}.js, harness_profile_names.js, claudexor_status_store.js — Agents & accounts
+  subagents_settings.js, agent_reasoning_facets.js, subagent_status_primitives.js, route_editor_primitives.js, harness_account*.js, account_resources.js, account_credits.js, harness_login_{cards,facts,observed,steps}.js, harness_profile_names.js, claudexor_status_store.js, claude_model_source.js — Agents & accounts
   onboarding_agents_step.js, onboarding_starter_skills.js, onboarding_summary.js, onboarding_connection_card.js, qr_svg.js — first-run steps, connection card (QR) (§2)
   onboarding_overlay.js — wizard frame sandbox policy, one security boundary (§2)
   project_create.js — New Project dialog (§3 Project rooms)
@@ -258,7 +258,7 @@ Connect (`harness_login_cards.js`) handles `credential_profile_required`/`add_na
 
 `account_credits.js`: confirm the Codex payer and background scope beside quota and resets; revoke even on stale data. An open Codex panel joins a passive GET on return; changed resource evidence and payload-free notices of a confirmed save, or of an unconfirmed write whose read shows a change, fence old replies (CLIENT_CONTRACT §13). Claude links to [usage](https://claude.ai/settings/usage) even on old engines. A confirmed local quota wait opens its provider, a known pin its Resources (`section_levels.js`).
 
-`harness_maintenance.js` owns observations, key/body, receipts; `model_chooser.js`/`model_program.js` project them (chooser/setup); reads don't wake; a labelled owner press can. Install rechecks current absence before sending; refused reads keep their words (Check again per row; whole list once); no task replays (§6). **Restart Claudexor** (`claudexor_restart.js`) replaces the engine only after owner confirmation of ending runs; header keeps it.
+`harness_maintenance.js` owns observations, key/body, receipts; `model_chooser.js`/`model_program.js` project them (chooser/setup); reads don't wake; a labelled owner press can. Install rechecks current absence before sending; refused reads keep their words (Check again per row; whole list once); no task replays (§6). **Restart Claudexor** (`claudexor_restart.js`) replaces the engine after owner confirmation; header keeps it. Claude Code's card shows the saved switch, engine start (`daemon.claude_model_source`) and `view=sources` (`settings_catalog.js`). Restart observations retire shared catalogs even with the card closed. Pickers judge omissions from the engine's source list separately from inventory failures (CLIENT_CONTRACT §14); remote rows take source, tier and pin evidence only from their computer.
 
 `settings_controls.js` keeps an engine's interval write across navigation (CLIENT_CONTRACT §13). `silent_period.js` derives live controls from session limits and pending changes. `remote_sessions.js` orders replies, marks stale deadlines on disconnect and binds gestures to the shown choices (DESIGN §5).
 

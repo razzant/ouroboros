@@ -344,10 +344,56 @@ def test_account_catalog_matches_the_published_response_shape(account_engine):
     from ouroboros.gateway.management_contracts import ModelCatalogResponse
     from ouroboros.gateway.schema import validate_ingress
 
+    gateway, accounts = account_engine
+    gateway.sources.append({"id": "claude", "label": "Claude Code", "credentialHarness": "claude"})
+    other_source = gateway.list_source_models
+
+    def models(source, credential_profile_id=None, **kwargs):
+        if source != "claude":
+            return other_source(source, credential_profile_id, **kwargs)
+        account = deepcopy(accounts[0])
+        account["catalog"].update(source=source, accountFingerprint=None)
+        return {"source": source, "accounts": [account], "partial": False}
+
+    gateway.list_source_models = models
     payload = json.loads(asyncio.run(model_catalog_api.api_model_catalog(None)).body)
     assert any(row['default_reasoning_effort'] is None for row in payload['items'])
     assert any(row['observed_at'] is None for row in payload['items'])
+    assert {row['account_fingerprint'] for row in payload['items']} == {None, "fixture-a", "fixture-b"}
     assert not validate_ingress(payload, ModelCatalogResponse)
+    del next(row for row in payload['items'] if row['source_id'] == 'claude')['account_fingerprint']
+    assert not validate_ingress(payload, ModelCatalogResponse)
+
+
+@pytest.mark.parametrize("discovery", ["complete", "empty", "unprovisioned", "failed", "bad_shape"])
+def test_source_completeness_is_independent_of_api_inventory(account_engine, monkeypatch, discovery):
+    from ouroboros import claudexor_daemon as owned
+
+    gateway, _ = account_engine
+    if discovery == "empty":
+        gateway.sources = []
+    elif discovery == "unprovisioned":
+        monkeypatch.setattr(owned, "owned_daemon_provisioned", lambda: False)
+        monkeypatch.setattr(owned, "read_owned_gateway", lambda: pytest.fail("catalog must not start an engine"))
+    elif discovery == "failed":
+        def fail(**kwargs):
+            raise RuntimeError("engine did not answer")
+
+        gateway.list_model_sources = fail
+    elif discovery == "bad_shape":
+        gateway.list_model_sources = lambda **kwargs: {"sources": [{}]}
+
+    async def api(*_):
+        return {"items": [], "errors": [{"provider_id": "openrouter", "error": "API inventory unavailable"}], "api_sources": []}
+
+    monkeypatch.setattr(model_catalog_api, "_api_catalog", api)
+    for query in ({"view": "sources"}, {}):
+        payload = json.loads(asyncio.run(model_catalog_api.api_model_catalog(SimpleNamespace(query_params=query))).body)
+        assert payload["model_sources_complete"] is (discovery in {"complete", "empty"})
+        assert [row["id"] for row in payload["model_sources"]] == (["codex"] if discovery == "complete" else [])
+        assert any(row["provider_id"] == "openrouter" for row in payload["errors"]) is (not query)
+        if query:
+            assert not payload["items"] and not gateway.calls
 
 
 def test_agent_inventory_does_not_supply_an_absent_main_chat_transport(account_engine):
@@ -404,7 +450,8 @@ def test_legacy_or_unreadable_operation_catalog_keeps_strict_old_queries(account
     gateway.operations_error = operations_error
     payload = model_catalog_api._subscription_model_catalog("codex")
     assert payload["errors"] == [] and len(payload["items"]) == 2
-    assert set(payload) == {"items", "errors", "model_sources"}
+    assert set(payload) == {"items", "errors", "model_sources", "model_sources_complete"}
+    assert payload["model_sources_complete"] is True
     assert gateway.calls == [("codex", None, {})]
 
 

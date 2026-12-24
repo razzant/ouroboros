@@ -21,7 +21,7 @@ import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { engineConnectionRows, readRemoteEngines } from './settings_engine_connections.js';
 import { SHELL_ICONS } from './page_icons.js';
 import { MODEL_CONTEXT_KEY, FALLBACK_KEYS, fallbackBody, fallbackEntries, fallbackState, modelRoleMap, modelRoleRows, roleSaveBase,
-    roleSummaryWords, usesLocalSuffix, boundRoute, canon, prepareRoleSave, modelSaveFailure, modelSaveOutcome, searchSaveFits, writeModelKeys } from './model_role_values.js';
+    roleSummaryWords, usesLocalSuffix, boundRoute, canon, prepareRoleSave, modelSaveFailure, modelSaveOutcome, searchSaveFits, roleOptionsRead, writeModelKeys } from './model_role_values.js';
 import { createModelRolesEditor, modelRolesHost, MAIN_FOLLOW_NOTE } from './model_roles.js';
 import { patchMarkupRows, writeHtml, writeText } from './kept_rows.js';
 import { restoreFocusWithoutReveal, revealPastFade } from './scroll_fade.js';
@@ -492,7 +492,7 @@ function mountRole(container, { path, ctx }, slot, index) {
                 .some(field => base.asRead?.[field] !== asRead?.[field]);
             if (changedChoice && landed({ state: resultState })) { resultState = ''; say({}); notice(); }
             base = { asRead, readRoute: asRead && boundRoute(settings, asRead.slot), readFallbacks,
-                readRetained: Boolean(editor.retainedTier()), tokens: settings._meta?.tokens || {} };
+                readRetained: Boolean(editor.retainedTier()), tokens: settings._meta?.tokens || {}, optionsRead: roleOptionsRead(settings) };
         }
     };
     const offRead = onSettingsRead(draw);

@@ -634,7 +634,7 @@ def request_window_fact(usage, *, overflow=False, round_idx=None, earlier_only=F
                 route = f" Route: {skip['route']}." if skip["route"] != size.get("model") else ""
                 lines.append(f"{label} was not sent: {_refused_request_text(size)}{route}")
             else:
-                lines.append(f"Alternative {skip['route']} was not sent: {skip['words']}")
+                lines.append(f"Alternative {skip['route']} {skip.get('ended') or 'was not sent: ' + skip['words']}")
     elif slot is not None and unsent:  # an older checkpoint carried only the last sizing observation
         lines.append("The last alternative was not sent: " + _refused_request_text(slot))
     elif slot is not None and not own:
