@@ -1,6 +1,6 @@
 # 13. External Skills Layer
 
-I find and install skills (`skill_search`, `skill_install`) or review local replacements (`skill_review`). [CREATING_SKILLS](../CREATING_SKILLS.md) covers authoring, companions and UI; [WIDGET_HOST_PROTOCOL](../WIDGET_HOST_PROTOCOL.md) covers widgets. Gates stay separate; toggles grant nothing (§6).
+I find and install skills (`skill_search`, `skill_install`) or review local replacements (`skill_review`). [CREATING_SKILLS](../CREATING_SKILLS.md) covers authoring, companions and UI; [WIDGET_HOST_PROTOCOL](../WIDGET_HOST_PROTOCOL.md) covers widgets. Each gate has a proof of its own, and a toggle grants nothing (§6). One step may still start the next: after an accepted review the host may install packages, grant access and switch on a skill that I wrote.
 
 ### Skill gates
 

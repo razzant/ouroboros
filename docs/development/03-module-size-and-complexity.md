@@ -66,7 +66,7 @@ A page or a prompt that is built again and again must learn what is true now wit
 - reuse while the source is the same, never by age (`memory_view.capture_story`, `skill_discovery_reuse.py`);
 - rows read again only when their stamp has moved (`delegate_custody_current.held_runs`, `task_store.owing_documents`).
 
-CHECKLISTS item 9 `perf_lifecycle` asks about all this as advice. The `storage` fact in the prompt and `query_data(kind="storage")` say how much there is, and the mind judges the growth (BIBLE P5). A new growing store gets a row in PERSISTENCE with its writer and with what ends its data, and a place in `storage.PLACES` if no listed place covers it yet.
+CHECKLISTS item 9 `perf_lifecycle` asks about all this as advice. The `storage` fact in the prompt and `query_data(kind="storage")` say how much there is, and the mind judges the growth (BIBLE P5). A new growing store gets a row in PERSISTENCE, which says of everything stored whether it is a record, bounded or disposable, who writes it and what removes it, and a place in `storage.PLACES` if no listed place covers it yet.
 
 ### Changing or moving a store
 
