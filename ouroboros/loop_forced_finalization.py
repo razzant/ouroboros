@@ -789,7 +789,8 @@ def _drain_forced_owner_directives(
     ctx: _RoundLimitContext,
     llm_trace: Dict[str, Any],
 ) -> Any:
-    """Drain typed owner input after a forced call and advance answer evidence; ``"carried"``: a carried row, no growth."""
+    """Drain typed owner input after a forced call and advance answer evidence; ``"carried"``: a carried row or my human's
+    files decided now, no growth."""
 
     tools = getattr(ctx, "tools", None)
     if tools is None:
@@ -823,7 +824,7 @@ def _drain_forced_owner_directives(
     directives = getattr(tools._ctx, "_owner_directives", None)
     after = len(directives) if isinstance(directives, list) else 0
     if after <= before:
-        return "carried" if controls.get("owner_carried_addressed") else False
+        return "carried" if controls.get("owner_carried_addressed") or controls.get("files_decided") else False
     if getattr(tools._ctx, "_task_acceptance_sealed_fence_token", None):
         delivery_seal._release_for_owner_followup(tools._ctx, llm_trace)
     _loop()._delivery_evidence_state(tools, ctx, llm_trace)
@@ -1085,15 +1086,16 @@ def _forced_fallback_result(
     (``host_salvage``); ``None`` keeps the rail's previous provenance. ``fresh``: this rail's own new reply.
 
     Every no-call exit is admitted here, so a rail stamps its own reason before calling:
-    while Stop now holds an inline Presence turn (``presence_stop_now``), any rail ends on
-    the hard stop's terminal instead, its retained answer kept on the row and never sent.
+    while Stop now holds an inline Presence turn (``presence_stop_now``), or a direct turn's reached
+    this rail's own drain, any rail ends on the hard stop's terminal, its answer kept on the row, unsent.
     The hard stop and Wrap up compose here under the owner's own reason, not read again."""
     tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     from ouroboros.loop_completion_schema import RECOVERED_REVISION_NOTICE, ends_before_revision
     from supervisor.owner_stop import presence_stop_now
 
     _close_forced_intake(ctx)  # a rail ending without its call reads nothing new either
-    if reason_code != REASON_OWNER_REQUESTED_FINALIZATION and presence_stop_now(tool_ctx):
+    if reason_code != REASON_OWNER_REQUESTED_FINALIZATION and (
+            presence_stop_now(tool_ctx) or getattr(ctx, "_forced_direct_stop_now", False)):
         from ouroboros.loop_round_limits import _handle_direct_turn_hard_stop
 
         return _handle_direct_turn_hard_stop(ctx)
@@ -1330,8 +1332,8 @@ def _forced_final_answer(
     live_trace = getattr(ctx, "llm_trace", None)
     llm_trace = live_trace if isinstance(live_trace, dict) else {}
     _close_forced_intake(ctx)
-    if fallback_host_words is None and (kept := _loop()._live_delivery_candidate(ctx)) is not None:
-        fallback_text = kept.full_text  # a call that gives nothing hands over the complete answer kept so far, stale or not
+    if fallback_host_words is None:
+        fallback_text = _loop().with_kept_answer(ctx, fallback_text)
     reprice = False
     tools_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     if not _prompt_prepared:
@@ -1529,9 +1531,9 @@ def _forced_final_answer(
         with finalization_child_scope():
             candidate = (_publish_model_forced_candidate(ctx, llm_trace, extracted, reason_code,
                          degraded_reason=control_degraded, retained_only=retained) if keep_reply else None)
-            if late == "carried" and candidate is not None:  # a row read into the transcript during this very call, the last
-                candidate.overtaken = True
-                _loop()._publish_delivery_candidate(ctx.tools, candidate, llm_trace)
+            if late == "carried" and (gone := candidate or _loop()._live_delivery_candidate(ctx)) is not None:
+                gone.overtaken = True  # a row or files read into the transcript during this very call, the last
+                _loop()._publish_delivery_candidate(ctx.tools, gone, llm_trace)
             if retained and candidate is None:
                 if request is not None:
                     llm_trace["forced_completion_request"].update(status="refused", reason="stale_evidence")

@@ -944,14 +944,14 @@ def _handle_owner_stop_finalization(
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """Owner-requested finalization: zero or one tool-less model turn; one where newer words overtook the kept answer."""
     llm_trace = live if isinstance(live := getattr(ctx, "llm_trace", None), dict) else {}
-    kept = _loop()._live_delivery_candidate(ctx)  # overtaken or not, it goes where no call can answer again, never the line below
     fallback = "⚠️ The owner requested finalize-then-stop; no final answer could be produced inside the grace window."
     candidate = _loop()._current_delivery_candidate(ctx, llm_trace)
     if candidate is not None and not candidate.overtaken or _owner_stop_window_elapsed(ctx):
         _loop()._finalize_forced_services(ctx, llm_trace)
         ctx.accumulated_usage.update(execution_status="failed", reason_code=REASON_OWNER_REQUESTED_FINALIZATION)
         return _loop()._forced_fallback_result(
-            ctx, llm_trace, kept.full_text if kept is not None else fallback, REASON_OWNER_REQUESTED_FINALIZATION,
+            ctx, llm_trace, candidate.full_text if candidate is not None else _loop().with_kept_answer(ctx, fallback),
+            REASON_OWNER_REQUESTED_FINALIZATION,
             **({"retained_source": "owner_stop_retained_candidate"} if candidate is not None
                else {"source": "owner_stop_window_elapsed"}),
         )

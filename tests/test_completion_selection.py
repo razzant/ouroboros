@@ -766,6 +766,7 @@ def test_a_saved_finish_is_taken_first_and_held_for_words_the_restart_brought(tm
         live = ctxs[-1]
         content = json.dumps(live.messages, ensure_ascii=False)
         assert words in content and f'It is kept as answer_sha256={sha}' in content
+        assert live._delivery_candidate.finalization_control == 'candidate'  # a second restart owes no selection
         assert content.index(words) < content.index('new words for this work arrived after this answer was prepared (shown above)')
         assert live._completion_request is None and live._completion_selected is None
         assert (live._delivery_candidate.full_text, live._delivery_candidate.quiet) == (draft, silent)

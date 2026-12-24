@@ -237,7 +237,7 @@ def test_a_park_its_owner_ends_keeps_its_recorded_hold(turn):
 
 
 @pytest.mark.parametrize("cause, came", [("owner_input_changed", "mine"), ("owner_input_changed", "carried"),
-                                         ("quiet_selection_lost", "")])
+                                         ("owner_input_changed", "chosen"), ("quiet_selection_lost", "")])
 def test_a_resumed_candidate_hold_is_attributed_to_the_resume(tmp_path, cause, came):
     from ouroboros.loop_messages import owner_source_sha256, void_unread_answers
     from tests.test_acceptance_preparation_loop import _delivery_ctx
@@ -248,17 +248,38 @@ def test_a_resumed_candidate_hold_is_attributed_to_the_resume(tmp_path, cause, c
     if came == "mine":
         candidate.owner_source_sha256 = owner_source_sha256(registry._ctx)
         registry._ctx._owner_directives = [{"source": "owner", "content": "A newer requirement"}]
-    elif came == "carried":  # a row carried to a helper moves no hash: the drain that showed it marked the answer
+    elif came:  # a row carried to a helper moves no hash: the drain that showed it marked the answer
         void_unread_answers(registry._ctx)
+        if came == "chosen":  # its finish, whose diagram repair was cut
+            registry._ctx._completion_selected = {"action": "finish", "answer_sha256": candidate.content_sha256}
     else:
         candidate.quiet = True  # a wake's silent selection, lost with its execution id
 
     assert loop._finalize_loop_candidate(None, limit_ctx, registry, lambda *_a, **_k: None,
                                          resume_candidate=True) is None
 
+    # The next words are the model's own again: an older choice never ends the work over them, and it is told so.
+    assert getattr(registry._ctx, "_completion_selected", None) is None
+    assert ("The answer was not sent." in str(limit_ctx.messages)) is (came == "chosen")
     [row] = holds(tmp_path)
     assert facts(row) == (1, "resume", cause, None, sha("Saved answer"))
     assert row["task_id"] == "parent1" and row["candidate_revision"] == candidate.revision
+
+
+def test_a_selection_a_note_holds_takes_its_decision_over_a_running_review_with_it(tmp_path):
+    """A finish chosen over a running review was cut by a restart and is held for an agent's note alone. The next answer
+    may be another one: it needs a decision of its own, and no selection is owed for it, a second restart included."""
+    from ouroboros.loop_completion_schema import hold_selection_for_context
+    from tests.test_acceptance_preparation_loop import _delivery_ctx
+
+    trace = {"tool_calls": [], "reasoning_notes": []}
+    registry, limit_ctx = _delivery_ctx(tmp_path, trace)
+    candidate = loop._replace_delivery_candidate(registry, limit_ctx, trace, "Answer A", control="selected")
+    registry._ctx._completion_selected = {"action": "finish", "pending_review": "finish"}
+    registry._ctx._acceptance_pending_review_choice = "finish"
+    hold_selection_for_context(registry, limit_ctx, origin="selection", arm=False)
+    assert registry._ctx._completion_selected is None and registry._ctx._acceptance_pending_review_choice == ""
+    assert candidate.finalization_control == "candidate" and not registry._ctx._delivery_control_required
 
 
 def test_a_later_hold_names_the_current_candidate_never_an_earlier_held_response(turn, monkeypatch):
@@ -441,8 +462,13 @@ def test_a_stop_pressed_beside_new_words_still_ends_the_work_whichever_drain_rea
     if pressed == "stop_now":
         assert len(turn.calls) == 1 and "no further work was done" in text
         return
-    assert text == ("Before the words." if unanswered else "After the words.") and len(turn.calls) == 2
-    assert ("has not read them" in str(usage.get("terminal_host_notice"))) is unanswered
+    assert len(turn.calls) == 2
+    if unanswered and words == "mine":  # the host's own line, over the answer it could not have renewed
+        assert text.startswith("⚠️ The owner requested finalize-then-stop; no final answer could be produced")
+        assert text.endswith("\n\nThe last complete answer, written before the newest words arrived:\n\nBefore the words.")
+    else:
+        assert text == ("Before the words." if unanswered else "After the words.")
+        assert ("UNREAD WORDS" in str(usage.get("terminal_host_notice"))) is unanswered
     last = json.dumps(turn.calls[1], ensure_ascii=False)
     assert said in last and "[OWNER_STOP]" in last
 

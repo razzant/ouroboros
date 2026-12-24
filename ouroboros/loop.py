@@ -27,7 +27,8 @@ from ouroboros.tool_policy import CAPABILITY_OMISSION_HEADER, format_capability_
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.llm_claudexor import ModelTurnState
 from ouroboros.model_wait import OWNER_WORDS_WAITING, ModelWaitInterrupted, pause_control_kind
-from ouroboros.loop_completion_schema import append_ordinary_tool_reply, drain_before_completion, refused_door_end, resolve_completion_selection
+from ouroboros.loop_completion_schema import (append_ordinary_tool_reply, drain_before_completion, hold_selection_for_context,
+                                              refused_door_end, resolve_completion_selection)
 from ouroboros._usage_wait import receiver_abandonable
 from ouroboros.held_note_relay import revalidate_restored
 from ouroboros.reply_source import append_opening_reply
@@ -263,6 +264,9 @@ def _finalize_loop_candidate(content, limit_ctx, tools, emit_progress, *, after_
     if resume_candidate and (ctx._delivery_candidate.finalization_control == "owner_revision_required"
                              or ctx._delivery_candidate.overtaken or _owner_generation_changed(ctx)):
         _release_for_owner_followup(ctx, limit_ctx.llm_trace)
+        if getattr(ctx, "_completion_selected", None) is not None:  # its finish, whose diagram repair was cut, goes with it
+            hold_selection_for_context(tools, limit_ctx, origin="resume", words=("owner_input_changed",))
+            return None
         ctx._delivery_candidate.finalization_control = "owner_revision_required"
         if ctx._delivery_candidate.control_episode_seen:
             _arm_delivery_control(tools, limit_ctx, limit_ctx.llm_trace, control="owner_revision_required")
@@ -1373,6 +1377,7 @@ from ouroboros.loop_delivery import (  # noqa: E402, F401 -- intentional public 
     _ensure_explicit_acceptance_binding,
     _forced_unaccepted_binding,
     _live_delivery_candidate,
+    with_kept_answer,
     _current_delivery_candidate,
     _degrade_retained_delivery_candidate,
     _merge_finalization_trace,

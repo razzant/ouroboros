@@ -280,10 +280,12 @@ def record_stopped_completion(trace: dict, request: dict, candidate: DeliveryCan
 
 
 def _void_selection(live: Any, messages: list) -> None:
-    """The kept answer waits for a new choice: nothing selected before may end the work."""
+    """The kept answer waits for a new choice: nothing selected before may end the work, nor lend another answer its
+    decision to finish over a running review."""
     from ouroboros.loop_delivery import _void_presence_completion
 
     live._completion_request = live._completion_selected = None
+    live._acceptance_pending_review_choice = ""
     live._completion_conflict = live._presence_completion_accepted = False
     _void_presence_completion(live, messages)
 
@@ -298,12 +300,15 @@ def hold_selection_for_context(tools: Any, ctx: Any, *, origin: str, words: tupl
 
     _void_selection(tools._ctx, ctx.messages)
     arrived = "new words for this work" if words else "context"
-    kept = getattr(getattr(tools._ctx, "_delivery_candidate", None), "content_sha256", "")
+    candidate = getattr(tools._ctx, "_delivery_candidate", None)
+    kept = getattr(candidate, "content_sha256", "")
     _append_or_merge_user_message(ctx.messages, f"[SYSTEM NOTICE] Completion held: {arrived} arrived after this answer "
                                   "was prepared (shown above). The answer was not sent."
                                   + (f" It is kept as answer_sha256={kept}." if kept and not arm else ""), slot=tools._ctx)
     if arm:
         _arm_delivery_control(tools, ctx, ctx.llm_trace, control="owner_revision_required" if words else "awaiting_control")
+    elif candidate is not None:  # no selection was asked for: a second restart asks for none either
+        candidate.finalization_control = "candidate"
     observe_completion_hold(tools, ctx, origin, *(words or ("agent_note",)))
 
 

@@ -454,6 +454,18 @@ def _live_delivery_candidate(ctx: _RoundLimitContext) -> Optional[DeliveryCandid
     return candidate if isinstance(candidate, DeliveryCandidate) else None
 
 
+def with_kept_answer(ctx: _RoundLimitContext, line: str) -> str:
+    """The host's line of an ending whose call gives nothing, over the complete answer kept so far. An answer that newer
+    words or work overtook is neither lost nor passed off as an answer to them, and the words stay unanswered (a host
+    text never answers: ``unanswered_owner_mail``). A silent answer stays unspoken; a current one goes by itself."""
+    kept = _live_delivery_candidate(ctx)
+    if kept is None or kept.quiet or kept.full_text in line:
+        return line
+    unread = kept.overtaken or delivery_seal._owner_generation_changed(getattr(getattr(ctx, "tools", None), "_ctx", None))
+    since = "the newest words arrived" if unread else "the latest work was done"
+    return f"{line}\n\nThe last complete answer, written before {since}:\n\n{kept.full_text}"
+
+
 def _current_delivery_candidate(
     ctx: Optional[_RoundLimitContext],
     llm_trace: Dict[str, Any],

@@ -798,7 +798,7 @@ def test_a_cold_helper_s_late_held_map_keeps_its_restored_return_addresses(tmp_p
 def test_an_elapsed_deadline_names_the_recovered_clarification_only_for_an_older_answer(tmp_path, monkeypatch, answer):
     """No request follows an elapsed deadline either way. An answer prepared after recovered owner input, stale since
     for other evidence, is not reported as unrevised, nor is a recovery that found no prepared answer at all: the
-    ordinary deadline notice ends those runs."""
+    ordinary deadline notice ends those runs, over the prepared answer where there is one."""
     from datetime import datetime, timedelta, timezone
 
     from ouroboros.loop_completion_schema import drain_before_completion
@@ -829,7 +829,8 @@ def test_an_elapsed_deadline_names_the_recovered_clarification_only_for_an_older
         assert text == "⚠️ The task stopped before it could revise its answer using your recovered clarification."
         assert usage["terminal_origin"] == "host_notice"
     else:
-        assert text == "⚠️ Task reached its deadline; local finalization produced no answer."
+        saved = "\n\nThe last complete answer, written before the latest work was done:\n\nThe chart title is blue."
+        assert text == "⚠️ Task reached its deadline; local finalization produced no answer." + saved * (answer == "revised")
 
 
 @pytest.mark.parametrize("recovered", [False, True])
