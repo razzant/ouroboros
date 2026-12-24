@@ -20,6 +20,8 @@ Some choices are not saved through `/api/settings` but through server routes of 
 
 `settings_model_rules.js` opens the rules that choose a model for new work (`models/rules`) and, for each skill, the one model that its own tools may ask (`models/skill/<name>`). Before my human confirms, the form shows which provider would receive which text (DESIGN §7 "Settings"; §7 of this book).
 
+**Choosing a model.** `model_chooser.js` suggests models but keeps the field editable, so an unknown id can stay or be typed. Its list and the live list of model sources share one way of placing a popup. In the model editors some choices from a fixed set, such as the account, are native selects.
+
 **How long prompts stay cached.** One setting on the page Models, `OUROBOROS_PROMPT_CACHE_TTL`, says how long Anthropic's routes are asked to keep the stable part of a prompt cached, for works, reviews and Safety alike. It is one hour unless my human chooses another. With the choice Default no duration is sent, except that Safety still asks for one hour (§7).
 
 **Web search** can go through a built-in source or a skill. If a skill is chosen, the model that was saved for the built-in search is kept but not used. Before it saves, the page asks the server for a preview of where searches would go. If a skill would send the searches to an address that my human has not confirmed yet, or if the skill or its address has changed since then, Save first opens a dialog. The dialog shows only the server's name and port and says when part of the address is hidden. After a change, it also says why it asks again. My human's confirmation there covers the whole address. A source that is already confirmed can be chosen again without the dialog (CLIENT_CONTRACT §9).

@@ -215,6 +215,12 @@ If a complete list no longer names a root, or a complete list of members no long
 
 **Reasons are given once.** `taskReasonDetail` and `_completion_verdict` compose the reasons. An approval hides no failure. An older record's limit that ended the work before review is named once. The answer after Wrap up adds no warning, and a Stop names who asked for it (`owner_stop_origin`). Only `request_origin.kind="agent_task"` proves that another task cancelled this one, because `requested_by` may name the root that was stopped (`cancelCauseClauses`, `cancel_cause_clauses`). `task_reason_words.js` and `tool_error_words.py` supply the words, never the state. The short System row in Main that ends a work, and the one line of a card, give the cause without the details that ask nothing of the reader, for example that nothing examined the result; the row also leaves out the number of files left over (`cause`). A reason for which there are no words yet is kept in that row and that line as its code (`undescribed`). The saved text and the card's Details stay full. The short form, `completion_notice`, is made by `terminal_projection` from the recorded facts of the ending and not from that text (CLIENT_CONTRACT §6). A card in a Project shows a recorded failure of a provider even before the work has a title.
 
+**When a work has ended,** these modules fill its card:
+- `settled_card.js`: `syncSettledItems` updates the Files, Continue, model handover (`model_handover.js`) and review (`review_gate_card.js`) parts of a card from one task detail.
+- `result_files.js`: the Files row. Files from earlier copies are listed one by one, even if the ZIP of their folder cannot be built. When the newest saved copy is missing, the row says so and puts the files from earlier copies first. A file whose POSIX name is not valid text is shown without a link, and a question shows only the materials that have an address.
+- `history_retention.js`: how far the history of a task has been saved, for Chat and Logs. A storage problem is shown on the card; ordinary saving stays in the details and never changes the outcome of the task.
+- `task_continue.js`: Continue, as the host's `continuation_offer` allows it (§6). Each task has one stored nonce, so a retry cannot start a second successor. After `hard_limit_reached` there is no Continue, so no press can buy another model call.
+
 ### Child cards and executor presentation
 
 Each helper has its own card, keyed by its task id. It starts closed unless the saved preference `nested_subagents_expanded`, set only through `POST /api/ui/preferences`, opens it. A card that my human opened or closed keeps that state as long as the page holds the card. A helper's card stands inside its parent's card, but its answer stays on its own card. A review creates no helper card.
@@ -245,9 +251,15 @@ A card's **Reviews** show skill, plan, result and repository reviews, each from 
 
 ### Stop and cancel controls
 
-A card shows the controls the server offers for its work, and the card in Main takes them from the work's room. A Stop without a server offer needs the host's permission to cancel; a card's looks never grant it. A menu can outlive its offer, so each press checks the offer again (`work_status.js`, `chat_row_menu.js`). Direct turns follow the same rules (§5).
+`task_control_menu.js` draws the controls of a work, in the chat and in Activity alike. **Wrap up** asks for a final answer and stops, **Hurry up** asks to finish soon, **Pause** holds the work until **Resume**, **Stop now** ends at once, **Stop earlier attempt** ends an earlier attempt's leftover helpers, and **Close** ends saved work past its deadline.
+
+For a work that the server lists, the page offers only the controls listed with it, and it shows a refusal in the server's words; the card in Main takes them from the work's room. A Stop without a server offer needs the host's permission to cancel; a card's looks never grant it. A menu can outlive its offer, so each press checks the offer again (`work_status.js`, `chat_row_menu.js`). A press repeated after a lost answer carries the same `request_id` or `stop_action_id`, so it stays one action. Direct turns follow the same rules (§5).
 
 A Stop asks to stop the whole tree (`cascade:true`). **Wrap up**, and **Stop now** while the end is not confirmed, are answered with 202 and stay pending. A result that was already saved wins. The reason line comes from `cancel_origin` through `taskReasonDetail`.
+
+Only a root can be paused, and its helpers with it. The Pause keeps its id while the answer is uncertain or says `latch_pending` (saved, not yet in force), until the Pause is confirmed or a Resume is accepted.
+
+The page marks work that Close can end as `Deadline expired` (`ouroboros/gateway/task_close.py`). Close is sent and retried with the `close_expired` token of its offer, never with the id of a Stop, and it has nothing to do with Panic (§9).
 
 ### Turning a card into a Project
 
