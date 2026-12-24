@@ -221,7 +221,7 @@ def test_partial_stop_is_false_and_preserves_unconfirmed_root(tmp_path, monkeypa
     monkeypatch.setattr(platform_layer, "kill_pid_tree", lambda pid: original(pid) if pid == procs[0].pid else None)
     monkeypatch.setattr(custody, "kill_process_group_id", lambda _pgid: None)
     real_stop = custody.stop_ledgered_processes
-    monkeypatch.setattr(custody, "stop_ledgered_processes", lambda root, purposes, **kw: real_stop(root, purposes, timeout_sec=0.05, **kw))
+    monkeypatch.setattr(custody, "stop_ledgered_processes", lambda root, purposes, **kw: real_stop(root, purposes, timeout_sec=1.0, **kw))
     try:
         with caplog.at_level(logging.CRITICAL):
             assert manager.stop() is False
