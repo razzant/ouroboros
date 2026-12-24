@@ -486,14 +486,12 @@ def held_run_lines(observation: Dict[str, Any]) -> str:
     lines = ""
     for row in (row for row in observation.get("runs") or [] if isinstance(row, dict)):
         state, outcome = str(row.get("state") or ""), str(row.get("stop_outcome") or "")
-        if state == EXTERNAL_RUNNING and row.get("terminal_state"):  # an open row whose engine terminal was observed
-            lines += (f"\n- {_name(row)}: ended ({row['terminal_state']})"
-                      + ("; its output awaits collection" if row.get("terminal_source") else ""))
-            continue
-        lines += (f"\n- {_name(row)}: {state}" + ("; its output awaits collection" if outcome == "awaiting_collection" else
-                                                  f" (stop outcome: {outcome})" if outcome else "")
+        ended = state == EXTERNAL_RUNNING and str(row.get("terminal_state") or "")  # its engine terminal was observed
+        owed = outcome == "awaiting_collection" or ended and row.get("terminal_source") and not row.get("output_complete")
+        lines += (f"\n- {_name(row)}: " + (f"ended ({ended})" if ended else state)
+                  + ("; its output awaits collection" if owed else f" (stop outcome: {outcome})" if outcome else "")
                   + ("; independent review that cannot change this work" if row.get("independent_review") is True else
-                     "" if state in {EXTERNAL_STOP_CONFIRMED, "terminal"} else
+                     "" if ended or state in {EXTERNAL_STOP_CONFIRMED, "terminal"} else
                      f"; {NO_SECOND_WRITER if state == EXTERNAL_RUNNING else MAY_STILL_RUN}"))
     if observation.get("custody_read", "ok" if "runs" in observation else "failed") != "ok":
         lines += f"\n- custody could not be read, so another run of this work may still be going: {ANY_MAY_STILL_RUN}"

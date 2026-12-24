@@ -404,12 +404,14 @@ def test_a_terminal_whose_output_custody_still_owes_is_not_reported_as_having_no
     none = lines["- run run-none (codex)"]
     assert "no retained output recorded" in none and "not collected yet" not in none
     # A crash's or a restart's return reads the open rows alone: one the engine already ended is no running writer there.
-    row = {"task_id": "t", "route_id": "codex", "terminal_source": {"sha256": "a" * 64}}
+    row = {"task_id": "t", "route_id": "codex", "terminal_state": "succeeded", "terminal_source": {"sha256": "a" * 64}}
     with store.open_store(tmp_path, write=True) as txn:
-        txn.put_custody("run-ended", {"run_id": "run-ended", **row, "terminal_state": "succeeded"}, state=current.HELD)
+        txn.put_custody("run-ended", {"run_id": "run-ended", **row}, state=current.HELD)
+        txn.put_custody("run-kept", {"run_id": "run-kept", **row, "output_complete": True}, state=current.HELD)
         txn.put_custody("run-live", {"run_id": "run-live", "task_id": "t", "route_id": "codex"}, state=current.HELD)
     said = held_run_lines(observe_task_runs(tmp_path, "t", request_stop=False)).splitlines()
     assert sorted(filter(None, said)) == ["- run run-ended: ended (succeeded); its output awaits collection",
+                                          "- run run-kept: ended (succeeded)",
                                           "- run run-live: running; never start a second writer over it"]
 
 
