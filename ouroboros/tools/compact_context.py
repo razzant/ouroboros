@@ -1338,7 +1338,7 @@ def get_tools() -> List[ToolEntry]:
                             "Besides my notes only these parts stay, by unit_id from inspect; every other that can "
                             "fold does, restored sources too.")},
                         "replace_note_ids": {"type": "array", "items": {"type": "string"}, "description": (
-                            "Earlier notes (with their fold calls) or restored sources this note now covers and "
+                            "Earlier notes (their fold calls may go too) or restored sources this note now covers and "
                             "replaces, keeping their addresses; by receipt id (view:...) or inspect unit_id.")},
                         "restore_unit_refs": {"type": "array", "items": {"type": "object", "properties": {
                             "checkpoint_ref": {"type": "object"}, "unit_id": {"type": "string"}, "raw_sha256": {"type": "string"}},
