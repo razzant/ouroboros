@@ -389,6 +389,124 @@ def test_early_tray_panic_latches_stop_and_exits_even_when_persistence_fails(set
 
 
 
+def _saved_panic_watch(monkeypatch, tmp_path, *, at_start, server=None, lifecycle=None, begun=True, before=lambda _flag: None):
+    """``watch_saved_panic`` over a real data folder: ``(what it did, its events)``; the stop and the exit are recorders."""
+    from ouroboros import config, launcher_bootstrap, server_control
+    from ouroboros.launcher_server_reaper import PanicExit
+
+    done, written, shutdown, exiting = [], [], threading.Event(), PanicExit()
+
+    def stop(_mind, *, data_dir, panic_exit_code, log):
+        done.append((data_dir, panic_exit_code, shutdown.is_set()))
+        assert server_control._panic_input_saved(data_dir)  # as the real one does before its exit
+
+    flag = tmp_path / "state" / "panic_stop.flag"
+    flag.parent.mkdir(exist_ok=True)
+    before(flag)
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(lb, "SAVED_PANIC_GRACE_SEC", 0.05)
+    monkeypatch.setenv("OUROBOROS_PANIC_AT_START", at_start(flag))
+    monkeypatch.setattr(platform_layer, "kill_process_tree", lambda proc: done.append(("server", proc.pid)))
+    monkeypatch.setattr(platform_layer, "request_process_tree_kill", lambda proc, **_kw: done.append(("server", proc.pid)))
+    monkeypatch.setattr(launcher_bootstrap, "stop_bootstrap_commands", lambda **_kw: done.append("bootstrap") or [])
+    monkeypatch.setattr(server_control, "_PANIC_INPUTS", {})
+    monkeypatch.setattr(server_control, "_write_panic_flag", written.append)
+    monkeypatch.setattr(server_control, "execute_panic_stop", stop)
+    starting = lifecycle and threading.Thread(target=lifecycle, args=(shutdown, done), daemon=True)
+    if starting and begun:
+        starting.start()
+    watch = lb.watch_saved_panic(shutdown, lambda: (server, None), exiting, lambda: starting)
+    return SimpleNamespace(done=done, written=written, shutdown=shutdown, exiting=exiting, flag=flag, watch=watch,
+                           starting=starting)
+
+
+def _place_panic(flag):
+    """As ``core-control panic`` and ``installation_stop.write_panic_input`` do: a new file takes the name."""
+    placing = flag.with_name(".placing")
+    placing.write_bytes(b"panic")
+    os.replace(placing, flag)
+
+
+def _as_start_saw_it(flag):
+    entry = os.stat(flag)
+    return f"{entry.st_ino} {int(entry.st_mtime)}"
+
+
+@pytest.mark.parametrize("state", ["core hangs", "app is built", "build never ends", "build not begun", "nothing yet"])
+def test_a_stop_saved_beside_a_launcher_without_a_tray_is_carried_out_there(monkeypatch, tmp_path, state):
+    """Android's Stop while the core starts, or hangs: nothing answers it, and its file alone reaches the launcher. The
+    build of the phone's app before the core sees the latch by itself, so its tree is ended first, in a bounded time."""
+    let_go = threading.Event()
+
+    def build(shutdown, done):
+        shutdown.wait(20)
+        let_go.wait(20 if state == "build never ends" else 0.8)
+        done.append("app build")
+
+    if state == "build never ends":
+        monkeypatch.setattr(lb, "CAPTURED_STOP_WAIT_SEC", 0.05)
+    phone = _saved_panic_watch(monkeypatch, tmp_path, at_start=lambda _flag: "none", begun=state != "build not begun",
+                               lifecycle=build if "buil" in state else None,
+                               server=SimpleNamespace(pid=71, poll=lambda: None) if state == "core hangs" else None)
+    _place_panic(phone.flag)
+    phone.watch.join(10)
+    let_go.set()
+    if phone.starting and phone.starting.ident:
+        phone.starting.join(10)
+    built = {"app is built": ["app build", (tmp_path, 0, True)], "build never ends": [(tmp_path, 0, True), "app build"]}
+    assert phone.done == [*([("server", 71)] if state == "core hangs" else []), "bootstrap",
+                          *built.get(state, [(tmp_path, 0, True)])]
+    assert phone.exiting.is_set(), "every other end of this launcher yields to it"
+    assert phone.written == [], "a Start pressed meanwhile knows this very file; another one would stop it"
+
+
+@pytest.mark.parametrize("told", [True, False], ids=["start-says", "launcher-looks"])
+def test_the_stop_a_start_answers_ends_nothing_and_a_later_one_does(monkeypatch, tmp_path, told):
+    """Start after a Stop: its file still stands, boot then empties it in place. A press after Start is another file,
+    also when it gets the first one's inode number back."""
+    phone = _saved_panic_watch(monkeypatch, tmp_path, before=_place_panic, at_start=_as_start_saw_it if told else lambda _f: "")
+    assert not phone.watch.join(1.3) and phone.watch.is_alive() and phone.done == []
+    phone.flag.write_bytes(b"")  # received
+    assert not phone.watch.join(1.3) and phone.watch.is_alive() and phone.done == []
+    phone.flag.write_bytes(b"panic")  # a new file with the same inode number
+    os.utime(phone.flag, (1, 1))
+    phone.watch.join(10)
+    assert phone.done == ["bootstrap", (tmp_path, 0, True)]
+
+
+@pytest.mark.parametrize("received", [False, True])
+def test_a_stop_pressed_between_start_and_the_launchers_first_look_counts(monkeypatch, tmp_path, received):
+    """Also when the core that was starting took it for the one its Start answers and emptied it: then it is saved again."""
+    seen = []
+
+    def pressed_twice(flag):
+        _place_panic(flag)
+        os.utime(flag, (1, 1))
+        seen.append(_as_start_saw_it(flag))
+        _place_panic(flag)  # seconds later, this process still loading
+        if received:
+            flag.write_bytes(b"")
+
+    phone = _saved_panic_watch(monkeypatch, tmp_path, before=pressed_twice, at_start=lambda _flag: seen[0])
+    phone.watch.join(10)
+    assert phone.done == ["bootstrap", (tmp_path, 0, True)]
+    assert phone.written == ([tmp_path] if received else [])
+
+
+@pytest.mark.parametrize("end", ["panic", "quit"])
+def test_a_launcher_that_is_already_ending_is_not_stopped_twice(monkeypatch, tmp_path, end):
+    """The server took the same press and ended: its launcher's own Panic exit is the one. A Quit ends the watch."""
+    phone = _saved_panic_watch(monkeypatch, tmp_path, at_start=lambda _flag: "none",
+                               server=SimpleNamespace(pid=71, poll=lambda: None))
+    if end == "panic":
+        monkeypatch.setattr(lb, "SAVED_PANIC_GRACE_SEC", 30)
+        assert phone.exiting.claim()  # the lifecycle thread's
+        _place_panic(phone.flag)
+    phone.shutdown.set()
+    phone.watch.join(10)
+    assert not phone.watch.is_alive() and phone.done == []
+
+
 @pytest.mark.parametrize("answer,hidden", [
     ({"state": "on"}, True),
     (OSError("refused"), False),  # a failed read

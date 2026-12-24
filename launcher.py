@@ -103,7 +103,8 @@ from ouroboros.launcher_onboarding import (
 )
 from ouroboros.launcher_background import (Background, DesktopApi, activate_running_instance, background_env, other_copy_line,
                                            request_panic_consciousness_start, request_tray_cleanup,
-                                           restore_tray_after_handoff, stop_tray_before_exit, yield_to_panic_exit)
+                                           restore_tray_after_handoff, stop_tray_before_exit, watch_saved_panic,
+                                           yield_to_panic_exit)
 from ouroboros.launcher_server_reaper import (PanicExit, QuitEngineStop, end_process, kill_runtime_orphans,
                                               reap_same_install_strays as _reap_same_install_strays_impl)
 from ouroboros.launcher_startup_failure import CrashFuse, FailurePageApi, StartOutput, StartupFailure, log_hint, show_git_required
@@ -1188,7 +1189,8 @@ def main(argv=()):
         decorate = None if windows_icon is None else lambda window: attach_windows_window_icon(window, windows_icon)
         attach_every_window(webview, decorate=decorate)
 
-    if not acquire_pid_lock():
+    waited = False
+    while not acquire_pid_lock():
         log.error("Another instance already running.")
         if other_copy := ("" if options.launch_intent == "automatic" or _headless else other_copy_line(PID_FILE, PORT_FILE, _bundle_dir())):
             _already_running_window(other_copy)  # then the running window comes forward, as before
@@ -1203,6 +1205,9 @@ def main(argv=()):
             while time.time() < deadline and not _wait_for_server(port, timeout=1.0):
                 time.sleep(0.5)
                 port = _read_port_file()
+            if _external_ui and not waited and time.time() >= deadline:
+                waited = True  # nothing served there: a Stop was ending that launcher, and this Start is the newer word
+                continue
             existing_url = f"http://127.0.0.1:{port}"
             print(f"Ouroboros is already running at {existing_url}", file=sys.stderr)
             # Desktop-icon launches have no visible stderr, so the notice
@@ -1269,6 +1274,8 @@ def main(argv=()):
         background.listen(PID_FILE)
         atexit.unregister(finalizer)  # after CLR's unload registration: dispose the icon while CLR still lives
         atexit.register(finalizer)
+    elif os.environ.get("OUROBOROS_PRESENTATION") == "android_app":  # until a core answers, Stop there is a saved file
+        watch_saved_panic(_shutdown_event, lambda: (_agent_proc, _agent_job), _panic_exiting, lambda: _quit.lifecycle)
     if _shutdown_event.is_set():
         return  # Early Panic owns persistence and exit; bootstrap must not start beside it.
 

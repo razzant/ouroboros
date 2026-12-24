@@ -8,6 +8,27 @@ entry="$base/bin/enter-linux"
 action=${1:-status}
 intent=${2:-owner}
 case "$intent" in owner|automatic) ;; *) echo 'Invalid launch intent' >&2; exit 2;; esac
+flag="$data/state/panic_stop.flag"
+if [ "$action" = panic ]; then
+  # Stop, saved before the core is asked: Panic's input for this installation, placed whole under its one name
+  # (installation_stop.panic_input_path). The launcher of a core that is starting, or hangs, ends it by this file
+  # (launcher_background.watch_saved_panic). It needs no port, Linux entry or body file; a port it can read it says,
+  # so the app asks the core without a second root call.
+  mkdir -p "$data/state"
+  placing="$data/state/.panic_stop.flag.$$"
+  printf panic > "$placing"
+  mv -f "$placing" "$flag"
+  port=$(cat "$port_file" 2>/dev/null) || port=
+  case "$port" in ''|*[!0-9]*|??????*) port=0 ;; esac
+  if [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; then echo "saved $port"; else echo saved; fi
+  exit 0
+fi
+# What stands at that name when Start is pressed is what that Start answers; a file placed after it is a Stop of this
+# very start. The app asks for it first (``stood``), looks whether its Start still is the newest press, and hands it on.
+# Empty when this shell cannot tell: the launcher then looks itself, a few seconds later.
+stood=${3-none}
+if [ "$#" -lt 3 ] && [ -e "$flag" ]; then stood=$(stat -c '%i %Y' "$flag" 2>/dev/null) || stood=; fi
+if [ "$action" = stood ]; then echo "$stood"; exit 0; fi
 port=8765
 if [ -f "$port_file" ]; then port=$(cat "$port_file"); fi
 case "$port" in ''|*[!0-9]*) echo 'Invalid runtime port' >&2; exit 2;; esac
@@ -37,7 +58,6 @@ panic_pending() {
   fi
   # The raw read, by the reader's own rules (#5015): no entry is no Panic, one it cannot read is Panic (fail
   # closed), and so is anything but a regular file, never read (a FIFO would block).
-  flag="$data/state/panic_stop.flag"
   if [ ! -f "$flag" ]; then
     if absent "$flag"; then return 1; else return 0; fi
   fi
@@ -53,11 +73,25 @@ panic_pending() {
     case "$byte" in 09|0a|0b|0c|0d|20) ;; *) return 1;; esac
   done
 }
+# A saved server receipt and a saved Stop are both historical state: only the actual loopback endpoint says whether a
+# core is live. A reboot can leave the receipt behind after its PID has disappeared; a hung core outlives a Stop
+# until its launcher ends it.
+say_probe() {
+  if [ ! -x "$entry" ]; then echo 'Live core probe: unavailable (Linux entry is not installed).'
+  elif probe_core; then echo "Live core probe: healthy at http://127.0.0.1:$port"
+  else echo 'Live core probe: no healthy core at the recorded endpoint.'
+  fi
+}
 case "$action" in
   port) echo "$port" ;;
   status)
     if panic_pending; then
-      echo 'Stopped with Panic. Use Start to resume.'
+      probe=$(say_probe)
+      case "$probe" in
+        *'healthy at'*) echo 'The stop is saved, but the core still answers: it has not ended yet.' ;;
+        *) echo 'Stopped with Panic. Use Start to resume.' ;;
+      esac
+      echo "$probe"
     else
       echo "Recorded runtime endpoint: http://127.0.0.1:$port"
       # Report the host APK the update receipt last verified as installed. The
@@ -70,20 +104,7 @@ case "$action" in
         echo "Android host APK: ${host_name:-unknown} (versionCode ${host_code:-unknown})"
         echo 'Last verified installed APK from the update receipt; not Git HEAD, and not proof that every process already runs this code.'
       fi
-      # A saved server receipt is historical state.  Probe the actual loopback
-      # endpoint before describing the core as live; a reboot can leave the
-      # receipt behind after its PID has disappeared.
-      probe="unavailable"
-      if [ -x "$entry" ] && probe_core; then
-        probe="healthy"
-      elif [ -x "$entry" ]; then
-        probe="not_healthy"
-      fi
-      case "$probe" in
-        healthy) echo "Live core probe: healthy at http://127.0.0.1:$port" ;;
-        not_healthy) echo 'Live core probe: no healthy core at the recorded endpoint.' ;;
-        *) echo 'Live core probe: unavailable (Linux entry is not installed).' ;;
-      esac
+      say_probe
       if [ -f "$data/state/server_process.json" ]; then
         echo 'Saved server receipt (historical; not proof of a live process):'
         cat "$data/state/server_process.json"
@@ -110,11 +131,12 @@ case "$action" in
       OUROBOROS_DATA_DIR=/opt/ouroboros/data \
       OUROBOROS_SETTINGS_PATH=/opt/ouroboros/data/settings.json \
       OUROBOROS_PRESENTATION=android_app \
+      OUROBOROS_PANIC_AT_START="$stood" \
       /opt/ouroboros/venv/bin/python /opt/ouroboros/repo/launcher.py \
       --no-ui --launch-intent "$intent" \
       --host-update /opt/ouroboros/repo/android/bootstrap/update-host \
       --seed-bundle /opt/ouroboros/launcher/current \
       </dev/null >>"$base/bootstrap/host-launch.log" 2>&1 &
     echo starting ;;
-  *) echo 'Usage: core-control start|port|status [owner|automatic]' >&2; exit 2 ;;
+  *) echo 'Usage: core-control start|stood|panic|port|status [owner|automatic]' >&2; exit 2 ;;
 esac
