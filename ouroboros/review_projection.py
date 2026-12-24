@@ -356,7 +356,8 @@ def _ledger_seat_actor(seat: Dict[str, Any], record: Dict[str, Any]) -> Dict[str
         findings += listed
         counted[part] = {"status": str(answer.get("status") or ""), "verdict": str(answer.get("verdict") or ""),
                          "findings": len(listed), "critical": int(answer.get("critical") or 0),
-                         "coverage": str(answer.get("coverage") or "")}
+                         "coverage": str(answer.get("coverage") or ""),
+                         **({"uncounted": len(lost)} if (lost := answer.get("discarded")) else {})}
     contributes = status in _LEDGER_PARSE and not seat.get("additional")
     ref = next((item.get("ref") for item in seat.get("source_refs") or []
                 if isinstance(item, dict) and item.get("role") == "observability_response"), None)

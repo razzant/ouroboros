@@ -178,6 +178,32 @@ test('no aggregate or seat token reaches a row: every reduction reads in the sha
     assert.equal(reviewStateWords('2 objections may hold'), '2 objections may hold');
 });
 
+test('a reviewer who answered in words reads as answered, with its own words and no vote', () => {
+    const unread = { slot_id: 'words', model: '', requested_model: 'vendor/model', transport_status: 'success', parse_status: 'malformed',
+        semantic_verdict: '', reported_cause: 'I reviewed NOTHING: every read was denied.', executions: [{ kind: 'api', model: 'vendor/model' }],
+        sources: [{ role: 'response', part: 'result', status: 'retained', sha256: 'b'.repeat(64) }] };
+    const html = open(reviewGroupsFromTaskDetail(detail({ aggregate_signal: 'QUORUM_FAILED', actors: [unread, panel.actors[1], panel.actors[2]] })));
+    assert.match(seat(html, 'words'), /data-tone="warn">answered without a readable verdict<\/span>/);
+    assert.match(seat(html, 'words'), /<span class="review-line-text">I reviewed NOTHING: every read was denied\.<\/span>/);
+    assert.doesNotMatch(seat(html, 'words'), /Engine report|no readable answer|unavailable/);
+    assert.match(seat(html, 'words'), /aria-label="Read vendor\/model answer">Read<svg/);
+    assert.match(html, /<span class="review-check-meta">[^<]*1 of 3 counted answered · 1 without a readable verdict · 1 unavailable<\/span>/);
+    // The count of a wave still running says the same, and an answer nobody saved stays unavailable.
+    const late = { slot_id: 'late', operation_state: 'in_flight', transport_status: 'pending', parse_status: 'none' };
+    const pending = open(reviewGroupsFromTaskDetail({ task_id: 'task-a', status: 'running', review_projection: { panels: [
+        { ...panel, record_state: 'pending', aggregate_signal: 'NOT_PERFORMED', actors: [unread, late] }] } }));
+    assert.match(pending, /data-tone="warn">in progress · 0 of 2 answered · 1 without a readable verdict</);
+    assert.equal(seatStateView({ ...unread, sources: [] }, panel).word, 'unavailable');
+});
+
+test('rows a reviewer stated beside its verdict that nobody could count are numbered on its line', () => {
+    const failed = { ...panel.actors[0], semantic_verdict: 'FAIL', transport_status: 'success', parse_status: 'valid',
+        answers: { change: { status: 'responded', verdict: 'FAIL', findings: 1, critical: 1, uncounted: 2 } } };
+    const html = open(reviewGroupsFromTaskDetail(detail({ actors: [failed, panel.actors[1], panel.actors[2]] })));
+    assert.match(seat(html, failed.slot_id), /<span class="review-seat-meta">[^<]*2 not counted/);
+    assert.doesNotMatch(seat(html, panel.actors[1].slot_id), /[0-9] not counted/);
+});
+
 test('an owed seat reads with the existing wait owners, never a second definition', () => {
     const settled = { record_state: 'settled' };
     const pending = { record_state: 'pending' };

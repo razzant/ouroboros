@@ -300,39 +300,36 @@ def test_narrative_findings_pass_through_strict_untouched(tmp_path, fake_route):
 
 
 def test_strict_requires_the_whole_answer_never_an_embedded_array(tmp_path, fake_route):
-    """A transcript that merely CONTAINS a JSON array is not a verdict.
-
-    ``_strictly_parseable`` used to SCAN with ``extract_json_array``, so a
-    refusal that quoted the contract's own example was passed through
-    byte-identical as a TRUSTED ``strict`` verdict and the extraction rail never
-    ran. Downstream that is not cosmetic: the quoted example carries ``item`` and
-    ``verdict`` keys, so the actor projected ``parse_status='valid'`` /
-    ``semantic_verdict='PASS'`` — a clean quorum vote from a session that
-    reviewed nothing.
-    """
-    from ouroboros.review_execution import _strictly_parseable
-
+    """A transcript that merely CONTAINS a JSON array is not a verdict, neither here nor at the gate's reader after
+    it: a refusal that quoted the contract's own example became a clean quorum vote from a session that reviewed
+    nothing, even where the light model had just answered UNEXTRACTABLE."""
     refusal = (
         'I reviewed NOTHING: the sandbox denied every read. The contract asked '
         'for entries like [{"item": "P1 honesty", "verdict": "PASS", '
         '"severity": "advisory", "reason": "example only"}]. Please re-run.'
     )
-    assert not _strictly_parseable(refusal)
+    # The bare payload — the shape the contract actually asks for — is strict, and so is the same payload in one
+    # fence: neither spends a light call, on a live read or on a free collection.
+    for whole in ('[{"item": "x", "verdict": "FAIL"}]', "[]", '```json\n[{"item": "x", "verdict": "FAIL"}]\n```'):
+        for live in (True, False):
+            llm = FakeLLM(reply="UNEXTRACTABLE")
+            assert canonicalize_session_verdict(whole, conformance_passed=False, llm=llm, allow_extraction=live) == (
+                whole, "strict", {})
+            assert llm.calls == []
+    assert canonicalize_session_verdict(refusal, conformance_passed=False, allow_extraction=False)[1] == "parse_unavailable"
 
-    # The bare payload — the shape the contract actually asks for — stays strict.
-    assert _strictly_parseable('[{"item": "x", "verdict": "FAIL"}]')
-    assert _strictly_parseable("[]")
-
-    # End to end: the refusal reaches extraction instead of being trusted, and
-    # UNEXTRACTABLE keeps the raw narrative rather than inventing a verdict.
+    # End to end: the refusal reaches extraction instead of being trusted, UNEXTRACTABLE keeps the raw narrative
+    # rather than inventing a verdict, and the seat's stored answer is its words, no vote.
     fake_route.manifest_capabilities = {}
     fake_route.detail = _terminal_detail(refusal)
     llm = FakeLLM(reply="UNEXTRACTABLE")
-    result = run_review_request(_agent_request(), slots=[_agent_slot()],
+    result = run_review_request(_agent_request(policy={"parts": ["result"], "output_shape": "array"}), slots=[_agent_slot()],
                                 drive_root=tmp_path, llm=llm)
     actor = result.actors[0]
     assert actor["usage"]["verdict_method"] == "unparsed"
     assert len(llm.calls) == 1  # extraction was consulted, not short-circuited
+    assert (actor["outcome"]["status"], actor["outcome"]["verdict"], actor["raw_text"]) == ("parse_failure", "", refusal)
+    assert actor["quorum_contribution"] is False and result.aggregate_signal != "PASS"
 
 
 def test_extraction_never_fabricates_a_clean_verdict():
@@ -346,12 +343,25 @@ def test_extraction_never_fabricates_a_clean_verdict():
     assert method == "unparsed"
 
 
-def test_a_fenced_verdict_stays_unparsed_at_this_layer():
-    """Disclosed residual (audit 2026-08-05): a verdict wrapped in a ```json
-    fence that only the coordinator's downstream scanner parses is telemetered
-    `unparsed` HERE — labeling it would need a duplicate parser (drift) or a
-    backward import of the coordinator (the one-way seam ARCHITECTURE pins).
-    The refusal-quoting-an-array case also stays `unparsed`."""
+@pytest.mark.parametrize("reply", ["Cannot return [] for an incomplete review.", "Here it is: []", "I return [] here.",
+                                   '[{"item": "x", "verdict": "FAIL", "reason": "a race"}]', '[{"item": "x"}]'])
+def test_the_light_models_own_words_are_no_reading(reply):
+    """Its reply is a verdict only as a whole answer whose every row the gate reads: words that mention ``[]`` were a
+    clean verdict, and a FAIL that lost its weight was a passing note. A refusal word inside a finding is a finding."""
+    words = "The lock is dropped on the error path; I would not ship this."
+    assert canonicalize_session_verdict(words, conformance_passed=False, llm=FakeLLM(reply=reply))[:2] == (words, "unparsed")
+    kept = {"item": "UNEXTRACTABLE path", "verdict": "FAIL", "severity": "critical", "reason": "a race"}
+    for rows in ([kept], [kept, {"item": "docs", "verdict": "FAIL", "reason": "its weight is lost"}]):  # as in its own list
+        reply = json.dumps(rows)
+        assert canonicalize_session_verdict(words, conformance_passed=False, llm=FakeLLM(reply=reply))[:2] == (
+            reply, "light_model_extraction")
+    for reply in ('{"change": []}', '{"change": [], "coupling": []}'):  # contract B's form with no question answered in it
+        assert canonicalize_session_verdict(words, shape="two_part", conformance_passed=False,
+                                            llm=FakeLLM(reply=reply))[:2] == (words, "unparsed")
+
+
+def test_words_around_a_fenced_list_go_to_the_light_model_and_stay_words_without_it():
+    """A story with a fenced list inside is words: one extraction is asked, and its refusal leaves the story as it is."""
     llm = FakeLLM(reply="UNEXTRACTABLE")
     fenced = (
         "Review complete. My findings:\n```json\n"
