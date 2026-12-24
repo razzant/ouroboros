@@ -296,7 +296,7 @@ def sent_as(ctx, tools, plan) -> dict:
 
     waiter = current_model_wait()
     role, account = task_model_binding({"model_role": getattr(ctx, "model_role", ""), "task_metadata": getattr(tools._ctx, "task_metadata", {})},
-                                       context_fit_plan=plan, overrides=waiter.overrides if waiter else None)
+        context_fit_plan=plan, overrides=waiter.overrides if waiter else None, send_route=(ctx.active_model, ctx.active_use_local))
     return {"model_role": role, "credential_profile_id": account}
 
 

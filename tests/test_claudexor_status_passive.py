@@ -139,7 +139,7 @@ def test_source_choices_read_only_the_engines_declared_transports(metadata_engin
     with TestClient(app) as client:
         response = client.get("/api/model-catalog?view=sources")
         assert response.status_code == 200
-        assert response.json() == {"items": [], "errors": [], "model_sources": [source]}
+        assert response.json() == {"items": [], "errors": [], "model_sources": [source], "model_sources_complete": True}
         assert client.get("/api/model-catalog?view=sources&source_id=raw-models").status_code == 400
     assert calls == [("POST", "/v2/handshake", {}), ("GET", "/v2/operations", {}),
                      ("GET", "/v2/model-sources", {"view": "accounts"} if accounts_view else {})]

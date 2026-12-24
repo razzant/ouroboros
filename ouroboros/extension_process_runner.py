@@ -1284,6 +1284,7 @@ def _loaded_content_hash(skill_name: str) -> str:
 
 def _surface_catalog(skill_name: str) -> Dict[str, Any]:
     from ouroboros.extension_loader import get_tool, list_companion_names, list_routes, list_ws_handlers, snapshot
+    from ouroboros.extension_registry_state import _search_adapters
     from ouroboros.extension_routing import registered_routers
 
     snap = snapshot()
@@ -1297,6 +1298,9 @@ def _surface_catalog(skill_name: str) -> Dict[str, Any]:
                 if key != "handler"
             }
             for name in snap.get("tools", [])
+        ],
+        "search_adapters": [
+            {key: _json_safe(value) for key, value in spec.items() if key != "handler"} for spec in _search_adapters.values()
         ],
         "routes": [
             {

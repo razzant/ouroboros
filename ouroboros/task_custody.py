@@ -51,8 +51,9 @@ The fresh family proof, SQLite census and closing handles precede it. The census
 must still attest the same execution-store evidence after its checkpoint. When other work
 moved something under that proof (``drive_use.Overtaken``), the guard and every lock are left
 and proof and Phase B are taken again (``drive_use.MOVE_PROOFS`` in all). Custody
-and mail locks protect the occupant and Continue's loans; frontier locks and an
-addressed store barrier protect the family through the rename. Nothing
+and mail locks protect the occupant and Continue's loans; an addressed store
+barrier protects the family's rows, a Continue's claim among them, through the
+rename, and no lock of another task's is awaited for it. Nothing
 under the queue lock copies or hashes, so Phase A is not atomic with queue admission:
 an owner admitted after its probe can meet the settled attempt's create-only canonical
 files, while the attempt basis refuses the row write and Phase B's probe keeps the
@@ -1540,9 +1541,8 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
                 _require_not_live(occupants, live)
                 marks.append(time.monotonic())
                 with contextlib.ExitStack() as stack:
-                    for member in sorted(set(occupants) | proof.frontier):
-                        timeout = _INTERLOCK_LOCK_TIMEOUT_SEC if member in occupants else 0
-                        if not stack.enter_context(task_custody_lock(canonical, member, timeout_sec=timeout)):
+                    for occupant in occupants:
+                        if not stack.enter_context(task_custody_lock(canonical, occupant, timeout_sec=_INTERLOCK_LOCK_TIMEOUT_SEC)):
                             raise _Retained("custody_busy")
                     for occupant in occupants:
                         if not stack.enter_context(task_mail_lock(canonical, occupant, timeout_sec=_INTERLOCK_LOCK_TIMEOUT_SEC)):

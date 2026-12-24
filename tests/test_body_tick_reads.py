@@ -42,6 +42,7 @@ def runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(body, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     started = body.start_body_runtime(tmp_path, gateway_factory=_no_daemon)
     assert entered.wait(5)
+    started._compact_wait = False  # an engine known to have no shared wait: every owed run is a job of its own
 
     def step():
         """One tick, then every job it submitted to its end (a refused read included)."""

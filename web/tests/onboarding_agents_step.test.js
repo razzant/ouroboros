@@ -68,6 +68,26 @@ function snapshotWith(harnesses) {
     };
 }
 
+test('Setup can use an enabled managed login for a model while other verified profiles still run agents', () => {
+    const roster = snapshotWith(['claude']);
+    roster.profiles.profiles[0].profile.credential_kind = 'oauth_token';
+    const sources = [{ id: 'claude', label: 'Claude Code', credentialHarness: 'claude' }];
+    const connected = connectedHarnesses(roster);
+    assert.deepEqual(connected, ['claude']);
+    const tokenOnly = connectedHarnesses(roster, { models: true });
+    assert.deepEqual(tokenOnly, []);
+    assert.equal(agentsOnlyAccess(connected, sources, tokenOnly), true);
+    assert.match(mainSourceReason(connected, sources, { models: tokenOnly }), /signed in through Claudexor/);
+    const login = snapshotWith(['claude']).profiles.profiles[0];
+    Object.assign(login.profile, { profile_id: 'personal', credential_kind: 'config_dir_login', enabled: false });
+    roster.profiles.profiles.push(login);
+    assert.deepEqual(connectedHarnesses(roster, { models: true }), []);
+    login.profile.enabled = true;
+    const both = connectedHarnesses(roster, { models: true });
+    assert.deepEqual(both, ['claude']);
+    assert.equal(agentsOnlyAccess(connected, sources, both), false);
+});
+
 // ---------------------------------------------------------------------------
 // The ladder.
 // ---------------------------------------------------------------------------
@@ -79,7 +99,8 @@ test('the ladder is three rungs and states the launch gate honestly', () => {
     assert.match(runs.title, /Codex subscription/i);
     assert.match(runs.body, /models and agents without an API key/i);
     assert.match(better.body, /API keys and local models work on their own/i);
-    assert.match(better.body, /Claude Code, Cursor, and Antigravity remain agent connections/i);
+    assert.match(better.body, /Claude Code, Cursor, and Antigravity connect as agents/i);
+    assert.match(better.body, /Claude Code can also supply model roles once you turn that on in Settings › Accounts and keys/i);
     // Rung 3: rotation, in the owner's own terms.
     assert.match(best.body, /rotate/i);
     assert.match(best.body, /window is spent/i);
@@ -180,6 +201,16 @@ const savedRow = (harness, profileId, { enabled = true, verification = 'not_run'
 });
 const roster = (rows) => ({ profiles: { profiles: rows, harnessAccounts: [], accountPools: [] } });
 const codexRow = (html) => html.slice(html.indexOf('data-agent-family="codex"')).split('data-agent-family=')[1];
+
+test('a family the engine declares a model source for says it serves models too', () => {
+    const row = (html, harness) => html.slice(html.indexOf(`data-agent-family="${harness}"`)).split('data-agent-family=')[1];
+    const plain = familyListHtml(snapshotWith([]));
+    assert.match(row(plain, 'claude'), /agent-family-purpose">Agents</);
+    const served = familyListHtml(snapshotWith([]), { modelFamilies: ['codex', 'claude'] });
+    assert.match(row(served, 'claude'), /agent-family-purpose">Models \+ agents</);
+    assert.match(row(served, 'codex'), /agent-family-purpose">Models \+ agents · Recommended</);
+    assert.match(row(served, 'cursor'), /agent-family-purpose">Agents</);
+});
 
 test('an unread roster never carries a remembered profile into the press (the stale account)', () => {
     const snapshot = roster([savedRow('codex', 'fixture-saved')]);

@@ -639,7 +639,7 @@ function navigationHarness({ pendingWork, exitAtOnce = true, stack = false, cove
         ...readAhead,  // app.js imports these (DESIGN "Unread": a message read in another room)
         navState: { activeProjectId: null, mobileDrawerOpen: false },
         projectInstances: new Map(), projectPaintRequests: new Map(), projectReveals: new Map(),
-        lastProjectRows: [project], state: { projectSeenRevision: {} }, mainChat: null,
+        lastProjectRows: [project], state: { projectSeenRevision: {}, projectChatIds: new Set() }, mainChat: null,
         projectPanelTitle: {}, projectPanelBody: {}, ctx: {},
         pageNavigation: { capture: () => { const place = {}; captures.push(place); return place; } },
         layers: { back: () => context.api.close() },

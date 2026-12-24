@@ -22,8 +22,8 @@ bounded timeline windows: text kind, delta, severity and actor stay typed for ev
   that range once; a reader's seq identity keeps it shown once. A terminal replay shows
   only the retained seqs no accepted frame carried (``retained_observations``).
 * **Honest gaps.** Unreadable or missing events inside a served range stay explicit gaps.
-  The body follows the journal through its terminal tail (``Feed.follow``); failed reads keep
-  its cursor for retry. An engine without the stream keeps the window view. The engine's
+  The body follows the journal through its terminal tail (``delegate_feed.Feed``); a broken stream
+  keeps its cursor for the next. An engine without the stream keeps the window view. The engine's
   refusal (``stream_error:<code>``) keeps what it served before it: a retryable one is retried;
   a permanent one is not read again. Later window records name the refused range, pass it
   only after emission, and promise no later read. Retained legacy provisional/final gaps
@@ -848,7 +848,7 @@ def _undelivered(ctx: Any, task_id: str, run_id: str, sources: List[Tuple[int, i
 
 
 def window_observations(ctx: Any, run_id: str, advance: Any, *, after_seq: int):
-    """Replay local words before the fallback window. Only ``Feed.follow`` reads the engine journal, including its
+    """Replay local words before the fallback window. Only the body's feed reads the engine journal, including its
     terminal tail. A refusal names its unread range without promising a later read; no window row owns an exact seq.
     The window commits only after emission."""
     task_id = str(getattr(ctx, "task_id", "") or "")

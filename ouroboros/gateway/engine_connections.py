@@ -894,7 +894,8 @@ def _catalog(name: str) -> Dict[str, Any]:
             identifier = str((source or {}).get("id") or "")
             if not identifier:
                 continue
-            tier_fields = {}
+            # An explicitly empty list is that source's own word on tiers, whether or not it keeps account catalogs.
+            tier_fields = {"processingPreferences": []} if store and source.get("processingPreferences") == [] else {}
             try:
                 if account_view and source.get("accountCatalog") is True:
                     answer = client.list_source_models(identifier, view="accounts")
@@ -938,7 +939,8 @@ def _roster(client: Any) -> Dict[str, Any]:
     ``accounts_state`` ``ok`` with the rows, or ``unread`` with the engine's code, never an empty list for unread.
     A row carries ``location_refused`` only where that engine types Google's refusal of a signed-in Antigravity account
     where it runs on a status it does not call ``stale`` (Claudexor #793, the reader the browser applies to its own
-    rows); its words stay with that engine."""
+    rows); its words stay with that engine. ``credential_kind`` rides only where that engine names one: a model source
+    admits no other kind than its managed sign-in, a session takes any."""
     from ouroboros.gateway.claudexor_passive import roster_error
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
@@ -960,6 +962,7 @@ def _roster(client: Any) -> Dict[str, Any]:
                          "enabled": profile.get("enabled") is not False,
                          "verification": str(status.get("verification") or "unknown"),
                          "availability": str(status.get("availability") or "unknown"),
+                         **({"credential_kind": kind} if (kind := str(profile.get("credential_kind") or "")) else {}),
                          **({"location_refused": True} if refused else {})})
     return {"accounts_state": "ok", "accounts": accounts}
 

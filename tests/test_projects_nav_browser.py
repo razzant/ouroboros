@@ -1845,3 +1845,36 @@ def test_an_open_row_menu_says_a_name_another_window_gave_and_its_shown_command_
     page.keyboard.press("Enter")
     until(page, lambda: registry.get_project(root, "newer")["name"] == "Garden notes, spring")
     assert writes == [["/api/projects/newer/update", {"name": "Garden notes, spring"}]], writes
+
+
+def test_rename_can_adopt_the_shown_fallback_without_resending_an_ordinary_name(pins_ui):
+    from ouroboros.project_admission import named_project_view
+
+    ui, root, control = pins_ui, pins_ui["root"], pins_ui["control"]
+    title = ("Планы для сада и яблоневого участка " * 3).strip()
+    pid = named_project_view(root, title)["project_id"]
+    registry.create_project(root, pid, name=title, chosen_from=title, origin="owner_ui")
+    display = title[:79].rstrip() + "…"
+    page = ui["make_page"]()
+    read_state(ui, page)
+    expect()(row(page, pid).locator('.nav-row-label')).to_have_text(display)
+
+    def confirm_display():
+        row(page, pid).locator('.nav-project-row').focus()
+        settle(page)
+        page.keyboard.press("Shift+F10")
+        expect()(menu(page)).to_have_count(1)
+        page.keyboard.press("ArrowDown")
+        page.keyboard.press("Enter")
+        expect()(page.locator('.confirm-dialog [data-confirm-input]')).to_have_value(display)
+        page.keyboard.press("Enter")
+        expect()(page.locator('.confirm-dialog')).to_have_count(0)
+
+    confirm_display()
+    until(page, lambda: not registry.get_project(root, pid)["name_is_fallback"])
+    assert "name_key" not in registry.get_project(root, pid)
+    assert named_project_view(root, title)["project"] is None
+    read_state(ui, page)
+    confirm_display()
+    settle(page)
+    assert control["writes"] == [{"name": display}]

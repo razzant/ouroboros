@@ -537,7 +537,7 @@ def _context_route(task: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]
     route = _active_main_route(settings, model_override=model,
                                use_local_override=None if local_override is None else bool(local_override))
     from ouroboros.model_slots import task_model_binding
-    role, account = task_model_binding(task)
+    role, account = task_model_binding(task, send_route=(route["model"], route["use_local"]), settings=settings)
     route["model_role"] = role
     route["options"] = {}
     if route["provider"] == "claudexor":

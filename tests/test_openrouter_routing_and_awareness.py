@@ -915,10 +915,13 @@ def test_r1_review_local_role_named_conn_isolation_and_atomic_switch(tmp_path, m
     from ouroboros.route_inspection import inspect_route
     from ouroboros.tools.control_models import SwitchOutcome
     from ouroboros.tools.control_route_options import apply_switch_model_route_options, run_cited_switch_with_route_options
+    from tests._usage_store_testing import fresh_tariff_reads
 
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
     monkeypatch.delenv("OUROBOROS_SETTINGS_SHA256", raising=False)
+    # A catalogue an earlier test left in this process would price the call seeded below without a cost.
+    fresh_tariff_reads(monkeypatch)
 
     # 1. Local-only Main via USE_LOCAL_MAIN=true -> zero OpenRouter HTTP and provider == 'local'.
     or_fetches: list[str] = []

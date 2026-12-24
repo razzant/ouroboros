@@ -1,5 +1,5 @@
 """Owner decision 1A (2026-10-21): no tag waives a release gate, and the notes and the
-proof disclose the run's FLAKY and ACCEPTED tests from the `test-verdict` table."""
+proof disclose the run's FLAKY and ACCEPTED tests from the `test-verdict` table, and what it lacks."""
 from __future__ import annotations
 
 import argparse
@@ -18,6 +18,7 @@ import yaml
 from tests.test_release_proof import GREEN_GATES, REPO, SIGNER, _fixture_release, _gate_env, _git_pin, _verdict, release_proof
 
 RED = {"full-test": "failure", "system-e2e-mock": "cancelled", "ui-smoke": "failure"}
+ABSENT_COVERAGE = object()
 
 
 def _assemble_args(tmp_path, version, results, verdict):
@@ -52,25 +53,37 @@ def test_every_release_gate_must_succeed(tmp_path, version, results):
 def test_green_gates_record_the_run_verdict_and_disclose_it_in_the_notes(tmp_path):
     flaky = [{"nodeid": "tests/test_a.py::test_once", "label": "full-test-windows-latest-shard-3/parallel"}]
     accepted = [{"nodeid": "tests/test_b.py::test_known", "issue": 2083, "label": "journal-persist-macos-latest/serial"}]
-    release_dir, args = _assemble_args(tmp_path, "7.7.2", {}, _verdict(tmp_path, flaky=flaky, accepted=accepted))
+    # A pass whose report never reached the table is told, not waited for: its lane decided the release.
+    missing = ["ui-ci-full-shard-4-7/host: no downloaded artifact carries its verdict"]
+    earlier = [f"ui-ci-full-shard-{k}-7-1/host" for k in range(1, 4)]
+    release_dir, args = _assemble_args(tmp_path, "7.7.2", {}, _verdict(
+        tmp_path, flaky=flaky, accepted=accepted, missing=missing, earlier_attempts=earlier))
     release_proof.command_assemble(args)
     workflow = json.loads((release_dir / "release-evidence.json").read_text(encoding="utf-8"))["workflow"]
     assert workflow["gates"][:len(GREEN_GATES)] == [
         {"name": name, "status": "success"} for name in release_proof.RELEASE_GATES]
-    assert workflow["testVerdict"] == {"flaky": flaky, "accepted": accepted}
+    assert workflow["testVerdict"] == {"flaky": flaky, "accepted": accepted, "missing": missing,
+                                       "earlier_attempts": earlier}
     assert "ownerException" not in workflow
     text = args.notes_output.read_text(encoding="utf-8")
     assert "passed the full test matrix" in text
     assert "`tests/test_b.py::test_known` — [#2083](https://github.com/razzant/ouroboros/issues/2083)" in text
     assert "1 test(s) failed once and passed on their retry in the same job (flaky):" in text
     assert "`tests/test_a.py::test_once` (full-test-windows-latest-shard-3/parallel)" in text
+    assert text.index("verdict table is incomplete") < text.index(f"\n- {missing[0]}\n") < text.index("tests/test_b.py")
+    assert text.count("retains 3 report(s) from earlier attempts") == 1
+    assert "on the current attempt is unverified" in text
+    assert not any(label in text for label in earlier)
 
 
 def test_a_quiet_run_adds_no_test_section_and_long_flaky_lists_are_capped(tmp_path):
     release_dir, args = _assemble_args(tmp_path, "7.7.2", {}, _verdict(tmp_path))
     release_proof.command_assemble(args)
     text = args.notes_output.read_text(encoding="utf-8")
-    assert "flaky" not in text and "accepted as not product bugs" not in text
+    assert "flaky" not in text and "accepted as not product bugs" not in text and "verdict table" not in text
+    evidence = json.loads((release_dir / "release-evidence.json").read_text(encoding="utf-8"))
+    verdict = evidence["workflow"]["testVerdict"]
+    assert verdict["missing"] == verdict["earlier_attempts"] == []
     many = [{"nodeid": f"tests/test_m.py::test_{index}"} for index in range(release_proof.NOTES_FLAKY_SHOWN + 5)]
     second = tmp_path / "second"
     second.mkdir()
@@ -82,8 +95,40 @@ def test_a_quiet_run_adds_no_test_section_and_long_flaky_lists_are_capped(tmp_pa
     assert "… and 5 more, listed in `release-evidence.json`." in text
 
 
+@pytest.mark.parametrize(("field", "subject"), [
+    ("missing", "planned test passes"), ("earlier_attempts", "earlier attempts"),
+])
+@pytest.mark.parametrize("unusable", [
+    ABSENT_COVERAGE, None, 42, "a pass", ["a pass", 42], [" "],
+], ids=["absent", "null", "number", "string", "mixed-list", "blank-item"])
+def test_unusable_coverage_list_discloses_unknown_without_blocking_release(tmp_path, field, subject, unusable):
+    flaky = [{"nodeid": "tests/test_a.py::test_once"}]
+    known_gap = "ui-ci-full-shard-4-7/host: no downloaded artifact carries its verdict"
+    table = {"flaky": flaky, "accepted": [], "failed": [], "not_run": [],
+             "missing": [known_gap], "earlier_attempts": []}
+    if unusable is ABSENT_COVERAGE:
+        del table[field]
+    else:
+        table[field] = unusable
+    path = tmp_path / "verdict.json"
+    path.write_text(json.dumps(table), encoding="utf-8")
+    release_dir, args = _assemble_args(tmp_path, "7.7.2", {}, path)
+    release_proof.command_assemble(args)
+    evidence = json.loads((release_dir / "release-evidence.json").read_text(encoding="utf-8"))
+    verdict = evidence["workflow"]["testVerdict"]
+    preserved = [known_gap] if field == "earlier_attempts" else []
+    assert verdict["flaky"] == flaky and verdict["accepted"] == verdict["earlier_attempts"] == []
+    assert verdict["missing"][:-1] == preserved
+    unknown = verdict["missing"][-1]
+    assert subject in unknown and "unknown" in unknown
+    notes = args.notes_output.read_text(encoding="utf-8")
+    for gap in [*preserved, unknown]:
+        assert f"\n- {gap}\n" in notes
+    assert f"`{flaky[0]['nodeid']}`" in notes
+
+
 @pytest.mark.parametrize(("table", "message"), [
-    ({"failed": [{"nodeid": "tests/test_c.py::test_red"}]}, "1 failed and 0 never-run tests"),
+    ({"failed": [{"nodeid": "tests/test_c.py::test_red"}], "missing": 42}, "1 failed and 0 never-run tests"),
     ({"not_run": [{"nodeid": "tests/test_c.py::test_lost"}]}, "0 failed and 1 never-run tests"),
     ({"flaky": "tests/test_c.py::test_red"}, "no valid 'flaky' list"),
     ({"accepted": None}, "no valid 'accepted' list"),

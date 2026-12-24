@@ -78,8 +78,8 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/onboarding/subagents/preview` | |
 | POST | `/api/onboarding/model-catalog` | draft access, unsaved |
 | POST | `/api/onboarding/connection/identity` | |
-| GET | `/api/settings` | effects and tokens (§7); clean key editors follow accepted reads; GET and previews (CLIENT_CONTRACT §9) run off-loop |
-| POST | `/api/settings` | origin, conditions and receipt, including the installed revision for conditional key edits (§7) |
+| GET | `/api/settings` | effects, tokens and `websearch_sources`; `websearch_preview=1` returns the route and any `extension_source`. Reads and previews run off-loop; key editors follow accepted reads (CLIENT_CONTRACT §9). |
+| POST | `/api/settings` | origin, conditions and receipt, including the revision for conditional key edits (§7); `websearch_confirmation_token` binds the presented skill Source to its exact address. |
 | POST | `/api/settings/secret` | |
 | GET | `/api/settings/github-origin` | Local code copy and saved choice; HEAD: same status, no body. No GitHub call. |
 | POST | `/api/settings/github-origin` | Preview, confirm destination or keep local. Write timeout: outcome unknown (§7). |
@@ -304,7 +304,7 @@ Update-status, log-tail and schedule-list run off-loop. `/api/state` reports `cu
 
 ### WebSocket protocol
 
-`/ws` streams live events; REST/history recover durable facts (CLIENT_CONTRACT §5). `gateway/ws.py` admits JSON objects: owned extension namespaces, `command` text and `chat` text/files. Chat acceptance (row → queue → echo) is chained per socket in receive order via off-loop `run_sync_to_completion`. The receive loop does not await that chain so Panic/Restart stay responsive (§5 Bridge intake); disconnect awaits `settle_to_completion`. Public sockets carry no Host Service/daemon tokens. Feature subscriptions and initial Project address lookup precede first open (lookup may fail). Decoded frames emit `message` before their type, including reviewed Widget events.
+`/ws` streams live events; REST/history recover durable facts (CLIENT_CONTRACT §5). `gateway/ws.py` admits JSON objects: owned extension namespaces, `command` text and `chat` text/files. Chat acceptance (row → queue → echo) is chained per socket in receive order via off-loop `run_sync_to_completion`. The receive loop does not await that chain so Panic/Restart stay responsive (§5 Bridge intake); disconnect awaits `settle_to_completion`. Public sockets carry no Host Service/daemon tokens. Feature subscriptions precede first open, which waits for no state read: until a body names the Projects, the bus's `project_thread` stamp keeps their rows out of Main. Decoded frames emit `message` before their type, including reviewed Widget events.
 
 #### WebSocket chat
 

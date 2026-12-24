@@ -1,0 +1,79 @@
+{
+  "version": "7.14",
+  "lead": [
+    "Ouroboros — это ИИ-агент на вашем компьютере: он выполняет задачи с файлами и в браузере, работает по расписанию и может менять собственный код. Начните с раздела «Начало работы» или найдите нужную тему.",
+    "Ouroboros is an AI agent on your computer: it works with your files and browser, runs tasks on a schedule and can change its own code. Start with “Getting started” or find the topic you need."
+  ],
+  "sections": [
+    {
+      "id": "start",
+      "name": ["Начало работы", "Getting started"],
+      "short": ["Начало", "Getting started"],
+      "sub": [
+        "Установка программы, обзор окна, подключение первой модели, язык, тема и уведомления.",
+        "Installing the app, interface overview, connecting your first model, language, theme and notifications."
+      ],
+      "ids": ["about", "start", "tour", "models", "appearance"]
+    },
+    {
+      "id": "work",
+      "name": ["Чат, проекты и задачи", "Chat, projects and tasks"],
+      "short": ["Чат и задачи", "Chat & tasks"],
+      "sub": [
+        "Главный чат Main и проекты, работа с задачами, субагенты, выбор модели, файлы и виджеты.",
+        "Main chat and projects, running tasks, subagents, model settings, files and widgets."
+      ],
+      "ids": ["main", "project", "work", "swarm", "messages", "composer", "files", "widgets"]
+    },
+    {
+      "id": "examples",
+      "name": ["Примеры", "Examples"],
+      "short": ["Примеры", "Examples"],
+      "sub": [
+        "Готовые сценарии: от планирования поездки и отчёта по продажам до разбора ошибки и проверки сервера.",
+        "Real workflows: from planning a trip and building a sales report to fixing a bug and checking a server."
+      ],
+      "ids": ["ex-bug", "ex-digest", "ex-report", "ex-trip", "ex-team", "ex-night"]
+    },
+    {
+      "id": "channels",
+      "name": ["Telegram и другие каналы", "Telegram and other channels"],
+      "short": ["Каналы", "Channels"],
+      "sub": [
+        "Бот и мини-приложение Telegram, общие чаты и круги, Slack, почта, GitHub, календарь и голос.",
+        "Telegram bot and Mini App, Circles and group chats, Slack, email, GitHub, calendar and voice."
+      ],
+      "ids": ["phone", "circles", "places", "connectors", "voice"]
+    },
+    {
+      "id": "auto",
+      "name": ["Автономная работа и память", "Autonomous work and memory"],
+      "short": ["Автономия", "Autonomy"],
+      "sub": [
+        "Напоминания и расписание, фоновая работа Consciousness, обновление своего кода в Evolution и память.",
+        "Reminders and schedules, background Consciousness, updating its own code in Evolution and memory."
+      ],
+      "ids": ["schedule", "consciousness", "evolution", "memory"]
+    },
+    {
+      "id": "ext",
+      "name": ["Расширения и подключения", "Extensions and connections"],
+      "short": ["Расширения", "Extensions"],
+      "sub": [
+        "Навыки, управление компьютером и браузером, другие ИИ-агенты по подписке и MCP-серверы.",
+        "Skills, computer and browser control, external coding agents and MCP servers."
+      ],
+      "ids": ["skills", "computer", "agents", "mcp"]
+    },
+    {
+      "id": "control",
+      "name": ["Контроль и безопасность", "Control and safety"],
+      "short": ["Контроль", "Control"],
+      "sub": [
+        "Лимиты расходов, остановка задач, уровни доступа, обновления, перенос данных, сервер и помощь.",
+        "Spending limits, stopping work, access levels, updates, backups and data, server mode and help."
+      ],
+      "ids": ["costs", "stop", "access", "updates", "data", "remote", "help"]
+    }
+  ]
+}

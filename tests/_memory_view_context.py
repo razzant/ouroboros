@@ -34,6 +34,18 @@ def blocks(env: Any, memory: Any, task: Dict[str, Any], **kwargs: Any) -> Tuple[
     return first, second, third, cap
 
 
+def start_view_facts(monkeypatch: Any, root: Any, task: Dict[str, Any]) -> Dict[str, Any]:
+    """Where a pool worker's start of ``task`` captures its view now: the job's own measures, or why it stayed here."""
+    import time
+
+    from ouroboros import memory_view as mv, memory_view_job as job
+
+    with monkeypatch.context() as patch:
+        patch.setattr(job, "JOBS_SINCE", time.time())
+        patch.setattr(job, "LAST_JOB", {})
+        return vars(job.held_view(root, task, mv.view_spec_for_task(task, root))).get("_job") or {}
+
+
 def section(text: str, heading: str) -> str:
     """One ``## `` section of a block, from its heading to the next one."""
     start = text.index(heading)

@@ -56,7 +56,7 @@ def _observed(row: dict, *, repo_dir: Any, drive_root: Any) -> tuple[str, str, b
     if not folder:
         return (NONE if "no_folder" in row else UNSET), "", False
     from ouroboros.project_sources import temporary_copy_refusal
-    from ouroboros.work_domain import WorkDomainUnsettled
+    from ouroboros.work_domain import WorkDomainRefused, WorkDomainUnsettled
     from ouroboros.workspace_admission import WorkspaceRootError, unavailable_workspace_address, validate_project_workspace
 
     try:
@@ -69,7 +69,7 @@ def _observed(row: dict, *, repo_dir: Any, drive_root: Any) -> tuple[str, str, b
             return (MISSING if absent else UNUSABLE), reason, bool(exc.overlap[0])
     except WorkDomainUnsettled:
         raise  # the check found no settled state from which to offer a repair
-    except (OSError, RuntimeError) as exc:  # RuntimeError: pathlib's symlink loop before Python 3.13
+    except (OSError, RuntimeError, WorkDomainRefused) as exc:  # RuntimeError: pathlib's symlink loop before Python 3.13
         return UNUSABLE, f"{folder} cannot be examined: {type(exc).__name__}: {exc}", False
     return (UNUSABLE if temporary else USABLE), temporary or "", False
 

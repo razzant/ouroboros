@@ -2,6 +2,7 @@
 
 import json
 import queue
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -128,3 +129,31 @@ def test_crash_terminal_write_failure_keeps_the_same_recovery_owner(terminal_hos
     worker_health.recover_confirmed_dead_worker(job)
     assert not host.ctx.RUNNING and host.respawned == [0]
     assert [row["status"] for row in host.pushed if row.get("type") == "task_done"] == ["failed"]
+
+
+def test_an_ended_task_gives_its_worker_back_while_the_store_is_held(terminal_host):
+    """Its result and files are saved and proven. The receipt of its drive is bookkeeping the next start pays: a store
+    held past the wait of that write once kept the row in RUNNING and the slot busy until a restart."""
+    from ouroboros import obligations
+    from ouroboros.store_access import acquisition_budget
+
+    host = terminal_host
+    task = {"id": "host-terminal", "type": "task", "chat_id": 0, "_attempt": 1}
+    obligations.drive_started(host.root, task)
+    write_task_result(host.root, task["id"], "completed", result="kept", artifact_status="ready", _terminal_observed=True)
+    headless.finalize_task_artifacts(host.root, task)
+    host.ctx.RUNNING[task["id"]] = {"task": task, "worker_id": 0, "attempt": 1}
+    assert headless.terminal_task_files_ready(host.root, task, load_task_result(host.root, task["id"]))
+    assert task["id"] in obligations.members(host.root, "pending_drives")
+    other = sqlite3.connect(host.root / "state" / "current.sqlite", isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    try:
+        with acquisition_budget(0.05):
+            events_task_done._handle_task_done({"type": "task_done", "task_id": task["id"], "worker_id": 0, "chat_id": 0,
+                                                "status": "completed", "_files_prepared_attempt": 1}, host.ctx)
+    finally:
+        other.execute("ROLLBACK")
+        other.close()
+    assert not host.ctx.RUNNING and host.worker.busy_task_id is None and host.jobs.empty()
+    assert task["id"] in obligations.members(host.root, "pending_drives"), "owed still, for the next start"
+    assert obligations.drive_finished(host.root, task) and not obligations.members(host.root, "pending_drives")

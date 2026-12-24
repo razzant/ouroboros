@@ -64,7 +64,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from ouroboros import own_time_seed, owned_shutdown
+from ouroboros import own_time_seed
 from ouroboros.config import (
     WAKE_DEFAULT_SEC,
     WAKE_RETRY_MAX_SEC,
@@ -1092,7 +1092,9 @@ class BackgroundConsciousness:
     def _read_behind(self, now: float) -> Dict[str, Any]:
         """The display read that holds ``_VIEW_FLIGHT``: none once a stop has begun, and a later stop's census counts it."""
         try:
-            return self._allowance[2] if owned_shutdown.stop_begun() else self._read_allowance(now)
+            from ouroboros.owned_shutdown import stop_begun
+
+            return self._allowance[2] if stop_begun() else self._read_allowance(now)
         finally:
             _VIEW_FLIGHT.done()
 

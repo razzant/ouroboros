@@ -42,6 +42,7 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional
 
+from ouroboros.claudexor_model_source import leaves_argument_types
 from ouroboros.config import get_finalization_grace_sec
 from ouroboros.credit_admission_evidence import captured_create_refusal
 from ouroboros.deadline_utils import caller_deadline_arguments, owner_deadline_exhausted, review_transport_timeout
@@ -397,6 +398,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         self._sizing_hint = 0
         self._window: dict = {}
         self._previous_request: Optional[dict] = None
+        self._check_types = False  # the reply whose calls run left their JSON types to us (never an earlier round's)
         self._episode_prompt: Optional[str] = None
         self._initial_source: dict = {}
         self._raw_transcript: Optional[str] = None
@@ -851,6 +853,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                 tool_calls = [] if raw_calls is None else (raw_calls if isinstance(raw_calls, list) else [raw_calls])
                 usage = dict(usage or {})
                 route_fact = (usage.get("claudexor") or {}).get("route") or {}
+                self._check_types = leaves_argument_types(usage.get("provider"), route_fact)
                 if route_fact and route_fact != observed_route:
                     observed_route = route_fact
                     self._refresh_window(route_fact)
@@ -1181,6 +1184,10 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             except (TypeError, ValueError) as exc:
                 outcome = "refused"
                 args, result = None, f"⚠️ TOOL_ARG_ERROR: {exc}"
+            if args is not None and self._check_types:
+                from ouroboros.tools.arg_feedback import argument_type_refusal
+                if (wrong := argument_type_refusal(registry, name, args)) is not None:
+                    outcome, args, result = "refused", None, wrong.text
             if isinstance(args, dict):
                 # A stamp belongs to ONE call: clear the reader's `last_read_view`
                 # BEFORE dispatch, so a call the registry refuses before the tool

@@ -527,7 +527,7 @@ def _bind_forced_route(ctx: _RoundLimitContext) -> bool:
         waiter = getattr(tools_ctx, "model_wait_context", None)
         role, account = task_model_binding({"model_role": acting_model_role(tools_ctx, model_role=getattr(ctx, "model_role", "")),
             "task_metadata": getattr(tools_ctx, "task_metadata", {})},
-            context_fit_plan=plan, overrides=getattr(waiter, "overrides", None))
+            context_fit_plan=plan, overrides=getattr(waiter, "overrides", None), send_route=(ctx.active_model, ctx.active_use_local))
         schemas = list(getattr(ctx, "tool_schemas", None) or [])
         _loop()._rebind_context_fit_plan(
             plan, tools, ctx.messages, model=ctx.active_model, use_local=ctx.active_use_local,

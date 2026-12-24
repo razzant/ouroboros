@@ -6,9 +6,9 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import {
     API_PROVIDER_CREDENTIAL_KEYS, API_PROVIDER_ORDER, API_ROUTE_CHOICE, apiProviderLabel,
-    changeRouteChoice, compatibleEndpoint, configuredApiProviders, decodeRouteChoice, encodeRouteChoice,
-    routeChoiceGroups, routeModelFields, routeModelInputHtml, routeModelSuggestions,
-    routeTargetFromModel, sourceIdentityLabel,
+    changeRouteChoice, composeModelSource, compatibleEndpoint, configuredApiProviders, decodeRouteChoice, encodeRouteChoice,
+    indexProfilesByHarness, parseModelSource, profileOptionsFor, routeChoiceGroups, routeModelFields, routeModelInputHtml,
+    routeModelSuggestions, routeTargetFromModel, sourceIdentityLabel,
 } from '../modules/route_editor_primitives.js';
 
 const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url)));
@@ -205,7 +205,7 @@ test('every surface draws the same groups, in the same order, with the same word
 // availability word after it stay the owner's facts.
 test('a subscription option names its source by the record or its own mark entry, never by an id read as another thing', () => {
     const option = (args) => routeChoiceGroups(args).find((group) => group.label === 'Subscriptions · models').options[0];
-    assert.deepEqual(['native', 'api', 'CLAUDE', 'claude', 'agy'].map((id) => option({ currentChoice: `subscription:${id}` })),
+    assert.deepEqual(['native', 'api', 'CLAUDE', 'claude', 'agy'].map((id) => option({ currentChoice: `subscription:${id}`, sourcesKnown: false })),
         [{ value: 'subscription:native', label: 'native (model) · not checked' },
             { value: 'subscription:api', label: 'api (model) · not checked' },
             { value: 'subscription:CLAUDE', label: 'CLAUDE (model) · not checked' },
@@ -254,4 +254,61 @@ test('the source chip names who serves the route, in the owner-facing words', ()
     assert.equal(sourceIdentityLabel({ kind: 'agent_session', target_id: 'codex=gpt-5.6-sol' },
         { harnesses: [{ id: 'codex', display_name: 'Codex CLI' }] }), 'Codex CLI · agent');
     assert.equal(sourceIdentityLabel({ kind: 'agent_session', target_id: 'codex' }), 'codex · agent');
+});
+
+// A saved Claude Code choice the engine's answered list leaves out (its switch Off, an older engine) is kept and said as
+// not offered there; only an unread list is "not checked" (#859).
+test('a saved subscription the engine does not offer stays chosen and says so; an unread list says not checked', () => {
+    const saved = (args) => routeChoiceGroups({ currentChoice: 'subscription:claude', ...args })
+        .find((group) => group.label === 'Subscriptions · models').options;
+    const codex = [{ id: 'codex', label: 'Codex', credentialHarness: 'codex' }];
+    assert.deepEqual(saved({ modelSources: codex, sourcesKnown: true }).at(-1),
+        { value: 'subscription:claude', label: 'Claude Code (model) · not offered by this engine' });
+    for (const sourcesKnown of [false, true]) {
+        assert.deepEqual(saved({ modelSources: [], sourcesKnown }).at(-1),
+            { value: 'subscription:claude', label: 'Claude Code (model) · not checked' }, 'empty before provisioning');
+    }
+    const offered = [...codex, { id: 'claude', label: 'Claude', credentialHarness: 'claude' }];
+    assert.deepEqual(saved({ modelSources: codex, sourceDescriptors: offered, accountsKnown: true }).at(-1),
+        { value: 'subscription:claude', label: 'Claude (model) · no usable account' }, 'Setup filtered the offered source');
+    assert.match(saved({ modelSources: codex, sourceDescriptors: offered, accountsKnown: false }).at(-1).label, /not checked/);
+    assert.deepEqual(saved({ modelSources: offered }).map((option) => option.value),
+        ['subscription:codex', 'subscription:claude'], 'offered: listed once, no mark');
+});
+
+// Claudexor admits only an account signed in through it (`config_dir_login`) for a model source: a model role is offered
+// no new pin to another kind, and a saved one stays, saying why a model cannot use it.
+test('a model role is offered only accounts a model source can serve, and keeps a saved one it cannot', () => {
+    const row = (id, name, kind) => ({ profile: { harness_id: 'claude', profile_id: id, display_name: name, credential_kind: kind } });
+    const profiles = indexProfilesByHarness({ profiles: { profiles: [row('login', 'Personal', 'config_dir_login'),
+        row('key', 'Work key', 'api_key')] } }).claude;
+    assert.deepEqual(profiles.map((entry) => entry.credentialKind), ['config_dir_login', 'api_key']);
+    const values = (pin, options) => profileOptionsFor(profiles, pin, options).map((option) => [option.value, option.label]);
+    assert.deepEqual(values('', { modelSource: true }),
+        [['', 'Account: automatic rotation'], ['login', 'Account: Personal · login (pinned)']]);
+    assert.deepEqual(values('key', { modelSource: true }).at(-1),
+        ['key', 'Account: Work key (not signed in through Claudexor: a model cannot use it)']);
+    assert.deepEqual(values('', {}).map(([value]) => value), ['', 'login', 'key'], 'a session still sees every account');
+});
+
+// A model id the source's catalog does not list is typed by hand: brackets and all, it is saved and sent as typed.
+test('a hand-typed model id with brackets is kept exactly through the stored route', () => {
+    const typed = 'claude-opus-5-6[1m]';
+    const stored = composeModelSource('subscription:claude', typed);
+    assert.equal(stored, `claudexor::claude=${typed}`);
+    assert.deepEqual(parseModelSource(stored), { source: 'subscription:claude', model: typed });
+    assert.equal(composeModelSource('subscription:claude', typed, stored), stored, 'an edit of the same row keeps it');
+});
+
+test('remote Main offers a managed login, keeps a saved incompatible pin, and leaves sessions alone', async () => {
+    const { remoteProfileOptions } = await import('../modules/route_editor_primitives.js');
+    const remote = [{ name: 'vps', state: 'connected', accounts_state: 'ok', accounts: [
+        { harness_id: 'claude', profile_id: 'login', credential_kind: 'config_dir_login' },
+        { harness_id: 'claude', profile_id: 'api', credential_kind: 'api_key' },
+        { harness_id: 'claude', profile_id: 'oauth', credential_kind: 'oauth_token' },
+    ] }];
+    const read = (savedPin, modelSource) => remoteProfileOptions(remote, 'vps', 'claude', savedPin, { modelSource });
+    assert.deepEqual(read('', true).map((option) => option.value), ['', 'login']);
+    assert.match(read('oauth', true).find((option) => option.value === 'oauth').label, /signed in through Claudexor/);
+    assert.deepEqual(read('', false).map((option) => option.value), ['', 'login', 'api', 'oauth']);
 });
