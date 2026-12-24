@@ -2,6 +2,8 @@
 regression turns a test red. Flagship: light can CREATE a new external skill from scratch (no
 pre-mkdir payload), the exact behavior the f705b37 blanket is_dir gate regressed."""
 
+import pytest
+
 from ouroboros.contracts.skill_payload_policy import decide_payload_short_form
 from tests._safety_fixtures import offline_safety_model_reply  # noqa: F401 - pytest fixture
 
@@ -144,3 +146,40 @@ def test_runtime_data_explicit_path_applies_manifest_first_typo_guard(tmp_path, 
     sneaky = _write(f"{drive_prefix}/skills/external/sneaky/plugin.py", "code")
     assert "DATA_WRITE_BLOCKED" in sneaky and "skill payload not found" in sneaky, sneaky
     assert not (drive_root / "skills" / "external" / "sneaky").exists(), "normalized-prefix typo must not mkdir a payload"
+
+
+@pytest.mark.parametrize("mode", ["advanced", "cyber_pro"])
+@pytest.mark.parametrize("tool", ["write_file", "apply_patch"])
+def test_one_call_begins_a_skill_and_a_misspelled_name_begins_none(tmp_path, monkeypatch, tool, mode):
+    """A patch judges every target before its first write, so the file beside a new manifest looked like a typo into a
+    missing payload and the whole patch was refused. The question belongs to the call: does it begin this skill?"""
+    from ouroboros.skill_loader import is_self_authored_skill_dir
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    (tmp_path / "repo").mkdir()
+    monkeypatch.setattr("ouroboros.config.DATA_DIR", drive)
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", mode)
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
+    registry = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=drive)
+    registry.set_context(ToolContext(repo_dir=tmp_path / "repo", drive_root=drive, task_id="t1"))
+
+    def write(skill, bodies):
+        files = [{"path": f"skills/external/{skill}/{name}", "content": body} for name, body in bodies.items()]
+        if tool == "write_file":
+            return registry.execute(tool, {"root": "runtime_data", "files": files})
+        return registry.execute(tool, {"root": "runtime_data", "patch": "".join(
+            f"*** Add File: {file['path']}\n" + "".join(f"+{line}\n" for line in file["content"].splitlines()) for file in files)})
+
+    manifest = "---\nname: brandnew\ndescription: d\n---\nNew.\n"
+    created = write("brandnew", {"main.py": "print(1)\n", "SKILL.md": manifest})  # in any order
+    payload = drive / "skills" / "external" / "brandnew"
+    assert (payload / "main.py").read_text(encoding="utf-8") == "print(1)\n", created
+    assert (payload / "SKILL.md").read_text(encoding="utf-8") == manifest
+    assert is_self_authored_skill_dir(payload, drive_root=drive)
+
+    missed = write("brandnwe", {"main.py": "print(2)\n"})
+    assert "skill payload not found" in missed and "Nothing was written" in missed, missed
+    assert not (drive / "skills" / "external" / "brandnwe").exists()
+    assert "print(2)" not in (payload / "main.py").read_text(encoding="utf-8")

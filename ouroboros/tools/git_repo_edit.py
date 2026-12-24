@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ouroboros.tools.registry import ToolContext
 from ouroboros.tool_access import ResolvedResourceBinding, binding_targets_system_repo
 from ouroboros.tools.tool_result import publish_no_effect
-from ouroboros.utils import write_text_atomic
+from ouroboros.utils import atomic_write_json, utc_now_iso, write_text_atomic
 
 
 def _git():
@@ -197,6 +197,29 @@ def register_user_file(ctx: ToolContext, target: pathlib.Path, rel: str, facts: 
     if record.get("sha256"):
         facts.setdefault("versions", {})[rel] = f"sha256:{record['sha256']}"
     return f"ARTIFACT_OUTPUTS: registered user file -> artifact_store:{record['name']}"
+
+
+def record_self_authored_skill(ctx: ToolContext, binding: ResolvedResourceBinding, tool: str) -> None:
+    """A new external skill whose root manifest a file tool wrote is this work's own, not a marketplace payload."""
+    from ouroboros.skill_loader import SELF_AUTHORED_MARKER_FILENAME, compute_content_hash
+
+    try:
+        initial_hash = compute_content_hash(binding.base_path)
+    except Exception:
+        initial_hash = ""
+    record = {
+        "schema_version": 1,
+        "origin": "self_authored",
+        "created_at": utc_now_iso(),
+        "chat_id": int(getattr(ctx, "current_chat_id", 0) or 0),
+        "task_id": str(getattr(ctx, "task_id", "") or ""),
+        "created_by_tool": tool,
+        "initial_content_hash": initial_hash,
+    }
+    state = pathlib.Path(binding.state_drive_root) / "state" / "skills" / binding.skill_name / "self_authored.json"
+    state.parent.mkdir(parents=True, exist_ok=True)
+    for marker in (binding.base_path / SELF_AUTHORED_MARKER_FILENAME, state):
+        atomic_write_json(marker, record, trailing_newline=True)
 
 
 class NonRepoWriteReceipt:

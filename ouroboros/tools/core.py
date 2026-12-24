@@ -31,7 +31,7 @@ from ouroboros.tool_access import (
     path_is_relative_to, UserFilesPathBlockedError,
     user_files_path_block_reason,
 )
-from ouroboros.utils import atomic_write_json, read_text, safe_relpath, truncate_within_limit, utc_now_iso, write_text_atomic  # noqa: F401
+from ouroboros.utils import truncate_within_limit
 from ouroboros.contracts.task_constraint import normalize_task_constraint
 from ouroboros.contracts.skill_payload_policy import (
     SKILL_OWNER_STATE_FILENAMES,  # noqa: F401
@@ -46,12 +46,16 @@ from ouroboros.tools.core_secret_paths import (  # noqa: F401
     _is_workspace_executor_control_state_path,
     is_restricted_subagent_profile,
     is_skill_control_plane_path,
+    missing_payload_reason,
+    new_skill_targets,
     write_block_reason,
 )
 from ouroboros.tools.edit_ops import (
     _EDIT_BATCH_ITEM_PROPERTIES, _EDIT_BATCH_ITEM_REQUIRED, _FILE_ROOT_DESCRIPTION, _FILE_ROOT_REF, _edit_batch,
 )
-from ouroboros.tools.git_repo_edit import NonRepoWriteReceipt, _check_data_shrink_guard, _repo_write
+from ouroboros.tools.git_repo_edit import (
+    NonRepoWriteReceipt, _check_data_shrink_guard, _repo_write, record_self_authored_skill,
+)
 from ouroboros.tools.core_file_tools import (  # noqa: F401
     _ListingFailure,
     _SKILL_OWNER_STATE_FILENAMES,
@@ -95,11 +99,6 @@ from ouroboros.tools.core_artifacts import (  # noqa: F401
 from ouroboros.tools.cards import SHOW_CARD_TOOL_SCHEMA, _show_card
 
 
-# Payload-local provenance sidecars are launcher/marketplace-owned, not
-# skill-author-editable. Generic write/delete/upload paths must block them.
-_SELF_AUTHORED_MARKER = ".self_authored.json"
-
-
 def _data_skill_target(path: str, drive_root: pathlib.Path) -> SkillPayloadTarget | None:
     """The skill payload an explicit data-plane skills/<bucket>/<skill>/... path names, or None (the Safety
     routing of an ordinary runtime-data write asks this)."""
@@ -109,14 +108,18 @@ def _data_skill_target(path: str, drive_root: pathlib.Path) -> SkillPayloadTarge
         return None
 
 
+def _blocked_tag(root: str) -> str:
+    """The refusal's own family: a data-plane write keeps the code its readers know."""
+    return "DATA_WRITE_BLOCKED" if root in {"runtime_data", "skill_payload"} else "WRITE_FILE_BLOCKED"
+
+
 def _land_write_item(ctx: ToolContext, tracker: NonRepoWriteReceipt, binding: ResolvedResourceBinding,
                      path: str, body: str, *, append: bool, force: bool) -> tuple[str, bool]:
     """One item of a write outside the repository lanes: its result line and whether it stands. The line is empty
     when the shelf already held these exact bytes. A skill's payload also keeps an admitted repair's hash chain (an
-    append drifts it exactly like an overwrite) and the authorship record of a skill created here."""
-    tag = "DATA_WRITE" if tracker.normalized in {"runtime_data", "skill_payload"} else "WRITE_FILE"
+    append drifts it exactly like an overwrite)."""
     if reason := write_block_reason(ctx, binding, path):
-        return f"⚠️ {tag}_BLOCKED: {reason.rstrip('.')}.", False
+        return f"⚠️ {_blocked_tag(tracker.normalized)}: {reason.rstrip('.')}.", False
     target = binding.target_path
     # An overwrite that loses much of the file asks for force=true; an append can only grow it.
     if not append and (shrink := _check_data_shrink_guard(target, body, force)):
@@ -127,40 +130,13 @@ def _land_write_item(ctx: ToolContext, tracker: NonRepoWriteReceipt, binding: Re
     repair = constraint if constraint and constraint.has_selected_skill else None
     if repair and (stale := repair_write_cas_error(binding.state_drive_root, repair, task_id=ctx.task_id, repair_task=True)):
         return stale, False
-    new_skill = (not append and binding.source == "external" and not binding.base_path.exists()
-                 and target.name.lower() in {"skill.md", "skill.json"})
     if not tracker.land(target, body, append=append):
         return "", True
     if repair:
         advance_repair_expected_hash(binding.state_drive_root, repair, task_id=ctx.task_id)
-    if new_skill:
-        _record_self_authored_skill(ctx, binding)
     shown = _root_display_path(tracker.normalized, path)
     result = f"OK: appended to {shown} (+{len(body)} chars)" if append else f"OK: wrote {shown} ({len(body)} chars)"
     return tracker.capture_user_file(target, path, result) if tracker.normalized == "user_files" else (result, True)
-
-
-def _record_self_authored_skill(ctx: ToolContext, binding: ResolvedResourceBinding) -> None:
-    """A new external skill whose root manifest this task wrote is its own work, not a marketplace payload."""
-    from ouroboros.skill_loader import compute_content_hash
-
-    try:
-        initial_hash = compute_content_hash(binding.base_path)
-    except Exception:
-        initial_hash = ""
-    record = {
-        "schema_version": 1,
-        "origin": "self_authored",
-        "created_at": utc_now_iso(),
-        "chat_id": int(getattr(ctx, "current_chat_id", 0) or 0),
-        "task_id": str(getattr(ctx, "task_id", "") or ""),
-        "created_by_tool": "write_file",
-        "initial_content_hash": initial_hash,
-    }
-    state = pathlib.Path(binding.state_drive_root) / "state" / "skills" / binding.skill_name / "self_authored.json"
-    state.parent.mkdir(parents=True, exist_ok=True)
-    for marker in (binding.base_path / _SELF_AUTHORED_MARKER, state):
-        atomic_write_json(marker, record, trailing_newline=True)
 
 
 # Consumed item fields own both schema and pre-write validation. Extras remain
@@ -221,23 +197,12 @@ def _write_file(
             ctx, "TOOL_ARG_ERROR (write_file)", lacking,
             effect='Nothing was written; pass content="" explicitly for an empty file.'), tool_name="write_file")
     try:
-        if _resolved_binding is None and files:
-            bindings: ResolvedResourceBinding | tuple[ResolvedResourceBinding, ...] = tuple(
-                _direct_resource_binding(
-                    ctx, None, root=normalized, operation="write",
-                    path=str(item.get("path") or ""), bucket=bucket, skill_name=skill_name,
-                )
-                for item in files
-            )
-        else:
-            bindings = _direct_resource_binding(
-                ctx, _resolved_binding, root=normalized, operation="write", path=path,
-                bucket=bucket, skill_name=skill_name,
-            ) if _resolved_binding is None else _resolved_binding
+        binding_items = _resolved_binding if isinstance(_resolved_binding, tuple) else tuple(
+            _direct_resource_binding(ctx, _resolved_binding, root=normalized, operation="write", path=str(item["path"]),
+                                     bucket=bucket, skill_name=skill_name) for item in items)
     except Exception as exc:
         prefix = "SKILL_PAYLOAD_ARG_ERROR" if normalized == "skill_payload" else "WRITE_FILE_ERROR"
         return f"⚠️ {prefix}: {exc}"
-    binding_items = bindings if isinstance(bindings, tuple) else (bindings,)
     if normalized in {"active_workspace", "system_repo"}:
         refused = next((reason for item, binding in zip(items, binding_items)
                         if (reason := write_block_reason(ctx, binding, str(item.get("path") or "")))), "")
@@ -245,12 +210,17 @@ def _write_file(
             return publish_no_effect(ctx, f"⚠️ WRITE_FILE_BLOCKED: {refused.rstrip('.')}. Nothing was written.", tool_name="write_file")
         result = _repo_write(ctx, items, binding_items, mode=mode, force=force, display_root=normalized)
         return with_argument_notes(ctx, result, notes)
+    if missing := missing_payload_reason(binding_items):
+        return publish_no_effect(ctx, f"⚠️ {_blocked_tag(normalized)}: {missing}. Nothing was written.", tool_name="write_file")
+    begun = new_skill_targets(binding_items)
     tracker = NonRepoWriteReceipt(ctx, normalized, binding_items)
     results, written, failed = [], 0, False
     try:
         for item, binding in zip(items, binding_items):
             line, stands = _land_write_item(ctx, tracker, binding, str(item.get("path") or ""),
                                             str(item.get("content") or ""), append=mode == "append", force=force)
+            if stands and binding in begun:
+                record_self_authored_skill(ctx, binding, "write_file")
             results += [line] if line else []
             written += bool(line and stands)
             failed = failed or not stands

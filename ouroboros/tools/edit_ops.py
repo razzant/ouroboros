@@ -60,15 +60,16 @@ import pathlib
 import re
 import textwrap
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ouroboros.tools.arg_feedback import payload_item_feedback, with_argument_notes
 from ouroboros.tool_access import ResolvedResourceBinding, build_resolved_resource_binding
 from ouroboros.tools.core_file_tools import _access_or_block
-from ouroboros.tools.core_secret_paths import write_block_reason
+from ouroboros.tools.core_secret_paths import missing_payload_reason, new_skill_targets, write_block_reason
 from ouroboros.tools.git_repo_edit import (
-    _check_data_shrink_guard, _check_shrink_guard, _finish_mutation, _holds_exactly, _partial_write_failure, _repo_edit_binding, _syntax_check, _unchanged_result,
-    _with_path_facts, land_bytes, landed_despite, register_user_file, shelf_facts,
+    _check_data_shrink_guard, _check_shrink_guard, _finish_mutation, _holds_exactly, _partial_write_failure,
+    _repo_edit_binding, _syntax_check, _unchanged_result, _with_path_facts, land_bytes, landed_despite,
+    record_self_authored_skill, register_user_file, shelf_facts,
 )
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.tools.tool_result import publish_no_effect
@@ -785,6 +786,110 @@ def _apply_hunks_to_text(
     return "\n".join(file_lines), notes, ""
 
 
+def _commit_edits(
+    ctx: ToolContext, source_tool: str, head: Callable[[List[str]], List[str]], *,
+    contents: Dict[str, str], targets: Dict[str, pathlib.Path], bindings: Dict[str, ResolvedResourceBinding],
+    originals: Dict[str, str], sites: Dict[str, List[int]], notes: List[str], force: bool,
+    created: Sequence[str] = (), deletes: Sequence[str] = (),
+) -> str:
+    """The second phase of every edit: write what the first phase resolved and validated, then say what happened.
+
+    ``contents`` holds each file's final text, written once however many edits produced it, and ``originals`` the text
+    it was computed from (an added file has none). ``deletes`` are a patch's deletions: kept first, removed last.
+    Whatever can still refuse does so before the first write, as a proven no-effect. ``head`` words the lines about
+    the files that did change."""
+    tag = f"{source_tool.upper()}_ERROR"
+
+    def refuse(text: str) -> str:
+        return publish_no_effect(ctx, text, tool_name=source_tool)
+
+    binding = next(iter(bindings.values()))
+    if missing := missing_payload_reason(bindings.values()):
+        return refuse(f"⚠️ {tag}: {missing}. Nothing was written.")
+    # A target already holding exactly its final bytes is not rewritten: no effect, no new result (owner, 8 Nov 2026).
+    unchanged = [rel for rel, text in contents.items()
+                 if bindings[rel].root != "user_files" and _holds_exactly(targets[rel], text)]
+    contents = {rel: text for rel, text in contents.items() if rel not in unchanged}
+    if unchanged and not contents and not deletes:
+        return with_argument_notes(ctx, _unchanged_result(
+            ctx, [f"{bindings[rel].root}:{rel}" for rel in unchanged], binding.base_path), notes)
+    for rel, text in contents.items():
+        if refusal := _edit_content_block(bindings[rel], text, force):
+            return refuse(f"⚠️ {tag}: {refusal}\nNothing was written.")
+        if note := newline_normalization_note(targets[rel]):
+            notes.append(f"{rel}: {note}")
+        if note := edit_syntax_note(bindings[rel], text):
+            notes.append(note)
+    from ouroboros.contracts.task_constraint import normalize_task_constraint
+    from ouroboros.skill_repair_admission import (
+        advance_repair_expected_hash, confirm_local_text_edit, repair_write_cas_error,
+    )
+
+    constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
+    payload = next((item for item in bindings.values() if item.skill_name), None)
+    repair = payload if constraint and constraint.has_selected_skill else None
+    local_edit = None
+    if repair:
+        if refusal := repair_write_cas_error(repair.state_drive_root, constraint, task_id=ctx.task_id, repair_task=True):
+            return refuse(refusal)
+        # The Repair proof predicts the digest an exact replacement leaves; a patch has never carried it.
+        if source_tool != "apply_patch" and not any(work_domain.is_work(targets[rel]) for rel in contents):
+            local_edit = confirm_local_text_edit(ctx, repair, [(targets[rel], originals[rel], text)
+                                                               for rel, text in contents.items()])
+    # Every explicit deletion first stores the file's exact current bytes as an
+    # immutable task artifact. A failed capture refuses the whole patch.
+    recovery: List[str] = []
+    if deletes:
+        from ouroboros.artifacts import copy_file_to_task_artifacts
+
+        try:
+            for rel in deletes:
+                record = copy_file_to_task_artifacts(ctx, targets[rel], kind="delete_recovery", immutable=True)
+                if not record:
+                    raise OSError(f"{rel} is not a regular file")
+                if pathlib.Path(record["path"]).resolve() == targets[rel].resolve():
+                    raise OSError(f"{rel} is itself the registered copy; deleting it would leave none")
+                recovery.append(f"{rel}: artifact_store:{record['name']} (sha256 {record['sha256'][:12]})")
+        except Exception as exc:
+            return refuse(f"⚠️ {tag}: recovery capture failed: {exc}. Nothing was deleted or edited.")
+    begun = new_skill_targets(bindings[rel] for rel in contents)
+    changed: List[str] = []
+    registered: List[str] = []
+    order = [*contents, *deletes]
+    facts = shelf_facts(binding, contents, created, deletes)
+
+    def partial(rel: str, detail: str) -> str:
+        return _partial_write_failure(ctx, changed, source_tool, tag, detail, binding, recovery=recovery,
+                                      pending=order[order.index(rel) + 1:], facts=facts)
+
+    for rel in order:
+        try:
+            _delete_edit_target(targets[rel]) if rel in deletes else land_bytes(targets[rel], contents[rel])
+        except Exception as e:  # noqa: BLE001 - surface the failed path
+            if rel in contents and landed_despite(targets[rel], originals.get(rel)):
+                changed.append(rel)
+            return partial(rel, f"{'delete' if rel in deletes else 'write'} failed for {rel}: {e}")
+        changed.append(rel)
+        kept = "user artifact registration" if bindings[rel].root == "user_files" else "authorship record"
+        try:
+            if rel in contents and bindings[rel].root == "user_files":
+                registered.append(register_user_file(ctx, targets[rel], rel, facts))
+            elif bindings[rel] in begun:
+                record_self_authored_skill(ctx, bindings[rel], source_tool)
+        except Exception as exc:  # noqa: BLE001 - the edit itself landed; say so instead of a refusal
+            return partial(rel, f"{rel} WAS written but its {kept} failed: {exc}")
+    if repair:
+        advance_repair_expected_hash(repair.state_drive_root, constraint, task_id=ctx.task_id, local_edit=local_edit)
+    footer = _finish_mutation(ctx, changed, source_tool, binding, facts)
+    body = [*head(changed),
+            *(f"Context after {rel}:\n{numbered_edit_preview(text, sites[rel] or [0])}" for rel, text in contents.items()),
+            *(["Recovery copies:\n" + "\n".join(recovery)] if recovery else []), *registered]
+    if unchanged:
+        body.append("Unchanged, not rewritten (already held exactly this content): " + ", ".join(unchanged))
+    return with_argument_notes(ctx, _with_path_facts(
+        ctx, source_tool, "\n".join([*body, footer]), binding.base_path, changed, unchanged, **facts), notes)
+
+
 def _apply_patch(
     ctx: ToolContext,
     patch: str,
@@ -809,15 +914,14 @@ def _apply_patch(
         return no_effect(root_error)
 
     # Phase 1: resolve + validate everything BEFORE any write (atomicity).
-    planned_writes: List[Tuple[pathlib.Path, str, str]] = []  # (target, rel_path, content)
-    planned_deletes: List[Tuple[pathlib.Path, str]] = []
-    summaries: List[str] = []
-    all_notes: List[str] = []
+    contents: Dict[str, str] = {}  # rel path -> pending content (chained updates share one buffer)
+    deletes: List[str] = []
+    summaries: List[Tuple[str, str]] = []
+    notes: List[str] = []
     errors: List[str] = []
-    seen: Dict[str, str] = {}  # rel path -> pending content (chained updates)
     originals: Dict[str, str] = {}  # each updated file's text as read; an added file has none
-    deleted: set[str] = set()
     created: List[str] = []  # Add File targets: no entry stood there
+    targets: Dict[str, pathlib.Path] = {}
     sites: Dict[str, List[int]] = {}
     bindings: Dict[str, ResolvedResourceBinding] = {}
     supplied_bindings = (
@@ -846,9 +950,9 @@ def _apply_patch(
             errors.append(f"{op.path}: mixed physical bases require separate calls")
             continue
         mutation_binding = mutation_binding or item_binding
-        bindings[rel] = item_binding
+        bindings[rel], targets[rel] = item_binding, target
         if op.kind == "add":
-            if rel in seen or work_domain.exists(target):
+            if rel in contents or work_domain.exists(target):
                 errors.append(
                     f"⚠️ APPLY_PATCH_ERROR: Add File {op.path}: file already exists. "
                     "Use '*** Update File:' to modify it."
@@ -857,11 +961,10 @@ def _apply_patch(
             content = "\n".join(op.add_lines)
             if content and not content.endswith("\n"):
                 content += "\n"
-            planned_writes.append((target, rel, content))
-            seen[rel] = content
+            contents[rel] = content
             created.append(rel)
             sites[rel] = [0]
-            summaries.append(f"✅ Added {rel} ({len(op.add_lines)} lines)")
+            summaries.append((rel, f"✅ Added {rel} ({len(op.add_lines)} lines)"))
             continue
         if op.kind == "delete":
             if reason := write_block_reason(ctx, item_binding, op.path, operation="delete"):
@@ -877,7 +980,7 @@ def _apply_patch(
             if recovery_denial:
                 errors.append(f"Delete File {op.path}: recovery capture blocked: {recovery_denial}")
                 continue
-            if rel in seen or rel in deleted:
+            if rel in contents or rel in deletes:
                 errors.append(f"Delete File {op.path}: conflicts with another operation on this file")
                 continue
             if not work_domain.exists(target):
@@ -886,16 +989,15 @@ def _apply_patch(
             if not _repo_edit_binding(item_binding) and not force:
                 errors.append(f"⚠️ APPLY_PATCH_ERROR: Delete File {op.path}: data-root deletion requires force=true.")
                 continue
-            planned_deletes.append((target, rel))
-            deleted.add(rel)
-            summaries.append(f"✅ Deleted {rel}")
+            deletes.append(rel)
+            summaries.append((rel, f"✅ Deleted {rel}"))
             continue
         # update
-        if rel in deleted:
+        if rel in deletes:
             errors.append(f"Update File {op.path}: conflicts with Delete File on this file")
             continue
-        if rel in seen:
-            content = seen[rel]
+        if rel in contents:
+            content = contents[rel]
         else:
             if not work_domain.exists(target):
                 errors.append(f"⚠️ APPLY_PATCH_ERROR: Update File {op.path}: file not found.")
@@ -905,117 +1007,24 @@ def _apply_patch(
             except Exception as e:  # noqa: BLE001 - report unreadable target
                 errors.append(f"⚠️ APPLY_PATCH_ERROR: cannot read {op.path}: {e}")
                 continue
-        new_content, notes, herr = _apply_hunks_to_text(content, op.hunks, rel, _sites=sites.setdefault(rel, []))
+        new_content, hunk_notes, herr = _apply_hunks_to_text(content, op.hunks, rel, _sites=sites.setdefault(rel, []))
         if herr:
             errors.append(f"{op.path}: {herr}")
             continue
-        seen[rel] = new_content
-        planned_writes.append((target, rel, new_content))
+        contents[rel] = new_content
         added = sum(1 for h in op.hunks for p, _ in h.lines if p == "+")
         removed = sum(1 for h in op.hunks for p, _ in h.lines if p == "-")
-        summaries.append(f"✅ Updated {rel} ({len(op.hunks)} hunk(s), +{added}/-{removed} lines)")
-        all_notes.extend(f"{rel}: {n}" for n in notes)
+        summaries.append((rel, f"✅ Updated {rel} ({len(op.hunks)} hunk(s), +{added}/-{removed} lines)"))
+        notes.extend(f"{rel}: {n}" for n in hunk_notes)
 
     if errors:
         return no_effect("⚠️ APPLY_PATCH_ERROR: validation failed; NOTHING was written. Problems:\n"
                          + "\n".join("  - " + problem for problem in errors))
 
-    # Phase 2: write. Dedup chained updates so each file is written once (final content).
-    final_content: Dict[str, Tuple[pathlib.Path, str]] = {}
-    for target, rel, content in planned_writes:
-        final_content[rel] = (target, content)
-    # A target already holding exactly its final bytes is not rewritten: no effect, no new result (owner, 8 Nov 2026).
-    unchanged = [rel for rel, (target, content) in final_content.items()
-                 if bindings[rel].root != "user_files" and _holds_exactly(target, content)]
-    for rel in unchanged:
-        del final_content[rel]
-    if unchanged and not final_content and not planned_deletes:
-        return _unchanged_result(ctx, [f"{bindings[rel].root}:{rel}" for rel in unchanged], bindings[unchanged[0]].base_path)
-    syntax_notes: List[str] = []
-    for rel, (target, content) in final_content.items():
-        if refusal := _edit_content_block(bindings[rel], content, force):
-            return no_effect(f"⚠️ APPLY_PATCH_ERROR: {refusal}\nNothing was written.")
-        if note := newline_normalization_note(target):
-            all_notes.append(f"{rel}: {note}")
-        if note := edit_syntax_note(bindings[rel], content):
-            syntax_notes.append(note)
-    from ouroboros.contracts.task_constraint import normalize_task_constraint
-    from ouroboros.skill_repair_admission import repair_write_cas_error, advance_repair_expected_hash
-
-    constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
-    repair_binding = next((b for b in bindings.values() if b.skill_name), None)
-    if repair_binding and constraint and constraint.has_selected_skill:
-        if refusal := repair_write_cas_error(repair_binding.state_drive_root, constraint,
-                                             task_id=ctx.task_id, repair_task=True):
-            return no_effect(refusal)
-    # Every explicit deletion first stores the file's exact current bytes as an
-    # immutable task artifact. A failed capture refuses the whole patch.
-    recovery: List[str] = []
-    if planned_deletes:
-        from ouroboros.artifacts import copy_file_to_task_artifacts
-
-        try:
-            for target, rel in planned_deletes:
-                record = copy_file_to_task_artifacts(ctx, target, kind="delete_recovery", immutable=True)
-                if not record:
-                    raise OSError(f"{rel} is not a regular file")
-                if pathlib.Path(record["path"]).resolve() == target.resolve():
-                    raise OSError(f"{rel} is itself the registered copy; deleting it would leave none")
-                recovery.append(f"{rel}: artifact_store:{record['name']} (sha256 {record['sha256'][:12]})")
-        except Exception as exc:
-            return no_effect(f"⚠️ APPLY_PATCH_ERROR: recovery capture failed: {exc}. Nothing was deleted or edited.")
-    changed_paths: List[str] = []
-    registered_outputs: List[str] = []
-    pending = [*final_content, *(rel for _target, rel in planned_deletes)]
-
-    facts = shelf_facts(mutation_binding, {rel: content for rel, (_target, content) in final_content.items()},
-                        created, [rel for _target, rel in planned_deletes])
-
-    def partial(detail: str, *, landed: bool = False) -> str:
-        return _partial_write_failure(ctx, changed_paths, "apply_patch", "APPLY_PATCH_ERROR", detail,
-                                      mutation_binding, recovery=recovery, facts=facts,
-                                      pending=pending[len(changed_paths) + (0 if landed else 1):])
-
-    for rel, (target, content) in final_content.items():
-        try:
-            land_bytes(target, content)
-        except Exception as e:  # noqa: BLE001 - surface the failed path
-            if landed := landed_despite(target, originals.get(rel)):
-                changed_paths.append(rel)
-            return partial(f"write failed for {rel}: {e}", landed=landed)
-        changed_paths.append(rel)
-        if bindings[rel].root == "user_files":
-            try:
-                registered_outputs.append(register_user_file(ctx, target, rel, facts))
-            except Exception as exc:  # noqa: BLE001 - the write itself landed; say so instead of a refusal
-                return partial(f"{rel} WAS written but its user artifact registration failed: {exc}", landed=True)
-    for target, rel in planned_deletes:
-        try:
-            _delete_edit_target(target)
-        except Exception as e:  # noqa: BLE001 - surface the failed path
-            return partial(f"delete failed for {rel}: {e}")
-        changed_paths.append(rel)
-
-    if repair_binding and constraint and constraint.has_selected_skill:
-        advance_repair_expected_hash(repair_binding.state_drive_root, constraint, task_id=ctx.task_id)
-
-    footer = _finish_mutation(ctx, changed_paths, "apply_patch", mutation_binding, facts)
-    body = "\n".join([*summaries, *syntax_notes])
-    if all_notes:
-        body += "\nNotes:\n" + "\n".join("  " + n for n in all_notes)
-    if recovery:
-        body += "\nRecovery copies:\n" + "\n".join(recovery)
-    if registered_outputs:
-        body += "\n" + "\n".join(registered_outputs)
-    previews = []
-    for rel, (_, content) in final_content.items():
-        previews.append(f"Context after {rel}:\n{numbered_edit_preview(content, sites[rel] or [0])}")
-    if previews:
-        body += "\n" + "\n".join(previews)
-    if unchanged:
-        body += "\nUnchanged, not rewritten (already held exactly this content): " + ", ".join(unchanged)
-    return _with_path_facts(ctx, "apply_patch", f"{body}\n{footer}", mutation_binding.base_path, changed_paths, unchanged,
-                            **facts)
+    return _commit_edits(
+        ctx, "apply_patch", lambda changed: [row for rel, row in summaries if rel in changed],
+        contents=contents, targets=targets, bindings=bindings, originals=originals, sites=sites, notes=notes,
+        force=force, created=created, deletes=deletes)
 
 
 # ---------------------------------------------------------------------------
@@ -1065,7 +1074,7 @@ def _edit_batch(
     targets: Dict[str, pathlib.Path] = {}
     bindings: Dict[str, ResolvedResourceBinding] = {}
     sites: Dict[str, List[int]] = {}
-    applied: List[str] = []
+    applied: List[Tuple[str, str]] = []
     errors: List[Tuple[str, str]] = []  # (problem, diagnosis)
     supplied_bindings = (
         tuple(_resolved_binding)
@@ -1164,7 +1173,7 @@ def _edit_batch(
         sites[rel] = [moved_site(site) for site in sites[rel]]
         sites[rel].extend(position + index * delta for index, position in enumerate(positions))
         contents[rel] = text.replace(old_str, new_str)
-        applied.append(f"edit {idx} ({shown}): replaced {count} occurrence(s)")
+        applied.append((rel, f"edit {idx} ({shown}): replaced {count} occurrence(s)"))
     if errors and lone:
         (stated, diagnosis), = errors
         return refuse(f"⚠️ {tag}_ERROR: {stated.rstrip('.')}. Nothing was written." + (f"\n{diagnosis}" if diagnosis else ""))
@@ -1172,74 +1181,17 @@ def _edit_batch(
         return refuse(f"⚠️ {tag}_ERROR: batch aborted, NOTHING was written (atomic). Problems:\n" + "\n".join(
             f"  - {stated}" + (f"\n{textwrap.indent(diagnosis, '      ')}" if diagnosis else "")
             for stated, diagnosis in errors))
-    unchanged = [rel for rel, text in contents.items()  # already these exact bytes: not rewritten (owner, 8 Nov 2026)
-                 if bindings[rel].root != "user_files" and _holds_exactly(targets[rel], text)]
-    for rel in unchanged:
-        del contents[rel]
-    if unchanged and not contents:
-        return with_argument_notes(ctx, _unchanged_result(
-            ctx, [f"{bindings[rel].root}:{rel}" for rel in unchanged], bindings[unchanged[0]].base_path), notes)
-    for rel, text in contents.items():
-        if refusal := _edit_content_block(bindings[rel], text, force):
-            return refuse(f"⚠️ {tag}_ERROR: {refusal}\nNothing was written.")
-        if note := newline_normalization_note(targets[rel]):
-            notes.append(f"{rel}: {note}")
-        if note := edit_syntax_note(bindings[rel], text):
-            notes.append(note)
-    from ouroboros.contracts.task_constraint import normalize_task_constraint
-    from ouroboros.skill_repair_admission import (
-        advance_repair_expected_hash, confirm_local_text_edit, repair_write_cas_error,
-    )
 
-    constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
-    repair_binding = next((b for b in bindings.values() if b.skill_name), None)
-    local_edit = None
-    if repair_binding and constraint and constraint.has_selected_skill:
-        if refusal := repair_write_cas_error(repair_binding.state_drive_root, constraint,
-                                             task_id=ctx.task_id, repair_task=True):
-            return refuse(refusal)
-        if not any(work_domain.is_work(targets[rel]) for rel in contents):
-            local_edit = confirm_local_text_edit(ctx, repair_binding, [(targets[rel], originals[rel], text)
-                                                                       for rel, text in contents.items()])
-    changed: List[str] = []
-    registered_outputs: List[str] = []
-    order = list(contents)
-    facts = shelf_facts(mutation_binding, contents)
-
-    def partial(rel: str, detail: str) -> str:
-        return _partial_write_failure(ctx, changed, source_tool, f"{tag}_ERROR", detail, mutation_binding,
-                                      pending=order[order.index(rel) + 1:], facts=facts)
-
-    for rel, text in contents.items():
-        try:
-            land_bytes(targets[rel], text)
-        except Exception as e:  # noqa: BLE001 - surface the failed path
-            if landed_despite(targets[rel], originals[rel]):
-                changed.append(rel)
-            return partial(rel, f"write failed for {rel}: {e}")
-        changed.append(rel)
-        if bindings[rel].root == "user_files":
-            try:
-                registered_outputs.append(register_user_file(ctx, targets[rel], rel, facts))
-            except Exception as exc:  # noqa: BLE001 - the edit itself landed; say so instead of a refusal
-                return partial(rel, f"{rel} WAS written but its user artifact registration failed: {exc}")
-    if repair_binding and constraint and constraint.has_selected_skill:
-        advance_repair_expected_hash(repair_binding.state_drive_root, constraint, task_id=ctx.task_id,
-                                     local_edit=local_edit)
-    footer = _finish_mutation(ctx, changed, source_tool, mutation_binding, facts)
-    if lone:
+    def head(changed: List[str]) -> List[str]:
+        if not lone:
+            rows = [f"  {row}" for rel, row in applied if rel in changed]
+            return [f"✅ {source_tool} applied {len(rows)} edit(s) across {len(changed)} file(s):", *rows]
         rel, times = changed[0], len(sites[changed[0]])
-        head = (f"✅ Replaced in {mutation_binding.root}:{rel}" + (f" {times} times" if times > 1 else "")
-                + f" ({_edited_lines(contents[rel], sites[rel])}).")
-    else:
-        head = (f"✅ {source_tool} applied {len(applied)} edit(s) across {len(changed)} file(s):\n"
-                + "\n".join("  " + row for row in applied))
-    body = [head, *(f"Context after {rel}:\n{numbered_edit_preview(contents[rel], sites[rel])}" for rel in changed),
-            *registered_outputs, footer]
-    if unchanged:
-        body.append("Unchanged, not rewritten (already held exactly this content): " + ", ".join(unchanged))
-    return with_argument_notes(ctx, _with_path_facts(
-        ctx, source_tool, "\n".join(body), mutation_binding.base_path, changed, unchanged, **facts), notes)
+        return [f"✅ Replaced in {mutation_binding.root}:{rel}" + (f" {times} times" if times > 1 else "")
+                + f" ({_edited_lines(contents[rel], sites[rel])})."]
+
+    return _commit_edits(ctx, source_tool, head, contents=contents, targets=targets, bindings=bindings,
+                         originals=originals, sites=sites, notes=notes, force=force)
 
 
 # ---------------------------------------------------------------------------

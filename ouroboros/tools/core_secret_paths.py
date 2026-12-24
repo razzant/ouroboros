@@ -13,11 +13,12 @@ import contextlib
 import pathlib
 import posixpath
 import stat
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 from ouroboros.contracts.skill_payload_policy import (
     SKILL_OWNER_STATE_FILENAMES as _SKILL_OWNER_STATE_FILENAMES,
     SKILL_PAYLOAD_ALL_BUCKETS,
+    SKILL_PAYLOAD_BUCKETS,
     SKILL_PAYLOAD_CONTROL_DIRNAMES,
     SKILL_PAYLOAD_CONTROL_FILENAMES,
     is_skill_control_plane_path,
@@ -276,10 +277,10 @@ def _is_workspace_executor_control_state_path(target: pathlib.Path, data_root: p
 def write_block_reason(ctx: ToolContext, binding: Any, path: str, *, operation: str = "write") -> str:
     """Why no file tool writes ``binding``'s resolved target, or "".
 
-    The one rule ``write_file``, ``edit_text``, ``edit_batch`` and ``apply_patch`` ask before their first write
-    (``operation="delete"`` for a patch's deletion). It judges the physical target the write will use, never a
-    different spelling of it. Cyber Pro keeps only the caller's own protected artifacts, the task store's
-    returned files and the missing-payload question, which is about a typo and not a permission."""
+    The one rule ``write_file``, ``edit_text``, ``edit_batch`` and ``apply_patch`` ask about each target before they
+    write it (``operation="delete"`` for a patch's deletion). It judges the physical target the write will use, never
+    a different spelling of it. Cyber Pro keeps only the caller's own protected artifacts and the task store's
+    returned files."""
     from ouroboros.artifacts import artifact_store_path_block_reason
     from ouroboros.config import SETTINGS_PATH, get_runtime_mode
     from ouroboros.project_facts import project_store_access_block
@@ -336,13 +337,30 @@ def write_block_reason(ctx: ToolContext, binding: Any, path: str, *, operation: 
                 block := project_store_access_block(target.relative_to(binding.base_path).as_posix()
                                                     if target.is_relative_to(binding.base_path) else path)):
             return block
-    if binding.source in {"external", "clawhub", "ouroboroshub"} and is_skill_create_typo(
-            payload_root=binding.base_path, bucket=binding.source,
-            rel_within_payload=target.relative_to(binding.base_path).as_posix()):
-        return (f"skill payload not found: skills/{binding.source}/{binding.skill_name}. Use an existing skill; for a NEW "
-                "skill write its manifest (SKILL.md/skill.json) at the payload root under bucket=external; this path "
-                "looks like a typo into a missing payload")
     return ""
+
+
+def new_skill_targets(bindings: Iterable[Any]) -> list[Any]:
+    """The targets with which a call begins a new external skill: its root manifest, where no payload stands yet."""
+    return [item for item in bindings
+            if item.source == "external" and not item.base_path.exists() and not is_skill_create_typo(
+                payload_root=item.base_path, bucket="external",
+                rel_within_payload=item.target_path.relative_to(item.base_path).as_posix())]
+
+
+def missing_payload_reason(bindings: Iterable[Any]) -> str:
+    """Why a call misses its skill: it writes into a payload that does not exist and that it does not begin itself.
+
+    Asked once per call, before its first write, in every mode: not a permission but a question about the name, since a
+    misspelled one would quietly become a new folder. "" when every payload stands or its manifest is in this call."""
+    bindings = list(bindings)
+    begun = {item.base_path for item in new_skill_targets(bindings)}
+    missing = next((item for item in bindings if item.source in SKILL_PAYLOAD_BUCKETS
+                    and item.base_path not in begun and not item.base_path.exists()), None)
+    return "" if missing is None else (
+        f"skill payload not found: skills/{missing.source}/{missing.skill_name}. Use an existing skill; a NEW skill "
+        "begins with its manifest (SKILL.md/skill.json) at the payload root under bucket=external, in this call or an "
+        "earlier one")
 
 
 def is_runtime_secret_target(
