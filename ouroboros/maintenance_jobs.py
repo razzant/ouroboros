@@ -141,7 +141,7 @@ def runner_alive(row: Dict[str, Any]) -> Optional[bool]:
     neither (no runner on the row, a birth that cannot be read): unknown is never life and never an end."""
     from ouroboros.platform_layer import pid_provably_gone
     from ouroboros.process_containment import pid_is_zombie
-    from ouroboros.process_identity import process_kernel_birth, process_zombie, same_birth
+    from ouroboros.process_identity import process_kernel_birth, same_birth
 
     runner = row.get("runner")
     pid = runner.get("pid") if isinstance(runner, dict) else None
@@ -152,10 +152,7 @@ def runner_alive(row: Dict[str, Any]) -> Optional[bool]:
     same = same_birth(runner.get("birth"), process_kernel_birth(pid))
     if not same:
         return same
-    zombie = process_zombie(pid)  # macOS answers from the kernel record; elsewhere the platform's own probe
-    if zombie is None:
-        zombie = pid_is_zombie(pid)
-    return not (zombie or pid_provably_gone(pid))
+    return not (pid_is_zombie(pid) or pid_provably_gone(pid))
 
 
 def is_done(root: Any, name: str) -> bool:

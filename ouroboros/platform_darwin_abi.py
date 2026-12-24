@@ -68,6 +68,12 @@ def kernel_birth(pid: int) -> tuple[int, int, bool] | None:
     return sec, usec, raw[36] == _SZOMB
 
 
+def start_token(pid: int) -> str:
+    """The kernel start of ``pid`` as the birth token ``process_identity`` validates; ``""`` where ``kernel_birth`` is None."""
+    birth = kernel_birth(pid)
+    return f"darwin-start:{birth[0]}.{birth[1]:06d}" if birth else ""
+
+
 def local_boot_witness(nonce: str, *paths) -> tuple[str, str] | None:
     """Per-intent host and boot proofs for native paths on the startup Data volume, never an ID.
 

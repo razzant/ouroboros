@@ -649,10 +649,9 @@ def _stop_executor_record(root: Any, entry: Dict[str, Any], deadline: float, ret
 
 def _stop_ledgered(root: Any, entry: Dict[str, Any], deadline: float, retained: set,
                    shared: Optional[Dict[str, Any]] = None) -> bool:
-    from ouroboros.platform_layer import kill_pid_tree, kill_process_group_id, pid_is_alive
     from ouroboros.process_custody import (
-        _fingerprint_matches, _owned_service_row, _service_group_survives_leader, launch_pass_outcome,
-        measured_identity_mismatch, record_not_ours,
+        _owned_service_row, launch_pass_outcome, measured_identity_mismatch, record_not_ours, recorded_alive,
+        signal_recorded,
     )
 
     row = entry.get("ledger_entry") if isinstance(entry.get("ledger_entry"), dict) else {}
@@ -661,13 +660,9 @@ def _stop_ledgered(root: Any, entry: Dict[str, Any], deadline: float, retained: 
     def forget() -> bool:  # rows of one shared pass finish together: their turns at the lock share its deadline
         return _forget(root, {entry["record_id"]: [row, *reconciled]}, timeout_sec=max(2.0, deadline - time.monotonic()))
 
-    def alive() -> bool:
-        return _fingerprint_matches(row) or _service_group_survives_leader(row)
-
     def retire_mismatch() -> Optional[bool]:
         evidence = measured_identity_mismatch(row)
-        # A reused non-leader PID does not refute surviving group members.
-        if not evidence or _service_group_survives_leader(row):
+        if not evidence:
             return None
         if not record_not_ours(root, {**row, "record_id": entry["record_id"]}, evidence,
                                lock_timeout_sec=max(0.0, min(2.0, deadline - time.monotonic()))):
@@ -685,21 +680,12 @@ def _stop_ledgered(root: Any, entry: Dict[str, Any], deadline: float, retained: 
         if not outcome or not outcome["exit_confirmed"]:
             return False  # alive, unverified or unfinished: stays recorded for the next start
         reconciled.append({key: value for key, value in (outcome.get("row") or {}).items() if key != "ts"})
-    elif alive():
-        # Liveness may tolerate an unmeasurable start time (retention); a signal needs the
-        # explicit stop's measured identity, or a recorded group that still has members.
-        # Anything else stays recorded and is never signalled. Installation daemon
-        # subtrees are spared, as by the reaper.
-        pid, pgid = _int(row.get("pid")), _int(row.get("pgid"))
-        measured = _fingerprint_matches(row, require_measured=True)
-        group = pgid > 0 and (measured or _service_group_survives_leader(row))
-        if not (measured or group):
+    elif recorded_alive(row):
+        # Liveness keeps what cannot be told; a signal needs proof (``signal_recorded``). Installation
+        # daemon subtrees are spared, as by the reaper.
+        if not signal_recorded(row, retained):
             return False
-        if group:
-            kill_process_group_id(pgid, **({"exclude_pids": retained} if retained else {}))
-        if measured and (pgid <= 0 or (retained and pid_is_alive(pid))):
-            kill_pid_tree(pid, exclude_pids=retained or None)
-        while alive():
+        while recorded_alive(row):
             if time.monotonic() >= deadline:
                 return False
             time.sleep(_POLL_SEC)

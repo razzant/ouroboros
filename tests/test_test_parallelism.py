@@ -241,14 +241,16 @@ def test_the_ledger_counts_live_leases_and_the_census_counts_unleased_roots(tmp_
     ledger, me = tmp_path / "slots", os.getpid()
     monkeypatch.setattr(budget, "_ledger_dir", lambda: ledger)
     monkeypatch.delenv(budget.NESTED_WORKERS_ENV, raising=False)
-    births = {100: "b100", 300: "b300-reborn", 400: "b400", me: "me"}
+    births = {100: "win-filetime:100", 300: "win-filetime:301", 400: "win-filetime:400", me: "win-filetime:9"}
     monkeypatch.setattr(pl, "pid_is_alive", lambda pid: pid in births)
     monkeypatch.setattr(pl, "process_start_time", lambda pid: births.get(pid, ""))
+    monkeypatch.setattr(pl, "process_start_time_legacy", lambda pid: "a date" if pid == me else "")
     ledger.mkdir()
-    for row in ({"pid": 100, "birth": "b100", "workers": 6, "command": "run_tests.py overlapped"},
+    for row in ({"pid": 100, "birth": "Thu Dec 24 15:28:35 2026", "workers": 6,  # an older checkout wrote ps's date
+                 "command": "run_tests.py overlapped"},
                 {"pid": 200, "birth": "gone", "workers": 4, "command": "dead"},
-                {"pid": 300, "birth": "b300", "workers": 4, "command": "reborn pid"},
-                {"pid": 400, "birth": "b400", "workers": 9, "command": "my own ancestor"}):
+                {"pid": 300, "birth": "win-filetime:300", "workers": 4, "command": "reborn pid"},
+                {"pid": 400, "birth": "win-filetime:400", "workers": 9, "command": "my own ancestor"}):
         (ledger / f"{row['pid']}.json").write_text(json.dumps(row), encoding="utf-8")
     (ledger / "garbage.json").write_text("{not json", encoding="utf-8")
     python, worker = "/opt/py/bin/python3", "import sys;exec(eval(sys.stdin.readline()))"
@@ -279,7 +281,8 @@ def test_the_ledger_counts_live_leases_and_the_census_counts_unleased_roots(tmp_
     lease = budget.SlotLease(3, "run_tests.py node")
     assert {path.name for path in ledger.glob("*.json")} == {"100.json", "400.json", f"{me}.json"}
     assert json.loads((ledger / f"{me}.json").read_text(encoding="utf-8")) == {
-        "pid": me, "birth": "me", "workers": 3, "command": "run_tests.py node"}
+        "pid": me, "birth": "a date" if pl.IS_MACOS else births[me],  # what an older checkout there compares
+        "kernel_birth": births[me], "workers": 3, "command": "run_tests.py node"}
     lease.close()
     assert sorted(path.name for path in ledger.glob("*.json")) == ["100.json", "400.json"]
     # A child with a parent allocation holds no row. An unreadable table is disclosed, never a silent zero,

@@ -161,7 +161,7 @@ def test_the_reaper_reads_its_candidates_before_it_reads_liveness(tmp_path, monk
         live.add("late-task")  # admitted under _queue_lock while the ledger is read
         return True, [dict(entry)], []
 
-    monkeypatch.setattr(pc, "_fingerprint_matches", lambda row: True)
+    monkeypatch.setattr(pc, "_fingerprint_matches", lambda row, **_: not killed)
     monkeypatch.setattr(pc, "_service_group_survives_leader", lambda row: False)
     monkeypatch.setattr(pc, "_rewrite_ledger", lambda *a, **kwargs: None)
     monkeypatch.setattr(platform_layer, "kill_pid_tree",
