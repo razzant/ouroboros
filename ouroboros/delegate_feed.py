@@ -384,8 +384,8 @@ class Feed:
         from ouroboros.execution_domain import run_store_refusal
 
         gateway = runtime.engine(entry)
-        return (not journal_refused(entry) and journal_listed(gateway) is True
-                and run_store_refusal(gateway, entry) is None and not runtime.unobservable(entry)
+        return (journal_listed(gateway) is True and run_store_refusal(gateway, entry) is None
+                and not runtime.unobservable(entry)
                 and runtime.observation(entry.run_id).get("answered") is not False)
 
     def _receive(self, runtime: Any, tail: _Tail) -> None:
