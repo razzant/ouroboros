@@ -87,6 +87,7 @@ def _handle_skill_sources(ctx: ToolContext, action: str = "list", url: str = "",
         load_sources,
         source_suggestions,
         sources_problem,
+        unusable_sources,
         with_added_source,
         with_changed_source,
     )
@@ -127,7 +128,7 @@ def _handle_skill_sources(ctx: ToolContext, action: str = "list", url: str = "",
     suggested = [item for item in source_suggestions(settings, rows) if not item["connected"]]
     problem = sources_problem(settings)
     return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=_dump({
-        "sources": out, **({"problem": problem} if problem else {}), **({"suggestions": suggested} if suggested else {}),
+        "sources": out, **({"problem": problem, "unusable": unusable_sources(settings)} if problem else {}), **({"suggestions": suggested} if suggested else {}),
         "note": "trusted installs without review; review reviews each skill. A trust change never rewrites an "
                 "existing install. A suggestion is the build's offer, not a connected source."})))
 

@@ -13,10 +13,17 @@ from starlette.routing import Route
 from ouroboros.gateway._helpers import run_sync_to_completion
 from ouroboros.gateway.owner_settings import owner_audit
 from ouroboros.skill_publish_client import GitHubError, MISSING_TOKEN_MESSAGE, request as github_request
-from ouroboros.skill_sources import change_sources, source_by_id, source_view, with_added_source
+from ouroboros.skill_sources import (
+    WHOLE_LIST_ID, SkillSourceError, change_sources, source_by_id, source_unusable, source_view, sources_problem, with_added_source,
+)
 
 
 def _connect_my_skills(request: Request) -> JSONResponse:
+    from ouroboros.config import load_settings
+
+    settings = load_settings()
+    if source_unusable(settings, WHOLE_LIST_ID):  # before a repository is made that could not be connected
+        return JSONResponse({"ok": False, "code": "invalid_source", "error": sources_problem(settings)}, status_code=400)
     created = False
     try:
         account = github_request("GET", "/user")
@@ -58,6 +65,8 @@ def _connect_my_skills(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "code": "no_token" if no_token else "failed",
                              "error": MISSING_TOKEN_MESSAGE if no_token else f"Could not connect My skills: {exc.message}"},
                             status_code=400 if no_token else 502)
+    except SkillSourceError as exc:
+        return JSONResponse({"ok": False, "code": "invalid_source", "error": str(exc)}, status_code=400)
     except Exception:
         return JSONResponse({"ok": False, "code": "failed", "error": "Could not connect My skills; try again."},
                             status_code=502)

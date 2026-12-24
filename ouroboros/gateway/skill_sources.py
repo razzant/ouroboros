@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import pathlib
-from typing import Any, Collection, Dict, Set
+from typing import Any, Collection, Dict, Optional, Set
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -87,7 +87,7 @@ async def _start_job(kind: str, target: str, message: str, work: Any, after: Any
 def _sources_payload(drive_root: pathlib.Path, repo_dir: pathlib.Path) -> Dict[str, Any]:
     from ouroboros.config import load_settings
     from ouroboros.skill_source_catalog import snapshot_for
-    from ouroboros.skill_sources import SOURCES_SETTING, load_sources, source_suggestions, sources_problem
+    from ouroboros.skill_sources import SOURCES_SETTING, load_sources, source_suggestions, sources_problem, unusable_sources
 
     settings = load_settings()
     rows = load_sources(settings)
@@ -96,7 +96,8 @@ def _sources_payload(drive_root: pathlib.Path, repo_dir: pathlib.Path) -> Dict[s
         _snapshot, status = snapshot_for(drive_root, row, repo_dir=repo_dir)
         out.append({**row, **status})
     return {"sources": out, "materialized": settings.get(SOURCES_SETTING) not in (None, ""),
-            "problem": sources_problem(settings), "suggestions": source_suggestions(settings, rows)}
+            "problem": sources_problem(settings), "unusable": unusable_sources(settings),
+            "suggestions": source_suggestions(settings, rows)}
 
 
 def _location(body: Dict[str, Any]) -> Dict[str, str]:
@@ -122,7 +123,7 @@ async def api_skill_source_probe(request: Request) -> JSONResponse:
     return JSONResponse(await asyncio.to_thread(probe_source, request_drive_root(request), **location))
 
 
-def _write_sources(request: Request, audit: Dict[str, Any], change: Any = None, *, remove: str = "",
+def _write_sources(request: Request, audit: Dict[str, Any], change: Any = None, *, remove: Optional[str] = None,
                    folder_edits: Collection[str] = ()) -> JSONResponse:
     """``change`` of the rows in use answers ``(rows, the touched id)``; ``remove`` takes one saved source out."""
     from ouroboros.gateway.owner_settings import owner_audit

@@ -502,7 +502,7 @@ def _choices_removed(marker: Dict[str, Any], name: str, removed: Optional[Dict[s
 
 def _uninstall_reads(drive_root: pathlib.Path, removed: Optional[Dict[str, Any]]) -> tuple:
     """Read source views before locking the marker when a Reset or a pending built-in list can withdraw a choice."""
-    from ouroboros.skill_sources import load_sources, sources_problem
+    from ouroboros.skill_sources import WHOLE_LIST_ID, load_sources, source_unusable
     from ouroboros.skill_uninstall_state import removed_starter_view
 
     try:
@@ -512,8 +512,8 @@ def _uninstall_reads(drive_root: pathlib.Path, removed: Optional[Dict[str, Any]]
             return [], None  # a newly opened choice the locked read finds was not read for: unknown
 
         settings = _current_settings()
-        if sources_problem(settings):
-            return [], None  # no withdrawal from the fallback source list
+        if source_unusable(settings, WHOLE_LIST_ID):
+            return [], None  # no withdrawal by a source list nobody can read
         return (load_sources(settings) if removed else []), settings
     except Exception:  # noqa: BLE001
         return [], None

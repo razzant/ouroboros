@@ -7,6 +7,7 @@ import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import quote
 
 import pytest
 from starlette.applications import Starlette
@@ -376,12 +377,15 @@ def test_a_source_this_version_cannot_use_costs_only_itself(saved):
     """The others work under the trust they were given; nothing my human did not save stands in for the one it cannot."""
     body = saved.client.get("/api/skill-sources").json()
     assert [(row["id"], row["trust"]) for row in body["sources"]] == [("builtin", "review"), ("ouroboros-community", "review")]
-    assert body["materialized"] and "'bucket' has an unknown kind 's3'" in body["problem"]
+    assert body["materialized"] and "the others work" in body["problem"]
+    [bucket] = body["unusable"]
+    assert (bucket["id"], bucket["name"]) == ("bucket", "Team bucket") and "unknown kind 's3'" in bucket["error"]
     assert {item["source_id"] for item in saved.client.get("/api/skill-catalog").json()["items"]} == {
         "builtin", "ouroboros-community"}, "no skill is offered from a source nobody saved"
     saved.write(json.dumps([*saved.items[:2], {**saved.items[0], "trust": "trusted"}]))  # which of the two was meant?
     body = saved.client.get("/api/skill-sources").json()
-    assert [row["id"] for row in body["sources"]] == ["ouroboros-community"] and "appears twice" in body["problem"]
+    assert [row["id"] for row in body["sources"]] == ["ouroboros-community"]
+    assert ["appears twice" in row["error"] for row in body["unusable"]] == [True, True]
 
 
 def _rename(saved):
@@ -411,7 +415,7 @@ def _tool(saved):
         patch.setattr(skill_source_tools, "_is_cyber", lambda _ctx: True)
         said = skill_source_tools._handle_skill_sources(ToolContext(repo_dir=saved.drive, drive_root=saved.drive), action="trust",
                                                         source_id="ouroboros-community", trust="trusted")
-    assert "unknown kind" in json.loads(said)["problem"]
+    assert "unknown kind" in json.loads(said)["unusable"][0]["error"]
     return 1, {"trust": "trusted"}
 
 
@@ -433,15 +437,60 @@ def test_a_source_it_cannot_use_can_be_removed_and_its_id_is_not_given_to_anothe
     assert saved.client.post("/api/skill-sources/bucket/remove").status_code == 400
 
 
+def test_connecting_the_public_hub_again_replaces_its_saved_row_nobody_could_use():
+    """Its id is fixed, so no other name would help: the source connected now stands in that row's place."""
+    from ouroboros import skill_sources as sources
+
+    official, community = [row for row in sources.derived_sources({}) if row["kind"] == "hub"]
+    settings = {sources.SOURCES_SETTING: json.dumps([{**official, "kind": "oci"}])}
+    assert sources.load_sources(settings) == []
+    _rows, text = sources.changed_sources(settings, lambda rows: sources.with_added_source(
+        rows, kind="hub", url=official["url"], name="Ouroboros", trust="trusted")[0])
+    assert [(row["id"], row["kind"]) for row in json.loads(text)] == [(official["id"], "hub"), (community["id"], "hub")]
+
+
+def test_my_folder_is_renamed_while_its_disk_is_away(saved, tmp_path):
+    from ouroboros import config, skill_sources as sources
+
+    document = {sources.SOURCES_SETTING: json.dumps(saved.items), sources.FOLDER_SETTING: str(tmp_path / "unplugged")}
+    config.SETTINGS_PATH.write_text(json.dumps(document), encoding="utf-8")
+    assert saved.client.post(f"/api/skill-sources/{sources.LOCAL_ID}", json={"name": "Team"}).status_code == 200
+    assert json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8")) == {**document, sources.FOLDER_NAME_SETTING: "Team"}
+
+
+def test_a_removal_that_names_no_source_changes_nothing(env):
+    """Nothing is saved yet: read as "no change", it wrote the default list as my human's own."""
+    from ouroboros import config, skill_sources as sources
+
+    with pytest.raises(sources.SkillSourceError, match="No source ''"):
+        sources.change_sources(remove="")
+    assert not config.SETTINGS_PATH.exists()
+
+
+@pytest.mark.parametrize(("row", "trust"), [
+    ({"id": "bucket", "kind": "s3"}, "trusted"),  # another source's fault says nothing of the built-in skills
+    ({"id": "builtin", "kind": "s3", "trust": "trusted"}, "review"), ("no list", "review")])
+def test_only_a_built_in_row_nobody_can_read_takes_the_built_in_trust_away(row, trust):
+    from ouroboros import skill_sources as sources
+    from ouroboros.skill_builtin import builtin_trust
+
+    assert builtin_trust({sources.SOURCES_SETTING: "[{" if row == "no list" else json.dumps([row])}) == trust
+
+
 def test_a_saved_value_that_is_no_list_connects_nothing_and_no_edit_replaces_it(saved):
     from ouroboros import config
 
     saved.write('[{"id": "team",')
     before = config.SETTINGS_PATH.read_bytes()
     body = saved.client.get("/api/skill-sources").json()
-    assert body["sources"] == [] and body["materialized"] and "none of its sources is connected until it is repaired" in body["problem"]
+    assert body["sources"] == [] and body["materialized"] and "none of its sources is connected" in body["problem"]
     assert saved.client.post("/api/skill-sources/builtin", json={"name": "Bundled"}).status_code == 400
+    assert saved.client.post("/api/skill-sources/my-skills").json()["error"] == body["problem"], "no repository is made first"
     assert config.SETTINGS_PATH.read_bytes() == before
+    [whole] = body["unusable"]  # its one act takes the value out, and the default sources are back
+    assert saved.client.post(f"/api/skill-sources/{quote(whole['id'], safe='')}/remove").status_code == 200
+    body = saved.client.get("/api/skill-sources").json()
+    assert not body["materialized"] and not body["problem"] and "builtin" in {row["id"] for row in body["sources"]}
 
 
 def test_a_source_edit_never_undoes_one_that_landed_while_it_was_made(saved):
