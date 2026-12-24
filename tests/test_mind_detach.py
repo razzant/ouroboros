@@ -38,7 +38,7 @@ def test_ready_detach_arms_then_parks_same_id_and_sleep_grant_is_single_use(tmp_
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
     ctx, limit, result = _arm(tmp_path, monkeypatch)
     assert result["ok"] and result["status"] == "detach_armed"
-    assert "browser" in result["note"] and "REPL" in result["note"]
+    assert "browser session" in result["note"] and "task-session connections" in result["note"]
     assert ctx._model_sleep["intent"] == "continue_in_background"
     _fast_hold(monkeypatch, budget_pause)
     _quiet_external(monkeypatch, budget_pause)
