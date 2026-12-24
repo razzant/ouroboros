@@ -274,6 +274,14 @@ def expand_user_home(text: str, home: pathlib.Path) -> pathlib.Path:
     return (home / rest.lstrip("/")).resolve(strict=False)
 
 
+def spell_out_home(text: str) -> str:
+    """``~/…`` as the absolute path it names, no link on the way followed: a guard judges the name that was written
+    (``~/.bashrc``), the binder the file a link leads to. Any other spelling as it came: ``~$draft.docx`` is a file's
+    name."""
+    name, _slash, rest = text.strip().replace("\\", "/").partition("/")
+    return str(pathlib.Path(f"{_tool_access()._user_files_root()}/{rest}")) if name == "~" else text
+
+
 def foreign_path_reason(text: str) -> str:
     """Why an absolute spelling of another operating system (``C:\\x`` on POSIX) is no path here, or "": resolved from
     the current folder it would invent a file of that name there."""

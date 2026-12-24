@@ -249,6 +249,20 @@ def _normalize_dispatch_path_args_result(
     return replace(result, text="\n\n".join(part for part in (result.text, shared_note) if part))
 
 
+def _respell_paths(name: str, args: Dict[str, Any], respell: Callable[[str], str]) -> None:
+    """Replace, in place, every path a file call carries: its own, those of its items and those of its patch."""
+    holders = [(args, ("path", "dir")), *((item, ("path",)) for items in (args.get("files"), args.get("edits"))
+                                          for item in (items if isinstance(items, list) else []) if isinstance(item, dict))]
+    for holder, keys in holders:
+        for key in keys:
+            if isinstance(holder.get(key), str) and holder[key]:
+                holder[key] = respell(holder[key])
+    if name == "apply_patch" and isinstance(args.get("patch"), str):
+        from ouroboros.tools.edit_ops import normalize_patch_paths
+
+        args["patch"] = normalize_patch_paths(args["patch"], respell)
+
+
 def _normalize_dispatch_paths(
     ctx: Any,
     name: str,
@@ -256,6 +270,7 @@ def _normalize_dispatch_paths(
 ) -> _DispatchPathNormalization:
     """Normalize repo path arguments in place before binding for guards and handlers alike.
 
+    ``~/…`` is first spelled out as the home it names, or it would become a folder called ``~`` in the project.
     Omitted roots infer the permitted containing root. Explicit ``user_files`` paths under the workspace
     get a trailing redirect note for reads, an actionable refusal for writes; ``query_code`` owns its
     external-target contract. Correcting a label grants no authority. A write entry's Safety role is
@@ -263,6 +278,11 @@ def _normalize_dispatch_paths(
     if name not in _PATH_NORMALIZED_TOOLS:
         return _DispatchPathNormalization()
     root_arg = str(args.get("root") or "")
+    from ouroboros.tool_access_reads import shell_on_this_host
+    from ouroboros.tool_access_user_files import spell_out_home
+
+    if shell_on_this_host(ctx):  # a project in a container has a home of its own, never this machine's
+        _respell_paths(name, args, spell_out_home)
     if not root_arg and name in _ROOT_ARG_REPO_WRITE_TOOLS:
         selected, mixed = inferred_file_root(ctx, name, None, _payload_write_paths(name, args))
         if mixed:
@@ -297,17 +317,7 @@ def _normalize_dispatch_paths(
                     checked_entries.add(relative)
                 return relative
 
-            for _key in ("path", "dir"):
-                if isinstance(args.get(_key), str) and args[_key]:
-                    args[_key] = _normalize(args[_key])
-            for entries in (args.get("files"), args.get("edits")):
-                for _f in entries if isinstance(entries, list) else []:
-                    if isinstance(_f, dict) and isinstance(_f.get("path"), str) and _f["path"]:
-                        _f["path"] = _normalize(_f["path"])
-            if name == "apply_patch" and isinstance(args.get("patch"), str):
-                from ouroboros.tools.edit_ops import normalize_patch_paths
-
-                args["patch"] = normalize_patch_paths(args["patch"], _normalize)
+            _respell_paths(name, args, _normalize)
         except Exception:
             pass
         return _DispatchPathNormalization(checked_entries=frozenset(checked_entries))
