@@ -1,7 +1,8 @@
 """Built-in web_search Source/Model resolution, shared by dispatch and projections.
 
-This setting selects only the built-in transport. Skills, MCP and browser tools
-remain independent choices. Resolution reads settings; it performs no provider I/O.
+This setting selects who answers built-in web_search: a built-in transport, or a skill the owner chose and confirmed
+(``plugin:<skill>``, ``search_sources``). A skill's own tools, MCP and browser tools remain independent choices.
+Resolution reads settings and, for a skill, its published release; it performs no provider I/O.
 """
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import sys
 
 from ouroboros.gateways.search_api import QUERY_MAX_CHARS
 from ouroboros.provider_models import legacy_openai_base
+from ouroboros.search_sources import SOURCE_KEY, apply_to_route, describe, is_skill_source
 
 # The model Ouroboros recommends for each source Auto tries, in Auto's order: the one home of that choice and of
 # Auto's sources, curated, never a ranking of model names or catalogs. A blank saved Model follows it; a saved
@@ -36,28 +38,38 @@ _DEEPSEEK_HEAD_LIKE = re.compile(r"deepseek\s*[@:]", re.IGNORECASE)
 _CHOOSE_KEY = "choose its key under Web search in Settings"
 
 
-def resolve_web_search_route(*, backend=None, model=None, settings=None, per_call=False) -> dict:
+def resolve_web_search_route(*, backend=None, model=None, settings=None, per_call=False, preview=False) -> dict:
     """Resolve from an explicit settings document, else from what this process's dispatch reads.
 
     ``model`` stands in for the saved selection (a Settings draft keeps the saved meaning). With
     ``per_call`` a nonblank ``model`` is the one a ``web_search`` call named, and it is mandatory:
     only legs that send that model are candidates, so a model no built-in transport serves is an
     error, never Auto's other models or ddgs. The Anthropic Source keeps a saved bare id's legacy
-    reading: not applied (``ignored_legacy_model``), its recommended model sent instead."""
+    reading: not applied (``ignored_legacy_model``), its recommended model sent instead. A skill Source
+    is judged by the settings that skill reads, whichever document names it; only the owner's ``preview`` carries
+    the token their Save repeats to confirm it."""
     from ouroboros.config import runtime_setting
 
     setting = settings.get if settings is not None else runtime_setting
-    source = str(setting("OUROBOROS_WEBSEARCH_BACKEND") or "auto") if backend is None else str(backend or "auto")
-    source = source.strip().lower()
+    source = str(setting(SOURCE_KEY) or "auto") if backend is None else str(backend or "auto")
+    source = source.strip()
+    source = source if (by_skill := is_skill_source(source)) else source.lower()
     selected = str(setting("OUROBOROS_WEBSEARCH_MODEL") or "") if model is None else str(model or "")
     selected = selected.strip()
     strict = per_call and bool(selected)
     result = {"scope": "builtin_web_search", "source": source, "model": selected, "legs": [], "unavailable": [],
-              "note": "Applies only to built-in web_search; skills, MCP and browser tools remain independent choices."
+              "note": "Applies only to built-in web_search. Tools from skills, MCP and browsers remain independent."
                       + (" This call named its model: only these legs send it (a routed model or named connection has one),"
                          " and no other model or ddgs substitutes." if strict else "")}
-    if source not in {"auto", *SEARCH_BACKENDS}:
+    if source not in {"auto", *SEARCH_BACKENDS} and not by_skill:
         return {**result, "error": "Unknown web search source"}
+    if strict and (by_skill or source in MODELLESS_SOURCES):  # a named model is never silently dropped
+        return {**result, "error": f"The {source} source takes no model; omit model to search with {source}"}
+    if by_skill:
+        if selected:
+            result["unapplied_model"] = selected
+            result["note"] += " A skill's search takes no model, so the saved model is not applied."
+        return apply_to_route(result, describe(source), preview=preview)
     from ouroboros.provider_models import parse_model_route
 
     sep, parsed = "::" in selected, parse_model_route(selected)
@@ -70,8 +82,6 @@ def resolve_web_search_route(*, backend=None, model=None, settings=None, per_cal
                    if sep and (prefix not in {"openai", "anthropic", "openrouter"} or not native or not parsed.valid) else
                    "Direct search sources require a native model id"
                    if sep and prefix in {"openai", "anthropic"} and "/" in native else "")
-    if source in MODELLESS_SOURCES and strict:  # a named model is never silently dropped
-        return {**result, "error": f"The {source} source takes no model; omit model to search with {source}"}
     if source == "ddgs":
         candidates = [("ddgs", "")]  # ddgs takes no model: a saved model of any route is irrelevant here
     elif source == "deepseek":

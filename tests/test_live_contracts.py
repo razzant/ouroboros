@@ -158,8 +158,9 @@ def test_plugin_api_keeps_memory_voice_and_every_prior_minimum(monkeypatch):
     # 2.3 united the memory reader and voice; 2.4 added settings state and a companion refresh beside them; 2.5 added
     # no method (the minimum a connector's target groups, ``touches``, declare); 2.6 added the running call's Stop; 2.7
     # added no method (the minimum a connector that stops following work for finals declares, owner 21.11 1A); 2.8
-    # adds plugin-first routing: a model router and a bound call's model and source calls.
-    assert PLUGIN_API_VERSION == "2.8"
+    # adds plugin-first routing: a model router and a bound call's model and source calls; 2.9 added no method (the host
+    # reads a ``web_search_provider`` block; a payload checks the reported version before registering its adapter).
+    assert PLUGIN_API_VERSION == "2.9"
     assert PLUGIN_API_SURFACE_FINGERPRINTS == {
         "2.0": "03fabdf4334e6b2bde217b4cb83a80faaebc773ddce870546dd2108b75de17ca",
         "2.1": "7e288212fd5bcaaa5de961bde9180ca8669e45c00bbfa8d59ffbccccf9442cdb",
@@ -169,8 +170,11 @@ def test_plugin_api_keeps_memory_voice_and_every_prior_minimum(monkeypatch):
         "2.5": "b1539cbdb03a6b4d05111f645c94f9de32c3113b36be68d21fd6cc8d809a5a52",
         "2.6": "0f47e50817ed993991d5cf163af8bbc4de737d454fdb8f09eb962ed6bf2cf8fa",
         "2.7": "6c8caf340396e1e1f091a54a401c846c19635cc45156c8d20a91712f667996cc",
-        "2.8": plugin_api_surface_fingerprint(),
+        "2.8": "84fb3f85982f4a166880bafd485ae6ecb29d2072374b0e58939376746bf2bcde",
+        "2.9": plugin_api_surface_fingerprint(),
     }
+    monkeypatch.setattr(papi, "PLUGIN_API_VERSION", "2.8")  # the same surface under 2.8's name: 2.9 added no method
+    assert plugin_api_surface_fingerprint() == PLUGIN_API_SURFACE_FINGERPRINTS["2.8"]
     # 2.8's three methods and their capabilities are the whole difference from 2.7: without them, under 2.7's name,
     # the live surface is 2.7's.
     monkeypatch.setattr(papi, "PLUGIN_API_VERSION", "2.7")
@@ -191,11 +195,11 @@ def test_plugin_api_keeps_memory_voice_and_every_prior_minimum(monkeypatch):
     assert {"realtime_provider", "live_conversation", "call_peer"} <= VALID_EXTENSION_PERMISSIONS
 
     from types import SimpleNamespace
-    for minimum in ("2.0", "2.1", "2.2", "2.3", "2.4", "2.5", "2.6", "2.7", "2.8"):
+    for minimum in ("2.0", "2.1", "2.2", "2.3", "2.4", "2.5", "2.6", "2.7", "2.8", "2.9"):
         for capabilities in (["read_memory"], ["register_realtime_provider", "register_live_conversation"],
                              ["get_stop_state"], ["register_model_router", "ask_model", "read_source"]):
             result = negotiate_plugin_api(SimpleNamespace(plugin_api={"version": minimum, "capabilities": capabilities}))
-            assert result.ok and result.generation == "2.8", result
+            assert result.ok and result.generation == "2.9", result
 
 
 def test_new_fit_ports_keep_old_host_defaults():

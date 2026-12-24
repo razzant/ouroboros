@@ -541,7 +541,9 @@ number in its field across an inherited route change (§7); it still belongs to
 the route read when it was entered. A late confirmation applies only to the
 edit and route that were sent. Web search is its own Source and Model:
 Auto lists the routes it may use, a chosen source is strict, and skills, MCP
-and browser tools stay independent.
+and browser tools stay independent. A skill's search service can be the Source:
+it takes no Model (the saved one is kept) and gets queries only once the owner
+confirms its destination.
 
 Tabs are views of one page, never a section's pages, which are its list
 (§10 "A section with pages"); they expose one selected view and one keyboard entry point. Arrow keys and

@@ -327,6 +327,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/confined_files.py" = "D18"
 "ouroboros/model_slots.py" = "D12"
 "ouroboros/search_routes.py" = "D12"
+"ouroboros/search_sources.py" = "D12"  # a reviewed skill as the explicit Source of built-in web_search
 "ouroboros/review_model_routes.py" = "D12"
 "ouroboros/runtime_limits.py" = "D12"
 "ouroboros/settings_defaults.py" = "D12"
@@ -1766,6 +1767,7 @@ lazy_only = [
   "D10->D14",
   "D10->D15",
   "D12->D01",
+  "D12->D04",
   "D12->D05",
   "D12->D06",
   "D12->D10",
