@@ -20,7 +20,7 @@ from ouroboros.host_notice import fields, fixed_source, phrase
 from ouroboros.cost_projection import honest_cost_pair_amount
 from ouroboros.evolution_fingerprint import canonical_objective_fingerprint
 from ouroboros.outcomes import normalize_outcome_axes
-from ouroboros.utils import atomic_write_json, read_json_dict, read_json_strict, utc_now_iso
+from ouroboros.utils import JsonDamaged, atomic_write_json, read_json_dict, read_json_strict, utc_now_iso
 from supervisor.evolution_cleanup import _cleanup_worktree_after_cycle, cleanup_fields, publish_cleanup
 
 log = logging.getLogger(__name__)
@@ -166,8 +166,11 @@ def enqueue_evolution_task_if_needed() -> None:
     owner_chat_id = st.get("owner_chat_id")
     if not owner_chat_id:
         return
+    damaged = False
     try:
-        campaign = read_json_strict(_evolution_campaign_path(), anew=True) or {}
+        campaign = read_json_strict(_evolution_campaign_path()) or {}
+    except JsonDamaged:  # it says nothing any more, and a new campaign is not written over it
+        campaign, damaged = {}, True
     except OSError:  # not read is no campaign that ended: nothing is turned off below, and the next tick asks again
         log.warning("Evolution waits: its campaign was not read", exc_info=True)
         return
@@ -175,8 +178,12 @@ def enqueue_evolution_task_if_needed() -> None:
         return
     has_authority = all(str(campaign.get(key) or "").strip() for key in ("id", "source"))
     if campaign.get("status") != "active" or not has_authority:
-        q.disable_evolution_authority("bare_flag_disabled", campaign_id=str(campaign.get("id") or ""))
-        text, said = phrase("evolution_authority_missing", "Evolution stayed off: the enable flag had no active "
+        q.disable_evolution_authority("campaign_damaged" if damaged else "bare_flag_disabled",
+                                      campaign_id=str(campaign.get("id") or ""))
+        text, said = phrase("evolution_campaign_damaged", "Evolution stayed off: its saved campaign can't be read. Restore "
+                            "state/evolution_campaign.json from a copy, or delete that file and use /evolve start."
+                            ) if damaged else phrase(
+                            "evolution_authority_missing", "Evolution stayed off: the enable flag had no active "
                             "campaign authority. Use /evolve start to begin a fresh campaign.")
         q.send_with_budget(
             int(owner_chat_id), f"🧬 {text}", progress_meta=said,

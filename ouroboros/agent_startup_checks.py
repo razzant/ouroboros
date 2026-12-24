@@ -1271,7 +1271,10 @@ def verify_restart(env: Any, git_sha: str) -> None:
             from supervisor.state import control_in_copy
 
             stop_known, stopped = control_in_copy(env.drive_path("state") / "state.json", "evolution_owner_stopped")
-            if not stop_known or bool(stopped) or isinstance(campaign.get("stop_intent"), dict):
+            if not stop_known:  # no Stop and no go-ahead: the claim waits here too
+                mark_error["reason"] = "owner_stop_unknown"
+                return False
+            if bool(stopped) or isinstance(campaign.get("stop_intent"), dict):
                 mark_error["reason"] = "owner_stopped"
                 mark_error["durable"] = "1"
                 return False
@@ -1435,7 +1438,7 @@ def verify_restart(env: Any, git_sha: str) -> None:
             if not reclaimed:
                 return
         try:
-            claim_data = read_json_dict(claim_path)
+            claim_data = read_json_strict(claim_path, anew=True)  # not read: it goes back below and waits
             if claim_data is None:
                 _mark_campaign_restart_verified("", git_sha, False, None)
                 append_jsonl(env.drive_path('logs') / 'events.jsonl', {

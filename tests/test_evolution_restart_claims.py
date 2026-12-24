@@ -99,8 +99,10 @@ def test_boot_restart_verifies_exact_v2_claim_only_after_new_generation(
     assert not marker.exists()
 
 
-def test_a_restart_claim_waits_for_a_campaign_that_was_not_read(tmp_path, monkeypatch):
-    """One failed read at the start: the claim must not settle as if the cycle it proves had never been."""
+@pytest.mark.parametrize("unread", ["campaign", "claim", "state"])
+def test_a_restart_claim_waits_for_what_was_not_read(tmp_path, monkeypatch, unread):
+    """One failed read at the start: the claim must not settle as if the cycle it proves had never been, had no claim,
+    or had been stopped by its owner."""
     from pathlib import Path
 
     from ouroboros import agent_startup_checks, process_custody
@@ -115,12 +117,16 @@ def test_a_restart_claim_waits_for_a_campaign_that_was_not_read(tmp_path, monkey
     marker.write_text(json.dumps({"expected_sha": sha, "evolution_claim": claim}), encoding="utf-8")
     monkeypatch.setattr(process_custody, "current_custody_session_id", lambda: "next-server")
     env = SimpleNamespace(drive_path=lambda name: tmp_path / name, drive_root=tmp_path, repo_dir=tmp_path)
-    stored, real = evolution_lifecycle._evolution_campaign_path(), Path.read_text
+    campaign_path = evolution_lifecycle._evolution_campaign_path()
+    refused = lambda path: {"campaign": path == campaign_path, "claim": ".claimed." in path.name,  # noqa: E731
+                            "state": path.name == "state.json"}[unread]
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
-                      if self == stored else real(self, *a, **k))
+        for name in ("read_text", "read_bytes"):
+            patch.setattr(Path, name, lambda self, *a, _real=getattr(Path, name), **k: (_ for _ in ()).throw(
+                OSError("injected")) if refused(self) else _real(self, *a, **k))
         agent_startup_checks.verify_restart(env, sha)
     assert marker.is_file(), "the only proof of this restart was dropped"
+    assert evolution_lifecycle._read_evolution_campaign()["active_transaction"]["transaction_id"] == tx["transaction_id"]
     agent_startup_checks.verify_restart(env, sha)
     assert not marker.exists()
     assert evolution_lifecycle._read_evolution_campaign()["transaction_history"][-1]["cycle_outcome"] == "absorbed"

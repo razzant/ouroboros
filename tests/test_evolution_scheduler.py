@@ -101,6 +101,13 @@ def test_a_campaign_that_was_not_read_turns_nothing_off(tmp_path, monkeypatch):
     live = state.load_state()
     assert (live["evolution_mode_enabled"], live["post_task_autostop"], sent) == (True, True, [])
     assert evolution_lifecycle._read_evolution_campaign()["status"] == "active"
+    stored.write_text('{"id": "cut', encoding="utf-8")  # damaged for good: off once, and the way out that works is said
+    for _ in range(2):
+        queue.enqueue_evolution_task_if_needed()
+    assert state.load_state()["evolution_mode_enabled"] is False and len(sent) == 1
+    assert "state/evolution_campaign.json" in sent[0] and not evolution_lifecycle.start_evolution_campaign("Again", source="owner")
+    stored.unlink()
+    assert evolution_lifecycle.start_evolution_campaign("Again", source="owner")
 
 
 def test_scheduler_refuses_active_campaign_without_source(tmp_path, monkeypatch):
