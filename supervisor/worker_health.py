@@ -276,11 +276,12 @@ def _dead_job_is_current(job: dict) -> bool:
 
 def _ending_left_the_dead_slot(job: dict) -> bool:
     """Called under queue lock for a job that is not current. The worker died after it had sent its result or its
-    park, and that took the captured row while this job waited; it leaves a reaping slot to the reaper. The work is not
-    judged again: what the dead process itself still held is given back, and its slot replaced."""
+    park, and that took the captured row while this job waited; it leaves a reaping slot, busy still, to the reaper (a
+    timeout lets it go: that slot is its own job's). The work is not judged again: what the dead process itself still
+    held is given back, and its slot replaced."""
     w, task_id = job["worker"], job["task_id"]
     return (str(_pool().DRIVE_ROOT) == job["drive_root"] and _pool().WORKERS.get(job["worker_id"]) is w
-            and isinstance(job["meta"], dict) and bool(task_id) and str(w.busy_task_id or task_id) == task_id
+            and isinstance(job["meta"], dict) and bool(task_id) and str(w.busy_task_id or "") == task_id
             and task_id not in _pool().RUNNING and not w.proc.is_alive())
 
 
@@ -318,7 +319,8 @@ def recover_confirmed_dead_worker(job: dict) -> None:
         settle_ended_turn(task_id)  # its Host waiter, already answered from the queue's custody, settles now
     from ouroboros.conversation_lease import owner_conversation_key
 
-    if not retry_prepared and task_id and isinstance(task, dict) and (task.get("_presence_turn") or owner_conversation_key(task)):
+    if not retry_prepared and not ended and task_id and isinstance(task, dict) and (
+            task.get("_presence_turn") or owner_conversation_key(task)):
         try:  # the dead carrier was a Presence author or an owner turn's reader: its intake fact dies with it
             from ouroboros.conversation_lease import close_author_intake
 
@@ -370,7 +372,7 @@ def recover_confirmed_dead_worker(job: dict) -> None:
         if task.get("_presence_turn"):  # its park answers the Host waiter and leaves the place to the carrier's own end;
             from ouroboros.presence_carrier import settle_ended_turn  # a resumed turn waits until the slot lets it go
 
-            settle_ended_turn(task_id)
+            settle_ended_turn(task_id, answered=True)
         with _queue_lock:
             _retire_dead_model_consumers(job)
             w.busy_task_id = None

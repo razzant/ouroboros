@@ -154,6 +154,7 @@ def test_a_park_keeps_the_turns_own_record_answers_its_waiter_and_leaves_its_car
     dispatch_event(early, sup)
     assert sent == [(project_chat, "Before the park", tid)]
     assert not execution.initial.done() and not execution.result.done() and tid in workers.RUNNING
+    assert presence_carrier.settle_ended_turn(tid, answered=True) is False  # an answer on its way is not overtaken
 
     [(park, *_)] = bus.drain(1)
     assert park["type"] == "budget_pause" and park["task_id"] == tid and "worker_id" not in park
