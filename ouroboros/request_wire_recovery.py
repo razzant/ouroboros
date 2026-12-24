@@ -826,7 +826,7 @@ def _classify_action(
     if hint:  # before every value guard: a refused part echoes its marker as the refused value
         return PendingWireAction(profile, _field_drop(hint))
     thinking_refused = (profile.reasoning_carrier == "reasoning_effort" and not evidence.param
-                        and bool(_THINKING_REFUSAL.search(field_text(low))))
+                        and bool(_THINKING_REFUSAL.search(field_text(low, payload.get("model")))))
     unknown = _unknown_field_path(low)
     refused = evidence.param or unknown
     unknown_field = bool(unknown) and refused == unknown
