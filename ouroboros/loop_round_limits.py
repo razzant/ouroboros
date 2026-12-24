@@ -1223,7 +1223,7 @@ def _maybe_deadline_local_finalize(
     ``deadline_at`` or API/CLI ``execution_timeout_sec`` (#939) — and neither an
     elapsed bound nor a lost answer bars a fresh send — ask for a final answer
     without executing ordinary host tools. If a bound interrupts an in-flight model
-    call, its tools are skipped and no further model call is made. Never fires
+    call, this loop skips its host tools and makes no further answer request. Never fires
     without an explicit bound; confirmed waits extend only the execution budget."""
     remaining = local_deadline_remaining(tools._ctx, ctx)
     if remaining is None or remaining > task_pacing.effective_finalization_reserve_sec(tools._ctx):

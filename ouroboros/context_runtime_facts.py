@@ -206,7 +206,7 @@ def round_clock_fact(ctx: Any, now: Optional[float] = None, *,
         nearest = min(bounds)
         head, gloss = finalization_reserve_fact(
             nearest, grace, at_iso=stamp(now + nearest - grace) if nearest > grace else None)
-        parts.append(with_gloss(carried, delta_state, "clock_finalize", head, gloss) if gloss else head)
+        parts.append(with_gloss(carried, delta_state, "clock_finalize", head, gloss))
     parts.extend(filter(None, [_owner_wait_fact(ctx)]))
     return "; ".join(parts)
 

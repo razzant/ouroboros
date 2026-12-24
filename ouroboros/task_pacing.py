@@ -144,20 +144,20 @@ def finalization_reserve_fact(
     """Single-source conditional finalization-reserve fact and one-time gloss."""
     reserve = max(0.0, float(reserve_sec))
     if reserve <= 0.0:
-        head = ("at or past nearer effective bound (no finalization reserve)"
+        head = ("at or past nearer task bound (no finalization reserve)"
                 if remaining_sec <= 0.0 else "no finalization reserve (0 s)")
         return head, ""
     span = _format_reserve_span(reserve)
     if remaining_sec <= 0.0:
-        head = f"at or past nearer effective bound ({span} finalization reserve elapsed)"
+        head = f"at or past nearer task bound ({span} finalization reserve elapsed)"
     elif remaining_sec <= reserve:
-        head = f"in finalization reserve (last {span} before the nearer effective bound)"
+        head = f"in finalization reserve (last {span} before the nearer task bound)"
     elif at_iso:
-        head = f"finalization reserve starts ~{at_iso} ({span} before the nearer effective bound)"
+        head = f"finalization reserve starts ~{at_iso} ({span} before the nearer task bound)"
     else:
-        head = f"finalization reserve is the last {span} before the nearer effective bound"
+        head = f"finalization reserve is the last {span} before the nearer task bound"
     gloss = (" (at a round boundary in the reserve the host may ask for a final answer without running "
-             "ordinary host tools, and if a bound interrupts a model call its tools are skipped with no further request)")
+             "ordinary host tools, and if a bound interrupts a model call this loop skips its host tools with no further answer)")
     return head, gloss
 
 

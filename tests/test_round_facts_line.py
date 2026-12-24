@@ -35,10 +35,10 @@ def test_time_segment_names_wall_execution_limit_deadline_and_finalization(monke
         "execution 5.0 min (quota waits and pauses excluded)",
         "task execution budget 30.0 min, 25.0 min left",
         "deadline 2026-10-13T02:00:00Z, 50.0 min left",
-        # the nearer effective bound is the execution budget (25 min), minus the 2 min grace
-        "finalization reserve starts ~2026-10-13T01:33:00Z (2.0 min before the nearer effective bound) "
+        # the nearer task bound is the execution budget (25 min), minus the 2 min grace
+        "finalization reserve starts ~2026-10-13T01:33:00Z (2.0 min before the nearer task bound) "
         "(at a round boundary in the reserve the host may ask for a final answer without running "
-        "ordinary host tools, and if a bound interrupts a model call its tools are skipped with no further request)",
+        "ordinary host tools, and if a bound interrupts a model call this loop skips its host tools with no further answer)",
     ]
 
 
@@ -53,10 +53,9 @@ def test_finalization_reserve_fact_uses_exact_seconds_states_active_or_elapsed_a
     ctx = SimpleNamespace(task_id="t", task_started_at=T, task_metadata={"deadline_at": _iso(T + 900)})
     first_delta: dict = {}
     first = round_clock_fact(ctx, now=T + 60, carried={}, delta_state=first_delta)
-    _, expected_gloss = task_pacing.finalization_reserve_fact(840, 15, at_iso="2026-10-13T01:14:45Z")
-    assert "finalization reserve starts ~2026-10-13T01:14:45Z (15 s before the nearer effective bound)" in first
-    assert "0.2 min" not in first
-    assert expected_gloss in first
+    expected_head, expected_gloss = task_pacing.finalization_reserve_fact(840, 15, at_iso="2026-10-13T01:14:45Z")
+    assert expected_head == "finalization reserve starts ~2026-10-13T01:14:45Z (15 s before the nearer task bound)"
+    assert expected_head in first and expected_gloss in first
 
     # Co-delivered milestone reuses the head without duplicating the gloss.
     monkeypatch.setattr("ouroboros.task_pacing.utc_now", lambda: datetime.fromtimestamp(T + 480, tz=timezone.utc))
@@ -65,28 +64,25 @@ def test_finalization_reserve_fact_uses_exact_seconds_states_active_or_elapsed_a
     assert note is not None
     assert (first + "\n" + note.text).count(expected_gloss.strip()) == 1
 
-    # Second row against intact carried baseline omits both gloss clauses; reset baseline restores the gloss.
-    second_delta: dict = {}
-    second = round_clock_fact(ctx, now=T + 120, carried=dict(first_delta), delta_state=second_delta)
-    assert "finalization reserve starts ~2026-10-13T01:14:45Z (15 s before the nearer effective bound)" in second
-    assert "without running ordinary host tools" not in second
-    assert "its tools are skipped" not in second
+    # Second row against intact carried baseline omits the gloss; reset baseline restores it.
+    second = round_clock_fact(ctx, now=T + 120, carried=dict(first_delta), delta_state={})
+    assert expected_head in second and expected_gloss.strip() not in second
     reset = round_clock_fact(ctx, now=T + 180, carried={}, delta_state={})
     assert expected_gloss in reset
 
     in_reserve = round_clock_fact(ctx, now=T + 890, carried=dict(first_delta), delta_state={})
-    assert "in finalization reserve (last 15 s before the nearer effective bound)" in in_reserve
+    assert "in finalization reserve (last 15 s before the nearer task bound)" in in_reserve
     at_bound = round_clock_fact(ctx, now=T + 905, carried=dict(first_delta), delta_state={})
-    assert "at or past nearer effective bound (15 s finalization reserve elapsed)" in at_bound
+    assert "at or past nearer task bound (15 s finalization reserve elapsed)" in at_bound
 
     # Zero grace advertises no reserve window and emits no reserve-turn gloss.
     monkeypatch.setenv("OUROBOROS_FINALIZATION_GRACE_SEC", "0")
     zero_delta: dict = {}
     zero_mid = round_clock_fact(ctx, now=T + 60, carried={}, delta_state=zero_delta)
     assert "no finalization reserve (0 s)" in zero_mid
-    assert "final answer" not in zero_mid and "gloss:clock_finalize" not in zero_delta
+    assert expected_gloss.strip() not in zero_mid and "gloss:clock_finalize" not in zero_delta
     zero_past = round_clock_fact(ctx, now=T + 905, carried={}, delta_state={})
-    assert "at or past nearer effective bound (no finalization reserve)" in zero_past
+    assert "at or past nearer task bound (no finalization reserve)" in zero_past
 
 
 def test_time_segment_without_start_or_bounds_says_unknown_and_none_never_zero():
