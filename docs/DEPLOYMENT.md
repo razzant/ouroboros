@@ -314,9 +314,9 @@ published port without it exposes the whole owner surface. The recipes publish o
 `127.0.0.1`; set the password before publishing further, or keep the port
 unpublished. Packaging adds no stronger boundary of its own. A start that cannot
 read `settings.json` keeps the last answer the gate knew: the same password, or
-the same open door. Where it never knew one (the first start of this version on an
-unreadable file), nobody signs in from the network until the file is repaired or
-the server is started with `OUROBOROS_NETWORK_PASSWORD`. To publish on another
+the same open door. If the very first start of this version meets an unreadable file
+where somebody used to sign in with a password, nobody signs in from the network until
+the file is repaired or the server is started with `OUROBOROS_NETWORK_PASSWORD`. To publish on another
 address, pass a password of your own and replace `192.168.1.20` with the server's own
 address: the shell refuses this command while the variable is unset or empty, and
 without `--service-ports` only its own `-p` applies. Like every one-off below, it

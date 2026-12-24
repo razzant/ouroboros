@@ -88,12 +88,16 @@ def _answer_path() -> pathlib.Path:
 
 
 def _kept_answer() -> str | None:
-    """The answer the gate last kept: a digest, ``""`` for no password, None where nothing readable is kept."""
-    with contextlib.suppress(OSError, ValueError):
-        text = _answer_path().read_text(encoding="utf-8").strip()
-        if text == "none" or re.fullmatch(r"[0-9a-f]{64}", text):
-            return text if text != "none" else ""
-    return None
+    """The answer the gate last kept: a digest, ``""`` for no password, None where it cannot say. Before any was kept
+    the session key speaks: earlier versions made it only where somebody signed in with a password."""
+    path = _answer_path()
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return None if path.with_name("auth_secret.key").exists() else ""
+    except (OSError, ValueError):
+        return None
+    return "" if text == "none" else text if re.fullmatch(r"[0-9a-f]{64}", text) else None
 
 
 def _keep_answer(digest: str) -> None:
@@ -108,8 +112,8 @@ def password_in_force(heard: str | None = None) -> str | None:
     """The digest a visitor from the network must prove, ``""`` where there is no password, None where nothing says.
 
     While the settings cannot be read the last answer decides, the one this server ``heard`` or an earlier one kept:
-    who is signed in stays in, the same password signs in, an install that had none keeps its open door. None is a
-    data root that has kept no answer yet."""
+    who is signed in stays in, the same password signs in, an install that had none keeps its open door. None is the
+    first start of this version where a password was in use."""
     try:
         return password_digest(get_configured_network_password())
     except Exception:
@@ -117,7 +121,7 @@ def password_in_force(heard: str | None = None) -> str | None:
         return _kept_answer() if heard is None else heard
 
 
-# Said on the sign-in page and at the start of a server that has neither its settings nor an earlier answer.
+# Said on the sign-in page and at the start of a server that knows of a password and not which.
 SIGN_IN_CLOSED = ("Ouroboros could not read its settings, so nobody can sign in from the network. Repair or restore "
                   "settings.json in its data folder, or start Ouroboros with OUROBOROS_NETWORK_PASSWORD set.")
 

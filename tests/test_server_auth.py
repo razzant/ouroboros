@@ -576,9 +576,14 @@ def test_a_running_server_goes_by_what_it_heard_not_by_an_older_kept_answer(inst
         assert [_ask(visitor, x_ouroboros_password=word) for word in ("first", "second")] == [401, 200]
 
 
-def test_a_root_that_never_kept_an_answer_closes_the_door_and_says_how_to_open_it(install, monkeypatch):
-    """The first start of this version, on settings it cannot read. Nobody else can say whether a password was set."""
+def test_the_first_start_of_this_version_over_unread_settings_goes_by_what_the_earlier_one_left(install, monkeypatch):
+    """No answer was kept yet. The earlier version made its session key only where somebody signed in with a password:
+    there the door closes and says how to open it, elsewhere an install keeps the only door it has."""
     install.settings.write_text("{", encoding="utf-8")
+    with install.start() as visitor:
+        assert _ask(visitor) == 200
+    (install.root / "state").mkdir(exist_ok=True)
+    (install.root / "state" / "auth_secret.key").write_text("01" * 32 + "\n", encoding="utf-8")
     with install.start() as visitor:
         page = visitor.get("/api/secret", headers={"accept": "text/html"})
         tries = [visitor.post("/auth/login", json={"password": word}) for word in ("", "secret")]
