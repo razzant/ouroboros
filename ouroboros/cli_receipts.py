@@ -16,6 +16,7 @@ from ouroboros.cli_interactive_view import clip, one
 from ouroboros.cli_rooms import Room
 
 
+NOT_ATTACHED = "Not attached to the task: "
 _RETRY = {"unknown", "refused", "pending"}
 _RECOVERY = _RETRY | {"draft", "saved"}
 _SEND_NOTES = {
@@ -397,7 +398,7 @@ class _OwnerRow:
             out.append(prefix + self.shown_line)
         if self.rejected and (reread or self.rejected != self.shown_rejected):
             self.shown_rejected = self.rejected
-            out.append(prefix + "Not attached to the task: " + ", ".join(self.rejected))
+            out.append(prefix + NOT_ATTACHED + ", ".join(self.rejected))
         return out
 
 

@@ -1,6 +1,7 @@
 """What `ouroboros run` tells a person about the task it sent: its number when the command stops first, the files that did
 not go with it, and the answer as soon as there is one. The requests, their JSON and the refusals are the real client's."""
 import json
+from types import SimpleNamespace
 
 import pytest
 from starlette.applications import Starlette
@@ -11,7 +12,8 @@ from starlette.testclient import TestClient
 from ouroboros import cli
 from tests._task_file_http import use_cli_http
 
-LOOK = "The task may be running. Look before you send it again: ouroboros tasks show t1\n"
+LOOK = ("The task may be running. Look before you send it again: ouroboros tasks show t1\n"
+        "To stop it: ouroboros tasks cancel t1\n")
 
 
 @pytest.fixture
@@ -31,11 +33,33 @@ def run(monkeypatch):
     return call
 
 
-def test_a_start_the_server_could_not_confirm_names_its_task(run, capsys):
+def test_a_start_the_server_could_not_confirm_names_its_task(run, capsys, monkeypatch):
     # The answer of gateway/tasks.py to an admission whose saving is not known: the task may well be at work.
     unsure = {"task_id": "t1", "status": "unconfirmed", "error": "Task admission persistence is unconfirmed."}
+    said = "error: HTTP 503: Task admission persistence is unconfirmed.\n" + LOOK
     assert run(start=(503, unsure)) == 2
-    assert capsys.readouterr().err == "error: HTTP 503: Task admission persistence is unconfirmed.\n" + LOOK
+    assert capsys.readouterr().err == said
+    # A run with a folder or a file goes through the second client, the one of this installation's own server.
+    from ouroboros import cli_local_http
+
+    monkeypatch.setattr(cli, "_client", lambda *a, **kw: SimpleNamespace(
+        request=lambda *a, **kw: cli_local_http._decode(503, json.dumps(unsure), "http://127.0.0.1:8765")))
+    assert cli.main(["run", "hello"]) == 2
+    assert capsys.readouterr().err == said
+
+
+@pytest.mark.parametrize("words", [["--no-stream"], ["--quiet"]])
+def test_ctrl_c_names_the_task_that_goes_on(run, capsys, monkeypatch, words):
+    def pressed(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_wait_task", pressed)
+    monkeypatch.setattr(cli, "_watch_task", pressed)
+    assert run(*words) == 130
+    assert capsys.readouterr().err == "\n" + LOOK
+    monkeypatch.setattr(cli, "_client", pressed)  # before anything was sent there is no task to name
+    assert cli.main(["run", "hello"]) == 130
+    assert capsys.readouterr().err == "\n"
 
 
 @pytest.mark.parametrize("words", [["--no-stream"], ["--quiet"], ["--no-stream", "--jsonl"]])

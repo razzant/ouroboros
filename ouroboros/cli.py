@@ -348,9 +348,9 @@ def _run_command(args: argparse.Namespace) -> int:
     task_id = str(created.get("task_id") or "")
     if not task_id:
         raise CLIError(f"task creation did not return task_id: {created}")
-    from ouroboros.cli_receipts import rejected_files
+    from ouroboros.cli_receipts import NOT_ATTACHED, rejected_files
     if rejected := rejected_files(created):
-        print("Not attached to the task: " + ", ".join(rejected), file=sys.stderr)
+        print(NOT_ATTACHED + ", ".join(rejected), file=sys.stderr)
     if args.jsonl and (args.detach or args.no_stream):
         print(json_dumps_utf8({"type": "task_created", "task_id": task_id, "data": created}, ensure_ascii=False))
     elif args.detach:
@@ -364,7 +364,7 @@ def _run_command(args: argparse.Namespace) -> int:
         else:
             _watch_task(client, task_id, jsonl=args.jsonl, quiet=args.quiet, timeout_sec=wait_timeout)
             result = client.request("GET", f"/api/tasks/{urllib.parse.quote(task_id)}")
-    except CLIError as exc:
+    except (CLIError, KeyboardInterrupt) as exc:
         exc.task_id = task_id  # type: ignore[attr-defined]
         raise
     if args.jsonl or result_json_out:  # these two show the cost; an answer does not wait for it
@@ -401,7 +401,7 @@ def _run_command(args: argparse.Namespace) -> int:
     from ouroboros.cli_rooms import safe_text
     from ouroboros.workspace_patch_rules import left_out_line
     if not args.jsonl and (left_out := left_out_line(result)):
-        print(safe_text(left_out), file=sys.stderr)
+        print(safe_text(left_out) + ". These files are still in the folder.", file=sys.stderr)
     for problem in undelivered:
         print(f"error: {problem} (task {task_id})", file=sys.stderr)
     return 1 if undelivered else exit_code
@@ -1582,12 +1582,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         return int(command(args))
-    except CLIError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+    except (CLIError, KeyboardInterrupt) as exc:
+        print("" if (stopped := isinstance(exc, KeyboardInterrupt)) else f"error: {exc}", file=sys.stderr)
         answer = getattr(exc, "payload", None) or {}  # a start the server could not confirm names its task
         if left := getattr(exc, "task_id", "") or (answer.get("status") == "unconfirmed" and answer.get("task_id")):
-            print(f"The task may be running. Look before you send it again: ouroboros tasks show {left}", file=sys.stderr)
-        return 1 if isinstance(exc, (PatchCLIError, TaskTimeoutCLIError)) else 2
+            print(f"The task may be running. Look before you send it again: ouroboros tasks show {left}\n"
+                  f"To stop it: ouroboros tasks cancel {left}", file=sys.stderr)
+        return 130 if stopped else 1 if isinstance(exc, (PatchCLIError, TaskTimeoutCLIError)) else 2
 
 
 if __name__ == "__main__":

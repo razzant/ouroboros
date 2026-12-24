@@ -974,7 +974,7 @@ def test_cli_names_on_stderr_the_files_its_result_does_not_hold(tmp_path, monkey
     ctx, _, _, records = publish_child_patch(tmp_path, monkeypatch, "text", additional={
         **odd, ".env": b"KEY=1\n", "out/a.tmp": b"a", "out/b.tmp": b"b", "node_modules/x/index.js": b"x"})
     patch = Path(records["workspace_patch"]["path"]).read_bytes().decode()
-    sentence = "Not included in the result: " + "\\x1b[2J.env, " * bool(odd) + ".env, out/*.tmp (2 files)\n"
+    sentence = "Not included in the result: " + "\\x1b[2J.env, " * bool(odd) + ".env, out/*.tmp (2 files). These files are still in the folder.\n"
     with task_file_client(ctx.drive_root) as http:
         reader, _ = use_cli_http(monkeypatch, http)
         use_finished_cli_task(monkeypatch, reader)
