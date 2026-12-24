@@ -248,7 +248,7 @@ def test_macos_quiet_sigabrt_handler_exits_without_signal_crash(monkeypatch):
 
 def test_out_of_process_extension_tool_failure_uses_tool_error_prefix(tmp_path):
     from ouroboros.tools.registry import ToolRegistry
-    from ouroboros.loop_tool_execution import _is_tool_execution_failure
+    from ouroboros.loop_tool_execution import _typed_execution_failure
 
     plugin = (
         "def _boom(ctx):\n"
@@ -271,11 +271,12 @@ def test_out_of_process_extension_tool_failure_uses_tool_error_prefix(tmp_path):
     registry = ToolRegistry(repo_dir=pathlib.Path(__file__).resolve().parents[1], drive_root=drive_root)
     registry._ctx.task_metadata = {'work_kind': 'owner'}  # an owner task's minted kind
 
-    result = registry.execute(tool_name, {})
+    result = registry.execute_result(tool_name, {})
 
-    assert result.startswith(f"⚠️ TOOL_ERROR ({tool_name}):")
-    assert "child-boom" in result
-    assert _is_tool_execution_failure(True, result) is True
+    assert result.text.startswith(f"⚠️ TOOL_ERROR ({tool_name}):")
+    assert "child-boom" in result.text
+    assert (result.status, result.code) == ("error", "EXTENSION_ERROR")
+    assert _typed_execution_failure(True, result) is True
 
 
 def test_out_of_process_extension_child_does_not_receive_settings_as_env(tmp_path):

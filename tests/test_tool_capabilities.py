@@ -39,8 +39,7 @@ def test_loop_execution_imports_from_capabilities():
     source = inspect.getsource(lte)
     assert "from ouroboros.tool_capabilities import" in source
     # Must NOT have local frozenset definitions for these sets
-    for name in ("READ_ONLY_PARALLEL_TOOLS", "STATEFUL_BROWSER_TOOLS",
-                 "_UNTRUNCATED_TOOL_RESULTS", "_UNTRUNCATED_REPO_READ_PATHS"):
+    for name in ("READ_ONLY_PARALLEL_TOOLS", "STATEFUL_BROWSER_TOOLS"):
         # Check there's no local `X = frozenset({` pattern
         pattern = rf'^{re.escape(name)}\s*[:=]\s*frozenset'
         assert not re.search(pattern, source, re.MULTILINE), (
@@ -52,18 +51,13 @@ def test_capabilities_sets_are_frozensets():
     """All exported sets must be frozensets (immutable)."""
     from ouroboros.tool_capabilities import (
         CORE_TOOL_NAMES, META_TOOL_NAMES, READ_ONLY_PARALLEL_TOOLS,
-        PARALLEL_SAFE_ENQUEUE_TOOLS,
-        STATEFUL_BROWSER_TOOLS, UNTRUNCATED_TOOL_RESULTS,
-        UNTRUNCATED_REPO_READ_PATHS,
+        STATEFUL_BROWSER_TOOLS,
     )
     for name, obj in [
         ("CORE_TOOL_NAMES", CORE_TOOL_NAMES),
         ("META_TOOL_NAMES", META_TOOL_NAMES),
         ("READ_ONLY_PARALLEL_TOOLS", READ_ONLY_PARALLEL_TOOLS),
-        ("PARALLEL_SAFE_ENQUEUE_TOOLS", PARALLEL_SAFE_ENQUEUE_TOOLS),
         ("STATEFUL_BROWSER_TOOLS", STATEFUL_BROWSER_TOOLS),
-        ("UNTRUNCATED_TOOL_RESULTS", UNTRUNCATED_TOOL_RESULTS),
-        ("UNTRUNCATED_REPO_READ_PATHS", UNTRUNCATED_REPO_READ_PATHS),
     ]:
         assert isinstance(obj, frozenset), f"{name} must be a frozenset"
 
@@ -273,9 +267,9 @@ def test_the_inert_class_is_its_closed_names_and_the_older_sets_keep_their_membe
     assert not any(name.startswith(("ext_", "mcp_")) for name in cap.INERT_READ_TOOLS), "extension and MCP calls run alone"
     effects = (cap.OBSERVE_WORLD_MUTATION_TOOLS | cap.FOREGROUND_MUTATIVE_TOOLS | cap.REVIEWED_MUTATIVE_TOOLS
                | cap.COMPLETION_RECEIPT_TOOLS | cap.OWNER_DELIVERY_TOOL_NAMES | cap.STATEFUL_BROWSER_TOOLS
-               | cap.OWN_FORM_TOOL_NAMES | cap.PARALLEL_SAFE_ENQUEUE_TOOLS)
+               | cap.OWN_FORM_TOOL_NAMES)
     assert not cap.INERT_READ_TOOLS & effects, cap.INERT_READ_TOOLS & effects
-    assert len(cap.READ_ONLY_PARALLEL_TOOLS) == 18 and cap.PARALLEL_SAFE_ENQUEUE_TOOLS == {"schedule_subagent"}
+    assert len(cap.READ_ONLY_PARALLEL_TOOLS) == 18
     assert cap.LEGACY_POOL_TOOLS == {  # history as frozen 21.11.2026, never the live sets above
         "inspect_harness", "inspect_subagent", "read_file", "list_files", "read_archive", "search_code", "query_code",
         "query_data", "recent_tasks", "web_search", "chat_history", "vcs_read", "service_status", "service_logs",
@@ -584,10 +578,9 @@ def test_discovery_uses_ssot_not_registry_core_names():
     assert "tool_policy" in source, (
         "tool_discovery.py must import from tool_policy for SSOT-aware non-core listing"
     )
-    # Must NOT call _registry.list_non_core_tools() — that uses the registry's own set
-    assert "_registry.list_non_core_tools()" not in source, (
-        "tool_discovery.py must not call _registry.list_non_core_tools() — "
-        "that uses registry.py's local CORE_TOOL_NAMES, not the SSOT"
+    # Must NOT read the registry facade's historical CORE_TOOL_NAMES: it knows no pin and no Nano
+    assert "CORE_TOOL_NAMES" not in source, (
+        "tool_discovery.py must not read CORE_TOOL_NAMES: which schemas a task starts with is tool_policy's to say"
     )
 
 
