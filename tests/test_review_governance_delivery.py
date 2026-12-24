@@ -164,7 +164,7 @@ def _plan_prompts(**kwargs):
     from ouroboros.tools import plan_ask
 
     prompts = plan_ask.stable_prompts(system_root=REPO, **kwargs)
-    return [prompts.packet, prompts.retrieving]
+    return [prompts.packet(), prompts.retrieving()]
 
 
 @pytest.mark.parametrize("body", [False, True], ids=["core", "body"])

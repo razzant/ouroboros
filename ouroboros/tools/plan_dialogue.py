@@ -133,7 +133,7 @@ def session_copies(root: pathlib.Path, task_id: str, manifest: dict, session_roo
     file: the room snapshot, and each retained exhibit when a read-only seat reads it there (a writable one gets them
     through its checking instructions, ``plan_packet.evidence_delivery``). Their stored bytes, verified against their
     refs, go once per distinct file in one placement (``review_session_preparation.plan_work_copy``) with a body plan's
-    ``books`` (``plan_packet.work_engine_books``); a copy is named by ``session_file`` and ``placed`` maps each book to
+    ``books`` (``plan_body_pack.BodyPack.books``); a copy is named by ``session_file`` and ``placed`` maps each book to
     its own. A source that cannot be read or placed carries ``session_gap`` instead (a book stays out of ``placed``),
     which the seat's reading names. Unmanaged, or with no session seat, ``(manifest, {})``. ``file`` stays this
     computer's address, which other readers name."""
@@ -584,6 +584,11 @@ def session_input_limits(slots: list) -> dict:
             gateway.close()
 
 
+def seat_line(seat_id: str) -> str:
+    """Each send ends with its own seat, after the cache-stable prefix, so a participant knows which seat it answers as."""
+    return f"\n## YOUR PANEL SEAT\n\n`{seat_id}`\n"
+
+
 def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
                          session_task: str, manifest: dict, slot_messages: dict,
                          native_mandatory_chars: int, data_root: Any = "",
@@ -632,9 +637,7 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
     task_seams = (seams[0] + shift, seams[1] + shift) if seams and session_task.endswith(user_content) else None
     for slot in slots:
         sid = str(slot.slot_id)
-        # Each slot's send ends with its own seat, after the cache-stable prefix, so a
-        # participant always knows which seat it answers as.
-        seat = f"\n## YOUR PANEL SEAT\n\n`{sid}`\n"
+        seat = seat_line(sid)
         if not slot_retrieves(slot):
             capacity = int(limits[sid]) * 4
             existing = messages.get(sid)

@@ -3,8 +3,8 @@
 The unit cutover can be green while an assembled packet is still wrong: a prompt
 builder that received a membership page produces a packet that looks complete
 and carries none of the book. A body plan's packet is the surface where that
-would ship — it carries whole chapters of a reference book, chosen by the files
-the plan declares — and it is asserted against the actual chapters in this
+would ship — it carries whole chapters of the reference books, chosen by the
+files the plan declares — and it is asserted against the actual chapters in this
 repository rather than a synthetic corpus, because the synthetic corpora are
 exactly what hid the regression.
 
@@ -30,75 +30,78 @@ def _chapter_tails() -> dict[str, str]:
 
 
 # A real change (December 2026) whose critic without tools missed a rule of its own chapter: no authored section names
-# these files, only the module directory's lines do, and ``ouroboros/domains.toml`` knows which chapter owns them.
+# these files, only the module directory's rows do, and ``ouroboros/domains.toml`` knows which chapters own them.
 RESTORE = ["ouroboros/tools/git.py", "ouroboros/tools/git_vcs_ops.py"]
 CONTRACTS = ["docs/architecture/10-key-invariants.md", "docs/architecture/11-frozen-contracts-v1.md"]
-OWNER = "docs/architecture/08-git-branching-ci-and-build.md"
+OWNER, SECOND = "docs/architecture/08-git-branching-ci-and-build.md", "docs/architecture/06-4-self-change-and-review.md"
 
 
-def _carried(prompt: str) -> list[str]:
-    return [path for path, tail in _chapter_tails().items() if tail in prompt]
+def _prompts(*paths, **kwargs):
+    from ouroboros.tools import plan_ask
+
+    return plan_ask.stable_prompts(body=True, system_root=REPO, affected_paths=paths, **kwargs)
+
+
+def _carried(prompt: str) -> set[str]:
+    return {path for path, tail in _chapter_tails().items() if tail in prompt}
 
 
 def test_a_body_plan_packet_carries_the_chapters_its_files_need_and_names_every_other():
-    from ouroboros.tools import plan_ask, plan_packet
+    from ouroboros.tools import plan_ask, plan_body_pack
 
-    prompt = plan_ask.stable_prompts(body=True, system_root=REPO, affected_paths=RESTORE).packet
-    assert _carried(prompt) == [OWNER, *CONTRACTS]
-    assert all(prompt.count(_chapter_tails()[path]) == 1 for path in (OWNER, *CONTRACTS))
-    assert "`docs/architecture/01-module-directory.md`: its lines name 2 of the declared files" in prompt
-    for path in _chapter_tails():  # the map names what is not here
-        assert f"`{path}`" in prompt, path
+    prompt = _prompts(*RESTORE).packet()
+    assert _carried(prompt) == {OWNER, SECOND, *CONTRACTS}
+    tails = _chapter_tails()
+    assert all(prompt.count(tails[path]) == 1 for path in (OWNER, SECOND, *CONTRACTS))
+    assert prompt.index(tails[OWNER]) < prompt.index(tails[SECOND]), "the first owner comes first"
+    assert "`docs/architecture/01-module-directory.md`: its rows name 2 of the declared files" in prompt
+    for path in tails:  # the index names what is not here, with line ranges to ask by
+        assert path.rsplit("/", 1)[-1] in prompt, path
 
-    # The claim and the bytes are one fact: a body packet that has only the
-    # membership page must not be assemblable at all.
-    with pytest.raises(plan_packet.PlanPacketError):
-        plan_packet.build_stable_prompt(
-            checklist_section="x", body=True, bible_text=plan_ask._governance_text(REPO, "BIBLE.md"))
+    # The claim and the bytes are one fact: with no BIBLE there is no pack at all.
+    with pytest.raises(plan_body_pack.PlanPacketError):
+        plan_body_pack.body_governance(REPO, lambda _root, _path: "")
+    assert plan_ask._governance_text(REPO, "BIBLE.md") in prompt
 
 
 def test_the_declared_files_choose_the_chapters_however_the_plan_spells_them():
-    """A plan may name a file of a candidate or a clone by its full path, a file that does not exist yet, or a folder,
-    whose name is a common word and is not looked up as a file's."""
-    from ouroboros.tools import plan_ask
-
+    """A plan may name a file of a candidate or a clone by its full path, a file that does not exist yet, a folder, whose
+    name is a common word and is not looked up as a file's, or a chapter, which speaks for itself."""
     def reads(*paths):
-        return plan_ask.stable_prompts(body=True, system_root=REPO, affected_paths=paths).retrieving
+        return _prompts(*paths).retrieving()
+
+    def owned(path):
+        return f"- `{REPO.joinpath(*path.split('/'))}`: owns 1 of the declared files\n"
 
     same = reads(RESTORE[1])
     assert reads(f"/work/clone-of-the-body/{RESTORE[1]}") == same == reads(str(REPO / RESTORE[1]))
-    assert f"{REPO.joinpath(*OWNER.split('/'))}`: owns 1 of the declared files" in same
-    assert "No chapter owns or names" not in same
-    new = reads("ouroboros/tools/not_written_yet.py", "ouroboros/gateway")
-    assert ("No chapter owns or names these declared paths: `ouroboros/tools/not_written_yet.py`, `ouroboros/gateway`."
-            in new and "of the declared files" not in new)
-    prompts = reads("prompts/SYSTEM.md")  # its manuals are chapters of the handbook
-    assert f"{REPO / 'docs' / 'development' / '02-naming-and-boundaries.md'}`: owns 1 of the declared files" in prompts
+    assert owned(OWNER) in same and "No chapter owns or names" not in same
+    assert owned("docs/architecture/04-server-api-endpoints.md") in reads("ouroboros/gateway/not_written_yet.py")
+    assert owned("docs/architecture/04-server-api-endpoints.md") in reads("ouroboros/gateway")
+    assert owned("docs/development/02-naming-and-boundaries.md") in reads("prompts/SYSTEM.md")
+    assert owned("docs/architecture/05-supervisor-loop.md") in reads("docs/architecture/05-supervisor-loop.md")
+    unknown = reads("ouroboros/not_written_yet.py", "https://example.org/a/b.py")
+    assert "No chapter owns or names `ouroboros/not_written_yet.py`." in unknown and "example.org" not in unknown
 
 
-def test_a_plan_that_declares_nothing_still_gets_what_every_body_plan_is_held_to():
-    from ouroboros.tools import plan_ask
-
-    prompts = plan_ask.stable_prompts(body=True, system_root=REPO)  # a reading of the request, before any plan
-    assert _carried(prompts.packet) == CONTRACTS
-    for text in (prompts.packet, prompts.retrieving):
-        assert "## Body map" in text and "No chapter owns or names" not in text
+def test_a_plan_that_declares_nothing_gets_what_every_body_plan_is_held_to_and_is_told_so():
+    prompts = _prompts()  # a reading of the request, before any plan
+    assert _carried(prompts.packet()) == set(CONTRACTS)
+    for text in (prompts.packet(), prompts.retrieving()):
+        assert "This ask declares no file of the body, so no chapter was chosen for it." in text
 
 
 def test_a_small_packet_leaves_a_chapter_out_by_name_and_keeps_its_sections_that_name_the_files():
-    from ouroboros.tools import plan_ask
-    from ouroboros.utils import estimate_tokens
-
-    declared = ["ouroboros/tools/plan_packet.py", "ouroboros/tools/plan_ask.py"]
-    whole = plan_ask.stable_prompts(body=True, system_root=REPO, affected_paths=declared).packet
-    least = plan_ask.stable_prompts(body=True, system_root=REPO).packet
-    owner = "docs/architecture/06-4-self-change-and-review.md"
-    assert owner in _carried(whole) and "Left out of this packet" not in whole
-    room = 12_000
-    small = plan_ask.stable_prompts(body=True, system_root=REPO, affected_paths=declared, inline_tokens=room).packet
-    assert owner not in _carried(small)
-    assert f"Left out of this packet for room: `{owner}`" in small
-    assert estimate_tokens(least) < estimate_tokens(small) <= estimate_tokens(least) + room + 1_000
+    declared = ("ouroboros/tools/plan_packet.py", "ouroboros/tools/plan_ask.py")
+    prompts = _prompts(*declared)
+    whole, least = prompts.packet(), _prompts().packet()
+    assert SECOND in _carried(whole) and not prompts.pack.left_out(whole)
+    room = len(least) + 50_000  # the chapter alone is larger
+    small = prompts.packet(room)
+    assert len(small) <= room and SECOND not in _carried(small)
+    assert f"`{SECOND}`" in prompts.pack.left_out(small)
+    assert f"Left out of this packet for room: `{SECOND}`" in small
+    assert f'## `{SECOND}`, section "' in small, "what its sections say of these files still rides"
 
 
 def test_a_packet_seat_with_a_272k_window_takes_a_plan_that_changes_the_body(monkeypatch):
@@ -108,36 +111,35 @@ def test_a_packet_seat_with_a_272k_window_takes_a_plan_that_changes_the_body(mon
 
     from ouroboros import reviewer_window
     from ouroboros.reference_books import compose_book
-    from ouroboros.tools import plan_ask, plan_review_runtime
+    from ouroboros.tools import plan_review_runtime
 
     monkeypatch.setattr(reviewer_window, "reviewer_context_window",
                         lambda _model, **_binding: reviewer_window.SizedWindow(272_000))
     seat = SimpleNamespace(slot_id="packet", model="example/model", effort="high", use_local=False, retrieves=False)
-    room = plan_ask._governance_room([seat])
-    prompt = plan_ask.stable_prompts(body=True, system_root=REPO, affected_paths=RESTORE, inline_tokens=room).packet
+    cap = plan_review_runtime.packet_input_limits([seat])["packet"]
+    prompts = _prompts(*RESTORE)
 
     def takes(chars):
         return bool(plan_review_runtime.plan_slot_fit([seat], prompt_chars=chars)[0])
 
-    assert takes(len(prompt)) and takes(len(prompt) + 4 * room)  # with room for the plan, its evidence and the talk
-    assert not takes(len(prompt) + len(compose_book(load_reference_book(REPO, "architecture"))))
-    assert plan_ask._governance_room([SimpleNamespace(retrieves=True)]) is None  # nobody here needs a bound
+    assert takes(len(prompts.packet(4 * cap))) and not prompts.pack.left_out(prompts.packet(4 * cap))
+    assert not takes(len(_prompts().packet()) + len(compose_book(load_reference_book(REPO, "architecture"))))
 
 
 def test_an_ordinary_plan_packet_inlines_no_chapter():
     from ouroboros.tools import plan_ask
 
-    prompt = plan_ask.stable_prompts(body=False, system_root=REPO, affected_paths=RESTORE).packet
+    prompt = plan_ask.stable_prompts(body=False, system_root=REPO, affected_paths=RESTORE).packet()
     for path, tail in _chapter_tails().items():
         assert tail not in prompt, f"an ordinary plan's packet must not inline {path}"
 
 
-def test_a_retrieving_body_plan_seat_is_told_to_read_the_same_chapters_from_the_same_capture(monkeypatch):
+def test_a_retrieving_body_plan_seat_is_handed_the_same_chapters_from_the_same_capture(monkeypatch):
     """A seat with tools used to be told to read the entrypoint alone: the map and membership list, none of
-    the book. Both seats' prompts come from one capture, and the retrieving one names each source the packet
-    carries, as a path the seat's own reader opens on this platform (native separators)."""
+    the book. Both seats' prompts come from one capture. The retrieving one orders BIBLE and the contracts in full and
+    names the owners as where to start, each as a path the seat's own reader opens on this platform (native
+    separators); the module directory's rows are a text for a packet and no order to read that whole list."""
     from ouroboros import reference_books
-    from ouroboros.tools import plan_ask
 
     loads, real = [], reference_books.load_reference_book
 
@@ -146,26 +148,28 @@ def test_a_retrieving_body_plan_seat_is_told_to_read_the_same_chapters_from_the_
         return real(root, book_id, *args, **kwargs)
 
     monkeypatch.setattr(reference_books, "load_reference_book", counted)
-    prompts = plan_ask.stable_prompts(body=True, system_root=REPO, affected_paths=RESTORE)
-    assert loads == ["architecture", "development"]
-    ordered = [line[3:].split("`", 1)[0] for line in prompts.retrieving.splitlines() if line.startswith("- `/")
-               or line.startswith(f"- `{REPO.drive}") and REPO.drive]
-    needed = ["BIBLE.md", *CONTRACTS, OWNER, "docs/architecture/01-module-directory.md"]
-    assert ordered == [str(REPO.joinpath(*path.split("/"))) for path in needed]
-    assert all(pathlib.Path(path).is_file() for path in ordered)
-    assert not _carried(prompts.retrieving) and _carried(prompts.packet)
-    whole = {chapter.source_path: len(chapter.text) for chapter in real(REPO, "architecture").chapters}
-    assert prompts.reading_chars >= len((REPO / "BIBLE.md").read_text(encoding="utf-8")) + sum(
-        whole[path] for path in (*CONTRACTS, OWNER))
+    prompts = _prompts(*RESTORE)
+    text = prompts.retrieving()
+    assert loads == ["architecture", "development"] and _carried(prompts.packet()) and loads == ["architecture", "development"]
+    ordered, start = text.split("Start here", 1)
+    listed = [str(REPO.joinpath(*path.split("/"))) for path in ("BIBLE.md", *CONTRACTS)]
+    assert [line.split("`")[1] for line in ordered.splitlines() if line.startswith("- `")] == listed
+    begin = [line.split("`")[1] for line in start.split("## Body map", 1)[0].splitlines() if line.startswith("- `")]
+    assert begin[:2] == [str(REPO.joinpath(*path.split("/"))) for path in (OWNER, SECOND)]
+    assert all(pathlib.Path(path).is_file() for path in (*listed, *begin)) and not any("01-module" in path for path in begin)
+    assert not _carried(text)
+    chapters = {chapter.source_path: len(chapter.text) for chapter in real(REPO, "architecture").chapters}
+    bible = len((REPO / "BIBLE.md").read_text(encoding="utf-8"))
+    assert prompts.pack.reading_chars == bible + sum(chapters[path] for path in CONTRACTS)
 
 
 def test_a_body_plan_whose_book_cannot_be_assembled_is_refused_not_sent_empty(tmp_path):
-    from ouroboros.tools import plan_ask, plan_packet
+    from ouroboros.tools import plan_ask, plan_body_pack
 
     (tmp_path / "docs").mkdir()
     (tmp_path / "BIBLE.md").write_text("# Bible\n", encoding="utf-8")
     (tmp_path / "docs/ARCHITECTURE.md").write_text(
         "# Map\n\nThe map.\n\n## Chapters\n\n- [1. Gone](architecture/01-gone.md)\n", encoding="utf-8")
-    with pytest.raises(plan_packet.PlanPacketError, match="could not be assembled"):
+    with pytest.raises(plan_body_pack.PlanPacketError, match="could not be assembled"):
         plan_ask.stable_prompts(body=True, system_root=tmp_path)
-    assert plan_ask.stable_prompts(body=False, system_root=tmp_path).retrieving  # an ordinary plan needs no book
+    assert plan_ask.stable_prompts(body=False, system_root=tmp_path).retrieving()  # an ordinary plan needs no book
