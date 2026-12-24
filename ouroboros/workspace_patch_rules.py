@@ -456,7 +456,7 @@ def format_patch_exclusions(manifest: Any, carried=None, outcome: str = "retaine
 
     lines = []
     if excluded:  # every one, however many: a list cut by count once hid the one file that mattered
-        names = [f"{row['path']} ({row['files']} files: {row['reason']})" if "files" in row else
+        names = [f"{row['path']} ({row['files']} file{'s'[:row['files'] != 1]}: {row['reason']})" if "files" in row else
                  f"{row['path']} ({row['reason']})" if row["reason"] else row["path"] for row in excluded]
         lines.append(f"⚠️ {sum(row.get('files', 1) for row in excluded)} file(s) EXCLUDED from this patch by capture "
                      f"policy: {'; '.join(names)}. "

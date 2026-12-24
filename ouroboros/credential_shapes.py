@@ -79,13 +79,14 @@ RUNTIME_SECRET_FILE_NAMES = frozenset({
 
 # What an environment loader reads, by the spellings loaders use: ``.env``, ``.envs`` (a folder of them), direnv's
 # ``.envrc`` and ``NAME.env``, each also with a separated tail (``.env.local``, ``.env-prod``, ``.envrc.local``,
-# ``prod.env~``), a named file's dotted one only for an environment (``settings.env.local``). A name that only begins
-# with those letters (``.envoy.yaml``, ``.environment.yml``) or carries them inside (``app.env.ts``,
-# ``cypress.env.json``) is an ordinary file. The project's examples of the format end in one of the suffixes below.
+# ``prod.env~``), an environment's word also joined (``.envprod``); a named file's dotted tail only for such a word
+# (``settings.env.local``). A name that only begins with those letters (``.envoy.yaml``, ``.environment.yml``) or
+# carries them inside (``app.env.ts``, ``cypress.env.json``) is an ordinary file. The project's examples and templates
+# of the format, made to be shared, end in one of the suffixes below.
+_ENVIRONMENT = "local|dev|development|prod|production|test|stage|staging"
 _ENV_FILE_NAME = re.compile(
-    r"\.env(?:s|rc)?(?:[^a-z].*)?"
-    r"|.+\.env(?:[^a-z.].*|(?:\.(?:local|dev|development|prod|production|test|stage|staging))+)?", re.DOTALL)
-ENV_EXAMPLE_SUFFIXES = (".example", ".sample", ".template", ".dist")
+    rf"\.env(?:s|rc|{_ENVIRONMENT})?(?:[^a-z].*)?|.+\.env(?:[^a-z.].*|(?:\.(?:{_ENVIRONMENT}))+)?", re.DOTALL)
+ENV_EXAMPLE_SUFFIXES = (".example", ".sample", ".template", ".dist", ".tpl", ".tmpl", ".j2", ".erb")
 
 
 def is_env_file_name(name: str) -> bool:

@@ -150,9 +150,9 @@ def _files(repo: pathlib.Path, *names: str) -> None:
         (repo / name).write_text("x = 1\n", encoding="utf-8")
 
 
-HELD_ENVIRONMENT_FILES = (".env", ".env.local", ".env-prod", ".env~", ".env_backup", ".envrc", "prod.env",
+HELD_ENVIRONMENT_FILES = (".env", ".env.local", ".env-prod", ".envprod", ".env~", ".env_backup", ".envrc", "prod.env",
                           "settings.env.local", "apps/web.env.production.local", ".envs/.production/.postgres")
-ORDINARY_LOOK_ALIKES = (".envoy.yaml", ".environment.yml", ".envelopes/a.txt", "app.env.ts", "cypress.env.json",
+ORDINARY_LOOK_ALIKES = (".env.j2", ".envoy.yaml", ".environment.yml", ".envelopes/a.txt", "app.env.ts", "cypress.env.json",
                         "environment.py", ".env.example", "prod.env.sample")
 
 
@@ -218,7 +218,7 @@ def test_a_manifest_written_by_the_previous_rules_is_read_as_it_was_written():
     assert old["exclude_rules_version"] == 4
     said = format_patch_exclusions(old)
     for name in (".env (dotenv secret)", ".envoy.yaml (dotenv secret)", "app.env.ts (dotenv secret)",
-                 "notes.tmp (junk artifact: notes.tmp)", "env/ (1 files: top-level env/cache directory: env)",
+                 "notes.tmp (junk artifact: notes.tmp)", "env/ (1 file: top-level env/cache directory: env)",
                  "node_modules/ (12 files: "):
         assert name in said, name
     assert sum(row.get("files", 1) for row in left_out_rows(old)) == 17
