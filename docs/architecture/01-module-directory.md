@@ -179,7 +179,7 @@ ouroboros/ — agent core and shared runtime (§6)
   usage_origin.py — usage scopes, immutable billing/cause (§6.2; USAGE_STORE.md)
   cost_projection.py — sole task-cost projection (`accounted_upper_bound_usd`, null ≠ $0.00; §6.2)
   synthesis_cost_text.py — task_summary cost fields
-  store.py, store_access.py, store_connections.py, store_capture.py, store_checkpoint.py, store_empty.py, store_journal.py, store_task_cards.py, store_bindings.py, store_timing.py, store_import.py, store_switch.py, install_identity.py — `state/current.sqlite` (atomic `meta.commit_seq`), SQLite leases and acquisition policy, task-to-Project bindings, import/export/cutover (§2; §6 Project registry and lease; §9; PERSISTENCE.md; USAGE_STORE.md)
+  store.py, store_access.py, store_connections.py, store_capture.py, store_checkpoint.py, store_empty.py, store_hot_facts.py, store_journal.py, store_task_cards.py, store_bindings.py, store_timing.py, store_import.py, store_switch.py, install_identity.py — `state/current.sqlite` (atomic `meta.commit_seq`), SQLite leases and acquisition policy, task-to-Project bindings, import/export/cutover (§2; §6 Project registry and lease; §9; PERSISTENCE.md; USAGE_STORE.md)
   dialogue_store.py, dialogue_read_budget.py, dialogue_history_evidence.py, dialogue_retry.py, dialogue_import.py, dialogue_unpack.py, dialogue_positions.py — `state/dialog.sqlite` `append`, ordinals, read-byte bounds, cutover/export, offline unpack, first-Project evidence (§3; PERSISTENCE.md)
   storage.py, storage_deleted.py, storage_free.py, storage_free_view.py, storage_free_receipts.py, storage_removers.py, payload_release.py, payload_release_state.py — counts, Free plans/replies, release (§3; PERSISTENCE)
   llm.py — function-shaped conversation facade across providers (§7)
@@ -225,7 +225,7 @@ ouroboros/ — agent core and shared runtime (§6)
   knowledge.py, knowledge_edits.py, knowledge_versions.py, knowledge_rows.py, held_notes.py, held_note_relay.py, held_note_sources.py, text_change.py, memory_publication.py, memory_texts.py — Markdown notes and revisions, claimed/linked heads and their live relay, linked source rows, shared memory edits (§6.5; PERSISTENCE)
   project_facts.py — `project_id` and `projects/<id>/knowledge` isolated from `memory/knowledge`
   task_tree_ledger.py — `data/task_trees/<root>/blackboard.jsonl` (`tree_note`/`tree_read`), mirrored at root end
-  projects_registry.py, project_registry_layout.py, project_registry_recovery.py, project_admission.py, project_closure.py, project_folder.py — JSON slots, recovery, admission, closure, folders (§6 Project registry and lease)
+  projects_registry.py, project_placement.py, project_registry_layout.py, project_registry_recovery.py, project_admission.py, project_closure.py, project_folder.py — JSON slots, recovery, admission, closure, folders (§6 Project registry and lease)
   project_handoff.py — Main transfer receipt via terminal outbox (§3)
   project_dialogue.py, chat_annotations.py — chat lens/refusals; append-only routing receipts/picker claims (§3)
   outcome_ending.py — the one classifier of a work's ending, its display phase and who stopped it (§3)
