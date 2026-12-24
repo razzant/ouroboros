@@ -8,8 +8,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.mark.parametrize("path, facts, stale", [
     ("docs/architecture/13-external-skills-layer.md",
-     ("github.com HTTPS without the configured GitHub token", "authentication refusals once with it alone",
-      "Other URLs use host credentials", "interrupted landings restore prior records"),
+     ("From github.com I read over HTTPS first without the GitHub token of my settings",
+      "I try once more with that token alone", "Other addresses use the logins of the computer",
+      "restores the records of a landing that was interrupted"),
      "Git caches in `state/skill_sources/` use host credentials"),
     ("docs/CREATING_SKILLS.md",
      ("Private github.com HTTPS sources", "this computer's git credentials still apply) is refused for authentication",

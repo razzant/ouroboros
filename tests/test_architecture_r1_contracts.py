@@ -12,13 +12,15 @@ def _book(chapter):
 
 
 @pytest.mark.parametrize("fact,obsolete", [
-    ("Local Delete refuses name collisions; under lifecycle and sign-in locks it unloads and removes "
-     "payload, state, own sign-ins and handover clients without provider calls, tombstone or deferred "
-     "cleanup",
+    ("Delete refuses if the name exists twice. In the queue and under the lock for sign-ins it unloads the skill "
+     "and removes its files, its state, its own sign-ins and the client records of a handover. It asks no provider "
+     "and leaves nothing for later.",
      "Local delete removes payload and records the uninstall tombstone"),
-    ("without the configured GitHub token (host credentials still apply)", "HTTPS unauthenticated"),
-    ("authentication refusals once with it alone, without a credential helper", "retrying only auth refusals once with the configured token"),
-    ("`pending_update` names release; review keeps separate payload/lifecycle snapshots",
+    ("From github.com I read over HTTPS first without the GitHub token of my settings; a login saved on the computer "
+     "may still apply.", "HTTPS unauthenticated"),
+    ("I try once more with that token alone and without the program that keeps logins",
+     "retrying only auth refusals once with the configured token"),
+    ("`pending_update` names the release, and the old files and their state are kept apart",
      "retain payload/lifecycle as `pending_update`"),
     pytest.param(
         re.compile(r"\b(?:preflight_failed\s*:|preflight failure (?:stays|persists as))\s*pending\s*,\s*"

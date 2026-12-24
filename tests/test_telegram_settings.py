@@ -767,7 +767,7 @@ def test_server_notes_agree_on_timing_and_the_move_with_ouroboros_quit(tmp_path)
     # Ouroboros quit: any request after logOut would launch the bot on that server again.
     plugin = _load_plugin()
     skill = (SCRIPTS.parent / "SKILL.md").read_text(encoding="utf-8")
-    book = (SCRIPTS.parents[2] / "docs" / "architecture" / "13-external-skills-layer.md").read_text(encoding="utf-8")
+    book = (SCRIPTS.parents[2] / "docs" / "architecture" / "13-live-calls-and-built-in-skills.md").read_text(encoding="utf-8")
 
     class _RegisterApi(_RouteApi):
         sections: list = []
@@ -800,7 +800,7 @@ def test_server_notes_agree_on_timing_and_the_move_with_ouroboros_quit(tmp_path)
              "With Ouroboros still quit, edit only these two keys", "Start Ouroboros."]
     positions = [runbook.index(step) for step in steps]
     assert positions == sorted(positions)
-    row = next(line for line in book.splitlines() if line.startswith("`skills/telegram/`"))
+    row = next(line for line in book.splitlines() if line.startswith("- `skills/telegram/SKILL.md`"))
     assert "`TELEGRAM_API_BASE`" in row and "`TELEGRAM_API_FILES_DIR`" in row
 
 

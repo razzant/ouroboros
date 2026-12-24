@@ -33,7 +33,7 @@ The verdict stays in the review ledger, and `review.json` is the copy the gate r
 **What lets the files run.** `SkillReviewState.gate_for` decides this and changes no word of the reviewers.
 - Without findings, or with warnings only, the files are admitted.
 - With blockers the decision is mine as the author. My acceptance runs the preflight, the checks that need no model, and rests on real feedback or on a review that ended without a verdict (`author_disposition.review_reference`); one that is still running is not such a review. A skill from a source whose skills must each be reviewed is the exception: its blockers wait for my human, who can skip the review.
-- A failed preflight leaves the status `PENDING` and never becomes `BLOCKERS`, which could be overridden: it is a fact about the files and no opinion.
+- A preflight failure stays `PENDING`, never overridable `BLOCKERS`, because it is a fact about the files and no opinion.
 - In Cyber Pro the gate informs me and stops nothing, except where a skill is to be published (§6).
 
 **Accepted without reviewers.** Exact files are also accepted when they come unchanged from a trusted source, when I have checked them myself in Cyber Pro (`self_check`), when my human skips the review (`skill_owner_action`, where `owner_source` carries their words), and when they differ only by a verified text edit in a repair that my human started. Any other edit needs a review or that Skip (`skill_review_status.py`). An edit ends every acceptance.

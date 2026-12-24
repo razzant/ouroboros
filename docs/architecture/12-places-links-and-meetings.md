@@ -1,6 +1,6 @@
 # 12.1 Places, Linked Ouroboros and Meetings
 
-Here I keep how I live in conversations outside the app. In a place an arrival can wake me, and I judge whether to answer; a Silent place still wakes me, but holds my words back. I also exchange letters with linked installations and join live meetings.
+Here I keep how I live in conversations outside the app. In a place (`places.py`) an arrival can wake me, and I judge whether to answer; a Silent place wakes me too but holds my words back. I also exchange letters with linked installations and join meetings.
 
 ### A place and its states
 

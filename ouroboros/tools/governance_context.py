@@ -122,7 +122,9 @@ GOVERNANCE_LAYERS = (CORE_LAYER, BODY_LAYER, SKILL_LAYER)
 SKILL_REQUIRED_CHAPTERS = (
     BODY_INVARIANTS_CHAPTER,
     "docs/architecture/12-host-service-companions-and-chat-ids.md",
+    "docs/architecture/12-places-links-and-meetings.md",
     "docs/architecture/13-external-skills-layer.md",
+    "docs/architecture/13-live-calls-and-built-in-skills.md",
     "docs/development/03-module-size-and-complexity.md",
 )
 SKILL_PLUGIN_API_PATH = "ouroboros/contracts/plugin_api.py"
