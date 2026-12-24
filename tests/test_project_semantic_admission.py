@@ -15,6 +15,7 @@ import pytest
 
 from ouroboros import projects_registry as registry
 from ouroboros.task_results import load_task_result, write_task_result
+from supervisor import queue as queue_module
 from tests.test_schedule_occurrence import q, _row, _rows  # noqa: F401
 
 
@@ -532,7 +533,7 @@ def test_subagent_foreign_reservation_reason_never_becomes_acceptance_refusal():
 
 
 @pytest.mark.parametrize("blocked, code, said", [
-    ({"_admission_blocked": "restart_intake_closed"}, "restart_intake_closed", "not scheduled: a restart is under way"),
+    (queue_module._INTAKE_CLOSED, "restart_intake_closed", "not scheduled: a restart is under way"),
     ({"_admission_blocked": "billing_authority_unavailable"}, "billing_authority_unavailable",
      "not scheduled: the spending record could not be read"),
     ({"_admission_blocked": "restart_admission_unconfirmed"}, "restart_admission_unconfirmed",
