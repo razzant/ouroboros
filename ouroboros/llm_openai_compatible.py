@@ -43,7 +43,8 @@ from ouroboros.llm_capability_policy import (
     _OPTIONAL_DROPPABLE_PARAMS,
     normalize_reasoning_effort,
 )
-from ouroboros.llm_routing import _resolve_or_provider, local_server_route, openrouter_chat_routing
+from ouroboros.llm_route_options import sent_openrouter_routing
+from ouroboros.llm_routing import _resolve_or_provider, local_server_route
 from ouroboros.openrouter_attribution import (
     apply_chat_compression_policy,
     apply_pdf_engine_policy,
@@ -552,7 +553,7 @@ class _OpenAICompatibleLaneMixin:
         if public_openrouter and max_tokens > MAIN_REPLY_CEILING_TOKENS and current_physical_attempt_context() is not None:
             target["_raised_openrouter_parameters"] = parameters
         else:
-            routing = openrouter_chat_routing(target, messages, reply_tokens=max_tokens, parameters=parameters,
+            routing = sent_openrouter_routing(target, messages, reply_tokens=max_tokens, parameters=parameters,
                 tools=[*(tools or []), *([server_web_tool] if server_web_tool else [])])
             if routing:
                 extra_body["provider"] = routing

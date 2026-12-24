@@ -118,10 +118,14 @@ def _target_or_provider(target: dict, routing: Any = None, *, drive_root: Any = 
     if "capability_route" in target and target.get("provider_routing") is None and not has_setting and not has_work:
         if not model:
             return {}
+        from ouroboros.openrouter_routing import RouteOptionsError
         from ouroboros.serving_preferences import get_serving_preference
 
-        if not get_serving_preference(model, drive_root=drive_root):
-            return {}
+        try:
+            if not get_serving_preference(model, drive_root=drive_root):
+                return {}
+        except RouteOptionsError:
+            pass  # nobody could read what is saved: composed below, where the send itself is refused
     if target.get("provider") == "openrouter" and model:
         # A copy: this read describes no send, and a send's own ``_routing_provenance`` (its drop, the pin a retry
         # may relax) is read from its target after this runs inside that send (a helper's window probe).

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 import pathlib
 import threading
@@ -26,11 +27,16 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.openrouter_routing import RouteOptionsError, canonicalize_provider_routing, validate_openrouter_route_options
 from ouroboros.provider_models import parse_model_route
-from ouroboros.utils import atomic_write_json, json_update_lock, utc_now_iso
+from ouroboros.utils import JsonUnreadable, atomic_write_json, json_update_lock, read_json_strict, utc_now_iso
 
 SCHEMA_VERSION = 1
 MAX_SERVING_PREFERENCES = 256
 PREFERENCES_REL_PATH = pathlib.Path("state") / "serving_preferences.json"
+UNREADABLE = "serving_preferences_unreadable"  # the store is there and says nothing: never "no preferences"
+UNREADABLE_WORDS = ("The saved provider preferences (state/serving_preferences.json) can't be read, and they may limit where "
+                    "a request goes. Repair the file, or clear them all in Dashboard › Costs › Provider preferences.")
+
+log = logging.getLogger(__name__)
 
 _LOCK = threading.Lock()
 # Stat-gated process memo: {resolved_path_str: ((st_dev, st_ino, st_mtime_ns, st_size), parsed_entries_dict)}
@@ -81,32 +87,32 @@ def _stat_sig(st: os.stat_result) -> Tuple[int, int, int, int]:
 
 
 def _read_store_unlocked(path: pathlib.Path, *, bypass_memo: bool = False) -> Dict[str, Dict[str, Any]]:
+    """The saved rows, none only where nothing is saved. A store that cannot be read, or is not one this version
+    knows, raises ``RouteOptionsError`` (``UNREADABLE``): a writer (``bypass_memo``) stops on it, a reader goes on with
+    what this process last read there. A row this version cannot use stays in the store and is served to nobody."""
     key = str(path.resolve(strict=False))
+    cached = None if bypass_memo else _MEMO.get(key)
     try:
-        st = path.stat()
-    except OSError:
-        _MEMO.pop(key, None)
-        return {}
-    sig = _stat_sig(st)
-    if not bypass_memo:
-        cached = _MEMO.get(key)
+        sig = _stat_sig(path.stat())
         if cached is not None and cached[0] == sig:
             return copy.deepcopy(cached[1])
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
+        raw = read_json_strict(path) or {}  # one a power loss emptied lost what was said in it: that is not "nothing said"
+        if raw.get("schema_version") != SCHEMA_VERSION or not isinstance(raw.get("routes"), dict):
+            raise JsonUnreadable(f"{path} is not a store of version {SCHEMA_VERSION}")
+    except FileNotFoundError:
+        _MEMO.pop(key, None)
         return {}
-    if not isinstance(raw, dict) or raw.get("schema_version") != SCHEMA_VERSION:
-        return {}
-    entries_raw = raw.get("routes")
-    if not isinstance(entries_raw, dict):
-        return {}
-    entries: Dict[str, Dict[str, Any]] = {}
-    for route_key, entry in entries_raw.items():
-        if isinstance(route_key, str) and isinstance(entry, dict) and isinstance(entry.get("options"), dict):
-            entries[route_key] = copy.deepcopy(entry)
-    _MEMO[key] = (sig, copy.deepcopy(entries))
-    return entries
+    except OSError as exc:
+        log.warning("Provider preferences not read%s: %s", "" if cached is None else "; the last ones read hold", exc)
+        if cached is not None:
+            return copy.deepcopy(cached[1])
+        raise RouteOptionsError(UNREADABLE, UNREADABLE_WORDS) from exc
+    _MEMO[key] = (sig, copy.deepcopy(raw["routes"]))
+    return raw["routes"]
+
+
+def _usable(entry: Any) -> bool:
+    return isinstance(entry, dict) and isinstance(entry.get("options"), dict)
 
 
 def _write_store_unlocked(path: pathlib.Path, entries: Dict[str, Dict[str, Any]]) -> None:
@@ -114,7 +120,7 @@ def _write_store_unlocked(path: pathlib.Path, entries: Dict[str, Dict[str, Any]]
     if len(entries) > MAX_SERVING_PREFERENCES:
         ordered = sorted(
             entries.items(),
-            key=lambda item: str(item[1].get("updated_at") or ""),
+            key=lambda item: str(item[1].get("updated_at") or "") if _usable(item[1]) else "",
             reverse=True,
         )[:MAX_SERVING_PREFERENCES]
         entries = dict(ordered)
@@ -140,8 +146,8 @@ def list_serving_preferences(drive_root: Any = None) -> List[Dict[str, Any]]:
         entries = _read_store_unlocked(path)
     rows: List[Dict[str, Any]] = []
     for route_key in sorted(entries):
-        entry = entries[route_key]
-        rows.append({"route": route_key, **copy.deepcopy(entry)})
+        if _usable(entry := entries[route_key]):
+            rows.append({"route": route_key, **copy.deepcopy(entry)})
     return rows
 
 
@@ -154,6 +160,8 @@ def get_serving_preference(route: str, drive_root: Any = None) -> Optional[Dict[
     with _LOCK:
         entries = _read_store_unlocked(path)
     entry = entries.get(route_key)
+    if entry is not None and not _usable(entry):
+        raise RouteOptionsError(UNREADABLE, UNREADABLE_WORDS)
     return {"route": route_key, **copy.deepcopy(entry)} if entry else None
 
 
@@ -252,7 +260,10 @@ def clear_serving_preference(
     allow_owner_clear: bool = True,
     drive_root: Any = None,
 ) -> Dict[str, Any]:
-    """Remove one route's standing preference (or all when ``route == ''``). Returns removed snapshot."""
+    """Remove one route's standing preference (or all when ``route == ''``). Returns removed snapshot.
+
+    My human's own "all" also starts a store that cannot be read anew; nobody else's word may, as the rows in it may
+    be theirs."""
     if _settings_digest_pinned():
         raise RouteOptionsError(
             "settings_pinned",
@@ -262,15 +273,20 @@ def clear_serving_preference(
     route_key = canonical_route_key(route) if route else ""
     path.parent.mkdir(parents=True, exist_ok=True)
     with _LOCK, json_update_lock(path):
-        entries = _read_store_unlocked(path, bypass_memo=True)
+        try:
+            entries = _read_store_unlocked(path, bypass_memo=True)
+        except RouteOptionsError:
+            if route_key or not allow_owner_clear:
+                raise
+            entries = None
         if not route_key:
-            if not allow_owner_clear and any(e.get("by") == "owner_words" for e in entries.values()):
+            if not allow_owner_clear and any(not _usable(e) or e.get("by") == "owner_words" for e in entries.values()):
                 raise RouteOptionsError(
                     "owner_words_protected",
                     "Cannot clear owner_words standing preferences without owner authority.",
                 )
-            removed_count = len(entries)
-            if entries:
+            removed_count = len(entries or {})
+            if entries != {}:
                 _write_store_unlocked(path, {})
             _PINNED_REFUSALS.clear()
             return {"cleared": True, "route": "*", "removed_count": removed_count}
@@ -435,8 +451,9 @@ def prepare_dispatch_refusal_layers(
         try:
             owner_words_opts, standing_opts, standing_refused = resolve_standing_layers_for_dispatch(
                 route_key, drive_root=drive_root, connection_revision=conn_rev)
-        except Exception:
-            owner_words_opts, standing_opts, standing_refused = None, None, None
+        except Exception:  # said in the provenance (``stamp_refusal_drop_provenance``): a request with it does not leave
+            log.warning("Provider preferences of %s could not be established", route_key, exc_info=True)
+            standing_refused = {"code": UNREADABLE}
     work_refused = None
     if work_by != "owner_words" and work_opts and (work_refused := is_work_refused(route_key, work_opts, conn_rev)):
         work_opts = None
@@ -448,7 +465,11 @@ def stamp_refusal_drop_provenance(
     standing_refused: Optional[Mapping[str, Any]],
     work_refused: Optional[Mapping[str, Any]],
 ) -> None:
-    """Stamp ``_drop_code='serving_layer_refused'`` when a mind layer yielded due to an observed refusal."""
+    """Stamp ``_drop_code='serving_layer_refused'`` when a mind layer yielded due to an observed refusal, and
+    ``UNREADABLE``, before anything else, when nobody could read what is saved for this route."""
+    if (standing_refused or {}).get("code") == UNREADABLE:
+        provenance.update(_dropped_layer="standing", _drop_code=UNREADABLE, _drop_message=UNREADABLE_WORDS)
+        return
     refused = work_refused or standing_refused
     if refused and "_drop_code" not in provenance:
         provenance.update(

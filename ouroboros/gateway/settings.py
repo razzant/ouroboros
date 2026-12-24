@@ -799,10 +799,10 @@ async def api_acknowledge_capability(request: Request) -> JSONResponse:
                 expected_route_fp=str(body.get("route_fp") or ""))
             _owner_audit(request, "response_cap_ack", record)
             return JSONResponse({"ok": True, "ack": record})
+        except OSError as exc:  # a store that is busy, not read or not written: nothing saved or audited, said as JSON
+            return json_exception(exc)
         except (ValueError, TypeError) as exc:
             return json_error(str(exc), 400)
-        except OSError as exc:  # a busy or unwritable store: nothing saved or audited, said as JSON
-            return json_exception(exc)
     try:
         window_tokens = int(body.get("window_tokens", -1))
     except (TypeError, ValueError):
@@ -825,10 +825,8 @@ async def api_acknowledge_capability(request: Request) -> JSONResponse:
                 window_tokens=window_tokens, note=str(body.get("note") or ""), expected_route_fp=fp)
         _owner_audit(request, "capability_ack", {"route_fp": record.get("route_fp"), "window_tokens": window_tokens, "model": model})
         return JSONResponse({"ok": True, "ack": record})
-    except ValueError as exc:
-        return json_error(str(exc), 400)
-    except Exception as exc:
-        return json_exception(exc)
+    except Exception as exc:  # the store's own refusal is an ``OSError`` before it is a ``ValueError``
+        return json_error(str(exc), 400) if isinstance(exc, ValueError) and not isinstance(exc, OSError) else json_exception(exc)
 
 
 async def api_review_pool(request: Request) -> JSONResponse:

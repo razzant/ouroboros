@@ -7,7 +7,8 @@
 - ``DELETE /api/route-preferences``: authenticated recovery control that clears Ouroboros's
   saved standing preference for one route (``?route=<exact>`` or JSON ``{"route": "..."}``)
   or all routes (``?route=*`` or JSON ``{"route": "*"}``), returning 400 on a missing or
-  malformed selector without altering owner ``Settings``.
+  malformed selector without altering owner ``Settings``. "All" also starts a store nobody can
+  read anew; one route of it is refused (409).
 """
 
 from __future__ import annotations
@@ -72,12 +73,12 @@ def make_route_observation_endpoint(data_dir: pathlib.Path):
 def make_route_preferences_delete_endpoint(data_dir: pathlib.Path):
     def _clear(route: str) -> JSONResponse:
         from ouroboros.openrouter_routing import RouteOptionsError
-        from ouroboros.serving_preferences import clear_serving_preference, list_serving_preferences_view
+        from ouroboros.serving_preferences import UNREADABLE, clear_serving_preference, list_serving_preferences_view
 
         try:
             outcome = clear_serving_preference(route, drive_root=data_dir)
         except RouteOptionsError as exc:
-            status = 409 if exc.code == "settings_pinned" else 400
+            status = 409 if exc.code in ("settings_pinned", UNREADABLE) else 400
             return JSONResponse({"error": exc.message, "error_code": exc.code}, status_code=status)
         except Exception as exc:
             log.exception("Failed to clear standing route preference")

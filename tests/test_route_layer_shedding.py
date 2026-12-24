@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -464,3 +465,106 @@ def test_signature_repair_runs_before_shedding_and_dropped_work_attributes_stand
     assert sp.is_work_refused(route_key, {"only": ["Anthropic"]}, "api:openrouter@or-anth#rev1") is not None
     sp.set_work_route_choice(work_ctx, route_key, {"only": ["Anthropic"]})
     assert sp.is_work_refused(route_key, {"only": ["Anthropic"]}, "api:openrouter@or-anth#rev1") is None
+
+
+SAID = "openrouter@or-anth::anthropic/claude-opus-5.5"
+
+
+@pytest.fixture(params=["not read", "damaged", "emptied", "a newer version's"])
+def unread(request, isolated_root):
+    """My human's words for one route are saved, and a process that has not read them yet cannot."""
+    sp.save_serving_preference(SAID, {"zdr": True}, by="owner_words", owner_words="never keep it", drive_root=isolated_root)
+    path, real = sp.preferences_path(isolated_root), Path.read_text
+    whole = path.read_text(encoding="utf-8")
+    spoil = pytest.MonkeyPatch()
+    if request.param in ("damaged", "emptied"):
+        path.write_text(whole[:-4] if request.param == "damaged" else "", encoding="utf-8")
+    elif request.param == "not read":
+        spoil.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
+                      if self == path else real(self, *a, **k))
+    else:
+        path.write_text(whole.replace('"schema_version":1', '"schema_version":2'), encoding="utf-8")
+    sp._MEMO.clear()
+
+    def repair():
+        spoil.undo()
+        path.write_text(whole, encoding="utf-8")
+
+    yield SimpleNamespace(root=isolated_root, path=path, repair=repair)
+    spoil.undo()
+
+
+def test_a_request_whose_saved_preferences_were_not_read_does_not_leave(unread, monkeypatch):
+    """No route is served then, not even one nothing was ever saved for: nobody knows that either. It is refused
+    before any provider is asked, this route alone, with words my human can act on; a figure of it still composes."""
+    from ouroboros.llm_attempt import ROUTING_REFUSED, RoutingRefusal
+    from ouroboros.loop_llm_call import HOST_DISPATCH_WITHHELD, classify_llm_exception
+    from tests._openrouter_wire import _chat, _keepalive_wire, _peer
+
+    figure = _openrouter_target(SAID)
+    llm_routing.openrouter_chat_routing(figure, [], drive_root=unread.root)
+    assert figure["_routing_provenance"]["_drop_code"] == sp.UNREADABLE
+    assert route_inspection.inspect_route(route=SAID, drive_root=unread.root)["controls"]["standing_preference"] is None
+    sent = []
+    _keepalive_wire(monkeypatch, _peer(sent))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture")
+    monkeypatch.setattr(LLMClient, "_get_supported_parameters", lambda *a, **k: None)
+    with pytest.raises(RoutingRefusal) as refused:
+        _chat("openrouter::vendor/model", "sync")
+    assert not sent and refused.value.code == ROUTING_REFUSED
+    assert refused.value.presend_guidance == f"vendor/model was not asked. {sp.UNREADABLE_WORDS}"
+    assert classify_llm_exception(refused.value).kind != HOST_DISPATCH_WITHHELD, "a fallback elsewhere may answer"
+    unread.repair()
+    _chat("openrouter::vendor/model", "sync")
+    assert len(sent) == 1
+
+
+def test_a_running_process_goes_on_with_the_preferences_it_last_read(isolated_root):
+    sp.save_serving_preference(SAID, {"zdr": True}, by="owner_words", owner_words="never keep it", drive_root=isolated_root)
+    sp.preferences_path(isolated_root).write_text("{", encoding="utf-8")
+    assert llm_routing.openrouter_chat_routing(_openrouter_target(SAID), [], drive_root=isolated_root)["zdr"] is True
+
+
+def test_nobody_writes_over_saved_preferences_they_did_not_read_but_my_human_can_start_them_anew(unread):
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros.gateway.cost_breakdown import make_cost_breakdown_endpoint
+    from ouroboros.gateway.route_preferences_api import route_preferences_routes
+
+    before = unread.path.read_bytes()
+    for write in (lambda: sp.save_serving_preference("openrouter::a/b", {"ignore": ["Baidu"]}, by="mind", drive_root=unread.root),
+                  lambda: sp.clear_serving_preference(SAID, drive_root=unread.root),
+                  lambda: sp.clear_serving_preference("", allow_owner_clear=False, drive_root=unread.root)):
+        with pytest.raises(sp.RouteOptionsError) as refused:
+            write()
+        assert refused.value.code == sp.UNREADABLE
+    assert sp.record_observed_refusal(SAID, connection_revision="r", status=404, drive_root=unread.root) is False
+    with TestClient(Starlette(routes=[*route_preferences_routes(unread.root), Route(
+            "/api/cost-breakdown", endpoint=make_cost_breakdown_endpoint(unread.root))])) as client:
+        costs = client.get("/api/cost-breakdown").json()
+        assert costs["route_preferences"] == [] and costs["route_preferences_error"] == sp.UNREADABLE_WORDS
+        assert client.delete("/api/route-preferences", params={"route": SAID}).status_code == 409
+        assert unread.path.read_bytes() == before
+        assert client.delete("/api/route-preferences", params={"route": "*"}).json()["route_preferences"] == []
+        assert "route_preferences_error" not in client.get("/api/cost-breakdown").json()
+    assert json.loads(unread.path.read_bytes()) == {"schema_version": 1, "routes": {}}
+
+
+def test_a_row_this_version_cannot_use_is_kept_and_holds_only_its_own_route(isolated_root):
+    """What a later version may write under the same schema: this one serves the rest and carries that row along."""
+    from ouroboros.llm_attempt import RoutingRefusal
+    from ouroboros.llm_route_options import sent_openrouter_routing
+
+    path = sp.preferences_path(isolated_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    later = {"by": "owner_words", "rule": "something new"}
+    path.write_text(json.dumps({"schema_version": 1, "routes": {SAID: later}}), encoding="utf-8")
+    sp.save_serving_preference("openrouter::a/b", {"ignore": ["Baidu"]}, by="mind", drive_root=isolated_root)
+    assert json.loads(path.read_bytes())["routes"][SAID] == later
+    assert [row["route"] for row in sp.list_serving_preferences(drive_root=isolated_root)] == ["openrouter::a/b"]
+    with pytest.raises(RoutingRefusal):
+        sent_openrouter_routing(_openrouter_target(SAID), [], drive_root=isolated_root)
+    other = {**_openrouter_target("openrouter::a/b"), "resolved_model": "a/b"}
+    assert sent_openrouter_routing(other, [], drive_root=isolated_root)["ignore"] == ["Baidu"]

@@ -330,7 +330,9 @@ const formatPreferenceOptions = (options) => {
 };
 
 /** Pure projection for saved per-route provider preferences: empty list stays hidden on Costs. */
-export function routePreferencesPresentation(rows) {
+export function routePreferencesPresentation(rows, unread = '') {
+    // Saved and not read: one row says why nothing goes through OpenRouter, with the act that starts them anew.
+    if (unread) return [{ route: '*', label: 'Not read', summary: String(unread), meta: '', clear: 'Clear all' }];
     if (!Array.isArray(rows) || !rows.length) return [];
     return rows.filter((row) => row && typeof row.route === 'string' && row.route.trim()).map((row) => {
         const byLabel = row.by === 'owner_words' ? 'From your instruction' : 'Saved by Ouroboros';
@@ -353,13 +355,13 @@ export function routePreferencesPresentation(rows) {
 
 const routePreferenceRowHtml = (item) => `<li class="costs-pref-row" data-row-key="${escapeHtmlAttr(item.route)}" data-pref-route="${escapeHtmlAttr(item.route)}">
         <div class="costs-pref-body">
-            <span class="costs-pref-route">${escapeHtmlAttr(item.route)}</span>
+            <span class="costs-pref-route">${escapeHtmlAttr(item.label || item.route)}</span>
             <span class="costs-pref-summary"${item.summary ? '' : ' hidden'}>${escapeHtmlAttr(item.summary)}</span>
             <span class="costs-pref-meta">${escapeHtmlAttr(item.meta)}</span>
             ${item.refusalStatus ? `<span class="costs-pref-refusal ui-status" data-tone="warn">${escapeHtmlAttr(item.refusalStatus)}${item.refusalWords ? ` · ${escapeHtmlAttr(item.refusalWords)}` : ''}</span>` : ''}
             <p class="costs-pref-error ui-status" data-tone="warn" role="alert" hidden></p>
         </div>
-        <button type="button" class="btn btn-default btn-sm costs-pref-clear" data-clear-route="${escapeHtmlAttr(item.route)}">Clear</button>
+        <button type="button" class="btn btn-default btn-sm costs-pref-clear" data-clear-route="${escapeHtmlAttr(item.route)}">${item.clear || 'Clear'}</button>
     </li>`;
 
 export function initCosts({ state, mount, openDashboardTab = null, openSettings = null, ws = null, setControls = null, onTabAnswer = null }) {
@@ -605,11 +607,11 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         read.end();
     }
 
-    function renderRoutePreferences(rows) {
+    function renderRoutePreferences(rows, unread = '') {
         const card = page.querySelector('#costs-route-prefs');
         const list = page.querySelector('[data-costs-route-prefs]');
         if (!card || !list) return;
-        const items = routePreferencesPresentation(rows);
+        const items = routePreferencesPresentation(rows, unread);
         card.hidden = items.length === 0;
         patchMarkupRows(list, items.map(routePreferenceRowHtml));
     }
@@ -622,7 +624,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             const resp = await apiFetch('/api/cost-breakdown', { signal: read.signal });
             const d = await resp.json();
             if (read.current()) {
-                if (Array.isArray(d?.route_preferences)) renderRoutePreferences(d.route_preferences);
+                if (d?.route_preferences_error || Array.isArray(d?.route_preferences)) renderRoutePreferences(d.route_preferences, d.route_preferences_error);
                 else if (d && typeof d === 'object' && d.accounting?.error_code === 'ledger_unavailable') renderRoutePreferences([]);
             }
             const presentation = costDashboardPresentation(d);

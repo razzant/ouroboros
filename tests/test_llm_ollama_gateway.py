@@ -1293,14 +1293,14 @@ def test_an_unreadable_store_defers_every_decision_that_needs_it(installed, inst
     from ouroboros import capability_evidence as ce
     from ouroboros import startup_migrations as boot
     from ouroboros.llm_ollama import OllamaRouteUnsettledError
-    from ouroboros.llm_ollama_guard import (EvidenceStoreUnavailable, connection_facts, retire_prior_routes,
-                                            store_checked)
+    from ouroboros.llm_ollama_guard import connection_facts, note_ollama, retire_prior_routes, store_checked
+    from ouroboros.utils import JsonUnreadable
 
     root = _left_serving(installed(SAVED))
     path = ce._store_path(root)
     good = path.read_text(encoding="utf-8")
     path.write_text("{corrupt", encoding="utf-8")
-    with pytest.raises(EvidenceStoreUnavailable):
+    with pytest.raises(JsonUnreadable):
         store_checked(root)
     assert boot.record_prior_compatible_routes(root, earlier_body=True) is None
     assert "prior_compatible_routes_generation" not in boot.watermarks(root), "deferred, not judged"
@@ -1312,6 +1312,7 @@ def test_an_unreadable_store_defers_every_decision_that_needs_it(installed, inst
     assert "evidence store could not be read" in str(withheld.value)
     facts = connection_facts("openai-compatible", GATEWAY, GATEWAY)["unidentified"]
     assert facts["evidence"] == "unreadable" and facts["admission"] == "consent"
+    assert not note_ollama({"base_url": GATEWAY}, "0.12", "a send")
     assert path.read_text(encoding="utf-8") == "{corrupt", "no guard write overwrote the unreadable store"
     path.write_text(good, encoding="utf-8")
     assert boot.record_prior_compatible_routes(root, earlier_body=True) == 2, "the deferred snapshot returns with the store"
