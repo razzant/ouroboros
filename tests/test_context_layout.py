@@ -118,6 +118,7 @@ def test_the_real_architecture_book_navigation_exposes_all_h4_groups():
 
     assert "## 6.1 Agent Core — Loop, Tools & Safety (navigation map)" in m
     assert "Source: `docs/architecture/06-1-loop-tools-and-safety.md`" in m
+    assert "Source: `docs/architecture/06-7-results-routing-and-my-own-work.md`" in m
     assert "Source: `docs/architecture/06-5-planning-memory-and-skills.md`" in m
     assert "Source: `docs/architecture/06-6-context-fitting-and-caching.md`" in m
     # A composed-book offset is never a locator; the read instruction is stated
@@ -125,7 +126,7 @@ def test_the_real_architecture_book_navigation_exposes_all_h4_groups():
     assert 'read_file(root="system_repo", path=...)' in m
     assert m.count("Full text is NOT inlined") == 0
 
-    tool_children = (
+    core_sections = (
         "Web access mechanisms (three distinct paths — do not conflate)",
         "Vision and local image evidence",
         "Background consciousness and Evolution",
@@ -137,7 +138,9 @@ def test_the_real_architecture_book_navigation_exposes_all_h4_groups():
         "Durable memory and project focus",
     )
     context_children = ("Context fitting, retry, and compaction", "Prompt caching")
-    for title in (*tool_children, *planning_children, *context_children):
+    for title in core_sections:
+        assert f"  - {title} — lines " in m, title
+    for title in (*planning_children, *context_children):
         assert f"    - {title} — lines " in m, title
 
     def _range(indent: str, title: str) -> tuple[int, int]:
@@ -147,7 +150,6 @@ def test_the_real_architecture_book_navigation_exposes_all_h4_groups():
         return int(start), int(end)
 
     for parent_title, children in (
-        ("Tool capability and execution", tool_children),
         ("Planning, deep review, post-task work, memory", planning_children),
     ):
         parent_start, parent_end = _range("  ", parent_title)

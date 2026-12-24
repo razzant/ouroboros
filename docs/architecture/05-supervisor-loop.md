@@ -2,7 +2,7 @@
 
 My supervisor (`server.py::_run_supervisor()`) takes messages, assigns work and wakes me. `start_task` starts work, `schedule_followup` books it for later, `manage_schedules` changes bookings, and `query_data` (`queue_snapshot`) shows the queue.
 
-Words such as work, root, helper, worker, delegated run, room, wake, Stop, Pause, Continue and Panic are explained in §10 "Words used here". **Presence** is my part in outside chats, and a connector is the skill that links such a chat to me. My **consciousness** starts my own wakes, and **Evolution** is my work on my own code (both: §6.1). How work waits, ends and is stopped is covered in §5.1.
+Words such as work, root, helper, worker, delegated run, room, wake, Stop, Pause, Continue and Panic are explained in §10 "Words used here". **Presence** is my part in outside chats, and a connector is the skill that links such a chat to me. My **consciousness** starts my own wakes, and **Evolution** is my work on my own code (both: §6.7). How work waits, ends and is stopped is covered in §5.1.
 
 Where to look first:
 
@@ -19,7 +19,7 @@ The supervisor is one thread of the server. Each pass of its loop, a **tick**, t
 2. It checks that the event bus is alive and then finds workers that died. The bus comes first, because without it a silent worker proves nothing.
 3. It serves what workers sent and then what my human wrote.
 4. It ends work whose time has run out (`enforce_due_task_timeouts`).
-5. It starts the background passes that are due, tells the senders of refused notes and refused requests to start work about the refusal (§6.1 "Owner routing verbs"), and starts the pass that writes the figures on display.
+5. It starts the background passes that are due, tells the senders of refused notes and refused requests to start work about the refusal (§6.7 "Owner routing verbs"), and starts the pass that writes the figures on display.
 6. It checks whether a waiting Restart may happen now. If none waits, it may queue a cycle of Evolution.
 7. It gives queued work to workers.
 8. It hands the queue's changes to the thread that writes them (`publish_queue_changes`).
