@@ -125,8 +125,7 @@ def select_answer(tools: Any, ctx: Any, trace: dict, text: str, request: dict, e
     evidence = _loop()._delivery_evidence_state(tools, ctx, trace) if by_hash else None
     if by_hash and prior.finalization_control != evidence_notice_control(*evidence):
         candidate = prior  # selection names the old answer, including its old evidence
-        if prior.evidence_fingerprint and prior.evidence_fingerprint == evidence[1]:
-            prior.evidence_revision = evidence[0]  # only the clock moved: for words this request has read, no fact
+        prior.chosen_again(*evidence)
         candidate.finalization_control = "selected"
         tool_ctx._delivery_control_required = False
     else:  # full bytes, or a repeated selection after the changed evidence was shown
@@ -159,10 +158,11 @@ def forced_selection(tool_ctx: Any, request: dict | None, candidate: Any, *, ret
     ``consume_completion_request``'s does, and its writers are named as ``select_answer`` and ``accepted_completion``
     name a staged one's. The forced call is this attempt's own act (``_staged_by``, though nothing was staged), so a
     literal and a summary it carries are its words unless the ceiling fixed them (``written_by``), even when the
-    kept answer has the same bytes. Only the kept answer the host returned (``retained``: chosen by its digest, or kept where no request selected) keeps the record its candidate
-    left (``loop_delivery._replace_delivery_candidate``). The latest whole held response chosen by its digest names
-    no writer, as in ``select_answer``, and neither does fresh forced prose without a request, even with the bytes an
-    earlier attempt wrote: equal bytes do not record which send wrote them."""
+    kept answer has the same bytes. Only the kept answer the host returned (``retained``: chosen by its digest, or kept
+    where no request selected) keeps the record its candidate left (``loop_delivery._replace_delivery_candidate``). The
+    latest whole held response chosen by its digest names no writer, as in ``select_answer``, and neither does fresh
+    forced prose without a request, even with the bytes an earlier attempt wrote: equal bytes do not record which send
+    wrote them."""
     from ouroboros.loop_completion_schema import written_by
 
     if not isinstance(request, dict):

@@ -1,5 +1,5 @@
-"""The prior-rounds section every review brief carries: the ONE renderer for the gate's packet, the retrieving
-seats' brief and the public builder, so a brief rebuilt outside the gate reads the history the seat was sent.
+"""The prior-rounds section every review brief carries: the ONE renderer for the gate's packet and the retrieving
+seats' brief.
 
 It renders a dispute ``review_history`` read or prepared (a new wave's task-wide reading, a rejoin's paid view): each
 seat's raw answer its parsed parts already hold named by its reader instead of repeated (``_seat_words_once``), whole
@@ -314,9 +314,8 @@ def reviewer_history(history: dict, *, drive_root: Any, task_id: str, operative_
 
 def render_review_history(history: Any, *, drive_root: Any, repo_root: Any, task_id: str = "",
                           reader: Any = None) -> str:
-    """The prior-rounds section — the ONE owner for every brief that carries history: the gate's packet,
-    the retrieving seats' brief and the public builder, so a brief rebuilt outside the gate reads the
-    history the seat was sent. This task's earlier rounds on every checkout reach the next wave: whole for
+    """The prior-rounds section — the ONE owner for every brief that carries history: the gate's packet and
+    the retrieving seats' brief. This task's earlier rounds on every checkout reach the next wave: whole for
     the brief's own checkout (``repo_root``) and the review the author named, as their record, standing and
     the author's answer for the rest, every decision verbatim in the index (``_rounds_in_brief``); an
     unreadable source is a gap in the index, never an empty history. The index carries each repeated delivery once, as the author's resident rows

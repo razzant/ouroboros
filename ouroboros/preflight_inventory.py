@@ -269,6 +269,53 @@ def selection_passes(selection, *, probe_module="", temp_root=None, inventory_di
             for spec in pr._preflight_pass_specs(probe_module=probe_module)]
 
 
+def pass_modules(admitted) -> int:
+    """The most modules one xdist pass may hold in the memory its run was admitted into.
+
+    A worker imports every module of its pass and keeps every test of it to the end, whoever runs them, and what tests leave
+    behind grows with their number. The whole suite (3,969 modules) took 1.7 GiB a worker before its first test and 13 GiB
+    for four at the peak, more than a 16 GB computer spares (#6040, #6078). By those measurements, rounded up (Linux, 24
+    December 2026), a worker takes half a GiB and a third more for each thousand modules, and all else (the runner, the
+    programs of the tests, the largest test, what tests leave) two and a half, and one and a half for each thousand; a
+    pass's ``peak_rss_bytes`` in the run's evidence is where to check them. Never under 500: a computer short of memory
+    would do little but collect."""
+    gib, workers = 1024**3, admitted.workers
+    return max(500, 1000 * (6 * admitted.room_bytes - (3 * workers + 15) * gib) // ((2 * workers + 9) * gib))
+
+
+def parts(files, admitted) -> dict:
+    """The modules of an xdist pass by the label each part of it runs under: all in one where the memory holds them, else
+    as few parts as fit it. A part takes each n-th module, so their sizes differ by one at most. The one-process rollback
+    (``OUROBOROS_PREFLIGHT_SERIAL``) has no workers to fill and stays whole."""
+    from ouroboros import preflight_runner as pr
+
+    count = max(1, -(-len(files) // pass_modules(admitted))) if pr._preflight_pass_specs()[0].parallel else 1
+    return {f"parallel-{part + 1}" if part else "parallel": files[part::count] for part in range(count)}
+
+
+def in_parts(passes, files, admitted, *, temp_root, inventory_dir=None) -> list:
+    """``passes`` as a run carries them out: the xdist pass over ``files`` in its ``parts``, one after another, each in
+    workers of its own and with a journal of its own; the others as they are."""
+    from ouroboros import preflight_runner as pr
+
+    if len(divided := parts(files, admitted)) == 1:
+        return list(passes)
+    flags = passes[0].args[passes[0].args.index("tests/") + 1:-2]  # what ``_placed`` put around them goes
+    return [*(pr._make_pass(label, _placed(flags, modules, None, temp_root=temp_root, inventory_dir=inventory_dir, label=label))
+              for label, modules in divided.items()), *passes[1:]]
+
+
+def as_passes(timings, empty) -> tuple[list, list]:
+    """A run's ``(label, seconds)`` and its empty labels by the passes its proof names: the seconds of the parts together,
+    and a divided pass empty only when each part was."""
+    seconds, nothing = {}, {}
+    for label, took in timings:
+        name = re.sub(r"^parallel-\d+$", "parallel", label)
+        seconds[name] = round(seconds.get(name, 0) + took, 1)
+        nothing[name] = nothing.get(name, True) and label in empty
+    return list(seconds.items()), [name for name, held in nothing.items() if held]
+
+
 def repeat_pass(spec, ids, label, *, alone, temp_root, inventory_dir, here=True):
     """``spec`` again over exactly ``ids`` (tests, and modules that did not collect), in the process that pass runs
     its tests in: a break only one of them shows is a break. ``alone``: one xdist worker, so neither load nor a

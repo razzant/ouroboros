@@ -14,6 +14,7 @@ import httpx
 
 from ouroboros.host_notice import notice_line, with_instruction
 from ouroboros.net_transport import env_proxies_configured
+from ouroboros.owner_commands import read_command
 from ouroboros.project_facts import project_display_name
 from ouroboros.utils import in_worker_process
 
@@ -51,7 +52,7 @@ from .lib import telegram_group_wiring as group_wiring
 from .lib.telegram_share import make_prepare_share
 from .lib.telegram_typing import TypingCue, host_reply_preparation
 from .lib.telegram_poll_binding import (
-    InjectNotAccepted, PollCursor, bot_id, forwarded_control, forwarded_starts_work, handle_poll_batch, park_until_settings_change,
+    InjectNotAccepted, PollCursor, bot_id, handle_poll_batch, park_until_settings_change,
     saved_server as _saved_server, server_fingerprint, update_key,
 )
 from .lib.miniapp_registration import _read_status, register as register_miniapp
@@ -104,22 +105,7 @@ def _telegram_client(api, event=None, chat_id: int = 0, server: tuple[str, str |
 
 _POLL_GENERATION_STARTED = time.time()
 
-_SLASH_COMMAND_RE = re.compile(r"^\s*/[A-Za-z]")
-
-# In strict/safe modes slash commands are still controlled locally. In
-# full_access mode a reviewed+granted chat transport is allowed to forward the
-# same raw owner commands that the local UI accepts.
-_COMMAND_TRANSLATIONS: dict[str, str] = {
-    "/status": "/status",
-    "/bg status": "/bg status",
-    "/bg start": "/bg start",
-    "/bg stop": "/bg stop",
-    "/bg": "/bg",
-}
-
-
-# Which translation keys are available in safe mode (full_access forwards raw)
-_SAFE_TRANSLATION_KEYS = frozenset({"/status", "/bg status", "/bg"})
+_ADDRESSED_COMMAND = re.compile(r"^(\s*/\w+)@\w+")  # Telegram's own spelling of a command: /restart@my_bot
 
 def _setting_int(settings: Dict[str, Any], key: str, default: int, *, minimum: int = 1, maximum: int = 100) -> int:
     try:
@@ -130,19 +116,16 @@ def _setting_int(settings: Dict[str, Any], key: str, default: int, *, minimum: i
 
 
 def _translate_command(text: str, command_mode: str) -> str | None:
-    """Return allowed chat text for a Telegram command, or None to reject."""
-    if not _SLASH_COMMAND_RE.match(str(text or "")):
-        return text  # Not a slash command — pass through unchanged
-    normalized = str(text or "").strip().lower()
-    if command_mode == _COMMAND_MODE_STRICT:
-        return None  # All slash commands blocked
-    if command_mode == _COMMAND_MODE_FULL:
-        return str(text or "").strip()
-    # Determine which translations are available for this mode
-    for cmd_key in sorted(_SAFE_TRANSLATION_KEYS, key=len, reverse=True):
-        if normalized == cmd_key:
-            return _COMMAND_TRANSLATIONS[cmd_key]
-    return None  # Unrecognized slash command — reject
+    """The owner's words as the host takes them, or None for a host command this mode keeps from the phone: strict
+    takes none, safe only those that read a state. A path or a sentence that begins with a slash is no command."""
+    bare = _ADDRESSED_COMMAND.sub(r"\1", str(text or ""))
+    command = read_command(bare)
+    if not command.name:
+        return text
+    if command_mode == _COMMAND_MODE_FULL or command_mode != _COMMAND_MODE_STRICT and (
+            command.name == "/status" or command.action == "status"):
+        return bare.strip()
+    return None
 
 
 def _is_exact_bot_command(text: str, command: str) -> bool:
@@ -169,7 +152,8 @@ def _starts_owner_work(update: dict, mode: str) -> bool:
     if update.get("callback_query") or not isinstance(message, dict):
         return False
     text, caption = _forwarded_words(*_owner_words(message), mode)
-    return text is not None and caption is not None and forwarded_starts_work(text)
+    command = read_command(text)
+    return caption is not None and (command.name in ("/restart", "/review") or command.action == "on")
 
 
 def _build_menu_keyboard(command_mode: str, lang: str = "en") -> tuple[str, list[list[dict]]]:
@@ -379,7 +363,7 @@ def _panic_update(update: Dict[str, Any]) -> bool:
     """Whether an update is a /panic message: the one test for an owner Panic, early or in order; its sender is
     checked by the caller (``_authorized_owner``)."""
     message = update.get("message") or {}
-    return str(message.get("text") or message.get("caption") or "").strip().lower().startswith("/panic")
+    return read_command(message.get("text") or message.get("caption")).name == "/panic"
 
 
 def _panic_is_current(update: Dict[str, Any]) -> bool:
@@ -952,7 +936,8 @@ async def _handle_owner_message(
             )
         return
 
-    if quiz_ref is not None and quiz_ref.get("ambiguous") and not _SLASH_COMMAND_RE.match(text):
+    command = read_command(safe_text).name
+    if quiz_ref is not None and quiz_ref.get("ambiguous") and not command:
         # An old card's number names no question for sure: an answer or a turn meant for it stays
         # here, before any download; a command keeps its dispatch, as below.
         await telegram_quiz.answer_from_reply(api, client, quiz_ref, "", chat_id=chat_id,
@@ -960,7 +945,7 @@ async def _handle_owner_message(
         return
     photos = message.get("photo") or []
     media = telegram_inbound.photo_media(photos[-1]) if photos else telegram_inbound.inbound_file(message)
-    if quiz_ref is not None and (safe_text or media) and not _SLASH_COMMAND_RE.match(text):
+    if quiz_ref is not None and (safe_text or media) and not command:
         # A reply to a quiz card is the owner's own answer to that question, not a new chat turn (#472): its words
         # verbatim (code-formatted command names included) and its file, received only while no answer of this very
         # update is recorded, as ONE answer (owner's choice, 18 Nov). Commands keep their existing dispatch.
@@ -979,7 +964,7 @@ async def _handle_owner_message(
     has_reply = isinstance(reply_to, dict) and bool(reply_to.get("message_id"))
     if has_reply:
         read_target = partial(_reply_target, api, client.bot_id, chat_id, message,
-                              global_command=bool(forwarded_control(safe_text)))
+                              global_command=bool(command))
         target = await asyncio.to_thread(reply_target, read_target) if reply_target else await asyncio.to_thread(read_target)
         client.check_binding()
     if target.get("unavailable"):
@@ -1531,7 +1516,7 @@ def register(api):
                              {"value": "strict", "label": "Strict"},
                          ],
                          "help": "Panic is available in every mode. Full access forwards raw owner commands. "
-                                 "Safe otherwise allows /status and /bg status only; Strict blocks other slash commands.",
+                                 "Safe otherwise allows /status and /bg status only; Strict blocks other commands.",
                          "placeholder": "full_access"},
                         {"name": "TELEGRAM_MIRROR_MODE", "label": "Mirror mode", "type": "select",
                          "options": [

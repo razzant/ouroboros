@@ -490,16 +490,15 @@ def test_js_module_gate_buckets_and_grandfathering(tmp_path):
     assert "web/vendor/qrcodegen/qr_wrapper.js" in oversized
     assert "web/vendor/qrcodegen/qrcodegen.js" not in oversized | grandfathered
     assert "web/modules/qrcodegen.js" in oversized
-    # The full-repository review pack reads the same way: the vendored copy is omitted, its namesake is reviewed.
-    from ouroboros.tools.review_file_pack import iter_repo_pack_entries
+    # A reviewer's repository index reads the same way: the vendored copy is counted in its folder, its namesake has its row.
+    from ouroboros.tools.review_context_atlas import repository_index
 
     pair = ["web/vendor/qrcodegen/qrcodegen.js", "web/modules/qrcodegen.js"]
     for rel in pair:
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / rel).write_text("export const qr = 1;\n", encoding="utf-8")
-    entries, omitted = iter_repo_pack_entries(tmp_path, tracked_paths=pair)
-    assert [entry[0] for entry in entries] == ["web/modules/qrcodegen.js"]
-    assert omitted == ["web/vendor/qrcodegen/qrcodegen.js (vendored/minified)"]
+    index = repository_index(tmp_path, touched_paths=[], tracked_paths=pair)[0].splitlines()
+    assert "web/modules/qrcodegen.js" in index and "vendored_minified\tweb/vendor/qrcodegen/ (1 files)" in index
     assert "web/app.js" in oversized
     assert "web/modules/chat.js" in grandfathered
     assert "web/modules/chat.js" not in oversized

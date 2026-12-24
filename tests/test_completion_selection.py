@@ -432,7 +432,7 @@ def test_a_finish_saved_by_the_body_that_asked_for_the_code_ends_with_its_exact_
     assert text == answer and asked == [2] * len(then)
     assert [row['reason'].split(':')[0] for row in trace.get('completion_refusals') or []][-1:] == (
         ['selection_unavailable'] if then else [])
-    assert 'acceptance_subject' not in json.dumps(trace.get('delivery_candidate'))
+    assert trace['delivery_candidate']['owner_source_current'] is True, 'credited by what its own request carried'
 
 
 def test_a_new_execution_id_takes_the_answer_bytes_but_no_staged_request(tmp_path, monkeypatch):
@@ -689,7 +689,7 @@ def test_a_loop_selects_the_held_answer_by_hash_after_reading_new_mail(turn, tmp
         assert registry._ctx._delivery_candidate.full_text == answer and not registry._ctx._completion_selected
         sent = json.dumps(calls[-1], ensure_ascii=False)
         assert sha in sent and registry._ctx._completion_observation['owner_source_sha256'] not in sent
-        assert sent.count('Completion held, nothing was sent: new words for this work arrived') == 1, 'one hold, said once'
+        assert sent.count('Completion held: new words for this work arrived') == 1, 'one hold, said once'
         assert sent.count(f'The complete answer is retained as {sha}') == 1
         read.append(registry._ctx._completion_observation['owner_source_sha256'])
         return finish(answer_sha256=sha)
@@ -764,7 +764,7 @@ def test_a_saved_finish_is_taken_first_and_held_for_words_the_restart_brought(tm
     def choose():
         live = ctxs[-1]
         content = json.dumps(live.messages, ensure_ascii=False)
-        assert words in content and f'The complete answer is retained as {sha}' in content
+        assert words in content and f'It is kept as answer_sha256={sha}' in content
         assert content.index(words) < content.index('new words for this work arrived after this answer was prepared (shown above)')
         assert live._completion_request is None and live._completion_selected is None
         assert (live._delivery_candidate.full_text, live._delivery_candidate.quiet) == (draft, silent)

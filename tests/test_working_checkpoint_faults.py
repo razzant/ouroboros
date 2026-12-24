@@ -402,7 +402,7 @@ def test_finalization_drains_defer_content_ack_until_saved(tmp_path, monkeypatch
     else:
         ctx._completion_request = {"action": "stop", "answer": "retained answer", "rationale": "done",
             "observation": {"owner_source_sha256": owner_source_sha256(ctx), "tool_count": 0}}
-        monkeypatch.setattr(loop, "_arm_delivery_control", fail_after_drain)
+        monkeypatch.setattr(loop_delivery, "_arm_delivery_control", fail_after_drain)
         call = lambda: loop_delivery.finish_completed_stop(limit.tools, limit, lambda *a, **k: None, None, None)
 
     with pytest.raises(RuntimeError, match="finalization source consumer interrupted"):

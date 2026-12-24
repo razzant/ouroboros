@@ -687,7 +687,7 @@ def test_published_patch_decisions_count_text_and_file_results(tmp_path, monkeyp
             reader, _ = use_cli_http(monkeypatch, http)
             row = reader.request("GET", "/api/tasks/child")
             with pytest.raises(cli.PatchCLIError, match="complete files.*workspace_patch.json"):
-                cli._patch_from_result(reader, "child", row, strict=True)
+                cli._patch_bytes_from_result(reader, "child", row, strict=True)
 
     out = _integrate_subagent_patch(ctx, task_id="child", decision=decision, reason="selected after comparison")
     verdict = json.loads((task_artifact_dir_path(drive, "parent") / "subagent_patch_verdict_child.json").read_text())
@@ -1284,7 +1284,7 @@ def test_an_invalid_current_capture_never_falls_back_to_saved_bytes(tmp_path, mo
         reader, _ = use_cli_http(monkeypatch, http)
         public = reader.request("GET", "/api/tasks/child")
         with pytest.raises(cli.CLIError):
-            cli._patch_from_result(reader, "child", public, strict=True)
+            cli._patch_bytes_from_result(reader, "child", public, strict=True)
     out = _integrate_subagent_patch(ctx, task_id="child")
     assert "✅" not in out and "has no changes" not in out and "INTEGRATE_" in out, out
     assert git(target, "status", "--porcelain") == b""
@@ -1344,5 +1344,5 @@ def test_cli_requires_both_verified_headers_before_returning_the_text_patch(tmp_
 
         monkeypatch.setattr(http, "request", with_mismatched_header)
         with pytest.raises(cli.PatchCLIError):
-            cli._patch_from_result(reader, "child", public, strict=True)
+            cli._patch_bytes_from_result(reader, "child", public, strict=True)
         assert ("HEAD", f"/api/tasks/child/artifacts/{archive['name']}") in requests

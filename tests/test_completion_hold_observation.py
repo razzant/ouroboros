@@ -389,17 +389,20 @@ def test_a_ready_selection_is_held_once_for_an_addressed_carried_row_and_stands_
     assert facts(held) == (1, "selection", "owner_followup", "owner_carried", sha("Written before the correction"))
     said = "\n".join(str(m.get("content")) for m in turn.calls[1])  # the words, why the answer waits, and its hash
     assert (said.index(_carried_line(row, address))
-            < said.index("Completion held, nothing was sent: new words for this work arrived after this answer was prepared")
+            < said.index("Completion held: new words for this work arrived after this answer was prepared")
             < said.index("The complete answer is retained as " + sha("Written before the correction")))
 
 
-@pytest.mark.parametrize("form", ["prose", "finish", "stop"])
-@pytest.mark.parametrize("words, pressed", [("mine", "stop_now"), ("mine", "wrap_up"), ("carried", "wrap_up")])
+@pytest.mark.parametrize("form", ["prose", "finish", "stop", "beside-a-read"])
+@pytest.mark.parametrize("words, pressed", [("mine", "stop_now"), ("mine", "wrap_up"), ("carried", "wrap_up"),
+                                            ("carried", "wrap_up_unanswered")])
 def test_a_stop_pressed_beside_new_words_still_ends_the_work_whichever_drain_reads_both(tmp_path, monkeypatch, form, words,
                                                                                        pressed):
     """My human writes and presses Stop now or Wrap up while the answer is being written. The closing drain of a prose
     answer, the round top after a finish and a stop's own drain each read both at once and nothing repeats the control:
-    Stop now ends the turn with no further call, and the wrap-up's one call reads the words before anything leaves."""
+    Stop now ends the turn with no further call, and the wrap-up's one call reads the words before anything leaves. So
+    it does for an answer that was kept but not chosen, because its batch also read something. Where that call gives
+    nothing, a helper's older answer still goes to its parent and says what it has not read."""
     from ouroboros import cancel_intents
     from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
     from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, write_owner_message
@@ -428,16 +431,24 @@ def test_a_stop_pressed_beside_new_words_still_ends_the_work_whichever_drain_rea
             intent = cancel_intents.request_cancel(tmp_path, task, requested_stop_policy=cancel_intents.STOP_POLICY_FINALIZE)
             assert write_owner_message(tmp_path, REASON_OWNER_REQUESTED_FINALIZATION, task, kind=KIND_FINALIZE_NOW,
                                        msg_id=owner_stop_control_id(intent))
-        return {"content": "Before the words."} if form == "prose" else finish(
-            "Before the words.", action=form, **({"rationale": "Unfinished"} if form == "stop" else {}))
+        if form == "prose":
+            return {"content": "Before the words."}
+        chosen = finish("Before the words.", action="stop" if form == "stop" else "finish",
+                        **({"rationale": "Unfinished"} if form == "stop" else {}))
+        if form == "beside-a-read":
+            chosen["tool_calls"].insert(0, tool_call("chat_history"))
+        return chosen
 
-    text, usage, _trace = turn.run([first, {"content": "After the words."}, {"content": "One more ordinary round."}])
+    unanswered = pressed == "wrap_up_unanswered"
+    text, usage, _trace = turn.run([first, {"content": "" if unanswered else "After the words."},
+                                    {"content": "One more ordinary round."}])
 
     assert usage["reason_code"] == REASON_OWNER_REQUESTED_FINALIZATION
     if pressed == "stop_now":
         assert len(turn.calls) == 1 and "no further work was done" in text
         return
-    assert text == "After the words." and len(turn.calls) == 2
+    assert text == ("Before the words." if unanswered else "After the words.") and len(turn.calls) == 2
+    assert ("UNREAD WORDS" in str(usage.get("terminal_host_notice"))) is unanswered
     last = json.dumps(turn.calls[1], ensure_ascii=False)
     assert said in last and "[OWNER_STOP]" in last
 

@@ -339,13 +339,13 @@ def _get_task_result(
     restricted = _restricted_actor(ctx)
     if restricted:
         if bool(include_focus_source) or bool(review_source_sha256):
-            # Children and Presence turns hold no cross-focus view (recent_tasks
-            # strips focus, live_roots refuses); the retained SOURCE of a focus is
-            # part of that view, not of the ordinary task result.
+            # Children and Presence hold no other work's retained focus SOURCE: a
+            # place reads the live list (``live_roots``), never what a focus was
+            # written from, and recent_tasks strips the line itself.
             # The identifier register records TOOL_FORBIDDEN as a typed policy
             # block (the same spelling project_journal and live_roots publish).
-            return ("⚠️ TOOL_FORBIDDEN (get_task_result): restricted actors have no cross-focus "
-                    "catalogue; focus/review source selectors are not available to them")
+            return ("⚠️ TOOL_FORBIDDEN (get_task_result): focus/review source selectors are not available "
+                    "to a helper or a place")
         if isinstance(data, dict) and "focus" in data:
             # The same ceiling on every projection of the record: the authority
             # view copies top-level fields, so focus leaves before it is built.

@@ -202,7 +202,7 @@ def acknowledge_shown_words(ctx: Any, observation: Any) -> None:
     if shown:
         ctx._acceptance_ack_source_sha256 = str(shown)
         if (kept := getattr(ctx, "_delivery_candidate", None)) is not None:
-            kept.owner_source_sha256 = str(shown)
+            kept.owner_source_sha256, kept.overtaken = str(shown), False
 
 
 def _owner_generation_changed(ctx: Any) -> bool:

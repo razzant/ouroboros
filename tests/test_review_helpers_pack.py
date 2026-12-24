@@ -524,8 +524,7 @@ class TestTriadPromptCountercheck:
         assert "Anti pattern-lock guard" in tpl
         assert "exactly one FAIL" not in tpl
         helper = _get_module("ouroboros.tools.review_helpers")
-        guard = helper.anti_pattern_lock_guard("body")
-        assert guard == helper.anti_pattern_lock_guard("core")
+        guard = helper.REPO_ANTI_PATTERN_LOCK_GUARD
         # Normalize whitespace so prompt reflow doesn't break the contract.
         import re
         flat = re.sub(r"\s+", " ", f"{tpl}\n{guard}")

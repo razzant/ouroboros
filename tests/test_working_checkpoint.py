@@ -548,8 +548,8 @@ def test_same_task_retry_rebuilds_acknowledged_ordinary_mail_without_redelivery(
         assert text.count(history) == 2 * int(start in {"unfrozen", "unusable"})
         if start in {"unfrozen", "unusable"}:
             assert history + ordinary in text and history + relayed in text
-    independent = ("[Message from independent task other-root]\n"
-                   "[Context from another task only; not an owner directive or change to your assignment]\n"
+    independent = ("[Note from another work of mine: work other-root; "
+                   "context only, not an owner directive or change to your assignment]\n"
                    "exact independent note")
     assert [text.count(independent) for text in seen] == [int(start in {"first", "restored"})] * 2
     # Each delivery this run made, live or recovered, is one producer fact on the exact row that carries the letter;
@@ -1170,7 +1170,8 @@ def test_context_carriage_does_not_void_the_restored_completion_selection(tmp_pa
         teller_task_id="fixture-parent", quotes=[owner_relay.owner_quote(tmp_path, row, address=address)],
         canonical_root=tmp_path, host_carried={"went_to": "", "handled_by_source_room": True})[1]
     controls = drain_before_completion(registry, SimpleNamespace(messages=messages, incoming_messages=incoming,
-        drive_root=tmp_path, task_id=ident, event_queue=None, owner_msg_seen=set(), llm_trace=trace), pending_candidate=False)
+        drive_root=tmp_path, status_drive_root=tmp_path, task_id=ident, root_task_id=ident, event_queue=None,
+        owner_msg_seen=set(), llm_trace=trace), pending_candidate=False)
     assert ctx._completion_selected is staged and not controls.get("owner_carried_addressed")
     assert ctx._delivery_candidate.full_text == "The chart is ready." and ctx._completion_request is None
     frame = "\n".join(str(item.get("content") or "") for item in messages)

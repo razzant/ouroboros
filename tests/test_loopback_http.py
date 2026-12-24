@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from ouroboros import colab_bootstrap, launcher_readiness, loopback_http
+from ouroboros import cli, colab_bootstrap, launcher_readiness, loopback_http, packaged_cli
 
 
 @contextlib.contextmanager
@@ -67,6 +67,18 @@ def test_the_launcher_sees_its_own_server_behind_a_proxy(proxied):
         with urllib.request.build_opener().open(f"http://127.0.0.1:{port}/api/health", timeout=5) as response:
             assert response.read() == b"the proxy", "whom the standard opener asks and believes here"
     assert launcher_readiness.wait_for_server(port, timeout=0.2) is False, "a closed server, and the proxy's 200"
+
+
+def test_the_command_line_asks_its_own_server_and_not_the_proxy(proxied):
+    """Its three kinds of call, and the app's outer command asking whether its server is ready. A server named on
+    another computer is still reached the configured way."""
+    with _serving(lambda path: (200, b'data: {"type": "done"}\n\n' if path == "/events" else b'{"here": true}', {})) as (port, asked):
+        own = cli.OuroborosHTTPClient(f"http://127.0.0.1:{port}", timeout=5)
+        assert own.request("GET", "/ask") == {"here": True} and own.get_bytes("/file") == b'{"here": true}'
+        assert [event["type"] for event in own.stream_sse("/events", timeout=5)] == ["done"]
+        assert packaged_cli._request_json(f"http://127.0.0.1:{port}/ready", timeout=5) == {"here": True}
+    assert asked == ["/ask", "/file", "/events", "/ready"] and proxied == []
+    assert cli.OuroborosHTTPClient("http://ouroboros.example.invalid:8765", timeout=5).get_bytes("/file") == b"the proxy"
 
 
 def test_another_computer_keeps_the_proxy_at_every_hop(proxied):

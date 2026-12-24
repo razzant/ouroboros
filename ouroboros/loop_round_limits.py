@@ -942,12 +942,12 @@ def _handle_direct_turn_hard_stop(ctx: _RoundLimitContext, reply: Any = None) ->
 def _handle_owner_stop_finalization(
     ctx: _RoundLimitContext, control_text: str,
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
-    """Owner-requested finalization: zero or one tool-less model turn; one where words it has not read hold the answer."""
+    """Owner-requested finalization: zero or one tool-less model turn; one where newer words overtook the kept answer."""
     live_trace = getattr(ctx, "llm_trace", None)
     llm_trace = live_trace if isinstance(live_trace, dict) else {}
     fallback = "⚠️ The owner requested finalize-then-stop; no final answer could be produced inside the grace window."
     candidate = _loop()._current_delivery_candidate(ctx, llm_trace)
-    if candidate is not None and candidate.finalization_control != "owner_revision_required" or _owner_stop_window_elapsed(ctx):
+    if candidate is not None and not candidate.overtaken or _owner_stop_window_elapsed(ctx):
         _loop()._finalize_forced_services(ctx, llm_trace)
         ctx.accumulated_usage.update(execution_status="failed", reason_code=REASON_OWNER_REQUESTED_FINALIZATION)
         return _loop()._forced_fallback_result(
@@ -1419,7 +1419,7 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
 
 
 def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, slack: int = 0, telling_floor: bool = False,
-                         tellings_only: bool = False, measured: bool = False) -> bool:
+                         tellings_only: bool = False, measured: bool = False, last_forms: bool = False) -> bool:
     """Narrow memory beside the actual transcript without inventing a smaller route window.
 
     Memory and ordinary host forms pay the slack. Whole-or-outline sections pay only excess.
@@ -1446,7 +1446,8 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
             refused_tokens=(int(saving) if saving or (saving == 0 and slack)
                             else max(1, int(measurement.capacity_deficit_tokens or 0))),
             **({"slack_tokens": int(room)} if room else {}),
-            unsent_start=unread, **{name: True for name, asked in (("telling_floor", telling_floor), ("tellings_only", tellings_only)) if asked},
+            unsent_start=unread, **{name: True for name, asked in (
+                ("telling_floor", telling_floor), ("tellings_only", tellings_only), ("last_forms", last_forms)) if asked},
         )
     def carried(view):  # what a request holds of memory: its system text and the program data row beside the transcript
         return view.system_content_json, getattr(view, "room_data", "")

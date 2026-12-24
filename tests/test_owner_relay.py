@@ -296,7 +296,8 @@ def test_quoted_file_is_staged_on_the_recipient_drive_with_its_original_hash(tmp
 def test_note_carries_the_tellers_summary_and_the_card_names_its_rooms(tmp_path, monkeypatch):
     """The teller writes one line for the owner; the saved row names the room the note came from and the work it was
     written for, by the title it had then (Main's note card reads the receiver from it)."""
-    from ouroboros.owner_relay import publish_relay, relay_sender_facts
+    from ouroboros.note_signature import card_sender
+    from ouroboros.owner_relay import publish_relay
     from ouroboros.task_results import write_task_result
     from ouroboros.tools.control_relay import _tell_task
     events = []
@@ -321,7 +322,7 @@ def test_note_carries_the_tellers_summary_and_the_card_names_its_rooms(tmp_path,
     saved = next(found.row for found in dialogue_store.rows_by_client_id(tmp_path, entry["msg_id"]))
     assert saved["relay"]["sender"]["name"] == "Main", "history draws the same card as the live frame"
     assert saved["relay"]["target"] == relay["target"]
-    assert relay_sender_facts(tmp_path, "ghost") == {} and relay_sender_facts(tmp_path, "") == {}
+    assert card_sender(tmp_path, "ghost") == {} and card_sender(tmp_path, "") == {}
     # A row saved before the stamp (or by an older install) publishes as it is: no backfill, no invented receiver.
     older, _ = write_relay(tmp_path, "receiver", relay_id="s3", note="older", quotes=[], chat_id=1, teller_task_id="teller")
     log_chat = __import__("supervisor.message_bus", fromlist=["log_chat"]).log_chat
@@ -1076,7 +1077,7 @@ def test_a_finish_chosen_before_its_files_were_decided_is_held_at_the_next_round
     first, second = ([plain(m.get("content")) for m in call] for call in turn.calls)
     assert any(PENDING_COPY in row for row in first) and not any(header in row for row in first)
     decided = [i for i, row in enumerate(second) if header in row]
-    notice = [i for i, row in enumerate(second) if "Completion held, nothing was sent: context arrived" in row]
+    notice = [i for i, row in enumerate(second) if "Completion held: context arrived" in row]
     assert decided and notice and decided[0] <= notice[0] and copied.read_bytes() == b"owner evidence"
     assert not [m for m in turn.calls[1] if m.get("role") == "assistant"
                 and plain(m.get("content")) == "Answer before the file"]  # no prose turn is made up for the hold
@@ -1114,7 +1115,7 @@ def test_an_authored_stop_waits_one_round_for_files_decided_after_it(tmp_path, m
     assert shown and copied.read_bytes() == b"owner evidence"
     if decided_at == "stop_drain":
         later = [plain(m.get("content")) for m in second[shown[0]:]]
-        assert not said and any("Completion held, nothing was sent: context arrived" in row for row in later)
+        assert not said and any("Completion held: context arrived" in row for row in later)
     else:
         assert said and said[-1] < shown[0]
 

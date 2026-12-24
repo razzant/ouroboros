@@ -81,6 +81,15 @@ class DeliveryCandidate:
     control_episode_seen: bool = False
     owner_source_sha256: str = ""
     quiet: bool = False  # bytes of a wake's silent selection: replaced, never published, by other prose
+    # Newer words or files of my human's stand above it and no accepted answer has read them: set by the drain that showed
+    # them (``loop_messages.void_unread_answers``), cleared by ``delivery_seal.acknowledge_shown_words``.
+    overtaken: bool = False
+
+    def chosen_again(self, evidence_revision: int, evidence_fingerprint: str) -> None:
+        """An accepted request that read my human's newer words names this answer again. Those words alone can move the
+        shared clock (``_drain_incoming_messages`` after a restart); over the same evidence that is no change."""
+        if self.evidence_fingerprint and self.evidence_fingerprint == evidence_fingerprint:
+            self.evidence_revision = evidence_revision
 
     def stale(self, evidence_revision: int, evidence_fingerprint: str) -> bool:
         """Whether this answer was bound to other evidence than ``(evidence_revision, evidence_fingerprint)``."""
@@ -176,7 +185,8 @@ def _unread_review_updates(tool_ctx: Any, messages: List[Dict[str, Any]], *, sel
 
 
 def _effective_delivery_criteria(tool_ctx: Any) -> Any:
-    """The full requirements as the first retained answer found them: later words are the acknowledgement's matter."""
+    """The full requirements as the first retained answer found them. Whether it has read my human's later words is kept
+    apart (``delivery_seal.acknowledge_shown_words``)."""
     if (existing := getattr(tool_ctx, "_delivery_effective_criteria", None)) is not None:
         return existing
     from ouroboros.review_evidence_sections import _accept_task_contract
@@ -340,7 +350,7 @@ def _publish_delivery_candidate(
         "degraded": candidate.degraded,
         "degraded_reason": candidate.degraded_reason,
         "owner_source_sha256": candidate.owner_source_sha256,
-        "owner_source_current": not delivery_seal._owner_generation_changed(tools._ctx),
+        "owner_source_current": not (candidate.overtaken or delivery_seal._owner_generation_changed(tools._ctx)),
         "subject_sha256": subject,
         **({} if subject else {"evidence_status": "unavailable"}),
     }
@@ -447,8 +457,10 @@ def _live_delivery_candidate(ctx: _RoundLimitContext) -> Optional[DeliveryCandid
 def _current_delivery_candidate(
     ctx: Optional[_RoundLimitContext],
     llm_trace: Dict[str, Any],
+    *, chosen: bool = False,
 ) -> Optional[DeliveryCandidate]:
-    """Return a retained answer only after checking live answer-invalidating evidence."""
+    """Return a retained answer only after checking live answer-invalidating evidence. ``chosen``: an adopted request
+    just named it by its hash."""
 
     candidate = _live_delivery_candidate(ctx)
     if candidate is None or getattr(ctx, "tools", None) is None or delivery_seal._owner_generation_changed(ctx.tools._ctx):
@@ -456,6 +468,8 @@ def _current_delivery_candidate(
     evidence_revision, evidence_fingerprint = _loop()._delivery_evidence_state(
         ctx.tools, ctx, llm_trace,
     )
+    if chosen:
+        candidate.chosen_again(evidence_revision, evidence_fingerprint)
     return None if candidate.stale(evidence_revision, evidence_fingerprint) else candidate
 
 
@@ -1299,6 +1313,17 @@ def _no_tool_final_answer(
                     messages, incoming_messages, limit_ctx.drive_root, limit_ctx.task_id,
                     limit_ctx.event_queue, owner_msg_seen, owner_ctx=tools._ctx, defer_content_ack=True,
                 )
+        if provisional_assistant is not None and messages[-1] is provisional_assistant:
+            messages.pop()
+        from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN, presence_stop_now
+        pressed = (str(post_controls.get("finalize_now") or "").splitlines() or [""])[0].strip()
+        if pressed == REASON_OWNER_STOPPED_DIRECT_TURN or presence_stop_now(tools._ctx):
+            # Stop now (a direct turn's control, a Presence turn's open intent) keeps this answer on the row, unsent,
+            # before words could hold it for one more round.
+            from ouroboros.loop_round_limits import _handle_direct_turn_hard_stop
+            text, usage, forced_trace = _handle_direct_turn_hard_stop(limit_ctx)
+            _merge_finalization_trace(llm_trace, forced_trace)
+            return text, usage, llm_trace
         grown = len(getattr(tools._ctx, "_owner_directives", []) or []) > before_directives
         if grown or post_controls.get("owner_carried_addressed"):  # my human's words for this work, read by no round yet
             sealed = sealed and grown  # a carried row leaves the corpus, its hash and the seal untouched
@@ -1307,18 +1332,10 @@ def _no_tool_final_answer(
                 emit_progress("An owner follow-up reopened the sealed task; Main decides about the retained answer.")
             mark_owner_revision(sealed)
             held("owner_followup", "" if grown else "owner_carried")
-            if not post_controls.get("finalize_now"):  # a Stop or Wrap up beside them is spent with this drain
+            if not pressed:
                 return None
-        elif provisional_assistant is not None and messages[-1] is provisional_assistant:
-            messages.pop()
-        if post_controls.get("finalize_now"):
+        if pressed:  # a Wrap up beside those words is spent with this drain: its own call reads them
             text, usage, forced_trace = _loop()._maybe_early_finalize(limit_ctx, tools, post_controls)
-            _merge_finalization_trace(llm_trace, forced_trace)
-            return text, usage, llm_trace
-        from supervisor.owner_stop import presence_stop_now
-        if presence_stop_now(tools._ctx):  # Stop now met this Presence answer: kept on the row, never sent
-            from ouroboros.loop_round_limits import _handle_direct_turn_hard_stop
-            text, usage, forced_trace = _handle_direct_turn_hard_stop(limit_ctx)
             _merge_finalization_trace(llm_trace, forced_trace)
             return text, usage, llm_trace
         if post_controls.get("files_decided") or not stopping and (  # a stop waits for my human's files alone

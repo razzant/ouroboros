@@ -390,30 +390,29 @@ _WHOLE_ROW_READERS = ("ouroboros/dialogue_store.py::append", "ouroboros/dialogue
                       "ouroboros/place_intake.py::_captured_arrival")
 
 
-def _functions():
-    """Map <path>::<qualified name> to (file text, node).
-
-    Visit definitions directly in modules, classes and functions, not control-flow blocks.
-    Before Python 3.12 each source cut re-splits the whole file (Windows post-merge runs 3.10).
-    Keep file text until an expander check needs one function's source."""
+def _defined(node, scope=()):
+    """(qualified name, node) of the functions defined directly in a module, a class or a function, control flow aside."""
     import ast
+
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if not isinstance(child, ast.ClassDef):
+                yield ".".join((*scope, child.name)), child
+            yield from _defined(child, (*scope, child.name))
+
+
+def _functions():
+    """Yield <path>::<qualified name>, its file's text and its node; of a name defined twice, the last.
+
+    One file at a time: the trees of the whole runtime held together take 1.6 GB (#6040)."""
     import pathlib
     from tests._source_scan import parse
 
     root = pathlib.Path(__file__).resolve().parents[1]
-    found = {}
     for path in sorted(p for package in _RUNTIME for p in (root / package).rglob("*.py")):
         text = path.read_text(encoding="utf-8")
-
-        def visit(node, scope):
-            for child in ast.iter_child_nodes(node):
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    name = ".".join(scope + [child.name])
-                    if not isinstance(child, ast.ClassDef):
-                        found[f"{path.relative_to(root).as_posix()}::{name}"] = (text, child)
-                    visit(child, scope + [child.name])
-        visit(parse(text), [])
-    return found
+        for name, node in dict(_defined(parse(text))).items():
+            yield f"{path.relative_to(root).as_posix()}::{name}", text, node
 
 
 def _own_nodes(node):
@@ -432,8 +431,6 @@ def _own_nodes(node):
 def test_every_reader_of_a_thread_expands_it_or_never_hands_it_on():
     import ast
 
-    functions = _functions()
-
     def reads_conversation(node):
         return any((isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Constant) and n.slice.value == "conversation")
                    or (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "get" and n.args
@@ -448,15 +445,20 @@ def test_every_reader_of_a_thread_expands_it_or_never_hands_it_on():
             return isinstance(func, ast.Name) and func.id == "decode" and name.startswith("ouroboros/dialogue_store.py::")
         return any(isinstance(n, ast.Call) and decoder(n) for n in _own_nodes(node))
 
-    assert sorted(name for name, (_text, node) in functions.items() if reads_conversation(node)) == sorted(_CONVERSATION_READERS)
-    assert sorted(name for name, (_text, node) in functions.items() if decodes_a_body(name, node)) == sorted(_BODY_DECODERS)
-    for name, how in {**_CONVERSATION_READERS, **_BODY_DECODERS}.items():
-        if how.startswith("expands"):
-            source = ast.get_source_segment(*functions[name])
-            assert any(call in source for call in _EXPANDERS), name
-    for name in _WHOLE_ROW_READERS:
-        source = ast.get_source_segment(*functions[name])
-        assert any(call in source for call in _EXPANDERS), name
+    expanding = {*(name for name, how in {**_CONVERSATION_READERS, **_BODY_DECODERS}.items() if how.startswith("expands")),
+                 *_WHOLE_ROW_READERS}
+    readers, decoders, sources = [], [], {}
+    for name, text, node in _functions():
+        if reads_conversation(node):
+            readers.append(name)
+        if decodes_a_body(name, node):
+            decoders.append(name)
+        if name in expanding:  # Before Python 3.12 each source cut re-splits the whole file (Windows post-merge runs 3.10).
+            sources[name] = ast.get_source_segment(text, node)
+    assert sorted(readers) == sorted(_CONVERSATION_READERS)
+    assert sorted(decoders) == sorted(_BODY_DECODERS)
+    for name in sorted(expanding):
+        assert any(call in sources[name] for call in _EXPANDERS), name
 
 
 def test_rows_read_as_written_keep_a_readers_projection_and_their_identity(tmp_path):

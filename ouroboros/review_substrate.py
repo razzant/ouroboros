@@ -41,9 +41,6 @@ from ouroboros.review_execution import (  # noqa: F401  (compat re-exports)
     delivery_retrieves,
     _execute_slot_attempt,
     _messages_char_count,
-    _render_prompt,
-    _render_prompt_parts,
-    _request_messages,
     _review_route_executor,
     assert_cache_breakpoint_cap,
 )

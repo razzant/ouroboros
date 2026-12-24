@@ -9,7 +9,8 @@ Regressions of the same class are pinned here:
        those branches.
   D2 - write_file(mode="append") silently became overwrite on the repo roots and
        in the generic batch loop, destroying every prior chunk of a chunked
-       large-file write while reporting success.
+       large-file write while reporting success. A word that is neither mode
+       replaced the file on five roots and extended it on two.
   D6 - query_code(op=structural) collected only `limit` rows before slicing
        rows[offset:], so page 2 was always empty and blamed the query.
   D7 - the mirror image: an UNDECLARED per-item key inside a `files`/`edits`
@@ -145,6 +146,52 @@ def test_write_file_repo_root_overwrite_still_default(tmp_path):
     assert _write_file(ctx, path="o.txt", content="second version here",
                        root="active_workspace").startswith("✅")
     assert (ctx.repo_dir / "o.txt").read_text(encoding="utf-8") == "second version here"
+
+
+_WRITE_ROOTS = ("active_workspace", "system_repo", "runtime_data", "task_drive", "artifact_store", "user_files", "skill_payload")
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+def test_write_file_refuses_a_mode_it_does_not_know_and_reads_an_empty_one_as_overwrite(tmp_path, monkeypatch, batch):
+    """A misspelled append replaced the whole file on five roots and appended on two, both as OK. The word is
+    refused through real dispatch before any item of a batch; a null or an empty string is an omitted option."""
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path / "home"))
+    (tmp_path / "data").mkdir()
+    ctx = ToolContext(repo_dir=git_repository(tmp_path / "repo"), drive_root=tmp_path / "data", task_id="modes")
+    registry = ToolRegistry(ctx.repo_dir, ctx.drive_root)
+    registry.set_context(ctx)
+    payload = ctx.drive_root / "skills" / "external" / "demo"
+    payload.mkdir(parents=True)
+    (payload / "SKILL.md").write_text("---\nname: demo\ndescription: d\n---\n", encoding="utf-8")
+
+    for root in _WRITE_ROOTS:
+        names = [f"Desktop/{root}-{i}.txt" if root == "user_files" else f"{root}-{i}.txt" for i in range(2 if batch else 1)]
+        call = {"root": root, **({"bucket": "external", "skill_name": "demo"} if root == "skill_payload" else {})}
+
+        def write(text, **extra):
+            body = ({"files": [{"path": name, "content": text} for name in names]} if batch
+                    else {"path": names[0], "content": text})
+            return registry.execute_result("write_file", {**call, **body, **extra})
+
+        def held():
+            shown = [registry.execute("read_file", {**call, "path": name}) for name in names]
+            return [("first" in text, "second" in text) for text in shown]
+
+        landed = write("first line\n")
+        assert landed.status == "ok", (root, landed.text)
+        for word in ("add", "APPEND", "a", 7):
+            refused = write("second line\n", mode=word)
+            assert (refused.status, refused.code) == ("error", "TOOL_ARG_ERROR"), (root, word, refused.text)
+            assert repr(word) in refused.text and "'append'" in refused.text and "Nothing was written" in refused.text
+            assert refused.meta["operation_outcome"] == "completed_no_effect"
+            assert held() == [(True, False)] * len(names), (root, word)
+        assert write("second line\n", mode="append").status == "ok"
+        assert held() == [(True, True)] * len(names), root
+        for omitted in (None, ""):
+            assert write("second line, whole file again\n", mode=omitted).status == "ok", root
+            assert held() == [(False, True)] * len(names), (root, omitted)
 
 
 # ---------------------------------------------------------------------------

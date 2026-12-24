@@ -281,7 +281,10 @@ class DriveUse:
         self.rows: dict[str, _TaskUse | None] = {}
         self._facts: dict[str, _TaskUse] = {}  # compact memo, never the result bodies
         self._alive = {}
-        self.queue = queue if queue.owns_live_queue(root) else None
+        # A pass in a process of its own asks the one that serves the queue (``drive_pass.QueueServer`` is its probe).
+        self.server = live if hasattr(live, "family") else None
+        self.queue = self.server or (queue if queue.owns_live_queue(root) else None)
+        self._outside = {}  # stamps of the rows beyond a family that the server's probe read for it
         self._queue_cache = None
         self._launches = {}
         self._known = None  # a move's probe: the pass's read, whichever of its caches a family's own read replaces
@@ -313,11 +316,22 @@ class DriveUse:
         fact = self._row(task)
         return (fact.row, fact.stamp) if fact is not None else (None, None)
 
-    def liveness(self, task):
+    def liveness(self, task, family=()):
         if task not in self._alive:
-            self._alive[task] = (self.live(task, ownership=self._ownership) if self._ownership is not None
-                                 else self.live(task))
+            if self.server is not None:  # one question for all of them, with the signed rows read here
+                rows = {name: self._ownership_row(name) for name in {task, *family} if name not in self._alive}
+                alive, outside = self.server.family(rows)
+                self._alive.update(alive)
+                self._outside = {**outside, **self._outside}  # the first reading stands: another since then moved the row
+            else:
+                self._alive[task] = (self.live(task, ownership=self._ownership) if self._ownership is not None
+                                     else self.live(task))
         return self._alive[task]
+
+    def _importing(self):
+        from ouroboros.owned_shutdown import inherited_import_running
+
+        return inherited_import_running() if self.server is None else self.server.importing
 
     def _checkpoint(self):
         if self.stop is not None and self.stop():
@@ -345,6 +359,8 @@ class DriveUse:
     def _queued(self, use, *, fresh=False):
         if self.queue is None:
             return False  # the explicit caller's probe supplies liveness
+        if self.server is not None:
+            return self.server.queued(use.trees, use.stamps, fresh)
         from supervisor import task_reaper, workers
         from supervisor.queue_publication import queue_revision
         from ouroboros.post_task_checkpoint import post_task_synthesis_in_flight
@@ -487,7 +503,7 @@ class DriveUse:
                 raise _Hold(RELATED_ACTIVE)
             if self.queue is None or self.moving:
                 for task in use.stamps:  # same proof, whichever drive discovered this family
-                    alive = self.liveness(task)
+                    alive = self.liveness(task, use.stamps)
                     if alive is not False:
                         raise _Hold(RELATED_ACTIVE if alive else RELATED_UNKNOWN)
             if drive_work_open(self.root, use.trees, use.stamps):
@@ -503,10 +519,9 @@ class DriveUse:
         """Read the existing custody union once; remember the inputs each owner actually used.
         ``owners`` (a move's family) are the only tasks whose launches and records are then observed."""
         from ouroboros.launch_custody import read_custody, retained_processes
-        from ouroboros.owned_shutdown import inherited_import_running
 
         stamps, common, ledgers = {}, set(), {}
-        importing = inherited_import_running()  # asked before any carrier is read
+        importing = self._importing()  # asked before any carrier is read
 
         def watch(*paths, shared=False):
             for path in paths:
@@ -726,6 +741,8 @@ class DriveUse:
             if first.execution_store != proof.execution_store or any(
                     proof.scopes.get(path) != stamp for path, stamp in first.scopes.items() if path not in first.shared):
                 return Use(reason=PROCESS_PENDING)
+            if self.moving and self.server is not None:
+                self.server.about_to_move(occupants, proof)
             return proof
         except (OSError, ValueError, TypeError, AttributeError, KeyError, StoreError) as exc:
             return Use(reason="store_busy" if isinstance(exc, StoreBusy) else PROCESS_UNKNOWN)
@@ -813,10 +830,9 @@ class DriveUse:
         one (what a stop still owes, a member it found), or carriers that cannot say (unreadable, the start's import
         still running, moved again as they were read), are the next proof's to judge."""
         from ouroboros.launch_custody import read_custody
-        from ouroboros.owned_shutdown import inherited_import_running
 
         hold, stamps = process_sources_changed(proof.scopes, proof.shared), {}
-        if hold != SHARED_MOVED or inherited_import_running():
+        if hold != SHARED_MOVED or self._importing():
             return hold
         try:
             custody = read_custody(self.root, every_drive=True, owners=proof.stamps,
@@ -846,10 +862,11 @@ class DriveUse:
         if (self._underived_read and not underived_tree_unchanged(txn, self._underived)
                 or signatures(self.root, proof.stamps, tree_ids=proof.trees, txn=txn) != proof.stamps):
             return "canonical_changed"
-        if self._ownership is not None:
-            extra = self._ownership.stamps.keys() - proof.stamps.keys()  # review control links can address outside the family
+        if beyond := self._outside if self._ownership is None else self._ownership.stamps:
+            # Review control links can address outside the family; a row read there before the family named it counts as read.
+            extra = [task for task, stamp in beyond.items() if task not in proof.stamps or proof.stamps[task] != stamp]
             latest = signatures(self.root, extra, txn=txn)
-            if any(latest.get(task) != self._ownership.stamps[task] for task in extra):
+            if any(latest.get(task) != beyond[task] for task in extra):
                 return "canonical_changed"
         if drive_work_open(self.root, proof.trees, proof.stamps, transaction=txn):
             return RELATED_ACTIVE

@@ -178,7 +178,7 @@ class _Turn:
 _SEEN = {  # what the returned author is shown of its own cut attempt, beside the words that came since
     "reaction": "reacted", "half_the_work": "history: nothing earlier",
     "sent_letter": f'delivery delivered for this turn: "{fixture.SENT}"', "before_any_call": fixture.ASKED,
-    "ready_answer": "Completion held, nothing was sent: context arrived after this answer was prepared",
+    "ready_answer": "Completion held: context arrived after this answer was prepared",
 }
 
 

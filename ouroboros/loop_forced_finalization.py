@@ -1029,7 +1029,7 @@ def _publish_stale_forced_candidate(
     # A host disclosure cannot make the preserved model text current.
     candidate.evidence_revision = stale_candidate.evidence_revision
     candidate.evidence_fingerprint = stale_candidate.evidence_fingerprint
-    candidate.owner_source_sha256 = stale_candidate.owner_source_sha256
+    candidate.owner_source_sha256, candidate.overtaken = stale_candidate.owner_source_sha256, stale_candidate.overtaken
     candidate.quiet = stale_candidate.quiet  # nor make a wake's internal words speech
     candidate.acceptance_binding = _loop()._forced_unaccepted_binding(
         tools, candidate, reason_code,
@@ -1104,6 +1104,10 @@ def _forced_fallback_result(
     fallback_is_retained_model_text = not fresh and live_candidate is not None and fallback_text == live_candidate.full_text
     candidate = _loop()._current_delivery_candidate(ctx, llm_trace)
     if candidate is not None:
+        if candidate.overtaken:  # a row carried to this work moves no hash: its answer goes, and says so
+            set_terminal_host_notice(ctx.accumulated_usage, suffix, provider_notice,
+                "⚠️ UNREAD WORDS (host): newer words or files of the owner reached this work after this answer was "
+                "written. The answer has not read them.")
         composed = (
             candidate.model_text or candidate.full_text if provider_terminal else
             candidate.full_text
@@ -1496,7 +1500,7 @@ def _forced_final_answer(
     incomplete = (native is not None and request is None and not retained and bool(extracted)) or worded and (
         foreign or forced_response_is_incomplete(response_meta, completion_request=serialized))
     silent = bool((request or {}).get("wake_silent"))  # a typed silent selection answers even without words
-    current = _loop()._current_delivery_candidate(ctx, llm_trace)
+    current = _loop()._current_delivery_candidate(ctx, llm_trace, chosen=retained and request is not None)
     # A reply that still asks for a tool is a preamble on every rail, replace
     # control or not; other incompleteness may still be resolved by a replace.
     preamble = incomplete and (bool(response_meta.get("tool_call_count")) or current is not None or not replaced)

@@ -291,15 +291,17 @@ def _void_selection(live: Any, messages: list) -> None:
 def hold_selection_for_context(tools: Any, ctx: Any, *, origin: str, words: tuple = (), arm: bool = True) -> None:
     """A ready answer meets what a drain just showed and no round has read: new words for this work (``words``: the
     hold's typed codes), an agent's note or my human's files decided now. One model round reads it before any final and
-    selects again, as the closing drain's holds ask (``loop_delivery._no_tool_final_answer``). ``arm``: a selection is
-    owed, not plain prose."""
+    answers again, as the closing drain's holds ask (``loop_delivery._no_tool_final_answer``). ``arm``: that answer is
+    a selection; without it prose will do, and the kept answer is named for whoever still wants it."""
     from ouroboros.loop_delivery import _arm_delivery_control, observe_completion_hold
     from ouroboros.loop_messages import _append_or_merge_user_message
 
     _void_selection(tools._ctx, ctx.messages)
     arrived = "new words for this work" if words else "context"
-    _append_or_merge_user_message(ctx.messages, f"[SYSTEM NOTICE] Completion held, nothing was sent: {arrived} arrived "
-                                  "after this answer was prepared (shown above).", slot=tools._ctx)
+    kept = getattr(getattr(tools._ctx, "_delivery_candidate", None), "content_sha256", "")
+    _append_or_merge_user_message(ctx.messages, f"[SYSTEM NOTICE] Completion held: {arrived} arrived after this answer "
+                                  "was prepared (shown above). The answer was not sent."
+                                  + (f" It is kept as answer_sha256={kept}." if kept and not arm else ""), slot=tools._ctx)
     if arm:
         _arm_delivery_control(tools, ctx, ctx.llm_trace, control="owner_revision_required" if words else "awaiting_control")
     observe_completion_hold(tools, ctx, origin, *(words or ("agent_note",)))
@@ -309,12 +311,14 @@ def drain_before_completion(tools: Any, ctx: Any, *, pending_candidate: bool, dr
     """Round-top mail comes before either a retained prose answer or its saved tool tail.
 
     A batch takes its own finish at once (``loop_delivery.finish_completed_stop``); one still staged here was cut by a
-    restart. It is taken first, as that batch would have: its answer is the kept one, and the words read below hold it."""
+    restart. It is taken first, as that batch would have: its answer is the kept one, and the words read below hold it.
+    Its author never saw it chosen, so what it writes next may be plain prose."""
     from ouroboros.delivery_seal import _owner_generation_changed, _release_for_owner_followup
     from ouroboros.loop_delivery import consume_completion_request
     from ouroboros.loop_round_limits import _drain_incoming_messages
 
     live = tools._ctx
+    chosen = getattr(live, "_completion_selected", None)
     consume_completion_request(tools, ctx, ctx.llm_trace, emit_progress=getattr(ctx, "emit_progress", None))
     controls = (drain or _drain_incoming_messages)(ctx.messages, ctx.incoming_messages, ctx.drive_root, ctx.task_id,
         ctx.event_queue, ctx.owner_msg_seen, owner_ctx=live, defer_content_ack=True, place_live_runs=True)
@@ -338,7 +342,7 @@ def drain_before_completion(tools: Any, ctx: Any, *, pending_candidate: bool, dr
         if restored:
             _release_for_owner_followup(live, ctx.llm_trace)
         hold_selection_for_context(tools, ctx, origin="resume" if pending_candidate else "selection", words=words,
-                                   arm=bool(selected or getattr(candidate, "control_episode_seen", False)))
+                                   arm=bool(chosen or getattr(candidate, "control_episode_seen", False)))
     return controls
 
 
