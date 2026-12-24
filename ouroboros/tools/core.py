@@ -124,12 +124,18 @@ def _land_write_item(ctx: ToolContext, tracker: NonRepoWriteReceipt, binding: Re
     repair = constraint if constraint and constraint.has_selected_skill else None
     if repair and (stale := repair_write_cas_error(binding.state_drive_root, repair, task_id=ctx.task_id, repair_task=True)):
         return stale, False
+    from ouroboros.previous_versions import keep
+
+    previous, refused = keep(ctx, [] if append else [(binding, body)])
+    if refused:
+        return refused, False
     if not tracker.land(target, body, append=append):
         return "", True
     if repair:
         advance_repair_expected_hash(binding.state_drive_root, repair, task_id=ctx.task_id)
     shown = shown_target(binding)
-    result = f"OK: appended to {shown} (+{len(body)} chars)" if append else f"OK: wrote {shown} ({len(body)} chars)"
+    result = "\n".join([f"OK: appended to {shown} (+{len(body)} chars)" if append else f"OK: wrote {shown} ({len(body)} chars)",
+                        *previous.values()])
     return tracker.capture_user_file(target, path, result) if tracker.normalized == "user_files" else (result, True)
 
 
