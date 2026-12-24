@@ -228,7 +228,7 @@ class QueueServer:
 
     def about_to_move(self, occupants: Any, proof: Any) -> None:
         """What the last checks of a proven move will ask, kept so that taking the lock answers it: everybody else waits for
-        each question more, and none is asked with the store's own write lock in hand."""
+        each question more, and only ``goes_on`` is asked with the store's own write lock in hand."""
         self._last = {"occupants": list(occupants), "trees": sorted(proof.trees), "family": sorted(proof.stamps)}
 
     @contextlib.contextmanager
