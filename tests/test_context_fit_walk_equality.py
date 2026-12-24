@@ -392,11 +392,11 @@ def test_a_list_of_tool_names_prices_as_its_tuple(tmp_path):
 # Nano view of the list test's snapshot whose tool names come as a one-shot iterator or generator: the first level's
 # note reads the names and every later note sees none, so the final note says memory_read was absent. Taken by loading
 # that file as ouroboros.memory_floor and running this same render (level, note, facts and room by SHA-256).
-# UTC minutes carry Z (#4036); the facts use the upstream forms version; the snapshot's account steps to its first
+# UTC minutes carry Z (#4036); the facts use the upstream forms version (5: words by count); the snapshot's account steps to its first
 # sentence as the pages beside it do (owner, 22.12.2026). Re-derived together, from the render without the memo.
 ONE_SHOT_RENDER = {"steps": {"F1": 163, "F5l": 35, "F6g": 215}, "by_budget": 413,
                    "note": "954f6f071435feb8cf66b5f42f1c05dd4b99270417ae4cc9a04816ef53816b15",
-                   "facts": "34b669d1686757dfc3ef4adf112eb49388a6d3cf80d0e16453507218422ad232",
+                   "facts": "2812b3112af5cd4af84d00627bfe6915c9fa5f7cec01a6f322793b8213c3ff34",
                    "room": "80502ea29c8017853c8b50b4249a7f84917e457b971e226fd0be7c47b6bd98e1"}
 
 

@@ -810,6 +810,9 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
     its projection, then, after that too proves physically unfit, its bare pointer (``wake_projection_inputs``);
     owner-Nano's exact input pointer stays the last rescue (``task_input_pointer``), with a wake's interruption lines,
     else their count (``wake_interruption_notes``), where the window holds them, alone where it holds nothing more.
+    All of it stands beside my human's messages by address; refused whole, it is tried once more beside their count
+    (``memory_forms.last_forms``), the whole input first, each only where its refusal says that the count lets it
+    through (``countable``); the refusal raised is the first round's.
     Each rescue walks the start again by design, a pass of its own (``context_timing.another_pass``).
     """
     from ouroboros.consciousness_authority import is_own_clock_wake
@@ -849,31 +852,33 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
             (contents, mode), counted = walked[-1], forms.exact_view[1]
             system, facts, data = contents[mode]
             return {**contents, mode: (system, {**facts, EXACT_VIEW_KEY: counted}, data)}, mode, {}
-    refused = None
-    for wake in wake_projection_inputs(task):
-        try:
-            contents, mode = again(wake)
-        except MinimumViewUnfit as exc:
-            refused = exc
-            continue
-        return contents, mode, dict.fromkeys(contents, wake)
-    if refused is not None:
+    refused, savable = unfit, [(user_content_json, ())] if unfit.countable else []  # what the count would let through
+
+    def shorter():  # each shorter input and the modes it is delivered to (None: every one), in rescue order
+        nonlocal refused
+        yield from ((wake, None) for wake in wake_projection_inputs(task))
         if preferred != "nano":
-            raise refused
-        log.info("Wake %s projections cannot fit the owner-Nano start either; the exact input pointer is the last "
-                 "rescue", task.get("id"))
-    pointer = task_input_pointer(env, task, user_content_json) if preferred == "nano" else None
-    if pointer is None:
-        raise unfit
-    for note in wake_interruption_notes(task):
-        noted = json.dumps(json.loads(pointer) + "\n\n" + note, ensure_ascii=False)
-        try:
-            contents, mode = again(noted)
-        except MinimumViewUnfit:
-            continue
-        return contents, mode, {"nano": noted}
-    contents, mode = again(pointer)
-    return contents, mode, {"nano": pointer}
+            return
+        if refused is not unfit:
+            log.info("Wake %s projections cannot fit the owner-Nano start either; the exact input pointer is the last "
+                     "rescue", task.get("id"))
+        refused = unfit  # it stands where no pointer can be retained
+        if (pointer := task_input_pointer(env, task, user_content_json)) is not None:
+            for note in wake_interruption_notes(task):
+                yield json.dumps(json.loads(pointer) + "\n\n" + note, ensure_ascii=False), ("nano",)
+            yield pointer, ("nano",)
+
+    for by_count in (False, True):
+        for text, modes in savable if by_count else shorter():
+            try:
+                contents, mode = again(text, **({"last_forms": True} if by_count else {}))
+            except MinimumViewUnfit as exc:
+                if not by_count:
+                    refused = exc
+                    savable += [(text, modes)] if exc.countable else []
+                continue
+            return contents, mode, dict.fromkeys(contents if modes is None else modes, text)
+    raise refused
 
 
 def nano_wake_start_pointer(message: Dict[str, Any], plan: Any, wake: Dict[str, Any]) -> Optional[str]:

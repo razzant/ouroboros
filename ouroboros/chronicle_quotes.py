@@ -37,6 +37,12 @@ def quote_in(quote: str, source: QuoteSource) -> bool:
     return bool(plain.strip()) and plain in _EMPHASIS.sub("", source)
 
 
+def same_words(quote: str, whole: str) -> bool:
+    """Whether ``quote`` holds all of ``whole`` and nothing else, line breaks, indent and emphasis markers aside."""
+    said = " ".join(_EMPHASIS.sub("", whole).split())
+    return bool(said) and " ".join(_EMPHASIS.sub("", quote).split()) == said
+
+
 def separate_quote_spans(first: str, second: str, source: str) -> bool:
     """Whether each excerpt identifies a single span and those spans do not overlap."""
     if not all(isinstance(value, str) for value in (first, second, source)):

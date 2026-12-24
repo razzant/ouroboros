@@ -1419,7 +1419,7 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
 
 
 def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, slack: int = 0, telling_floor: bool = False,
-                         tellings_only: bool = False, measured: bool = False) -> bool:
+                         tellings_only: bool = False, measured: bool = False, last_forms: bool = False) -> bool:
     """Narrow memory beside the actual transcript without inventing a smaller route window.
 
     Memory and ordinary host forms pay the slack. Whole-or-outline sections pay only excess.
@@ -1446,7 +1446,8 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
             refused_tokens=(int(saving) if saving or (saving == 0 and slack)
                             else max(1, int(measurement.capacity_deficit_tokens or 0))),
             **({"slack_tokens": int(room)} if room else {}),
-            unsent_start=unread, **{name: True for name, asked in (("telling_floor", telling_floor), ("tellings_only", tellings_only)) if asked},
+            unsent_start=unread, **{name: True for name, asked in (
+                ("telling_floor", telling_floor), ("tellings_only", tellings_only), ("last_forms", last_forms)) if asked},
         )
     def carried(view):  # what a request holds of memory: its system text and the program data row beside the transcript
         return view.system_content_json, getattr(view, "room_data", "")
