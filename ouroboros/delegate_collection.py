@@ -1083,7 +1083,7 @@ class BodyRuntime:
                      or endpoint_generation(getattr(gateway, "_endpoint", None)) is None)):
             self._drop_observer_gateway(gateway)
 
-    _WATCH, _PRIME = "*watch", "*prime"  # the passes for all runs, keyed beside the per-run reads
+    _WATCH, _PRIME, _GRANTS = "*watch", "*prime", "*grants"  # the passes for all runs, keyed beside the per-run reads
 
     def _observation_refusal(self, entry, gateway):
         if refusal := run_store_refusal(gateway, entry):
@@ -1098,6 +1098,14 @@ class BodyRuntime:
             previous = self.reads.get(entry.run_id)
             if previous is None or previous.done():
                 self.reads[entry.run_id] = self.observers.submit(self._observe, entry, seen)
+            return self.reads[entry.run_id]
+
+    def _hold_grants(self, run_ids):
+        """The runs a new body found working: each one's detail for its rights floor (``hold_to_grant``), as a first look
+        always read it, but one after another: all at once they kept a slow engine silent."""
+        for entry in filter(None, (current.run(self.root, run_id) for run_id in run_ids)):
+            if self.active and not entry.terminal_source:
+                self._read(entry).exception()
 
     def _observe(self, entry, seen=None):
         """One run's full detail: the addressed read a wake, a fallback beat or a problem row earns.
@@ -1197,7 +1205,8 @@ class BodyRuntime:
         from ouroboros.delegate_feed import _TICK_SEC
         from ouroboros.gateways import claudexor_observation as observation
         from ouroboros.gateways.claudexor import _READ_TIMEOUT_SEC, SHORT_POLL_TIMEOUT_SEC, ClaudexorUnavailable
-        hold, bound = (hold, SHORT_POLL_TIMEOUT_SEC) if self._compact_wait is not None else (False, _READ_TIMEOUT_SEC)
+        first, granted = self._compact_wait is None, []
+        hold, bound = (False, _READ_TIMEOUT_SEC) if first else (hold, SHORT_POLL_TIMEOUT_SEC)
         gateway = self._observer_gateway(entries)
         entries = [entry for entry in entries if not self._observation_refusal(entry, gateway)]
         if not entries:
@@ -1266,8 +1275,13 @@ class BodyRuntime:
                 # the question from custody. Every other quiet row stays read-free.
                 self._read(entry)
             else:
+                if first and entry.access and not self.observation(entry.run_id).get("run_state"):
+                    granted.append(entry.run_id)  # not read by this body yet
                 self._remember(entry, None, row=row)
                 c.bind_daemon_store(self.root, gateway, entry)
+        if granted:
+            with self.lock:
+                self.reads[self._GRANTS] = self.observers.submit(self._hold_grants, granted)
 
     def _unanswered(self, entries, hole, gateway):
         """Nothing was learned about these runs this pass: the hole is each run's execution fact."""

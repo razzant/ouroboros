@@ -436,34 +436,55 @@ def _held(tmp_path, count):
     return ids
 
 
-def test_a_new_body_asks_once_for_all_its_runs_and_reads_none_by_address(tmp_path, runtime, monkeypatch):
-    """Before anybody asked, one shared pass finds out whether the engine serves the wait; a read per run, each on
-    a connection of its own, kept a slow engine from answering a restarted body at all."""
+def test_a_new_body_asks_once_for_all_its_runs_and_reads_them_only_one_after_another(tmp_path, runtime, monkeypatch):
+    """Before anybody asked, one shared pass finds out whether the engine serves the wait; a read per run at once, each
+    on a connection of its own, kept a slow engine from answering a restarted body at all. Each run with a recorded
+    grant still gets the one read its rights floor needs, in turn; a row that recorded none has nothing to hold it to."""
+    from ouroboros import delegate_custody as custody
+
     instance, step = runtime
     step.newborn()
-    ids = _held(tmp_path, 20)
+    ids = _held(tmp_path, 19)
+    assert custody.record_started(tmp_path, custody.RunCustody(
+        run_id="run-old", task_id="task-old", invocation_id="inv-old", route_id="test", model="test", mode="ask"))
     bounds, asked = [], Engine.wait_run_attention
     monkeypatch.setattr(Engine, "wait_run_attention", lambda self, targets, **kw: (
         bounds.append(kw["timeout_sec"]), asked(self, targets, **kw))[1])
+    reading, most, get_run = [], [], Engine.get_run
+
+    def counted(self, rid, **kwargs):
+        reading.append(rid)
+        most.append(len(reading))
+        time.sleep(0.005)
+        try:
+            return get_run(self, rid, **kwargs)
+        finally:
+            reading.remove(rid)
+
+    monkeypatch.setattr(Engine, "get_run", counted)
     Engine.wakes += [_wake("timeout", [_summary()] * 20)] * 2
     step()
-    assert Engine.detail_reads == [] and Engine.probes == [0], "one question for all, not one per run"
-    assert sorted(row["runId"] for row in Engine.requests[0]["targets"]) == sorted(ids) and len(Engine.requests) == 1
+    assert Engine.probes == [0], "one question for all, not one per run"
+    assert sorted(row["runId"] for row in Engine.requests[0]["targets"]) == sorted([*ids, "run-old"])
+    assert len(Engine.requests) == 1 and Engine.detail_reads == sorted(ids) and set(most) == {1}
     assert all(instance.observation(rid)["run_state"] == "running" for rid in ids)
     assert Engine.requests[0]["wait_ms"] == 0 and set(bounds) == {_READ_TIMEOUT_SEC}, "as a run's own first read had it"
     step()
     assert Engine.requests.pop()["wait_ms"] == _TICK_SEC * 1000 and bounds[-1] == SHORT_POLL_TIMEOUT_SEC, "then it holds"
+    assert len(Engine.detail_reads) == len(ids), "once, not at every beat"
     # A run asked for while such a pass is out gets its present state beside it, at once.
     step.newborn()
+    Engine.details["run-late"] = Engine.details["run-0"]
     late = started(tmp_path, rid="run-late", tid="task-late")
     instance.reads[instance._WATCH] = Future()  # the pass still out
     assert instance.ensure_runs([(late.run_id, late.invocation_id)], task_id=late.task_id)
     Engine.wakes.append(_wake("timeout", [_summary()]))
     step.tick()
     instance.reads[instance._PRIME].result(timeout=5)
+    instance.reads[instance._GRANTS].exception(timeout=5)
     instance.reads.pop(instance._WATCH)
     assert Engine.requests[1] == {"targets": [{"runId": "run-late"}], "wait_ms": 0}
-    assert instance.observation("run-late")["run_state"] == "running" and Engine.detail_reads == []
+    assert instance.observation("run-late")["run_state"] == "running" and Engine.detail_reads == [*sorted(ids), "run-late"]
 
 
 @pytest.mark.parametrize("engine", ["not-listed", "unrepaired", "unread-catalog"])
@@ -517,7 +538,8 @@ def test_an_engine_that_does_not_answer_a_new_body_is_asked_once_per_beat(tmp_pa
     instance.gateway_factory, Engine.probe_answer = Engine, None  # it answers again
     Engine.wakes.append(_wake("timeout", [_summary()] * 20))
     step()
-    assert Engine.detail_reads == [] and all(instance.observation(rid)["run_state"] == "running" for rid in ids)
+    assert Engine.detail_reads == sorted(ids), "one after another, for each run's grant"
+    assert all(instance.observation(rid)["run_state"] == "running" for rid in ids)
 
 
 def test_the_first_question_stays_due_until_the_engine_answered_it_for_the_runs(tmp_path, runtime, monkeypatch):

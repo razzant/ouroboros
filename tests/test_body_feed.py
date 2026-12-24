@@ -962,6 +962,24 @@ def test_the_body_holds_every_observed_run_to_its_recorded_grant(world, monkeypa
     assert not current.run(world.root, "run-fine").containment_fault, "a run within its grant is left alone"
 
 
+def test_a_new_body_holds_the_runs_it_finds_working_to_their_grants(world, monkeypatch):
+    """After a restart the engine's shared answer says only that a run works, not with what access: a run wider than its
+    grant is found by its first look all the same, though it asks nothing and has not ended."""
+    from ouroboros import usage_accounting
+
+    monkeypatch.setattr(usage_accounting, "record_subscription_session", lambda *a, **kw: "attempt")
+    details = {run_id: [{**_running(run_id), "summary": {**_running(run_id)["summary"], "effectiveAccess": access}}]
+               for run_id, access in (("run-fine", "readonly"), ("run-wide", "full"))}
+    for run_id in details:
+        started(world.root, run_id, "task-a")
+    factory = _engine(details=details, routes=(WAIT_MANY,))
+    with _body(world, factory) as (runtime, tick):
+        for _ in range(2):
+            _beat(runtime, tick)
+    assert factory.cancels == [("run-wide", "access_profile_widened")]
+    assert not current.run(world.root, "run-fine").containment_fault
+
+
 def test_the_wake_read_leaves_a_recorded_grant_to_the_body_and_holds_a_row_without_one(tmp_path, monkeypatch):
     """A wake's one read (``tools/delegate._read_run``) does not cancel a run whose start row recorded its grant: the
     body holds that run's floor. A row with no recorded grant has only the read's live derivation, which halts it."""
