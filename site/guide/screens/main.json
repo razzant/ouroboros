@@ -1,0 +1,109 @@
+{
+  "screens": {
+    "answered": {
+      "rooms": {
+        "1": [
+          "Morning. What did I miss?",
+          "Three things while you were away. The…",
+          {
+            "ouroboros": {"ru": "Какой заголовок ставим на страницу запуска?", "en": "Which headline goes on the launch page?"},
+            "at": "8:03",
+            "task_id": "launch",
+            "msg_type": "quiz",
+            "quiz": {
+              "quiz_id": "headline",
+              "options": [
+                {
+                  "label": {"ru": "Биллинг, который сходится", "en": "Billing that adds up"},
+                  "detail": {"ru": "Сразу понятно, в чём польза", "en": "Says the benefit at once"}
+                },
+                {
+                  "label": {"ru": "Счета без сюрпризов", "en": "No surprise invoices"},
+                  "detail": {"ru": "Теплее, но так говорят все", "en": "Warmer, but everyone says it"}
+                },
+                {"label": {"ru": "Деньги на месте", "en": "Paid. Settled. Done."}, "detail": {"ru": "Коротко и смело", "en": "Short and bold"}}
+              ],
+              "state": "answered",
+              "answered_index": 0
+            },
+            "project_id": "p2"
+          },
+          {
+            "ouroboros": {
+              "ru": "Заголовок на месте, страница готова. Опубликую, когда скажешь.",
+              "en": "The headline is in and the page is ready. I’ll publish it when you say so."
+            },
+            "at": "8:05:30"
+          }
+        ]
+      },
+      "do": [["end"]]
+    },
+    "ask": {
+      "rooms": {
+        "1": [
+          {"you": {"ru": "Что ты пообещал Майе?", "en": "What did you promise Maya?"}, "at": "18:40"},
+          {
+            "ouroboros": {
+              "ru": "Запуск в пятницу в 9:00 и заметку о выпуске сегодня до 16:00. Заметка уже опубликована.",
+              "en": "The launch on Friday at 9:00 and a release note today by 16:00. The note is already posted."
+            },
+            "at": "18:40:20"
+          }
+        ]
+      },
+      "do": [["end"]]
+    },
+    "empty": {"do": []},
+    "morning": {"rooms": {"1": ["Morning. What did I miss?", "Three things while you were away. The…"]}, "do": [["end"]]},
+    "question": {
+      "rooms": {
+        "1": [
+          "Morning. What did I miss?",
+          "Three things while you were away. The…",
+          {
+            "ouroboros": {"ru": "Какой заголовок ставим на страницу запуска?", "en": "Which headline goes on the launch page?"},
+            "at": "8:03",
+            "task_id": "launch",
+            "msg_type": "quiz",
+            "quiz": {
+              "quiz_id": "headline",
+              "options": [
+                {
+                  "label": {"ru": "Биллинг, который сходится", "en": "Billing that adds up"},
+                  "detail": {"ru": "Сразу понятно, в чём польза", "en": "Says the benefit at once"}
+                },
+                {
+                  "label": {"ru": "Счета без сюрпризов", "en": "No surprise invoices"},
+                  "detail": {"ru": "Теплее, но так говорят все", "en": "Warmer, but everyone says it"}
+                },
+                {"label": {"ru": "Деньги на месте", "en": "Paid. Settled. Done."}, "detail": {"ru": "Коротко и смело", "en": "Short and bold"}}
+              ],
+              "state": "open"
+            },
+            "project_id": "p2"
+          }
+        ]
+      },
+      "do": [["end"]]
+    },
+    "remember": {
+      "rooms": {
+        "1": [
+          {
+            "you": {"ru": "Запомни: по пятницам ничего не выкладываем на рабочий сервер.", "en": "Remember: we never deploy on Fridays."},
+            "at": "8:18"
+          },
+          {
+            "ouroboros": {
+              "ru": "Запомнил: по пятницам на рабочий сервер ничего не выкладываю. Правило действует во всех проектах.",
+              "en": "Noted: no deploys on Fridays. The rule applies in every project."
+            },
+            "at": "8:18:12"
+          }
+        ]
+      },
+      "do": [["end"]]
+    }
+  }
+}

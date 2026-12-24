@@ -449,28 +449,25 @@ def read_book_section(book: ReferenceBook, title: str) -> BookView:
 
 
 # --------------------------------------------------------------------------- text balance
-# A measurement, never a gate (BIBLE P3 c5). The size lane needs an explicit
-# contribution base; ordinary manual/tag CI cannot certify per-change growth.
+# What each text weighs here, against HEAD and against the contribution base: a measurement, never a gate (BIBLE P3 c5).
 #
-# The size rule (owner decision 2A, 2026-11-25) follows what a mind carries. What every mind carries in every
-# request ends no larger than at its contribution base: BIBLE.md, the prompts as one text (owner decision 3A,
-# 2026-10-28: words moved between prompt files cost nothing, a new prompt file is growth) and the rendered Body
-# Map. A book chapter is read on demand, so its limit is physical: one default ``read_file``; a chapter that
-# outgrows it is split by subject with its reasons kept. The large standalone documents have no size rule: their
-# delta is shown as a fact. Each text has three states in a revision: absent (a fact), there but unreadable
-# (``UnmeasuredText``: unknown, never absent and never smaller) and measured. The lane renders a base's Map with
-# that revision's own code (``revision_body_map_sizes``), so growth of the renderer's own text is growth; a
-# revision without a renderer has no earlier Map (``map_renderer_at``, the lane's and the balance's one answer). The
-# balance shown on a book edit renders the sides that have a renderer with the running code: that edit changes
-# sources, and a change to the renderer is code the lane measures. A side it cannot measure is said so, never
-# priced: "no Map rendered" there, or "unavailable" with the reason and no per-file component.
+# The size rule has two totals, and only the size lane measures them (``tests/test_reference_book_budgets.py``): the first
+# request a mind is sent, and the prompts that request does not carry, together. BIBLE.md, ``prompts/SYSTEM.md`` and the
+# rendered Body Map are parts of the first request with no limit of their own: what one gains is paid by text of any part
+# that all three modes carry. The size of each is shown here, beside the books' and the large standalone documents', which
+# are read on demand and stand under no rule but one: a book chapter fits one default ``read_file``.
+# A text has three states in a revision: absent (a fact), there but unreadable (``UnmeasuredText``: unknown, never
+# absent and never smaller) and measured. The Map of an earlier side is that revision's books rendered by the running
+# code: a comparison of sources.
 
-BOOK_GROWTH_RULE = (
-    "BIBLE.md, the prompts (prompts/*.md as one text) and the rendered Body Map (the Architecture entry, each "
-    "chapter's opening, the Reference Atlas and the Development chapters by title and path) ride every request, "
-    "so each must end no larger than at its contribution base; added text is paid in the same text by a statement "
-    "that leaves, never by a lost fact (DEVELOPMENT \"Paying down a size cap\"). Manual/tag CI without that base "
-    "does not verify this rule. The owner's book-growth label can approve an exception; local commits are not blocked."
+SIZE_RULE = (
+    "Two totals end no larger than at a change's base. One is the first request a mind is sent (messages and tools[] of a "
+    "small task), in Low, Max and Nano each. The other is the prompts it does not carry (every prompts/*.md but SYSTEM.md), "
+    "taken together; it may still grow by what SYSTEM.md lost in the same change. BIBLE.md, SYSTEM.md, the Body Map and the "
+    "design bible and headings of DESIGN.md stand in all three modes, so a sentence added there is paid by obsolete or "
+    "repeated text that leaves something all three carry: a tool whose schema Nano does not load does not count. Never pay "
+    "with a fact (DEVELOPMENT \"Paying down a size cap\"). Only the size lane measures the first request (CONTRIBUTING "
+    "\"Verify the Change\"). The owner's book-growth label can allow a growth; local commits are not blocked."
 )
 # One default ``read_file``: its line window (the tool's ``max_lines`` default) and its result limit in characters
 # (``tool_capabilities.TOOL_RESULT_LIMITS``), both pinned to their owners by ``tests/test_reference_book_readers.py``.
@@ -480,19 +477,23 @@ CHAPTER_BAND_RULE = (
     "characters); a chapter that outgrows it is split by subject with its reasons kept, never trimmed to fit."
 )
 
-RULED_TEXTS = {"constitution": "BIBLE.md", "prompts": "prompts"}
+# What the size rule counts beside the rendered Map: two parts of the first request, and the folder of the other prompts.
+RULED_TEXTS = {"constitution": "BIBLE.md", "system": "prompts/SYSTEM.md", "prompts": "prompts"}
 BODY_MAP_TEXT = "body_map"
 # Large documents read on demand outside the two books: their size delta is a fact in the balance, under no rule.
 STANDALONE_DOCS = ("docs/DESIGN.md", "docs/PERSISTENCE.md", "docs/CLIENT_CONTRACT.md", "docs/CREATING_SKILLS.md",
                    "docs/CHECKLISTS.md")
+# Where a text goes, said beside its size; every other one is read on demand.
+_TEXT_PLACES = {
+    **dict.fromkeys(("constitution", "system", BODY_MAP_TEXT), "part of the first request"),
+    "prompts": "sent outside the first request",
+    "docs/DESIGN.md": "its design bible and headings are part of the first request",
+}
 _TEXT_NAMES = {
     "constitution": "BIBLE.md",
-    "prompts": "Prompts",
+    "system": "SYSTEM.md",
+    "prompts": "Other prompts",
     BODY_MAP_TEXT: "Body Map",
-    "first_request_low": "Assembled first request (Low)",
-    "first_request_max": "Assembled first request (Max)",
-    "first_request_low_max": "Assembled first request (Low/Max)",
-    "first_request_nano": "Assembled first request (Nano)",
 }
 # Everything a balance reads in a Git revision: one listing and one blob batch cover it.
 _MEASURED_PATHS = (*BOOK_ENTRYPOINTS.values(), *(f"docs/{book_id}" for book_id in BOOK_ENTRYPOINTS),
@@ -500,10 +501,11 @@ _MEASURED_PATHS = (*BOOK_ENTRYPOINTS.values(), *(f"docs/{book_id}" for book_id i
 
 
 def ruled_text_of(path: str) -> str:
-    """``"constitution"``, ``"prompts"`` or ``""`` for a repository path; pure path shape."""
+    """The id of the ruled text a repository path belongs to (``RULED_TEXTS``), else ``""``; pure path shape."""
     normalized = str(path or "").replace("\\", "/").lstrip("./")
-    if normalized == RULED_TEXTS["constitution"]:
-        return "constitution"
+    for text_id in ("constitution", "system"):
+        if normalized == RULED_TEXTS[text_id]:
+            return text_id
     folder, _, name = normalized.rpartition("/")
     return "prompts" if folder == RULED_TEXTS["prompts"] and name.endswith(".md") else ""
 
@@ -526,15 +528,15 @@ class BookBalance:
     upstream: str                          # local official development ref, "" when unavailable
     changed: tuple[tuple[str, int], ...]   # sources whose bytes differ from HEAD, with their delta
     merge_base: str = ""                   # exact measured commit, never the feature's tracking tip
-    ruled: bool = True                     # False: a book or standalone document, whose size is a fact under no rule
+    ruled: bool = True                     # False: a book or standalone document, read on demand
     over_read: tuple[tuple[str, int, int], ...] = ()  # a book's chapters past one default read: (path, lines, chars)
     unmeasured: str = ""                   # why the text, there, could not be measured; its sizes are then unknown
     head_unknown: str = ""                 # why HEAD's side has no size though the text may be there (never "absent")
     base_unknown: str = ""                 # the same for the merge-base's side
 
     @property
-    def owed(self) -> int:
-        """Known growth of a ruled text for warning consumers: contribution when measured, else HEAD only."""
+    def grown(self) -> int:
+        """Known growth of a ruled text: the contribution's when measured, else against HEAD only."""
         delta = self.vs_upstream if self.vs_upstream is not None else self.vs_head
         return max(0, delta or 0) if self.ruled else 0
 
@@ -717,14 +719,13 @@ def ruled_text_sizes(root: Path, text_id: str, ref: str = "", *, staged: bool = 
     """UTF-8 bytes of each file of a ruled text, in the working tree, the index (``staged``) or at ``ref``;
     ``None`` when absent, ``UnmeasuredText`` when there but unreadable."""
     revision = revision or _Revision(root, ref, staged)
-    root, where = revision.root, RULED_TEXTS[text_id]
+    root = revision.root
     try:
         if revision.git:
             sizes = {path: revision.size(path) for path in revision.paths() if ruled_text_of(path) == text_id}
         else:  # a Windows checkout may hold CRLF for these unpinned files: count the committed LF form
-            files = [root / where] if text_id == "constitution" else sorted((root / where).glob("*.md"))
-            sizes = {file.relative_to(root).as_posix(): len(file.read_bytes().replace(b"\r\n", b"\n"))
-                     for file in files if file.is_file()}
+            sizes = {path: len((root / path).read_bytes().replace(b"\r\n", b"\n"))
+                     for path in ruled_text_paths(root) if ruled_text_of(path) == text_id}
     except (OSError, ValueError, IndexError) as exc:  # a file denied or gone mid-read: unmeasured, never absent
         raise _unmeasured(text_id, revision, exc) from exc
     return sizes or None
@@ -747,86 +748,6 @@ def body_map_sizes(root: Path, text_id: str = BODY_MAP_TEXT, ref: str = "", *, s
         return {text_id: len(body_map(architecture, development)[0].text.encode("utf-8"))}
     except (OSError, ValueError, KeyError) as exc:
         raise _unmeasured(BODY_MAP_TEXT, revision, exc) from exc
-
-
-# Run by ``revision_body_map_sizes`` in a child interpreter: every ``ouroboros`` module comes from the revision's own
-# tree (the package itself is a bare namespace, so no ``__init__`` runs), and that revision's ``body_map_sizes``
-# renders its own books read through Git. It prints the size, or ``null`` where the revision has no renderer.
-_REVISION_MAP = r'''
-import importlib.abc, importlib.util, json, subprocess, sys
-root, ref = sys.argv[1], sys.argv[2]
-
-class Revision(importlib.abc.MetaPathFinder, importlib.abc.Loader):
-    def find_spec(self, name, path=None, target=None):
-        if name == "ouroboros":
-            return importlib.util.spec_from_loader(name, self, is_package=True)
-        if not name.startswith("ouroboros."):
-            return None
-        stem = name.replace(".", "/")
-        for file, package in ((stem + ".py", False), (stem + "/__init__.py", True)):
-            done = subprocess.run(["git", "show", f"{ref}:{file}"], cwd=root, capture_output=True, timeout=30)
-            if done.returncode == 0:
-                spec = importlib.util.spec_from_loader(name, self, origin=f"{ref}:{file}", is_package=package)
-                spec.loader_state = done.stdout
-                return spec
-        return None
-
-    def create_module(self, spec):
-        return None
-
-    def exec_module(self, module):
-        if module.__spec__.loader_state is not None:
-            exec(compile(module.__spec__.loader_state, module.__spec__.origin, "exec"), module.__dict__)
-
-sys.meta_path.insert(0, Revision())
-books = importlib.import_module("ouroboros.reference_books")
-sizes = books.body_map_sizes(root, ref=ref) if hasattr(books, "body_map") else None
-print(json.dumps(None if sizes is None else sum(sizes.values())))
-'''
-
-
-NO_MAP_RENDERED = "no Map rendered"
-_RENDERER_PATH = "ouroboros/reference_books.py"
-
-
-def map_renderer_at(root: Path, ref: str) -> bool:
-    """Whether revision ``ref`` renders a Body Map at all: its ``reference_books`` defines ``body_map``. A revision
-    that does not had no Map, so no size of one is compared with it. ``UnmeasuredText`` where its tree or that
-    module cannot be read. Two offline Git reads, no interpreter."""
-    listing = _git_bytes(Path(root), "ls-tree", "-z", "--full-tree", ref, "--", _RENDERER_PATH)
-    if listing is None:
-        raise UnmeasuredText(f"{ref}: its tree cannot be listed")
-    if not listing:
-        return False
-    source = _git_bytes(Path(root), "show", f"{ref}:{_RENDERER_PATH}")
-    if source is None:
-        raise UnmeasuredText(f"{ref}:{_RENDERER_PATH} is listed but its object cannot be read here")
-    return any(line.startswith(b"def body_map(") for line in source.splitlines())
-
-
-def revision_body_map_sizes(root: Path, ref: str, text_id: str = BODY_MAP_TEXT) -> dict[str, int] | None:
-    """The Body Map revision ``ref`` renders with its OWN code from its own books: what that revision sent.
-
-    ``None`` where the revision has no renderer (no ``ouroboros/reference_books.py`` with ``body_map``): it had no
-    Map, so nothing is compared. ``UnmeasuredText`` where its tree cannot be listed or its renderer fails. One child
-    interpreter with a deadline and offline Git; only the size lane pays it."""
-    import json
-    import os
-    import subprocess
-    import sys
-
-    if not map_renderer_at(root, ref):
-        return None
-    try:
-        done = subprocess.run([sys.executable, "-I", "-B", "-c", _REVISION_MAP, str(root), ref], cwd=str(root),
-                              capture_output=True, timeout=120, env={**os.environ, **_OFFLINE_GIT})
-        size = json.loads(done.stdout.decode("utf-8").strip().splitlines()[-1]) if done.returncode == 0 else ...
-    except (OSError, subprocess.SubprocessError, ValueError, IndexError) as exc:
-        raise UnmeasuredText(f"{ref}: its Body Map renderer did not answer: {exc}") from exc
-    if size is ... or not (size is None or isinstance(size, int)):
-        why = (done.stderr.decode("utf-8", "replace").strip().splitlines() or ["no output"])[-1]
-        raise UnmeasuredText(f"{ref}: its Body Map renderer failed: {why}")
-    return None if size is None else {text_id: size}
 
 
 def chapters_over_one_read(root: Path, book_id: str, ref: str = "", *, staged: bool = False,
@@ -867,13 +788,12 @@ def _texts_of(paths: list[str] | None) -> list[tuple[str, Callable[..., dict[str
 
 def book_balances(root: Path, paths: Iterable[str] | None = None, *, staged: bool = False) -> list[BookBalance]:
     """The balance of every text ``paths`` touch (all of them when ``None``), measured in the working tree or,
-    ``staged``, in the index a commit would hold; never raises. Ruled texts (``BIBLE.md``, the prompts, and the
-    Body Map whenever a book source is touched) carry what they owe; a book and a standalone document carry their
-    size as a fact, a book also its chapters past one read. A text absent here is left out (the caller names it); a
-    text there but unreadable is a balance whose ``unmeasured`` says why. An earlier side has three states, as in
-    the size lane: measured (a delta), absent (``None``, and each of its files a whole addition) or unknown
-    (``head_unknown`` / ``base_unknown``: unreadable there, or a revision that rendered no Map), which gives no
-    delta and no per-file component. Each revision is read once."""
+    ``staged``, in the index a commit would hold; never raises. A ruled text (``BIBLE.md``, the prompts, and the
+    Body Map whenever a book source is touched) carries its growth for the note to state the rule by; a book and a
+    standalone document carry their size as a fact, a book also its chapters past one read. A text absent here is left
+    out (the caller names it); a text there but unreadable is a balance whose ``unmeasured`` says why. An earlier side
+    is measured (a delta), absent (``None``, and each of its files a whole addition) or unreadable there
+    (``head_unknown`` / ``base_unknown``), which gives no delta and no per-file component. Each revision is read once."""
     measures = _texts_of(None if paths is None else list(paths))
     if not measures:
         return []
@@ -885,8 +805,6 @@ def book_balances(root: Path, paths: Iterable[str] | None = None, *, staged: boo
 
     def measured(sizes_at, text_id: str, revision: _Revision | None) -> tuple[dict[str, int] | None, str]:
         try:
-            if revision is not None and revision.ref and text_id == BODY_MAP_TEXT and not map_renderer_at(root, revision.ref):
-                return None, NO_MAP_RENDERED
             return (sizes_at(root, text_id, revision=revision) if revision is not None else None), ""
         except (OSError, ValueError, KeyError) as exc:
             return None, str(exc) or type(exc).__name__
@@ -920,7 +838,7 @@ def book_balances(root: Path, paths: Iterable[str] | None = None, *, staged: boo
 def _side(value: int | None, unknown: str, where: str) -> str:
     """One earlier side of a balance: its delta, ``n/a`` where the text is absent there, or why it is unknown."""
     if unknown:
-        return f"{unknown} at {where}" if unknown == NO_MAP_RENDERED else f"unavailable at {where} ({unknown})"
+        return f"unavailable at {where} ({unknown})"
     return ("n/a" if value is None else f"{value:+,} B") + f" vs {where}"
 
 
@@ -932,12 +850,11 @@ def render_book_balance(balance: BookBalance) -> str:
     if balance.upstream:
         line += ", " + _side(balance.vs_upstream, balance.base_unknown,
                              f"{balance.upstream} (merge-base {balance.merge_base or 'unavailable'})")
-    if balance.vs_upstream is None and balance.base_unknown != NO_MAP_RENDERED:
+    if balance.vs_upstream is None:
         line += "; contribution unknown"
     if balance.changed:
         line += " (" + ", ".join(f"{Path(path).stem} {delta:+,}" for path, delta in balance.changed) + ")"
-    if not balance.ruled:
-        line += " [a fact: read on demand, under no size rule]"
+    line += f" [{_TEXT_PLACES.get(balance.book_id, 'read on demand')}]"
     if balance.over_read:
         line += " [past one read: " + ", ".join(
             f"{Path(path).name} {lines:,} lines/{chars:,} characters" for path, lines, chars in balance.over_read) + "]"
@@ -958,9 +875,6 @@ def book_balance_note(root: Path, paths: Iterable[str], *, staged: bool = False)
     available = {balance.book_id for balance in balances}
     absent = [f"{text_name(text_id)} is absent here" for text_id, _, _ in _texts_of(touched) if text_id not in available]
     lines = [render_book_balance(balance) for balance in balances] + absent
-    rules = ([BOOK_GROWTH_RULE] if any(balance.owed for balance in balances) else []) + (
+    rules = ([SIZE_RULE] if any(balance.grown for balance in balances) else []) + (
         [CHAPTER_BAND_RULE] if any(balance.over_read for balance in balances) else [])
-    if rules:
-        return "ℹ️ Text growth:\n" + "\n".join([*lines, *rules])
-    measured = all(balance.vs_upstream is not None and not balance.unmeasured for balance in balances)
-    return "ℹ️ Text growth: " + "; ".join(lines) + ("; nothing owed." if measured else ".")
+    return "ℹ️ Text growth:\n" + "\n".join([*lines, *rules]) if rules else "ℹ️ Text growth: " + "; ".join(lines) + "."

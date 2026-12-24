@@ -18,7 +18,6 @@ import supervisor.git_ops as git_ops
 import supervisor.update_merge as update_merge
 from ouroboros.tools.review_binary_context import capture_staged_diff
 from ouroboros.tools.review_subject import (
-    build_triad_session_task,
     capture_review_diff,
     managed_review_subject,
 )
@@ -390,9 +389,8 @@ def test_m0_missing_falls_back_to_full_diff_with_loud_disclosure(tmp_path, monke
 
 def test_m0_missing_session_fallback_texts_are_honest(tmp_path, monkeypatch):
     """M4: the SESSION variant of the M0-missing packet renders NO diff body —
-    its header must instruct retrieval, not claim a rendering below, for BOTH
-    the packet seat's session task and the retrieving seat's two-part brief
-    (whose Part 1 is that same task)."""
+    its header must instruct retrieval, not claim a rendering below, in the
+    retrieving seat's two-part brief."""
     from ouroboros.tools.review_brief_coupling import BriefInputs, BriefIntent, build_retrieving_brief
     from ouroboros.tools.review_helpers import REPO_ROOT
 
@@ -408,19 +406,17 @@ def test_m0_missing_session_fallback_texts_are_honest(tmp_path, monkeypatch):
     subject = managed_review_subject(ctx, repo)
     assert subject.fallback_full_diff is True
 
-    triad_task = build_triad_session_task(subject=subject, **_SESSION_SECTIONS)
     brief, _m = build_retrieving_brief(repo, BriefInputs(
         commit_message="land the update",
         intent=BriefIntent(goal="g", scope="s"),
         governance_repo_dir=pathlib.Path(REPO_ROOT),
         managed_subject=subject,
     ))
-    for task in (triad_task, brief):
-        assert "M0 BASELINE UNAVAILABLE" in task
-        assert "retrieve the FULL staged candidate diff yourself" in task
-        assert "`git diff --cached`" in task
-        assert "rendered below" not in task  # no body follows in session delivery
-        assert "reviewed resolution paths: n/a (M0 missing" in task
+    assert "M0 BASELINE UNAVAILABLE" in brief
+    assert "retrieve the FULL staged candidate diff yourself" in brief
+    assert "`git diff --cached`" in brief
+    assert "rendered below" not in brief  # no body follows in session delivery
+    assert "reviewed resolution paths: n/a (M0 missing" in brief
 
 
 def test_binary_rows_carry_m0_baseline_identity(tmp_path, monkeypatch):
@@ -443,31 +439,6 @@ def test_binary_rows_carry_m0_baseline_identity(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 # Session task texts inline the managed artifact
 # ---------------------------------------------------------------------------
-
-_SESSION_SECTIONS = dict(
-    goal_section="## Goal\nland the update",
-    scope_section="## Scope\nresolution only",
-    checklist_section="## Review Checklist\n- correctness",
-    rebuttal_section="",
-    review_history_section="",
-    dev_guide_text="# Dev\n\n## Rules\n\ntext\n",
-    architecture_text="## Parent\nbody\n",
-)
-
-
-def test_triad_session_task_inlines_managed_delta(tmp_path, monkeypatch):
-    repo, ctx, _tx = _managed_resolution_repo(tmp_path, monkeypatch)
-    subject = managed_review_subject(ctx, repo)
-
-    task = build_triad_session_task(subject=subject, **_SESSION_SECTIONS)
-
-    assert "AUTHORITATIVE review subject" in task
-    assert "resolved by the agent" in task
-    assert "do NOT substitute your own `git diff --cached`" in task
-    assert "Retrieve it yourself" not in task
-    # An ordinary commit keeps the retrieval pointer.
-    plain = build_triad_session_task(subject=None, **_SESSION_SECTIONS)
-    assert "Retrieve it yourself" in plain and "resolved by the agent" not in plain
 
 
 def test_two_part_brief_inlines_managed_delta(tmp_path, monkeypatch):
@@ -1105,7 +1076,7 @@ def test_full_candidate_count_failure_renders_na(tmp_path, monkeypatch):
 def test_review_status_message_names_subject_binding_mismatch():
     """R9: the review-status projection renders a friendly reason for
     review_subject_binding_mismatch instead of echoing the raw token."""
-    from ouroboros.review_evidence import _review_status_message
+    from ouroboros.review_status_projection import _review_status_message
 
     attempt = SimpleNamespace(status="blocked", block_reason="review_subject_binding_mismatch")
     message = _review_status_message({
