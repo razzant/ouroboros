@@ -3,8 +3,8 @@
 Preview and maintenance selection memoize compact facts, never the answers, per
 pass; a process hold named by the pass's one read of every owner's launches is
 asked of the family alone before it keeps a drive.
-The mover makes a fresh proof after publication; under Q and Continue's
-claim locks it compares addressed witnesses, not history or the process table.
+The mover makes a fresh proof after publication; under Q it compares addressed
+witnesses, not history or the process table, the rows last, under a barrier.
 A witness of the family itself that moved holds the drive. The installation's
 process ledger, ownership set and pending copies are moved by every launch and
 exit anywhere, so when only they moved they are read once more: saying of this
@@ -254,7 +254,6 @@ class Use:
     related: bool = False
     trees: set[str] = field(default_factory=set)
     stamps: dict = field(default_factory=dict)
-    frontier: set[str] = field(default_factory=set)
     scopes: dict = field(default_factory=dict)
     shared: set = field(default_factory=set)  # of ``scopes``: the installation-wide carriers any task's launch moves
     execution_store: tuple | None = None
@@ -414,8 +413,6 @@ class DriveUse:
             if next_tree != successor or next_tree == tree:
                 raise ValueError("invalid Continue successor root")
             yield next_tree
-        else:
-            use.frontier.add(task)
         receipt = _receipt(row)
         predecessor = ((receipt.get("binding") or {}).get("predecessor_task_id") if receipt
                        else _annotation(row).get("predecessor_task_id"))
@@ -794,7 +791,6 @@ class DriveUse:
                 if self.moving:
                     proof.trees.update(family.trees)
                     proof.stamps.update(family.stamps)
-                    proof.frontier.update(family.frontier)
                     moved = {path for path, stamp in family.scopes.items() if proof.scopes.setdefault(path, stamp) != stamp}
                     if moved:  # between the reads of two families of this one drive
                         return Use(reason=SHARED_MOVED if moved <= family.shared else PROCESS_PENDING)
@@ -841,7 +837,8 @@ class DriveUse:
         return ""
 
     def recheck(self, proof, txn):
-        """Under Q, claim locks and the store barrier: only addressed canonical facts."""
+        """Under Q, the occupants' locks and the store barrier: only addressed canonical facts. A Continue binds a work
+        by one write of its row, so the barrier serializes the two: its write is met here, or lands after the move."""
         from ouroboros.delegate_custody_current import drive_work_open
 
         if self._queued(proof, fresh=True):
