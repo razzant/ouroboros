@@ -1134,7 +1134,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
                                else "Protected owner words and the minimum view cannot fit the usable input",
                                fixed_tokens=fixed, memory_tokens=floor.tokens_of(shown.story_chars) + floor.tokens_of(shown.room_chars),
                                reserve_tokens=reserve, window_tokens=window, ratio=ratio, memory_measured=held_heads or not core_alone,
-                               mode=mode, level=shown.level, schemas=sent.schemas, host_sections=receipts,
+                               mode=mode, level=shown.level, schemas=sent.schemas, host_sections=receipts, countable=not (core_alone or overflows(render(by_count=True))),
                                work_room_tokens=work() if core_alone else 0, parts=refusal_parts(core, sections[mode], receipts, sent.schemas, shown, user_content_json, mode=mode, provider=provider, reasoning_effort=reasoning_effort, api_surface=api_surface))
     def optional_map():  # the required handbook's next yield: optional maps, then an unread Low start's Body Map
         receipts[:] = yield_for_book(sections[mode], receipts, core, retain=retain, maps=can_yield_maps and mode == "low") or receipts

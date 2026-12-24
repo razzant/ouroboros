@@ -811,7 +811,8 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
     owner-Nano's exact input pointer stays the last rescue (``task_input_pointer``), with a wake's interruption lines,
     else their count (``wake_interruption_notes``), where the window holds them, alone where it holds nothing more.
     All of it stands beside my human's messages by address; refused whole, it is tried once more beside their count
-    (``memory_forms.last_forms``), the whole input first; the refusal raised is the first round's.
+    (``memory_forms.last_forms``), the whole input first, each only where its refusal says that the count lets it
+    through (``countable``); the refusal raised is the first round's.
     Each rescue walks the start again by design, a pass of its own (``context_timing.another_pass``).
     """
     from ouroboros.consciousness_authority import is_own_clock_wake
@@ -851,7 +852,7 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
             (contents, mode), counted = walked[-1], forms.exact_view[1]
             system, facts, data = contents[mode]
             return {**contents, mode: (system, {**facts, EXACT_VIEW_KEY: counted}, data)}, mode, {}
-    refused, tried = unfit, []
+    refused, savable = unfit, [(user_content_json, ())] if unfit.countable else []  # what the count would let through
 
     def shorter():  # each shorter input and the modes it is delivered to (None: every one), in rescue order
         nonlocal refused
@@ -868,13 +869,13 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
             yield pointer, ("nano",)
 
     for by_count in (False, True):
-        for text, modes in [(user_content_json, ()), *tried] if by_count else shorter():
+        for text, modes in savable if by_count else shorter():
             try:
-                contents, mode = again(text, last_forms=by_count)
+                contents, mode = again(text, **({"last_forms": True} if by_count else {}))
             except MinimumViewUnfit as exc:
                 if not by_count:
                     refused = exc
-                    tried.append((text, modes))
+                    savable += [(text, modes)] if exc.countable else []
                 continue
             return contents, mode, dict.fromkeys(contents if modes is None else modes, text)
     raise refused
