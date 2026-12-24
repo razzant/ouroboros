@@ -1031,6 +1031,28 @@ def test_a_card_after_the_walk_asks_the_last_step_once_more(long_work, cards, mo
     assert cards == ["small"] and [(row.model, row.mode) for row in sent[2:]] == [("small", "nano"), ("narrow", "nano"), ("small", "nano")]
 
 
+def test_a_retry_of_the_acting_models_own_last_step_is_no_change_of_route(long_work, cards, monkeypatch):
+    """The work already runs on a fallback when my human's long message comes, which it and the next one hold in Nano alone.
+    Neither key has money left; my human pays for the first and presses Retry. The work goes on where it ran: nothing is
+    recorded as a return to the primary, whose account was refused."""
+    monkeypatch.setitem(loop_world.WINDOWS, "narrow", 300_000)
+    work = long_work.begin(1_000_000, fallbacks=("small", "narrow"))
+
+    def turn(_size, kwargs):
+        if kwargs["model"] == "primary":
+            _refuse(401, "invalid_api_key", "This account may not use the model.")
+        if len(work.sent) == 2:
+            work.incoming.put({"text": "word " * 160_000, "msg_id": "long"})
+        if work.sent[-1].mode == "nano" and not cards:
+            _no_money()
+
+    look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(2)]
+    sent = work.live(turn, *look, loop_world.DONE)
+    assert cards == ["small"] and [(row.model, row.mode) for row in sent[2:]] == [
+        ("small", "nano"), ("narrow", "nano"), ("small", "nano"), ("small", "nano")]
+    assert work.ctx.route_choice == {"kind": "explicit", "source": "fallback"}
+
+
 def test_a_model_chosen_on_the_card_after_the_last_step_runs_the_work_in_low_where_it_holds_it(long_work, cards):
     """The model the work runs on and its only fallback hold my human's long message in Nano alone, and neither key has money
     left. On the one card they choose a model of 1,000,000 tokens. The last step was made for the one that asked; the chosen

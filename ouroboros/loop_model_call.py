@@ -86,7 +86,7 @@ def _adopt_fallback_route(ctx: Any, candidate: _RoundModelCallContext, messages:
         slot.context_fit_plan, slot.messages, slot.active_context_mode = plan, messages, mode
         _adopt_view_facts(slot, plan, mode)
     if own:  # the round's own call stands in it from here on, whatever ends the walk
-        own.context_fit_plan, own.active_context_mode = plan, mode
+        own.context_fit_plan, own.active_context_mode, own.last_step = plan, mode, candidate.last_step
     return ctx.active_model, ctx.active_use_local, plan, mode
 
 
@@ -184,8 +184,9 @@ def _run_cross_model_fallback_chain(
     def prepare(model, use_local, role, is_primary, predecessor, *, checked, defer=True, rest=(), last="", own=False):  # one account for its fit and its send
         basis, rows, schemas, mode = _fallback_rows(source, model, slot)
         trial = None
-        if is_primary is not None:
+        if last or is_primary is not None:
             slot._context_overflow_retries, slot._context_overflow_changed = set(), set()  # a pass belongs to the view it walked
+        if is_primary is not None:
             tell_failed_attempt(rows, predecessor, fallback_route_words(slot, model, use_local, role, waiter, pin_note=True))
             trial = tell_fallback_trial(rows, tool_ctx=slot, model=model, use_local=use_local, role=role, waiter=waiter,
                 is_primary=is_primary, usage=accumulated_usage, round_idx=round_idx)
@@ -310,7 +311,7 @@ def _run_cross_model_fallback_chain(
             announce()  # one-shot fallback when a stub transport answered without calling physical_fit_predicate
         previous_model, previous_use_local = candidate_call.active_model, candidate_call.active_use_local
         if msg is None and not recovering_output and (refusal := getattr(slot, "_deferred_resource_refusal", None)):
-            quota_held.append((refusal, candidate_call, kept_route_binding(candidate_call.active_model, candidate_call.active_use_local, fallback_role, overrides=waiter.overrides if waiter else None)))
+            quota_held.append((refusal, None if own else candidate_call, kept_route_binding(candidate_call.active_model, candidate_call.active_use_local, fallback_role, overrides=waiter.overrides if waiter else None)))
         # A model that declined on another account has no wait to cure that; another model's eligible wait stays.
         first_refusal, deferred, deferred_candidate = held_refusal(accumulated_usage, quota_held, waiter, round_idx)
         adopted = msg is not None or (not recovering_output and accumulated_usage.get("_last_llm_error_kind") == output_recovery.KIND
@@ -361,7 +362,7 @@ def _run_cross_model_fallback_chain(
         owner_switch(slot, accumulated_usage, role, waiter, held_choices.get(role))  # a Switch asks even a declined model
         slot._deferred_resource_refusal = None  # the answered wait and its refusal cannot describe the new send
         retry_call = prepare(model, local, role, getattr(failed, "fallback_is_primary", None), getattr(failed, "fallback_predecessor", {}),
-            checked=unheld_account(slot, role, (model, local), account, recovery), defer=False, last=getattr(failed, "last_step", ""))
+            checked=unheld_account(slot, role, (model, local), account, recovery), defer=False, last=getattr(failed or sized, "last_step", ""))
         slot._pending_handover_reason = "owner_wait"
         meta_before = accumulated_usage.get("_last_llm_call_meta")
         msg, _cost, retry_mode = output_recovery.trial_call(retry_call, restore_acting_view)
