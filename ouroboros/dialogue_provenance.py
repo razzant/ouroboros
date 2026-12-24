@@ -1151,12 +1151,12 @@ def owner_speech(row: Mapping[str, Any], author: Mapping[str, Any]) -> bool:
 
 def row_class(row: Mapping[str, Any], **lineage: Any) -> dict[str, Any]:
     """``{"lane": 1|2, "author": row_author(...)}``: people, an agent's note, a room's reaction facts,
-    standalone host notices and my own words to them are lane 1, an inbound row with no recorded speaker too
+    standalone host notices, later recognitions of a call's speech and my own words are lane 1, an inbound row with no recorded speaker too
     (``unattributed: True``: shown whole, counted apart); children's reports, task/card host facts, the legacy
     retelling and outgoing rows with no recorded author are lane 2."""
     author = row_author(row, **lineage)
     spoken = ((author["kind"] in {"human", AGENT_AUTHOR, "ouroboros", "place_fact"} and row.get("type") not in _FACT_TYPES)
-              or standalone_host_row(row, author))
+              or standalone_host_row(row, author) or author.get("type") == "call_transcript_revision")  # beside what it corrects
     return {"lane": 1 if spoken else 2, "author": author}
 
 

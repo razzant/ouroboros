@@ -746,37 +746,34 @@ def test_module_imports_no_model_client():
         "ouroboros.llm", "ouroboros.llm_openai_compatible"]
 
 
-def _spoken(root, room, second, text, *, item="i1", later=()):
-    """A call's utterance as ``live_conversation.caption`` stores it: its first recognition, an ordinary inbound row, then
-    each later one, a row of its own naming the first. Returns the addresses."""
+def _spoken(root, room, second, text, *, item="i1", version=1, of=None):
+    """A call's utterance as ``live_conversation.caption`` stores it: its first recognition, an ordinary inbound row, or
+    (``version`` ``of`` it) a later one, the host's row beside it. Returns the stored row."""
     from ouroboros import dialogue_store as ds
     from ouroboros.chat_chain import format_address, row_address
 
-    first = {"chat_id": room, "direction": "in", "ts": _at(second), "text": text, "source": "live_call", "sender_label": "voice",
-             "client_message_id": f"call:c1:{item}"}
-    ds.append(root, "chat", first)
-    addresses = [format_address(row_address(first))]
-    for version, words in enumerate(later, 2):
-        row = {**first, "ts": _at(second + version), "text": words, "client_message_id": f"call:c1:{item}:v{version}",
-               "version_of": {"address": addresses[0], "version": version}, "host_fact": {"kind": "call_transcript_revision"}}
-        ds.append(root, "chat", row)
-        addresses.append(format_address(row_address(row)))
-    return addresses
+    row = {"chat_id": room, "direction": "in", "ts": _at(second), "text": text, "source": "live_call", "sender_label": "voice",
+           "client_message_id": f"call:c1:{item}" + (f":v{version}" if of else ""),
+           **({"version_of": {"address": format_address(row_address(of)), "version": version},
+               "host_fact": {"kind": "call_transcript_revision"}} if of else {})}
+    return ds.append(root, "chat", row).row
 
 
 @pytest.mark.parametrize("route", ["room", "mark"])
 def test_speech_in_a_call_is_named_as_recognized_speech_beside_its_later_recognitions(tmp_path, route):
     """My human's speech in a call reaches a helper, a session and a reviewer in its place among their words, never as a
-    verbatim message of theirs (their decision of 7 November 2026) and never without the recognitions that corrected it.
-    A typed message beside it keeps its own stamp. Every reader of a stamp finds these rows like any other: a review
-    that carried them is not told that it did not see them, and a session's record gives them back whole."""
+    verbatim message of theirs (their decision of 7 November 2026) and never without the recognitions that corrected it,
+    each naming its utterance: another one can stand between them. A typed message keeps its own stamp. Every reader of a
+    stamp finds these rows like any other: a review that carried them is not told that it did not see them, and a
+    session's record gives them back whole."""
     from ouroboros import dialogue_store as ds
     from ouroboros.owner_relay import stamped_refs
 
     room = _project(tmp_path) if route == "room" else 1
-    _spoken(tmp_path, room, 10, "Send the report to Maria on Friday.",
-            later=("Send no report.", "Do not send the report to Maria before Friday."))
-    _spoken(tmp_path, room, 20, "And thank her.", item="i2")
+    heard = _spoken(tmp_path, room, 10, "Send the report to Maria on Friday.")
+    _spoken(tmp_path, room, 11, "And thank her.", item="i2")
+    _spoken(tmp_path, room, 12, "Send no report.", version=2, of=heard)
+    _spoken(tmp_path, room, 13, "Do not send the report to Maria before Friday.", version=3, of=heard)
     ds.append(tmp_path, "chat", {"chat_id": room, "direction": "in", "ts": _at(30), "text": "Typed: attach the table.",
                                  "source": "web", "client_message_id": "typed"})
     if route == "mark":
@@ -788,11 +785,15 @@ def test_speech_in_a_call_is_named_as_recognized_speech_beside_its_later_recogni
     else:
         rows, gaps = ow._live_words(tmp_path, room, None, [])
     label = {"room": "room_message", "mark": "marked_message"}[route]
-    first, later = ow.SPEECH["live_call"], ow.SPEECH["call_transcript_revision"]
-    said = [(10, first, "call:c1:i1", "Send the report to Maria on Friday."), (12, later, "call:c1:i1:v2", "Send no report."),
+    first = "owner's speech in a live call as a program recognized it, not verbatim · live_call"
+    later = "a program's later recognition of the owner's speech, not a new message · call_transcript_revision of call:c1:i1"
+    said = [(10, first, "call:c1:i1", "Send the report to Maria on Friday."), (11, first, "call:c1:i2", "And thank her."),
+            (12, later, "call:c1:i1:v2", "Send no report."),
             (13, later, "call:c1:i1:v3", "Do not send the report to Maria before Friday."),
-            (20, first, "call:c1:i2", "And thank her."), (30, label, "typed", "Typed: attach the table.")]
-    expected = [f"[{_at(second)} · owner · {source} · chat {room} / {ref}]\n{text}" for second, source, ref, text in said]
+            (30, f"owner · {label}", "typed", "Typed: attach the table.")]
+    if route == "mark":  # a marked utterance brings its own corrections with it
+        said = [said[0], *said[2:4], said[1], said[4]]
+    expected = [f"[{_at(second)} · {source} · chat {room} / {ref}]\n{text}" for second, source, ref, text in said]
     recorded, _marker = ow.task_governing_words({ow.FIELD: json.loads(json.dumps(rows))})
     for given in (rows, recorded):  # as read now, and as a session's record keeps them by value
         for audience in ("child", "session", "reviewer", "plan"):

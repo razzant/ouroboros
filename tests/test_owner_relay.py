@@ -3735,3 +3735,25 @@ def test_forced_work_reply_safety_stop_disabled_single_encoding_and_audience_gat
     for bad_source_chat in (None, 0):
         reg6._ctx._open_relays = {rid: {"relay_id": rid, "work_reply": True, "source": {"chat_id": bad_source_chat, "address": addr}}}
         assert open_work_reply_ids(reg6) == ()
+
+
+@pytest.mark.parametrize("spoken", [False, True], ids=["typed", "spoken-in-a-call"])
+def test_a_room_row_in_the_starting_words_addressed_later_is_told_once_whoever_wrote_it_down(tmp_path, spoken):
+    """A room's row stands in a work's starting words as context, under the room's label or as speech a program
+    recognized. When it is addressed to the work later, the host says so; its words are not printed a second time."""
+    from ouroboros import owner_words
+    from ouroboros.owner_relay import owner_quote, owner_row_address
+
+    row = {"chat_id": 1, "direction": "in", "ts": "2026-10-04T06:00:00+00:00", "text": "Leave the prices out.",
+           "client_message_id": "call:c1:i1" if spoken else "typed-1", "source": "live_call" if spoken else "web"}
+    dialogue_store.append(tmp_path, "chat", row)
+    address = owner_row_address(row)
+    said = owner_words._chat_words(row, key=address, carrier="room", source="room_message", root=tmp_path)
+    work = _helper(tmp_path)
+    work.task_metadata = {}  # a root or a peer work: its starting words are told by their stamps
+    messages = [{"role": "user", "content": owner_words.render_owner_words(said, audience="child")}]
+    assert _carried_entry(tmp_path, tmp_path, "helper", owner_quote(tmp_path, row, address=address))[1]
+    controls = _drain_incoming_messages(messages, queue.Queue(), tmp_path, "helper", None, set(), owner_ctx=work)
+    assert controls["owner_carried_addressed"] == [address]
+    assert f"[Host fact: the row {address} in your starting words was addressed to this work]" in str(messages[1:]), messages[1:]
+    assert str(messages).count(row["text"]) == 1

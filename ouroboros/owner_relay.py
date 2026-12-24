@@ -23,9 +23,8 @@ from typing import Any
 from ouroboros import owner_held_state
 from ouroboros.answer_facts import answer_limits_text, rebuilt_card_frame, with_answer_limits
 from ouroboros.chat_chain import _FULL_DIGEST, _row_chat_id, format_address
-from ouroboros.chat_uploads import NOT_GIVEN as NOT_GIVEN
 from ouroboros.chat_uploads import (
-    retained_attachments_note, row_attachments, selected_birth_files, stage_birth_files, stage_quoted,
+    NOT_GIVEN as NOT_GIVEN, retained_attachments_note, row_attachments, selected_birth_files, stage_birth_files, stage_quoted,
 )
 from ouroboros.context_budget import OWNER_WORDS_KIND
 from ouroboros.owner_held_state import flush_held_state as flush_held_state
@@ -35,6 +34,7 @@ from ouroboros.owner_held_state import owner_source_row as owner_source_row
 from ouroboros.owner_held_state import persist_held_state as persist_held_state
 from ouroboros.owner_held_state import takes_source as takes_source
 from ouroboros.owner_held_state import uncarried as _uncarried
+from ouroboros.owner_source import SPEECH
 from ouroboros.reply_source import captured_selection as captured_selection
 from ouroboros.safety_evidence import CLOSED_STAMP, UNKINDED_STAMP
 from ouroboros.store import StoreError, acquisition_budget
@@ -783,11 +783,11 @@ def first_request_stamps(messages: list) -> dict:
 
 def _stamp_parts(line: str) -> list[str]:
     """The parts of one owner-words stamp line as ``words_stamp`` prints it (``[… · owner · …]``); ``[]`` for any
-    other line, a reply target's stamp among them. The one parser of a stamp for every reader of one. A host closure
-    notice of the same set, stamped under ``CLOSED_STAMP`` instead, is read in that place, so its reference stays found."""
+    other line, a reply target's stamp among them. The one parser of a stamp for every reader of one. A row of the same
+    set under a voice of its own (``CLOSED_STAMP``, ``SPEECH``) is read in that place, so its reference stays found."""
     line = line.strip()
     parts = line[1:-1].split(" · ") if line.startswith("[") and line.endswith("]") else []
-    parts = ["owner" if index < 2 and part in (CLOSED_STAMP, UNKINDED_STAMP) else part for index, part in enumerate(parts)]
+    parts = ["owner" if index < 2 and part in (CLOSED_STAMP, UNKINDED_STAMP, *SPEECH.values()) else part for index, part in enumerate(parts)]
     return parts if "owner" in parts[:2] else []
 
 
@@ -938,7 +938,7 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
         else:
             refs = {address, _chat_ref(row) if row.get("client_message_id") else "", earlier_ref}
             sources = [stamps[ref] for ref in refs - {""} if ref in stamps]
-            seen, from_context = bool(sources), any(part.startswith("room_message") for part in sources)
+            seen, from_context = bool(sources), any(part.startswith(("room_message", *SPEECH)) for part in sources)
         cited = (addressed_here and (not seen or from_context)  # the row its Reply answers, before its words or fact
                  and reply_source.append_carried_reply(messages, ctx, row, entry))
         after_cut = not limited_attachments or (  # None: its first occurrence is unreadable behind a held writer

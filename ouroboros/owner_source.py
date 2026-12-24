@@ -14,6 +14,27 @@ from typing import Any, Mapping, Optional
 
 DELIVERED_KEYS = ("chat_id", "client_message_id", "row_sha256", "ts")
 WORD_CLOCK_FIELDS = ("received", "delivered")  # optional evidence beside the row, never its identity
+# My human's speech in a live call is a program's recognition of it, never words they wrote (their decision, 7 Nov 2026).
+# Its stamp says so in the place where a typed message says ``owner`` (``owner_words.words_stamp``).
+SPEECH = {"live_call": "owner's speech in a live call as a program recognized it, not verbatim",
+          "call_transcript_revision": "a program's later recognition of the owner's speech, not a new message"}
+
+
+def recognized_speech(row: Any) -> str:
+    """Which recognition of my human's speech in a live call a chat row holds, by its name in ``SPEECH``; ``""`` for any
+    other row. A later one is the host's row beside the first (``live_conversation.caption``): no owner row
+    (``dialogue_provenance.non_owner_author``), yet it corrects one."""
+    if not isinstance(row, Mapping) or row.get("direction") != "in" or row.get("source") != "live_call":
+        return ""
+    fact = row.get("host_fact")
+    later = isinstance(fact, Mapping) and fact.get("kind") == "call_transcript_revision"
+    return "call_transcript_revision" if later else "live_call"
+
+
+def speech_label(row: Any) -> str:
+    """The author's label of a call utterance for a reader of single rows; ``""`` for any other row."""
+    phrase = SPEECH.get(recognized_speech(row), "")
+    return phrase[:1].upper() + phrase[1:]
 
 
 def verified_delivery(row: Any) -> dict[str, str]:
