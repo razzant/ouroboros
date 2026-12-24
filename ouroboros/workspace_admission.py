@@ -831,9 +831,9 @@ def bounded_workspace_preflight(workspace_root: Any, *, timeout_sec: float = 8.0
     worker = threading.Thread(target=_run, name="room-workspace-preflight", daemon=True)
     worker.start()
     worker.join(timeout=max(1.0, float(timeout_sec)))
-    if worker.is_alive():
-        report["error"] = f"preflight exceeded {timeout_sec:.0f}s cap at admission; the rest of the snapshot skipped"
-    return summarize_workspace_preflight(dict(report))  # a copy: the late thread still writes into its own
+    late = {"error": f"preflight exceeded {timeout_sec:.0f}s cap at admission; the rest of the snapshot skipped"
+            } if worker.is_alive() else {}
+    return summarize_workspace_preflight({**report, **late})  # a copy: the late thread still writes into its own
 
 
 def _workspace_insertion(description: str) -> tuple[str, str] | None:

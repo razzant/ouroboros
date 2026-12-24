@@ -793,12 +793,14 @@ def git_head_basis(root: pathlib.Path, *, work_probe=None) -> Tuple[str, str]:
 
 
 def _git_status(root: pathlib.Path) -> Dict[str, Any]:
-    """What is uncommitted, None where Git did not answer: nobody looked, which is not "clean"."""
+    """What is uncommitted; nothing where Git did not answer: nobody looked, which is not "clean"."""
     status = _git_stdout(root, ["git", "status", "--porcelain=v1", "--untracked-files=all"], timeout=8)
-    entries = [line for line in (status or "").splitlines() if line.strip()]
+    if status is None:
+        return {}
+    entries = [line for line in status.splitlines() if line.strip()]
     return {
-        "dirty": None if status is None else bool(entries),
-        "status_count": None if status is None else len(entries),
+        "dirty": bool(entries),
+        "status_count": len(entries),
         "status_porcelain": entries[:200],
         "status_truncated": len(entries) > 200,
     }
