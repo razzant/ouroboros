@@ -307,9 +307,9 @@ _FINISH_REST = (
     "continued, by my human's Continue or by continue_task, only while its deadline and money limit are not reached: "
     "after a stop at one of them Continue is refused. An ordinary finish or a final reply without this tool cannot be "
     "continued, even when its text calls it partial.\n\nEnding closes the browser, this work's own connections and "
-    "unkept services, and leaves nobody here to read an answer: a live root waits with "
-    "escalate(wait_for_answer=true). Writes that return a plain OK (page, note, mark, message to a task) may ride "
-    "along; any other result is read first."
+    "unkept services. If this work needs my human's answer to go on, a live root waits for it with "
+    "escalate(wait_for_answer=true) instead of ending. Writes that return a plain OK (page, note, mark, message to a "
+    "task) may ride along; any other result is read first."
 )
 
 
@@ -356,7 +356,9 @@ def helper_finish_schema(schema: dict) -> dict:
     fields = schema["parameters"]["properties"]
     for name in ("pending_review", "about_work", "silent", "summary", "fold_read"):
         fields.pop(name, None)
-    fields["rationale"]["description"] = "Required for a stop: what remains, whose step it is, why I end now. My human sees it on the task row."
+    fields["rationale"]["description"] = (
+        "Required for a stop (what remains, whose step it is, why I end now). With a finish: why I deliver over the findings "
+        "of a review I asked for, or before it answers. My human sees it on the task row.")
     for passage, instead in ((" " + _FINISH_SILENCE, ""), ("\n\n" + GIST_RULE, ""), (
             "Neither summary nor words beside the call are the answer.", "Words beside the call are not the answer.")):
         schema["description"] = schema["description"].replace(passage, instead)
