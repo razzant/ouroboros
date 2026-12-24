@@ -12,7 +12,7 @@ Every request to my server first passes `NetworkAuthGate` in `ouroboros/server_a
 
 **Does it know the password?** This question is asked only if my human has set a network password and the request does not come from a loopback address (`127.0.0.1`, `::1`). A visitor who comes through a program on this computer looks local, so a proxy here has to send `X-Forwarded-For`, which makes the gate ask for the password. The Telegram bridge checks its visitors itself. `OUROBOROS_NETWORK_PASSWORD` in the environment overrides the saved setting; if neither is set, or if the environment has none and the settings file cannot be read, anyone who reaches the port is let in. A browser signs in once and keeps a signed cookie. A program may send the password with each request instead. A request with neither gets 401, and a WebSocket is refused with the code 4401. A browser reports this code and 4403 only as 1006, so a page learns from a request, not from the socket, that it has to sign in. Four things stay open without a password: `/api/health`, the sign-in page with its files, the script for widget frames, and `/auth/mcp-client.json`, by which the service that signs me in to an MCP server recognises my client (CLIENT_CONTRACT §3).
 
-A widget's frame has no session. It reads through a **lease**, an address with a token in it (§3 "Module widget bridge", CLIENT_CONTRACT §11). The gate answers these reads itself and asks none of the three questions, because the token is enough.
+A widget's frame has no session. It reads through a **lease**, an address with a token in it (§3 "Module widget bridge", CLIENT_CONTRACT §11). It opens only the files, or only the skill's own routes, for which it was issued. The gate answers these reads itself and asks none of the three questions, because the token is enough.
 
 The gate itself answers some addresses that are therefore not in the tables below: `/auth/login`, `/auth/logout`, `/api/widget-assets/…` and `/api/widget-resources/…` (`AUTH_ENDPOINTS` in `ouroboros/gateway/endpoint_index.py`). The processes of skills use another listener, the Host Service (§12). No page ever receives a token of the Host Service or of the engine, Claudexor.
 
@@ -58,7 +58,7 @@ A **passive** call starts nothing, changes nothing and asks no outside service. 
 |---|---|---|
 | GET | `/` | The interface |
 | STATIC | `/static/*` | Files of the interface that is being served |
-| STATIC | `/onboarding/static/*` | Files of the built-in setup page, always available |
+| STATIC | `/onboarding/static/*` | Files of the built-in setup page, available whichever interface is served |
 | STATIC | `/auth/*` | The served interface's public sign-in files. The built-in interface has none (404). |
 | WS | `/ws` | Live events and chat (§4.1) |
 | WS | `/ws/call/{call_id}` | Sound and pictures of a call that `POST /api/call/open` has admitted (`call_protocol.py`) |
@@ -150,8 +150,8 @@ The choices behind these routes belong to the installation, so every page and de
 | POST | `/api/skills/{skill}/toggle` | Switches a skill on or off. Switching on needs its review and its grants and installs its packages; if the skill then cannot start, a first switch-on is taken back. |
 | POST | `/api/skills/{skill}/delete` | Deletes a skill made on this computer, with its files, grants and sign-ins, for good. It refuses a skill from a source, even one edited here; use `uninstall` (§13). |
 | POST | `/api/skills/{skill}/uninstall` | Removes a skill that was installed from a source or came with me, with its files. Its grants and its sign-ins to services stay (§13). |
-| POST | `/api/skills/{skill}/update` | Takes the source's release: `replace` overwrites the files, `merge` has me join the release with local changes, and `keep` skips the release. The answer only says what started, not that the update finished. |
-| POST | `/api/skills/{skill}/review` | Has models review the skill's files, which costs money, or joins a running review of them. 200 does not mean that the review passed; `status` tells that. A pass also installs the packages and switches on a waiting skill. Naming a stopped review continues only its stopped reviewers, on its recorded files. |
+| POST | `/api/skills/{skill}/update` | Takes the source's release: `replace` puts it in place of the files, which are kept as `.previous`, `merge` has me join the release with local changes, and `keep` skips the release. The answer only says what started, not that the update finished. |
+| POST | `/api/skills/{skill}/review` | Has models review the skill's files, which costs money, or joins a running review of them. 200 does not mean that the review passed; `status` tells that. A review that admits the files also installs the packages and switches on a waiting skill. Naming a stopped review continues only its stopped reviewers, on its recorded files. |
 | GET | `/api/skills/{skill}/review-history/{job_id}` | One finished review, for its row in the chat. It comes from the review ledger, and for a review older than the ledger from the end of `review_history.jsonl`. |
 | POST | `/api/owner/skills/{skill}/attest-review` | My human accepts the skill instead of a review by models. The checks that need no model still run and can refuse. |
 | POST | `/api/skills/{skill}/grants` | Grants the keys and permissions the request names; the current manifest must ask for each of them. A skill that was waiting for them can be switched on by this. |
@@ -252,7 +252,7 @@ The engine, Claudexor, carries delegated runs and owns the accounts they use. A 
 
 ### Routes: Windows hosting
 
-These routes prepare a Windows computer to be reached from other computers (§12.1, CLIENT_CONTRACT §11). On other platforms the status answers `supported: false` and changes get 501. A change is made only after my human has approved its **preview**, the server's own description of that one change; §3.2 "Host computer" says who may approve what, and where. The handlers are in `ouroboros/gateway/win_hosting.py` and `win_hosting_passkeys.py`; each change is written to the owner audit log (`owner_audit`).
+These routes prepare a Windows computer to be reached from other computers (§12.1, CLIENT_CONTRACT §11). On other platforms the status answers `supported: false` and changes get 501. A change is made only after my human has approved its **preview**, the server's own description of that one change; §3.2 "Host computer" says who may approve what, and where. The change uses up the approval. The handlers are in `ouroboros/gateway/win_hosting.py` and `win_hosting_passkeys.py`; each change is written to the owner audit log (`owner_audit`).
 
 | Method | Path | What it does |
 |---|---|---|
@@ -401,7 +401,7 @@ An MCP server is a program that offers me tools. A 200 says only that my own ser
 
 ### Routes for skills: the Host Service
 
-A skill's own process speaks to me through a second listener on this computer (§12). The routes above are meant for clients, but nothing in them keeps out a program on this computer: the bundled Telegram bridge uses them to show the interface on the phone. Every call sends the token from the host. The host knows the caller by it; nothing in the request can name another. A call from a disabled skill, from a skill changed since its review or without the needed grant is refused before anything is written. "Grant" in the table is a permission that the skill's manifest asks for and that my human or, by default, the host gives (§13). The handlers are in `ouroboros/gateway/host_service.py` and its neighbours `host_service_places.py`, `host_call.py`, `host_sign_in.py`, `host_late_result.py`, `host_notify.py`, `host_project_notice.py` and `host_telegram_feed.py`.
+A skill's own process speaks to me through a second listener on this computer (§12). The routes above are meant for clients, but nothing in them keeps out a program on this computer: the bundled Telegram bridge uses them to show the interface on the phone. Every call sends the token from the host. The host knows the caller by it; nothing in the request can name another. A call from a disabled skill, from a skill changed since its review or without the needed grant is refused before anything is written. "Grant" in the table is a permission that the skill's manifest asks for and that my human gives, or by default the host once the skill's files are accepted (§13). The handlers are in `ouroboros/gateway/host_service.py` and its neighbours `host_service_places.py`, `host_call.py`, `host_sign_in.py`, `host_late_result.py`, `host_notify.py`, `host_project_notice.py` and `host_telegram_feed.py`.
 
 | Method | Path | What it does |
 |---|---|---|
