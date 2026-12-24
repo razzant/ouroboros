@@ -410,9 +410,12 @@ def test_the_finish_task_schema_names_the_stop_continue_boundary(tmp_path):
                  "the work then stands as unfinished", "A full window is not such a limit", "after a real size refusal"):
         assert fact in text, fact
     pending = (schema.get("function") or schema)["parameters"]["properties"]["pending_review"]["description"]
-    # A stop waits for nothing; the act that waits is the review's own collection, whose answer says what it found.
-    assert "A stop waits for nothing: to hear the reviewers first I call review_change(review_reference=...)" in pending
-    assert "no cost" not in pending, "a carried start or a first Light reading is paid (``review_change``'s own words)"
+    # A stop waits for nothing; the act that waits and sends nothing is the review's own read: it joins the seats running
+    # here (``review_change_custody.collect_recorded_commit_actor``), and after a restart its cold path never blocks.
+    # Without ``read`` the same reference may pay for a carried start or a first Light reading.
+    for fact in ("A stop waits for nothing", "review_change(review_reference=..., read=true)", "still running in this process",
+                 "sends nothing", "after a restart it returns what is recorded"):
+        assert fact in pending, fact
 
 
 def test_the_tool_description_says_what_the_door_admits():

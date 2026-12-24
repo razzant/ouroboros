@@ -291,32 +291,33 @@ _UPDATE_WORLD_DESCRIPTION = (
 )
 
 
-_FINISH_ANSWER = (
-    "Ends this work. An ordinary reply needs no tool: plain text without a call finishes. A visible finish or stop "
-    "carries exactly one of answer, the complete reply, or answer_sha256, a reply the host keeps; a stop also needs "
-    "rationale. Neither summary nor words beside the call are the answer."
-)
-_FINISH_SILENCE = (
-    "Where nobody is owed words, silent=true sends nothing: my own wake, or my live message already answered and a "
-    "second reply would repeat it."
-)
-_FINISH_REST = (
-    "finish: nothing of this work is left for me. stop: a step is still open and a deadline, the budget or the round "
-    "limit ends my turn; the work then stands as unfinished, with my rationale. A full window is not such a limit: "
-    "older steps fold, and after a real size refusal the host tries to renew this work's view. A root's stop can be "
-    "continued, by my human's Continue or by continue_task, only while its deadline and money limit are not reached: "
-    "after a stop at one of them Continue is refused. An ordinary finish or a final reply without this tool cannot be "
-    "continued, even when its text calls it partial.\n\nEnding closes the browser, this work's own connections and "
-    "unkept services. If this work needs my human's answer to go on, a live root waits for it with "
-    "escalate(wait_for_answer=true) instead of ending. Writes that return a plain OK (page, note, mark, message to a "
-    "task) may ride along; any other result is read first."
-)
+def _finish_lead(root: bool) -> str:
+    """finish_task's lead. A helper's leaves out what only a root's ending has: silence, the gist, Continue, my human's answer."""
+    return "\n\n".join(filter(None, (
+        "Ends this work. An ordinary reply needs no tool: plain text without a call finishes. "
+        f"A {'visible ' if root else ''}finish or stop carries exactly one of answer, the complete reply, or "
+        "answer_sha256, a reply the host keeps; a stop also needs rationale. "
+        + ("Neither summary nor words beside the call are the answer. Where nobody is owed words, silent=true sends "
+           "nothing: my own wake, or my live message already answered and a second reply would repeat it."
+           if root else "Words beside the call are not the answer."),
+        GIST_RULE if root else "",
+        "finish: nothing of this work is left for me. stop: a step is still open and a deadline, the budget or the round "
+        "limit ends my turn; the work then stands as unfinished, with my rationale. A full window is not such a limit: "
+        "older steps fold, and after a real size refusal the host tries to renew this work's view."
+        + (" A root's stop can be continued, by my human's Continue or by continue_task, only while its deadline and "
+           "money limit are not reached: after a stop at one of them Continue is refused. An ordinary finish or a final "
+           "reply without this tool cannot be continued, even when its text calls it partial." if root else ""),
+        "Ending closes the browser, this work's own connections and unkept services. "
+        + ("If this work needs my human's answer to go on, a live root waits for it with "
+           "escalate(wait_for_answer=true) instead of ending. " if root else "")
+        + "Writes that return a plain OK (page, note, mark, message to a task) may ride along; any other result is read first.",
+    )))
 
 
 def _finish_task_entry() -> ToolEntry:
     return ToolEntry("finish_task", {
         "name": "finish_task",
-        "description": _FINISH_ANSWER + " " + _FINISH_SILENCE + "\n\n" + GIST_RULE + "\n\n" + _FINISH_REST,
+        "description": _finish_lead(root=True),
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["finish", "stop"]},
             "answer": {"type": "string", "description": (
@@ -331,8 +332,9 @@ def _finish_task_entry() -> ToolEntry:
             "pending_review": {"type": "string", "enum": ["wait", "finish"], "description": (
                 "While a review of this result still runs: wait (the default) holds the finish for its verdict; "
                 "finish, where offered, delivers now, shown as Done with warnings, and the late verdict is kept for "
-                "me. A stop waits for nothing: to hear the reviewers first I call review_change(review_reference=...) "
-                "instead, which waits for them; with read=true it only looks, for free.")},
+                "me. A stop waits for nothing: to hear the reviewers first I call review_change(review_reference=..., "
+                "read=true), which waits for those still running in this process and sends nothing; after a restart it "
+                "returns what is recorded.")},
             "swarm_comparison": {"type": "string", "description": "What helpers changed against working alone."},
             "silent": {"type": "boolean", "default": False, "description": (
                 "With finish: any answer stays my internal note. Only for a wake, a scheduled root without a place, a "
@@ -341,7 +343,8 @@ def _finish_task_entry() -> ToolEntry:
                 "owes an answer.")},
             "summary": {"type": "string", "default": "", "description": "The gist, as said above."},
             "about_work": {"type": "string", "description": (
-                "For a final about a task this turn started or told: its exact id, so that a Reply reaches it.")},
+                "In my human's own turn: the exact id of the task it started or told that this final is about, so that a "
+                "Reply reaches it.")},
             "fold_read": {"type": "boolean", "default": False, "description": (
                 "With summary, when this run read words here and owes nobody a reply: my other conversations show "
                 "this gist and the address in place of those rows until a page seals them. My human's words stay "
@@ -350,8 +353,8 @@ def _finish_task_entry() -> ToolEntry:
 
 
 def helper_finish_schema(schema: dict) -> dict:
-    """finish_task as a helper reads it: without the five fields that only a root's ending has and the passages of the
-    lead about them, so its form offers nothing its call would be refused. A call that still sends one is answered as before."""
+    """finish_task as a helper reads it: without the five fields that only a root's ending has, and with its own lead, so
+    its form offers nothing its call would lose or be refused for. A call that still sends one is answered as before."""
     schema = copy.deepcopy(schema)
     fields = schema["parameters"]["properties"]
     for name in ("pending_review", "about_work", "silent", "summary", "fold_read"):
@@ -359,9 +362,7 @@ def helper_finish_schema(schema: dict) -> dict:
     fields["rationale"]["description"] = (
         "Required for a stop (what remains, whose step it is, why I end now). With a finish: why I deliver over the findings "
         "of a review I asked for, or before it answers. My human sees it on the task row.")
-    for passage, instead in ((" " + _FINISH_SILENCE, ""), ("\n\n" + GIST_RULE, ""), (
-            "Neither summary nor words beside the call are the answer.", "Words beside the call are not the answer.")):
-        schema["description"] = schema["description"].replace(passage, instead)
+    schema["description"] = _finish_lead(root=False)
     return schema
 
 
