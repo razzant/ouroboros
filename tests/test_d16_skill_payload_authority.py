@@ -99,7 +99,7 @@ def test_legacy_runtime_data_native_alias_uses_marker_ownership(
     )
 
     assert user_write.startswith("OK:"), user_write
-    assert user_edit.startswith("OK: edited"), user_edit
+    assert user_edit.startswith("✅ Replaced in runtime_data:"), user_edit
     assert (user_payload / "new.txt").read_text(encoding="utf-8") == "new\n"
     assert "read/review only" in seeded_write
     assert "read/review only" in seeded_edit

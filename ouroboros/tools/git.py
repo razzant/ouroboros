@@ -70,12 +70,6 @@ from ouroboros.tools.review_helpers import (
     _run_review_preflight_tests,
     format_review_history_entry,
 )
-from ouroboros.tools.core import _data_skill_path, _str_match_replace, is_skill_control_plane_path  # noqa: F401
-from ouroboros.contracts.task_constraint import normalize_task_constraint, resolve_payload_path  # noqa: F401
-from ouroboros.contracts.skill_payload_policy import (
-    cross_skill_redirect_error,  # noqa: F401
-    decide_payload_short_form,  # noqa: F401
-)
 log = logging.getLogger(__name__)
 
 
@@ -1526,7 +1520,6 @@ from ouroboros.tools.git_plumbing import (  # noqa: E402,F401
     _BINARY_EXTENSIONS,
     _acquire_git_lock,
     _binding_repo_rel,
-    _binding_targets_system_repo,
     _current_runtime_mode,
     _ensure_gitignore,
     _protected_paths_block_message,
@@ -1575,12 +1568,7 @@ from ouroboros.tools.git_evolution import (  # noqa: E402,F401
 )
 
 
-from ouroboros.tools.git_repo_edit import (  # noqa: E402,F401
-    _CONTENT_OMITTED_PREFIX,
-    _check_shrink_guard,
-    _repo_write,
-    _str_replace_editor,
-)
+from ouroboros.tools.git_repo_edit import _repo_write  # noqa: E402,F401
 
 
 from ouroboros.tools.git_vcs_ops import (  # noqa: E402,F401

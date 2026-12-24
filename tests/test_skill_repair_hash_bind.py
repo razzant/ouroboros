@@ -205,7 +205,7 @@ class TestAdmissionCapture:
 
 class TestDataWriteSeam:
     def test_admitted_repair_write_is_cas_gated_end_to_end(self, tmp_path):
-        from ouroboros.tools.core import _data_write
+        from ouroboros.tools.core import _write_file
         from ouroboros.tools.registry import ToolContext
 
         payload = _seed_skill(tmp_path)
@@ -215,14 +215,14 @@ class TestDataWriteSeam:
         ctx.task_id = "repair-1"
         record_repair_admission(tmp_path, "alpha", task_id="repair-1",
                                 base_content_hash=_hash(payload))
-        out = _data_write(ctx, "main.py", "print('fixed')\n")
+        out = _write_file(ctx, path="main.py", root="skill_payload", bucket="external", skill_name="alpha", content="print('fixed')\n")
         assert "⚠️" not in out, out
         assert (payload / "main.py").read_text(encoding="utf-8") == "print('fixed')\n"
         # The chain advanced with the repair's own write.
         assert load_repair_admission(tmp_path, "alpha")["expected_content_hash"] == _hash(payload)
         # Foreign drift now blocks the NEXT write, typed.
         (payload / "SKILL.md").write_text("# tampered\n", encoding="utf-8")
-        blocked = _data_write(ctx, "main.py", "print('again')\n")
+        blocked = _write_file(ctx, path="main.py", root="skill_payload", bucket="external", skill_name="alpha", content="print('again')\n")
         assert "SKILL_REPAIR_STALE" in blocked
         assert (payload / "main.py").read_text(encoding="utf-8") == "print('fixed')\n"
 

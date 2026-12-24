@@ -129,7 +129,7 @@ def test_root_can_read_and_edit_ordinary_config(environment, relative):
     assert 'old configuration' in reg.execute('read_file', {'root': 'user_files', 'path': str(target)})
     result = reg.execute('edit_text', {'root': 'user_files', 'path': str(target),
                                     'old_str': 'old configuration', 'new_str': 'new configuration'})
-    assert result.startswith('OK: edited'), result
+    assert result.startswith('✅ Replaced in user_files:'), result
     assert target.read_text() == 'new configuration\n'
 
 
@@ -222,7 +222,7 @@ def test_file_writers_keep_the_settings_comparison_key_at_the_owner_boundary(env
         result = reg.execute('write_file', {'root': 'runtime_data', 'path': relative, 'content': 'b' * 32})
         assert 'OK: wrote' in result and key.read_text(encoding='utf-8') == 'b' * 32
         result = reg.execute('edit_text', {'root': 'runtime_data', 'path': relative, 'old_str': 'b' * 32, 'new_str': body})
-        assert 'OK: edited' in result and key.read_text(encoding='utf-8') == body
+        assert '✅ Replaced in runtime_data:' in result and key.read_text(encoding='utf-8') == body
         return
 
     data_alias = data / 'linked.txt'
