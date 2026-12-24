@@ -124,6 +124,7 @@ def test_what_the_message_answers_and_its_files_go_with_it_and_are_kept_for_a_co
     answered words stay their author's, the room is named, and one copy of the file serves every quote."""
     from ouroboros.chat_uploads import uploads_dir
     from ouroboros.owner_continue import declared_inputs, owner_sources
+    from ouroboros.owner_words import safety_sources
 
     door.place(desk.root)
     photo = tmp_path / "logo.txt"
@@ -140,6 +141,8 @@ def test_what_the_message_answers_and_its_files_go_with_it_and_are_kept_for_a_co
         assert f"handle {address}]\nTake this one" in text and _orders(work) == ["Take this one"]
         assert "Which logo?" in text and "Kate" in text and f"platform message 7 in room {room}" in text, text
         assert 'Quotes from it: "logo?"' in text, "the passage they selected"
+        [word] = [row for row in safety_sources(work) if row.get("content") == "Take this one"]
+        assert 'passage selected: "logo?"' in word["reply_to"]["author"], "and the work's Safety check reads it"
         assert "logo.txt" in text and "clip.mov" in text and "too large" in text, "a file that never came is named with its reason"
         [row] = work._held_owner_messages.values()
         copy = desk.root / "task_results/artifacts" / work.task_id / "attachments" / row["attachments"][0]["upload"]

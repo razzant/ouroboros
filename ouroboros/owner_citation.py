@@ -168,10 +168,15 @@ def sent_time(row: Mapping[str, Any]) -> str:
 
 
 def _answers(row: Mapping[str, Any]) -> Optional[Dict[str, str]]:
-    """What a place's message answers, under its own author. Its room is named: another room's work reads this."""
+    """What a place's message answers, under its own author. Its room is named: another room's work reads this. So is the
+    passage selected in it: "yes" to the second of two questions is no answer to the first, for a Safety check too."""
     from ouroboros.presence_message_facts import reply_target
 
-    return reply_target(_mapping(row.get("transport")).get("message"), room=f"room {row.get('chat_id')}")
+    message = _mapping(_mapping(row.get("transport")).get("message"))
+    target, selected = reply_target(message, room=f"room {row.get('chat_id')}"), _mapping(message.get("quote")).get("text")
+    if target and isinstance(selected, str) and selected.strip() and selected != target["text"]:
+        target["author"] = f"{target['author'] or 'author not recorded'} (passage selected: {json.dumps(selected, ensure_ascii=False)})"
+    return target
 
 
 def _sent_files(root: Any, row: Mapping[str, Any]) -> List[Dict[str, Any]]:
