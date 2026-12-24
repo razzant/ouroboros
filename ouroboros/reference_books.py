@@ -453,9 +453,9 @@ def read_book_section(book: ReferenceBook, title: str) -> BookView:
 #
 # The size rule has two totals, and only the size lane measures them (``tests/test_reference_book_budgets.py``): the first
 # request a mind is sent, and the prompts that request does not carry, together. BIBLE.md, ``prompts/SYSTEM.md`` and the
-# rendered Body Map are parts of the first request with no limit of their own: what one gains, any part of the request may
-# pay. The size of each is shown here, beside the books' and the large standalone documents', which are read on demand and
-# stand under no rule but one: a book chapter fits one default ``read_file``.
+# rendered Body Map are parts of the first request with no limit of their own: what one gains is paid by text of any part
+# that all three modes carry. The size of each is shown here, beside the books' and the large standalone documents', which
+# are read on demand and stand under no rule but one: a book chapter fits one default ``read_file``.
 # A text has three states in a revision: absent (a fact), there but unreadable (``UnmeasuredText``: unknown, never
 # absent and never smaller) and measured. The Map of an earlier side is that revision's books rendered by the running
 # code: a comparison of sources.
@@ -463,11 +463,11 @@ def read_book_section(book: ReferenceBook, title: str) -> BookView:
 SIZE_RULE = (
     "Two totals end no larger than at a change's base. One is the first request a mind is sent (messages and tools[] of a "
     "small task), in Low, Max and Nano each. The other is the prompts it does not carry (every prompts/*.md but SYSTEM.md), "
-    "taken together; it may still grow by what SYSTEM.md lost in the same change. BIBLE.md, SYSTEM.md and the Body Map stand "
-    "in all three modes, so a sentence added there is paid by obsolete text that leaves something all three carry: a tool "
-    "Nano lacks does not count. Never pay with a fact (DEVELOPMENT \"Paying down a size cap\"). These lines show sizes, not "
-    "the totals: the size lane measures them (CONTRIBUTING \"Verify the Change\"). The owner's book-growth label can allow "
-    "a growth; local commits are not blocked."
+    "taken together; it may still grow by what SYSTEM.md lost in the same change. BIBLE.md, SYSTEM.md, the Body Map and the "
+    "design bible and headings of DESIGN.md stand in all three modes, so a sentence added there is paid by obsolete or "
+    "repeated text that leaves something all three carry: a tool whose schema Nano does not load does not count. Never pay "
+    "with a fact (DEVELOPMENT \"Paying down a size cap\"). Only the size lane measures the first request (CONTRIBUTING "
+    "\"Verify the Change\"). The owner's book-growth label can allow a growth; local commits are not blocked."
 )
 # One default ``read_file``: its line window (the tool's ``max_lines`` default) and its result limit in characters
 # (``tool_capabilities.TOOL_RESULT_LIMITS``), both pinned to their owners by ``tests/test_reference_book_readers.py``.

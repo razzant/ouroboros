@@ -243,7 +243,9 @@ def test_one_revision_read_twice_is_the_same_request(tmp_path, monkeypatch):
         words = "\n".join(text for _role, text in message_texts(request))
         # A text only this reading loses would count as a saving, and could then grow unseen.
         assert [name for name, text in whole.items() if text not in words] == [], f"{mode}: not whole in the measured request"
-        assert "## Connections" in words and "connections map could not be built" not in words and request["tools"], mode
+        parts = ("## Connections", "## Design bible", "## DESIGN.md (navigation map)")
+        assert [part for part in parts if part not in words] == [] and request["tools"], mode
+        assert "connections map could not be built" not in words, mode
 
 
 def test_a_revision_the_reading_cannot_assemble_is_unmeasured_and_says_why(tmp_path):

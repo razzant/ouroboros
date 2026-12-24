@@ -139,7 +139,7 @@ OURO_SIZE_RATCHET_BASE_REF=upstream/ouroboros python -m pytest -o addopts="" tes
 ```
 
 Use the exact target-base SHA when verifying a frozen range. Without a base,
-the first request is not compared. `python scripts/run_tests.py tests/test_x.py`
+neither the first request nor the prompts outside it are compared. `python scripts/run_tests.py tests/test_x.py`
 forwards a focused run. Inside Ouroboros a reviewed commit (`commit_reviewed` /
 `vcs_commit_reviewed`) runs a selected set in its hermetic gate unless `skip_tests`
 is set: the Python floor, changed tests, direct importers of changed code, a
