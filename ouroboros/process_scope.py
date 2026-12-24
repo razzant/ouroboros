@@ -1102,7 +1102,7 @@ def record_task_group(drive_root: Any, task_id: str, pid: int) -> Optional[Dict[
         return record
 
     try:
-        update_json_locked(path, append)
+        update_json_locked(path, append, strict_existing_dict=False)
     except (OSError, TimeoutError, ValueError):
         log.warning("task scope group for %s could not be recorded; task-end cleanup relies on the marker",
                     task_id, exc_info=True)
