@@ -470,10 +470,10 @@ one full citation, sized by its text. Each new choice replaces it. Receipts grow
 0.3–2 KB each, plus at most 4 KiB UTF-8 for a clipped cite; ids are at most 128 characters, a route as long as configured).
 They live with the task document, including terminal history; no independent remover
 or expiry drops idempotency. Existing task-document retention/archiving owns their lifetime. A tier act
-(`admit_processing`) writes `metadata.processing` (`{source, tier}` or the decided Default `{source:"default"}`,
-under 80 B) and its own `owner_processing` `{request_id, receipts}` beside it, never `owner_model`; admission stamps
-the carrier once, Continue copies it (work admitted before tiers continues on Default), moved Presence `saved_turn_record`
-/ `adopt_saved_records` (`presence_carrier.py`) and terminal merges keep both carriers and explicit resets across stale copies.
+(`admit_processing`) writes `metadata.processing` (`{source, tier}` or `{source:"default"}`, under 80 B) and its
+`owner_processing` `{request_id, receipts}`, leaving `owner_model` alone. Admission can omit the carrier for separate
+Place work outside its Project's ordinary route. Continue copies it or records Default if absent. Presence moves
+(`saved_turn_record` / `adopt_saved_records`) and terminal merges keep both carriers and resets across stale copies.
 An older reader ignores `owner_processing` / `metadata.processing` (rolling back loses only the tiers chosen since); for a role-named root (such as a Consciousness wake) switched via `action: "follow"` (`lead: {source: "main"}` with preserved `model_role`), an older server that does not honor explicit Main leads before `model_role` falls back to `model_role` on Continue — set an explicit route before rolling back if that turn must stay pinned to Main's model.
 
 `KIND_OWNER_MODEL` (`owner_model`) adds a typed mailbox wake with the internal text `owner_model`, no route value
