@@ -5,9 +5,8 @@ here the same measurement reaches Ouroboros when it writes book text,
 runs the commit gate's free checks before a paid reviewer and asks for codebase health.
 
 Each line says where its text goes. BIBLE.md, SYSTEM.md and the rendered Body Map are parts of the first request, the
-other prompts travel outside it: when one of them grew, the note states the size rule, whose totals only the lane
-measures. A book and a standalone document are read on demand (``ruled=False``), and a chapter past one default read is
-named.
+other prompts travel outside it: when one of them grew, the note states the size rule, which only the lane measures. A
+book and a standalone document are read on demand (``ruled=False``), and a chapter past one default read is named.
 """
 from __future__ import annotations
 
@@ -20,9 +19,9 @@ import pytest
 from ouroboros.reference_books import (
     BODY_MAP_TEXT,
     BOOK_ENTRYPOINTS,
-    SIZE_RULE,
     CHAPTER_BAND_RULE,
     CHAPTER_READ_LINES,
+    SIZE_RULE,
     STANDALONE_DOCS,
     UnmeasuredText,
     body_map_sizes,

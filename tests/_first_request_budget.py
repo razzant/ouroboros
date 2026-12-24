@@ -4,6 +4,8 @@ Each revision assembles it in Low, Max and Nano with its OWN code: the change as
 offline ``git archive``. The request also states facts of the computer that builds it: the hour, other servers' pids, the
 power source, free disk, the length of its own folder's path. One revision read twice would differ by them and the rule
 would blame the change, so both are unpacked into folders of one shape, no program is asked and every sensor stands still.
+A change that renames what the reading calls teaches it both names: a base it cannot assemble is unmeasured, and the size
+lane fails and says why.
 """
 from __future__ import annotations
 
@@ -29,30 +31,6 @@ import datetime, importlib, json, os, pathlib, subprocess, sys
 from types import SimpleNamespace
 
 repo_dir = pathlib.Path(sys.argv[1]).resolve()
-
-# Establish entry-point absence directly from the exported source BEFORE importing so that a
-# broken transitive dependency inside a present assembler propagates as UnmeasuredText instead
-# of being silently misclassified as "absent".
-_REQUIRED_ENTRYPOINTS = (
-    ("ouroboros/context.py", ("def _capture_context_core", "_build_context_fit_plan")),
-    ("ouroboros/context_fit.py", ("def build_context_fit_plan",)),
-    ("ouroboros/tool_policy.py", ("def initial_tool_schemas",)),
-    ("ouroboros/settings_integrity.py", ("def task_settings_scope", "def task_settings_snapshot")),
-    ("ouroboros/loop_messages.py", ("def context_facts_line",)),
-    ("ouroboros/context_measurement.py", ("def measure_main_fit",)),
-    ("ouroboros/send_clock.py", ("def main_clock_policy", "def render_clock_note")),
-)
-for _rel, _symbols in _REQUIRED_ENTRYPOINTS:
-    _p = repo_dir / _rel
-    if not _p.is_file():
-        print(json.dumps({"absent": True, "reason": f"missing entry file {_rel}"}))
-        raise SystemExit(0)
-    _src = _p.read_text(encoding="utf-8", errors="replace")
-    for _sym in _symbols:
-        if _sym not in _src:
-            print(json.dumps({"absent": True, "reason": f"missing entry symbol {_sym} in {_rel}"}))
-            raise SystemExit(0)
-
 sys.path.insert(0, str(repo_dir))
 
 def measure(tmp_root):
@@ -172,7 +150,7 @@ def _isolated_env() -> dict[str, str]:
     return env
 
 
-def _measure_tree(tree_dir: pathlib.Path, label: str) -> dict[str, str] | None:
+def _measure_tree(tree_dir: pathlib.Path, label: str) -> dict[str, str]:
     try:
         # The measured revision can cache SQLite handles until interpreter exit. Only then can Windows remove its data.
         with tempfile.TemporaryDirectory(prefix="ob-first-req-", suffix=".noindex") as profile:
@@ -192,8 +170,6 @@ def _measure_tree(tree_dir: pathlib.Path, label: str) -> dict[str, str] | None:
         data = json.loads(done.stdout.decode("utf-8").strip().splitlines()[-1])
     except (ValueError, IndexError) as exc:
         raise UnmeasuredText(f"{label}: first-request assembler returned unreadable output: {exc}") from exc
-    if isinstance(data, dict) and data.get("absent"):
-        return None
     if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
         raise UnmeasuredText(f"{label}: unexpected first-request payload: {str(data)[:200]}")
     names = (pathlib.Path(profile).name, tree_dir.parent.name)  # random, of one length: a reading's own, not the change's
@@ -231,9 +207,9 @@ def _unpack(repo: pathlib.Path, ref: str, folder: pathlib.Path) -> None:
 
 
 @functools.lru_cache(maxsize=8)
-def first_request_texts(repo: pathlib.Path, ref: str = "") -> dict[str, str] | None:
-    """The first request by mode (``low``, ``max``, ``nano``) as the checkout stands or at ``ref``; ``None`` for a
-    revision that has no such assembler, ``UnmeasuredText`` for one that has it and fails."""
+def first_request_texts(repo: pathlib.Path, ref: str = "") -> dict[str, str]:
+    """The first request by mode (``low``, ``max``, ``nano``) as the checkout stands or at ``ref``; ``UnmeasuredText``,
+    with the reason, for a revision this reading cannot assemble."""
     with tempfile.TemporaryDirectory(prefix="ob-ratchet-", suffix=".noindex") as root:
         folder = pathlib.Path(root) / "repo"
         folder.mkdir()

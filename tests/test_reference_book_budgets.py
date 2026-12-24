@@ -1,15 +1,16 @@
 """A change does not make what a mind is sent larger, and a book chapter stays within one read (the official line's rule).
 
-Two totals are compared between this change and the commit it started from. There is no stored number and no reserve, so
-text a change adds is paid in the same change by text that leaves (DEVELOPMENT "Paying down a size cap"):
+The change is compared with the commit it started from. There is no stored number and no reserve, so text a change adds is
+paid in the same change by text that leaves (DEVELOPMENT "Paying down a size cap"):
 
 - the assembled first request of a small task, ``messages`` and ``tools[]``, in Low, Max and Nano, each revision by its own
-  code (``tests/_first_request_budget.py``). BIBLE.md, ``prompts/SYSTEM.md``, the Body Map, the tool descriptions and the
-  host's own lines are its parts and have no limit of their own;
-- the prompts that request does not carry, together (every ``prompts/*.md`` but ``SYSTEM.md``).
+  code (``tests/_first_request_budget.py``), ends no larger. BIBLE.md, ``prompts/SYSTEM.md``, the Body Map, the tool
+  descriptions and the host's own lines are its parts and have no limit of their own;
+- the prompts that request does not carry (every ``prompts/*.md`` but ``SYSTEM.md``) end no larger together, not counting
+  what ``SYSTEM.md`` lost, so words moved out of every request into one of them cost nothing.
 
-A text there but unmeasurable, at the tip or at the base, is a failure, never a zero and never "absent". A book chapter is
-read on demand, so its limit is physical and needs no base (``reference_books.chapters_over_one_read``).
+A side that cannot be measured, whatever the reason, is a failure, never a zero and never "absent". A book chapter is read
+on demand, so its limit is physical and needs no base (``reference_books.chapters_over_one_read``).
 
 The opt-in ``size_ratchet`` lane is excluded from default local runs. ``OURO_SIZE_RATCHET_BASE_REF`` names the base; a run
 that names none (manual and tag CI) compares nothing. ``OURO_BOOK_GROWTH_MODE=approved`` is the repository owner's
@@ -59,67 +60,59 @@ def growth_base(repo: pathlib.Path, ref: str | None) -> str:
     return resolved.stdout.decode("ascii").strip() if resolved.returncode == 0 else ""
 
 
-def first_request(repo: pathlib.Path, mode: str, ref: str = "") -> dict[str, int] | None:
-    """The measured first request by its parts, as the checkout stands or at ``ref``."""
-    texts = first_request_texts(repo, ref)
-    return None if texts is None else request_parts(texts[mode])
+def first_requests(ref: str = "") -> dict[str, dict[str, int]]:
+    """The first request of each mode by its parts, as the checkout stands or at ``ref``."""
+    return {f"The first request ({mode.title()})": request_parts(text) for mode, text in first_request_texts(REPO, ref).items()}
 
 
-def other_prompts(repo: pathlib.Path, ref: str = "") -> dict[str, int]:
-    """The prompts the first request does not carry, by file. A base also counts what ``SYSTEM.md`` lost since: words
-    moved out of it into another prompt cost nothing."""
-    files = ruled_text_sizes(repo, "prompts", ref) or {}
-    if ref:
-        then, now = (sum((ruled_text_sizes(repo, "system", side) or {}).values()) for side in (ref, ""))
-        files["what left SYSTEM.md"] = max(0, then - now)
-    return files
+def other_prompts(ref: str = "") -> dict[str, dict[str, int]]:
+    """The prompts the first request does not carry, together, by file."""
+    return {"The prompts outside the first request": ruled_text_sizes(REPO, "prompts", ref) or {}}
 
 
-def _measured(measure, ref: str) -> dict[str, int] | None | UnmeasuredText:
-    try:
-        return measure(ref)
-    except UnmeasuredText as exc:  # there but unreadable: unknown, never absent
-        return exc
+def left_system(base: str) -> int:
+    """What ``SYSTEM.md`` lost since ``base``: words moved out of it into another prompt cost nothing."""
+    then, now = (sum((ruled_text_sizes(REPO, "system", ref) or {}).values()) for ref in (base, ""))
+    return max(0, then - now)
 
 
-def growth_verdict(name: str, base, tip, mode: str) -> tuple[bool, str]:
-    """``(passes, message)`` for one total, given by its parts; the message is empty when it did not grow and names the
-    parts that moved when it did. ``None`` is a revision whose code assembles no such request (one from before it, or
-    from before a rename of its functions), ``UnmeasuredText`` one that could not be measured: a tip that was not
-    measured, and a base there but unreadable, fail in every mode. An unknown size is never a size that fits, and an
-    unreadable base is never a base without the text."""
-    for side, value in (("tip", tip), ("base", base)):
-        if isinstance(value, UnmeasuredText) or (side == "tip" and value is None):
-            why = f" ({value})" if isinstance(value, UnmeasuredText) else ""
-            return False, f"{name} could not be measured at this change's {side}{why}, so its growth is unknown."
-    if base is None:
-        return True, f"{name} was compared with nothing: this change's base assembles no such request."
+def growth_verdict(name: str, base: dict, tip: dict, mode: str, paid: int = 0) -> tuple[bool, str]:
+    """``(passes, message)`` for one total, given by its parts at both sides; ``paid`` is what left ``SYSTEM.md`` for it.
+    The message is empty when the total owes nothing and names the parts that moved when it does."""
     before, after = sum(base.values()), sum(tip.values())
-    if after <= before:
+    if after - before <= paid:
         return True, ""
+    by = f"by {after - before} bytes ({before} -> {after})"
     if mode == "approved":
-        return True, f"{name} grows by {after - before} bytes; the repository owner allowed it (book-growth label)."
+        return True, f"{name} grows {by}; the repository owner allowed it (book-growth label)."
+    if mode == "warn":
+        return True, f"{name} grows {by}; advisory for outside contributors and forks."
     moved = sorted(((tip.get(part, 0) - base.get(part, 0), part) for part in {*base, *tip}), key=lambda row: (-abs(row[0]), row[1]))
-    return False, (f"{name} grew by {after - before} bytes ({before} -> {after}): "
-                   f"{', '.join(f'{part} {delta:+d}' for delta, part in moved[:8] if delta)}. A change ends it no larger than "
-                   "at its base, so pay with text that leaves it as DEVELOPMENT \"Paying down a size cap\" says (the "
-                   "owner's book-growth label on the pull request is the only exception).")
+    return False, (f"{name} grew {by}: {', '.join(f'{part} {delta:+d}' for delta, part in moved[:8] if delta)}."
+                   f"{f' SYSTEM.md lost {paid} in the same change.' if paid else ''} Pay with text that leaves in the same "
+                   "change, as DEVELOPMENT \"Paying down a size cap\" says (the owner's book-growth label on the pull "
+                   "request is the only exception).")
 
 
-def _assert_no_unapproved_growth(capsys, measured) -> None:
-    """``measured``: ``(name, annotated file, measure(ref))`` per total; growth fails unless the owner allowed it."""
+def _assert_no_unapproved_growth(capsys, path: str, measure, paid=lambda base: 0) -> None:
+    """Fails on each total of ``measure(ref)`` that grew by more than ``paid(base)``, unless allowed or advisory, and in
+    every mode on a side that cannot be measured: an unknown size is never one that fits, and never an absent text."""
     if not measures_one_change(os.environ):
         pytest.skip("a push to a release branch spans many changes; the rule measures one")
     base = growth_base(REPO, os.environ.get(BASE_REF_ENV))
     if not base:
         pytest.skip(f"{BASE_REF_ENV} names no base commit this clone holds, so this change cannot be measured")
     mode = (os.environ.get(MODE_ENV) or "block").strip()
+    try:
+        after, before, free = measure(""), measure(base), paid(base)
+    except UnmeasuredText as exc:
+        pytest.fail(f"The growth since {base[:12]} is unknown: {exc}")
     faults: list[str] = []
-    for name, path, measure in measured:
-        passes, message = growth_verdict(name, _measured(measure, base), _measured(measure, ""), mode)
+    for name, parts in after.items():
+        passes, message = growth_verdict(name, before[name], parts, mode, free)
         if message and passes:  # an annotation in the job log; a captured print would never reach it
             with capsys.disabled():
-                print(f"::notice file={path}::{message}")
+                print(f"::{'notice' if mode == 'approved' else 'warning'} file={path}::{message}")
         elif message:
             faults.append(message)
     assert not faults, f"Growth since {base[:12]}:\n" + "\n".join(faults)
@@ -127,15 +120,12 @@ def _assert_no_unapproved_growth(capsys, measured) -> None:
 
 @pytest.mark.size_ratchet
 def test_a_change_does_not_grow_the_first_request(capsys):
-    _assert_no_unapproved_growth(capsys, [
-        (f"The first request ({mode.title()})", "ouroboros/context.py",
-         lambda ref, mode=mode: first_request(REPO, mode, ref)) for mode in ("low", "max", "nano")])
+    _assert_no_unapproved_growth(capsys, "ouroboros/context.py", first_requests)
 
 
 @pytest.mark.size_ratchet
 def test_a_change_does_not_grow_the_other_prompts(capsys):
-    _assert_no_unapproved_growth(capsys, [
-        ("The prompts outside the first request", "prompts", lambda ref: other_prompts(REPO, ref))])
+    _assert_no_unapproved_growth(capsys, "prompts", other_prompts, left_system)
 
 
 @pytest.mark.size_ratchet
@@ -152,13 +142,9 @@ def test_every_book_chapter_fits_one_default_read():
 @pytest.mark.parametrize("base,tip,mode,passes,said", [
     ({"a": 1000}, {"a": 1001}, "", False, "grew by 1 bytes (1000 -> 1001): a +1."),  # an unknown mode is never a pass
     ({"a": 400, "b": 600}, {"a": 900, "c": 580}, "block", False, "(1000 -> 1480): b -600, c +580, a +500."),
-    ({"a": 1000}, {"a": 1480}, "approved", True, "grows by 480 bytes; the repository owner allowed it"),
+    ({"a": 1000}, {"a": 1480}, "warn", True, "grows by 480 bytes (1000 -> 1480); advisory"),
+    ({"a": 1000}, {"a": 1480}, "approved", True, "grows by 480 bytes (1000 -> 1480); the repository owner allowed it"),
     ({"a": 1000}, {"a": 100, "b": 900}, "block", True, ""),  # what one part gained another paid
-    (None, {"a": 5000}, "block", True, "was compared with nothing"),  # said, never a silent pass
-    ({"a": 1000}, None, "block", False, "could not be measured"),  # an unmeasured tip is unknown, never zero
-    ({"a": 1000}, None, "approved", False, "could not be measured"),
-    (UnmeasuredText("unreadable"), {"a": 1}, "approved", False, "at this change's base (unreadable)"),  # never "absent"
-    ({"a": 1000}, UnmeasuredText("denied"), "approved", False, "at this change's tip (denied)"),
 ])
 def test_growth_verdict(base, tip, mode, passes, said):
     verdict = growth_verdict("The first request (Nano)", base, tip, mode)
@@ -166,12 +152,68 @@ def test_growth_verdict(base, tip, mode, passes, said):
     assert (said in verdict[1] and verdict[1].startswith("The first request (Nano) ")) if said else verdict[1] == ""
 
 
+@pytest.fixture
+def a_measured_change(monkeypatch):
+    monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
+    monkeypatch.delenv(MODE_ENV, raising=False)
+    monkeypatch.setattr(sys.modules[__name__], "growth_base", lambda repo, ref: "base")
+
+
+@pytest.mark.parametrize("grown", ["low", "max", "nano"])
+def test_each_mode_of_the_first_request_is_held_by_itself(a_measured_change, monkeypatch, capsys, grown):
+    """What one mode saved does not pay for another: Nano carries thirteen tools, so a shorter description it does not
+    carry leaves its request as large as it was."""
+    monkeypatch.setattr(sys.modules[__name__], "first_requests", lambda ref="": {
+        mode: {"BIBLE.md": 100 if ref else 101 if mode == grown else 50} for mode in ("low", "max", "nano")})
+    with pytest.raises(AssertionError) as red:
+        test_a_change_does_not_grow_the_first_request(capsys)
+    assert f"{grown} grew by 1 bytes (100 -> 101): BIBLE.md +1." in str(red.value)
+    assert [mode for mode in ("low", "max", "nano") if f"{mode} grew" in str(red.value)] == [grown]
+
+
+@pytest.mark.parametrize("unread", ["", "base"], ids=["tip", "base"])
+def test_a_side_that_cannot_be_measured_is_unknown_even_when_growth_is_allowed(a_measured_change, monkeypatch, capsys, unread):
+    def first_requests(ref=""):
+        if ref == unread:
+            raise UnmeasuredText("abc: no answer")
+        return {"The first request (Low)": {"a": 1}}
+
+    monkeypatch.setenv(MODE_ENV, "approved")
+    monkeypatch.setattr(sys.modules[__name__], "first_requests", first_requests)
+    with pytest.raises(pytest.fail.Exception, match="unknown: abc: no answer"):
+        test_a_change_does_not_grow_the_first_request(capsys)
+
+
+def test_words_moved_out_of_system_cost_the_other_prompts_nothing(a_measured_change, tmp_path, monkeypatch, capsys):
+    repo = _book_repo(tmp_path, official=False)
+    (repo / "prompts").mkdir()
+    for name, text in {"SYSTEM.md": "one two three\n", "SAFETY.md": "safe\n"}.items():
+        (repo / "prompts" / name).write_text(text, encoding="utf-8", newline="\n")
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "two prompts")
+    monkeypatch.setattr(sys.modules[__name__], "REPO", repo)
+    monkeypatch.setattr(sys.modules[__name__], "growth_base", lambda repo, ref: "HEAD")
+
+    def red(**files):
+        for name, text in files.items():
+            (repo / "prompts" / f"{name}.md").write_text(text, encoding="utf-8", newline="\n")
+        try:
+            return test_a_change_does_not_grow_the_other_prompts(capsys)
+        except AssertionError as exc:
+            return str(exc)
+
+    assert red(SYSTEM="one two\n", SAFETY="safe three\n") is None
+    assert "grew by 11 bytes (5 -> 16): prompts/SAFETY.md +11. SYSTEM.md lost 6 in the same change." in red(SAFETY="safe three four\n")
+    # What SYSTEM.md itself gained is the first request's to pay, and a new prompt counts here.
+    assert "grew by 4 bytes (5 -> 9): prompts/NEW.md +4. Pay" in red(SYSTEM="one two three four\n", SAFETY="safe\n", NEW="new\n")
+
+
 def test_a_request_is_told_by_the_parts_that_add_up_to_it():
     import json
 
     text = json.dumps({"messages": [{"role": "system", "content": [{"text": "I am.\n## Tools\nУм\n"}, {"text": "# BIBLE.md\nP0\n"}]},
                                     {"role": "user", "content": "go"}],
-                       "tools": [{"function": {"name": "read_file"}}]}, ensure_ascii=False)
+                       "tools": [{"function": {"name": "read_file", "lines": 2000}}]}, ensure_ascii=False)
     parts = request_parts(text)
     assert sum(parts.values()) == len(text.encode("utf-8"))
     assert {name: size for name, size in parts.items() if name not in ("JSON", "tool read_file")} == {
@@ -195,18 +237,12 @@ def test_one_revision_read_twice_is_the_same_request(tmp_path, monkeypatch):
         assert first[mode] == second[mode], f"{mode}: read as two requests: {first_difference(first[mode], second[mode])}"
 
 
-def test_a_revision_without_the_assembler_is_absent_and_a_broken_one_is_unmeasured(tmp_path):
-    # Missing entry-point file -> None (a revision from before it).
-    absent_repo = tmp_path / "absent_repo"
-    (absent_repo / "ouroboros").mkdir(parents=True)
-    assert _measure_tree(absent_repo, "absent") is None
-
-    # Present entry-point files with a broken import behind them -> UnmeasuredText (never None).
-    broken_repo = tmp_path / "broken_repo"
-    (broken_repo / "ouroboros").mkdir(parents=True)
-    (broken_repo / "ouroboros" / "__init__.py").write_text("", encoding="utf-8")
-    (broken_repo / "ouroboros" / "context.py").write_text(
-        # A revision can cache an open SQLite handle until interpreter exit, including on a failed import.
+def test_a_revision_the_reading_cannot_assemble_is_unmeasured_and_says_why(tmp_path):
+    (tmp_path / "ouroboros").mkdir()
+    (tmp_path / "ouroboros" / "__init__.py").write_text("", encoding="utf-8")
+    with pytest.raises(UnmeasuredText, match="old: first-request assembler failed: .*context"):  # from before this code
+        _measure_tree(tmp_path, "old")
+    (tmp_path / "ouroboros" / "__init__.py").write_text(  # an import that fails while a database is still open
         "import atexit, os, pathlib, sqlite3\n"
         "db = pathlib.Path(os.environ['OUROBOROS_DATA_DIR']) / 'current.sqlite'\n"
         "conn = sqlite3.connect(db)\n"
@@ -214,23 +250,11 @@ def test_a_revision_without_the_assembler_is_absent_and_a_broken_one_is_unmeasur
         "def release():\n"
         "    conn.close()\n"
         "    if db.exists():\n"
-        "        pathlib.Path('db-at-exit').write_text(str(db), encoding='utf-8')\n"
-        "import ouroboros.missing_internal_dep\ndef _capture_context_core(): pass\n_build_context_fit_plan = None\n",
-        encoding="utf-8",
-    )
-    (broken_repo / "ouroboros" / "context_fit.py").write_text("def build_context_fit_plan(): pass\n", encoding="utf-8")
-    (broken_repo / "ouroboros" / "tool_policy.py").write_text("def initial_tool_schemas(): pass\n", encoding="utf-8")
-    (broken_repo / "ouroboros" / "settings_integrity.py").write_text(
-        "def task_settings_scope(): pass\ndef task_settings_snapshot(): pass\n", encoding="utf-8"
-    )
-    (broken_repo / "ouroboros" / "loop_messages.py").write_text("def context_facts_line(): pass\n", encoding="utf-8")
-    (broken_repo / "ouroboros" / "context_measurement.py").write_text("def measure_main_fit(): pass\n", encoding="utf-8")
-    (broken_repo / "ouroboros" / "send_clock.py").write_text(
-        "def main_clock_policy(): pass\ndef render_clock_note(): pass\n", encoding="utf-8"
-    )
-    with pytest.raises(UnmeasuredText, match="missing_internal_dep"):
-        _measure_tree(broken_repo, "broken")
-    witness = broken_repo / "db-at-exit"
+        "        pathlib.Path('db-at-exit').write_text(str(db), encoding='utf-8')\n", encoding="utf-8")
+    (tmp_path / "ouroboros" / "context.py").write_text("import ouroboros.missing_internal_dep\n", encoding="utf-8")
+    with pytest.raises(UnmeasuredText, match="broken: .*missing_internal_dep"):
+        _measure_tree(tmp_path, "broken")
+    witness = tmp_path / "db-at-exit"
     assert witness.exists(), "the child lost its database before releasing the handle"
     assert not pathlib.Path(witness.read_text(encoding="utf-8")).parent.exists()
 
@@ -519,46 +543,10 @@ def test_push_mode_reaches_the_size_lane_and_only_growth_fails(monkeypatch, caps
     monkeypatch.setenv("GITHUB_REF", PUSH_ENV["REF"])
     consumer = sys.modules[__name__]
     monkeypatch.setattr(consumer, "growth_base", lambda repo, ref: "base")
-    monkeypatch.setattr(consumer, "other_prompts", lambda repo, ref="": {"prompts/SAFETY.md": 100 if ref else tip})
+    monkeypatch.setattr(consumer, "other_prompts", lambda ref="": {"The prompts": {"prompts/SAFETY.md": 100 if ref else tip}})
+    monkeypatch.setattr(consumer, "left_system", lambda base: 0)
     if passes:
         test_a_change_does_not_grow_the_other_prompts(capsys)
-        assert ("allowed it" in capsys.readouterr().out) is (tip > 100)
     else:
         with pytest.raises(AssertionError, match="grew by 1 bytes"):
             test_a_change_does_not_grow_the_other_prompts(capsys)
-
-
-def test_words_moved_out_of_system_cost_the_other_prompts_nothing(tmp_path):
-    repo = _book_repo(tmp_path, official=False)
-    (repo / "prompts").mkdir()
-    for name, text in {"SYSTEM.md": "one two three\n", "SAFETY.md": "safe\n"}.items():
-        (repo / "prompts" / name).write_text(text, encoding="utf-8", newline="\n")
-    _git(repo, "add", "-A")
-    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "two prompts")
-
-    def verdict(**files):
-        for name, text in files.items():
-            (repo / "prompts" / f"{name}.md").write_text(text, encoding="utf-8", newline="\n")
-        return growth_verdict("The other prompts", other_prompts(repo, "HEAD"), other_prompts(repo), "block")
-
-    assert verdict(SYSTEM="one two\n", SAFETY="safe three\n") == (True, "")
-    passes, said = verdict(SAFETY="safe three four\n")  # more than SYSTEM.md lost
-    assert not passes and "grew by 5 bytes (11 -> 16): prompts/SAFETY.md +11, what left SYSTEM.md -6." in said
-    passes, said = verdict(SYSTEM="one two three four\n", SAFETY="safe\n", NEW="new\n")  # SYSTEM.md's own growth is the
-    assert not passes and "grew by 4 bytes (5 -> 9): prompts/NEW.md +4." in said  # request's, and a new prompt counts here
-
-
-@pytest.mark.parametrize("grown", ["low", "max", "nano"])
-def test_each_mode_of_the_first_request_is_held_by_itself(monkeypatch, capsys, grown):
-    """What one mode saved does not pay for another: Nano carries thirteen tools, so a shorter description it does not
-    carry leaves its request as large as it was."""
-    consumer = sys.modules[__name__]
-    monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
-    monkeypatch.delenv(MODE_ENV, raising=False)
-    monkeypatch.setattr(consumer, "growth_base", lambda repo, ref: "base")
-    monkeypatch.setattr(consumer, "first_request",
-                        lambda repo, mode, ref="": {"BIBLE.md": 100 if ref else 101 if mode == grown else 50})
-    with pytest.raises(AssertionError) as red:
-        test_a_change_does_not_grow_the_first_request(capsys)
-    assert str(red.value).count("grew by") == 1
-    assert f"The first request ({grown.title()}) grew by 1 bytes (100 -> 101): BIBLE.md +1." in str(red.value)

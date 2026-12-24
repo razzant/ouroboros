@@ -725,7 +725,7 @@ def change_brief_words(layer: str, *, packet: bool = True, retrieving: bool = Tr
     from ouroboros.owner_words import reviewer_words_material
     from ouroboros.review_words import words_material
     from ouroboros.preflight_receipts import execution_material
-    from ouroboros.reference_books import SIZE_RULE, CHAPTER_BAND_RULE
+    from ouroboros.reference_books import CHAPTER_BAND_RULE, SIZE_RULE
     from ouroboros.review import DIFF_PULSE_QUESTION
     from ouroboros.review_evidence import evidence_material
     from ouroboros.review_history_brief import history_material

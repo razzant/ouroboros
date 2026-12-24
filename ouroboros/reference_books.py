@@ -451,21 +451,21 @@ def read_book_section(book: ReferenceBook, title: str) -> BookView:
 # --------------------------------------------------------------------------- text balance
 # What each text weighs here, against HEAD and against the contribution base: a measurement, never a gate (BIBLE P3 c5).
 #
-# The size rule has two totals, and only the size lane measures them (``tests/test_reference_book_budgets.py``): the
-# first request a mind is sent, and the prompts that request does not carry, together. BIBLE.md, ``prompts/SYSTEM.md``
-# and the rendered Body Map are parts of the first request with no limit of their own: what one gains, any part of the
-# request may pay. Their size is shown here, beside the books' and the large standalone documents', which are read on
-# demand and stand under no rule but one: a book chapter fits one default ``read_file``.
+# The size rule has two totals, and only the size lane measures them (``tests/test_reference_book_budgets.py``): the first
+# request a mind is sent, and the prompts that request does not carry, together. BIBLE.md, ``prompts/SYSTEM.md`` and the
+# rendered Body Map are parts of the first request with no limit of their own: what one gains, any part of the request may
+# pay. The size of each is shown here, beside the books' and the large standalone documents', which are read on demand and
+# stand under no rule but one: a book chapter fits one default ``read_file``.
 # A text has three states in a revision: absent (a fact), there but unreadable (``UnmeasuredText``: unknown, never
 # absent and never smaller) and measured. The Map of an earlier side is that revision's books rendered by the running
 # code: a comparison of sources.
 
 SIZE_RULE = (
-    "A change ends two totals no larger than they were at its base: the first request a mind is sent (messages and "
-    "tools[] of a small task, in Low, Max and Nano each) and, together, the prompts it does not carry (prompts/*.md but "
-    "SYSTEM.md; what moved there out of SYSTEM.md is free). BIBLE.md, SYSTEM.md and the Body Map have no limit of their "
-    "own: what one gains, text that leaves any part of the request pays, never a lost fact (DEVELOPMENT \"Paying down a "
-    "size cap\"). These lines do not measure the totals; the size lane does, given a contribution base. The owner's "
+    "Two totals end no larger than at a change's base: the first request a mind is sent (messages and tools[] of a small "
+    "task, in Low, Max and Nano each) and, together, the prompts it does not carry (prompts/*.md but SYSTEM.md), not "
+    "counting what SYSTEM.md lost. BIBLE.md, SYSTEM.md and the Body Map have no limit of their own: what one gains, "
+    "obsolete text that leaves any part of the request pays, never a lost fact (DEVELOPMENT \"Paying down a size cap\"). "
+    "These lines show sizes and do not measure the totals; the size lane does, given a contribution base. The owner's "
     "book-growth label can allow a growth; local commits are not blocked."
 )
 # One default ``read_file``: its line window (the tool's ``max_lines`` default) and its result limit in characters
