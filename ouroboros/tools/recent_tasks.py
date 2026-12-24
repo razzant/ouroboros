@@ -437,8 +437,8 @@ def recent_tasks_page(
             )
             if record is not None:
                 if restricted:
-                    # A restricted actor gets no cross-focus catalogue (see
-                    # _handle_live_roots); a root's authored focus is part of it.
+                    # A restricted actor's page names no other work's focus (a
+                    # confirmed place reads the running ones in live_roots).
                     record.pop("focus", None)
                 entries.append(("task", record))
             else:
@@ -526,7 +526,7 @@ def recent_tasks_page(
 
 
 def _restricted_actor(ctx: ToolContext) -> bool:
-    """Children and Presence actors hold no cross-focus catalogue."""
+    """Children and Presence actors hold no other work's retained focus or review source (``live_roots`` has its own rule)."""
     from ouroboros.tool_access_roots import scoped_read_actor
 
     return scoped_read_actor(ctx) in {"child", "place", "unverified_place"}

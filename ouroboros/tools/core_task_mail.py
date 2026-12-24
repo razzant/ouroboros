@@ -28,8 +28,8 @@ def ended_work_facts(ctx: ToolContext, task_id: str, data: dict | None = None) -
     Presence retry, a retry under another id) by the id its own record lives under, with that record's status, or that
     it has no record yet; else that no continuation is recorded. ``data`` is its effective record when already read; a
     work counts as ended when that record has a final status or is its retry's. Empty for a work not ended or unread,
-    when any read fails, and for a focus with no cross-focus catalogue (a place's; a helper's outside its own tree):
-    the refusal stands without it."""
+    when any read fails, and for a focus with no cross-focus catalogue (a place's nothing confirms; a helper's outside
+    its own tree): the refusal stands without it."""
     try:
         return _ended_work_facts(ctx, task_id, data)
     except Exception:
