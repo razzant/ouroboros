@@ -379,6 +379,10 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # edit_text, edit_batch and apply_patch whose first write the disk refused: nothing of the call landed. An execution
     # failure like its sibling EDIT_OPS_PARTIAL_WRITE_FAILED, never a refusal of the arguments.
     "EDIT_OPS_WRITE_FAILED": (True, "error"),
+    # previous_versions.py: what a person's file held could not be kept, so the file tool changed nothing (the disk's
+    # answer again); on Cyber Pro and for a command the work went on, and a line in its result says so.
+    "PREVIOUS_VERSION_ERROR": (True, "error"),
+    "PREVIOUS_VERSION_NOT_KEPT": (False, "ok"),
     # mcp_oauth: a remote MCP server that needs the owner's sign-in ran nothing; the substrate cannot serve the call yet.
     "MCP_AUTH_REQUIRED": (True, "unavailable"),
     # start_task / schedule_followup / manage_schedules: owner_words not found verbatim in my human's words that reached

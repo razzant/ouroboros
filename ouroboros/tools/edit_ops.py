@@ -840,6 +840,11 @@ def _commit_edits(
         if source_tool != "apply_patch" and not any(work_domain.is_work(targets[rel]) for rel in contents):
             local_edit = confirm_local_text_edit(ctx, repair, [(targets[rel], originals[rel], text)
                                                                for rel, text in contents.items()])
+    from ouroboros.previous_versions import keep
+
+    previous, refused = keep(ctx, [(bindings[rel], text) for rel, text in contents.items()])
+    if refused:
+        return refuse(f"{refused} Nothing was written.")
     # Every explicit deletion first stores the file's exact current bytes as an
     # immutable task artifact. A failed capture refuses the whole patch.
     recovery: List[str] = []
@@ -863,12 +868,14 @@ def _commit_edits(
     facts = shelf_facts(binding, contents, created, deletes)
 
     def partial(rel: str, detail: str, unread: bool = False) -> str:
-        return _partial_write_failure(ctx, changed, source_tool, tag, detail, binding, recovery=recovery,
+        touched = [*changed, *([rel] if unread else [])]
+        kept = [previous[targets[name]] for name in touched if targets.get(name) in previous]
+        return _partial_write_failure(ctx, changed, source_tool, tag, detail, binding, recovery=[*kept, *recovery],
                                       pending=order[order.index(rel) + 1:], facts=facts, unread=unread)
 
     for rel in order:
         try:
-            _delete_edit_target(targets[rel]) if rel in deletes else land_bytes(targets[rel], contents[rel])
+            _delete_edit_target(targets[rel]) if rel in deletes else land_bytes(ctx, targets[rel], contents[rel])
         except Exception as e:  # noqa: BLE001 - surface the failed path
             landed = rel in contents and landed_despite(targets[rel], originals.get(rel))
             changed += [rel] if landed else []
@@ -887,7 +894,7 @@ def _commit_edits(
     if repair:
         advance_repair_expected_hash(repair.state_drive_root, constraint, task_id=ctx.task_id, local_edit=local_edit)
     footer = _finish_mutation(ctx, changed, source_tool, binding, facts)
-    body = [*head(changed),
+    body = [*head(changed), *(previous[targets[rel]] for rel in contents if targets[rel] in previous),
             *(f"Context after {rel}:\n{numbered_edit_preview(text, sites[rel] or [0])}" for rel, text in contents.items()),
             *(["Recovery copies:\n" + "\n".join(recovery)] if recovery else []), *registered]
     if unchanged:

@@ -86,7 +86,7 @@ def _bounded_paths(key: str, paths: List[str], budget: int) -> tuple:
 
 def _with_path_facts(ctx: ToolContext, tool_name: str, text: str, base: pathlib.Path,
                      changed: List[str], unchanged: List[str] = (), created: List[str] = (),
-                     logical_root: str = "", versions: Optional[Dict[str, str]] = None) -> str:
+                     logical_root: str = "", versions: Optional[Dict[str, str]] = None, registered: bool = False) -> str:
     """The editor's typed receipt of what its call did to its targets: ``changed_paths``, the files it wrote or deleted
     exactly as its binding resolved them at write time, and ``unchanged_paths``, those it found already holding their
     exact bytes, both relative to ``resolved_root`` (the binding's resolved base). A writer that knows more says it:
@@ -95,17 +95,22 @@ def _with_path_facts(ctx: ToolContext, tool_name: str, text: str, base: pathlib.
     left (``version_witness`` on the shelf, ``"deleted"`` on explicit delete, or the already-measured digest of the copy
     automatic capture retained across workspace and ``user_files``; "" where none was recorded). A reader takes production from this
     receipt, never from the call's arguments resolved again later: a link retargeted since the write would name a
-    file the call never touched (Astra, 10 Nov 2026). Beyond the typed-result byte budget a list says it is
-    incomplete; an omitted path is never inferred. The text keeps its own classification."""
+    file the call never touched (Astra, 10 Nov 2026). ``registered`` says that the call put its ``user_files`` write
+    among the task's results (``artifact_registered``), whatever its text shows. Beyond the typed-result byte budget a
+    list says it is incomplete; an omitted path is never inferred. The text keeps its own classification."""
     if not changed and not unchanged:
         return text
     from ouroboros.tools.tool_result import LegacyTextResultAdapter, _publish_tool_result, _replace_tool_result
+
+    def publish(meta: Dict[str, object]) -> str:
+        return _publish_tool_result(ctx, _replace_tool_result(LegacyTextResultAdapter.from_text(tool_name, text), meta_updates={
+            **meta, **({"artifact_registered": True} if registered else {})}))
 
     root = str(base)
     budget = _RECEIPT_BYTES - len(json.dumps(root, ensure_ascii=True)) - 128  # keys and counts
     budget -= len(json.dumps(logical_root, ensure_ascii=True)) + 64 if logical_root else 0  # its own and the facts' keys
     if budget <= 0:  # no room even to name the base: no receipt, so its reader names the gap
-        return text
+        return publish({}) if registered else text
     changed_meta, used = _bounded_paths("changed_paths", list(changed), min(_PATH_LIST_BYTES, budget))
     unchanged_meta, more = _bounded_paths("unchanged_paths", list(unchanged), min(_PATH_LIST_BYTES, budget - used)) \
         if unchanged else ({}, 0)
@@ -121,9 +126,7 @@ def _with_path_facts(ctx: ToolContext, tool_name: str, text: str, base: pathlib.
     if versions is not None and kept:
         vbudget = max(0, left - 48)  # "changed_versions" + optional omitted-count key overhead
         facts.update(_bounded_paths("changed_versions", [versions.get(rel, "") for rel in kept], vbudget)[0])
-    return _publish_tool_result(ctx, _replace_tool_result(LegacyTextResultAdapter.from_text(tool_name, text),
-                                                          meta_updates={"resolved_root": root, **changed_meta,
-                                                                        **unchanged_meta, **facts}))
+    return publish({"resolved_root": root, **changed_meta, **unchanged_meta, **facts})
 
 
 def version_witness(content: Optional[str] = None, target: Optional[pathlib.Path] = None,
@@ -145,23 +148,34 @@ def version_witness(content: Optional[str] = None, target: Optional[pathlib.Path
     return f"stat:{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}"
 
 
-def land_bytes(target: pathlib.Path, content: str, *, append: bool = False) -> Optional[os.stat_result]:
+def land_bytes(ctx: ToolContext, target: pathlib.Path, content: str, *, append: bool = False) -> Optional[os.stat_result]:
     """Write one admitted file for any writer.
 
     A work-domain path is written AS THE WORK DOMAIN (``work_domain.write_text``): the pinned container resolves and
     opens it and makes its parent folder, so an employee's ancestor swap reaches only the work domain and never a
     service root the mapping does not carry. Any other path has its folder made and takes an exact atomic overwrite,
     or an append, which is intentionally not atomized. An append answers the written regular file's stat when it is
-    observable (from the open handle on POSIX, else after close on Windows, where NTFS finalizes mtime on close)."""
+    observable (from the open handle on POSIX, else after close on Windows, where NTFS finalizes mtime on close).
+    What it left is this work's own version, never a person's (``previous_versions``)."""
     from ouroboros import work_domain
+    from ouroboros.previous_versions import remember_appended, remember_landed
 
+    data = content.encode("utf-8")
+    if not append:
+        if work_domain.is_work(target):
+            work_domain.write_text(target, content)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            write_text_atomic(target, content)
+        remember_landed(ctx, target, hashlib.sha256(data))
+        return None
+    if work_domain.present(target) is False:
+        remember_landed(ctx, target, hashlib.sha256())  # a file it makes chunk by chunk
+    remember_appended(ctx, target, data)
     if work_domain.is_work(target):
-        work_domain.write_text(target, content, append=append)
+        work_domain.write_text(target, content, append=True)
         return None
     target.parent.mkdir(parents=True, exist_ok=True)
-    if not append:
-        write_text_atomic(target, content)
-        return None
     with target.open("a", encoding="utf-8", newline="") as fh:
         fh.write(content)
         fh.flush()
@@ -213,6 +227,7 @@ def register_user_file(ctx: ToolContext, target: pathlib.Path, rel: str, facts: 
     record = copy_file_to_task_artifacts(ctx, target, kind="user_file")
     if not record:
         raise OSError("user file recovery copy was not registered")
+    facts["registered"] = True
     if record.get("sha256"):
         facts.setdefault("versions", {})[rel] = f"sha256:{record['sha256']}"
     return f"ARTIFACT_OUTPUTS: registered user file -> artifact_store:{record['name']}"
@@ -257,6 +272,7 @@ class NonRepoWriteReceipt:
         self.landed: List[Tuple[str, bool, str]] = []
         self.unchanged: List[str] = []
         self._captured: Dict[str, str] = {}
+        self.registered = False
 
     def _entry_key(self, target: pathlib.Path) -> Optional[str]:
         """Receipt spelling for one resolved target: relative to ``self.base`` when inside it, else the concrete
@@ -282,7 +298,7 @@ class NonRepoWriteReceipt:
         fails after changing its target records that target without a version beside its error."""
         rel = self._entry_key(target)
         if rel is None:
-            land_bytes(target, body, append=append)
+            land_bytes(self.ctx, target, body, append=append)
             return True
         if self.shelf and ((body == "" and target.is_file() and not target.is_symlink()) if append
                            else _holds_exactly(target, body)):
@@ -290,7 +306,7 @@ class NonRepoWriteReceipt:
             return False
         before = self._stamp(target)
         try:
-            stat_info = land_bytes(target, body, append=append)
+            stat_info = land_bytes(self.ctx, target, body, append=append)
         except BaseException:
             after = self._stamp(target) if self.receipted else False
             if False not in (before, after) and after is not None and after != before:
@@ -311,6 +327,7 @@ class NonRepoWriteReceipt:
             return (f"⚠️ ARTIFACT_OUTPUT_ERROR: {rel_path} WAS written but its user artifact registration failed: {exc}",
                     False)
         self._captured.update(facts.get("versions") or {})
+        self.registered = True
         return f"{ok_text}\n{line}", True
 
     def publish(self, text: str, *, failed: bool = False) -> str:
@@ -329,6 +346,7 @@ class NonRepoWriteReceipt:
             created=[rel for rel, new, _version in self.landed if new],
             logical_root=self.normalized,
             versions=versions,
+            registered=self.registered,
         )
 
 
@@ -399,8 +417,15 @@ def _repo_write(ctx: ToolContext, items: List[Dict[str, str]], binding_items: Se
         if refusal:
             return publish_no_effect(ctx, refusal, tool_name="write_file")
 
+    from ouroboros.previous_versions import keep
+
+    # An append leaves the former bytes where they are: the beginning of the file.
+    previous, refused = keep(ctx, () if append else [(b, item["content"]) for item, b in zip(items, binding_items)])
+    if refused:
+        return publish_no_effect(ctx, f"{refused} Nothing was written.", tool_name="write_file")
     written: List[str] = []
     said: List[str] = []
+    kept: List[str] = []
     unchanged: List[str] = []  # already held exactly this content: not rewritten, not captured as a new result
     diffs: List[str] = []
     broken = ""
@@ -413,8 +438,9 @@ def _repo_write(ctx: ToolContext, items: List[Dict[str, str]], binding_items: Se
             before = work_domain.read_text(target) if not append and work_domain.exists(target) else None
         except Exception:  # noqa: BLE001 - a file nobody can read has no diff to show
             before = None
+        kept += [previous[target]] if target in previous else []  # said of a failed write too: it may have begun
         try:
-            land_bytes(target, content, append=append)
+            land_bytes(ctx, target, content, append=append)
         except Exception as exc:  # noqa: BLE001 - the disk's answer; what landed before it stands and is said
             later = [other["path"] for other in items[index:]]
             broken = (f"⚠️ FILE_WRITE_ERROR on '{item['path']}': {exc}" + (f"\nNot attempted: {', '.join(later)}." if later else "")
@@ -428,7 +454,7 @@ def _repo_write(ctx: ToolContext, items: List[Dict[str, str]], binding_items: Se
     if unchanged and not written and not broken:
         return _unchanged_result(ctx, [f"{binding.root}:{rel}" for rel in unchanged], binding.base_path)
     facts = shelf_facts(binding, {})
-    lines = [(broken or f"✅ Written {len(said)} file(s): ") + (", ".join(said) or "(none)")]
+    lines = [(broken or f"✅ Written {len(said)} file(s): ") + (", ".join(said) or "(none)"), *kept]
     lines += [_finish_mutation(ctx, written, "write_file", binding, facts)] if written else []
     lines += [f"Unchanged, not rewritten (already held exactly this content): {', '.join(unchanged)}"] if unchanged else []
     lines += [f"⚠️ SYNTAX_GUARD_BYPASSED (force=true): {'; '.join(forced)}"] if forced else []
