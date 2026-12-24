@@ -391,8 +391,9 @@ def apply_runtime_provider_defaults(settings: dict) -> tuple[dict, bool, list[st
     provider whose built-in key serves a saved id is respelled onto that provider's prefix
     (``migrate_model_value``: the same model, ``openai/x`` -> ``openai::x``), each entry of the
     Fallbacks chain on its own: its place owns an account pin and a tier, so order and repeats
-    stay. A provider reached only through named connections names no key such a respelling could
-    pay with, so its saved ids stay as written. Unauthored slots already hold their
+    stay, and a chain its box runs on this computer holds no route to respell. A provider reached
+    only through named connections names no key such a respelling could pay with, so its saved
+    ids stay as written. Unauthored slots already hold their
     ``provider_slot_proposals`` (the loader); a saved value — blank, former default or a
     route without access — stays as written, honestly unavailable when unreachable."""
     from ouroboros.provider_models import proposal_connection
@@ -402,6 +403,8 @@ def apply_runtime_provider_defaults(settings: dict) -> tuple[dict, bool, list[st
     provider = _exclusive_direct_remote_provider(normalized)
     if provider and proposal_connection(provider, normalized) == "":
         for key in _ALL_MODEL_SLOT_KEYS:
+            if key == "OUROBOROS_MODEL_FALLBACKS" and _truthy_setting(normalized.get("USE_LOCAL_FALLBACK")):
+                continue
             saved = _parse_model_list(_setting_text(normalized, key))
             spelled = [migrate_model_value(provider, model) for model in saved]
             if spelled != saved:
