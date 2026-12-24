@@ -201,8 +201,8 @@ _OBJECTIONS = re.compile(r'"objections"\s*:')
 _FENCE_AND_BLANKS = "` \r\n\t"  # what may follow the reply object
 
 
-def _reply_object(text: str) -> tuple[Optional[Dict[str, Any]], bool]:
-    """The reply object in a participant's text, and whether another, different one stands before it: scanning
+def _reply_object(text: str) -> tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+    """The reply object in a participant's text, and the different ones that stand before it: scanning
     every ``{``, the last JSON object that carries at least one of ``prose`` / ``objections`` / ``withdrawn``
     (the contract: nothing after it). A quoted ``done_when`` row, a fenced example or any other object is not a
     reply; nesting deeper than the decoder can follow is no object either, never a crash. Once a reply object has
@@ -220,8 +220,8 @@ def _reply_object(text: str) -> tuple[Optional[Dict[str, Any]], bool]:
             start = end - 1  # an object inside a reply is a part of it
         start = raw.find("{", start + 1)
     if not found or (broken and tail.strip(_FENCE_AND_BLANKS)):
-        return None, False
-    return found[-1], any(value != found[-1] for value in found)
+        return None, []
+    return found[-1], [value for value in found if value != found[-1]]
 
 
 def _own_id(value: Any) -> str:
@@ -233,16 +233,18 @@ def _own_id(value: Any) -> str:
 def parse_reply(text: str) -> tuple[Optional[Dict[str, Any]], str]:
     """A participant's reply → ``({prose, objections[{id,text}], withdrawn[{id,why}]}, "")``
     or ``(None, error)``: no reply object at all. One it began and broke is still read (``_damaged_reply``). Of
-    several different ones the last is the reply, everybody reads the whole text, and nothing in it withdraws an
-    objection: a withdrawal it quotes would close what the participant keeps."""
+    several different ones the host cannot tell the reply from a quote or a draft: everybody reads the whole text,
+    every objection in it stands (of one id the last wording) and nothing in it withdraws one."""
     raw = str(text or "")
-    payload, several = _reply_object(raw)
+    payload, others = _reply_object(raw)
     reply, error = _read_reply(payload) if payload is not None else (
         None, "no reply object found (no JSON object carrying prose, objections or withdrawn)")
     if reply is None:
         return _damaged_reply(raw, error)
-    return _told_whole(raw, payload.get("objections"), ["withdrawn"], "the text holds several reply objects; read it") \
-        if several else (reply, "")
+    if not others:
+        return reply, ""
+    listed = [item for value in (*others, payload) if isinstance(value.get("objections"), list) for item in value["objections"]]
+    return _told_whole(raw, listed, ["withdrawn"], "the text holds several reply objects; read it")
 
 
 def _told_whole(raw: str, listed: Any, lost: List[str], reason: str) -> tuple[Dict[str, Any], str]:

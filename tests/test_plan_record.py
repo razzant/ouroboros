@@ -127,10 +127,10 @@ def test_one_bare_quote_loses_neither_the_text_nor_its_objections_and_withdraws_
     assert "two\nlines" in lines["prose"] and lines["objections"] == [{"id": "o3", "text": "a\nb"}]  # raw line breaks
 
 
-def test_a_quoted_withdrawal_closes_nothing_and_the_last_reply_object_is_the_reply():
+def test_a_quoted_withdrawal_closes_nothing_and_every_objection_of_several_replies_stands():
     """A participant quoted a withdrawal it rejects before its own reply, and the objection it keeps was closed. Of
-    several different reply objects the last raises its objections, the whole text is what everybody reads, and none
-    withdraws; the same object said twice is one reply."""
+    several different reply objects every objection stands, wherever the quote is, the whole text is what everybody
+    reads, and none withdraws; the same object said twice is one reply."""
     quoted = '{"withdrawn": [{"id": "o1", "why": "fixed"}]}'
     own = '{"prose": "I keep o1.", "objections": [{"id": "o2", "text": "two locks"}], "withdrawn": [{"id": "o3", "why": "gone"}]}'
     text = f"They propose {quoted}, which I reject.\n{own}"
@@ -140,6 +140,10 @@ def test_a_quoted_withdrawal_closes_nothing_and_the_last_reply_object_is_the_rep
     held = _record([_participant(SEAT_A, reply={"objections": [{"id": "o1", "text": "low"}]})])
     record = _record(held["asks"][0]["participants"], [_participant(SEAT_A, reply=reply)])
     assert {item["id"] for item in pr.open_objections(record)} == {"o1", "o2"}
+    after, error = pr.parse_reply(f'{own}\nAs asked: {{"prose": "...", "objections": [], "withdrawn": []}}')
+    assert error == "" and after["objections"] == [{"id": "o2", "text": "two locks"}] and after["withdrawn"] == []
+    draft, error = pr.parse_reply('{"objections": [{"id": "o2", "text": "a lock?"}, {"id": "o4", "text": "no test"}]}\n' + own)
+    assert error == "" and draft["objections"] == [{"id": "o2", "text": "two locks"}, {"id": "o4", "text": "no test"}]
     once, error = pr.parse_reply(f"{own}\n```json\n{own}\n```")
     assert error == "" and once["prose"] == "I keep o1." and once["withdrawn"] == [{"id": "o3", "why": "gone"}]
     assert pr.parse_reply(json.dumps({"prose": "see", "objections": [{"id": "o1", "text": quoted}]}))[0]["withdrawn"] == []
