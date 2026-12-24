@@ -877,7 +877,7 @@ def _web_search(ctx: ToolContext, query: str, model: str = "", search_context_si
     # A model this call names is mandatory (per_call); an empty one is an ordinary omission.
     call_model = str(model or "").strip()
     route = resolve_web_search_route(model=call_model or None, per_call=bool(call_model))
-    tried, ran = [], {}
+    tried, adapter = [], None
     preference = resolve_processing_preference("websearch")
     unavailable = (f"web_search unavailable: no configured built-in route can send {call_model}, the model this call "
                    "named (route.unavailable says why); omit model to use the configured Source and Model."
@@ -909,9 +909,9 @@ def _web_search(ctx: ToolContext, query: str, model: str = "", search_context_si
                 elif leg["source"] == "deepseek":
                     raw = _web_search_deepseek(ctx, query, **named)
                 elif "extension_source" in route:
-                    raw, ran = search_sources.search(ctx, route, query, _execute_result)
+                    raw, adapter = search_sources.search(ctx, route, query, _execute_result)
                     if raw is None:
-                        return ran  # its runner's own typed result: no adapter ran, or the owner's Stop met it there
+                        return adapter  # the runner's refusal, or a projected report carrying its Stop
                     leg = (route["legs"] + route["unavailable"])[0]  # as judged for this call
                 else:
                     raw = _web_search_ddgs(query)
@@ -941,8 +941,9 @@ def _web_search(ctx: ToolContext, query: str, model: str = "", search_context_si
         _search_progress(ctx, f"⚠️ Web search outcome unknown ({last}); no further attempt or fallback was sent")
     elif result.get("reason_code") == "deadline_exhausted":
         _search_progress(ctx, "⚠️ Web search stopped: the owner deadline leaves no dispatch window")
-    elif result.get("reason_code") in {"query_limit", "argument_invalid"}:  # refused here; nothing was sent
-        _search_progress(ctx, f"⚠️ Web search not sent: {last} does not accept this query as written")
+    elif result.get("reason_code") in {"query_limit", "argument_invalid"}:
+        phase = "not sent" if adapter is None else "rejected"  # an adapter's limit report does not prove a local refusal
+        _search_progress(ctx, f"⚠️ Web search {phase}: {last} does not accept this query as written")
     elif result.get("reason_code") in search_sources.NOT_SENT:
         _search_progress(ctx, f"⚠️ Web search not sent: {last} is not ready; see Settings › Models › Web search")
     elif "error" in result and tried:
@@ -955,13 +956,12 @@ def _web_search(ctx: ToolContext, query: str, model: str = "", search_context_si
     text = json.dumps({**result, "route": route, "legs_tried": tried,
                        "backend_errors": [leg["error"] for leg in tried if "error" in leg],
                        **({"named_connections": named} if named else {})}, ensure_ascii=False, indent=2)
-    if "error" not in result and not ran:
+    if "error" not in result and adapter is None:
         return text
-    from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
+    from ouroboros.tools.tool_result import _publish_tool_result
 
     # The cascade projects the result; custody of an unknown provider outcome stays where it was recorded.
-    status, code = ("error", "TOOL_ERROR") if "error" in result else ("ok", "OK")
-    return _publish_tool_result(ctx, ToolResult(status=status, code=code, text=text, meta=ran))
+    return _publish_tool_result(ctx, search_sources.project_result(text, adapter, failed="error" in result))
 
 
 _SOURCE_LABELS = {"openai": "OpenAI", "openrouter": "OpenRouter", "anthropic": "Anthropic", "ddgs": "DDGS",
@@ -982,11 +982,10 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("web_search", {
             "name": "web_search",
             "description": (
-                'Search with the configured Source and Model (a blank Model uses the recommended one). Verify key facts '
-                'in the summary by opening its sources with browse_page. Auto uses eligible built-in routes; an '
-                'explicit Source is strict. A skill Source receives only the query and takes no model. A supplied model '
-                'is mandatory; under Auto a bare id may use another provider of that model. Tools from skills, '
-                'MCP and browsers are separate choices.'
+                'Search with the configured Source and Model (blank Model uses the recommendation). Verify key facts '
+                'with browse_page on the sources. Auto uses eligible built-ins; a named Source is strict. A skill '
+                'gets only the query argument plus normal extension context and takes no model. A supplied model '
+                'is mandatory; Auto may try its bare id on another provider. Tools from skills, MCP and browsers are separate.'
             ),
             "parameters": {"type": "object", "properties": {
                 "query": {"type": "string", "description": "A single focused search query (split compound asks into separate calls)."},

@@ -263,6 +263,8 @@ def _merge_settings_payload(current: Dict[str, Any], body: Dict[str, Any],
         # Keep legacy blanks on disk; a newly chosen local/default mode must actually override the launch mode.
         if value is None or isinstance(value, str) and not value.strip():
             value = EXPLICIT_EMPTY_CHOICES.get(key, "" if key in EXPLICIT_BLANK_KEYS else value)
+        elif key == search_sources.SOURCE_KEY and isinstance(value, str) and search_sources.is_skill_source(source := value.strip()):
+            value = source
         choices[key] = value
     if "OUROBOROS_CONTEXT_MODE" in choices:
         choices["OUROBOROS_CONTEXT_MODE"] = normalize_context_mode(choices["OUROBOROS_CONTEXT_MODE"])

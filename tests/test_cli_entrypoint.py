@@ -72,15 +72,15 @@ def test_settings_set_shows_who_a_skill_search_sends_to_and_saves_it_only_with_t
             calls.append((method, path, body))
             if method == "POST":
                 return {"status": "saved"}
-            source = {"id": "plugin:finder", "status": status, "recipient": "https://finder.example"}
+            source = {"id": "plugin:Finder", "status": status, "recipient": "https://finder.example"}
             if status == "needs_confirmation":
                 source["confirmation_token"] = "binding-1"
             return {"extension_source": source}
 
     monkeypatch.setattr(cli, "_client", lambda _args: FakeClient())
-    assert cli.main(["settings", "set", "OUROBOROS_WEBSEARCH_BACKEND", "plugin:finder", *extra]) == code
-    preview = [("GET", "/api/settings?websearch_preview=1&backend=plugin%3Afinder", None)]
-    save = [("POST", "/api/settings", {"OUROBOROS_WEBSEARCH_BACKEND": "plugin:finder", **posted})] if posted is not None else []
+    assert cli.main(["settings", "set", "OUROBOROS_WEBSEARCH_BACKEND", '" plugin:Finder "', *extra]) == code
+    preview = [("GET", "/api/settings?websearch_preview=1&backend=plugin%3AFinder", None)]
+    save = [("POST", "/api/settings", {"OUROBOROS_WEBSEARCH_BACKEND": "plugin:Finder", **posted})] if posted is not None else []
     assert calls == preview + save
     shown = capsys.readouterr()
     assert ("--confirm binding-1" in shown.err and "https://finder.example" in shown.out) is (code == 1)
@@ -112,7 +112,7 @@ def test_settings_set_refuses_unverified_skill_search_without_writing(monkeypatc
     assert reason in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("source", ["auto", "ddgs", "openrouter"])
+@pytest.mark.parametrize("source", ["auto", "ddgs", "openrouter", '" DDGS "'])
 def test_settings_set_keeps_builtin_search_writes_compatible(monkeypatch, source):
     from ouroboros import cli
 
@@ -124,7 +124,7 @@ def test_settings_set_keeps_builtin_search_writes_compatible(monkeypatch, source
 
     monkeypatch.setattr(cli, "_client", lambda _args: SimpleNamespace(request=request))
     assert cli.main(["settings", "set", "OUROBOROS_WEBSEARCH_BACKEND", source]) == 0
-    assert calls == [("POST", "/api/settings", {"OUROBOROS_WEBSEARCH_BACKEND": source})]
+    assert calls == [("POST", "/api/settings", {"OUROBOROS_WEBSEARCH_BACKEND": source.strip('"')})]
 
 
 @pytest.mark.parametrize("argv,handler,fields", [

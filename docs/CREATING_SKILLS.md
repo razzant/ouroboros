@@ -307,11 +307,9 @@ yourself. Return `{text}`, `{text:"", status:"no_speech"}` or
 512 KiB route cap. The recorder enforces the declared limits; do not require a
 multipart wrapper or a skill-specific host upload exception.
 
-A search service can be the Source of built-in `web_search`, one per extension. Declare it in a
-top-level `web_search_provider` block, never in `contributes`: a core before PluginAPI 2.9
-refuses in preflight a release whose `contributes` it cannot read, and keeps an unknown
-top-level key unused. The owner picks it in Settings › Models › Web search and confirms who
-receives the queries:
+Declare one Source per extension in a top-level `web_search_provider` block. Pre-2.9 cores ignore
+the block but reject unknown `contributes` entries at preflight. The owner picks the Source in
+Settings › Models › Web search and confirms its recipient:
 
 ```yaml
 plugin_api: "2.8"                   # below 2.9, so an older core still loads the release
@@ -327,14 +325,17 @@ web_search_provider:
   required_settings: [FINDER_KEY]   # optional
 ```
 
-Register `web_search_provider(query)` with `register_tool` only when
-`get_runtime_info()["plugin_api_version"]` is 2.9 or later (compare major and minor as
-numbers): an older core would list it like any other tool. It answers built-in `web_search`
-alone and is in no tool list, so give your own search tool another name. While preflight
-reports the block, it stays an ordinary tool. On every call read the address and keys with
-`get_settings` and send only there, following no redirect; a read after those settings
-changed is refused. Calls may overlap. The calling work's ordinary search access, existing skill
-grants, Safety and Stop still apply; selection gives neither a new tool grant nor another destination.
+Register `web_search_provider(query)` via `register_tool` only on PluginAPI 2.x, minor ≥9
+(`get_runtime_info()["plugin_api_version"]`): older cores would list it. Preflight sees an
+ordinary tool; only `web_search` finds it live. Name standalone tools separately.
+`query` is the only search argument. Handler context, grants, search access, Safety and Stop
+stay unchanged.
+
+Capture the exact declared address and credentials in the bound handler before offloading I/O.
+Take settings from one `get_settings` or `get_settings_state` read; a literal address must
+match the manifest. Use only those captured values for the call, without rereads in workers
+or redirects. Bound reads refuse changed settings; ordinary tools keep live reads. Calls may
+overlap. Review follows the values through to the send.
 
 Return JSON `{status, results: [{title, url, snippet}], sources?: [{title, url}], summary?,
 summary_kind?, error?, reason_code?}`. Use `ok` for a usable answer, `empty` for a successful
@@ -352,8 +353,8 @@ Other `reason_code` values that reach the model are `access_closed`, `settings_u
 a failure; it does not show the adapter's raw `error`. A crash or missing readable result after
 dispatch is unknown. The host never retries or asks another source.
 
-The owner confirms the exact address for the installed release. Settings shows the origin and
-explains any hidden address part. An update or address change asks again; key rotation alone does not.
+Settings shows the origin and flags hidden parts of the confirmed address. A later search needs
+fresh confirmation after an update or address change, but not after key rotation alone.
 
 A capsule-row chip reads a small status route and opens its Widgets tab:
 

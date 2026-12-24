@@ -1,7 +1,7 @@
 // Decode saved role values, resolve inherited assignments and build patches for a role's Save.
 import { DEFAULT_API_PROVIDER, MODEL_ACCOUNTS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, apiConnections, composeModelSource, isSubscriptionSource, parseModelSource, subscriptionSlotDefaults } from './route_editor_primitives.js';
 import { SAFETY_MODEL_KEYS } from './consciousness_api.js';
-import { CODECS, SettingsComparisonError, commitSetting, landed, modelWritePending, searchChoiceFits, truthy } from './settings_controls.js';
+import { CODECS, WRITERS, SettingsComparisonError, commitSetting, landed, modelWritePending, searchChoiceFits, truthy } from './settings_controls.js';
 import { CONNECTION_CONDITION, revisionIn } from './model_catalog_store.js';
 import { tierWord } from './processing_choice.js';
 
@@ -351,6 +351,7 @@ export function roleBody(fresh, entry, index = 0, readFallbacks = '') {
 // A key's value as one text: what is sent, and what a read is compared with when an answer never came. The role tier map
 // is spelled in sorted member order, so a read that holds it in another order still confirms a lost write.
 export const canon = (key, value) => {
+    if (key === SEARCH_SOURCE) return JSON.stringify(normalizeSearchSource(value));
     if (!MAP_KEYS.includes(key)) return JSON.stringify(key.startsWith('USE_LOCAL_') || key === LOCAL_FALLBACK_ONLY_KEY ? truthy(value) : String(value ?? ''));
     const map = modelRoleMap(value);
     return JSON.stringify(map, key === MODEL_PROCESSING_PREFERENCES_KEY ? Object.keys(map).sort() : null);
@@ -394,7 +395,9 @@ function fallbackAfter(fresh, body) {
 }
 
 /** A Web search Source an installed skill offers (`plugin:<slug>`). It takes no model. */
-export const isSkillSource = (source) => String(source || '').startsWith('plugin:');
+export const isSkillSource = (source) => String(source ?? '').trim().startsWith('plugin:');
+// Older clients could save surrounding whitespace. Keep the case of the slug and the spelling of built-in sources.
+export const normalizeSearchSource = (source) => isSkillSource(source) ? String(source).trim() : String(source ?? '');
 
 /** Compatibility of the whole submitted search selection, even when the built-in DeepSeek key is spelled as a blank. A
  *  skill source leaves any saved model unapplied, so nothing there can clash with it. */
@@ -517,6 +520,12 @@ function projectModelWrite(view, changes, after, fresh, selection, wrote, guards
 const modelWriteGuards = (keys, unless) => [...new Set([...keys.filter(key => key !== LOCAL_FALLBACK_ONLY_KEY), ...unless,
     ...(keys.includes(LOCAL_FALLBACK_ONLY_KEY) ? [FALLBACKS_KEY] : [])])];
 
+// A successful confirmation installs approval even when the Source has no change receipt. Settle it in the row writer.
+WRITERS.webSearchApproval = async (...args) => {
+    const outcome = await WRITERS.generic(...args);
+    return outcome.state === 'unchanged' && outcome.code === 'no_changes' ? { ...outcome, state: 'saved', code: '' } : outcome;
+};
+
 /** Route and selected option entries travel in one write; unchanged sibling entries describe only the draft view.
  *  `resend` names keys written although unchanged, and `extra` adds request fields that are no settings. */
 export async function writeModelKeys(id, body, fresh, { ask, unless = [], held = {}, chooseTier = false, roleOptions = '', replyFirst = false, onObserved, observer, resend = [], extra = null } = {}) {
@@ -532,7 +541,8 @@ export async function writeModelKeys(id, body, fresh, { ask, unless = [], held =
         return modelSaveOutcome('refused', 'This server cannot save the role on its own. Reload Settings before saving.');
     }
     const checked = changed.some((key) => SAFETY_MODEL_KEYS.includes(key) && (chosen(key) || !fallbackEntryOnly(key, body[key], fresh[key])));
-    const writer = checked ? 'checker' : 'generic';
+    const reconfirming = resend.includes(SEARCH_SOURCE);
+    const writer = reconfirming ? 'webSearchApproval' : checked ? 'checker' : 'generic';
     const guards = modelWriteGuards(keys, unless);
     const conditions = { ...Object.fromEntries(guards.filter(key => tokens[key]).map(key => [key, tokens[key]])), ...held };
     if (guards.some(key => !conditions[key])) {
@@ -547,9 +557,15 @@ export async function writeModelKeys(id, body, fresh, { ask, unless = [], held =
             && (!marker || truthy(read[LOCAL_FALLBACK_ONLY_KEY]) === truthy(marker.new)) : undefined;
         return { ...answer, wrote, settled: { ...body }, token: { ...equal, ...answer.token }, fallbackChoice };
     };
+    // For confirmation alone, a full read can settle the current choice when the selected skill is ready.
+    // It cannot prove which confirmation made it ready; a moved Source token alone proves neither fact.
+    const observedWrite = reconfirming ? (read) => sameModelKey(SEARCH_SOURCE, read[SEARCH_SOURCE], body[SEARCH_SOURCE])
+        && Array.isArray(read.websearch_sources) && read.websearch_sources.some((item) => item?.status === 'ready'
+            && sameModelKey(SEARCH_SOURCE, item.id, body[SEARCH_SOURCE]))
+        : modelWriteProof(selection, wrote, equal, conditions, roleOptions, fresh);
     const outcome = await commitSetting({ id, keys: changed, receiptKeys: guards, writer,
         codec: 'modelKeys', control: { kind: 'custom' }, roleOptions: scoped, replyFirst, observer, extra,
-        observedWrite: modelWriteProof(selection, wrote, equal, conditions, roleOptions, fresh),
+        observedWrite,
         writeProjection: (view, changes, after) => projectModelWrite(view, changes, after, fresh, selection, wrote, guards, conditions, roleOptions),
         onObserved: onObserved && ((seen, read) => onObserved(settle(seen), read)) },
         changed.map(key => canon(key, body[key])), { ifUnchanged: conditions, ask, coalesce: false });

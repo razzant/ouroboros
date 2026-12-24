@@ -40,8 +40,8 @@ class WebSearchSource(TypedDict):
     title: str
     recipient: str  # who gets a query: scheme, host and port, "(path hidden)" if there is more; empty while unavailable
     status: Literal["ready", "needs_confirmation", "unavailable"]
-    reason: str  # why it is not ready and the owner's next step, else empty
-    confirmation_token: NotRequired[str]  # only in the preview of an unconfirmed one: the Save repeats it to confirm
+    reason: str  # unavailable: why and what to do; renewal: changed binding; ready or first confirmation: empty
+    confirmation_token: NotRequired[str]  # owner preview only while confirmation is needed; Save repeats it
 
 
 class WebSearchRoute(TypedDict):

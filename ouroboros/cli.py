@@ -744,8 +744,8 @@ def _settings_set_command(args: argparse.Namespace) -> int:
                 "Not connected yet. Check the account, repository and visibility above.")
     else:
         client = _client(args)
-        source_id = value.strip() if key == SOURCE_KEY and isinstance(value, str) else ""
-        if is_skill_source(source_id):
+        if key == SOURCE_KEY and isinstance(value, str) and is_skill_source(source_id := value.strip()):
+            value = source_id
             preview = client.request("GET", f"/api/settings?websearch_preview=1&backend={urllib.parse.quote(source_id, safe='')}")
             source = preview.get("extension_source") if isinstance(preview, dict) else None
             status = source.get("status") if isinstance(source, dict) and source.get("id") == source_id else None

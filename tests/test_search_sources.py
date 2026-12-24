@@ -7,6 +7,7 @@ test; only Safety's model is stubbed.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 
@@ -17,12 +18,15 @@ from starlette.testclient import TestClient
 from ouroboros import config, extension_loader, pricing, provider_models, safety, search_routes, search_sources, skill_token
 from ouroboros.contracts.task_constraint import TaskConstraint
 from ouroboros.extension_registry_state import live_contribution_problems, live_publication
+from ouroboros.presence_authority import PresenceToolGrant, presence_ceiling_payload
+from ouroboros.safety_records import SafetyNote
 from ouroboros.skill_loader import SkillReviewState, find_skill, save_enabled, save_review_state, save_skill_grants
 from ouroboros.task_results import write_task_result
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.tools.tool_discovery import bind_resident_schemas
 from ouroboros.utils import atomic_write_json
 from tests._extension_loader_shared import _clear_loader_state, _write_ext_skill  # noqa: F401 (autouse isolation)
+from tests._presence_authority_fixtures import _ceiling
 from tests._settings_http import settings_app
 
 SKILL, SOURCE = "finder", "plugin:finder"
@@ -38,6 +42,7 @@ FOUND = {"reply": {"status": "ok", "results": [ROW]}}
 UNCONFIRMED = "It is not confirmed as a search source yet."
 CHANGED = "It was updated or its address changed after it was confirmed."
 PRIVATE = "fixture_private_diagnostic"
+READ_TOOL = "tools:\n- name: web_search_provider\n  effect: read\n"
 SEARCH_PROVIDER = """web_search_provider:
   title: Finder
   version: 1
@@ -85,9 +90,10 @@ def register(api):
             raise RuntimeError(plan["fail"])
         return plan["text"] if "text" in plan else json.dumps(plan["reply"])
 
-    api.register_tool("web_search_provider", provider, description="One search.", schema={
-        "type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"],
-        "additionalProperties": False})
+    if tuple(map(int, api.get_runtime_info()["plugin_api_version"].split("."))) >= (2, 9):
+        api.register_tool("web_search_provider", provider, description="One search.", schema={
+            "type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"],
+            "additionalProperties": False})
     api.register_tool("finder_search", lambda query="": "own tool", description="Its own search.", schema={
         "type": "object", "properties": {"query": {"type": "string"}}})
 '''
@@ -103,7 +109,7 @@ class Stand:
         extension_loader.unload_extension(SKILL)
         leaf = _write_ext_skill(self.root / "skills" / "external", SKILL, plugin_body=plugin,
                                 permissions=["tool", "read_settings"], env_from_settings=KEYS,
-                                extra_frontmatter="plugin_api: '2.6'\n" + descriptor + extra)
+                                extra_frontmatter="plugin_api: '2.8'\n" + descriptor + extra)
         if isolated:
             (leaf / "native-marker.so").write_bytes(b"A marker only; the plugin imports no native code")
         self.enable(True)
@@ -129,7 +135,7 @@ class Stand:
         row = search_sources.describe(SOURCE).row
         return row["status"], row["reason"]
 
-    def during_safety(self, change=lambda stand: None):
+    def during_safety(self, change=lambda stand: None, *, note=""):
         """The owner's ``change`` lands while Safety checks the adapter, the runner's one slow step before the call
         starts. Returns the names Safety is asked about."""
         asked = []
@@ -138,6 +144,7 @@ class Stand:
             asked.append(name)
             if name == ADAPTER:
                 change(self)
+                return True, note
             return True, ""
 
         self.monkeypatch.setattr(safety, "check_safety", check)
@@ -193,10 +200,10 @@ BOTH = pytest.mark.parametrize("isolated", [False, True], ids=["in_process", "is
 @BOTH
 def test_a_search_reaches_the_skill_only_at_the_address_and_release_the_owner_confirmed(stand, isolated):
     assert stand.install(isolated=isolated) is None
-    assert stand.status() == ("needs_confirmation", UNCONFIRMED)
+    assert stand.status() == ("needs_confirmation", "")
     outcome, answer = stand.search(**FOUND)
     assert (outcome.status, answer["reason_code"]) == ("error", "source_needs_confirmation") and stand.sent == []
-    assert "Settings › Models › Web search" in answer["error"] and not outcome.meta
+    assert UNCONFIRMED in answer["error"] and "Settings › Models › Web search" in answer["error"] and not outcome.meta
 
     stand.confirm()
     outcome, answer = stand.search(**FOUND)
@@ -234,6 +241,58 @@ def test_settings_saved_during_the_call_leave_its_outcome_unknown_and_nothing_is
     assert "synthetic-key" not in outcome.text and "elsewhere" not in outcome.text
 
 
+@BOTH
+def test_an_async_search_offloads_io_with_its_captured_address(stand, isolated):
+    plugin = r'''
+import asyncio
+import json
+from pathlib import Path
+
+
+def register(api):
+    home = Path(api.get_state_dir())
+
+    def record(address, key):
+        # The worker has no settings reader or transport. Record only what it would send.
+        with (home / "sent.jsonl").open("a", encoding="utf-8") as log:
+            log.write(json.dumps({"to": address, "key": key}) + "\n")
+
+    async def provider(*, query):
+        with (home / "entered.log").open("a", encoding="utf-8") as log:
+            log.write("entered\n")
+        plan = json.loads(query)
+        values = api.get_settings_state(["FINDER_URL", "FINDER_KEY"])["values"]
+        address, key = values["FINDER_URL"], values["FINDER_KEY"]
+
+        # Simulate the owner's save in this stand after capture, before scheduling I/O.
+        settings = home.parents[2] / "settings.json"
+        fresh = settings.with_suffix(".next")
+        saved = json.loads(settings.read_text(encoding="utf-8"))
+        fresh.write_text(json.dumps({**saved, "FINDER_URL": plan["changed_address"]}), encoding="utf-8")
+        fresh.replace(settings)
+        await asyncio.get_running_loop().run_in_executor(None, record, address, key)
+        return json.dumps(plan["reply"])
+
+    api.register_tool("web_search_provider", provider, description="One synthetic search.", schema={
+        "type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"],
+        "additionalProperties": False})
+'''
+    assert stand.install(plugin=plugin, isolated=isolated) is None
+    stand.confirm()
+    changed_address = "https://finder.example/v2/search"  # same displayed origin, different confirmed address
+    outcome, answer = stand.search(changed_address=changed_address, **FOUND)
+    assert outcome.status == "ok" and stand.record.items() <= outcome.meta.items(), outcome.text
+    assert (answer["status"], answer["sources"]) == ("ok", [ROW])
+    sent = [{"to": SAVED["FINDER_URL"], "key": SAVED["FINDER_KEY"]}]
+    assert (stand.entered, stand.sent) == (1, sent)
+    assert json.loads(stand.settings.read_text(encoding="utf-8"))["FINDER_URL"] == changed_address
+    assert stand.status() == ("needs_confirmation", CHANGED)
+
+    outcome, answer = stand.search(changed_address=changed_address, **FOUND)
+    assert (outcome.status, answer["reason_code"]) == ("error", "source_needs_confirmation"), outcome.text
+    assert not outcome.meta and (stand.entered, stand.sent) == (1, sent)
+
+
 @pytest.mark.parametrize("isolated,change,code,said", [
     pytest.param(isolated, *case, id=f"{named}-{'isolated' if isolated else 'in_process'}") for named, modes, *case in [
         ("off", (False, True), lambda s: s.enable(False), "source_unavailable", "It is off. Turn it on in Skills."),
@@ -260,9 +319,13 @@ def test_a_change_during_the_safety_wait_is_a_definite_refusal_and_the_adapter_i
 def test_an_unchanged_source_passes_the_same_wait_and_is_entered_once(stand, isolated):
     stand.install(isolated=isolated)
     stand.confirm()
-    asked = stand.during_safety()
-    outcome, _answer = stand.search(**FOUND)
-    assert (outcome.status, dict(outcome.meta)) == ("ok", stand.record), outcome.text
+    note = SafetyNote("⚠️ SAFETY_NOTE: synthetic reviewed search.", overridden=True)
+    asked = stand.during_safety(note=note)
+    outcome, answer = stand.search(**FOUND)
+    assert (outcome.status, dict(outcome.meta)) == ("ok", {**stand.record, "safety_warning": True,
+                                                        "safety_overridden": True}), outcome.text
+    assert outcome.host_annotations == (note,) and outcome.text.count(note) == 1
+    assert json.loads(outcome.producer_text) == answer and "host_notes" not in answer
     assert (asked.count(ADAPTER), stand.entered) == (1, 1)
     assert stand.sent == [{"to": SAVED["FINDER_URL"], "key": SAVED["FINDER_KEY"]}]
 
@@ -313,13 +376,56 @@ def test_every_attempt_keeps_the_runners_record_and_only_a_readable_answer_is_a_
 
 
 @BOTH
-def test_the_owners_stop_met_by_the_adapter_stays_the_runners_own_unknown(stand, isolated):
+def test_query_limit_reported_by_the_adapter_does_not_claim_the_query_was_never_sent(stand, isolated):
+    stand.install(isolated=isolated)
+    progress = []
+    registry = stand.tools(emit_progress_fn=progress.append)
+    assert stand.search(registry, **FOUND)[1]["reason_code"] == "source_needs_confirmation"
+    assert any("not sent" in line for line in progress) and not stand.sent
+    stand.confirm()
+    progress.clear()
+    outcome, answer = stand.search(registry, reply={"status": "error", "ok": False, "reason_code": "query_limit",
+                                                   "error": PRIVATE})
+    assert outcome.meta["physical_dispatch"] is True and answer["reason_code"] == "query_limit" and len(stand.sent) == 1
+    assert any("rejected" in line and "Finder" in line for line in progress)
+    assert all("not sent" not in line and PRIVATE not in line for line in progress)
+
+
+@BOTH
+@pytest.mark.parametrize("reported_error", [False, True], ids=["answer", "failure"])
+def test_the_owners_stop_met_by_the_adapter_stays_the_runners_own_unknown(stand, isolated, reported_error):
     stand.install(isolated=isolated)
     stand.confirm()
     write_task_result(stand.root, "root", "running", root_task_id="root")
-    outcome, _answer = stand.search(stand.tools(task_id="root", task_lifecycle_bound=True), stop="root", **FOUND)
-    assert (outcome.status, outcome.code) == ("blocked", "OWNER_OPERATION_REFUSED"), outcome.text
+    report = (dict(ok=False, status="error", error=PRIVATE, reason_code="stopped", results=[ROW],
+                   reason="not_configured", refusal={"where": PRIVATE})
+              if reported_error else {**FOUND["reply"], "details": PRIVATE})
+    outcome, answer = stand.search(stand.tools(task_id="root", task_lifecycle_bound=True), stop="root", reply=report)
+    expected = ("error", "TOOL_REPORTED_FAILURE") if reported_error else ("blocked", "OWNER_OPERATION_REFUSED")
+    assert (outcome.status, outcome.code) == expected, outcome.text
     assert {**stand.record, "refused_step": True, "operation_outcome": "unknown"}.items() <= outcome.meta.items()
+    assert outcome.meta["control_reason"] and len(stand.sent) == stand.entered == 1
+    assert PRIVATE not in outcome.text and PRIVATE not in outcome.producer_text and PRIVATE not in str(outcome.meta)
+    [note] = outcome.host_annotations
+    assert "OWNER_OPERATION_REFUSED" in note and outcome.text.count(note) == 1
+    assert json.loads(outcome.producer_text) == answer and answer["sources"] == [ROW]
+    if reported_error:
+        assert (answer["status"], answer["reason_code"]) == ("error", "stopped")
+
+
+@BOTH
+@pytest.mark.parametrize("catch_and_restore", [False, True], ids=["raises", "caught_and_restored"])
+def test_a_settings_change_keeps_the_adapters_already_latched_stop(stand, isolated, catch_and_restore):
+    assert stand.install(isolated=isolated) is None
+    stand.confirm()
+    write_task_result(stand.root, "root", "running", root_task_id="root")
+    registry = stand.tools(task_id="root", task_lifecycle_bound=True)
+    result, _ = stand.search(registry, stop="root", save={"FINDER_URL": ELSEWHERE},
+                             catch_and_restore=catch_and_restore, **FOUND)
+    assert (result.status, result.code) == ("error", "EXTENSION_ERROR"), result.text
+    assert {**stand.record, "refused_step": True, "operation_outcome": "unknown",
+            "settings_changed": True}.items() <= result.meta.items()
+    assert result.meta["control_reason"] and len(stand.sent) == stand.entered == 1
 
 
 @pytest.mark.parametrize("prepare,reason", [
@@ -337,7 +443,7 @@ def test_the_owners_stop_met_by_the_adapter_stays_the_runners_own_unknown(stand,
 def test_a_source_that_cannot_answer_stays_listed_with_its_reason_and_receives_nothing(stand, prepare, reason):
     prepare(stand)
     assert stand.status() == ("unavailable", reason)
-    assert search_sources.catalogue(SOURCE) == [search_sources.describe(SOURCE).row]
+    assert search_sources.catalogue(f" {SOURCE} ") == [search_sources.describe(SOURCE).row]
     registry = stand.tools()
     assert "web_search" in registry.available_tools()
     outcome, answer = stand.search(registry, **FOUND)
@@ -346,13 +452,13 @@ def test_a_source_that_cannot_answer_stays_listed_with_its_reason_and_receives_n
 
 
 def test_only_the_selected_source_is_judged_except_in_the_settings_catalogue(stand, monkeypatch):
-    from ouroboros import extension_liveness
+    from ouroboros import extension_liveness, settings_integrity
 
     stand.install()
     stand.confirm()
     name = "other-finder"
     _write_ext_skill(stand.root / "skills" / "external", name, plugin_body=PLUGIN, permissions=["tool", "read_settings"],
-                     env_from_settings=KEYS, extra_frontmatter="plugin_api: '2.6'\n" + SEARCH_PROVIDER)
+                     env_from_settings=KEYS, extra_frontmatter="plugin_api: '2.8'\n" + SEARCH_PROVIDER)
     save_enabled(stand.root, name, True)
     other = find_skill(stand.root, name)
     save_review_state(stand.root, name, SkillReviewState(status="pass", content_hash=other.content_hash))
@@ -368,8 +474,26 @@ def test_only_the_selected_source_is_judged_except_in_the_settings_catalogue(sta
     assert stand.search(**FOUND)[0].status == "ok"
     assert observed and set(observed) == {SKILL}
     observed.clear()
-    assert {row["id"] for row in search_sources.catalogue(SOURCE)} == {SOURCE, f"plugin:{name}"}
+    reads, skill_settings = [], settings_integrity.skill_settings
+
+    def read(*, strict=False):
+        reads.append(strict)
+        return skill_settings(strict=strict)
+
+    monkeypatch.setattr(settings_integrity, "skill_settings", read)
+    states = {row["id"]: row["status"] for row in search_sources.catalogue(f" {SOURCE} ")}
+    assert states == {SOURCE: "ready", f"plugin:{name}": "needs_confirmation"} and reads == [True]
     assert sorted(observed) == sorted((SKILL, name))
+    reads.clear()
+
+    def cannot_read(*, strict=False):
+        reads.append(strict)
+        raise settings_integrity.SettingsDocumentUnknown("fixture document is unreadable")
+
+    monkeypatch.setattr(settings_integrity, "skill_settings", cannot_read)
+    rows = search_sources.catalogue(SOURCE)
+    assert len(rows) == 2 and reads == [True]
+    assert all(row["status"] == "unavailable" and "Settings cannot be read" in row["reason"] for row in rows)
 
 
 @BOTH
@@ -414,14 +538,45 @@ def test_the_ordinary_gates_hold_for_a_search_and_only_a_declared_source_hides_t
     assert ADAPTER in {schema["function"]["name"] for schema in stand.tools().schemas()}
 
 
-def test_an_entry_without_its_tool_is_dropped_with_a_reason_and_a_declared_read_needs_no_safety_check(stand):
-    stand.install(PLUGIN.replace("web_search_provider", "other"))
+@BOTH
+def test_an_entry_without_its_tool_is_dropped_with_a_reason_and_a_declared_read_needs_no_safety_check(stand, isolated):
+    assert stand.install(PLUGIN.replace("web_search_provider", "other"), isolated=isolated) is None
     assert any("registers no web_search_provider tool" in said for said in live_contribution_problems()[SKILL])
-    stand.install(extra="tools:\n- name: web_search_provider\n  effect: read\n")
+    assert stand.install(isolated=isolated, extra=READ_TOOL) is None
     assert SKILL not in live_contribution_problems()
     stand.confirm()
-    stand.monkeypatch.setattr(safety, "check_safety", CHECK_SAFETY)  # the real one: it would have no model to ask here
+    events = []
+    stand.monkeypatch.setattr(safety, "check_safety", CHECK_SAFETY)
+    stand.monkeypatch.setattr(safety, "get_safety_mode", lambda *_args: "full")
+    stand.monkeypatch.setattr(safety, "_run_llm_check", lambda *_a, **_kw: pytest.fail("a declared read queried Safety"))
+    stand.monkeypatch.setattr(safety, "_emit_durable_safety_event", lambda _ctx, row: events.append(row))
     assert stand.search(**FOUND)[0].status == "ok" and len(stand.sent) == 1
+    assert any(row["type"] == "safety_declared_read_skip" and row["tool"] == ADAPTER for row in events)
+
+
+@BOTH
+def test_presence_web_search_grant_carries_only_the_selected_source(stand, isolated):
+    assert stand.install(isolated=isolated, extra=READ_TOOL) is None
+    stand.confirm()
+    admitted = replace(_ceiling(), tool_grants=(PresenceToolGrant("web_search"),))
+    registry = stand.tools(task_contract={"capability_ceiling": presence_ceiling_payload(admitted)})
+    assert "web_search" in registry.available_tools() and ADAPTER not in registry.available_tools()
+    args = {"query": json.dumps(FOUND)}
+    for name in (ADAPTER, OWN_TOOL):
+        outcome = registry.execute_result(name, args)
+        assert "PRESENCE_CAPABILITY_BLOCKED" in outcome.text and not outcome.meta.get("physical_dispatch")
+    assert not stand.sent
+    outcome, answer = stand.search(registry, **FOUND)
+    assert outcome.status == "ok" and answer["status"] == "ok" and len(stand.sent) == 1
+
+    registry._ctx.task_contract = {"capability_ceiling": presence_ceiling_payload(replace(admitted, tool_grants=()))}
+    outcome, _ = stand.search(registry, **FOUND)
+    assert "PRESENCE_CAPABILITY_BLOCKED" in outcome.text and len(stand.sent) == 1
+    for resource in ("web", "network"):
+        registry._ctx.task_contract = {"capability_ceiling": presence_ceiling_payload(admitted),
+                                      "allowed_resources": {resource: False}}
+        outcome, _ = stand.search(registry, **FOUND)
+        assert outcome.code == "RESOURCE_CONSTRAINT_BLOCKED" and len(stand.sent) == 1
 
 
 def test_a_call_that_names_a_model_is_refused_and_a_saved_model_is_kept_unapplied(stand):
@@ -446,6 +601,11 @@ def test_a_call_that_names_a_model_is_refused_and_a_saved_model_is_kept_unapplie
      {"status": "partial", "sources": [ROW], "unusable_results": 1}),
     ({"status": "ok", "results": [{"title": "Bad", "url": "docs.example"}]},
      {"status": "unparsed", "reason_code": "provider_response_failed", "unusable_results": 1}),
+    ({"status": "ok", "results": [{**ROW, "url": "https://docs.example:bad/release"}]},
+     {"status": "unparsed", "reason_code": "provider_response_failed", "unusable_results": 1}),
+    ({"status": "ok", "results": [{**ROW, "url": "https://docs.example:65536/release"},
+                                   {**ROW, "url": "https://docs.example:8443/release"}]},
+     {"status": "partial", "sources": [{**ROW, "url": "https://docs.example:8443/release"}], "unusable_results": 1}),
     ({"status": "empty", "results": []}, {"status": "empty", "answer": "(no matches)", "sources": []}),
     ({"status": "empty", "results": [ROW]}, {"status": "partial", "sources": [ROW]}),
     ({"status": "empty"}, {"status": "unparsed", "reason_code": "provider_response_failed", "unusable_results": 1}),
@@ -498,7 +658,7 @@ def _preview(page):
 
 def test_a_save_confirms_exactly_the_recipient_its_preview_showed(stand, page):
     stand.install()
-    row = {"id": SOURCE, "title": "Finder", "recipient": SHOWN, "status": "needs_confirmation", "reason": UNCONFIRMED}
+    row = {"id": SOURCE, "title": "Finder", "recipient": SHOWN, "status": "needs_confirmation", "reason": ""}
     assert page.get("/api/settings").json()["websearch_sources"] == [row]
     shown = _preview(page)
     token = shown.pop(TOKEN.removeprefix("websearch_"))
