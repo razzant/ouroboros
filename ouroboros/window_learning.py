@@ -313,10 +313,9 @@ def nano_notice(plan, task_id):
     """English and notice of a work a window keeps in Nano though my human chose another mode (owner, 23.12.2026)."""
     from ouroboros.host_notice import context_mode_term, phrase
 
-    template = "Task {task_id} runs in {nano} for now, the reduced form, not in your {chosen}: " + (
-        "the work itself has grown longer than the window of {model} ({window} tokens) holds in {low}." if plan.low_start else
-        "the window of {model} ({window} tokens) cannot hold its memory and tools in {low} beside room for the work."
-        ) + " Your setting stays {chosen}; it returns to {low} by itself when that fits or a wider model answers."
+    template = ("Task {task_id} runs in {nano}, the reduced form, until the window of {model} ({window} tokens) or a wider one "
+                "holds it in {low}: by the counts so far " + ("the work itself is too long for that" if plan.low_start else
+                "what it starts with, your message included, leaves no room for the work there") + ". Your setting stays {chosen}.")
     terms = {"nano": context_mode_term("nano"), "low": context_mode_term("low"), "chosen": context_mode_term(plan.preferred_mode)}
     limit = getattr(plan.window_record, "boundary", None) or plan.window_tokens
     return phrase("window_nano", template, terms=terms, task_id=task_id, model=plan.model, window=f"{limit:,}",
@@ -324,46 +323,51 @@ def nano_notice(plan, task_id):
 
 
 def note_nano(ctx) -> None:
-    """After an answered request: my human's one line, in the work's own chat, while a window keeps works of that room in
-    a Nano they did not choose. The period opens with the first such answer on a model and closes with one above Nano
-    there; it stands beside the Low periods (``context_view_facts.low_start_episode``), named by its chat and never by a
-    room a held Max start would close, so neither silences nor reopens the other. A trial nobody answered says nothing.
-    Never raises."""
+    """After an answered request: my human's one line while a window keeps works of a chat in a Nano they did not choose. It
+    goes where the work lives now, his Main, its Project's room or his own bound chat; for any other room (another person's, a
+    hidden one) to his primary chat. The shared file alone opens a period, with the first such answer on a model, and closes
+    it, with any answer above Nano there; it stands beside the Low periods (``context_view_facts.low_start_episode``), and
+    neither closes the other. A work told of its stretch once, by its own line or an open period, is not told again; a line
+    nobody queued is tried after the next answer. A trial nobody answered says nothing. Never raises."""
     from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
     from ouroboros.context_view_facts import LOW_START_EPISODE
     from ouroboros.preflight_receipts import canonical_data_root
-    from ouroboros.utils import update_json_locked, utc_now_iso
+    from ouroboros.utils import read_json_dict, update_json_locked, utc_now_iso
 
     plan, slot, nano = ctx.context_fit_plan, ctx.tools._ctx, ctx.active_context_mode == "nano"
     try:
         facts = plan.projection(ctx.active_context_mode).memory_facts or {} if getattr(plan, "core", None) is not None else {}
-        seen = nano, plan.model if facts else ""
-        if (not facts or plan.preferred_mode == "nano" or facts.get("role") in DELEGATED_FOCUS_ROLES
-                or getattr(slot, "_nano_noted", None) == seen or (root := canonical_data_root(slot)) is None):
+        slot._nano_told = getattr(slot, "_nano_told", "") if nano else ""
+        if (not facts or plan.preferred_mode == "nano" or facts.get("role") in DELEGATED_FOCUS_ROLES or nano and slot._nano_told == plan.model
+                or (root := canonical_data_root(slot)) is None):
             return
-        slot._nano_noted = seen
-        from ouroboros.contracts.chat_id_policy import is_project_chat_id
+        path, model = pathlib.Path(root) / "state" / LOW_START_EPISODE, f"nano:{plan.model}:"
+        if not nano and not any(name.startswith(model) for name in read_json_dict(path) or ()):
+            return
+        from ouroboros.dialogue_evidence import own_room_chat
+        from ouroboros.projects_registry import project_of_room
+        from ouroboros.tools.control_mind import _owner_main_chat
         from supervisor.schedule_notes import owner_chat_id
         from supervisor.terminal_delivery import ENQUEUE_UNAVAILABLE, enqueue_terminal_delivery_outcome
 
-        room, path = str(facts.get("room_id") or ""), pathlib.Path(root) / "state" / LOW_START_EPISODE
-        chat = int(room) if is_project_chat_id(room) else owner_chat_id(root)
-        key = f"nano:{plan.model}:{chat}"
+        chat = own_room_chat(slot, root)
+        chat = chat if chat and (_owner_main_chat(root, chat) or project_of_room(root, chat)) else owner_chat_id(root)
+        key = f"{model}{chat}"
 
         def periods(bits):  # None leaves the file as it is
             bits = {} if "since" in bits else bits  # the single episode written before periods: none open
             if not nano:
                 return {name: bit for name, bit in bits.items() if name != key} if key in bits else None
             text, meta = nano_notice(plan, ctx.task_id)
-            if key in bits or enqueue_terminal_delivery_outcome(root, {
+            if key not in bits and enqueue_terminal_delivery_outcome(root, {
                     "type": "send_message", "chat_id": chat, "task_id": "", "text": text, "role": "system",
                     "system_type": "low_start_notice", "progress_meta": meta,
                     "delivery_id": f"nano:{plan.model}:{ctx.task_id}:{getattr(slot, 'task_attempt', None) or 1}:{ctx.round_idx}"},
                     event_queue=ctx.event_queue) == ENQUEUE_UNAVAILABLE:
                 return None
-            return {**bits, key: {"since": utc_now_iso(), "task": ctx.task_id, "chat": chat}}
-        if nano or path.exists():
-            update_json_locked(path, periods)
+            slot._nano_told = plan.model
+            return None if key in bits else {**bits, key: {"since": utc_now_iso(), "task": ctx.task_id, "chat": chat}}
+        update_json_locked(path, periods)
     except Exception:
         log.warning("The Nano line of task %s was not queued", getattr(ctx, "task_id", ""), exc_info=True)
 

@@ -638,8 +638,7 @@ def test_no_work_ends_because_its_fallback_is_too_small_for_it_in_low(long_work,
     after = [(row.model, row.mode) for row in sent if row.model != "primary"]
     assert after == [("other", "max") if wider else ("small", "nano")] * 3
     assert [line.partition(" (")[0] for line in work.lines] == ([] if wider else [
-        f"Task {loop_world.TASK} runs in Nano for now, the reduced form, not in your Max: the work itself has grown longer than the "
-        "window of small"])
+        f"Task {loop_world.TASK} runs in Nano, the reduced form, until the window of small"])
     assert unsent[0] == [] and set(unsent[-3]) == {"low"} and unsent[-3:] == [unsent[-1]] * 3  # Low was tried in that walk alone
 
 
@@ -664,7 +663,7 @@ def test_a_route_that_said_no_is_asked_again_once_its_answers_prove_the_text_lig
     look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(3)]
     sent = work.live(turn, *look, loop_world.DONE)
     assert [(row.model, row.mode) for row in sent if row.model != "primary"] == [("small", "nano"), ("small", "low"), ("small", "low")]
-    assert len(work.lines) == 1 and "the window of small (145,000 tokens) cannot hold its memory and tools in Low" in work.lines[0]
+    assert len(work.lines) == 1 and "(145,000 tokens) or a wider one holds it in Low: by the counts so far what it starts with" in work.lines[0]
 
 
 def test_no_work_ends_at_its_own_wall_where_nothing_can_yield_nor_renew(long_work):
@@ -683,7 +682,7 @@ def test_no_work_ends_at_its_own_wall_where_nothing_can_yield_nor_renew(long_wor
     look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(2)]
     sent = work.live(turn, *look, loop_world.DONE)
     assert [row.mode for row in sent] == ["max", "nano", "nano"] and "word " * 184_000 in sent[1].text
-    assert len(work.lines) == 1 and "the work itself has grown longer than the window of primary" in work.lines[0]
+    assert len(work.lines) == 1 and "the work itself is too long for that" in work.lines[0]
     assert set(refused.rendered_mode for refused in work.refused) == {"max", "low"}
 
 
@@ -699,6 +698,15 @@ def test_a_small_window_runs_a_work_in_nano_as_before_and_is_not_asked_again_and
     work = long_work.begin(80_000, preferred=preferred)
     sent = work.live(lambda *_a: None, *[loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(3)], loop_world.DONE)
     assert [row.mode for row in sent] == ["nano"] * 4 and drawn == [] and len({json.dumps(row.system) for row in sent}) == 1
+    assert sum("runs in Nano" in line for line in work.lines) == (preferred != "nano")
+
+
+def test_a_start_in_a_windows_nano_is_told_once_after_its_first_answer(long_work):
+    """The start says nothing of it: the line of the first answer names the model, its window and what ends it."""
+    work = long_work.begin(80_000, mode="nano")
+    sent = work.live(lambda *_a: None, loop_world.DONE)
+    assert [row.mode for row in sent] == ["nano"] and [line.partition(" (")[0] for line in work.lines] == [
+        f"Task {loop_world.TASK} runs in Nano, the reduced form, until the window of primary"]
 
 
 @pytest.mark.parametrize("preferred", ["nano", "max"])

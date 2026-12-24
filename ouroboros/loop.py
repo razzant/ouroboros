@@ -881,12 +881,12 @@ def _load_working_recovery(ctx: Any, messages: List[Dict[str, Any]]) -> Dict[str
 
 def _note_low_start(ctx: Any, plan: Any, mode: str, task_id: str, event_queue: Any) -> None:
     """The owner's one Main line per open Low period of each cause (``context_view_facts.low_start_episode``), owed
-    through the terminal outbox under one id per task attempt; none while that period is open or when Max returns, and
-    none for a window's Nano, which has its own line after its first answer (``window_learning.note_nano``). Never raises."""
+    through the terminal outbox under one id per task attempt; none while that period is open or when Max returns.
+    Never raises."""
     from ouroboros.context_view_facts import low_start_episode
 
     try:
-        if mode != "nano" and (root := canonical_data_root(ctx)) is not None:
+        if (root := canonical_data_root(ctx)) is not None:
             from supervisor.schedule_notes import owner_chat_id
             from supervisor.terminal_delivery import ENQUEUE_UNAVAILABLE, enqueue_terminal_delivery_outcome
 
@@ -1002,8 +1002,8 @@ def run_llm_loop(
     if not continuation:
         accumulated_usage["initial_model_request"] = {"model": active_model, "use_local": active_use_local}
         _emit_physical_mode(event_queue, task_id, drive_logs, context_fit_plan, active_context_mode)
-        _note_low_start(ctx, context_fit_plan, active_context_mode, task_id or str(getattr(ctx, "task_id", "") or ""),
-                        event_queue)
+        if active_context_mode != "nano":  # that one has its own line, after its first answer (``window_learning.note_nano``)
+            _note_low_start(ctx, context_fit_plan, active_context_mode, task_id or str(getattr(ctx, "task_id", "") or ""), event_queue)
     cost_ceiling = _resolve_task_cost_ceiling(ctx, budget_remaining_usd)
     if cost_ceiling.root_cap_usd is not None:
         # Resumed/late-started members see tree spend before their first pacing surface.

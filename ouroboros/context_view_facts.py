@@ -401,8 +401,9 @@ def _low_start_notice(receipt, mode, task_id, model):
         values = {"model": model} if model and "{model}" in why else {}
         book = floor.REQUIRED_BOOK_WHOLE if room.get("book_required") else ""
         template = ("Task {task_id} runs in {ran} for now" + book + ", not in your {wanted}: "
-                    + (why if values else why.replace("{model}", "this route")) + ". Your setting stays {wanted}.")
-    modes = {"ran": "low", "wanted": "max"}
+                    + (why if values else why.replace("{model}", "this route"))
+                    + ("; {low} did not fit either" if mode == "nano" else "") + ". Your setting stays {wanted}.")
+    modes = {"ran": mode if mode == "nano" else "low", "wanted": "max", **({"low": "low"} if mode == "nano" else {})}
     terms = {slot: context_mode_term(value) for slot, value in modes.items()}
     return phrase(code, template, terms=terms, task_id=task_id, **{slot: term["text"] for slot, term in terms.items()}, **values)
 
@@ -445,8 +446,8 @@ def low_start_episode(root, plan, mode, task_id, send):
     def periods(bits):  # None leaves the file as it is
         opened = {} if "since" in bits else bits  # the single episode written before periods: none open
         if held:
-            kept = {name: bit for name, bit in opened.items()
-                    if not (bit.get("room") == place and int(bit.get("levels") or 1) == (levels or 1))}
+            kept = {name: bit for name, bit in opened.items() if name.startswith("nano:")  # ``window_learning.note_nano``'s own
+                    or not (bit.get("room") == place and int(bit.get("levels") or 1) == (levels or 1))}
             return kept if len(kept) < len(opened) else None
         if key in opened or not send(line, meta):
             return None

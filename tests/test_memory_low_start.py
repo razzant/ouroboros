@@ -8,7 +8,7 @@ period; a start of the opener's kind (its room and work room) that holds Max clo
 child or nanny, the owner's Low or Nano and an unknown window neither send nor touch the periods.
 
 A window's Nano has its own line (owner, 23.12.2026: nobody who chose Max or Low sits in it unseen), at a start and mid-run
-alike, after the first answer in it: ``window_learning.note_nano``.
+alike, after the first answer in it: ``window_learning.note_nano``. A live call has no such answer and keeps the line of its start.
 """
 import json
 from types import SimpleNamespace
@@ -51,6 +51,10 @@ def test_a_start_memory_lowered_to_low_says_so_without_numbers_or_advice():
                     "room even in its shortest tellings. Your setting stays Max.")
     assert not any(char.isdigit() for char in line) and len(line.splitlines()) == 1  # numbers stay in the task's facts
     assert not any(word in line for word in ("may bring", "should", "must", "fold", "episode", "again"))
+    # A start that protected words took past the Low frame to Nano is named Nano, never Max (``context_fit``)
+    assert low_start_line(_plan(_room()), "nano", "rootA") == (
+        "Task rootA runs in Nano for now, not in your Max: my memory did not fit the window beside the work's room even "
+        "in its shortest tellings; Low did not fit either. Your setting stays Max.")
 
 
 def test_what_the_request_carries_and_the_route_send_their_own_lines():
@@ -231,18 +235,17 @@ def _answered(root, mode="nano", *, preferred="max", model="opus", room="1", tas
 
 @pytest.mark.parametrize("preferred", ["max", "low"])
 @pytest.mark.parametrize("long,why", [
-    (False, "the window of opus (300,000 tokens) cannot hold its memory and tools in Low beside room for the work."),
-    (True, "the work itself has grown longer than the window of opus (300,000 tokens) holds in Low.")])
+    (False, "what it starts with, your message included, leaves no room for the work there"), (True, "the work itself is too long for that")])
 def test_a_work_a_window_keeps_in_nano_says_why_and_what_ends_it(tmp_path, sent, preferred, long, why):
-    """In the work's own chat, for a chosen Max and a chosen Low, with the model and its window named; the notice carries
-    the same line as one translatable template with its closed mode names."""
+    """For a chosen Max and a chosen Low, with the model and its window named, as the count it is; the notice carries the same
+    line as one translatable template with its closed mode names."""
     from ouroboros.host_notice import context_mode_term
 
     chosen = preferred.capitalize()
     _answered(tmp_path, preferred=preferred, long=long)
     [(root, event)] = sent
-    assert event["text"] == (f"Task rootA runs in Nano for now, the reduced form, not in your {chosen}: {why} Your setting stays "
-                             f"{chosen}; it returns to Low by itself when that fits or a wider model answers.")
+    assert event["text"] == ("Task rootA runs in Nano, the reduced form, until the window of opus (300,000 tokens) or a wider one holds "
+                             f"it in Low: by the counts so far {why}. Your setting stays {chosen}.")
     notice = event["progress_meta"]["notice"]
     assert notice["template"].format_map(notice["values"]) == event["text"] and notice["code"] == "window_nano"
     assert notice["terms"] == {"nano": context_mode_term("nano"), "low": context_mode_term("low"), "chosen": context_mode_term(preferred)}
@@ -253,12 +256,10 @@ def test_the_nano_line_goes_once_a_period_beside_an_open_low_period(tmp_path, se
     """The second work and the second request of a period add nothing; an open Low period silences neither line. An answer
     above Nano on the same model closes the period without a word, so a later Nano speaks again; another model has its own.
     A delegated focus, a Nano my human chose and a plan without a captured core send nothing and close nothing."""
-    from ouroboros.contracts.chat_id_policy import PROJECT_CHAT_ID_MIN
-
     ctx = SimpleNamespace(task_metadata={"budget_drive_root": str(tmp_path)}, drive_root=tmp_path / "drive", task_attempt=None)
     bit = tmp_path.resolve() / "state" / "low_start_episode.json"
     periods = lambda: set(json.loads(bit.read_text(encoding="utf-8"))) if bit.exists() else None
-    loop._note_low_start(ctx, _plan(_room()), "low", "rootL", None)
+    loop._note_low_start(ctx, _plan(_room(room_id="5")), "low", "rootL", None)
     slot = _answered(tmp_path)
     assert periods() == {"memory", "nano:opus:7"} and len(sent) == 2
     _answered(tmp_path, slot=slot), _answered(tmp_path, task="rootB")
@@ -266,13 +267,49 @@ def test_the_nano_line_goes_once_a_period_beside_an_open_low_period(tmp_path, se
         _answered(tmp_path, model="other", task="quiet", **silent), _answered(tmp_path, mode="low", **silent)
     assert periods() == {"memory", "nano:opus:7"} and len(sent) == 2
     _answered(tmp_path, mode="low", model="wide")
-    loop._note_low_start(ctx, _plan(_room("held", room_id="1"), model="wide"), "max", "wake", None)
+    for room in ("1", None):
+        loop._note_low_start(ctx, _plan(_room("held", room_id=room), model="wide"), "max", "wake", None)
     assert "nano:opus:7" in periods()  # another model proves nothing of this window, nor does a start that holds Max on it
     _answered(tmp_path, mode="low", slot=slot)
     assert periods() == {"memory"} and len(sent) == 2
     _answered(tmp_path, slot=slot, at=9)  # a later period of the same work: another id, which the outbox does not take for a replay
-    _answered(tmp_path, model="small"), _answered(tmp_path, room=str(PROJECT_CHAT_ID_MIN + 5), task="rootP")
+    _answered(tmp_path, model="small")
     assert [event["delivery_id"] for _root, event in sent] == [
-        "low_start:rootL:1", "nano:opus:rootA:1:1", "nano:opus:rootA:1:9", "nano:small:rootA:1:1", "nano:opus:rootP:1:1"]
-    assert [event["chat_id"] for _root, event in sent[1:]] == [7, 7, 7, PROJECT_CHAT_ID_MIN + 5]  # a Project's own room
+        "low_start:rootL:1", "nano:opus:rootA:1:1", "nano:opus:rootA:1:9", "nano:small:rootA:1:1"]
     assert all(event["task_id"] == "" for _root, event in sent)
+
+
+def test_works_of_one_chat_share_the_period_and_none_is_lost_or_told_twice(tmp_path, sent, monkeypatch):
+    """The shared file alone opens and closes it. An answer above Nano closes it for a work that never left Low too, so the
+    next work's fall is told; a work told of its own stretch is not told again after that. A line nobody queued goes after the
+    next answer."""
+    low = _answered(tmp_path, mode="low", task="rootLow")
+    long = _answered(tmp_path, task="rootA")
+    _answered(tmp_path, mode="low", task="rootLow", slot=low, at=2), _answered(tmp_path, task="rootA", slot=long, at=2)
+    _answered(tmp_path, task="rootB")
+    monkeypatch.setattr(outbox, "enqueue_terminal_delivery_outcome", lambda *_args, **_kw: outbox.ENQUEUE_UNAVAILABLE)
+    lost = _answered(tmp_path, model="small", task="rootC")
+    monkeypatch.setattr(outbox, "enqueue_terminal_delivery_outcome", lambda root, event, **_kw: sent.append((root, event)) or "queued")
+    _answered(tmp_path, model="small", task="rootC", slot=lost, at=2)
+    assert [event["delivery_id"] for _root, event in sent] == ["nano:opus:rootA:1:1", "nano:opus:rootB:1:1", "nano:small:rootC:1:2"]
+
+
+@pytest.mark.parametrize("room,told", [("my Main", 1), ("my own messenger", 42_000), ("another person's messenger", 7), ("no room", 7),
+                                       ("a Project", "its room"), ("my Main, then moved to a Project", "its room")])
+def test_the_nano_line_goes_where_the_work_lives_now_and_never_to_another_person(tmp_path, sent, monkeypatch, room, told):
+    """The real registry, bindings and resolver. A messenger's chats share the numbers of Projects' rooms, so only a registered
+    Project and the chat bound as his own are my human's; everything else goes to his primary chat (7 here)."""
+    from ouroboros.contracts.chat_id_policy import is_project_chat_id
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+    from supervisor import state
+
+    monkeypatch.setattr(state, "control_in_copy", lambda _path, key: (True, 42_000 if key == "owner_external_chat_id" else None))
+    home = create_project(tmp_path, "beta")["chat_id"]
+    chat = {"my own messenger": 42_000, "another person's messenger": 55_555, "no room": None, "a Project": home}.get(room, 1)
+    assert is_project_chat_id(55_555)
+    slot = SimpleNamespace(task_id="rootA", task_metadata={"budget_drive_root": str(tmp_path)}, drive_root=tmp_path / "drive",
+                           task_attempt=None, current_chat_id=chat)
+    if "moved" in room:
+        bind_task_to_project(tmp_path, "rootA", "beta", origin={"absent": "post_hoc_unresolved"})
+    _answered(tmp_path, slot=slot, room=str(chat or 1))
+    assert [event["chat_id"] for _root, event in sent] == [home if told == "its room" else told]
