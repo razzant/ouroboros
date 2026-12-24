@@ -428,8 +428,8 @@ def _selected(args, evidence) -> int:
         passes = in_parts(selection_passes(selection, probe_module=probe, temp_root=root), selection.files, admitted,
                           temp_root=root) if code == 0 or args.keep_going else []
         for spec in passes:
-            if red and not args.keep_going and (red != 1 or not spec.parallel):
-                break  # a red ends the run; failed tests let the other parts of their pass run first, as one pass would
+            if red and not args.keep_going and not spec.parallel:
+                break  # a red ends the run before its next pass
             command = [sys.executable, "-m", "pytest", *launch_args(spec.args),
                        "--ci-evidence-dir", str(root / spec.label)]
             if probe in command:
@@ -443,10 +443,13 @@ def _selected(args, evidence) -> int:
             output.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
             if problem and (inventory.get("problem") or code in (0, _PYTEST_EXIT_NO_TESTS)):
                 print(f"{spec.label} inventory failed: {problem}", file=sys.stderr)
+            tests_failed = code == inventory.get("exitcode") == 1 and not inventory.get("problem")
             if code in (0, _PYTEST_EXIT_NO_TESTS):
                 code = int(bool(problem))
             if code:
                 red = _fold(red, code)  # a later abnormal status is never hidden by an earlier normal red
+                if not (args.keep_going or tests_failed):
+                    break  # only failed tests let the other parts of their pass run, as one pass would
         code = red or code
         # A test failure and a missing floor can coexist. Check the floor only against readable collections.
         if code == 0 or (args.keep_going and all(row.get("collection_reports") for row in record["inventory"].values())):

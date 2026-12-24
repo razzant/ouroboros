@@ -579,16 +579,27 @@ def test_a_long_selection_runs_its_xdist_pass_in_parts_that_hold_every_test_once
     assert len(row["inventory"]["single"]["executed"]) == 4 * len(names)
 
 
+def _cli_over(monkeypatch, *files):
+    """The command over a selection already made: it asks no Git, runs no Node and warms nothing."""
+    spec = importlib.util.spec_from_file_location("selected_cli", Path(__file__).resolve().parents[1] / "scripts/run_tests.py")
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    chosen = test_selection.TestSelection("selected", "base", files, (), (), "policy", len(files))
+    monkeypatch.setattr(test_selection, "select_tests", lambda *_args, **_kwargs: chosen)
+    monkeypatch.setattr(test_selection, "FLOOR_TESTS", {})
+    monkeypatch.setattr(cli, "_node_lane", lambda: (0, ""))
+    monkeypatch.setattr(cli, "_warm_bytecode", lambda *_args: None)
+    for name in ("OUROBOROS_PREFLIGHT_SERIAL", "GITHUB_OUTPUT"):
+        monkeypatch.delenv(name, raising=False)
+    return cli
+
+
 def test_the_parts_are_planned_for_every_worker_the_run_may_get(tmp_path, monkeypatch):
     """Another run may end before this one's first part, which then reserves the slots the other held."""
     from ouroboros import host_memory, test_parallelism
 
-    spec = importlib.util.spec_from_file_location("selected_cli", Path(__file__).resolve().parents[1] / "scripts/run_tests.py")
-    cli = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(cli)
-    monkeypatch.setattr(cli, "REPO", _make_repo(tmp_path, {"tests/conftest.py": "", "tests/test_a.py": "def test_ok(): pass\n"}))
+    cli = _cli_over(monkeypatch, "tests/test_a.py")
     monkeypatch.setattr(cli, "_cpu_default", lambda: 12)
-    monkeypatch.setattr(test_selection, "FLOOR_TESTS", {"tests/test_a.py": "minimal witness"})
     monkeypatch.setattr(test_parallelism, "other_runs", lambda: test_parallelism.HostRuns(slots=11))
     monkeypatch.setattr(test_parallelism, "physical_memory", lambda: host_memory.MemorySnapshot(30 * 2**30, 24 * 2**30))
     for name in ("OURO_TEST_WORKER_BUDGET", "OUROBOROS_PREFLIGHT_TEST_WORKERS"):
@@ -601,6 +612,31 @@ def test_the_parts_are_planned_for_every_worker_the_run_may_get(tmp_path, monkey
     with pytest.raises(KeyboardInterrupt) as planned:
         cli.main(["--selected", "--evidence-dir", str(tmp_path / "evidence")])
     assert planned.value.args == (12, 21)
+
+
+@pytest.mark.parametrize("ended, code, goes_on", [
+    ("tests failed", 1, True), ("a process outlived it", 1, False), ("its journal has no end", 0, False), ("stopped for memory", 2, False)])
+def test_only_failed_tests_let_the_other_parts_of_a_pass_run(tmp_path, monkeypatch, ended, code, goes_on):
+    """Without --keep-going: one pass runs on past a failed test, and nothing runs on past a session that ended badly."""
+    cli = _cli_over(monkeypatch, "tests/test_a.py", "tests/test_b.py", "tests/test_c.py")
+    monkeypatch.setattr("ouroboros.preflight_inventory.pass_modules", lambda admitted: 1)
+    evidence = tmp_path / "evidence"
+
+    def run(label, _argv, _cwd):
+        first, test = label == "parallel", f"{label}::test"
+        failed = first and ended == "tests failed"
+        rows = [{"event": "start"}, {"event": "collection", "ids": [test]},
+                *([{"event": "report", "when": "call", "nodeid": test, "outcome": "failed"}] if failed else []),
+                {"event": "report", "when": "teardown", "nodeid": test, "outcome": "passed"},
+                *([] if first and ended == "its journal has no end" else [{"event": "finish", "exitcode": int(failed)}])]
+        (evidence / f"inventory-{label}.jsonl").write_text("\n".join(map(json.dumps, rows)) + "\n", encoding="utf-8")
+        return code if first else 0
+
+    monkeypatch.setattr(cli, "_run", run)
+    assert cli.main(["--selected", "--evidence-dir", str(evidence)]) == (code or 1)
+    outcomes = json.loads((evidence / "selection.json").read_text(encoding="utf-8"))["outcomes"]
+    assert outcomes == {"parallel": "failure", **dict.fromkeys(("parallel-2", "parallel-3"), "success" if goes_on else "skipped"),
+                        "serial": "skipped"}
 
 
 def test_the_post_merge_check_owes_every_part_of_the_xdist_pass(tmp_path):

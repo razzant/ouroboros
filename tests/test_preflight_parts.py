@@ -14,6 +14,7 @@ import pytest
 
 from ouroboros import preflight_inventory as inventory, preflight_receipts as receipts, preflight_runner as pr
 from ouroboros import test_parallelism, test_selection
+from ouroboros.test_evidence import CapturedPass
 from ouroboros.test_parallelism import Admission, HostRuns
 from tests._preflight_gate import _ctx, _git, _receipt_files, _tiny_repo, gate_env, receipt_python  # noqa: F401 -- fixtures
 
@@ -115,7 +116,8 @@ def test_each_part_answers_for_itself_and_the_pass_for_all(suite, tmp_path, monk
             workers.mkdir(exist_ok=True)
             for number in range(1 if len(ran) == 2 and "one worker" in case else 2):
                 (workers / f"gw{number}").write_text("", encoding="utf-8")
-        return 5 if case == "everything is empty" or len(ran) == 1 and "first" in case else 0, "", ""
+        code = 5 if case == "everything is empty" or len(ran) == 1 and "first" in case else 0
+        return CapturedPass(code, "", "", peak_rss_bytes=2**30 if len(ran) == 1 else 0)  # the rest: a computer that gave no sample
 
     monkeypatch.setattr(pr, "_execute_pytest_pass", session)
     ctx = _ctx(suite, tmp_path / "canonical")
@@ -127,3 +129,5 @@ def test_each_part_answers_for_itself_and_the_pass_for_all(suite, tmp_path, monk
     lanes = _receipt(tmp_path)["lanes"]
     assert (lanes["parallel_workers"], lanes["parallel_parts"], lanes["serial"]) == (2, 3, "passed")
     assert ctx._preflight_test_disclosure["empty_lanes"] == []
+    result = json.loads((Path(ctx._preflight_test_evidence) / "result.json").read_text(encoding="utf-8"))
+    assert [lane.get("peak_rss_bytes") for lane in result["lanes"] if lane["lane"] == "pytest"] == [2**30, None, None, None]
