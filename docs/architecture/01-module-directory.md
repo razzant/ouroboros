@@ -298,6 +298,7 @@ ouroboros/ — agent core and shared runtime (§6)
   force_remove.py, unindexed.py — permission-granting `force_rmtree`; `.noindex` names
   body_candidate.py, body_adoption.py, body_switch.py — own-body authoring and restart-bound adoption before body imports (§6 Own-body candidates; §2)
   artifacts.py, artifact_storage.py, artifact_directories.py — `artifact_store/`, clones, ZIPs, `.scratch_manifest.json` hashes, output audit (§6)
+  previous_versions.py — what a person's file held before a file tool changed it: kept in the task's store, named in the tool's answer (§6)
   chat_uploads.py, confined_files.py — owner uploads (`data/uploads`, byte-proven kind); confined handle walks/opens (§4; §12)
   retention.py — GC retention dates (§6)
   workspace_preflight.py, session_scratch.py, session_scratch_allocation.py, session_scratch_removal.py — session facts, locked prep, custody (§6)

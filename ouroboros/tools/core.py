@@ -110,10 +110,10 @@ def _data_skill_target(path: str, drive_root: pathlib.Path) -> SkillPayloadTarge
 
 
 def _land_write_item(ctx: ToolContext, tracker: NonRepoWriteReceipt, binding: ResolvedResourceBinding,
-                     path: str, body: str, *, append: bool, force: bool) -> tuple[str, bool]:
+                     path: str, body: str, kept: Dict[pathlib.Path, str], *, append: bool, force: bool) -> tuple[str, bool]:
     """One admitted item of a write outside the repository lanes: its result line and whether it stands. The line is
     empty when the shelf already held these exact bytes. A skill's payload also keeps an admitted repair's hash chain (an
-    append drifts it exactly like an overwrite)."""
+    append drifts it exactly like an overwrite). ``kept`` takes the line about the former version, for a write that raises."""
     target = binding.target_path
     # An overwrite that loses much of the file asks for force=true; an append can only grow it.
     if not append and (shrink := _check_data_shrink_guard(target, body, force)):
@@ -124,13 +124,23 @@ def _land_write_item(ctx: ToolContext, tracker: NonRepoWriteReceipt, binding: Re
     repair = constraint if constraint and constraint.has_selected_skill else None
     if repair and (stale := repair_write_cas_error(binding.state_drive_root, repair, task_id=ctx.task_id, repair_task=True)):
         return stale, False
+    from ouroboros.previous_versions import keep
+
+    previous, refused = keep(ctx, [] if append else [(binding, body)])
+    if refused:
+        return refused, False
+    kept.update(previous)
     if not tracker.land(target, body, append=append):
         return "", True
     if repair:
         advance_repair_expected_hash(binding.state_drive_root, repair, task_id=ctx.task_id)
     shown = shown_target(binding)
-    result = f"OK: appended to {shown} (+{len(body)} chars)" if append else f"OK: wrote {shown} ({len(body)} chars)"
-    return tracker.capture_user_file(target, path, result) if tracker.normalized == "user_files" else (result, True)
+    result = "\n".join([f"OK: appended to {shown} (+{len(body)} chars)" if append else f"OK: wrote {shown} ({len(body)} chars)",
+                        *previous.values()])
+    if tracker.normalized != "user_files":
+        return result, True
+    line, stands = tracker.capture_user_file(target, path, result)
+    return (line if stands else "\n".join([line, *previous.values()])), stands
 
 
 # Consumed item fields own both schema and pre-write validation. Extras remain
@@ -210,10 +220,10 @@ def _write_file(
         return with_argument_notes(ctx, result, notes)
     begun = new_skill_targets(binding_items)
     tracker = NonRepoWriteReceipt(ctx, normalized, binding_items)
-    results, faults, written = [], [], 0
+    results, faults, written, kept = [], [], 0, {}
     try:
         for item, binding in zip(items, binding_items):
-            line, stands = _land_write_item(ctx, tracker, binding, item["path"], item["content"],
+            line, stands = _land_write_item(ctx, tracker, binding, item["path"], item["content"], kept,
                                             append=mode == "append", force=force)
             (results if stands else faults).extend([line] if line else [])
             written += bool(line and stands)
@@ -226,6 +236,7 @@ def _write_file(
         faults.insert(0, f"⚠️ FILE_WRITE_ERROR on '{item['path']}': {type(exc).__name__}: {exc}")
         if later := [other["path"] for other in items[items.index(item) + 1:]]:
             faults[0] += f"\nNot attempted: {', '.join(later)}."
+        faults[1:1] = [kept[binding.target_path]] if binding.target_path in kept else []
     # A failure speaks first and in its own words: they decide what kind of failure the call is, a batch's too.
     text = "\n".join([*faults, *results, *(resolved_root_line(binding_items, tracker.base) if written else [])])
     return with_argument_notes(ctx, tracker.publish(text, failed=bool(faults)), notes)

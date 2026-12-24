@@ -45,11 +45,13 @@ log = logging.getLogger(__name__)
 FLAG = "payload_offers"  # the store's derived flag over it (``store.FLAG_COLUMNS``: ``has_payload_offer``)
 MARK = "+payload-"  # staging and trash entry names: '<task>+payload-<offer>-<op>'; '+' is in no task id
 RETAINED_ROLES = ("report", "method", "result")
+KEPT_VERSIONS = "source_handles/previous_versions/"  # what a person's own file held before a change: no record of a work
 TASK_RESULT_REF = "task_result"  # the task's own answer as the retained result
 MAX_FILES = 200
 # Always protected, whatever an author says: model inputs and outputs, history, review, memory, manifests,
 # summaries and patches, chat media and attachments; every ``source_handles`` subtree but raw QA
-# (``test-evidence``, its run records and source recipe excluded) and a proven result-material copy.
+# (``test-evidence``, its run records and source recipe excluded), a proven result-material copy and what a person's
+# own file held before a change (``previous_versions``).
 _PROTECTED_TOP = frozenset({"chat_media", "attachments"})
 _PROTECTED_NAMES = frozenset({".artifact_manifest.json", ".artifact_manifest.json.lock", ".scratch_manifest.json",
                               "verification_receipts.jsonl", "verification_ledger.json", "memory_export.json",
@@ -78,7 +80,8 @@ def protected(rel: str) -> str:
     if parts and parts[0] == "source_handles":
         if len(parts) > 2 and parts[1] == "test-evidence":
             return "protected_record" if name in _test_evidence_records() else ""
-        if len(parts) == 3 and parts[1] == "tool_results" and _RESULT_MATERIAL.fullmatch(name):
+        if len(parts) == 3 and (parts[1] == "previous_versions"
+                                or parts[1] == "tool_results" and _RESULT_MATERIAL.fullmatch(name)):
             return ""
         return "protected_source"
     return ""
@@ -272,14 +275,21 @@ def _proposed_files(store: pathlib.Path, files: List[Any], refused: List[Dict[st
     return rows
 
 
+def _needed_roles(files: Any) -> Tuple[str, ...]:
+    """What must stay named beside these files. A message that corrected a letter has no report and no method, and a
+    former version of the letter proves nothing of either: there the result is enough."""
+    only_versions = all(str(row.get("path") or "").startswith(KEPT_VERSIONS) for row in files)
+    return ("result",) if files and only_versions else RETAINED_ROLES
+
+
 def _retained_refs(store: pathlib.Path, document: Dict[str, Any], retained: Any, released: set,
-                   refused: List[Dict[str, str]], names: dict) -> List[Dict[str, Any]]:
+                   refused: List[Dict[str, str]], names: dict, needed: Tuple[str, ...]) -> List[Dict[str, Any]]:
     kept: List[Dict[str, Any]] = []
     refs = retained if isinstance(retained, dict) else {}
     for role in RETAINED_ROLES:
         named = refs.get(role)
         named = [named] if isinstance(named, str) else named if isinstance(named, list) else []
-        if not named:
+        if not named and role in needed:
             refused.append({"path": f"retained.{role}", "reason": "retained_ref_required"})
         for raw in named:
             if role == "result" and raw == TASK_RESULT_REF:
@@ -336,7 +346,8 @@ def propose(root: Any, task_id: str, files: Any, retained: Any, consequence: Any
     refused: List[Dict[str, str]] = []
     names = {}
     rows = _proposed_files(store, files, refused, names)
-    kept = _retained_refs(store, document, retained, _positions(rows) | set(released_files(document)), refused, names)
+    kept = _retained_refs(store, document, retained, _positions(rows) | set(released_files(document)), refused, names,
+                          _needed_roles(rows))
     summary = _words(consequence)
     if not summary:
         refused.append({"path": "consequence", "reason": "consequence_required"})
@@ -400,7 +411,7 @@ def _verify(store: pathlib.Path, document: Dict[str, Any], record: Dict[str, Any
                 return "proposal_unreadable"
     if any(not row.get("role") or not row.get("loss") for row in offer["files"]):
         return "proposal_unreadable"
-    if not set(RETAINED_ROLES) <= {ref.get("role") for ref in offer["retained"]}:
+    if not set(_needed_roles(offer["files"])) <= {ref.get("role") for ref in offer["retained"]}:
         return "proposal_unreadable"
     conflict = _conflict(store, {**offer, "id": pid}, record)
     if conflict:
