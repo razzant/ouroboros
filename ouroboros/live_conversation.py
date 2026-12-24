@@ -192,7 +192,7 @@ class LiveConversationTurn(RealtimeTurn):
                     except Exception:
                         current_config = self.config  # failed reads preserve the admitted snapshot
                     if isinstance(current_config, LiveConfig) and not current_config.enabled:
-                        raise RealtimeSetupError.closed("calls_disabled", CALLS_OFF)
+                        raise RealtimeControl.closed("calls_disabled", CALLS_OFF)
                     try:
                         await host.check_opening()
                     except OpeningEnded:
@@ -254,7 +254,8 @@ class LiveConversationTurn(RealtimeTurn):
                                   if part).strip()
             else:
                 reason = str(getattr(exc, "code", "") or "") or ("cancelled" if isinstance(exc, asyncio.CancelledError) else "call_failed")
-                status = ("cancelled" if reason in {"cancelled", "finalize_requested", "owner_stop", "not_connected"}
+                # A host control (Stop, Calls off, the spending limit, the task's deadline) and nobody joining are ordinary ends.
+                status = ("cancelled" if isinstance(exc, (asyncio.CancelledError, RealtimeControl)) or reason == "not_connected"
                           else "infra_failed")
                 detail = str(exc).removeprefix(reason + ": ") if isinstance(exc, RealtimeSetupError) else ""
                 spoken = exc.notice if isinstance(exc, RealtimeSetupError) else None
@@ -808,7 +809,7 @@ class ConversationHost:
         except BudgetExceeded as exc:
             self.responses[key] = record_refused_live_response(**self._response_args(response_id), reason="budget_exhausted",
                 usage={}, raw_usage={}, status="interrupted", pending=True)
-            raise RealtimeSetupError.closed("budget_exhausted", SPENDING_LIMIT) from exc
+            raise RealtimeControl.closed("budget_exhausted", SPENDING_LIMIT) from exc
 
     def response_done(self, response_id, *, usage, raw_usage, status):
         from ouroboros.live_connections import connection_for, publish

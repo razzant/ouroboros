@@ -117,7 +117,8 @@ def record_call_languages(state_dir, languages, *, binding_id=""):
         else:
             current["owner"] = entry
         return current
-    update_json_locked(Path(state_dir) / "call_languages.json", mutate)
+    # A damaged file starts anew: the list chosen now is worth more than the one it held.
+    update_json_locked(Path(state_dir) / "call_languages.json", mutate, strict_existing_dict=False)
     return kept
 
 
@@ -131,7 +132,14 @@ def call_tools(state_dir):
     async def set_languages(host, arguments):
         if not isinstance(arguments, dict) or set(arguments) != {"languages"}:
             raise ValueError("set_call_languages takes a languages list")
-        languages = record_call_languages(state_dir, arguments["languages"], binding_id=host.hub.spec.presence_binding_id)
+        languages, unsaved = language_tags(arguments["languages"]), ""
+        try:
+            record_call_languages(state_dir, languages, binding_id=host.hub.spec.presence_binding_id)
+        except OSError:  # a busy or unreadable file never ends the call, nor keeps this one from the list
+            unsaved = " But saving it failed just now: later calls keep the earlier list until you record it again."
+        return await take_languages(host, languages) + unsaved
+
+    async def take_languages(host, languages):
         if languages == host.state.get("languages", ()):
             held = tuple(host.state.get("recognition", ()))
             if host.state.get("recognition_instead") == (languages, held):  # recognition holds its engine's answer
