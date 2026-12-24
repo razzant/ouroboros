@@ -437,8 +437,8 @@ def recent_tasks_page(
             )
             if record is not None:
                 if restricted:
-                    # A restricted actor gets no cross-focus catalogue (see
-                    # _handle_live_roots); a root's authored focus is part of it.
+                    # A restricted actor's page names no other work's focus (a
+                    # confirmed place reads the running ones in live_roots).
                     record.pop("focus", None)
                 entries.append(("task", record))
             else:
@@ -526,15 +526,14 @@ def recent_tasks_page(
 
 
 def _restricted_actor(ctx: ToolContext) -> bool:
-    """Children and Presence actors hold no cross-focus catalogue."""
+    """Children and Presence actors hold no other work's retained focus or review source (``live_roots`` has its own rule)."""
     from ouroboros.tool_access_roots import scoped_read_actor
 
     return scoped_read_actor(ctx) in {"child", "place", "unverified_place"}
 
 
-_FOCUS_REFUSAL = ("⚠️ TOOL_FORBIDDEN (retained focus source): restricted actors have no cross-focus "
-                  "catalogue; focus/review source selectors are not available to them; a confirmed "
-                  "place's own focus stays with its conversation")
+_FOCUS_REFUSAL = ("⚠️ TOOL_FORBIDDEN (retained focus source): focus/review source selectors are not available "
+                  "to a helper or a place; a confirmed place's own focus stays with its conversation")
 
 
 def _focus_artifact_homes(target: pathlib.Path, roots, category: pathlib.Path):
@@ -622,8 +621,11 @@ def read_scoped_actor_source(ctx: ToolContext, drive_root: Any, ref: dict) -> by
 
 @completed_local_read
 def _handle_live_roots(ctx: ToolContext, limit: int = 20, offset: int = 0, snapshot: str = "", **_kwargs: Any) -> str:
-    """Page the existing host live-root projection without scanning task results."""
-    if _restricted_actor(ctx):
+    """Page the existing host live-root projection without scanning task results. A confirmed place reads it like any
+    root: its start already lists these works."""
+    from ouroboros.tool_access_roots import scoped_read_actor
+
+    if scoped_read_actor(ctx) in {"child", "unverified_place"}:
         # ``ok: false`` is what the registry's result adapter reads as a typed
         # refusal; a bare ``error`` object would be recorded as a successful call.
         return json.dumps({"ok": False, "host_code": "TOOL_FORBIDDEN",

@@ -290,6 +290,15 @@ def settle_unanswered_owner_words(drive_root: Any, task_id: str, *, bridge: Any 
         return 0
 
 
+def owner_words_closed(drive_root: Any, task_id: str, ask: Any, *, result: Optional[Dict[str, Any]] = None) -> bool:
+    """Whether the words this ended work left unanswered have their receipts now. Only the process that serves the queue
+    may write one (``_queue_owner``): a pass that runs apart from it asks it (ASK, ``drive_pass``) for a work whose
+    receipt its own call left owed."""
+    if settle_unanswered_owner_words(drive_root, task_id, result=result) is not None:
+        return True
+    return ask is not None and ask(task_id) is not None
+
+
 def settle_after_receipt(ctx: Any, task_id: str, client_message_id: str, status: str, source_ref: Any, *,
                          bridge: Any = None) -> int:
     """The ingress's late binding, after it wrote a ``mailbox_delivery`` receipt for the row ``source_ref`` names:

@@ -65,11 +65,14 @@ def test_the_acceptance_assigns_the_saved_choice_and_refuses_one_that_changed(ro
     # The frame names only the choice; what the work starts on is read from what is saved.
     assert new_work_choice(root, chat_id, "Compare the two drafts", None, token) == {
         "model_choice": CHOSEN, "processing_choice": "economy"}
-    # Nothing asked, an ordinary slash send and a Reply addressed to a work do not spend the choice.
+    # Nothing asked, a host command and a Reply addressed to a work do not spend the choice.
     for text, reply, named in (("Plain words", None, ""), ("Plain words", None, None), ("/status", None, token),
-                               ("/tmp/report.txt", None, token), ("Go on", {"address": "task:a", "work_task_id": "a"}, token),
+                               ("Go on", {"address": "task:a", "work_task_id": "a"}, token),
                                ("Go on", {"address": "task:a", "work_task_id": ""}, token)):
         assert new_work_choice(root, chat_id, text, reply, named) is None
+    # A path or a sentence that begins with a slash is words like any other.
+    for text in ("/tmp/report.txt", "/status endpoint returns 500"):
+        assert new_work_choice(root, chat_id, text, None, token)["model_choice"] == CHOSEN
     # A quote of an ordinary row addresses no work: still new work.
     assert new_work_choice(root, chat_id, "About this", {"address": "row:1", "ordinary": True}, token)["model_choice"] == CHOSEN
     # Another window changed the choice before this message was accepted: refused, with the typed cause.

@@ -98,7 +98,7 @@ def test_cross_process_peer_reaches_real_presence_drain_without_owner_authority(
             _drain_incoming_messages(messages, queue.Queue(), data, tid, events, set(), owner_ctx=ctx)
             assert ctx._owner_directives == []
             assert "A peer found the missing context." in str(messages)
-            assert "[Message from independent task peer-root]" in str(messages)
+            assert "[Note from another work of mine: work peer-root" in str(messages)
             assert mail_read_state(data, tid, entry["msg_id"]) is True
             injected = [events.get_nowait() for _ in range(events.qsize())]
             assert any(row.get("provenance") == "independent_task" for row in injected)
@@ -181,8 +181,8 @@ def test_a_letter_to_ended_work_names_its_room_and_what_continues_it(tmp_path):
     status under the id that record lives under (a successor retried elsewhere), whatever the predecessor's lagging mark
     says, or that it has no record yet (a Continue, a Presence retry,
     a retry under another id, also when that retry still runs and the sender cannot write to it); a same-id retry is
-    no successor; a place's focus and a helper outside its own tree, which hold no cross-focus catalogue, keep the
-    bare refusal."""
+    no successor; a confirmed place hears it like any root, while a place nothing confirms and a helper outside its own
+    tree, which hold no cross-focus catalogue, keep the bare refusal."""
     from ouroboros.owner_continue import binding_sha
     from ouroboros.projects_registry import create_project
 
@@ -203,9 +203,10 @@ def test_a_letter_to_ended_work_names_its_room_and_what_continues_it(tmp_path):
     write_task_result(tmp_path, "lead-next", "completed", chat_id=chat, continued_by=claim("lead-next", "lead-3"))
     chain = f"{named}Continue: task lead-next (completed); Continue: task lead-3 (no record of it yet)."
     assert _forward_to_worker(_ctx(tmp_path), "lead", "no") == f"{lead}{chain}{read}"
-    place = _ctx(tmp_path)
-    place.task_metadata = {"presence": {"binding_id": "1" * 32}}
-    assert _forward_to_worker(place, "lead", "no") == f"{lead}{read}"
+    for binding, facts in (("1" * 32, chain), ("", "")):
+        place = _ctx(tmp_path)
+        place.task_metadata = {"presence": {"binding_id": binding}}
+        assert _forward_to_worker(place, "lead", "no") == f"{lead}{facts}{read}"
     for tree, facts in (("lead", chain), ("other", "")):
         helper = _ctx(tmp_path, task_id="helper")  # a helper hears it of its own tree only
         helper.task_metadata = {"parent_task_id": tree, "root_task_id": tree, "delegation_role": "subagent"}

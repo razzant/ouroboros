@@ -262,7 +262,7 @@ def test_a_family_change_during_unanswered_mail_settlement_restarts_the_retentio
 
     def settle(root, task_id, **kwargs):
         result = actual(root, task_id, **kwargs)
-        if task_id == TASK and "result" not in kwargs:
+        if task_id == TASK and kwargs.get("result") is None:
             assert _canonical(data, record["name"]).is_file(), "Phase A's publication already happened"
             write_task_result(data, "late", status, parent_task_id="lead", root_task_id="lead",
                               finished_at="2026-12-02T00:00:00Z")

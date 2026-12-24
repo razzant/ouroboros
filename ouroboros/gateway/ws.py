@@ -648,10 +648,10 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                 from ouroboros.gateway.contracts import ChatInbound, CommandInbound
                 from ouroboros.gateway.schema import validate_ingress
                 from ouroboros.peer_letter_reply import is_selection as selects_letter_part
-                from ouroboros.server_control import owner_chat_command
+                from ouroboros.owner_commands import read_command
 
                 peer_reply = selects_letter_part(msg.get("reply_to"))
-                command = owner_chat_command(msg.get("content" if msg_type == "chat" else "cmd", ""))
+                command = read_command(msg.get("content" if msg_type == "chat" else "cmd", "")).name
                 if peer_reply and command == "/panic":
                     # The independent emergency path consumes no Reply and must never wait for its admissibility.
                     msg = {k: v for k, v in msg.items() if k not in ("reply_to", "reply_excerpt")}
@@ -743,7 +743,7 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                             chat_id=thread_id,
                             project_id=str(msg.get("project_id", "") or ""),
                         )
-                        if str(payload).strip().lower() == "/restart":
+                        if command == "/restart":
                             from ouroboros.server_control import dispatch_accepted_restart
 
                             send_kwargs["dispatch"] = functools.partial(
@@ -759,7 +759,7 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                                 "level": "warning", "message": f"command refused: {exc}"}}))
                             continue
                         send_kwargs = {"broadcast": False, **({"task_metadata": {"ui_control": control}} if control else {})}
-                    if msg_type == "command" and (bridge is None or str(payload).strip().lower() == "/restart"):
+                    if msg_type == "command" and (bridge is None or command == "/restart"):
                         callback = getattr(websocket.app.state, "startup_owner_command", None)
                         action = callback(payload, send_kwargs=send_kwargs) if callable(callback) else None
                         if action is not None:

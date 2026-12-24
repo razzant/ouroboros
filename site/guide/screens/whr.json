@@ -1,0 +1,146 @@
+{
+  "answers": {
+    "/api/extensions": {
+      "skills": [
+        {"name": "telegram", "type": "extension", "enabled": true, "live_loaded": true},
+        {"name": "telegram-bot", "type": "extension", "enabled": true, "live_loaded": true, "live_reason": "ready"},
+        {"name": "slack-bridge", "type": "extension", "enabled": true, "live_loaded": true, "live_reason": "ready"},
+        {"name": "email-presence", "type": "extension", "enabled": true, "live_loaded": true, "live_reason": "ready"},
+        {"name": "github", "type": "extension", "enabled": true, "live_loaded": true, "live_reason": "ready"}
+      ],
+      "live": {}
+    },
+    "/api/extensions/email-presence/status": {"error": "not in this stand: /api/extensions/email-presence/status"},
+    "/api/extensions/github/status": {"error": "not in this stand: /api/extensions/github/status"},
+    "/api/extensions/slack-bridge/status": {"error": "not in this stand: /api/extensions/slack-bridge/status"},
+    "/api/places": {
+      "places": [],
+      "circles": [
+        {
+          "circle_id": "studio",
+          "name": {"ru": "Работа", "en": "Work"},
+          "text": {
+            "ru": "Моя команда в Acme.\nОтвечай коротко. Даты сверяй с проектом. Про бюджеты клиентов ни слова.",
+            "en": "My team at Acme.\nBe brief. Check dates against the project. Never mention client budgets."
+          },
+          "text_author": "owner",
+          "text_at": "2026-12-01T09:00:00Z",
+          "revision": 3,
+          "model": ""
+        }
+      ],
+      "connectors": [
+        {
+          "connector": "telegram-bot",
+          "contribution_id": "place",
+          "connect_mode": "any",
+          "scope": "conversation_or_account",
+          "label": "Telegram",
+          "destination": "vendor:Telegram",
+          "icon": {
+            "kind": "svg",
+            "svg": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m22 2-7 20-4-9-9-4Z\"/><path d=\"M22 2 11 13\"/></svg>"
+          },
+          "source": {"url": "/api/extensions/telegram-bot/status"},
+          "settings": "transport",
+          "readiness": {"text": "Connector on", "tone": "ok"},
+          "wakes": ["mention", "direct_message", "reply_to_me"],
+          "facts": ["mention", "direct_message", "reply_to_me"]
+        },
+        {
+          "connector": "telegram-bot",
+          "contribution_id": "owner_bot",
+          "connect_mode": "exact",
+          "scope": "conversation",
+          "label": "Telegram",
+          "destination": "vendor:Telegram",
+          "icon": {
+            "kind": "svg",
+            "svg": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m22 2-7 20-4-9-9-4Z\"/><path d=\"M22 2 11 13\"/></svg>"
+          },
+          "source": {"url": "/api/extensions/telegram-bot/owner_bot_status"},
+          "settings": "",
+          "readiness": {"text": "Connector on", "tone": "ok"},
+          "wakes": ["mention", "reply_to_me"],
+          "facts": ["mention", "reply_to_me"]
+        },
+        {
+          "connector": "slack-bridge",
+          "contribution_id": "place",
+          "connect_mode": "any",
+          "scope": "conversation_or_account",
+          "label": "Slack",
+          "destination": "vendor:Slack",
+          "icon": {
+            "kind": "svg",
+            "svg": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M9 3v18M15 3v18M3 9h18M3 15h18\"/></svg>"
+          },
+          "source": {"url": "/api/extensions/slack-bridge/status"},
+          "settings": "",
+          "readiness": {"text": "Connector on", "tone": "ok"},
+          "wakes": ["mention", "direct_message"],
+          "facts": ["mention", "direct_message"]
+        },
+        {
+          "connector": "email-presence",
+          "contribution_id": "place",
+          "connect_mode": "any",
+          "scope": "conversation_or_account",
+          "label": "Email",
+          "destination": "vendor:Email",
+          "icon": {
+            "kind": "svg",
+            "svg": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"3\" y=\"5\" width=\"18\" height=\"14\" rx=\"2\"/><path d=\"m3 7 9 6 9-6\"/></svg>"
+          },
+          "source": {"url": "/api/extensions/email-presence/status"},
+          "settings": "",
+          "readiness": {"text": "Connector on", "tone": "ok"},
+          "wakes": ["mention", "direct_message"],
+          "facts": ["mention", "direct_message"]
+        },
+        {
+          "connector": "github",
+          "contribution_id": "place",
+          "connect_mode": "any",
+          "scope": "conversation_or_account",
+          "label": "GitHub",
+          "destination": "vendor:GitHub",
+          "icon": {
+            "kind": "svg",
+            "svg": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"6\" cy=\"6\" r=\"2.5\"/><circle cx=\"6\" cy=\"18\" r=\"2.5\"/><circle cx=\"18\" cy=\"8\" r=\"2.5\"/><path d=\"M6 8.5v7M18 10.5c0 4-6 3-11 5.5\"/></svg>"
+          },
+          "source": {"url": "/api/extensions/github/status"},
+          "settings": "",
+          "readiness": {"text": "Connector on", "tone": "ok"},
+          "wakes": ["mention", "direct_message"],
+          "facts": ["mention", "direct_message"]
+        }
+      ],
+      "connect_note": "",
+      "migration_problems": []
+    }
+  },
+  "screens": {
+    "where": {
+      "do": [
+        ["nav"],
+        ["tap", "[data-nav-page=\"circles\"]"],
+        ["tap", "details.circle-fold[data-circle=\"studio\"] [data-circles-act=\"add-place\"]"],
+        [
+          "fill",
+          "dialog.place-connect [data-connect-draft=\"words\"]",
+          {
+            "ru": "Чат команды запуска. Отвечай, когда позовут, и следи, чтобы даты не путались.",
+            "en": "Our launch chat. Answer when someone calls you, and keep the dates straight."
+          }
+        ],
+        [
+          "fill",
+          "dialog.place-connect [data-connect-draft=\"description\"]",
+          {"ru": "Готовим запуск вместе с командой", "en": "Launch planning with the crew"}
+        ],
+        ["tap", "dialog.place-connect [data-connect-act=\"next\"]"]
+      ]
+    }
+  }
+}
