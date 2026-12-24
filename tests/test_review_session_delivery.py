@@ -207,7 +207,7 @@ def test_truncated_primary_output_is_resolved_from_the_full_artifact(tmp_path, f
     fake_route.detail = _terminal_detail(full[:20], truncated=True, path="primary.md",
                                          reported_bytes=len(full.encode()))
     fake_route.artifact_bytes = full.encode()
-    result = run_review_request(_agent_request(), slots=[_agent_slot()],
+    result = run_review_request(_agent_request(policy={"parts": ["result"], "output_shape": "array"}), slots=[_agent_slot()],
                                 drive_root=tmp_path, llm=FakeLLM())
     actor = result.actors[0]
     assert fake_route.instances[0].artifact_gets == [("run-1", "primary.md")]

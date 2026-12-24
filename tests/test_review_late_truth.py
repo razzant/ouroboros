@@ -128,7 +128,11 @@ def test_the_card_says_when_the_light_model_read_the_verdict_from_a_story(tmp_pa
     def told():  # what Ouroboros reads: its result's handback, a commit's seat rows, a skill's block
         return [_findings_text(SimpleNamespace(task_id="task-1"), record), json.dumps(seat_verdicts(record)),
                 render_skill_review_block({"skill_name": "demo", "status": "clean", "raw_actor_records": legacy_actor_records(record)})]
+    from ouroboros.review_seat_outcome import room_seat_words
+
     assert [("Light model" in text or '"read_by_light": true' in text) for text in told()] == [True, True, True]
+    late = {**record["rows"][0], "slot_id": "seat", "raw_text": "I found nothing."}  # an ended task's room line
+    assert room_seat_words(late, record["rows"][0]) == "result PASS; read by the Light model from its story"
     record["rows"][0]["effective"]["verdict_method"] = "strict"
     assert "read_by_light" not in _card(record) and not any("Light model" in text or "read_by_light" in text for text in told())
 
