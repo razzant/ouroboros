@@ -604,8 +604,9 @@ class OwnedClaudexorDaemon:
     def _check_start_generation(self, generation: int) -> None:
         """A Stop retires in-flight callers, never a later explicit start."""
         from ouroboros.gateways.claudexor import ClaudexorUnavailable
+        from ouroboros.server_control import panic_termination_requested
 
-        if self._panic_requested or self._stopping or generation != self._generation:
+        if self._panic_requested or self._stopping or generation != self._generation or panic_termination_requested():
             raise ClaudexorUnavailable(
                 "daemon_start_cancelled", "owned daemon startup was cancelled by Stop",
                 status_code=503,
@@ -836,7 +837,9 @@ class OwnedClaudexorDaemon:
         """Expose the owned handle and its start facts before custody I/O; retire a raced Panic spawn."""
         proc._ouroboros_extra_ca, proc._ouroboros_claude_source = extra_ca, claude_source
         self._proc = proc
-        if self._panic_requested:
+        from ouroboros.server_control import panic_termination_requested
+
+        if self._panic_requested or panic_termination_requested():  # also one that found no manager to ask
             self.panic_stop(request_only=True)
 
     def _wait_for_start(self, generation: int, startup_wait_sec: Optional[float]) -> Any:
