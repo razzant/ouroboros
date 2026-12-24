@@ -969,6 +969,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/server_auth.py" = "D11"
 "ouroboros/browser_boundary.py" = "D11"
 "ouroboros/server_control.py" = "D09"
+"ouroboros/owner_commands.py" = "D09"  # which host command an owner's message is; every door asks it
 "ouroboros/server_entrypoint.py" = "D11"
 "ouroboros/server_runtime.py" = "D11"
 "ouroboros/asgi_beat.py" = "D11"
