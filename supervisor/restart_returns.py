@@ -124,11 +124,38 @@ def queued_stopped_seed(task: dict, meta: dict, seed: dict) -> dict:
     return row
 
 
+def returned_uncalled(task: dict, stored: dict | None) -> dict:
+    """The proof that a pooled task's one launch came back without a model call: the limit refused its body's first
+    (``events_budget._handle_budget_pause``). While that pause stands on the row it is the proof itself; a Resume, or a
+    stop's hold after it, carries it beside that launch's mark, and the next launch writes another mark. It does not say
+    that nothing was done: a session a helper had sent out before is found again by its own start receipt."""
+    from ouroboros.budget_pause import BUDGET_HOLD_KEY
+    from ouroboros.owner_wait import governing_continuation
+    from ouroboros.task_results import STATUS_SCHEDULED
+    from ouroboros.work_stop import SELECTION_KEY
+    from supervisor.task_admission import PRESTART_PROOF, _stored_row
+
+    hold = task.get(BUDGET_HOLD_KEY) if isinstance(task.get(BUDGET_HOLD_KEY), dict) else {}
+    pause = task.get("_budget_pause") or hold.get("replaced_fence_pause") or {}
+    standing = (pause.get("status") == "paused_before_dispatch" and pause.get("replay_safe") is True
+                and pause.get("physical_calls") == 0)
+    if (not (standing or hold or SELECTION_KEY in task) or governing_continuation(task) or (task.get("_attempt") or 1) != 1
+            or task.get("original_task_id") or task.get("timeout_retry_from")):
+        return {}
+    stored = _stored_row(task) if stored is None else stored
+    limit = stored.get("resource_limit") if isinstance(stored.get("resource_limit"), dict) else {}
+    carried, mark = limit.get(PRESTART_PROOF), stored.get("admitted_dispatch_mark") or ""
+    if (stored.get("status") != STATUS_SCHEDULED or stored.get("admission_outcome") == "never_admitted"
+            or not (standing or mark and isinstance(carried, dict) and carried.get("dispatch_mark") == mark)):
+        return {}
+    return {"replay_safe": True, "physical_calls": 0, "dispatch_mark": mark}
+
+
 def hold_stopped_queue(task: dict, drive_root: Any, cause: str, *,
                        proof: dict | None = None, persist_result: bool = True) -> dict:
     """Boot after a holding stop: accepted, never-started work waits for Resume at any age.
 
-    ``proof``: a lane turn's pre-body return (``task_admission.prestart_returned_unsent``); this hold
+    ``proof``: a return that did nothing yet (``task_admission.prestart_returned_unsent``); this hold
     replaces the result's record of it, so the hold carries it by value. An unreadable
     proof keeps only the queue hold: its result must survive until recheck/Resume."""
     from supervisor.events_budget import HOLD_SAVED_WORK, hold_budget_row

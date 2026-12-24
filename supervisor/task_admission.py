@@ -413,17 +413,20 @@ def seed_returnable(root: Any, task: dict, attempt: int) -> bool:
         return False
 
 
+def _stored_row(task: dict) -> dict:
+    from supervisor import queue
+
+    return load_task_result(pathlib.Path(task.get("budget_drive_root") or queue.DRIVE_ROOT),
+                            str(task.get("id") or ""), strict=True) or {}
+
+
 def _seed_unsent(task: dict, seed: dict, stored: Optional[dict]) -> dict:
     """The D5 proof holds until the attempt it gave back launches (a launch marks or records that attempt)."""
     attempt = task.get("_attempt")
     if (not task.get("_is_direct_chat") or governing_continuation(task) or type(attempt) is not int
             or seed.get("from_attempt") != attempt - 1):
         return {}
-    if stored is None:
-        from supervisor import queue
-
-        stored = load_task_result(pathlib.Path(task.get("budget_drive_root") or queue.DRIVE_ROOT),
-                                  str(task.get("id") or ""), strict=True) or {}
+    stored = _stored_row(task) if stored is None else stored
     marked, recorded = stored.get("admitted_dispatch_attempt"), stored.get("task_attempt")
     if (not stored or stored.get("status") in _TRULY_TERMINAL_STATUSES | {STATUS_CANCEL_REQUESTED}
             or stored.get("admission_outcome") == "never_admitted"
@@ -445,21 +448,22 @@ def prestart_returned_unsent(task: dict, stored: Optional[dict] = None) -> dict:
     unproven; an unreadable result raises and the caller keeps its hold. Restore,
     hold revalidation and Resume read the same evidence; readability grants no Resume.
     A turn a returning stop gave back before its first working save carries its own
-    proof on the row (``SEED_RETURN``, D5), valid until the attempt it gave back launches.
+    proof on the row (``SEED_RETURN``, D5), valid until the attempt it gave back launches,
+    and a pooled body whose first model call the limit refused, its own (``returned_uncalled``).
     """
     from ouroboros.project_admission import host_unscoped
 
     if isinstance(task.get(SEED_RETURN), dict):  # D5: a turn given back before its first save; its own proof
         return _seed_unsent(task, task[SEED_RETURN], stored)
+    if task.get("admitted_dispatch") == "possible":
+        from supervisor.restart_returns import returned_uncalled
+
+        return returned_uncalled(task, stored)
     if (not task.get("_is_direct_chat") or not host_unscoped(task) or governing_continuation(task)
             or type(task.get("_attempt")) is not int or task["_attempt"] != 1 or "admitted_dispatch" in task
             or task.get("original_task_id") or task.get("timeout_retry_from")):
         return {}
-    if stored is None:
-        from supervisor import queue
-
-        stored = load_task_result(pathlib.Path(task.get("budget_drive_root") or queue.DRIVE_ROOT),
-                                  str(task.get("id") or ""), strict=True) or {}
+    stored = _stored_row(task) if stored is None else stored
     if (stored.get("status") != STATUS_SCHEDULED or stored.get("started_at") or stored.get("task_attempt") is not None
             or stored.get("admission_outcome") == "never_admitted"
             or "admitted_dispatch" in stored or "admitted_dispatch_attempt" in stored):

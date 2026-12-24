@@ -404,15 +404,14 @@ def pending_member_replay_safe(q: Any, member: Dict[str, Any]) -> Tuple[bool, st
         return False, "owner_held", ""
 
     pause = member.get("_budget_pause") or (member.get("_budget_pause_hold") or {}).get("replaced_fence_pause") or {}
-    # The last launch's own record that the limit refused its first model call: a stop before any handoff, or the body
-    # that was handed it (``_handle_budget_pause``), whose row then says ``possible``. A later launch drops the record.
-    saved_zero = (pause.get("status") == "paused_before_dispatch"
-                  and pause.get("replay_safe") is True and pause.get("physical_calls") == 0)
+    legacy_saved_zero = (member.get("admitted_dispatch") in (None, "")
+                         and pause.get("status") == "paused_before_dispatch"
+                         and pause.get("replay_safe") is True and pause.get("physical_calls") == 0)
     prestart_zero = (not governing_continuation(member) and pause.get("before_task_start") is True
                      and pause.get("task_attempt") == 1
                      and int(member.get("_attempt") or 1) == 1 and pause.get("replay_safe") is True
                      and pause.get("physical_calls") == 0 and pause.get("cause") == "owner_pause")
-    if not (never_started(member) or saved_zero or prestart_zero or returned_before_body(member)):  # #2555
+    if not (never_started(member) or legacy_saved_zero or prestart_zero or returned_before_body(member)):  # #2555
         return False, "dispatch_outcome_unknown", "dispatch_unconfirmed"
     cost_fields = q.reconstruct_task_cost(
         str(member.get("id") or ""), fields=True,

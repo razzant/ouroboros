@@ -137,12 +137,16 @@ def test_a_helper_of_a_spent_work_pauses_before_its_session_and_goes_out_after_a
     assert len(engine.creates) == 1 and "configured_session_started" in rounds[1]
 
 
-@pytest.mark.parametrize("who,scope", [("root", "global"), ("root", "root"), ("helper", "root")])
-def test_a_body_stopped_before_its_first_call_is_sent_out_again_by_resume(tmp_path, monkeypatch, who, scope):
+@pytest.mark.parametrize("who,scope,restart", [
+    ("root", "global", ""), ("root", "root", ""), ("helper", "root", ""),
+    ("root", "global", "while_paused"), ("helper", "root", "while_paused"), ("root", "global", "after_resume")])
+def test_a_body_stopped_before_its_first_call_is_sent_out_again_by_resume(tmp_path, monkeypatch, who, scope, restart):
     """The queue's half: the body had the task (its row says ``possible``), reported no model call, and the same task
-    goes out again once the limit allows. A body that did call a model is never replayed from its start."""
+    goes out again once the limit allows, also when the application restarted in between. A body that did call a model
+    is never replayed from its start, and the proof ends with the next launch."""
     from ouroboros.task_results import load_task_result, write_task_result
     from supervisor.events import _handle_budget_pause
+    from supervisor.task_admission import prestart_returned_unsent
     from tests._budget_pause_exact_helpers import _idle_worker, _install_queue, _supervisor_ctx
     from tests.test_restart_retention import _pool_events
 
@@ -159,7 +163,7 @@ def test_a_body_stopped_before_its_first_call_is_sent_out_again_by_resume(tmp_pa
     task_id = "work-a" if who == "root" else "helper-a"
     write_task_result(tmp_path, task_id, "running" if who == "root" else "scheduled", chat_id=0, **lineage)
     workers.PENDING.append({"id": task_id, "type": "task", "chat_id": 0, "_attempt": 1, "text": "build it",
-                            "admitted_dispatch": "none", **lineage})
+                            "admitted_dispatch": "none", "_project_scope_none": True, **lineage})
     workers.assign_tasks()
     assert [task["id"] for task in sent] == [task_id]
     assert workers.RUNNING[task_id]["task"]["admitted_dispatch"] == "possible"
@@ -169,9 +173,22 @@ def test_a_body_stopped_before_its_first_call_is_sent_out_again_by_resume(tmp_pa
                                              "resume_policy": "manual_same_generation"}},
                          _supervisor_ctx(tmp_path, workers, queue, [], []))
     assert workers.PENDING[0]["_budget_pause"]["scope"] == scope and not workers.RUNNING
+
+    def restarted():
+        assert queue.persist_queue_snapshot(reason="test")
+        workers.PENDING[:] = []
+        assert queue.restore_pending_from_snapshot() == 1
+
+    if restart == "while_paused":
+        restarted()
     resumed = queue.resume_budget_paused_task(task_id)
     assert resumed["ok"] is True, resumed
+    if restart == "after_resume":  # what was not sent yet waits for its human again, and can still go
+        restarted()
+        resumed = queue.resume_budget_paused_task(task_id)
+        assert resumed["ok"] is True, resumed
     _idle_worker(workers, sent)
     workers.assign_tasks()
     assert [task["id"] for task in sent] == [task_id, task_id]
     assert load_task_result(tmp_path, task_id)["status"] in ("scheduled", "running", "requested")
+    assert prestart_returned_unsent(workers.RUNNING[task_id]["task"]) == {}
