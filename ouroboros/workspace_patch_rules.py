@@ -197,9 +197,8 @@ def _sensitive_untracked_reason(rel: str) -> str:
 
     if mode_has_unrestricted_agency(get_runtime_mode()):
         return ""
-    # A folder of such a name holds nothing else, so its files are held as it is.
-    if any(is_env_file_name(part) and not part.lower().endswith(ENV_EXAMPLE_SUFFIXES)
-           for part in pathlib.PurePosixPath(str(rel).replace("\\", "/")).parts):
+    name = pathlib.PurePosixPath(str(rel).replace("\\", "/")).name
+    if is_env_file_name(name) and not name.lower().endswith(ENV_EXAMPLE_SUFFIXES):
         return "dotenv secret"
     return ""
 

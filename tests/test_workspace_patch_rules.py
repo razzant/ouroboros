@@ -150,9 +150,9 @@ def _files(repo: pathlib.Path, *names: str) -> None:
         (repo / name).write_text("x = 1\n", encoding="utf-8")
 
 
-HELD_ENVIRONMENT_FILES = (".env", ".env.local", ".env-prod", ".envprod", ".env~", ".env_backup", ".envrc", "prod.env",
-                          "settings.env.local", "apps/web.env.production.local", ".envs/.production/.postgres")
-ORDINARY_LOOK_ALIKES = (".env.j2", ".envoy.yaml", ".environment.yml", ".envelopes/a.txt", "app.env.ts", "cypress.env.json",
+HELD_ENVIRONMENT_FILES = (".env", ".env.local", ".env-prod", ".envprod", ".env~", ".env_backup", ".envrc", ".envrc.local", "prod.env",
+                          "prod.env.bak", "settings.env.local", "cypress.env.json", "apps/web.env.production.local")
+ORDINARY_LOOK_ALIKES = (".env.j2", ".envoy.yaml", ".environment.yml", ".envelopes/a.txt", "app.env.ts", "config/prod.env.js",
                         "environment.py", ".env.example", "prod.env.sample")
 
 
@@ -162,13 +162,15 @@ def test_real_environment_files_stay_and_names_that_only_look_alike_travel(tmp_p
     from ouroboros.tools.shell_outputs import _sensitive_output_component_reason
 
     repo = _genesis_repo(tmp_path / "repo")
-    _files(repo, *HELD_ENVIRONMENT_FILES, *ORDINARY_LOOK_ALIKES)
+    committed_by_its_template = ".envs/.local/.django"
+    _files(repo, *HELD_ENVIRONMENT_FILES, *ORDINARY_LOOK_ALIKES, committed_by_its_template)
     _patch, manifest = _capture(repo, tmp_path / "artifacts")
     assert {row["path"] for row in manifest["sensitive_blocked"]} == set(HELD_ENVIRONMENT_FILES)
-    assert set(manifest["untracked_included"]) == set(ORDINARY_LOOK_ALIKES)
+    assert set(manifest["untracked_included"]) == {*ORDINARY_LOOK_ALIKES, committed_by_its_template}
+    assert _sensitive_output_component_reason(pathlib.PurePosixPath(committed_by_its_template).parts)  # as before
     for name in HELD_ENVIRONMENT_FILES:
         assert _sensitive_output_component_reason(pathlib.PurePosixPath(name).parts), name
-        assert _is_runtime_secret_repo_path(name) or name.startswith(".envs/"), name
+        assert _is_runtime_secret_repo_path(name), name
     for name in ORDINARY_LOOK_ALIKES:
         assert not _sensitive_output_component_reason(pathlib.PurePosixPath(name).parts), name
         assert not _is_runtime_secret_repo_path(name), name

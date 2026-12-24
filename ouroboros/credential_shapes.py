@@ -77,20 +77,21 @@ RUNTIME_SECRET_FILE_NAMES = frozenset({
 })
 
 
-# What an environment loader reads, by the spellings loaders use: ``.env``, ``.envs`` (a folder of them), direnv's
-# ``.envrc`` and ``NAME.env``, each also with a separated tail (``.env.local``, ``.env-prod``, ``.envrc.local``,
-# ``prod.env~``), an environment's word also joined (``.envprod``); a named file's dotted tail only for such a word
-# (``settings.env.local``). A name that only begins with those letters (``.envoy.yaml``, ``.environment.yml``) or
-# carries them inside (``app.env.ts``, ``cypress.env.json``) is an ordinary file. The project's examples and templates
-# of the format, made to be shared, end in one of the suffixes below.
-_ENVIRONMENT = "local|dev|development|prod|production|test|stage|staging"
+# What an environment loader reads, and its copies: ``.env``, ``.envs`` (a folder of them), direnv's ``.envrc`` and
+# ``NAME.env``, each also with a separated tail (``.env.local``, ``.env-prod``, ``prod.env~``, ``prod.env.bak``), the
+# short name also with an environment's word joined (``.envprod``). A name that only begins with those letters
+# (``.envoy.yaml``, ``.environment.yml``) is an ordinary file, and so is source code named after its subject
+# (``app.env.ts``). Examples and templates of the format, made to be shared, end in one of ``ENV_EXAMPLE_SUFFIXES``.
 _ENV_FILE_NAME = re.compile(
-    rf"\.env(?:s|rc|{_ENVIRONMENT})?(?:[^a-z].*)?|.+\.env(?:[^a-z.].*|(?:\.(?:{_ENVIRONMENT}))+)?", re.DOTALL)
+    r"\.env(?:s|rc|local|dev|development|prod|production|test|stage|staging)?(?:[^a-z].*)?|.+\.env(?:[^a-z].*)?", re.DOTALL)
+_SOURCE_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".py", ".rb", ".php", ".go", ".md")
 ENV_EXAMPLE_SUFFIXES = (".example", ".sample", ".template", ".dist", ".tpl", ".tmpl", ".j2", ".erb")
 
 
 def is_env_file_name(name: str) -> bool:
-    return _ENV_FILE_NAME.fullmatch(str(name).lower()) is not None
+    lower = str(name).lower()
+    return _ENV_FILE_NAME.fullmatch(lower) is not None and (
+        lower.startswith(".env") or not lower.endswith(_SOURCE_SUFFIXES))
 
 
 def owner_credential_locations(home: pathlib.Path) -> tuple[list[pathlib.Path], list[pathlib.Path]]:
