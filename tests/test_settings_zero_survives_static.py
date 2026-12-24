@@ -51,7 +51,8 @@ COMMA_LISTS = ("OUROBOROS_STANDING_TOOLS", "OUROBOROS_MODEL_FALLBACKS")
 
 def test_a_stored_no_stays_one_where_a_blank_is_not_and_never_becomes_a_name():
     """``ouroboros settings set KEY false``, the Evolution tab and a seeded file store native values under text keys. A
-    switch keeps its refusal; a key, an address, a model or a password stays nothing, for ``false`` is nobody's name."""
+    switch keeps its refusal; a key, an address, a model or a password stays nothing, for ``false`` is nobody's name. An
+    empty map of the agents' computers or of the owner's prices says "none", also against what the launch says."""
     from ouroboros import config as cfg
     from ouroboros.model_slots import MODEL_ROLE_OPTION_KEYS  # role maps parse their own
 
@@ -67,14 +68,15 @@ def test_a_stored_no_stays_one_where_a_blank_is_not_and_never_becomes_a_name():
         assert read(key, None) == read(key, "") == "", key
         assert [read(key, text) for text in ("false", "0", "[]")] == ["false", "0", "[]"], key
         for no in (False, 0, [], {}):
-            assert read(key, no) == (json.dumps(no) if key in speak else ""), (key, no)
+            kept = key in speak or no == {} and key in ("OUROBOROS_SUBAGENT_COMPUTERS", "OUROBOROS_MANUAL_PRICING")
+            assert read(key, no) == (json.dumps(no) if kept else ""), (key, no)
         assert read(key, {"a": [1]}) == '{"a":[1]}' and read(key, True) == "true", key
         assert read(key, ["a", "b"]) == ("a, b" if key in COMMA_LISTS else '["a","b"]'), key
 
 
 @pytest.mark.parametrize(("key", "sent", "in_force"), [
     ("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", False, "false"), ("OUROBOROS_NETWORK_PASSWORD", False, None),
-    ("OUROBOROS_NETWORK_PASSWORD", 0, None), ("TOTAL_BUDGET", 0, "0"),
+    ("OUROBOROS_NETWORK_PASSWORD", 0, None), ("TOTAL_BUDGET", 0.0, "0.0"),
     ("OUROBOROS_MODEL_FALLBACKS", ["a/b", "c/d"], "a/b, c/d"), ("OUROBOROS_MODEL_FALLBACKS", False, ""),
     ("OUROBOROS_OR_PROVIDER", {"only": ["a"]}, '{"only":["a"]}')])
 def test_a_save_takes_effect_as_the_next_start_reads_it(key, sent, in_force):

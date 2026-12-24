@@ -801,6 +801,8 @@ def _coerce_setting_value(key: str, value, *, fallback: Any = None, clamp_wake_b
         return dict(value) if isinstance(value, dict) else default
     if key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY):
         return normalize_model_role_options(key, value)[1]
+    if key in ("OUROBOROS_SUBAGENT_COMPUTERS", "OUROBOROS_MANUAL_PRICING") and isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     if key in _CLOSED_CHOICES:
         choice = _CLOSED_CHOICES[key](value)
         return choice if fallback is None or choice == str(value or "").strip().lower() else fallback
