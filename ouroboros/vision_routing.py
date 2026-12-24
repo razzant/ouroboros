@@ -1157,7 +1157,8 @@ def retry_refused_image_round(ctx: Any, failed: Any) -> Optional[Tuple[Any, Any]
     not leave the host: the round then recovers exactly as before. Otherwise the retry's
     ``(message, cost)``. Auto and Inline only: Caption and Off never send pixels.
     Left out are the images not known to pass on this route; when each is, a refusal leaves
-    out all of them and a server failure earns no retry. What is left out is task memory,
+    out all of them and a server failure earns no retry. A 404 speaks for the route, no
+    endpoint of it takes such a request any more: all go. What is left out is task memory,
     ephemeral while the retry runs: the projection replaces only it (Auto: a caption from
     a route that did not refuse it, else a marker; Inline: a marker) and quotes the
     provider. The retry re-measures the fit and
@@ -1177,12 +1178,13 @@ def retry_refused_image_round(ctx: Any, failed: Any) -> Optional[Tuple[Any, Any]
     from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
 
     route, images, answered = image_route_key(*binding), refusal.pop("digests"), usage.get(ANSWERED_IMAGES_KEY) or {}
-    new = images.difference(answered.get(route) or ())
+    known = () if refusal["status"] == 404 else answered.get(route) or ()
+    new = images.difference(known)
     if not new and refusal["status"] >= 500:
         return None
     left_out = new or images
     facts = {**refusal, "via": "main", "model": str(ctx.active_model or ""), "images": len(images),
-             "new": bool(new) if route in answered else None}
+             "new": bool(new) if known else None}
     keys = (*_ROUND_ERROR_KEYS, RETRY_WALL_EXHAUSTED_KEY, RETRY_ATTEMPTS_SPENT_KEY)
     first = {key: usage[key] for key in keys if key in usage}  # the first error, before the retry overwrites it
     usage[_PENDING_REFUSALS_KEY] = {route: {digest: dict(facts) for digest in left_out}}

@@ -506,6 +506,16 @@ def test_a_refusal_over_images_that_all_passed_before_leaves_out_all_of_them(roo
     assert provider.texts[-1].count("did not say which; none of them was new since its last answer") == 2
 
 
+def test_a_route_that_takes_no_images_any_more_is_answered_without_each_of_them(root):
+    """A router's endpoints change in mid-task: its 404 is about the route, not about the image that came last."""
+    provider, ctx = _answered_with(root, IMAGE_A)
+    provider.answer = _refuse_images(lambda: _ProviderError(404, "No endpoints found that support image input", "404"))
+    ctx.messages = _messages(IMAGE_A, IMAGE_C)
+    assert loop._call_round_model(ctx)[0] is not None
+    assert provider.sent == [{DIGEST_A, DIGEST_C}, frozenset()] and _left_out(ctx) == {DIGEST_A, DIGEST_C}
+    assert provider.texts[-1].count("with 2 images and did not say which (HTTP 404") == 2  # neither is called new
+
+
 @pytest.mark.parametrize("known,outcome", [((IMAGE_A, IMAGE_C), "no retry"), ((IMAGE_A,), "answered")],
                          ids=["all-known", "one-new"])
 def test_a_spent_server_failure_leaves_out_only_an_image_not_known_to_pass(root, monkeypatch, known, outcome):
