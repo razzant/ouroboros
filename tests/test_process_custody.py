@@ -1488,6 +1488,28 @@ def test_refuted_boot_evidence_never_requalifies_through_bare_ticks(tmp_path, mo
         proc.kill(); proc.wait(timeout=5)
 
 
+@_POSIX_ONLY
+def test_a_stranger_that_exited_on_the_rows_pid_takes_its_group_with_it(monkeypatch):
+    """It got the PID, led a group and exited unreaped, and its children run on. Its birth is still read, so that group
+    is not the row's to end. The recorded leader itself, exited the same way, leaves its group to the row; and of an
+    older release's row nothing is told by a command that ended with its process."""
+    proc = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+    try:
+        deadline = time.monotonic() + 30
+        while not process_custody.pid_is_zombie(proc.pid):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        monkeypatch.setattr(process_custody, "process_group_has_live_members", lambda _group: True)
+        own = process_custody.process_fingerprint(proc.pid)
+        date = {"start_time": "четверг, 24 декабря 2026 г. 07:41:59", "cmd_sha256": "0" * 64}
+        for recorded, stranger in ((own, False), (date, False), (process_custody.process_fingerprint(os.getpid()), True)):
+            row = {"pid": proc.pid, "pgid": proc.pid, "purpose": "maintenance", "scope": "session", "fingerprint": recorded}
+            assert process_custody._service_group_survives_leader(row) is not stranger
+            assert bool(process_custody.measured_identity_mismatch(row)) is stranger
+    finally:
+        proc.wait(timeout=5)
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc start times are Linux-only")
 def test_process_start_time_is_boot_qualified_on_linux():
     """On Linux the token comes from /proc and carries the boot id, without spawning ``ps``."""

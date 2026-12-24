@@ -296,12 +296,15 @@ def _fingerprint_matches(entry: Dict[str, Any], *, require_measured: bool = Fals
 
 def measured_identity_mismatch(entry: Dict[str, Any]) -> Dict[str, Any]:
     """Positive evidence that another process holds the row's PID now; empty for the recorded one, for a PID nobody
-    holds and for whatever could not be told."""
+    holds and for whatever could not be told. One that exited and is not reaped yet still has its birth, so the group
+    it led is no more the row's; its command is gone and tells nothing."""
     pid = int(entry.get("pid") or 0)
-    if pid <= 0 or not pid_is_alive(pid) or pid_is_zombie(pid):
+    if pid <= 0 or not pid_is_alive(pid):
         return {}
     same, measured, mismatches = _recorded_identity(entry)
-    return {"recorded": entry["fingerprint"], "measured": measured, "mismatches": mismatches} if same is False else {}
+    if same is not False or ("cmd_sha256" in mismatches and pid_is_zombie(pid)):
+        return {}
+    return {"recorded": entry["fingerprint"], "measured": measured, "mismatches": mismatches}
 
 
 def record_not_ours(drive_root: Any, entry: Dict[str, Any], evidence: Dict[str, Any], *,
