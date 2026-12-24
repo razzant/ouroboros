@@ -248,9 +248,16 @@ test('live: the supervisor\'s task_done names the origin without waiting for a h
 
 
 test('an ordinary root says its closing sentence once; a held cause keeps the sentence in Details', async () => {
-    for (const held of [false, true]) {
-        const row = terminal('o-summary', { suggested_name: 'Owner work', wake_summary: SENTENCE,
-            quiet_effective: false, ...(held ? { status: 'cancelled', outcome_phase: 'cancelled', reason_code: 'author_stop' } : {}) });
+    const done = (objective, execution) => ({ outcome_axes: { lifecycle: { status: 'completed' },
+        execution: { status: 'ok', ...execution }, objective: { status: 'pass', ...objective } } });
+    for (const [held, ending] of [
+        [false, {}],
+        // A fact that asks nothing of a person takes no line (owner 24.12, A); a real limitation of a Done does.
+        [false, done({ warnings: ['receipt_absent'] })],
+        [true, done({}, { plan_review: 'awaiting' })],
+        [true, { status: 'cancelled', outcome_phase: 'cancelled', reason_code: 'author_stop' }],
+    ]) {
+        const row = terminal('o-summary', { suggested_name: 'Owner work', wake_summary: SENTENCE, quiet_effective: false, ...ending });
         await replay({ messages: [checkpoint('o-summary'), row], window: { complete: true } }, feed => {
             const seen = view(feed, 'o-summary');
             assert.equal(seen.facts.includes('In its words'), held);
