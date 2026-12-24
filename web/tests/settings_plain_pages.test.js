@@ -319,6 +319,7 @@ test('lowering a Safety level asks first and raising one does not', async (t) =>
     const page = await open(t, 'permissions');
     await page.press(page.option('OUROBOROS_SAFETY_MODE', 'light'));
     assert.deepEqual(page.asked.map((dialog) => [dialog.title, dialog.danger]), [['Lower a safety level', true]]);
+    assert.match(page.asked[0].body, /not every unchecked step has a log entry/, 'the question promises no fuller log than its row');
     assert.match(page.asked[0].body, /^Lower the safety level for work you gave it from \+ Commands to Outgoing\?/);
     assert.deepEqual(page.server.writes('/api/owner/safety-mode'), [{ mode: 'light' }]);
     assert.equal(page.line('OUROBOROS_SAFETY_MODE'), 'Saved · applies to new tasks · was + Commands');

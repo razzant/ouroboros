@@ -570,7 +570,7 @@ export const CONFIRMS = {
             : `Lower the safety level for ${name} from ${valueWords(row, current)} to ${valueWords(row, next)}?`;
         return ask({ title: 'Lower a safety level',
             body: `${choice}\n\n`
-                + 'Fixed rules still guard protected files at every level, and every step the lower level lets through is recorded.',
+                + 'It changes which steps a second model reads first; what Ouroboros may edit is set by Access. Logs can show when a check is skipped, but not every unchecked step has a log entry.',
             confirmLabel: 'Lower the level', danger: true });
     },
     openNetwork(row, next, current, ask = openConfirmDialog) {
