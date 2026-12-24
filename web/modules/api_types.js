@@ -18,7 +18,7 @@
  * @property {string} last_error
  * @property {?number} spent_24h_usd  // null when the ledger could not be read
  * @property {?number} daily_usd
- * @property {string} allowance_resets_at  // ISO instant the oldest counted spend leaves the 24 h window
+ * @property {string} allowance_resets_at  // ISO instant 24 h after the oldest spend counted when the window was last read: may have passed, and that spend can leave sooner; the next check is `next_wake_at`
  * @property {number} tasks_running  // live roots consciousness started
  * @property {number} max_tasks
  * @property {string} live_wake_task_id  // own wake through direct custody, queue and settlement; "" when absent
@@ -26,7 +26,7 @@
  * @property {?{cause: string, ceiling_usd: ?number, resume_additional_usd?: ?number, resume_available_usd?: ?number}} live_wake_hold  // pause cause and, when attributable, the allowance's additional room and what the total budget leaves of it now (null: unreadable)
  * @property {number} unknown_unmetered  // window rows without a price: spent_24h_usd is then a floor ("at least")
  * @property {boolean} integrity_degraded  // the ledger was quarantined/repaired; the numbers are best-effort
- * @property {string} allowance_status  // the current window's verdict: available | exhausted | allowance_unknown
+ * @property {string} allowance_status  // the 24 h window's verdict as last read: available | exhausted | allowance_unknown
  * @property {?number} allowance_open_rows  // window rows that may still settle; null unknown
  * @property {string} allowance_room_after  // ISO instant after which known spend falls below the limit if nothing more is charged; "" withheld
  */
