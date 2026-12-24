@@ -524,3 +524,89 @@ def test_a_selected_leg_hands_node_its_floor_and_a_defer_full_or_each_commit_leg
     started = len(handed)
     row = leg(candidate("bare", base), "bare", "--defer-full")
     assert len(handed) == started and (row["node"], row["node_tests"]) == ("success", [])
+
+
+def test_a_long_selection_runs_its_xdist_pass_in_parts_that_hold_every_test_once(tmp_path, monkeypatch):
+    """A worker keeps every module and test of its pass, and in one pass the whole suite outgrew a 16 GB runner (#6040)."""
+    spec = importlib.util.spec_from_file_location("selected_cli", Path(__file__).resolve().parents[1] / "scripts/run_tests.py")
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    names = ["a", "b", "c", "d", odd := "e[linux]"]  # a name that spells a parameter is still a module's
+    module = ("import pytest\n\n\n@pytest.mark.parametrize('n', range(3))\ndef test_plain(n):\n    assert n != {red}\n\n\n"
+              "@pytest.mark.serial('exclusive')\ndef test_alone():\n    pass\n")
+    repo = _make_repo(tmp_path, {
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+        "pytest.ini": "[pytest]\nmarkers =\n    serial: serial lane\n",
+        "tests/conftest.py": "def pytest_addoption(parser): parser.addoption('--ci-evidence-dir')\n",
+        **{f"tests/test_{name}.py": module.format(red=1 if name == odd else 9) for name in names},
+    })
+    monkeypatch.setattr(cli, "REPO", repo)
+    monkeypatch.setattr(cli, "_PASS_MODULES", 2)
+    monkeypatch.setattr(test_selection, "FLOOR_TESTS", {"tests/test_a.py": "minimal witness"})
+    monkeypatch.setenv("OUROBOROS_PREFLIGHT_TEST_WORKERS", "2")
+    monkeypatch.setenv("OURO_TEST_WORKER_BUDGET", "2")  # nested slots: the selected passes run two real workers
+    monkeypatch.delenv("OUROBOROS_PREFLIGHT_SERIAL", raising=False)
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.setattr(cli, "_node_lane", lambda: (0, ""))
+    launches = refuse_long_pytest_launches(monkeypatch)
+
+    def run(name, *options):
+        evidence = tmp_path / name
+        assert cli.main(["--selected", "--base", "HEAD", "--full-tests", "--test-reason", "all of it",
+                         "--evidence-dir", str(evidence), *options]) == 1
+        return evidence, json.loads((evidence / "selection.json").read_text(encoding="utf-8"))
+
+    evidence, row = run("whole", "--keep-going")
+    parts = ["parallel", "parallel-2", "parallel-3"]
+    assert row["tier"] == "full" and row["outcomes"] == {
+        "parallel": "success", "parallel-2": "failure", "parallel-3": "success", "serial": "success"}
+    assert [Path(argv[argv.index("--ci-evidence-dir") + 1]) for argv in launches] == [evidence / name for name in row["outcomes"]]
+    held = [row["inventory"][label]["expected"] for label in parts]
+    assert [sorted({node.split("::")[0] for node in ids}) for ids in held] == [
+        ["tests/test_a.py", "tests/test_d.py"], ["tests/test_b.py", f"tests/test_{odd}.py"], ["tests/test_c.py"]]
+    assert sorted(node for ids in held for node in ids) == [
+        f"tests/test_{name}.py::test_plain[{n}]" for name in names for n in range(3)]  # every test, and each once
+    assert all(sorted(row["inventory"][label]["executed"]) == sorted(row["inventory"][label]["expected"]) for label in row["outcomes"])
+    assert row["inventory"]["serial"]["executed"] == [f"tests/test_{name}.py::test_alone" for name in names]
+    assert row["inventory"]["parallel-2"]["failed"] == [f"tests/test_{odd}.py::test_plain[1]"]
+    # Without --keep-going a red part stops the run, and what it left is on record as not run.
+    assert run("stopped")[1]["outcomes"] == {
+        "parallel": "success", "parallel-2": "failure", "parallel-3": "skipped", "serial": "skipped"}
+    # The one-process rollback has no workers to fill: it stays one session over everything.
+    monkeypatch.setenv("OUROBOROS_PREFLIGHT_SERIAL", "1")
+    row = run("rollback", "--keep-going")[1]
+    assert row["outcomes"] == {"parallel": "skipped", "serial": "skipped", "single": "failure"}
+    assert len(row["inventory"]["single"]["executed"]) == 4 * len(names)
+
+
+def test_the_post_merge_check_owes_every_part_of_the_xdist_pass(tmp_path):
+    """A part is a pass of its own there: its reds are read, one that did not run is a problem, and while a part is
+    unaccounted for this run settles no expected failure, since a test of that part may share its public id."""
+    from scripts import post_merge_check as pmc
+    from tests.test_post_merge_check import HEAD, _bound_inventory, _identified, _row, _selection, _whole, _xfail
+
+    breach, red, alone = "tests/a.py::test_breach", "tests/b.py::test_red", "tests/s.py::test_alone"
+
+    def check(second):
+        inventory = {"parallel": _bound_inventory("parallel", [breach], 0), "serial": _bound_inventory("serial", [alone], 0)}
+        if second != "skipped":
+            inventory["parallel-2"] = _bound_inventory("parallel-2", [red], 1)
+        _selection(tmp_path, inventory=inventory)
+        record = json.loads((tmp_path / "selection.json").read_text(encoding="utf-8"))
+        record["outcomes"] = {"parallel": "success", "parallel-2": second, "serial": "success"}
+        record["outcome"] = "failure"
+        (tmp_path / "selection.json").write_text(json.dumps(record), encoding="utf-8")
+        _identified(tmp_path / "parallel", _whole(breach, _xfail(breach)), collected=1, session="parallel")
+        _identified(tmp_path / "serial", _whole(alone), selected=[alone], session="serial")
+        again = lambda _ids, directory: _identified(directory, _whole(red, _row(red, "failed")), selected=[red])  # noqa: E731
+        return (pmc.classify(tmp_path, run=again, node=lambda: 0),
+                pmc.same_run_verdicts(tmp_path, [breach], head=HEAD, system="linux", run_id="77", attempt="1"))
+
+    record, settled = check("skipped")
+    assert record["problems"] == ["the parallel-2 pass did not run"] and not record["selection_executed"]
+    assert settled == {breach: "kept"}
+    _identified(tmp_path / "parallel-2", _whole(red, _row(red, "failed")), collected=1, exit_code=1, session="parallel-2")
+    record, settled = check("failure")
+    assert record["problems"] == [] and record["selection_executed"]
+    assert [(row["id"], row["pass"], row["retry"]) for row in record["failed"]] == [(red, "parallel-2", "failed")]
+    assert record["selection"]["calls"] == {"parallel": 1, "parallel-2": 1, "serial": 1} and settled == {breach: "xfailed"}

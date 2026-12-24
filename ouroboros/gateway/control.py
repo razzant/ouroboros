@@ -20,7 +20,7 @@ from ouroboros.gateway._helpers import (boot_precondition, json_error, json_exce
 from ouroboros.gateway.ws import broadcast_ws_sync
 from ouroboros.gateway import update_progress
 from ouroboros.git_observation import local_git_objects
-from ouroboros.server_control import request_owner_restart, restart_consumer_is_live
+from ouroboros.server_control import owner_chat_command, request_owner_restart, restart_consumer_is_live
 from ouroboros.utils import utc_now_iso
 from supervisor.git_ops_updates import boot_checkout_refusal, fetching_update_check
 
@@ -187,21 +187,26 @@ async def api_reset(request: Request) -> JSONResponse:
 async def api_command(request: Request) -> JSONResponse:
     try:
         body = await request.json()
+        cmd = body.get("cmd", "")
+        panic = owner_chat_command(cmd) == "/panic"
         # A real emergency stop outranks the note door: a body carrying an actual `/panic` command is handled as
         # the command whatever else it names, while a note's own words (a `/panic` inside `text`) stay literal data.
-        if (isinstance(body, dict) and "author" in body
-                and not str(body.get("cmd", "")).strip().lower().startswith("/panic")):  # an agent's note: literal text, never a command (§15)
+        if "author" in body and not panic:  # an agent's note: literal text, never a command (§15)
             from ouroboros.gateway.agent_note import api_agent_note
             return await api_agent_note(request, body)
-        cmd = body.get("cmd", "")
-        if str(cmd).strip().lower().startswith("/panic"):
+        if panic:
             from ouroboros.panic_source import source_evidence
             surface = body.get("client_surface")
             kind = "web_ui_http" if isinstance(surface, dict) else "other_http"
             panic_evidence = source_evidence(request, kind, client_surface=surface)
+        else:
+            from ouroboros.peer_letter_reply import is_selection as selects_letter_part
 
-        if not isinstance(body.get("reply_to", ""), str):
-            return json_error("reply_to must be an address string", 400, accepted=False)
+            target = body.get("reply_to", "")
+            if selects_letter_part(target):
+                return json_error("Commands cannot reply to a letter part.", 400, code="peer_letter_reply_command", accepted=False)
+            if not isinstance(target, str):
+                return json_error("reply_to must be an address string", 400, accepted=False)
         if "cmd" not in body:  # neither a command nor a note (the author branch above took a note); an explicitly present empty cmd stays the old 200 no-op
             return json_error("cmd is required (an agent's note sends text and author)", 400, accepted=False)
         if cmd:
@@ -211,7 +216,7 @@ async def api_command(request: Request) -> JSONResponse:
                 bridge = get_bridge()
             except AssertionError:
                 bridge = None
-            if str(cmd).strip().lower().startswith("/panic"):
+            if panic:
                 from ouroboros.server_control import PANIC_UNCONFIRMED, panic_input_confirmed, request_panic
                 if request_panic(bridge, cmd, evidence=panic_evidence, data_dir=(root := request_drive_root(request)),
                                  startup_owner_command=getattr(request.app.state, "startup_owner_command", None)):

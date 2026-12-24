@@ -497,6 +497,26 @@ def test_an_account_confirmed_after_the_return_lets_the_same_call_be_read_again(
     assert check() and len(h.calls) == 2 and _read(h)[0]["msg_id"] == address
 
 
+def test_showing_a_reply_counts_and_shows_its_letter_once_but_keeps_the_original(tmp_path, work, monkeypatch):
+    from ouroboros.chat_references import ingress_reply, stored_reply
+    from ouroboros.peer_letter_reply import CAPTURE
+    from tests._peer_letter_reply import _row, _selection
+
+    text = "Long reply.\n" + "z" * 40000
+    card = _row(tmp_path, state="done", reply="given", answer=None, answer_chars=len(text), to="Velm")
+    monkeypatch.setattr("ouroboros.place_projection.letter_words", lambda *_: text)
+    ref = ingress_reply(tmp_path, _selection(card, "answer"), web_chat_id=1, route_work=True)
+    address = _said(tmp_path, "Discuss that here.", ts="2026-12-21T10:11:15+00:00", reply_to=stored_reply(ref))
+    assert evidence_refusal(work, address) is None
+    [shown] = shown_rows(work)
+    quote = shown["reply_to"]
+    assert shown["content"] == "Discuss that here." and shown["source"] == SHOWN
+    assert (quote["text"], quote["author"], quote["address"]) == (text, "Velm", ref["address"])
+    assert CAPTURE not in quote and json.dumps(shown).count("z" * 40000) == 1
+    basis, error = cited_owner_basis(work, address)
+    assert not error and basis["reply_to"][CAPTURE] == ref[CAPTURE]
+
+
 def test_the_newest_showings_ride_within_one_bound_and_the_rest_are_named(tmp_path, work):
     from ouroboros.owner_citation import _SHOWN_CHARS
 
