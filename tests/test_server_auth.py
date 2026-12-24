@@ -563,6 +563,19 @@ def test_an_install_without_a_password_keeps_its_door_while_its_settings_cannot_
         assert _ask(visitor) == 200
 
 
+def test_a_running_server_goes_by_what_it_heard_not_by_an_older_kept_answer(install, monkeypatch):
+    install.save("first")
+    with install.start() as visitor:
+        assert _ask(visitor, x_ouroboros_password="first") == 200
+        server_auth._READER.submit(lambda: None).result(timeout=5)
+        monkeypatch.setattr(server_auth, "write_owner_only_bytes",
+                            lambda *_: (_ for _ in ()).throw(OSError("the disk is full")))
+        install.save("second")
+        assert _ask(visitor, x_ouroboros_password="second") == 200
+        _damage(install.settings)
+        assert [_ask(visitor, x_ouroboros_password=word) for word in ("first", "second")] == [401, 200]
+
+
 def test_a_root_that_never_kept_an_answer_closes_the_door_and_says_how_to_open_it(install, monkeypatch):
     """The first start of this version, on settings it cannot read. Nobody else can say whether a password was set."""
     install.settings.write_text("{", encoding="utf-8")

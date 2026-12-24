@@ -43,7 +43,7 @@ from ouroboros.browser_boundary import CROSS_ORIGIN_CODE, browser_request_refuse
 from ouroboros.secret_masking import strip_masked_secrets
 from ouroboros.settings_integrity import NETWORK_PASSWORD_KEY, read_settings_json_strict
 from ouroboros.standalone_page import themed_page
-from ouroboros.utils import write_text_atomic
+from ouroboros.utils import write_owner_only_bytes
 
 if TYPE_CHECKING:
     from ouroboros.server_web import ServedUI
@@ -97,26 +97,24 @@ def _kept_answer() -> str | None:
 
 
 def _keep_answer(digest: str) -> None:
-    if _kept_answer() == digest:
-        return
-    path = _answer_path()
     try:
-        write_text_atomic(path, (digest or "none") + "\n")
-        os.chmod(path, 0o600)
+        if _kept_answer() != digest:
+            write_owner_only_bytes(_answer_path(), f"{digest or 'none'}\n".encode())
     except OSError:
-        log.warning("The network sign-in could not keep its last answer in %s", path, exc_info=True)
+        log.warning("The network sign-in could not keep its last answer in %s", _answer_path(), exc_info=True)
 
 
-def password_in_force() -> str | None:
+def password_in_force(heard: str | None = None) -> str | None:
     """The digest a visitor from the network must prove, ``""`` where there is no password, None where nothing says.
 
-    While the settings cannot be read the last kept answer decides: who is signed in stays in, the same password
-    signs in, an install that had none keeps its open door. None is a data root that has kept no answer yet."""
+    While the settings cannot be read the last answer decides, the one this server ``heard`` or an earlier one kept:
+    who is signed in stays in, the same password signs in, an install that had none keeps its open door. None is a
+    data root that has kept no answer yet."""
     try:
         return password_digest(get_configured_network_password())
     except Exception:
         log.debug("The network password could not be read", exc_info=True)
-        return _kept_answer()
+        return _kept_answer() if heard is None else heard
 
 
 # Said on the sign-in page and at the start of a server that has neither its settings nor an earlier answer.
@@ -763,10 +761,8 @@ class NetworkAuthGate:
             lock = self._order[loop] = asyncio.Lock()
         async with lock:
             env = os.environ.get(NETWORK_PASSWORD_KEY, "").strip()
-            digest = password_digest(env) if env else await _off_loop(password_in_force)
-            if digest is None:
-                digest = self._answer
-            elif digest != self._answer:
+            digest = password_digest(env) if env else await _off_loop(functools.partial(password_in_force, self._answer))
+            if digest is not None and digest != self._answer:
                 self._answer = digest
                 with contextlib.suppress(RuntimeError):  # no thread can start: the next change is kept instead
                     _READER.submit(functools.partial(_keep_answer, digest))
