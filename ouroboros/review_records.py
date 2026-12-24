@@ -388,6 +388,9 @@ class ReviewRequest:
     call_type: str = ""
     max_tokens: int | None = None
     temperature: float | None = None
+    # Each of its sends takes a client of its own, closed after it, with no live catalogue or tariff read beside it
+    # (``LLMClient.chat``); it chooses no way to the provider. Stored requests carry it, and it is part of a review's
+    # identity without a retry key (``review_custody._attempt_key``).
     no_proxy: bool = False
     # RETRIEVING deliveries own a compact task and repository root: the session
     # route AND native API-route rows (`session_root`, `slot_session_tasks`).

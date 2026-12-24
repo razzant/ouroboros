@@ -48,13 +48,13 @@ def in_worker_process() -> bool:
     return os.environ.get(WORKER_PROCESS_ENV) == "1"
 
 
-# The spawner's transport policy for a child: "1" forbids OS proxy resolution (``trust_env=False`` /
-# ``ProxyHandler({})``) on every HTTP client the child creates. It is the fork-safety rule — the macOS
-# ``_scproxy.get_proxies`` -> ``SCDynamicStoreCopyProxies`` lookup crashes (SIGSEGV) on the child side
-# of a multi-threaded fork — stated by the parent for the start method it used; a spawned or
-# forkserver child keeps the server's own policy, so a conversation carried by a worker reaches the
-# model the way the server would (owner decision 1A, trap 1).
-TRANSPORT_NO_PROXY_ENV = "OUROBOROS_TRANSPORT_NO_PROXY"
+# The spawner's transport policy for a child: "1" forbids asking the OS for proxies, on every HTTP client the child
+# creates; it takes the environment's alone. It is the fork-safety rule — the macOS
+# ``_scproxy.get_proxies`` -> ``SCDynamicStoreCopyProxies`` lookup crashes (SIGSEGV) on the child side of a
+# multi-threaded fork — stated by the parent for a child it forked on macOS; every other child keeps the server's own
+# policy, so a conversation carried by a worker reaches the model the way the server would (owner decision 1A, trap 1).
+# Its name must not end in ``_PROXY``: Python takes such a variable for a proxy and then never asks the system for one.
+TRANSPORT_NO_PROXY_ENV = "OUROBOROS_PROXY_LOOKUP_FORBIDDEN"
 
 
 def transport_no_proxy() -> bool:
