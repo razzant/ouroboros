@@ -383,15 +383,16 @@ def test_normal_stop_finishes_the_prefix_before_the_last_display_pass(monkeypatc
     assert consumers.finish_telemetry(time.monotonic() + 1) and bus.stops == 1
 
 
+@pytest.mark.parametrize("carried", ["_TICK_FLIGHT", "_VIEW_FLIGHT"], ids=["check", "display-read"])
 @pytest.mark.parametrize("door", ["display", "restart", "fault"])
-def test_stop_uses_the_shared_grace_to_finish_an_in_flight_clock_pass(monkeypatch, door):
+def test_stop_uses_the_shared_grace_to_finish_an_in_flight_clock_pass(monkeypatch, door, carried):
     import server
     from ouroboros import consciousness, startup_historical_audit
     from ouroboros.consciousness_controls import TickFlight
     from supervisor import workers
 
-    flight = TickFlight()
-    monkeypatch.setattr(consciousness, "_TICK_FLIGHT", flight)
+    flight, finish_tick = TickFlight(), consciousness.finish_tick
+    monkeypatch.setattr(consciousness, carried, flight)
     monkeypatch.setattr(server_control, "_restart_stop_requested", False)
     touched, releasing, closed = threading.Event(), threading.Event(), threading.Event()
     seen, outcomes = [], []
@@ -400,7 +401,7 @@ def test_stop_uses_the_shared_grace_to_finish_an_in_flight_clock_pass(monkeypatc
     def finish_clock(bound):
         assert bound == deadline
         touched.set()
-        return flight.finish(bound)
+        return finish_tick(bound)
 
     def telemetry(bound):
         seen.append(("telemetry", bound))
@@ -470,12 +471,13 @@ def test_stop_uses_the_shared_grace_to_finish_an_in_flight_clock_pass(monkeypatc
         assert outcomes[0]["telemetry_pass_alive"] is (door == "fault")
 
 
-def test_clock_teardown_cannot_renew_an_expired_pass_and_panic_takes_no_lock(monkeypatch):
+@pytest.mark.parametrize("carried", ["_TICK_FLIGHT", "_VIEW_FLIGHT"], ids=["check", "display-read"])
+def test_clock_teardown_cannot_renew_an_expired_pass_and_panic_takes_no_lock(monkeypatch, carried):
     from ouroboros import consciousness
     from ouroboros.consciousness_controls import TickFlight
 
     flight = TickFlight()
-    monkeypatch.setattr(consciousness, "_TICK_FLIGHT", flight)
+    monkeypatch.setattr(consciousness, carried, flight)
     monkeypatch.setattr(server_control, "_restart_stop_requested", False)
     assert flight.take()
     with monkeypatch.context() as patch:

@@ -11,7 +11,9 @@ terminal (owner decision 1A). The lane that runs the turn is pinned in
 from __future__ import annotations
 
 import datetime
+import itertools
 import json
+import threading
 import time
 from types import SimpleNamespace
 
@@ -1117,7 +1119,6 @@ def test_a_root_finishing_and_a_project_digest_never_reach_the_clock(monkeypatch
 
 
 def test_start_and_stop_flip_the_flag_and_stop_arms_a_graceful_stop_of_a_live_wake(clock, monkeypatch):
-    import threading
 
     assert clock.clock.start() == "Consciousness is already on."
     assert clock.clock.stop() == "Consciousness off: Ouroboros acts only when you write to it."  # no place, nothing live: nothing else to say
@@ -1480,7 +1481,6 @@ def test_the_status_view_may_ride_a_snapshot_and_a_wake_admission_never_does(clo
         return dict(AVAILABLE)
 
     monkeypatch.setattr(clock_module, "allowance_window", window)
-    clock.clock._allowance = (0.0, {}, False)  # nothing cached: the view must read
     clock.clock.status_snapshot()
     assert reads == [{"allow_stale": True, "forecast": True}]
     clock.clock._read_allowance(T0, admits=True)
@@ -1489,25 +1489,49 @@ def test_the_status_view_may_ride_a_snapshot_and_a_wake_admission_never_does(clo
 
 @pytest.fixture
 def windows(clock, monkeypatch):
-    """The clock's window reads: ``row`` is the next answer (as ``allowance_window``: the limit it read); each read is
-    kept with its kind, may take ``takes`` seconds of the monotonic clock and may wait at ``gate``."""
+    """The clock's window reads: ``row`` is the next answer (as ``allowance_window``: the limit it read), ``None`` a
+    failure the reader does not type; each read is kept with its kind, may take ``takes`` seconds of the monotonic
+    clock, no two of whose instants are equal, and may wait at ``gate``."""
     seen = SimpleNamespace(row=dict(AVAILABLE), reads=[], takes=0.0, gate=None, clock=clock.clock, mono=0.0)
+    instants = itertools.count(1)
 
     def window(root, now=None, allow_stale=False, forecast=False):
-        row, gate = dict(seen.row, limit_usd=float(clock_module.get_consciousness_daily_usd())), seen.gate
+        row, gate = seen.row and dict(seen.row, limit_usd=float(clock_module.get_consciousness_daily_usd())), seen.gate
         seen.reads.append("display" if forecast else "wake")  # its rows are read: only the landing is left
-        if gate is not None and forecast:
+        if gate is not None:
             assert gate.wait(30), "the test never released the read"
+        if row is None:
+            raise OSError("untyped")
         seen.mono += seen.takes
         return row if forecast else {key: value for key, value in row.items() if key != "room_after"}
 
     monkeypatch.setattr(clock_module, "allowance_window", window)
-    monkeypatch.setattr(clock_module, "time", SimpleNamespace(time=time.time, monotonic=lambda: seen.mono))
-    clock.clock._allowance = (0.0, {}, False)
+    monkeypatch.setattr(clock_module, "time", SimpleNamespace(
+        time=time.time, monotonic=lambda: seen.mono + next(instants) * 1e-6))
     return seen
 
 
-SPENT = dict(AVAILABLE, status="exhausted", settled_usd=20.0, remaining_usd=0.0)
+SPENT = dict(AVAILABLE, status="exhausted", settled_usd=20.0, remaining_usd=0.0, integrity_degraded=False)
+
+
+def _reader():
+    """The thread that reads behind an answer; None when there is none."""
+    return next((thread for thread in threading.enumerate() if thread.name == "consciousness-allowance"), None)
+
+
+def _landed(thread):
+    """The read this thread carries is kept or dropped (nothing to wait for without a thread)."""
+    if thread is not None:
+        thread.join(10)
+        assert not thread.is_alive()
+
+
+def _reading(windows, count):
+    """Until ``count`` reads have begun."""
+    deadline = time.monotonic() + 10
+    while len(windows.reads) < count:
+        assert time.monotonic() < deadline, f"{len(windows.reads)} of {count} reads began"
+        time.sleep(0.001)
 
 
 def test_a_shown_window_stands_until_room_returns_and_is_dated_from_the_end_of_its_read(windows, monkeypatch):
@@ -1535,16 +1559,7 @@ def test_a_wakes_check_is_shown_unless_it_lacks_the_spent_days_forecast(windows)
     assert view(T0 + 41)["room_after"] and windows.reads == ["display", "wake", "wake", "display"]
 
 
-def _behind(clock):
-    thread = clock._view_read
-    assert thread is not None
-    thread.join(10)
-    assert not thread.is_alive()
-
-
 def test_a_polling_reader_takes_the_last_numbers_while_one_thread_reads_the_next(windows):
-    import threading
-
     view = windows.clock._allowance_view
     first = view(T0)
     windows.gate, windows.row = threading.Event(), dict(AVAILABLE, settled_usd=3.0)
@@ -1554,25 +1569,61 @@ def test_a_polling_reader_takes_the_last_numbers_while_one_thread_reads_the_next
     reader.join(0.05)
     assert reader.is_alive(), "it waits for its own read"
     windows.gate.set()
-    reader.join(10)
-    _behind(windows.clock)
+    _landed(reader)
+    _landed(_reader())
     assert windows.reads == ["display"] * 3, "two polls shared one read behind them"
     assert view(T0 + 5001, behind=True)["settled_usd"] == 3.0
 
 
-def test_a_display_read_never_covers_a_check_that_came_after_it_began(windows):
-    import threading
+def test_one_display_read_runs_in_the_process_whoever_asks(windows, clock, monkeypatch):
+    """Neither a second caller that asks before the first one's thread has run, nor the next supervisor generation's
+    clock starts another; a stop and a store switch count that read, and where it ends the process may read again."""
+    view, again, start = windows.clock._allowance_view, [], threading.Thread.start
+    later = BackgroundConsciousness(clock.root, clock.root / "repo", lambda: 7, now=T0)
+    first = view(T0)
+    later._allowance_view(T0)
+
+    def asked_again(thread):
+        if thread.name == "consciousness-allowance" and not again:
+            again.append(view(T0 + 61, behind=True))
+        start(thread)
+
+    windows.gate = threading.Event()
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", asked_again)
+        assert view(T0 + 61, behind=True) is first and again == [first]
+    later._allowance_view(T0 + 61, behind=True)
+    _reading(windows, 3)
+    assert len(windows.reads) == 3 and clock_module.tick_in_flight()
+    windows.gate.set()
+    _landed(_reader())
+    assert not clock_module.tick_in_flight()
+    later._allowance_view(T0 + 62, behind=True)
+    _landed(_reader())
+    assert len(windows.reads) == 4
+
+
+def test_no_display_read_begins_once_a_stop_has(windows, monkeypatch):
+    from ouroboros import owned_shutdown
 
     view = windows.clock._allowance_view
+    first = view(T0)
+    monkeypatch.setattr(owned_shutdown._GENERATION_STOP, "deadline", 1.0)
+    assert view(T0 + 61, behind=True) is first
+    _landed(_reader())
+    assert len(windows.reads) == 1 and not clock_module.tick_in_flight()
+
+
+def test_a_display_read_never_covers_a_check_that_came_after_it_began(windows):
+    view = windows.clock._allowance_view
     view(T0)
-    windows.gate = threading.Event()
+    older = windows.gate = threading.Event()
     view(T0 + 61, behind=True)  # reads "available" ...
-    while len(windows.reads) < 2:
-        time.sleep(0.001)
-    windows.row = dict(SPENT, room_after=_iso(T0 + 900))
+    _reading(windows, 2)
+    windows.row, windows.gate = dict(SPENT, room_after=_iso(T0 + 900)), None
     windows.clock._read_allowance(T0 + 62, admits=True)  # ... and a wake finds the day spent meanwhile
-    windows.gate.set()
-    _behind(windows.clock)
+    older.set()
+    _landed(_reader())
     assert view(T0 + 63, behind=True)["status"] == "exhausted"
 
 
@@ -1581,35 +1632,26 @@ def test_a_display_read_never_covers_a_check_that_came_after_it_began(windows):
 def test_a_read_begun_for_a_window_that_has_ended_never_costs_a_second_wait(windows, monkeypatch, ended, newer_lands):
     """The shown window ends while a read of it is in the air: one answer waits for the window that follows, and
     whichever of the two reads lands last, that window is the one the next answer has."""
-    import threading
-
-    def reading(count):
-        while len(windows.reads) < count:
-            time.sleep(0.001)
-
     view, windows.row = windows.clock._allowance_view, dict(SPENT, room_after=_iso(T0 + 100))
     view(T0)
     older = windows.gate = threading.Event()
     view(T0 + 61, behind=True)
-    reading(2)
+    _reading(windows, 2)
     if ended == "another limit was saved":
         monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "40")
     windows.row, windows.gate = dict(AVAILABLE, settled_usd=19.0), threading.Event()
     answer = threading.Thread(target=view, args=(T0 + 101,), kwargs={"behind": True}, daemon=True)
     answer.start()
-    reading(3)
-    landings = [(older, windows.clock._view_read), (windows.gate, answer)]
+    _reading(windows, 3)
+    landings = [(older, _reader()), (windows.gate, answer)]
     for gate, thread in landings if newer_lands == "last" else landings[::-1]:
         gate.set()
-        thread.join(10)
-        assert not thread.is_alive()
+        _landed(thread)
     assert view(T0 + 104, behind=True)["settled_usd"] == 19.0 and len(windows.reads) == 3
 
 
 def test_an_answer_that_can_start_no_thread_reads_for_itself(windows, monkeypatch):
     """A PID-limited container: the money line costs its answer one read a TTL, never the answer."""
-    import threading
-
     view = windows.clock._allowance_view
     view(T0)
     windows.row = dict(AVAILABLE, settled_usd=3.0)
@@ -1619,7 +1661,7 @@ def test_an_answer_that_can_start_no_thread_reads_for_itself(windows, monkeypatc
     assert len(windows.reads) == 2
     windows.row = dict(AVAILABLE, settled_usd=4.0)
     assert view(T0 + 130, behind=True)["settled_usd"] == 3.0, "with a thread to be had it reads behind again"
-    _behind(windows.clock)
+    _landed(_reader())
     assert view(T0 + 131, behind=True)["settled_usd"] == 4.0
 
 
@@ -1627,7 +1669,7 @@ def test_an_unread_ledger_has_no_last_numbers_to_show(windows):
     view, windows.row = windows.clock._allowance_view, {"status": "allowance_unknown", "settled_usd": None}
     assert view(T0, behind=True) is view(T0 + 59, behind=True) and len(windows.reads) == 1
     windows.row = dict(AVAILABLE)
-    assert view(T0 + 61, behind=True)["status"] == "available" and windows.clock._view_read is None
+    assert view(T0 + 61, behind=True)["status"] == "available" and len(windows.reads) == 2
 
 
 def test_only_the_polled_state_shows_the_last_numbers(windows, monkeypatch):
@@ -1636,10 +1678,11 @@ def test_only_the_polled_state_shows_the_last_numbers(windows, monkeypatch):
 
     monkeypatch.setattr(server, "_consciousness", windows.clock)
     monkeypatch.setattr(server, "_supervisor_ready", SimpleNamespace(is_set=lambda: True))
-    old = (time.time() - 3600, dict(AVAILABLE, settled_usd=7.0, limit_usd=float(clock_module.get_consciousness_daily_usd())), True)
-    windows.clock._allowance = old
+    windows.row = dict(AVAILABLE, settled_usd=7.0)
+    windows.clock._read_allowance(time.time() - 3600)
+    old, windows.row = windows.clock._allowance, dict(AVAILABLE)
     assert server.app.app.state.describe_bg_consciousness_state(True)["spent_24h_usd"] == 7.0
-    _behind(windows.clock)
+    _landed(_reader())
     for once in (lambda: server._describe_bg_consciousness_state(True), server.app.app.state.describe_consciousness):
         windows.clock._allowance = old
         assert once()["spent_24h_usd"] == AVAILABLE["settled_usd"]

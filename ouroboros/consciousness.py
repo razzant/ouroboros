@@ -64,7 +64,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from ouroboros import own_time_seed
+from ouroboros import own_time_seed, owned_shutdown
 from ouroboros.config import (
     WAKE_DEFAULT_SEC,
     WAKE_RETRY_MAX_SEC,
@@ -116,7 +116,7 @@ LEGACY_INBOX_REL = pathlib.Path("state") / "consciousness_observations.jsonl"
 ARCHIVED_INBOX_REL = pathlib.Path("archive") / "consciousness_observations.jsonl"
 HEARTBEAT = "heartbeat"
 PASS_CHANGED = "wake_preparation_changed"
-_TICK_FLIGHT = TickFlight()
+_TICK_FLIGHT, _VIEW_FLIGHT = TickFlight(), TickFlight()  # the due check; a polled display's read behind its answer
 ALLOWANCE_VIEW_TTL_SEC = 60.0
 SNAPSHOT_KEYS = ("enabled", "level", "next_wake_at", "last_wake_at", "last_wake_task_id",
                  "last_wake_outcome", "last_error", "spent_24h_usd", "daily_usd", "allowance_resets_at",
@@ -149,13 +149,13 @@ def allowance_fact(window: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def tick_in_flight() -> bool:
-    """The clock pass still owns its store I/O, even if its generation retired."""
-    return _TICK_FLIGHT.active()
+    """The clock pass or the display's read still owns its store I/O, even if its generation retired."""
+    return _TICK_FLIGHT.active() or _VIEW_FLIGHT.active()
 
 
 def finish_tick(deadline: float | None) -> bool:
-    """Return whether the in-flight pass released its I/O within this ordinary stop's grace."""
-    return _TICK_FLIGHT.finish(deadline)
+    """Return whether the in-flight pass and display read released their I/O within this ordinary stop's grace."""
+    return all([flight.finish(deadline) for flight in (_TICK_FLIGHT, _VIEW_FLIGHT)])  # each is made the offer
 
 
 class BackgroundConsciousness:
@@ -220,7 +220,6 @@ class BackgroundConsciousness:
             bootstrap = persisted_last_wake or self._booted_at
         self._observation_bootstrap_since = bootstrap
         self._backoff, self._allowance = 1, (0.0, {}, False)  # (when its read ended, the window, whether a display may show it)
-        self._view_read: threading.Thread | None = None  # a polling display's read behind its answer
         self._last_skip = None  # a skip decided by this clock; an inherited record already lives in the state
         self._skip_basis = _money_skip_basis(state.get(LAST_SKIP_STATE_KEY), persisted)
         self._in_flight = ""  # the id this process is binding, until its admission answers
@@ -1070,21 +1069,26 @@ class BackgroundConsciousness:
 
     def _allowance_view(self, now: float, *, behind: bool = False) -> Dict[str, Any]:
         """The window a status shows, while it stands, read again once its read is a TTL old. A reader that polls
-        (``behind``) then takes the last known numbers at once while one thread reads the next."""
+        (``behind``) then takes the last known numbers at once while the process's one read brings the next."""
         read_at, window, shown = self._allowance
         if shown and self._stands(window, now):
             if now - read_at < ALLOWANCE_VIEW_TTL_SEC:
                 return window
             if behind and window.get("status") != STATUS_UNKNOWN:  # an unread ledger has no last numbers
-                if self._view_read is None or not self._view_read.is_alive():
-                    self._view_read = threading.Thread(target=self._read_allowance, args=(now,),
-                                                       name="consciousness-allowance", daemon=True)
+                if _VIEW_FLIGHT.take():
                     try:
-                        self._view_read.start()
-                    except RuntimeError:  # no thread to start (a PID-limited container): this answer reads for itself
-                        return self._read_allowance(now)
+                        threading.Thread(target=self._read_behind, args=(now,), name="consciousness-allowance", daemon=True).start()
+                    except Exception:  # no thread to start (a PID-limited container): this answer reads for itself
+                        return self._read_behind(now)
                 return window
         return self._read_allowance(now)
+
+    def _read_behind(self, now: float) -> Dict[str, Any]:
+        """The display read that holds ``_VIEW_FLIGHT``: none once a stop has begun, and a later stop's census counts it."""
+        try:
+            return self._allowance[1] if owned_shutdown.stop_begun() else self._read_allowance(now)
+        finally:
+            _VIEW_FLIGHT.done()
 
     @staticmethod
     def _stands(window: Dict[str, Any], now: float) -> bool:
