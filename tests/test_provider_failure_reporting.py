@@ -647,13 +647,16 @@ def test_a_servers_own_failure_is_known_by_its_status_before_any_word(status, wo
     assert (found.kind, found.retry_same_request) == (kind, kind == "provider_transient")
 
 
-@pytest.mark.parametrize("received", [402, 4031, 14005, 429, 4121])
-def test_a_byte_count_in_a_broken_connection_is_no_status(received):
-    """The outcome stays unknown, so a possible bill stays open, whatever digits the printout carries."""
+@pytest.mark.parametrize("failure", [402, 4031, 14005, 429, 4121, "a body cut off", "a proxy that refused the tunnel"])
+def test_what_a_broken_connection_prints_is_no_answer_of_the_provider(failure):
+    """The outcome stays unknown, so a possible bill stays open, whatever digits or words the printout carries."""
     import httpx
+    import requests
 
-    error = httpx.RemoteProtocolError(f"peer closed connection without sending complete message body (received {received} "
-                                      "bytes, expected 90000)")
+    error = {"a body cut off": json.JSONDecodeError("Expecting value", "x" * 500, 401),  # line 1 column 402 (char 401)
+             "a proxy that refused the tunnel": requests.exceptions.ProxyError("Tunnel connection failed: 403 Forbidden"),
+             }.get(failure) or httpx.RemoteProtocolError(
+                 f"peer closed connection without sending complete message body (received {failure} bytes, expected 90000)")
     error.physical_attempt_capture = SimpleNamespace(state="dispatched", provider="openrouter", route_is_loopback=False)
     assert classify_llm_exception(error).kind == "provider_outcome_unknown"
 

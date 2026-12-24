@@ -56,7 +56,7 @@ from ouroboros.task_custody import canonical_owner_root
 # Keep the repeat key and reader available here to the round and finalization callers.
 from ouroboros.transport_custody import (LEGACY_RESUME_SEND_KEY, RESTORED_UNKNOWN_ROUND_KEY, ProcessingNotStarted, ProviderNotDispatched, answer_on_chain,
                                         TIMEOUT_REPEAT_KEY, _capture_on_chain, _unsent_call, attempt_custody_event_fields, changed_repeat_handover,
-                                        claim_timeout_repeat, connection_broke, exact_repeat_admission, exact_repeat_grant,
+                                        claim_timeout_repeat, connection_failed, exact_repeat_admission, exact_repeat_grant,
                                         http_response_on_chain, is_pre_dispatch_transport_failure, legacy_transport_round,
                                         outcome_unknown_on_chain, round_provider_outcome_unknown, timeout_repeat_blocked)
 from ouroboros._usage_response import (CONTENT_REFUSAL_FINISH_REASONS, INTERMEDIATE_FINISH_REASONS, OUTPUT_LIMIT_FINISH_REASONS,
@@ -626,8 +626,11 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     printed = "" if answer.validator_echo else safe
     said = "\n".join(text for _, text, history in answer.said if not history)
     low = (said or printed).lower()
-    # A connection that broke or never opened brought no words of the provider's; the counts it prints are no codes.
-    broken = not status_code and not said and (connection_broke(exc) or is_pre_dispatch_transport_failure(exc))
+    # A connection that broke or never opened brought no words of the provider's; and the numbers any failure with an
+    # unknown outcome prints (bytes received, the column where a body was cut off) are no codes.
+    broken = not status_code and not said and (connection_failed(exc) or is_pre_dispatch_transport_failure(exc))
+    if not status_code and not said and outcome_unknown_on_chain(exc):
+        low = re.sub(r"\d+", " ", low)
     if size_family and provider_code.lower() in _STRUCTURED_CONTEXT_OVERFLOW_CODES:
         return LlmErrorClassification("context_overflow", False, status_code, provider_code, basis="typed",
                                       said=(size_refusal(answer, status_code, [provider_code]) or (*[""] * 2, *answer.innermost()))[2:])

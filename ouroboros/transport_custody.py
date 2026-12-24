@@ -306,18 +306,16 @@ def stream_incomplete_on_chain(error: BaseException, *, exclude_rejected: bool =
     return False
 
 
-def connection_broke(error: BaseException | None) -> bool:
-    """Whether the explicit chain holds an interrupted stream or the transport library's own failure: the words of such
-    an error, its byte counts too, are the library's and never the provider's."""
+def connection_failed(error: BaseException | None) -> bool:
+    """Whether the explicit chain holds a connection's own failure: its words are the library's (a proxy that refused
+    the tunnel, the host's name), never the provider's."""
     import httpx
     import requests
 
-    if stream_incomplete_on_chain(error, exclude_rejected=True):
-        return True
     seen: set[int] = set()
     while isinstance(error, BaseException) and id(error) not in seen:
-        if isinstance(error, (httpx.TransportError, requests.exceptions.ConnectionError, requests.exceptions.Timeout,
-                              requests.exceptions.ChunkedEncodingError)):
+        if isinstance(error, (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ProxyError,
+                              requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
             return True
         seen.add(id(error))
         error = transport_exception_cause(error)
