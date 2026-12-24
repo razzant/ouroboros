@@ -16,6 +16,12 @@ const win = Object.assign(doc.defaultView, {
     pywebview: { api: { show_file() {}, download_file_to_downloads() {}, open_listed_file: async (path) => { opened.push(path); return { ok: true }; } } },
     fetch: async (address, { body } = {}) => {
         const url = new URL(address, 'http://127.0.0.1:8765'), what = url.pathname.split('/').pop();
+        if (what === 'upload') {
+            const { name, file } = Object.fromEntries(body);
+            if (name in disk) return Response.json({ error: 'taken', code: 'path_already_exists', name }, { status: 409 });
+            disk[name] = await file.text();
+            return Response.json({ path: name, name });
+        }
         const sent = body ? JSON.parse(body) : {}, asked = sent.path ?? url.searchParams.get('path') ?? '.', path = links[asked] ?? asked;
         if (what === 'write') disk[path] = sent.content;
         return Response.json(what === 'list'
@@ -71,4 +77,21 @@ test('Open externally hands over the file itself, so back in front the page show
     await back();
     assert.deepEqual([status(), at('.files-editor').value], ['This file changed after this draft began; Save replaces those changes.', 'name;phone\nAnna;5\nBoris;777\n']);
     assert.equal(disk['clients.csv'], 'saved in Excel');
+    type('Anna;5', 'Anna;111');  // taken back: nothing is left to ask about
+});
+
+test('of files dropped together the others land, and one line says how many, which did not and why', async () => {
+    const drop = async (...names) => {
+        await press(row('january.csv'));
+        const files = names.map((name) => new File(['new'], name));
+        page.emit('drop', { preventDefault() {}, stopPropagation() {}, dataTransfer: { files, types: ['Files'] } });
+        await settle();
+        return [status(), at('#files-preview-meta').textContent];
+    };
+    assert.deepEqual(await drop('a.txt', 'clients.csv', 'b.txt', 'january.csv'),
+        ['Uploaded 2 of 4. Not uploaded: clients.csv, january.csv. File already exists: clients.csv', ''], 'all of it over the list: a narrow page shows no other line');
+    assert.deepEqual([disk['a.txt'], disk['b.txt'], disk['clients.csv'], Boolean(row('b.txt'))], ['new', 'new', 'saved in Excel', true]);
+    assert.equal((await drop('c.txt', 'd.txt'))[0], 'Upload complete: c.txt, d.txt in ..');
+    assert.equal((await drop('a.txt', 'b.txt'))[0], 'Not uploaded: a.txt, b.txt. File already exists: a.txt');
+    assert.equal((await drop('a.txt'))[0], 'File already exists: a.txt', 'one alone fails as it always did');
 });

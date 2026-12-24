@@ -1007,8 +1007,8 @@ class FileBrowserReadResponse(TypedDict):
     is_pdf: bool
     content: str
     truncated: bool
-    # Text only. size: more than 256 KiB or 120,000 characters, the rest left out; encoding: some bytes are not UTF-8
-    # text and stand in ``content`` as U+FFFD. Empty: ``content`` is the file, byte for byte.
+    # Text only. size: more than 256 KiB or 120,000 characters, the rest left out; encoding: it holds a NUL, or bytes
+    # that are not UTF-8 and stand in ``content`` as U+FFFD. Empty: ``content`` is the file, byte for byte.
     read_only: NotRequired[List[Literal["size", "encoding"]]]
     media_type: NotRequired[str]
     content_url: NotRequired[str]  # /api/files/content?path=...

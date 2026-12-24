@@ -317,7 +317,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         textarea.addEventListener('input', (event) => {
             draftRevision += 1;
             state.editorValue = mark + keepLineBreaks(state.editorValue.slice(mark.length), textarea.value, state.editorOriginal.slice(mark.length),
-                { cut, undone: /^history/.test(event.inputType || '') });
+                { cut, undone: event.inputType === 'historyUndo' });
             state.editorDirty = state.editorValue !== state.editorOriginal || state.editorFilename !== state.editorOriginalFilename;
             showStatus('');
             updateEditorActions();
@@ -681,7 +681,9 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         showStatus('Folder {name} created.', 'success', { name });
     }
 
-    async function finishFileOperation(view, { directory, path = '', type = 'dir', message }) {
+    // `but`: what the same action could not do. It stands in the status line with what was done: a narrow page shows no other.
+    async function finishFileOperation(view, { directory, path = '', type = 'dir', message, but = [] }) {
+        const said = [message, ...but], tone = but.length ? 'error' : 'success';
         const currentView = view.request === viewRequest;
         const replacePreview = currentView && view.revision === draftRevision;
         if (replacePreview) {
@@ -689,19 +691,19 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             state.selectedPath = path;
             state.selectedType = type;
             updateEditorActions();
-            setPreview({ path: path || state.rootPath, meta: message });
+            setPreview({ path: path || state.rootPath, meta: but.length ? '' : message });
             // What changed is in the folder: its list says so, with the message over it on a narrow page.
             showPane('list');
         }
-        showStatus(message, 'success');
+        showStatus(said, tone);
         // A completed write remains real, but it cannot take over newer work.
         // Refreshing the original folder must not cancel a newer navigation.
         if (!currentView || (!replacePreview && directory !== state.path)) return;
         try {
             await loadDirectory(directory, { skipLeaveCheck: true, skipEditorReset: true, keepStatus: true });
-            showStatus(message, 'success');
+            showStatus(said, tone);
         } catch (err) {
-            showStatus(refreshFailed(message, err), 'error');
+            showStatus(refreshFailed(said, err), 'error');
         }
     }
 
@@ -731,13 +733,13 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (!entry) return;
         if (!(await canLeaveEditor())) return;
 
-        const type = entry.is_symlink ? 'symlink' : entry.type, tree = type === 'dir';  // of a link only the link goes
+        const type = entry.is_symlink ? 'symlink' : entry.type, { name } = entry;
+        const [title, message, done] = type === 'symlink'
+            ? ['Delete link?', 'Delete the link "{name}"? What it leads to stays.', say('Link deleted: {name}.', { name })]
+            : type === 'dir' ? ['Delete folder?', 'Delete "{name}" and all its contents? This cannot be undone.', say('Folder deleted: {name}.', { name })]
+                : ['Delete file?', 'Delete "{name}"? This cannot be undone.', say('File deleted: {name}.', { name })];
         const result = await showModal({
-            title: tree ? 'Delete folder?' : 'Delete file?',
-            message: tree
-                ? 'Delete "{name}" and all its contents? This cannot be undone.'
-                : 'Delete "{name}"? This cannot be undone.',
-            messageParams: { name: entry.name },
+            title, message, messageParams: { name },
             confirmLabel: 'Delete', danger: true,
             cancelLabel: 'Cancel',
         });
@@ -751,7 +753,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             if (directory === (state.path || '.')) await loadDirectory(directory, { skipLeaveCheck: true, keepStatus: true }).catch(() => {});
             throw err;
         }
-        await finishFileOperation(view, { directory, message: say(tree ? 'Folder deleted: {name}.' : 'File deleted: {name}.', { name: entry.name }) });
+        await finishFileOperation(view, { directory, message: done });
     }
 
     // Bytes under a name nobody has: the host, an older one too, refuses a taken one (409) and replaces nothing.
@@ -783,14 +785,13 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             }
         }
 
-        // What landed is in the folder: its list says so first, then what did not and the first reason.
-        if (landed.length) await finishFileOperation(view, {
-            directory: uploadPath, path: uploaded.path || '', type: 'file',
-            message: left.length ? say('Uploaded {done} of {all}.', { done: landed.length, all: files.length })
-                : say('Upload complete: {names} in {path}.', { names: landed.join(', '), path: uploadPath }),
-        });
-        if (files.length === 1 && why) throw why;
-        if (why) showStatus([say('Not uploaded: {names}.', { names: left.join(', ') }), requestFailed(why, 'File already exists: {name}')], 'error');
+        // What landed is in the folder: its list says so, with what did not and the first reason.
+        const but = why ? [say('Not uploaded: {names}.', { names: left.join(', ') }), requestFailed(why, 'File already exists: {name}')] : [];
+        if (landed.length) await finishFileOperation(view, { directory: uploadPath, path: uploaded.path || '', type: 'file', but,
+            message: why ? say('Uploaded {done} of {all}.', { done: landed.length, all: files.length })
+                : say('Upload complete: {names} in {path}.', { names: landed.join(', '), path: uploadPath }) });
+        else if (files.length === 1) throw why;
+        else showStatus(but, 'error');
     }
 
     async function saveCurrentFile() {

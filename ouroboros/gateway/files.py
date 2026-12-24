@@ -300,7 +300,7 @@ def _file_response(target: pathlib.Path, *, filename: str | None = None, media_t
 
 
 def _sanitize_upload_filename(filename: str) -> str:
-    """The name a new entry gets. A control sign, a line break too, becomes a space: no later request could name it."""
+    """The name a new entry gets. A control sign, a line break too, becomes a space: most could be named by no later request."""
     raw = re.sub(r"[\x00-\x1f\x7f]+", " ", filename or "").replace("\\", "/").strip()
     name = pathlib.PurePosixPath(raw).name.strip()
     if not name or name in {".", ".."}:
@@ -652,7 +652,7 @@ async def api_files_mkdir(request: Request) -> JSONResponse:
             return _CONTROL_PLANE_FILES_API_ERROR
         if (managed := _managed_extension_error(destination)) is not None:
             return managed
-        if destination.exists():
+        if os.path.lexists(destination):
             return _path_exists_error(f"Path already exists: {name}", name)
         destination.mkdir(parents=False, exist_ok=False)
 
@@ -835,7 +835,7 @@ async def api_files_upload(request: Request) -> JSONResponse:
             return _CONTROL_PLANE_FILES_API_ERROR
         if (managed := _managed_extension_error(destination)) is not None:
             return managed
-        if destination.exists():
+        if os.path.lexists(destination):
             return _path_exists_error(f"File already exists: {filename}", filename)
 
         tmp_destination = atomic_temp_path(destination)  # this upload's alone

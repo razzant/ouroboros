@@ -430,7 +430,8 @@ def test_a_link_that_leads_nowhere_is_deleted_like_the_entry_it_is(monkeypatch, 
     (tmp_path / "Work" / "old").write_text("x", encoding="utf-8")
     taken = [client.post("/api/files/upload", data={"path": "."}, files={"file": ("old", b"x")})]
     taken += [client.post("/api/files/transfer", json={"source_path": "Work/old", "destination_dir": ".", "mode": mode}) for mode in ("copy", "move")]
-    assert [answer.status_code for answer in taken] == [409] * 3 and (tmp_path / "old").is_symlink(), "its name is taken"
+    taken.append(client.post("/api/files/mkdir", json={"path": ".", "name": "old"}))
+    assert [answer.status_code for answer in taken] == [409] * 4 and (tmp_path / "old").is_symlink(), "its name is taken"
     assert client.post("/api/files/delete", json={"path": entry["path"], "type": "symlink"}).json()["type"] == "symlink"
     assert _snapshot(tmp_path) == {"Work": None, "Work/old": b"x"} and not os.path.lexists(tmp_path / "old")
     # A client that writes there with `create` gets its file in the link's place, and no folder it did not name.

@@ -372,7 +372,7 @@ test('a Files dialog takes its tone from its caller, never from its words', asyn
     const source = readFileSync(new URL('../modules/files.js', import.meta.url), 'utf8');
     const asked = [];
     const context = vm.createContext({
-        openConfirmDialog: async (options) => { asked.push(options); return false; },
+        openConfirmDialog: async (options) => { asked.push(options); return false; }, say,
         state: { editorDirty: false, path: '.', selectedPath: 'notes.md', entries: [{ path: 'notes.md', name: 'notes.md', type: 'file' }] },
     });
     for (const name of ['showModal', 'canLeaveEditor', 'createDirectory', 'deleteSelectedEntry'])
@@ -420,40 +420,11 @@ test('Save of a new file uploads it under its name, which a taken one refuses; o
     assert.deepEqual(await save(link), ['/api/files/write', { path: 'january.csv', content: 'x' }]);
 });
 
-test('files dropped together: a taken name leaves the others their turn, and what did not land is named with its reason', async () => {
-    const source = readFileSync(new URL('../modules/files.js', import.meta.url), 'utf8');
-    const drop = async (...names) => {
-        const said = [], done = [], tried = [];
-        const context = vm.createContext({
-            say, requestFailed, viewRequest: 0, draftRevision: 0, state: { path: 'Reports' }, canLeaveEditor: async () => true,
-            showStatus: (what, tone = 'muted', params = {}) => said.push([factText(typeof what === 'string' ? say(what, params) : what), tone]),
-            finishFileOperation: async (_view, { message, path }) => done.push([factText(message), path]),
-            putNew: async (folder, file) => {
-                tried.push(file.name);
-                if (file.name.startsWith('taken')) throw Object.assign(new Error('raw'), { status: 409, body: { code: 'path_already_exists', name: file.name } });
-                return { path: `${folder}/${file.name}` };
-            },
-        });
-        vm.runInContext(source.match(/    async function uploadFiles\([\s\S]+?\n    \}/)[0], context);
-        const thrown = await context.uploadFiles(names.map((name) => ({ name }))).then(() => null, (error) => error);
-        return { said: said.at(-1), done, tried, thrown };
-    };
-    assert.deepEqual(await drop('a', 'taken 1', 'b', 'taken 2'), {
-        tried: ['a', 'taken 1', 'b', 'taken 2'], done: [['Uploaded 2 of 4.', 'Reports/b']], thrown: null,
-        said: ['Not uploaded: taken 1, taken 2. File already exists: taken 1', 'error'],
-    });
-    assert.deepEqual((await drop('a', 'b')).done, [['Upload complete: a, b in Reports.', 'Reports/b']]);
-    const none = await drop('taken 1', 'taken 2');
-    assert.deepEqual([none.done, none.said[0]], [[], 'Not uploaded: taken 1, taken 2. File already exists: taken 1']);
-    const alone = await drop('taken 1');
-    assert.deepEqual([alone.thrown?.status, alone.done], [409, []], 'one file alone fails as it always did');
-});
-
 test('Delete names the row pressed, letter for letter, and the kind its question named', async () => {
     const source = readFileSync(new URL('../modules/files.js', import.meta.url), 'utf8');
-    const sent = [];
+    const sent = [], done = [];
     const context = vm.createContext({
-        openConfirmDialog: async () => true, finishFileOperation: async () => {}, say, viewRequest: 0, draftRevision: 0,
+        openConfirmDialog: async () => true, finishFileOperation: async (_view, { message }) => { done.push(factText(message)); }, say, viewRequest: 0, draftRevision: 0,
         jsonPost: async (url, body) => { sent.push([url, { ...body }]); return {}; },
         state: { editorDirty: false, path: '.', selectedPath: 'note ', entries: [{ path: 'note ', name: 'note ', type: 'file' }] },
     });
@@ -461,13 +432,14 @@ test('Delete names the row pressed, letter for letter, and the kind its question
         vm.runInContext(source.match(new RegExp(`    async function ${name}\\([\\s\\S]+?\\n    \\}`))[0], context);
     await context.deleteSelectedEntry();
     assert.deepEqual(sent.splice(0), [['/api/files/delete', { path: 'note ', type: 'file' }]]);
-    // A link to a folder: the question speaks of the link alone, and so does the request.
+    // A link to a folder: the question, the request and the answer speak of the link alone.
     const asked = [], read = [];
     Object.assign(context.state, { selectedPath: 'link', entries: [{ path: 'link', name: 'link', type: 'dir', is_symlink: true }] });
     Object.assign(context, { showModal: async (question) => { asked.push(question.title, question.message); return { confirmed: true }; },
         loadDirectory: async (folder) => { read.push(folder); } });
     await context.deleteSelectedEntry();
-    assert.deepEqual([sent.splice(0), asked], [[['/api/files/delete', { path: 'link', type: 'symlink' }]], ['Delete file?', 'Delete "{name}"? This cannot be undone.']]);
+    assert.deepEqual([sent.splice(0), asked], [[['/api/files/delete', { path: 'link', type: 'symlink' }]], ['Delete link?', 'Delete the link "{name}"? What it leads to stays.']]);
+    assert.deepEqual(done, ['File deleted: note .', 'Link deleted: link.']);
     // Refused: the folder is read again, unless the person is in another one by now, and the reason is said.
     context.jsonPost = async () => { throw new Error('no longer what the list showed'); };
     await assert.rejects(context.deleteSelectedEntry(), /no longer/);
