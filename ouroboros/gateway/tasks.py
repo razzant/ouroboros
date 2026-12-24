@@ -812,7 +812,7 @@ def _tasks_list_payload(
     """Assemble the /api/tasks response off the event loop.
 
     Filtered requests overlay every uncertain row plus the newest matching
-    stable rows, then take the global effective top N. Only the returned page
+    stable rows by raw ts, then take the effective top N. Only the returned page
     pays the public deep clone. Unfiltered requests retain their raw-ts slice
     followed by effective sorting within it: a child can still move an older
     task outside that slice until copy-back rewrites its raw ts.

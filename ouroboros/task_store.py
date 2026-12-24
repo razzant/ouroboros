@@ -380,10 +380,12 @@ def owing_documents(root: Any, statuses: Iterable[str], owes: Callable[[Dict[str
 def filtered_list_candidates(root: Any, statuses: Iterable[str], limit: Optional[int]) -> Iterator[List[Dict[str, Any]]]:
     """Full documents only for the stable page and rows needing an effective overlay, a page of ``_PAGE`` at a time.
 
-    A stable row's status/ts cannot change in that overlay (``task_status`` owns
-    the writer's predicate). Its first N matches therefore suffice for a global
-    top N, even when every uncertain row sorts ahead of them. Those other rows
-    still run through the complete effective reader before filtering/limiting.
+    A stable row's status cannot change in that overlay (``task_status`` owns
+    the writer's predicate), so the first N matches by their stored ``ts`` are the
+    page, even when every uncertain row sorts ahead of them. A completion its drive
+    dates otherwise is placed by the stored time until copy-back, as in the list
+    without a status. The uncertain rows run through the complete effective reader
+    before filtering/limiting.
     The caller keeps what it answers and lets each page go: a store whose rows are not derived yet can hold
     thousands of uncertain ones, tens of GB decoded together. Selected in one read, each page's bodies in its own;
     task-id tie order is preserved.
@@ -425,10 +427,10 @@ def _ended_uncertain(txn: Txn, limit: str = "") -> List[str]:
         ended, ("task_id",)).tuples()]
 
 
-def list_order_due(root: Any, row: Dict[str, Any], _facts: Any, _child: bool) -> bool:
+def list_order_due(root: Any, row: Dict[str, Any], _facts: Any, child: bool) -> bool:
     """One pass over the rows an earlier rule derived (``settle_list_order``); a root without them owes none."""
-    if row.get("state") == "done":
-        return False
+    if row.get("state") in ("done", "failed"):  # a failed pass waits for the child to run for another reason
+        return child and row["state"] == "failed"
     with open_store(root, write=False) as txn:
         return bool(_ended_uncertain(txn, " LIMIT 1"))
 
@@ -878,7 +880,7 @@ def collection_flags(root: Any, task_ids: Iterable[str]) -> Dict[str, Tuple[Opti
 def stable_finals(root: Any, task_ids: Iterable[str]) -> Dict[str, Optional[bool]]:
     """Each stored task's derived ``list_stable`` in ONE read, no body decoded: whether its writer found the stored
     status final with no overlay of the effective reader able to change it (``task_status.stored_list_order_is_final``:
-    no retry or supersession pointer, no effective child overlay, workspace finalization settled). A fact about the
+    no retry or supersession pointer, workspace finalization settled; a child drive changes neither). A fact about the
     row its writer committed with the body, not a fresh read of that body. ``None`` while the row is underived; ``{}``
     below the schema that holds the column. An id the store does not hold with a body, or not a valid id as given,
     is absent."""

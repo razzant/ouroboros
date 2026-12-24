@@ -700,7 +700,7 @@ def _normalize_workspace_artifact_status(result: Dict[str, Any]) -> Dict[str, An
 
 
 def stored_list_order_is_final(result: Dict[str, Any]) -> bool:
-    """Whether this body's status and ts suffice for filtered-list membership.
+    """Whether this body's status and stored ts suffice for its place in a filtered list.
 
     Derived by the store writer, never a declaration that the task cannot change.
     A retry pointer, workspace finalization and every nonterminal/unknown status
