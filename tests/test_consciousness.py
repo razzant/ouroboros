@@ -357,7 +357,7 @@ def test_a_refused_wake_consumes_no_transition_and_the_admitted_one_persists_obs
     clock.receipt.update({"admitted": True, "task_id": "wake0002", "reason": ""})
     clock.clock._next_wake_at = T0 + 3 * FLOOR
     assert clock.clock.tick(T0 + 3 * FLOOR) == "launched"
-    assert "- task kid Failed, completion time not recorded" in clock.launches[-1]["text"]
+    assert "- task kid Stopped (cut off, nobody stopped it), completion time not recorded" in clock.launches[-1]["text"]
     clock.finish("wake0002", True)
     # The carried wake's own terminal row is a transition like any task's.
     chain = read_chain(clock.root, clock.store[OBSERVATION_STATE_KEY]["transition_chain"])

@@ -86,7 +86,7 @@ console.log(JSON.stringify(Object.fromEntries(said)));"""
     # Node writes UTF-8 to a pipe on every host; a bare text=True would decode it with the locale's codec (cp1252).
     run = subprocess.run([node, "--input-type=module", "-e", script], input=json.dumps(frames), text=True, encoding="utf-8",
                          cwd=pathlib.Path(__file__).resolve().parents[1], capture_output=True, timeout=60, check=True)
-    assert json.loads(run.stdout) == {"crashed": "Rename the config keys · Failed: The worker process running the task crashed",
+    assert json.loads(run.stdout) == {"crashed": "Rename the config keys · Stopped: The worker process running the task crashed",
                                       "clean": "Rename the config keys · Done"}
 
 

@@ -140,9 +140,7 @@ export function noteOrigin(record, detail, place = detail?.place_origin) {
     const repOnly = (detail?.schedule_report_only ?? detail?.scheduleReportOnly) === true;
     const repChanged = repOnly && !record.scheduleReportOnly;
     if (repChanged) record.scheduleReportOnly = true;
-    const quietEff = detail?.quietEffective ?? detail?.quiet_effective;
-    const quietChanged = typeof quietEff === 'boolean' && record.quietEffective !== quietEff;
-    if (quietChanged) record.quietEffective = quietEff;
+    const quietChanged = noteQuiet(record, detail);
     const matCause = detail?.materialCause;
     const matChanged = typeof matCause === 'boolean' && record.materialCauseHeld !== matCause;
     if (matChanged) record.materialCauseHeld = matCause;
@@ -155,6 +153,19 @@ export function noteOrigin(record, detail, place = detail?.place_origin) {
     const painted = Boolean(record.placeOrigin) && paintOrigin(record);
     return named || initChanged || convChanged || sentChanged || repChanged || quietChanged || matChanged || placed || painted;
 }
+
+/** A card's silence (`quietEffective`: who is notified and what leaves Main) and, beside it, whether that work answered
+ *  someone in another place (`spokeElsewhere`: the label alone reads it, log_events.js `toldNobody`). */
+export function noteQuiet(record, detail) {
+    const quiet = detail?.quietEffective ?? detail?.quiet_effective, spoke = detail?.spokeElsewhere ?? detail?.spoke_elsewhere;
+    const changed = (typeof quiet === 'boolean' && record.quietEffective !== quiet) || (spoke === true && record.spokeElsewhere !== true);
+    if (typeof quiet === 'boolean') record.quietEffective = quiet;
+    if (spoke === true) record.spokeElsewhere = true;
+    return changed;
+}
+/** The same two facts of a card, as a row states them. */
+export const quietFacts = (record) => ({ quiet_effective: record.quietEffective ?? record.historicalTerminal?.quiet_effective,
+    spoke_elsewhere: record.spokeElsewhere ?? record.historicalTerminal?.spoke_elsewhere });
 
 // Work no conversation started: Ouroboros's own wake, a turn a place called, a schedule's run.
 const startedAlone = (record) => Boolean(record.placeOrigin || record.initiator === 'consciousness'

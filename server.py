@@ -26,7 +26,7 @@ from starlette.routing import Route
 import uvicorn
 from ouroboros.server_control import (PanicIngress, drain_display_projections, execute_panic_stop as _execute_panic_stop_impl,
                                       exit_after_shutdown, finish_display_and_socket_lines, finish_supervisor_telemetry,
-                                      _half_of_the_grace_left, finish_consciousness_tick, panic_termination_requested,
+                                      _half_of_the_grace_left, finish_consciousness_tick, owner_chat_command, panic_termination_requested,
                                       SUPERVISOR_JOIN_SEC, dialogue_exit_facts, finish_supervisor_progress,
                                       restart_current_process as _restart_current_process_impl)  # noqa: F401 — restart lifecycle binding
 from ouroboros.owned_shutdown import (begin_owned_stop, finish_unconfirmed_stops, start_inherited_import,
@@ -418,7 +418,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
                 reply(*command_line("⚠️ ", "failed", "command_ignored_other_chat", "Command ignored: this transport is not the bound owner chat."))
                 continue
 
-        if lowered.startswith("/restart"):
+        if (command := owner_chat_command(lowered)) == "/restart":
             body, said = restart_notice(REPO_DIR, DATA_DIR)
             reply(body, "", said)
             ok, restart_msg = _perform_owner_restart(ctx, reply)
@@ -427,7 +427,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
                 continue
             preserve_unprocessed_updates(bridge, updates, cursor[0])  # best effort; this generation handles nothing more
             return offset  # Remaining accepted rows stay durable; no replay is promised.
-        elif lowered == "/review" or lowered.startswith("/review "):
+        elif command == "/review":
             # Target the requesting chat so the ack and results return to the
             # external transport owner, not the default web owner_chat_id.
             # `/review <row>` names the executor (the Web selector sends it);
@@ -435,7 +435,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
             parts = text.split(None, 1)
             ctx.queue_deep_self_review_task(reason="owner:/review", force=True, chat_id=chat_id, client_message_id=client_message_id,
                                             reviewer=parts[1].strip() if len(parts) > 1 else "", origin={"work_kind": "owner"})
-        elif lowered.startswith("/evolve"):
+        elif command == "/evolve":
             parts = lowered.split()
             action = parts[1] if len(parts) > 1 else "on"
             turn_on = action not in ("off", "stop", "0")
@@ -450,7 +450,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
                         command_line("🧬 ", "completed", "evolution_campaign_on", "Evolution campaign: ON")))
             else:
                 reply(*_owner_evolution_stop(ctx, chat_id, said=True))
-        elif lowered.startswith("/bg"):
+        elif command == "/bg":
             parts = lowered.split()
             action = parts[1] if len(parts) > 1 else "status"
             if action in ("start", "on", "1", "stop", "off", "0"):
@@ -463,7 +463,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
                 described = _describe_bg_consciousness_state(bool(enabled) if known else None)
                 from ouroboros.consciousness_view import status_reply
                 reply(status_reply(described))  # the switch's position, its level while on, the state line (5A)
-        elif lowered.startswith("/status"):
+        elif command == "/status":
             from supervisor.state import status_text
 
             reply(status_text(ctx.WORKERS, ctx.PENDING, ctx.RUNNING))

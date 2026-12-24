@@ -2,7 +2,7 @@
 
 The page loads the production stylesheets and modules and paints with their own producers: every row of the approved
 chip sheet (its body tone and its shared mark), a running parent whose helper waits for the owner, Activity's words
-and its neutral Stop…, a Logs task headline that settled Stopped or Done with warnings beside a warning event, and the
+and its neutral Stop…, Logs tasks that settled Stopped, cut off, rejected or Done with warnings beside a warning event, and the
 budget pill as a neutral fact unless a spending-limit stop waits for the owner. Colours are compared with the tokens
 they must resolve to, in both themes and both engines; screenshots go to ``OUROBOROS_UI_EVIDENCE_DIR`` first.
 """
@@ -266,14 +266,23 @@ def test_cards_activity_logs_and_budget_speak_the_status_marks(tmp_path, engine)
                         window.emitLog({ type: 'task_started', task_id: 'checking', task_type: 'task', ts: at(5) });
                         window.emitLog({ type: 'task_checkpoint', task_id: 'checking',
                             checkpoint_kind: 'context_fit_low_retry', ts: at(6) });
+                        window.emitLog({ type: 'task_done', task_id: 'cut-off', status: 'failed', reason_code: 'provider_unavailable', ts: at(7) });
+                        window.emitLog({ type: 'task_done', task_id: 'rejected', status: 'completed',
+                            outcome_axes: { review: { status: 'fail' } }, ts: at(8) });
                     }""")
-                    # Logs colours only a failure: a settled task says its outcome in words, a warning in its own.
+                    # Only a failure has a chip, in its outcome's own tone: a settled task says its outcome in words, a
+                    # warning in its own.
                     def headline(task_id):
                         card = page.locator(f'.log-task-card[data-task-group="{task_id}"]')
                         return card.locator(':scope > summary .log-words').inner_text(), card.locator('.log-failure').first.is_visible()
                     assert headline("stopped") == ("Stopped", False)
                     assert headline("warned") == ("Done with warnings", False)
                     assert headline("checking")[1] is False
+                    for task_id, word, tone, hue in (("cut-off", "Stopped", "neutral", "neutral"), ("rejected", "Failed", "failed", "failed")):
+                        chip = page.locator(f'.log-task-card[data-task-group="{task_id}"] > summary .log-failure')
+                        assert chip.evaluate("""el => [el.innerText.trim(), getComputedStyle(el).color,
+                            getComputedStyle(el.querySelector('.status-mark')).color]""") == [
+                            word, tokens[TONE_INK[tone]], tokens[HUE_INK[hue]]], task_id
 
                     # The budget pill: a neutral fact at the very limit; amber only while its stop waits for the owner.
                     pill = page.locator("#chat-budget-pill")

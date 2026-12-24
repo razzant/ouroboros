@@ -526,9 +526,13 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
     // work, and a Reply to a work's card or to a row inside it is that work's: it names no choice. Any other Reply is
     // `quoted`: only the host knows whether its row belongs to a work (`message_ingress.new_work_choice`), so it
     // names the choice and the host gives it to that work, or starts the new work when the row is a plain quote.
+    // A letter's part is quoted too (its `task_id` is the work that wrote it, where a jump goes, maybe ended since),
+    // also when its words begin with a slash: they may be a literal path, and only the host tells one from a command.
     function newWorkFor(text, ref) {
         const picked = ownerControls?.model?.newWork.armed() || null;
-        if (!picked || text.trimStart().startsWith('/')) return null;
+        if (!picked) return null;
+        if (ref?.letter_part) return { ...picked, quoted: true };
+        if (text.trimStart().startsWith('/')) return null;
         if (!ref) return { ...picked, quoted: false };
         return ref.task_id || String(ref.address || '').startsWith('task:') ? null : { ...picked, quoted: true };
     }
@@ -631,15 +635,16 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         focus: () => input.focus({ preventScroll: true }),
         getDraft: () => input.value,
         invalidateDraft: changeComposition,
-        /** Whether the composer took the words. `quiet`: nobody pressed for it (a refused message's words coming
-         *  back), so only an empty composer takes them and one that cannot says nothing. */
+        /** Whether the composer took the words, with the quote (`ref`) that comes back beside them. `quiet`: nobody
+         *  pressed for it (a refused message's words coming back), so only an empty composer takes them and one that
+         *  cannot says nothing. */
         prepareNewMessage(words, ref, { quiet = false } = {}) {
             // A delivery doubt never borrows a draft's quote or files, or appends typed words under its own quote.
-            if (sendBtn.disabled || attachments.count || replies.echoRow() || ((ref?.excerpt || quiet) && input.value)) {
+            if (sendBtn.disabled || attachments.count || replies.echoRow() || ((ref || quiet) && input.value)) {
                 if (!quiet) showToast(tr('chat.send_as_new_draft', 'Finish or clear the current draft before using Send as new.'), 'info');
                 return false;
             }
-            if (ref?.excerpt) replies.start(ref);
+            if (ref) replies.start(ref);
             const draft = input.value.trimEnd();
             composer.setDraft(draft ? `${draft}\n\n${words}` : words);
             composer.focus();

@@ -985,6 +985,11 @@ async function revealQuotedSource(address, chatId, isCurrent, locate = null, con
         const matches = address.startsWith('task:') ? page.anchor.task_id === address.slice(5)
             : page.anchor.row_address === address && page.anchor.chat_id === chatId;
         if (!matches) return { state: 'unknown' };
+        // A letter's words too long for its card are read before the room changes too (peer_letter_card.js `letterLocator`).
+        if (locate?.ready) {
+            await locate.ready(page, (project ? projectInstances.get(project.id) : mainChat)?.page);
+            if (!current()) return null;
+        }
         if (project) return openProjectPanel(project, { openOnly: true, sourceReveal: { address, page, current: isCurrent, locate, continues } });
     }
     if (await showPage('chat', { reveal: true, origin, continues }) === false) return null;

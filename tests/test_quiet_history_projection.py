@@ -15,19 +15,22 @@ from tests._wake_summary_shared import seed_wake
 from tests.test_chat_history_paging import isolated_runtime  # noqa: F401
 
 
-@pytest.mark.parametrize(("retained", "silent", "notice"), [
-    pytest.param(True, True, "", id='result-present-quiet'),
-    pytest.param(True, False, "", id='result-present-ordinary'),
-    pytest.param(False, True, "A tool failed.", id='result-pruned-quiet-with-notice'),
+@pytest.mark.parametrize(("retained", "silent", "notice", "spoke"), [
+    pytest.param(True, True, "", False, id='result-present-quiet'),
+    pytest.param(True, False, "", False, id='result-present-ordinary'),
+    pytest.param(False, True, "A tool failed.", False, id='result-pruned-quiet-with-notice'),
+    # It answered someone in another place: still quiet here, and never labelled as if it had told nobody.
+    pytest.param(True, True, "", True, id='result-present-quiet-spoke-elsewhere'),
+    pytest.param(False, True, "", True, id='result-pruned-quiet-spoke-elsewhere'),
 ])
-def test_terminal_flags_round_trip_through_room_history(tmp_path, silent, notice, retained):
+def test_terminal_flags_round_trip_through_room_history(tmp_path, silent, notice, retained, spoke):
     project = create_project(tmp_path, "checks", name="Scheduled checks")
     task_id = "scheduled-check"
     bind_task_to_project(tmp_path, task_id, project["id"], project["chat_id"], origin={"absent": "system"})
     stored = write_task_result(tmp_path, task_id, "completed", chat_id=project["chat_id"],
                                project_id=project["id"], root_task_id=task_id, delegation_role="root",
                                result="Private retained words", terminal_origin="model_final",
-                               wake_silent=silent, terminal_host_notice=notice)
+                               wake_silent=silent, terminal_host_notice=notice, **({"spoke_elsewhere": True} if spoke else {}))
     terminal = _project_row(task_id, stored, {}, {"chat_id": project["chat_id"]})
     dialogue_store.append(tmp_path, "chat", terminal)
     if not retained:
@@ -36,9 +39,9 @@ def test_terminal_flags_round_trip_through_room_history(tmp_path, silent, notice
     rows = [row for row in response["messages"] if row.get("task_id") == task_id]
     summary = next(row for row in rows if row.get("system_type") == "task_summary"
                    and "wake_silent" in row)
-    expected = {"wake_silent": silent, "quiet_effective": silent and not notice}
-    assert {key: summary[key] for key in expected} == expected
-    if expected["quiet_effective"]:
+    expected = {"wake_silent": silent, "quiet_effective": silent and not notice, **({"spoke_elsewhere": True} if spoke else {})}
+    assert {key: summary[key] for key in expected} == expected and ("spoke_elsewhere" in summary) == spoke
+    if expected["quiet_effective"] and not spoke:
         assert summary["text"] == "Done · no message"
     else:
         assert summary["text"] != "Done · no message"
@@ -124,9 +127,9 @@ def test_stored_wake_and_history_share_phase_and_quiet_facts(tmp_path, silent, n
     assert wake["note"] == document["result"]
 
 
-def test_a_quiet_run_that_failed_keeps_failed_and_its_cause_in_its_room_history(tmp_path):
-    """Only a clean quiet finish reads "Done · no message": a quiet run that failed stays quiet (no notification, no
-    Main mirror) while its room's history row says Failed with its cause, and quotes nothing it retained (here the
+def test_a_quiet_run_that_was_cut_off_keeps_stopped_and_its_cause_in_its_room_history(tmp_path):
+    """Only a clean quiet finish reads "Done · no message": a quiet run that was cut off stays quiet (no notification, no
+    Main mirror) while its room's history row says Stopped with its cause, and quotes nothing it retained (here the
     salvage a loud ending would label)."""
     project = create_project(tmp_path, "checks", name="Scheduled checks")
     task_id = "scheduled-check"
@@ -141,8 +144,8 @@ def test_a_quiet_run_that_failed_keeps_failed_and_its_cause_in_its_room_history(
     response = json.loads(_assemble_history_response(tmp_path, project["chat_id"], 50, 200))
     summary = next(row for row in response["messages"] if row.get("task_id") == task_id
                    and row.get("system_type") == "task_summary" and "wake_silent" in row)
-    assert summary["quiet_effective"] is True and terminal["outcome_phase"] == "error"
-    assert summary["text"] == f"Failed. Root task {task_id}. {terminal['reason_detail']}"
+    assert summary["quiet_effective"] is True and terminal["outcome_phase"] == "cancelled"
+    assert summary["text"] == f"Stopped. Root task {task_id}. {terminal['reason_detail']}"
     assert "Private retained words" not in json.dumps(response)
 
 

@@ -1495,6 +1495,10 @@ def test_every_listed_result_says_how_its_work_ended_and_whether_its_continue_is
     assert list(listed) == ["r-answer", "r-stop", "r-finish", "r-owner", "r-bound", "r-paused", "r-inline"]
     stopped = listed["r-stop"]
     assert (stopped["status"], stopped["outcome"], stopped["cause"]) == ("completed", "Stopped", "plan_review_advisory")
+    # Who ended it stands beside the word: a stop never sounds like its human's wish unless it was one.
+    assert {tid: row.get("stopped_by") for tid, row in listed.items()} == {
+        "r-answer": None, "r-finish": None, "r-stop": "by its own author", "r-owner": "by my human",
+        "r-bound": "by its own author", "r-paused": "cancelled by agent_tool", "r-inline": "by my human"}
     assert stopped["ended_at"] == load_task_result(tmp_path, "r-stop")["terminal_time"]["occurred_at"]
     assert stopped["continuation_offer"] == {"eligible": True, "cause": "author_stop", "refusal": ""}
     assert stopped["stop_reason"] == {"verbatim": STOP_REASON, "label": STOP_REASON_LABEL}

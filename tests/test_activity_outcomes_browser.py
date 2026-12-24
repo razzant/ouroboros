@@ -506,9 +506,9 @@ def test_activity_outcome_rows_and_their_controls_in_a_real_browser(tmp_path, mo
                         return queue.locator(".activity-row").filter(has=page.locator(f'[data-id="{task_id}"]'))
 
                     failed = row("failed-root").locator("[data-activity-phase]")
-                    expect(failed).to_have_text("Failed")
+                    expect(failed).to_have_text("Stopped")
                     expect(failed).to_have_attribute("role", "status")
-                    expect(failed).to_have_attribute("aria-label", "Task status: Failed, Finalizing…")
+                    expect(failed).to_have_attribute("aria-label", "Task status: Stopped, Finalizing…")
                     expect(row("failed-root").locator(".chat-live-phase-secondary")).to_have_text("Finalizing…")
                     assert row("failed-root").inner_text().count("Finalizing…") == 1
                     expect(row("failed-root")).to_contain_text("1 subagent still working")
@@ -558,8 +558,8 @@ def test_activity_outcome_rows_and_their_controls_in_a_real_browser(tmp_path, mo
                     expect(row("child-1")).to_contain_text("Working")
                     expect(row("paused-root")).to_contain_text("Paused")
                     expect(row("paused-root")).to_contain_text("Spending limit reached")
-                    # The outcome chip is drawn in the error pair with the failed dot, the second fact in the quiet
-                    # meta ink; Stop… is the neutral shared trigger, never a danger button.
+                    # The cut-off outcome's chip is drawn in the neutral pair with its neutral dot, the second fact in the
+                    # quiet meta ink; Stop… is the neutral shared trigger, never a danger button.
                     colours = page.evaluate("""() => {
                         const probe = document.createElement('span');
                         document.body.append(probe);
@@ -570,17 +570,17 @@ def test_activity_outcome_rows_and_their_controls_in_a_real_browser(tmp_path, mo
                         const stop = document.querySelector('[data-act="task-control"][data-id="failed-root"]');
                         const scroll = document.querySelector('#activity .dashboard-body');
                         const out = {chip: getComputedStyle(chip).color, chipBg: getComputedStyle(chip).backgroundColor,
-                            second: getComputedStyle(chip.nextElementSibling).color, error: ink('var(--status-error-fg)'),
-                            errorBg: ink('var(--status-error-bg)'), meta: ink('var(--text-meta)'),
+                            second: getComputedStyle(chip.nextElementSibling).color, neutral: ink('var(--text-secondary)'),
+                            neutralBg: ink('var(--status-neutral-bg)'), meta: ink('var(--text-meta)'),
                             mark: `${mark.dataset.shape}/${mark.dataset.hue}`, markInk: getComputedStyle(mark).color,
-                            red: ink('var(--red)'), stop: stop.className,
+                            stop: stop.className,
                             overflow: scroll.scrollWidth - scroll.clientWidth};
                         probe.remove();
                         return out;
                     }""")
-                    assert colours["chip"] == colours["error"] and colours["second"] == colours["meta"], colours
-                    assert colours["chipBg"] == colours["errorBg"], colours
-                    assert (colours["mark"], colours["markInk"]) == ("dot/failed", colours["red"]), colours
+                    assert colours["chip"] == colours["neutral"] and colours["second"] == colours["meta"], colours
+                    assert colours["chipBg"] == colours["neutralBg"], colours
+                    assert (colours["mark"], colours["markInk"]) == ("dot/neutral", colours["meta"]), colours
                     assert colours["stop"] == "btn btn-sm btn-default", colours
                     assert colours["overflow"] <= 0, colours
                     page.close()
@@ -645,14 +645,14 @@ def test_activity_outcome_rows_and_their_controls_in_a_real_browser(tmp_path, mo
                 assert posts[0]["body"]["cascade"] is True and "stop_policy" not in posts[0]["body"]
                 assert posts[0]["body"]["stop_action_id"].startswith("stop-")
                 expect(page.locator('[data-id="failed-root"]').locator("xpath=../..").locator(
-                    "[data-activity-phase]")).to_have_text("Failed")
+                    "[data-activity-phase]")).to_have_text("Stopped")
 
                 queue = page.locator('[data-activity-section="queue"]')
                 # A partial census describes its own rows; missing work projections stay unconfirmed.
                 reads["state"] = "partial"
                 load()
                 expect(queue.locator("[data-activity-phase]")).to_have_count(1)
-                expect(queue.locator("[data-activity-phase]")).to_have_text("Failed")
+                expect(queue.locator("[data-activity-phase]")).to_have_text("Stopped")
                 expect(page.locator('[data-id="done-root"]').locator("xpath=../..")).to_contain_text("Activity unconfirmed")
                 expect(queue).not_to_contain_text("Nothing running")
                 # An unreadable census proves nothing: no outcome chip, every queue row and control stays.

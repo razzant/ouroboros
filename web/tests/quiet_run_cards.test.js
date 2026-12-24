@@ -47,7 +47,13 @@ const cases = [
         outcome_axes: { execution: { status: 'degraded', reason_code: 'tool_failure' } } }, 'Done with warnings', NOTICE],
     ['quiet failure', { wake_silent: true, quiet_effective: true, status: 'failed', reason_code: 'provider_unavailable',
         outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'failed', reason_code: 'provider_unavailable' } } },
-    'Failed', TASK_CAUSE_PHRASES.provider_unavailable],
+    'Stopped', TASK_CAUSE_PHRASES.provider_unavailable],
+    ['quiet rejection', { wake_silent: true, quiet_effective: true, reason_code: 'final_message', outcome_axes: {
+        execution: { status: 'ok' }, objective: { status: 'fail', source: 'task_acceptance_review', reason: 'review_cycles_exhausted' },
+        review: { status: 'fail', acceptance_decision: { status: 'finalized_unaccepted', reason: 'review_cycles_exhausted' } } } },
+    'Failed', TASK_CAUSE_PHRASES.review_cycles_exhausted.replace(/\.$/, '')],
+    // A silent work that answered someone in another place told somebody: its label never says that nobody was told.
+    ['quiet, answered elsewhere', { wake_silent: true, quiet_effective: true, spoke_elsewhere: true }, 'Done', ''],
     ['quiet own stop', { wake_silent: true, quiet_effective: true, reason_code: 'final_message', outcome_axes: {
         execution: { status: 'ok', reason_code: 'final_message', task_completion: { action: 'stop', rationale: 'Nothing left.' } },
         objective: { status: 'fail', source: 'task_completion', reason: 'author_stop' } } },
@@ -66,7 +72,8 @@ for (const [name, flags, headline, notice] of cases) {
         if (notice) assert.ok(summary.body.includes(notice) && summary.activityPreview.includes(notice), 'the cause, on the collapsed line too');
         else assert.equal(summary.body, '');
         assert.equal(summarizeLogEvent({ ...row, type: 'task_done' }).headline, headline);
-        assert.equal(desiredLiveCardPhase({ finished: true, quietEffective: flags.quiet_effective }, summary.phase).text, headline);
+        assert.equal(desiredLiveCardPhase({ finished: true, quietEffective: flags.quiet_effective, spokeElsewhere: flags.spoke_elsewhere },
+            summary.phase).text, headline);
         assert.equal(censusTaskPhase(null, row).text, headline);
     });
 
@@ -83,6 +90,7 @@ for (const [name, flags, headline, notice] of cases) {
                 ts: TS, provenance: 'canonical_task_result_after_finalization' };
             delete summaryRow.wake_silent;
             delete summaryRow.quiet_effective;
+            delete summaryRow.spoke_elsewhere;
         }
         const answer = name === 'ordinary' || name === 'legacy'
             ? { task_id: 'check', role: 'assistant', text: 'The published answer.', ts: TS } : null;

@@ -1338,7 +1338,7 @@ def test_a_successful_retry_cannot_hide_an_unrun_selected_test(tmp_path, monkeyp
     ("all setup skip", {"parallel": 1}, "in setup before their call"),
     ("subtest only", {"parallel": 1}, "missing selected test reports"),
     ("collector skipped", {"parallel": 1}, "after a collector skipped"),
-    ("both empty", {"parallel": 0, "serial": 0}, "both selected passes collected zero tests"),
+    ("both empty", {"parallel": 0, "serial": 0}, "the selected passes collected zero tests"),
 ])
 def test_an_empty_pass_and_a_setup_skip_have_distinct_workflow_results(tmp_path, case, counts, problem):
     one, two = "tests/t.py::test_a", "tests/s.py::test_b"

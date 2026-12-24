@@ -734,7 +734,7 @@ export function clearStickyCardState(record) {
     // A recycled slot must not inherit the previous cycle's finalizing hold —
     // nor the outcome observed under it (#1110), which would otherwise paint the
     // new cycle's chip with the old cycle's Failed.
-    Object.assign(record, { finalizingHold: false, censusPhase: '', observedOutcome: '', workView: null });
+    Object.assign(record, { finalizingHold: false, censusPhase: '', observedOutcome: '', observedCause: null, workView: null });
     // The activity clock is cycle state too: a recycled slot ('active') would
     // otherwise open showing the previous cycle's "updated" time.
     record.latestActivityTs = '';
@@ -764,7 +764,7 @@ export function clearStickyCardState(record) {
     record.historicalUnconfirmed = false;
     record.historicalTerminal = null;
     record.replayedEnding = null;
-    record.cardAttempt = record.attemptMetrics = record.quietEffective = undefined;
+    record.cardAttempt = record.attemptMetrics = record.quietEffective = record.spokeElsewhere = undefined;
     record.lastLiveObservedAt = 0;
     return record;
 }
@@ -786,6 +786,16 @@ export const COLLAPSED_ACTIVITY_MAX = 240;
 export function wholeActivityText(value = '') {
     return plainActivityText(value).replace(/\s+/g, ' ').trim();
 }
+
+/** What a frame says of an ending before its wrap-up closes: the outcome takes the chip and its cause, where it says one,
+ *  the line. A calm Stopped beside Finalizing… never stands over the work's last step as if that were why. */
+export function noteObservedEnding(record, { observedOutcome, observedCause }) {
+    if (record.finished || !observedOutcome) return;
+    Object.assign(record, { observedOutcome, observedCause: { outcome: observedOutcome, text: boundActivityPreview(observedCause) } });
+}
+/** The cause of the outcome a card says beside Finalizing…, '' in every other state. */
+export const observedCauseOf = ({ finished, finalizingHold, observedOutcome, observedCause }) => (!finished && finalizingHold
+    && observedCause?.outcome === observedOutcome && observedCause?.text) || '';
 
 export function boundActivityPreview(value = '') {
     const candidate = wholeActivityText(value);

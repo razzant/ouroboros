@@ -219,6 +219,7 @@ export function normalizeWake(raw) {
         startedAt: text(wake.started_at), endedAt: text(wake.ended_at), firstReplyAt: text(wake.first_reply_at),
         live: wake.live === true, phase: text(wake.phase), quiet: wake.quiet === true,
         saidOwner: typeof wake.said_owner === 'boolean' ? wake.said_owner : null,
+        spokeElsewhere: wake.spoke_elsewhere === true || Boolean(text(wake.first_reply_at)),
         toolCalls: count(wake.tool_calls), rounds: count(wake.rounds),
         checks: list(wake.checks).map((check) => ({ chip: text(check?.chip), tool: text(check?.tool) }))
             .filter((check) => check.chip),

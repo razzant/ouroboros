@@ -1050,7 +1050,7 @@ def _make_outbound(api, cue: TypingCue | None = None):
 
             # Card-internal host rows: the web shows them inside a task card, and
             # this transport has none. A child's row stays out while its root is
-            # unfinished (the lifecycle bubble above keeps saying `failed`, the
+            # unfinished (the lifecycle bubble above keeps its ending's word, the
             # root accounts for its children). A root's own placed row is an
             # ordinary progress note here and follows the progress toggle below.
             if _child_row_held_for_root(api, event):

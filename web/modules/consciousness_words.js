@@ -1,7 +1,7 @@
 import { tr, fmt, isEnglish, lookupString } from './i18n.js';
 import { shortName } from './chat_model_routes.js';
 import { parseModelSource } from './route_editor_primitives.js';
-import { taskPresentation } from './log_events.js';
+import { taskPresentation, toldNobody } from './log_events.js';
 import { taskCostMeta } from './chat_activity.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { formatLimitUsd, formatUsd, limitUsdParts, number } from './storage_format.js';
@@ -367,7 +367,8 @@ export function wakePhaseText(wake) {
     const active = { waiting: 'Waiting', queued: 'Queued', paused: 'Paused', unknown: 'State unknown' };
     if (wake.phase in active) return tr(`task.phase.${wake.phase}`, active[wake.phase]);
     if (['running', 'working', 'done', 'warn', 'error', 'cancelled'].includes(wake.phase)) {
-        return taskPresentation(wake.phase === 'running' ? 'working' : wake.phase, !wake.live && wake.quiet).headline;
+        return taskPresentation(wake.phase === 'running' ? 'working' : wake.phase,
+            !wake.live && toldNobody({ quietEffective: wake.quiet, spokeElsewhere: wake.spokeElsewhere })).headline;
     }
     return tr('task.phase.unknown', 'State unknown');
 }

@@ -934,6 +934,7 @@ def handle_web_message(
     if not clean_text and not image_base64 and not (task_metadata or {}).get("chat_attachment_uploads"):
         return
     from ouroboros.owner_relay import owner_row_source
+    from ouroboros.server_control import owner_chat_command
 
     ts = utc_now_iso()
     message_id = client_message_id or f"web-{uuid.uuid4().hex}"
@@ -964,7 +965,9 @@ def handle_web_message(
     )
     with _INGRESS_LOCK:
         row = accepted_chat_message(bus.DATA_DIR, thread_id, client_message_id) if client_message_id else None
-        reply = ingress_reply(bus.DATA_DIR, metadata, accepted=row, route_work=True)
+        reply = ingress_reply(bus.DATA_DIR, metadata, accepted=row, route_work=True,
+                              web_chat_id=chat_id if dispatch is None and not call_open and not (
+                                  metadata.get("ui_control") or owner_chat_command(clean_text)) else None)
         if reply:  # the obligation of a fresh acceptance replays the same reference
             metadata["reply_reference"] = reply
         fresh = False

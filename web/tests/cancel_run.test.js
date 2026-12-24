@@ -79,15 +79,17 @@ test('cancellation wins over failure-shaped teardown side facts', () => {
     }), 'cancelled');
 });
 
-test('non-cancelled severities are unchanged', () => {
+test('a cut-off work reads Stopped like a cancelled one, a rejected result stays an error', () => {
     assert.equal(taskOutcomeSeverity({ status: 'done' }), 'done');
-    assert.equal(taskOutcomeSeverity({ outcome_axes: { lifecycle: { status: 'failed' } } }), 'error');
+    assert.equal(taskOutcomeSeverity({ outcome_axes: { lifecycle: { status: 'failed' } } }), 'cancelled');
+    assert.equal(taskOutcomeSeverity({ outcome_axes: { lifecycle: { status: 'failed' }, review: { status: 'fail' } } }), 'error');
     assert.equal(taskOutcomeSeverity({ outcome_axes: { execution: { status: 'degraded' } } }), 'warn');
 });
 
 test('taskTerminalPhase maps every severity to its card phase', () => {
     assert.equal(taskTerminalPhase({ status: 'cancelled' }), 'cancelled');
-    assert.equal(taskTerminalPhase({ outcome_axes: { lifecycle: { status: 'failed' } } }), 'error');
+    assert.equal(taskTerminalPhase({ outcome_axes: { lifecycle: { status: 'failed' } } }), 'cancelled');
+    assert.equal(taskTerminalPhase({ outcome_axes: { review: { status: 'fail' } } }), 'error');
     assert.equal(taskTerminalPhase({ outcome_axes: { execution: { status: 'degraded' } } }), 'warn');
     assert.equal(taskTerminalPhase({ status: 'done' }), 'done');
 });

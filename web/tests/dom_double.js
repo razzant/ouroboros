@@ -101,6 +101,10 @@ class Node extends Events {
         if (this.ownerDocument?.parseHtml) appendHtml(this, this.html);
     }
     get innerHTML() { return this.html || ''; }
+    insertAdjacentHTML(where, html) {  // the two places inside the element: 'afterbegin', else at its end
+        const before = where === 'afterbegin' ? this.children[0] || null : null;
+        for (const child of [...appendHtml(new Node(this.ownerDocument), html).children]) this.insertBefore(child, before);
+    }
     setAttribute(key, value) { this.attrs.set(key, String(value)); }
     getAttribute(key) {
         if (key === 'hidden' || key === 'disabled') return this[key] ? '' : null;  // reflected like the real properties

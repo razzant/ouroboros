@@ -41,7 +41,8 @@ continue through ``PluginAPI.read_source`` (``"work"`` is the work itself). A tr
 before it. Slot k is between acts k and k+1 (slot 0 comes first); decisions in one slot have no relative order.
 Reading a ``message`` can yield a single verified Reply target in ``refs`` and
 optional masked ``reply_excerpt`` (the recorded selection from that target). Read the target separately and use
-its ``kind``. The message read never follows another hop; an unavailable target supplies no ref or excerpt.
+its ``kind``. The message read never follows another hop. Unavailable targets, including MultiBrain letter parts,
+supply no ref or excerpt.
 A router that lacks what it needs abstains rather than guessing.
 The answer is ``{"option": <an offered, available id>, "reason": <short text>}`` or
 ``None`` (abstain). Every refusal of the host's calls is a ``HostCallError`` with a ``code`` from ``HOST_CALL_CODES``.

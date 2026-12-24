@@ -64,7 +64,7 @@ Per-call children proxy tools, routes, WS, UI, settings, companions and model ro
 
 `extension_routing.py` connects [routing admission](06-2-model-calls-and-budget.md#routing-rules) to [PluginAPI](11-frozen-contracts-v1.md) (§11.1). Host calls use the calling work's budget and the confirmed publication and recipient. Child stdio serves the handler's lifetime; cleanup has no binding. Grants name accepted bytes and installation, not a process generation. See [authoring model routers](../CREATING_SKILLS.md#model-routers-ask_model-and-read_source).
 
-`work_sources.py` resolves the logical source room, verified Reply, decisions and addressed later material in existing records. Invocation-local refs reach older pages and permitted attachment text without scanning unrelated rooms or opening caller paths. A gap stays visible; a tool that reads a page keeps that recipient and read grant through its later sends.
+`work_sources.py` resolves the source room, verified Replies, decisions and later addressed input. Invocation refs reach older pages and permitted file text without scanning other rooms or opening caller paths. Gaps stay visible: MultiBrain parts have no skill ref. After a read, tool sends keep its recipient and grant.
 
 ### Service sign-in
 
