@@ -91,29 +91,32 @@ def _decode(text: str, body: list) -> str:
     return units.decode("utf-16-le")
 
 
-def read() -> tuple[dict[str, dict], list[str]]:
-    """Every file by its name, and the shared list of rules."""
-    pool = json.loads((SCENES / "styles.json").read_text(encoding="utf-8"))
-    files = {}
-    for path in sorted(SCENES.glob("*.json")):
-        if path.stem == "styles":
-            continue
-        packed = json.loads(path.read_text(encoding="utf-8"))
+def _texts() -> dict[str, str]:
+    return {path.stem: path.read_text(encoding="utf-8") for path in sorted(SCENES.glob("*.json"))}
+
+
+def read() -> tuple[dict[str, dict], list[str], dict[str, str]]:
+    """Every file by its name, the shared list of rules, and the texts as they were read."""
+    as_read = _texts()
+    pool, files = json.loads(as_read["styles"]), {}
+    for name, packed in ((name, json.loads(text)) for name, text in as_read.items() if name != "styles"):
         css = {}
-        for name, spans in packed["css"].items():
-            css[name] = [rule for start, count in zip(spans[::2], spans[1::2]) for rule in pool[start : start + count]]
+        for size, spans in packed["css"].items():
+            css[size] = [rule for start, count in zip(spans[::2], spans[1::2]) for rule in pool[start : start + count]]
         text, scenes = "", {}
         for language, named in packed["scenes"].items():
-            for name, screen in named.items():
+            for scene, screen in named.items():
                 longer = _decode(text, screen["body"])
-                scenes.setdefault(language, {})[name] = {**screen, "body": longer[len(text) :]}
+                scenes.setdefault(language, {})[scene] = {**screen, "body": longer[len(text) :]}
                 text = longer
-        files[path.stem] = {"css": css, "scenes": scenes}
-    return files, pool
+        files[name] = {"css": css, "scenes": scenes}
+    return files, pool, as_read
 
 
-def write(files: dict[str, dict], pool: list[str]) -> list[str]:
+def write(files: dict[str, dict], pool: list[str], as_read: dict[str, str]) -> list[str]:
     """Write what changed and return the names of those files. A rule keeps its place in the list while it is in use."""
+    if _texts() != as_read:
+        raise SystemExit("Another run has written pictures meanwhile. Nothing was written: run this one again.")
     used = {rule for file in files.values() for rules in file["css"].values() for rule in rules}
     pool = [rule if rule in used else "" for rule in pool]
     place = {rule: number for number, rule in enumerate(pool) if rule}
@@ -141,13 +144,9 @@ def write(files: dict[str, dict], pool: list[str]) -> list[str]:
     while pool and not pool[-1]:
         pool.pop()
     texts["styles"], index["styles"] = _compact(pool), {}
-    changed = [name for name, text in texts.items()
-               if not (SCENES / f"{name}.json").exists() or (SCENES / f"{name}.json").read_text(encoding="utf-8") != text]
+    changed = [name for name, text in texts.items() if as_read.get(name) != text]
     for name in changed:
         (SCENES / f"{name}.json").write_text(texts[name], encoding="utf-8")
-    for path in SCENES.glob("*.json"):
-        if path.stem not in texts:
-            path.unlink()
     lines = [f'  {json.dumps(name)}: {json.dumps({"v": hashlib.sha256(texts[name].encode()).hexdigest()[:8], **index[name]})}'
              for name in sorted(texts)]
     INDEX.write_text("{\n" + ",\n".join(lines) + "\n}\n", encoding="utf-8")

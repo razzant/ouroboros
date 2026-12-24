@@ -3,7 +3,9 @@ every step has its picture, and docs/ holds these very texts and pictures. That 
 proven by CI, which builds the site again on tags and on request ("Verify generated Pages output")."""
 from __future__ import annotations
 
+import ast
 import hashlib
+import importlib.util
 import json
 import re
 import shutil
@@ -93,32 +95,59 @@ def test_every_step_has_a_picture_and_every_picture_is_published():
     assert {path.stem for path in (PUBLIC / "scenes").glob("*.json")} == index.keys()
 
 
-def test_every_screen_can_be_taken_again():
-    """Every published screen has a recipe for site/scripts/screens/take.py: whole, in both languages, of steps the tool knows."""
+def test_every_screen_has_a_whole_recipe():
+    """What site/scripts/screens/take.py would trip over without a browser: a published picture (each device, both languages) without
+    a recipe or the other way round, a value in one language, an unknown step or a wrong number of its words, a missing row or file."""
     index = json.loads((SITE / "src" / "guide" / "scenes.index.json").read_text(encoding="utf-8"))
-    published = {f"{file.split('-')[0]}/{name}" for file, sets in index.items() for key, names in sets.items() if key != "v" for name in names}
-    parts = {path.stem: json.loads(path.read_text(encoding="utf-8")) for path in (SITE / "guide" / "screens").glob("*.json")}
+    published = {lang: {(file, name) for file, sets in index.items() for name in [*sets.get("any", []), *sets.get(lang, [])]} for lang in ("en", "ru")}
+    folder = SITE / "guide" / "screens"
+    parts = {path.stem: json.loads(path.read_text(encoding="utf-8")) for path in folder.glob("*.json")}
     world = parts.pop("world")
-    recipes = {f"{part}/{name}" for part, recipe in parts.items() for name in recipe["screens"]}
-    assert published - recipes == {"extra/idle", "extra/owner", "extra/speak", "extra/notes"}  # README: not this tool's
-    assert recipes <= published
+    recipes = {(f"{part}-{device}", name) for part, recipe in parts.items() for name, screen in recipe["screens"].items()
+               for device in {**recipe, **screen}.get("devices", ("desk", "phone"))}
+    recipes |= {("extra-desk", name) for name in ("idle", "owner", "speak", "notes")}  # README: these have none
+    assert published["en"] == published["ru"] == recipes
 
-    def halves(value, where):
+    def walk(value, where):
         if isinstance(value, dict):
             assert len(value.keys() & {"ru", "en"}) != 1, (where, "needs both languages")
+            if value.keys() in ({"file"}, {"file", "name"}):
+                files = value["file"].values() if isinstance(value["file"], dict) else [value["file"]]
+                assert all((folder / name).is_file() for name in files), (where, "names a file that is not there")
+            for words in (value[key] for key in ("you", "ouroboros") if key in value):
+                assert isinstance(words, dict) or not words, (where, "is said in one language")
         for key, item in value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ():
-            halves(item, f"{where}.{key}")
+            walk(item, f"{where}.{key}")
 
-    halves(world, "world")
-    steps = set(re.findall(r"def do_(\w+)", (SITE / "scripts" / "screens" / "take.py").read_text(encoding="utf-8")))
+    walk(world, "world")
+    tool = ast.parse((SITE / "scripts" / "screens" / "take.py").read_text(encoding="utf-8"))
+    steps = {node.name: node.args for node in ast.walk(tool) if isinstance(node, ast.FunctionDef) and node.name.startswith("do_")}
+    shared = {"do", "rooms", "talk", "state", "answers", "kept", "theme", "size", "devices", "focus", "open", "ready"}  # as in the README
     for part, recipe in parts.items():
-        halves(recipe, part)
+        walk(recipe, part)
+        assert recipe.keys() <= shared | {"screens"}, (part, "has a key the tool does not know")
         talk = world["talk"].keys() | recipe.get("talk", {}).keys()
         for name, screen in recipe["screens"].items():
-            assert screen.get("like", name) in recipe["screens"], (part, name, "is like no screen")
-            assert {step[0] for step in screen["do"]} <= steps, (part, name, "has a step the tool does not know")
+            assert screen.keys() <= shared | {"like"}, (part, name, "has a key the tool does not know")
+            assert "like" not in screen or "like" not in recipe["screens"].get(screen["like"], screen), (part, name, "is like no screen of its own")
+            for step in screen.get("do", []):
+                asks = steps.get(f"do_{step[0]}")
+                assert asks and (asks.vararg or len(asks.args) == len(step)), (part, name, step, "is no step of the tool")
             missing = [row for rows in screen.get("rooms", {}).values() for row in rows if isinstance(row, str) and row not in talk]
             assert not missing, (part, name, missing)
+
+
+def test_what_a_step_points_at_by_its_words_is_on_a_picture():
+    """After the screens are taken again a renamed control is noticed here: visuals.js points at `text:Its words`."""
+    spec = importlib.util.spec_from_file_location("guide_screens_store", SITE / "scripts" / "screens" / "store.py")
+    store = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(store)
+    shown = "\n".join(unescape(re.sub(r"<[^>]*>", "", screen["body"]))
+                      for file in store.read()[0].values() for named in file["scenes"].values() for screen in named.values())
+    code = re.sub(r"^\s*(//|/?\*).*$", "", (SITE / "src" / "guide" / "visuals.js").read_text(encoding="utf-8"), flags=re.M)
+    words = set(re.findall(r'"text:([^"^#]+)', code)) | set(re.findall(r'\bbox\("([^"]+)"', code))
+    assert len(words) > 30
+    assert not [said for said in sorted(words) if said not in shown]
 
 
 def test_docs_hold_the_built_guide():

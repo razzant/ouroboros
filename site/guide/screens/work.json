@@ -20,8 +20,7 @@
             "ouroboros": {"ru": "Расходы за неделю", "en": "Spend this week"},
             "at": "8:13:30",
             "msg_type": "card",
-            "card": {"card_id": "spend", "kind": "components", "title": {"ru": "Расходы за неделю", "en": "Spend this week"}, "revision": 1},
-            "fallback_text": {"ru": "Расходы за неделю", "en": "Spend this week"}
+            "card": {"card_id": "spend", "kind": "components", "title": {"ru": "Расходы за неделю", "en": "Spend this week"}, "revision": 1}
           }
         ]
       },

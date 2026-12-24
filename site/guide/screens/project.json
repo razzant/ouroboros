@@ -44,7 +44,6 @@
           }
         ]
       },
-      "answers": {"POST /api/ui/preferences": {}},
       "do": [["room", "p5"]]
     }
   }

@@ -44,8 +44,7 @@
             "ouroboros": {"ru": "Продажи по неделям", "en": "Sales by week"},
             "at": "8:19:30",
             "msg_type": "card",
-            "card": {"card_id": "sales", "kind": "components", "title": {"ru": "Продажи по неделям", "en": "Sales by week"}, "revision": 1},
-            "fallback_text": {"ru": "Продажи по неделям", "en": "Sales by week"}
+            "card": {"card_id": "sales", "kind": "components", "title": {"ru": "Продажи по неделям", "en": "Sales by week"}, "revision": 1}
           }
         ]
       },

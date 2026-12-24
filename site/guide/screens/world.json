@@ -72,7 +72,6 @@
     }
   },
   "state": {
-    "version": "{version}",
     "projects": [
       {
         "id": "p1",
@@ -179,7 +178,7 @@
       "daemon": {"state": "running", "engine_version": "5.1.0", "runtime": {"state": "ready"}},
       "config_dir": "/Users/you/.claudexor",
       "unified_accounts": true,
-      "reads": {"catalog": "not_read", "accounts": "ok", "quota": "ok"},
+      "reads": {"catalog": "ok", "accounts": "ok", "quota": "ok"},
       "read_errors": {},
       "harnesses": [
         {"id": "codex", "display_name": "Codex", "status": "ok", "enabled": true},
@@ -320,8 +319,7 @@
       ],
       "quota_absences": [],
       "resource_capabilities_read": "ok",
-      "resource_capabilities": {},
-      "view": "quota"
+      "resource_capabilities": {}
     },
     "/api/desktop/autostart": {"state": "on"},
     "/api/desktop/background": {"state": "on"},
@@ -813,7 +811,7 @@
           "timezone": {"ru": "Europe/Moscow", "en": "Europe/London"},
           "trigger": {"type": "cron", "expr": "0 9 * * 5"},
           "task": {"text": {"ru": "Дайджест недели", "en": "Weekly digest"}},
-          "next_run_at": "2026-12-18T09:00:00Z",
+          "next_run_at": {"ru": "2026-12-18T06:00:00Z", "en": "2026-12-18T09:00:00Z"},
           "followup_wait": "",
           "relation": "independent",
           "requires_consciousness": false,
@@ -835,7 +833,7 @@
           "timezone": {"ru": "Europe/Moscow", "en": "Europe/London"},
           "trigger": {"type": "cron", "expr": "0 8 * * *"},
           "task": {"text": {"ru": "Утренняя сводка", "en": "Morning summary"}},
-          "next_run_at": "2026-12-17T08:00:00Z",
+          "next_run_at": {"ru": "2026-12-17T05:00:00Z", "en": "2026-12-17T08:00:00Z"},
           "followup_wait": "",
           "relation": "independent",
           "requires_consciousness": false,
@@ -857,7 +855,7 @@
           "timezone": {"ru": "Europe/Moscow", "en": "Europe/London"},
           "trigger": {"type": "cron", "expr": "0 3 * * *"},
           "task": {"text": {"ru": "Проверка бэкапа сервера", "en": "Home server backup check"}},
-          "next_run_at": "2026-12-17T03:00:00Z",
+          "next_run_at": {"ru": "2026-12-17T00:00:00Z", "en": "2026-12-17T03:00:00Z"},
           "followup_wait": "",
           "relation": "independent",
           "requires_consciousness": false,
@@ -1304,9 +1302,16 @@
     },
     "/api/tasks": {"queue": {"running": [], "pending": []}},
     "/api/ui/contributions": {},
-    "/api/ui/i18n": {},
+    "/api/ui/i18n": {"english": true, "language": "en", "revision": 1, "languages": []},
     "/api/ui/preferences": {},
-    "/api/update/status": {},
+    "/api/update/status": {
+      "managed": true,
+      "check_ok": true,
+      "available": false,
+      "current_version": "{version}",
+      "latest_version": "{version}",
+      "checked_at": "2026-12-16T08:00:00Z"
+    },
     "/api/windows-hosting/status": {"supported": false}
   }
 }

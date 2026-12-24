@@ -9,7 +9,6 @@
       "last_wake_outcome": "completed",
       "spent_24h_usd": 1.9,
       "daily_usd": 15.0,
-      "allowance_resets_at": "2026-12-16T23:00:00Z",
       "tasks_running": 0,
       "max_tasks": 2,
       "live_wake_task_id": "",
@@ -175,9 +174,6 @@
           "by_model": [],
           "period": {
             "available": true,
-            "period": "24h",
-            "since": "2026-12-15T08:20:00Z",
-            "until": "2026-12-16T08:20:00Z",
             "models": [
               {
                 "model": "openrouter::anthropic/claude-opus-5-6",
@@ -203,8 +199,6 @@
           "project_days": {
             "available": true,
             "selector": "main",
-            "days": 7,
-            "timezone": "UTC",
             "since": "2026-12-10T00:00:00Z",
             "until": "2026-12-16T08:20:00Z",
             "rows": [
@@ -214,7 +208,6 @@
                 "confirmed_usd": 0.62,
                 "estimated_usd": 0,
                 "price_basis": "confirmed",
-                "physical_calls": 9,
                 "subscription_sessions": 2
               },
               {
@@ -223,7 +216,6 @@
                 "confirmed_usd": 2.48,
                 "estimated_usd": 0,
                 "price_basis": "confirmed",
-                "physical_calls": 31,
                 "subscription_sessions": 6
               },
               {
@@ -232,7 +224,6 @@
                 "confirmed_usd": 1.9,
                 "estimated_usd": 0,
                 "price_basis": "confirmed",
-                "physical_calls": 27,
                 "subscription_sessions": 4
               },
               {
@@ -241,7 +232,6 @@
                 "confirmed_usd": 3.35,
                 "estimated_usd": 0,
                 "price_basis": "confirmed",
-                "physical_calls": 44,
                 "subscription_sessions": 5
               },
               {
@@ -250,7 +240,6 @@
                 "confirmed_usd": 2.05,
                 "estimated_usd": 0,
                 "price_basis": "confirmed",
-                "physical_calls": 26,
                 "subscription_sessions": 3
               }
             ],

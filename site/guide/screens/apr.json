@@ -40,15 +40,6 @@
       "voice": {},
       "icons": [],
       "problems": {}
-    },
-    "/api/ui/i18n": {"english": true, "language": "en", "revision": 1, "languages": []},
-    "/api/update/status": {
-      "managed": true,
-      "check_ok": true,
-      "available": false,
-      "current_version": "{version}",
-      "latest_version": "{version}",
-      "checked_at": "2026-12-16T08:00:00Z"
     }
   },
   "screens": {

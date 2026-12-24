@@ -1,8 +1,8 @@
 """Take the user guide's screens again: the product's own web/ front end on invented data, frozen as markup.
 
-    python site/scripts/screens/take.py                         every screen that has a recipe
-    python site/scripts/screens/take.py set main/morning        only these parts or screens
-        --web DIR    the front end to show (default: web/ of this checkout)
+    python site/scripts/screens/take.py                  every part that has a recipe
+    python site/scripts/screens/take.py set main         only these parts
+    python site/scripts/screens/take.py main/morning     try one screen: nothing is written, a part goes in whole
         --look DIR   also write a PNG of every screen there, to look at
         --dry        take and compare, write nothing into the site
         --jobs N     browsers at a time (default: 3)
@@ -13,7 +13,6 @@ site/guide/README.md explains the recipes. Needs Playwright's Chromium, or one n
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import mimetypes
 import os
@@ -31,7 +30,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import store  # noqa: E402
 
 RECIPES = store.SITE / "guide" / "screens"
-FREEZE = (Path(__file__).resolve().parent / "freeze.js").read_text(encoding="utf-8")
+WEB = store.SITE.parent / "web"
+STILL, TELEGRAM, FREEZE = ((Path(__file__).resolve().parent / name).read_text(encoding="utf-8") for name in ("still.js", "telegram.js", "freeze.js"))
 ORIGIN = "http://guide.localhost"
 DAY = "2026-12-16"
 DEVICES = {
@@ -43,43 +43,6 @@ KINDS = mimetypes.MimeTypes()
 for end, kind in {".js": "text/javascript", ".webp": "image/webp", ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}.items():
     KINDS.add_type(kind, end)
 CONTROLS = "button, a, label, summary, [role=button], [role=tab], [role=radio], [role=menuitem], [role=menuitemradio]"
-
-# The page's clock stands at 08:20 of the invented day and its random numbers repeat: a second run draws the same picture.
-# Inside an animation frame the clock does run, or the charts would never finish drawing themselves.
-SAME_EACH_TIME = """(kept) => {
-  const now = Date.parse("%sT08:20:00Z"), Real = Date, frame = window.requestAnimationFrame;
-  let drawing = false;
-  const time = () => now + (drawing ? Math.round(performance.now()) : 0);
-  window.Date = class extends Real { constructor(...at) { super(...(at.length ? at : [time()])); } static now() { return time(); } };
-  window.requestAnimationFrame = (draw) => frame((at) => { drawing = true; try { draw(at); } finally { drawing = false; } });
-  let turn = 1;
-  Math.random = () => (turn = (turn * 48271) %% 2147483647) / 2147483647;
-  crypto.randomUUID = () => `00000000-0000-4000-8000-${String((turn += 1)).padStart(12, "0")}`;
-  crypto.getRandomValues = (list) => { for (const at of list.keys()) list[at] = 256 * Math.random(); return list; };
-  if (navigator.mediaDevices) navigator.mediaDevices.enumerateDevices = async () => []; // never the microphones of this very computer
-  for (const [name, value] of Object.entries(kept)) localStorage.setItem(name, typeof value === "string" ? value : JSON.stringify(value));
-  Object.defineProperty(Notification, "permission", { get: () => "granted" });
-  Object.defineProperty(navigator, "platform", { get: () => "MacIntel" }); // the names of the keys, whatever computer this is
-  const ask = window.fetch;
-  window.asked = 0; // requests still under way
-  window.fetch = async (...about) => { window.asked += 1; try { return await ask(...about); } finally { window.asked -= 1; } };
-}""" % DAY
-# Resolves when nothing is under way and the page has not changed for a while.
-SETTLED = """(quiet) => new Promise((done) => {
-  const began = performance.now();
-  let changed = began;
-  const watch = new MutationObserver(() => { changed = performance.now(); });
-  watch.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
-  const look = setInterval(() => {
-    const now = performance.now();
-    if (window.asked) changed = now;
-    if (now - changed < quiet && now - began < 6000) return;
-    clearInterval(look);
-    watch.disconnect();
-    done();
-  }, 25);
-})"""
-
 
 # The middle of a control scrolled into sight, and whether a press there reaches it.
 SPOT = """(control, block) => {
@@ -103,9 +66,9 @@ def said(value: object, lang: str, names: dict[str, str]) -> object:
     return value
 
 
-def versions(web: Path) -> dict[str, str]:
-    """The version of this front end and the one that would come after it."""
-    version = (web.resolve().parent / "VERSION").read_text(encoding="utf-8").strip().split("-")[0]
+def versions() -> dict[str, str]:
+    """The version of the front end and the one that would come after it."""
+    version = (WEB.parent / "VERSION").read_text(encoding="utf-8").strip().split("-")[0]
     major, minor, patch = version.split(".")
     return {"version": version, "next": f"{major}.{minor}.{int(patch) + 1}"}
 
@@ -119,15 +82,14 @@ def moment(at: str) -> str:
 class Install:
     """The invented installation behind one page."""
 
-    def __init__(self, web: Path, *layers: dict) -> None:
-        self.web = web.resolve()
+    def __init__(self, *layers: dict) -> None:
         self.state = {key: value for layer in layers for key, value in layer.get("state", {}).items()}
         self.answers = {key: value for layer in layers for key, value in layer.get("answers", {}).items()}
         self.rooms = {key: value for layer in layers for key, value in layer.get("rooms", {}).items()}
         self.talk = {key: value for layer in layers for key, value in layer.get("talk", {}).items()}
         self.kept = {key: value for layer in layers for key, value in layer.get("kept", {}).items()}
-        self.online = True
         self.begun = False
+        self.given = 0
         self.unanswered: set[str] = set()
 
     def room(self, chat: str) -> dict:
@@ -150,20 +112,18 @@ class Install:
                   "phase": "working", "task_attempt": 1, "context_attempt": request} for chat in sorted({"1", *self.rooms})]
         return {**self.state, "active_chat_activities": [*self.state.get("active_chat_activities", []), *works]}
 
-    def answer(self, method: str, url: str) -> tuple[int, str, bytes] | None:
-        """Status, type and body of an answer; None when the connection is down."""
+    def answer(self, method: str, url: str) -> tuple[int, str, bytes]:
+        """Status, type and body of an answer."""
         address = urlsplit(url)
         path, query = unquote(address.path), parse_qs(address.query)
         if path == "/onboarding":
-            facts = json.loads((self.web / "tests" / "fixtures" / "onboarding_bootstrap.json").read_text(encoding="utf-8"))
-            page = (self.web / "onboarding_template.html").read_text(encoding="utf-8")
+            facts = json.loads((WEB / "tests" / "fixtures" / "onboarding_bootstrap.json").read_text(encoding="utf-8"))
+            page = (WEB / "onboarding_template.html").read_text(encoding="utf-8")
             return 200, "text/html", page.replace("__ONBOARDING_BOOTSTRAP__", json.dumps(facts).replace("<", "\\u003c")).encode()
         if path.startswith("/skills/"):
-            return self.file(self.web.parent / "skills", path.removeprefix("/skills/"))
+            return self.file(WEB.parent / "skills", path.removeprefix("/skills/"))
         if not path.startswith("/api/"):
-            return self.file(self.web, path.removeprefix("/onboarding").removeprefix("/static/").lstrip("/") or "index.html")
-        if not self.online:
-            return None
+            return self.file(WEB, path.removeprefix("/onboarding").removeprefix("/static/").lstrip("/") or "index.html")
         key = path if method == "GET" else f"{method} {path}"
         if key == "/api/chat/history":
             found = self.room(query.get("chat_id", ["1"])[0])
@@ -177,7 +137,7 @@ class Install:
             found = self.answers.get(key, {})
         if found is None:
             return 204, "text/plain", b""
-        if found.keys() == {"file"}:
+        if isinstance(found, dict) and found.keys() == {"file"}:
             return self.file(RECIPES, found["file"])
         if key == "/api/claudexor/status" and query.get("view") == ["quota"]:  # this view leaves the catalogue unread
             found = {**found, "view": "quota", "reads": {**found["reads"], "catalog": "not_read"}}
@@ -186,6 +146,7 @@ class Install:
     def file(self, folder: Path, name: str) -> tuple[int, str, bytes]:
         path = (folder / name).resolve()
         if not path.is_file() or folder.resolve() not in path.parents:
+            self.unanswered.add(f"{name}: there is no such file")
             return 404, "text/plain", b""
         return 200, KINDS.guess_type(path.name)[0] or "application/octet-stream", path.read_bytes()
 
@@ -215,10 +176,8 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as error:  # a mistake in the recipe: the page gets no answer, the maintainer reads which
             install.unanswered.add(f"{urlsplit(self.path).path}: {error!r}")
             found = 500, "text/plain", b""
-        if found is None:
-            self.close_connection = True
-            return
         status, kind, body = found
+        install.given += 1
         self.send_response(status)
         self.send_header("Content-Type", f"{kind}; charset=utf-8" if kind.startswith("text/") else kind)
         self.send_header("Content-Length", str(len(body)))
@@ -237,22 +196,21 @@ class Page:
     """One open page of the product and the few things a recipe can ask of it."""
 
     def __init__(self, context, install: Install, device: str, screen: dict) -> None:
-        self.install, self.phone, self.sockets, self.faults = install, device == "phone", [], []
+        self.install, self.phone, self.faults = install, device == "phone", []
         theme, self.focus = screen.get("theme", "light"), screen.get("focus", False)
         width, height = screen.get("size", {}).get(device) or DEVICES[device]["viewport"].values()
         self.page = context.new_page()
         context.new_cdp_session(self.page).send("Storage.clearDataForOrigin", {"origin": ORIGIN, "storageTypes": "all"})  # what the page before has left
-        self.page.set_default_timeout(20000)
+        self.page.set_default_timeout(5000)
+        self.page.set_default_navigation_timeout(60000)
         self.page.on("pageerror", lambda error: self.faults.append(str(error).split("\n")[0]))
         self.page.set_viewport_size({"width": width, "height": height})
         self.page.emulate_media(color_scheme="dark" if theme == "dark" else "light", reduced_motion="reduce")
-        self.page.route_web_socket("**/*", self.socket)
-        self.page.add_init_script(f"({SAME_EACH_TIME})({json.dumps({'ouroboros.theme': theme, **install.kept})});")
-        if self.phone:
-            self.page.add_init_script(Path(__file__).with_name("telegram.js").read_text(encoding="utf-8"))
+        facts = {"now": f"{DAY}T08:20:00Z", "kept": {"ouroboros.theme": theme, **install.kept}}
+        self.page.add_init_script(f"({STILL})({json.dumps(facts)});" + (TELEGRAM if self.phone else ""))
         self.page.goto(ORIGIN + screen.get("open", "/"), wait_until="domcontentloaded")
-        self.page.wait_for_selector(screen.get("ready", "#chat-input"))
-        self.settle(500)
+        self.settle()
+        self.find(screen.get("ready", "#chat-input")).wait_for()
         self.remember()
 
     def remember(self) -> None:
@@ -266,15 +224,15 @@ class Page:
         self.page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
         self.settle()
 
-    def socket(self, socket) -> None:
-        if not self.install.online:
-            socket.close()
-            return
-        self.sockets.append(socket)
-        socket.on_message(lambda message: None)
-
-    def settle(self, quiet: int = 300) -> None:
-        self.page.evaluate(SETTLED, quiet)
+    def settle(self) -> None:
+        """Until nothing happens on the page any more and it has asked for nothing more, a module of a skill for instance."""
+        for _ in range(40):
+            given = self.install.given
+            if not self.page.evaluate("() => taking.rest()"):
+                break
+            if given == self.install.given:
+                return
+        raise Error("the page does not come to rest")
 
     def find(self, where: str):
         """The first visible one of a CSS selector, or of text:Words, the controls with exactly these words."""
@@ -332,7 +290,7 @@ class Page:
             return self.page.mouse.click(x, y, button="right")
         finger = self.page.context.new_cdp_session(self.page)
         finger.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": x, "y": y}]})
-        self.page.wait_for_timeout(700)
+        self.page.evaluate("() => taking.pass(700)")
         return finger.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
 
     def do_select(self, words: str) -> None:
@@ -371,13 +329,11 @@ class Page:
         self.page.evaluate(script)
 
     def do_wait(self, seconds: float) -> None:
+        """For what the browser does beside the page's own clock, such as drawing a picture."""
         self.page.wait_for_timeout(1000 * seconds)
 
     def do_offline(self) -> None:
-        self.install.online = False
-        for socket in self.sockets:
-            socket.close()
-        self.page.wait_for_timeout(5000)
+        self.page.evaluate("() => { taking.offline(); return taking.pass(5000); }")
 
     def freeze(self) -> dict:
         if not self.focus:
@@ -400,53 +356,48 @@ def sheet(rules: dict[str, dict]) -> list[str]:
     return texts
 
 
-def recipes(wanted: list[str]) -> dict[str, dict]:
-    """{part: recipe} with only the asked screens in it."""
+def recipes(wanted: list[str]) -> tuple[dict[str, dict], set[str]]:
+    """{part: recipe} with only the asked screens in it, each after the one it is like, and the parts of which only some were asked."""
+    parts = {path.stem: json.loads(path.read_text(encoding="utf-8")) for path in sorted(RECIPES.glob("*.json")) if path.stem != "world"}
+    unknown = set(wanted) - parts.keys() - {f"{part}/{name}" for part, recipe in parts.items() for name in recipe["screens"]}
+    if unknown:
+        raise SystemExit(f"no such part or screen: {', '.join(sorted(unknown))}")
     found = {}
-    for path in sorted(RECIPES.glob("*.json")):
-        part = json.loads(path.read_text(encoding="utf-8"))
-        if path.stem == "world":
-            continue
-        screens = {name: {**part["screens"].get(screen.get("like"), {}), **screen} for name, screen in part["screens"].items()
-                   if not wanted or path.stem in wanted or f"{path.stem}/{name}" in wanted}
+    for part, recipe in parts.items():
+        screens = {name: (recipe["screens"].get(screen.get("like"), {}), screen) for name, screen in recipe["screens"].items()
+                   if not wanted or part in wanted or f"{part}/{name}" in wanted}
         if screens:
-            found[path.stem] = {**part, "screens": screens}
-    return found
+            found[part] = {**recipe, "screens": screens}
+    return found, {part for part, recipe in found.items() if recipe["screens"].keys() != parts[part]["screens"].keys()}
 
 
-def take(server: Server, context, options, world: dict, part: str, recipe: dict, device: str, lang: str) -> tuple[dict, dict, list[str]]:
-    """The asked screens of a part on one device in one language: {name: screen}, {window size: rules} and what went wrong."""
-    taken, rules, wrong = {}, {}, []
-    names = versions(options.web)
-    for name, screen in recipe["screens"].items():
+def take(server: Server, context, options, world: dict, part: str, recipe: dict, device: str, lang: str) -> tuple[dict, list[str]]:
+    """The asked screens of a part on one device in one language, {name: screen}, and what went wrong."""
+    taken, wrong = {}, []
+    names = versions()
+    for name, screens in recipe["screens"].items():
+        layers = [said(layer, lang, names) for layer in (world, recipe, *screens)]
+        screen = {key: value for layer in layers for key, value in layer.items()}
         if device not in screen.get("devices", DEVICES):
             continue
-        layers = [said(layer, lang, names) for layer in (world, recipe, screen)]
-        label, install, page, step = f"{part}/{name} {device} {lang}", Install(options.web, *layers), None, "opening"
+        label, install, page, step = f"{part}/{name} {device} {lang}", Install(*layers), None, "opening"
         server.install = install
         try:
-            page = Page(context, install, device, {**layers[1], **layers[2]})
-            for step in layers[2]["do"]:
+            page = Page(context, install, device, screen)
+            for step in screen.get("do", []):
                 page.do(step)
-            frozen = page.freeze()
+            step = "taking the picture"
+            taken[name] = page.freeze()
             if options.look:
                 page.page.screenshot(path=options.look / f"{part}-{name}-{device}-{lang}.png")
-        except Exception as error:  # one screen's recipe does not cost the others
+            wrong += [f"{label}: page error: {fault}" for fault in page.faults[:2]]
+        except Exception as error:  # a mistake in one recipe does not cost the others
             wrong.append(f"{label}, {json.dumps(step, ensure_ascii=False)}: {str(error).split('Call log')[0].strip()[:200]}")
-            continue
         finally:
             for open_page in context.pages:
                 open_page.close()
-        faults = [f"{label}: page error: {fault}" for fault in page.faults[:2]]
-        faults += [f"{label}: no answer for {key}" for key in sorted(install.unanswered)]
-        if faults:  # its old picture stays
-            wrong += faults
-            continue
-        size = f"{frozen['w']}x{frozen['h']}"
-        rules.setdefault(size, {}).update({(rule["at"], rule["text"]): rule for rule in frozen.pop("rules")})
-        taken[name] = {"w": frozen["w"], "h": frozen["h"], "cls": size,
-                       "html": frozen["html"], "bodyAttrs": frozen["bodyAttrs"], "body": frozen["body"]}
-    return taken, rules, wrong
+        wrong += [f"{label}: no answer for {what}" for what in sorted(install.unanswered)]
+    return taken, wrong
 
 
 def work(jobs: list, done: list, options, world: dict) -> None:
@@ -463,50 +414,34 @@ def work(jobs: list, done: list, options, world: dict) -> None:
                 part, recipe, device, lang = jobs.pop()
             except IndexError:
                 break
-            done.append((f"{part}-{device}", lang, *take(server, contexts[device], options, world, part, recipe, device, lang)))
+            done.append((part, device, lang, *take(server, contexts[device], options, world, part, recipe, device, lang)))
             print(f"  {part} {device} {lang}", flush=True)
         browser.close()
     server.shutdown()
 
 
-def by_language(file: dict) -> dict[str, dict]:
-    """Every screen of a file for each language, whether it is stored for both at once or not."""
-    return {lang: {**file["scenes"].get("any", {}), **file["scenes"].get(lang, {})} for lang in ("en", "ru")}
+def build(taken: dict) -> dict:
+    """The file of a part on one device from its screens in both languages, {language: {name: screen}}."""
+    rules: dict = {}  # of each window size, by their place in the product's own style sheets
+    for screen in [screen for named in taken.values() for screen in named.values()]:
+        screen["cls"] = f"{screen['w']}x{screen['h']}"
+        rules.setdefault(screen["cls"], {}).update({(rule["at"], rule["text"]): rule for rule in screen.pop("rules")})
+    same = {name for name, screen in taken["en"].items() if screen == taken["ru"][name]}  # nothing on them is translated
+    return {"css": {size: sheet(found) for size, found in rules.items()},
+            "scenes": {"any": {name: taken["en"][name] for name in sorted(same)},
+                       **{lang: {name: named[name] for name in sorted(named.keys() - same)} for lang, named in taken.items()}}}
 
 
-def looks(file: dict) -> dict:
-    """What a reader sees: a screen with its rules, however the file stores them."""
-    return {(lang, name): ({**screen, "cls": ""}, file["css"][screen["cls"]])
-            for lang, named in by_language(file).items() for name, screen in named.items()}
-
-
-def merge(file: dict, taken: dict, sheets: dict) -> list[str]:
-    """Put the taken screens, {language: {name: screen}}, into their file; returns the names of those that look different."""
-    before, screens = looks(file), by_language(file)
-    # Screens that were not taken now keep the sheet of their own day; the new ones share it if it has all their rules.
-    kept = {screen["cls"] for lang, named in screens.items() for name, screen in named.items() if name not in taken.get(lang, {})}
-    names = {}
-    for size, rules in sheets.items():
-        names[size] = size
-        if size in kept and set(rules) <= set(file["css"][size]):
-            continue
-        if size in kept:
-            names[size] = f"{size}-{hashlib.sha256(''.join(rules).encode()).hexdigest()[:4]}"
-        file["css"][names[size]] = rules
-    for lang, named in taken.items():
-        screens[lang].update({name: {**screen, "cls": names[screen["cls"]]} for name, screen in named.items()})
-    same = {name for name, screen in screens["en"].items() if screen == screens["ru"].get(name)}  # nothing on them is translated
-    file["scenes"] = {"any": {name: screens["en"][name] for name in sorted(same)},
-                      **{lang: {name: named[name] for name in sorted(named.keys() - same)} for lang, named in screens.items()}}
-    used = {screen["cls"] for named in file["scenes"].values() for screen in named.values()}
-    file["css"] = {name: rules for name, rules in file["css"].items() if name in used}
-    return sorted({name for (lang, name), look in looks(file).items() if look != before.get((lang, name))})
+def changes(old: dict, new: dict) -> list[str]:
+    """The screens whose markup differs, and "styles" if the rules do."""
+    was, now = ({(lang, name): screen for lang in ("en", "ru") for name, screen in
+                 {**file["scenes"].get("any", {}), **file["scenes"].get(lang, {})}.items()} for file in (old, new))
+    return sorted({key[1] for key in was.keys() | now.keys() if was.get(key) != now.get(key)}) + ["styles"] * (old["css"] != new["css"])
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("wanted", nargs="*", metavar="PART[/SCREEN]")
-    parser.add_argument("--web", type=Path, default=store.SITE.parent / "web")
     parser.add_argument("--look", type=Path)
     parser.add_argument("--dry", action="store_true")
     parser.add_argument("--jobs", type=int, default=3)
@@ -514,27 +449,28 @@ def main() -> int:
     if options.look:
         options.look.mkdir(parents=True, exist_ok=True)
     world = json.loads((RECIPES / "world.json").read_text(encoding="utf-8"))
-    jobs = [(part, recipe, device, lang) for part, recipe in recipes(options.wanted).items() for device in DEVICES for lang in ("en", "ru")]
+    chosen, tried = recipes(options.wanted)
+    jobs = [(part, recipe, device, lang) for part, recipe in chosen.items() for device in DEVICES for lang in ("en", "ru")]
     done: list = []
     with ThreadPoolExecutor(options.jobs) as pool:
         for worker in [pool.submit(work, jobs, done, options, world) for _ in range(min(options.jobs, len(jobs)))]:
             worker.result()
-    files, pool_of_rules = store.read()
-    for name in sorted({name for name, *_ in done}):
-        mine = [entry for entry in done if entry[0] == name]
-        rules: dict = {}
-        for _, _, _, found, _ in mine:
-            for size, more in found.items():
-                rules.setdefault(size, {}).update(more)
-        taken = {lang: screens for _, lang, screens, _, _ in mine if screens}
-        if taken:
-            changed = merge(files.setdefault(name, {"css": {}, "scenes": {}}), taken, {size: sheet(found) for size, found in rules.items()})
-            print(f"{name}: {len({screen for named in taken.values() for screen in named})} taken, changed: {', '.join(changed) or 'none'}")
+    wrong = {part: sorted(line for its, _, _, _, lines in done for line in lines if its == part) for part in chosen}
+    files, rules, as_read = store.read()
+    for part, device in sorted({(part, device) for part, device, _, taken, _ in done if taken and not wrong[part]}):
+        if part in tried:
+            print(f"{part}-{device}: tried only, a part is written whole")
+            continue
+        name, new = f"{part}-{device}", build({lang: taken for its, on, lang, taken, _ in done if (its, on) == (part, device)})
+        print(f"{name}: changed: {', '.join(changes(files.get(name, {'css': {}, 'scenes': {}}), new)) or 'none'}")
+        files[name] = new
     if not options.dry:
-        print("files written:", ", ".join(store.write(files, pool_of_rules)) or "none")
-    wrong = sorted(line for *_, lines in done for line in lines)
-    print("\n".join(["", "WRONG:", *wrong]) if wrong else "nothing went wrong")
-    return 1 if wrong else 0
+        print("files written:", ", ".join(store.write(files, rules, as_read)) or "none")
+    if any(wrong.values()):
+        print("\nWRONG, and these parts keep their old pictures:", *[line for lines in wrong.values() for line in lines], sep="\n")
+        return 1
+    print("nothing went wrong")
+    return 0
 
 
 if __name__ == "__main__":
