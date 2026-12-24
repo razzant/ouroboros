@@ -504,11 +504,10 @@ def _plan_for_acting_route(plan: Any, ctx: _RoundLimitContext, effort: Optional[
 
 
 def _bind_forced_route(ctx: _RoundLimitContext) -> bool:
-    """Fit the acting route before a forced candidate is priced or sent. A cold restore may have fitted a pending
-    route for the next ordinary round, with another model, role, locality or effort; forced preparation does not
-    consume that choice. On rebind failure, another route's plan stays unmeasured; a matching route still measures
-    the acting effort (``_forced_physical_context``). True when fitted or made plain here; a pause saves the work's own tools
-    (``own_view``) and work that follows a candidate never sent goes on in that view (``loop_budget._check_budget_limits``)."""
+    """Fit the acting route before a forced candidate is priced or sent. A route a cold restore fitted for the next
+    ordinary round (another model, role, locality or effort) is not consumed. On failure another route's plan stays
+    unmeasured, and a matching one measures the acting effort (``_forced_physical_context``). True when fitted or made
+    plain here: a pause saves the work's own tools, and work after an unsent candidate goes on in its own view (``own_view``)."""
     from ouroboros.loop_routes import ordinary_view
     from ouroboros.window_learning import overfills
 
