@@ -519,9 +519,9 @@ def test_explicit_metric_requires_expected_before_execution_unless_bytes_equal(t
 
 
 def test_a_pass_on_something_else_leaves_the_red_check_red(tmp_path):
-    """The same command in another folder, against another text or over another pair of files is another check; the same
-    check again, the pair in the other order and a check cut short and rerun are not. The rows a reviewer reads name
-    the folder and the pair, so a red beside a green of one command says why."""
+    """The same command in another folder or over another pair of files is another check; the same check again, with its
+    expectation corrected or its pair in the other order, or cut short and rerun, is not. The rows a reviewer reads
+    name the folder and the pair, so a red beside a green of one command says why."""
     from ouroboros._outcome_receipts import unreconciled_failed, verification_receipt_ledger_row
     from ouroboros.outcomes import read_verification_receipts
     from ouroboros.tools.verify import _verify_and_record
@@ -550,11 +550,10 @@ def test_a_pass_on_something_else_leaves_the_red_check_red(tmp_path):
     shows = {"check": [sys.executable, "-c", "print(open('kind').read())"], "expected": "green"}
     left, rows = reds("folders", {**shows, "cwd": "one"}, {**shows, "cwd": "two"})
     assert left == 1 and [row["check_folder"] for row in rows] == ["active_workspace/one", "active_workspace/two"]
-    assert reds("texts", {**shows, "cwd": "one"}, {**shows, "cwd": "one", "expected": "red"})[0] == 1
-
-    named = {**shows, "cwd": "one", "criterion_id": "kind"}
-    assert reds("one-named-claim", named, {**named, "expected": "red"})[0] == 0
-    longer = {**named, "criterion_id": "the page " * 20 + "loads"}
+    assert reds("corrected-expectation", {**shows, "cwd": "one"}, {**shows, "cwd": "one", "expected": "red"})[0] == 0
+    named = {**shows, "criterion_id": "kind"}
+    assert reds("one-named-claim", {**named, "cwd": "one"}, {**named, "cwd": "two"})[0] == 0  # the mind's own word joins them
+    longer = {**named, "cwd": "one", "criterion_id": "the page " * 20 + "loads"}
     assert reds("two-long-claims", longer, {**longer, "criterion_id": longer["criterion_id"] + " fast", "expected": "red"})[0] == 1
     assert reds("again", {**shows, "cwd": "one"}, ("one/kind", "green"), {**shows, "cwd": "one"})[0] == 0
     assert reds("other-order", {**pair, "artifact_paths": ["a", "b"]}, ("b", "1"), {**pair, "artifact_paths": ["b", "a"]})[0] == 0
@@ -564,8 +563,8 @@ def test_a_pass_on_something_else_leaves_the_red_check_red(tmp_path):
 
 
 def test_a_check_receipt_of_the_earlier_version_keeps_its_retry():
-    """An ordinary check saved before the folder and the text joined its key already held both, so its retry clears it;
-    a saved byte comparison never said which files it read, so only its like does."""
+    """An ordinary check saved before the folder joined its key already held it, so its retry clears it; a saved byte
+    comparison never said which files it read, so only its like does."""
     from ouroboros._outcome_receipts import unreconciled_failed
 
     folder = {"root": "active_workspace", "base_path": "/w", "target_path": "/w/app"}

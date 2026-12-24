@@ -345,8 +345,9 @@ class ReceiptIdentity:
         identified is not the text alone. Two receipts written by different renderers can
         spell the same text while having run different argvs, so the pair is the identity
         and the text by itself is not (round 8). Nor is the command alone the verification: the same command in
-        another folder, against another expected text or over another pair of files checks something else, so what
-        the receipt states of those (``receipt_check_scope``) is part of the one key."""
+        another folder or over another pair of files checks something else, so what the receipt states of those
+        (``receipt_check_scope``) is part of the one key. The expected text is not: a corrected expectation is the
+        same check, and both rows show theirs."""
         return (
             json.dumps([self.check_rendering, self.check, *self.check_scope], ensure_ascii=False)
             if self.check else ""
@@ -415,16 +416,14 @@ def receipt_canonical_identity(receipt: Dict[str, Any]) -> ReceiptIdentity:
 
 def receipt_check_scope(receipt: Dict[str, Any]) -> tuple[str, ...]:
     """What one run of a command verified beside its text, as its receipt states it: the folder it ran in (root, skill
-    and the path under the root), the mode and the text its output was compared with, and the two files a byte
-    comparison read. A part the receipt does not state is ``""``: two receipts written before the pair was recorded
-    agree as they did, and neither agrees with a receipt that names its pair."""
+    and the path under the root) and the two files a byte comparison read. Two receipts written before the pair was
+    recorded agree as they did, and neither agrees with a receipt that names its pair."""
     binding = receipt.get("resource_binding") if isinstance(receipt.get("resource_binding"), dict) else {}
     base, folder = (str(binding.get(key) or "").replace("\\", "/") for key in ("base_path", "target_path"))
     if base and f"{folder}/".startswith(f"{base}/"):  # a copy of the work moved elsewhere keeps its checks
         folder = folder[len(base):].strip("/")
     pair = receipt.get("compared_paths") if isinstance(receipt.get("compared_paths"), list) else []
-    return (str(binding.get("root") or ""), str(binding.get("skill_name") or ""), folder,
-            str(receipt.get("expected_match") or ""), str(receipt.get("expected") or ""), *(str(path) for path in pair))
+    return (str(binding.get("root") or ""), str(binding.get("skill_name") or ""), folder, *(str(path) for path in pair))
 
 
 def receipt_check_rendering(receipt: Dict[str, Any]) -> str:
@@ -704,10 +703,10 @@ def receipt_identity_projection(
         # renderings differ — without this the reviewer would see an unreconciled red beside
         # a byte-identical green and read the host as broken (round 8).
         "check_rendering": receipt_check_rendering(receipt),
-        # Where it ran and which two files it compared: with ``expected`` and ``expected_match`` on the ledger row,
-        # everything the ``check`` key holds beside the command, so a green that did not clear a red shows why.
+        # Where it ran and which two files it compared: everything the ``check`` key holds beside the command, so a
+        # green that did not clear a red shows why.
         "check_folder": bound("/".join(part for part in identity.check_scope[:3] if part), path_cap),
-        "compared_paths": [bound(path, path_cap) for path in identity.check_scope[5:]],
+        "compared_paths": [bound(path, path_cap) for path in identity.check_scope[3:]],
         # WHICH identity clears this receipt (`criterion_id` | `check` |
         # `artifact_paths` | `none`), and whether it is canonical TEXT, not an id. Read
         # off the SHARED mode-aware key `_reconciles`/`_reconciles_masked` compare, so a
