@@ -385,7 +385,7 @@ def test_result_capture_keeps_only_attributed_paths_hashes_and_frozen_words(repo
         assert len(prompt) < 30_000 and f"### {large} (its first " in prompt
         assert "New visible notice" in prompt and "Review needs your answer" in prompt
         assert "Somebody else wrote this" not in prompt and "Later checkout words" not in prompt
-    no_diff = review_result.compose_subject(ask="Explain", reply="Explanation", produced={}, verification="none")
+    no_diff = review_result.answer_text(reply="Explanation", produced={}, verification="none")
     assert HEADING not in no_diff and "## Workspace diff" not in no_diff
 
 

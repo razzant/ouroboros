@@ -690,7 +690,7 @@ def assemble_packet_prompt(*, layer: str, checklist_section: str, governance: An
     """The packet seat's Part-1 prompt: ``(prompt, stable_prefix_len)``. The stable
     governance prefix is byte-identical across rounds and becomes the cache-marked
     block; the change-class governance block opens the dynamic half."""
-    from ouroboros.tools.review_helpers import anti_pattern_lock_guard, review_preamble
+    from ouroboros.tools.review_helpers import REPO_ANTI_PATTERN_LOCK_GUARD, review_preamble
     from ouroboros.triad_review import REVIEW_JSON_ARRAY_CONTRACT
 
     stable_inline = str(getattr(governance, "stable_inline", "") or "")
@@ -701,7 +701,7 @@ def assemble_packet_prompt(*, layer: str, checklist_section: str, governance: An
                                           str(getattr(governance, "navigation", "") or "")) if part.strip())
     stable = PACKET_TEMPLATE_STABLE.format(
         preamble=review_preamble(layer),
-        json_contract=REVIEW_JSON_ARRAY_CONTRACT, anti_pattern_lock_guard=anti_pattern_lock_guard(layer),
+        json_contract=REVIEW_JSON_ARRAY_CONTRACT, anti_pattern_lock_guard=REPO_ANTI_PATTERN_LOCK_GUARD,
         checklist_section=checklist_section,
     ) + (f"\n{stable_inline}\n" if stable_inline.strip() else "")
     dynamic = (f"{tail}\n\n" if tail else "") + PACKET_TEMPLATE_DYNAMIC.format(

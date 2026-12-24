@@ -22,7 +22,6 @@ from ouroboros.tools.review_binary_context import capture_staged_diff
 from ouroboros.tools.review_subject import (
     FrozenSubject,
     ReviewSubjectSpec,
-    assigned_seats,
     freeze_subject,
     isolated_checkout,
     reuse_or_none,
@@ -694,7 +693,7 @@ def test_reuse_key_returns_the_settled_record_without_a_wave(tmp_path):
     # the record's provenance, never identity.
     other = freeze_subject(ctx, _index_spec(repo, surface="change"))
     for variant in (
-        _keys(other), _keys(frozen, assigned=assigned_seats(["s1", "s2"], ["scope"])), _keys(frozen, layer="core"),
+        _keys(other), _keys(frozen, assigned=[("s1", "change"), ("s2", "change"), ("scope", "coupling")]), _keys(frozen, layer="core"),
         _keys(frozen, enforcement="advisory"), _keys(frozen, contract_fp="cf2"),
     ):
         assert variant != key and reuse_or_none(drive, variant) is None
@@ -702,7 +701,6 @@ def test_reuse_key_returns_the_settled_record_without_a_wave(tmp_path):
     assert _keys(frozen, assigned=[("s3", "change"), ("s1", "coupling"), ("s2", "change"), ("s1", "change")]) == key
     assert _keys(frozen, assigned=[{"seat_id": "s1", "parts": ["change", "coupling"]},
                                    *({"seat_id": s, "parts": ["change"]} for s in ("s2", "s3"))]) == key
-    assert _keys(frozen, assigned=assigned_seats(["s1", "s2", "s3"], ["s1"])) == key
 
 
 def test_pending_or_refused_records_are_never_reused(tmp_path):

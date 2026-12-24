@@ -46,15 +46,6 @@ evidence requirements still apply.
 """
 
 
-# Both layers use the same behavioral countercheck; keep the exported core name.
-REPO_ANTI_PATTERN_LOCK_GUARD_CORE = REPO_ANTI_PATTERN_LOCK_GUARD
-
-
-def anti_pattern_lock_guard(layer: str = "body") -> str:
-    """The shared behavioral countercheck for either checklist layer."""
-    return REPO_ANTI_PATTERN_LOCK_GUARD if layer == "body" else REPO_ANTI_PATTERN_LOCK_GUARD_CORE
-
-
 _ANTI_THRASHING_RULE_VERDICT = (
     "The JSON `\"verdict\"` field is the **authoritative signal** — withdrawal notes in "
     "`\"reason\"` text are silently ignored by the system. If you verify a finding is "
