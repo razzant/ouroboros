@@ -431,7 +431,8 @@ def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
     if transport_no_proxy is not None:
         _os.environ["OUROBOROS_PROXY_LOOKUP_FORBIDDEN"] = "1" if transport_no_proxy else "0"
     if transport_no_proxy:  # no library here asks the system: Python does so only where the environment names nothing
-        _os.environ["NO_PROXY"] = _os.environ.get("NO_PROXY") or _os.environ.get("no_proxy") or "localhost"
+        for name, other in (("no_proxy", "NO_PROXY"), ("NO_PROXY", "no_proxy")):  # an empty first one hides the second
+            _os.environ[name] = _os.environ.get(name) or _os.environ.get(other) or "localhost"
     write_bytecode_to_prefix_only(drive_root)  # before the agent's import graph
     # The birth's own receipt on ``worker_ready``: wall and thread CPU of its steps (``import``,
     # ``reload_all``, ``make_agent``) and the work they counted (``context_timing``).
