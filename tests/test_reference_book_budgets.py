@@ -1,40 +1,35 @@
-"""A change does not make what every mind carries larger, and a book chapter stays within one read (the official line's rule).
+"""A change does not make what a mind is sent larger, and a book chapter stays within one read (the official line's rule).
 
-What rides every request is measured at this change's tip and at its event base: BIBLE.md and the prompt
-files together as their UTF-8 bytes (``reference_books.RULED_TEXTS``), and the Body Map as the bytes each
-revision's OWN code renders from its own books (the tip by this code, the base by the base's code:
-``reference_books.revision_body_map_sizes``), so growth of the renderer's own text is growth. The rule is
-pairwise: there is no stored number and no reserve, so text a change adds is paid in the same text in the same
-change (DEVELOPMENT "Paying down a size cap"). A base with no renderer had no Map: that change has no earlier Map
-to compare with, and none is invented. A text there but unmeasurable, at the tip or at the base, is a failure,
-never a zero and never "absent".
+Two totals are compared between this change and the commit it started from. There is no stored number and no reserve, so
+text a change adds is paid in the same change by text that leaves (DEVELOPMENT "Paying down a size cap"):
 
-A book chapter is read on demand, so its limit is physical and needs no base: one default ``read_file``
-(``reference_books.chapters_over_one_read``). The large standalone documents are under no rule here.
+- the assembled first request of a small task, ``messages`` and ``tools[]``, in Low, Max and Nano, each revision by its own
+  code (``tests/_first_request_budget.py``). BIBLE.md, ``prompts/SYSTEM.md``, the Body Map, the tool descriptions and the
+  host's own lines are its parts and have no limit of their own;
+- the prompts that request does not carry, together (every ``prompts/*.md`` but ``SYSTEM.md``).
 
-The opt-in ``size_ratchet`` lane is excluded from default local runs. Manual/tag CI
-has no per-change base, so the pairwise comparison skips there. Local qualification supplies
-``OURO_SIZE_RATCHET_BASE_REF``; unset ``OURO_BOOK_GROWTH_MODE`` then means ``block``.
-``scripts/book_growth_mode.py`` retains event-specific block/warn/approved semantics
-for explicit callers; an owner's ``book-growth`` label can approve an exception.
-Every local information surface reports the balance without blocking (BIBLE P3 c5).
+A text there but unmeasurable, at the tip or at the base, is a failure, never a zero and never "absent". A book chapter is
+read on demand, so its limit is physical and needs no base (``reference_books.chapters_over_one_read``).
+
+The opt-in ``size_ratchet`` lane is excluded from default local runs. ``OURO_SIZE_RATCHET_BASE_REF`` names the base; a run
+that names none (manual and tag CI) compares nothing. ``OURO_BOOK_GROWTH_MODE=approved`` is the repository owner's
+``book-growth`` label, which allows a growth of either total; the check after a merge reads it (``scripts/post_merge_check.py
+growth``). Every local surface reports the sizes without blocking (BIBLE P3 c5).
 """
 from __future__ import annotations
 
 import os
 import pathlib
-import shutil
 import subprocess
 import sys
-from dataclasses import replace
 
 import pytest
 
 from ouroboros.reference_books import (
-    BODY_MAP_TEXT, BOOK_ENTRYPOINTS, RULED_TEXTS, UnmeasuredText, body_map_sizes, chapters_over_one_read,
-    revision_body_map_sizes, ruled_text_sizes, text_name,
+    BOOK_ENTRYPOINTS, UnmeasuredText, chapters_over_one_read, ruled_text_sizes,
 )
-from tests._first_request_budget import _measure_tree, first_difference, first_request_bytes, first_request_texts
+from tests._first_request_budget import _measure_tree, first_difference, first_request_texts, request_parts
+from tests._reference_book_fixtures import BODY, CHAPTER, _book_repo
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 BASE_REF_ENV = "OURO_SIZE_RATCHET_BASE_REF"
@@ -64,58 +59,55 @@ def growth_base(repo: pathlib.Path, ref: str | None) -> str:
     return resolved.stdout.decode("ascii").strip() if resolved.returncode == 0 else ""
 
 
-def ruled_text_bytes(repo: pathlib.Path, text_id: str, ref: str = "") -> int | None:
-    """The ruled text's UTF-8 bytes in the checkout, or at ``ref``; ``None`` when absent there, ``UnmeasuredText``
-    when there but unreadable."""
-    sizes = ruled_text_sizes(repo, text_id, ref)
-    return None if sizes is None else sum(sizes.values())
+def first_request(repo: pathlib.Path, mode: str, ref: str = "") -> dict[str, int] | None:
+    """The measured first request by its parts, as the checkout stands or at ``ref``."""
+    texts = first_request_texts(repo, ref)
+    return None if texts is None else request_parts(texts[mode])
 
 
-def body_map_bytes(repo: pathlib.Path, ref: str = "") -> int | None:
-    """The rendered Body Map's UTF-8 bytes: in the checkout by this code, at ``ref`` by that revision's own code.
-    ``None`` where no Map renders there (no Architecture book, or a revision without a renderer); ``UnmeasuredText``
-    where it is there but cannot be measured."""
-    sizes = revision_body_map_sizes(repo, ref) if ref else body_map_sizes(repo, BODY_MAP_TEXT)
-    return None if sizes is None else sum(sizes.values())
+def other_prompts(repo: pathlib.Path, ref: str = "") -> dict[str, int]:
+    """The prompts the first request does not carry, by file. A base also counts what ``SYSTEM.md`` lost since: words
+    moved out of it into another prompt cost nothing."""
+    files = ruled_text_sizes(repo, "prompts", ref) or {}
+    if ref:
+        then, now = (sum((ruled_text_sizes(repo, "system", side) or {}).values()) for side in (ref, ""))
+        files["what left SYSTEM.md"] = max(0, then - now)
+    return files
 
 
-def _measured(measure, ref: str) -> int | None | UnmeasuredText:
+def _measured(measure, ref: str) -> dict[str, int] | None | UnmeasuredText:
     try:
         return measure(ref)
     except UnmeasuredText as exc:  # there but unreadable: unknown, never absent
         return exc
 
 
-def book_growth_verdict(book_id: str, base, tip, mode: str) -> tuple[bool, str]:
-    """``(passes, message)`` for one ruled text; the message is empty when it did not grow. ``base`` and ``tip`` are
-    bytes, ``None`` (absent there) or the ``UnmeasuredText`` that stopped the measure. A tip that could not be
-    measured, and a base there but unreadable, fail in every mode: an unknown size is never a size that fits, and
-    an unreadable base is never a base without the text."""
-    name = f"the {text_name(book_id)}" if book_id in (*BOOK_ENTRYPOINTS, BODY_MAP_TEXT) else text_name(book_id)
+def growth_verdict(name: str, base, tip, mode: str) -> tuple[bool, str]:
+    """``(passes, message)`` for one total, given by its parts; the message is empty when it did not grow and names the
+    parts that moved when it did. ``None`` is a revision whose code assembles no such request (one from before it, or
+    from before a rename of its functions), ``UnmeasuredText`` one that could not be measured: a tip that was not
+    measured, and a base there but unreadable, fail in every mode. An unknown size is never a size that fits, and an
+    unreadable base is never a base without the text."""
     for side, value in (("tip", tip), ("base", base)):
         if isinstance(value, UnmeasuredText) or (side == "tip" and value is None):
             why = f" ({value})" if isinstance(value, UnmeasuredText) else ""
             return False, f"{name} could not be measured at this change's {side}{why}, so its growth is unknown."
-    if base is None or tip <= base:
+    if base is None:
+        return True, f"{name} was compared with nothing: this change's base assembles no such request."
+    before, after = sum(base.values()), sum(tip.values())
+    if after <= before:
         return True, ""
     if mode == "approved":
-        return True, f"{name} grows by {tip - base} bytes; the repository owner approved it (book-growth label)."
-    if mode == "warn":
-        return True, (f"{name} grows by {tip - base} bytes; advisory for outside contributors and forks. "
-                      "Official maintainers will make room at integration.")
-    if book_id.startswith("first_request_"):
-        return False, (f"{name} grew by {tip - base} bytes ({base} -> {tip}); a change ends the assembled first "
-                       "request (messages + tools[]) no larger than at its base, so pay in the same surface as "
-                       "DEVELOPMENT \"Paying down a size cap\" says "
-                       "(the owner's book-growth label on the PR is the only exception).")
-    return False, (f"{name} grew by {tip - base} bytes ({base} -> {tip}); a change ends BIBLE.md, the prompts "
-                   "and the Body Map no larger than at its base, so pay in the same text as DEVELOPMENT "
-                   "\"Paying down a size cap\" says "
-                   "(the owner's book-growth label on the PR is the only exception).")
+        return True, f"{name} grows by {after - before} bytes; the repository owner allowed it (book-growth label)."
+    moved = sorted(((tip.get(part, 0) - base.get(part, 0), part) for part in {*base, *tip}), key=lambda row: (-abs(row[0]), row[1]))
+    return False, (f"{name} grew by {after - before} bytes ({before} -> {after}): "
+                   f"{', '.join(f'{part} {delta:+d}' for delta, part in moved[:8] if delta)}. A change ends it no larger than "
+                   "at its base, so pay with text that leaves it as DEVELOPMENT \"Paying down a size cap\" says (the "
+                   "owner's book-growth label on the pull request is the only exception).")
 
 
 def _assert_no_unapproved_growth(capsys, measured) -> None:
-    """``measured``: ``(id, annotated file, measure(ref))`` per text; growth fails unless approved or advisory."""
+    """``measured``: ``(name, annotated file, measure(ref))`` per total; growth fails unless the owner allowed it."""
     if not measures_one_change(os.environ):
         pytest.skip("a push to a release branch spans many changes; the rule measures one")
     base = growth_base(REPO, os.environ.get(BASE_REF_ENV))
@@ -123,20 +115,27 @@ def _assert_no_unapproved_growth(capsys, measured) -> None:
         pytest.skip(f"{BASE_REF_ENV} names no base commit this clone holds, so this change cannot be measured")
     mode = (os.environ.get(MODE_ENV) or "block").strip()
     faults: list[str] = []
-    for text_id, path, measure in measured:
-        passes, message = book_growth_verdict(text_id, _measured(measure, base), _measured(measure, ""), mode)
+    for name, path, measure in measured:
+        passes, message = growth_verdict(name, _measured(measure, base), _measured(measure, ""), mode)
         if message and passes:  # an annotation in the job log; a captured print would never reach it
             with capsys.disabled():
-                print(f"::{'notice' if mode == 'approved' else 'warning'} file={path}::{message}")
+                print(f"::notice file={path}::{message}")
         elif message:
             faults.append(message)
-    assert not faults, f"Text growth since {base[:12]}:\n" + "\n".join(faults)
+    assert not faults, f"Growth since {base[:12]}:\n" + "\n".join(faults)
 
 
 @pytest.mark.size_ratchet
-def test_a_change_does_not_grow_the_body_map(capsys):
+def test_a_change_does_not_grow_the_first_request(capsys):
     _assert_no_unapproved_growth(capsys, [
-        (BODY_MAP_TEXT, BOOK_ENTRYPOINTS["architecture"], lambda ref: body_map_bytes(REPO, ref))])
+        (f"The first request ({mode.title()})", "ouroboros/context.py",
+         lambda ref, mode=mode: first_request(REPO, mode, ref)) for mode in ("low", "max", "nano")])
+
+
+@pytest.mark.size_ratchet
+def test_a_change_does_not_grow_the_other_prompts(capsys):
+    _assert_no_unapproved_growth(capsys, [
+        ("The prompts outside the first request", "prompts", lambda ref: other_prompts(REPO, ref))])
 
 
 @pytest.mark.size_ratchet
@@ -148,47 +147,35 @@ def test_every_book_chapter_fits_one_default_read():
         "reasons kept (DEVELOPMENT \"Paying down a size cap\")")
 
 
-@pytest.mark.size_ratchet
-def test_a_change_does_not_grow_bible_or_the_prompts(capsys):
-    _assert_no_unapproved_growth(capsys, [
-        (text_id, path, lambda ref, text_id=text_id: ruled_text_bytes(REPO, text_id, ref))
-        for text_id, path in RULED_TEXTS.items()])
-
-
-@pytest.mark.size_ratchet
-def test_a_change_does_not_grow_first_request_low_max(capsys):
-    """Pairwise tip <= base non-growth check over the full assembled Low and Max first requests (messages + facts + tools[])."""
-    _assert_no_unapproved_growth(capsys, [
-        ("first_request_low", "ouroboros/context.py", lambda ref: first_request_bytes(REPO, "low", ref)),
-        ("first_request_max", "ouroboros/context.py", lambda ref: first_request_bytes(REPO, "max", ref)),
-    ])
-
-
-@pytest.mark.size_ratchet
-def test_a_change_does_not_grow_first_request_nano(capsys):
-    """Pairwise tip <= base non-growth check over the full assembled Nano first request (messages + tools[])."""
-    _assert_no_unapproved_growth(capsys, [
-        ("first_request_nano", "ouroboros/context.py", lambda ref: first_request_bytes(REPO, "nano", ref))])
-
-
 # ---------------------------------------------------------------- the decision, unmarked
 
 @pytest.mark.parametrize("base,tip,mode,passes,said", [
-    (1000, 1001, "", False, "grew by 1 bytes"),  # an unknown mode is never a pass
-    (1000, 1480, "warn", True, "maintainers will make room"),
-    (1000, 1480, "approved", True, "owner approved"),
-    (1000, 900, "block", True, ""),
-    (1000, 1000, "block", True, ""),
-    (None, 5000, "block", True, ""),  # the change that creates the Map has no earlier Map to grow from
-    (1000, None, "block", False, "could not be measured"),  # an unmeasured tip is unknown, never zero
-    (1000, None, "approved", False, "could not be measured"),
-    (UnmeasuredText("unreadable"), 5000, "approved", False, "at this change's base (unreadable)"),  # never "absent"
-    (1000, UnmeasuredText("denied"), "approved", False, "at this change's tip (denied)"),
+    ({"a": 1000}, {"a": 1001}, "", False, "grew by 1 bytes (1000 -> 1001): a +1."),  # an unknown mode is never a pass
+    ({"a": 400, "b": 600}, {"a": 900, "c": 580}, "block", False, "(1000 -> 1480): b -600, c +580, a +500."),
+    ({"a": 1000}, {"a": 1480}, "approved", True, "grows by 480 bytes; the repository owner allowed it"),
+    ({"a": 1000}, {"a": 100, "b": 900}, "block", True, ""),  # what one part gained another paid
+    (None, {"a": 5000}, "block", True, "was compared with nothing"),  # said, never a silent pass
+    ({"a": 1000}, None, "block", False, "could not be measured"),  # an unmeasured tip is unknown, never zero
+    ({"a": 1000}, None, "approved", False, "could not be measured"),
+    (UnmeasuredText("unreadable"), {"a": 1}, "approved", False, "at this change's base (unreadable)"),  # never "absent"
+    ({"a": 1000}, UnmeasuredText("denied"), "approved", False, "at this change's tip (denied)"),
 ])
-def test_book_growth_verdict(base, tip, mode, passes, said):
-    verdict = book_growth_verdict(BODY_MAP_TEXT, base, tip, mode)
+def test_growth_verdict(base, tip, mode, passes, said):
+    verdict = growth_verdict("The first request (Nano)", base, tip, mode)
     assert verdict[0] is passes
-    assert (said in verdict[1]) if said else verdict[1] == ""
+    assert (said in verdict[1] and verdict[1].startswith("The first request (Nano) ")) if said else verdict[1] == ""
+
+
+def test_a_request_is_told_by_the_parts_that_add_up_to_it():
+    import json
+
+    text = json.dumps({"messages": [{"role": "system", "content": [{"text": "I am.\n## Tools\nУм\n"}, {"text": "# BIBLE.md\nP0\n"}]},
+                                    {"role": "user", "content": "go"}],
+                       "tools": [{"function": {"name": "read_file"}}]}, ensure_ascii=False)
+    parts = request_parts(text)
+    assert sum(parts.values()) == len(text.encode("utf-8"))
+    assert {name: size for name, size in parts.items() if name not in ("JSON", "tool read_file")} == {
+        "the system message": 6, "Tools": 14, "BIBLE.md": 14, "the user message": 2}
 
 
 @pytest.mark.size_ratchet
@@ -248,150 +235,15 @@ def test_a_revision_without_the_assembler_is_absent_and_a_broken_one_is_unmeasur
     assert not pathlib.Path(witness.read_text(encoding="utf-8")).parent.exists()
 
 
-def _book_tree(root, chapter="# One\n\nWhat this part gives me.\n", atlas=True):
-    entry = ("# Architecture\n\nThe map of my body.\n\n## Chapters\n\n- [One](architecture/01-one.md)\n"
-             + ("\n## Reference Atlas\n\n- [DESIGN.md](DESIGN.md) — the interface.\n" if atlas else ""))
-    handbook = "# Development\n\nHow a change is made.\n\n## Chapters\n\n- [Rules](development/01-rules.md)\n"
-    for path, text in {BOOK_ENTRYPOINTS["architecture"]: entry, "docs/architecture/01-one.md": chapter,
-                       BOOK_ENTRYPOINTS["development"]: handbook, "docs/development/01-rules.md": "# Rules\n\nThe rules.\n"}.items():
-        (root / path).parent.mkdir(parents=True, exist_ok=True)
-        (root / path).write_text(text, encoding="utf-8", newline="\n")
-    return entry
-
-
-def _commit(root, message: str) -> str:
-    _git(root, "add", "-A")
-    _git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", message)
-    return _git(root, "rev-parse", "HEAD").stdout.decode("ascii").strip()
-
-
-def test_the_body_map_is_measured_as_rendered_in_three_states(tmp_path, monkeypatch):
-    """Absent (no Architecture book): no Map, a fact. Measured: what the renderer makes of the sources, with or
-    without a Reference Atlas, and without a handbook the tree does not hold. There but unreadable (a denied
-    handbook, a listed chapter that is gone, a revision whose objects cannot be read): ``UnmeasuredText``, never a
-    smaller Map and never "no earlier Map"."""
-    _git(tmp_path, "init", "-q")
-    assert body_map_sizes(tmp_path) is None  # no Architecture book: no Map
-    _book_tree(tmp_path, atlas=False)
-    unmapped = body_map_bytes(tmp_path)  # no Atlas is still a Map the runtime sends
-    _book_tree(tmp_path)
-    created = body_map_bytes(tmp_path)
-    assert unmapped and created > unmapped
-    _commit(tmp_path, "the Map")
-    assert body_map_sizes(tmp_path, ref="HEAD") == {BODY_MAP_TEXT: created}
-    # A chapter's body is not in the Map: an edit below its opening moves no resident byte; its opening does.
-    chapter = tmp_path / "docs/architecture/01-one.md"
-    chapter.write_text(chapter.read_text(encoding="utf-8") + "\n## Detail\n\nMechanism.\n", encoding="utf-8", newline="\n")
-    assert body_map_bytes(tmp_path) == created
-    _book_tree(tmp_path, chapter="# One\n\nWhat this part gives me, and more.\n")
-    grown = body_map_bytes(tmp_path)
-    assert grown == created + len(", and more")
-    assert book_growth_verdict(BODY_MAP_TEXT, created, grown, "block")[0] is False
-    handbook = tmp_path / BOOK_ENTRYPOINTS["development"]
-    real_read = pathlib.Path.read_bytes
-    with monkeypatch.context() as patched:  # the handbook is there but denied: unknown, never a Map without its list
-        patched.setattr(pathlib.Path, "read_bytes", lambda self: (_ for _ in ()).throw(PermissionError(str(self)))
-                        if self == handbook else real_read(self))
-        with pytest.raises(UnmeasuredText, match="DEVELOPMENT.md"):
-            body_map_bytes(tmp_path)
-        assert not book_growth_verdict(BODY_MAP_TEXT, created, _measured(lambda ref: body_map_bytes(tmp_path, ref), ""),
-                                       "approved")[0]
-    (tmp_path / "docs/development/01-rules.md").unlink()  # a listed chapter that is gone: the book is broken
-    with pytest.raises(UnmeasuredText):
-        body_map_bytes(tmp_path)
-    for path in (handbook, tmp_path / "docs/development"):
-        shutil.rmtree(path) if path.is_dir() else path.unlink()
-    without_handbook = body_map_bytes(tmp_path)  # no handbook in this tree: a fact, its list is not there
-    assert without_handbook and without_handbook < grown
-    # A revision that resolves but whose objects cannot be read is unknown, never a revision without the Map.
-    from ouroboros import reference_books
-
-    native = reference_books._git_bytes
-    for failing in ("cat-file", "ls-tree"):
-        with monkeypatch.context() as patched:
-            patched.setattr(reference_books, "_git_bytes",
-                            lambda root, *args, failing=failing, **kw: None if args[0] == failing else native(root, *args, **kw))
-            with pytest.raises(UnmeasuredText):
-                body_map_sizes(tmp_path, ref="HEAD")
-    with monkeypatch.context() as patched:  # BIBLE.md's revision cannot even be listed: unknown, never absent
-        patched.setattr(reference_books, "_git_bytes",
-                        lambda root, *args, **kw: None if args[0] == "ls-tree" else native(root, *args, **kw))
-        with pytest.raises(UnmeasuredText):
-            ruled_text_sizes(tmp_path, "constitution", "HEAD")
-    assert ruled_text_sizes(tmp_path, "constitution", "HEAD") is None  # listed, and BIBLE.md is not there: absent
-
-
-# The modules the Body Map renderer imports, copied into a scratch repository's revisions.
-_RENDERER = ("reference_books", "markdown_source", "repo_remotes", "update_channels")
-
-
-def _renderer_tree(root, reader_suffix: str = "") -> None:
-    for name in _RENDERER:
-        source = (REPO / "ouroboros" / f"{name}.py").read_text(encoding="utf-8")
-        if name == "reference_books" and reader_suffix:
-            source = source.replace("BODY_MAP_READER = '", f"BODY_MAP_READER = {reader_suffix!r} + '", 1)
-        (root / "ouroboros").mkdir(exist_ok=True)
-        (root / "ouroboros" / f"{name}.py").write_text(source, encoding="utf-8", newline="\n")
-
-
-def test_the_base_map_is_rendered_by_the_base_revisions_own_code(tmp_path, monkeypatch, capsys):
-    """A change to the renderer that grows every request trips the rule: the base's Map is the one the base's own
-    code rendered. A base without a renderer had no Map (nothing compared); a base whose renderer is there but fails
-    is unknown and fails the lane."""
-    from ouroboros import reference_books
-
-    _git(tmp_path, "init", "-q")
-    _book_tree(tmp_path)
-    (tmp_path / "ouroboros").mkdir()
-    (tmp_path / "ouroboros/reference_books.py").write_text('"""Books, before the Map."""\n', encoding="utf-8")
-    before_map = _commit(tmp_path, "books without a renderer")
-    _renderer_tree(tmp_path)
-    rendered = _commit(tmp_path, "the renderer")
-    _renderer_tree(tmp_path, "X" * 512)
-    grown_renderer = _commit(tmp_path, "a renderer that adds 512 bytes")
-    (tmp_path / "ouroboros/reference_books.py").write_text("def body_map(:\n", encoding="utf-8")
-    broken = _commit(tmp_path, "a renderer that cannot run")
-    _renderer_tree(tmp_path)
-    _commit(tmp_path, "the renderer again")
-    here = body_map_bytes(tmp_path)
-    assert body_map_bytes(tmp_path, rendered) == here  # the same code and sources render the same Map
-    assert body_map_bytes(tmp_path, grown_renderer) == here + 512  # that revision's OWN renderer, not this one
-    assert body_map_bytes(tmp_path, before_map) is None  # no renderer there: no earlier Map
-    with pytest.raises(UnmeasuredText, match="renderer failed"):
-        body_map_bytes(tmp_path, broken)
-
-    consumer = sys.modules[__name__]
-    monkeypatch.setattr(consumer, "REPO", tmp_path)
-    monkeypatch.setenv(MODE_ENV, "block")
-    monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
-    monkeypatch.setenv(BASE_REF_ENV, rendered)
-    test_a_change_does_not_grow_the_body_map(capsys)  # the real tree's renderer and books: +0
-    native = reference_books.body_map
-
-    def grown(*args, **kwargs):  # this change's renderer adds 512 resident bytes to every request
-        view, parts = native(*args, **kwargs)
-        return replace(view, text=view.text + "X" * 512), parts
-
-    monkeypatch.setattr(reference_books, "body_map", grown)
-    with pytest.raises(AssertionError, match="grew by 512 bytes"):
-        test_a_change_does_not_grow_the_body_map(capsys)
-    monkeypatch.setenv(BASE_REF_ENV, before_map)
-    test_a_change_does_not_grow_the_body_map(capsys)  # the change that creates the Map has no earlier Map
-    monkeypatch.setenv(BASE_REF_ENV, broken)
-    with pytest.raises(AssertionError, match="could not be measured at this change's base"):
-        test_a_change_does_not_grow_the_body_map(capsys)
-
-
 def test_a_chapter_past_one_read_is_named_and_an_unreadable_book_is_an_error(tmp_path):
-    _book_tree(tmp_path)
-    assert chapters_over_one_read(tmp_path, "architecture") == ()
-    long = "# One\n\nWhat this part gives me.\n" + "line\n" * 2000
-    _book_tree(tmp_path, chapter=long)
-    assert chapters_over_one_read(tmp_path, "architecture") == (
-        ("docs/architecture/01-one.md", len(long.splitlines()), len(long)),)
-    (tmp_path / "docs/architecture/01-one.md").unlink()
+    repo = _book_repo(tmp_path, official=False)
+    assert chapters_over_one_read(repo, "architecture") == ()
+    long = BODY + "line\n" * 2000
+    (repo / CHAPTER).write_text(long, encoding="utf-8", newline="\n")
+    assert chapters_over_one_read(repo, "architecture") == ((CHAPTER, len(long.splitlines()), len(long)),)
+    (repo / CHAPTER).unlink()
     with pytest.raises(OSError):  # unmeasured is unknown, never within the band
-        chapters_over_one_read(tmp_path, "architecture")
+        chapters_over_one_read(repo, "architecture")
 
 
 def test_growth_base_is_the_event_base_and_nothing_else(tmp_path):
@@ -654,7 +506,6 @@ def test_only_official_development_pushes_are_strict(monkeypatch, env, expected)
     (False, 101, False), (True, 101, True), (False, 99, True),
 ])
 def test_push_mode_reaches_the_size_lane_and_only_growth_fails(monkeypatch, capsys, tmp_path, approved, tip, passes):
-    import sys
     from scripts.book_growth_mode import main
 
     _github_pages(monkeypatch, {
@@ -668,48 +519,46 @@ def test_push_mode_reaches_the_size_lane_and_only_growth_fails(monkeypatch, caps
     monkeypatch.setenv("GITHUB_REF", PUSH_ENV["REF"])
     consumer = sys.modules[__name__]
     monkeypatch.setattr(consumer, "growth_base", lambda repo, ref: "base")
-    monkeypatch.setattr(consumer, "body_map_bytes", lambda repo, ref="": 100 if ref else tip)
+    monkeypatch.setattr(consumer, "other_prompts", lambda repo, ref="": {"prompts/SAFETY.md": 100 if ref else tip})
     if passes:
-        test_a_change_does_not_grow_the_body_map(capsys)
-        if tip <= 100:
-            assert capsys.readouterr().out == ""
+        test_a_change_does_not_grow_the_other_prompts(capsys)
+        assert ("allowed it" in capsys.readouterr().out) is (tip > 100)
     else:
         with pytest.raises(AssertionError, match="grew by 1 bytes"):
-            test_a_change_does_not_grow_the_body_map(capsys)
+            test_a_change_does_not_grow_the_other_prompts(capsys)
 
 
-@pytest.mark.parametrize("text_id,name", [("constitution", "BIBLE.md"), ("prompts", "Prompts")])
-@pytest.mark.parametrize("mode,tip,passes", [
-    ("block", 101, False), ("", 101, False), ("approved", 101, True), ("warn", 101, True),
-    ("block", 100, True), ("block", 99, True),
-])
-def test_bible_and_prompt_growth_fails_unless_the_owner_approved(monkeypatch, capsys, text_id, name, mode, tip, passes):
-    import sys
+def test_words_moved_out_of_system_cost_the_other_prompts_nothing(tmp_path):
+    repo = _book_repo(tmp_path, official=False)
+    (repo / "prompts").mkdir()
+    for name, text in {"SYSTEM.md": "one two three\n", "SAFETY.md": "safe\n"}.items():
+        (repo / "prompts" / name).write_text(text, encoding="utf-8", newline="\n")
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "two prompts")
 
+    def verdict(**files):
+        for name, text in files.items():
+            (repo / "prompts" / f"{name}.md").write_text(text, encoding="utf-8", newline="\n")
+        return growth_verdict("The other prompts", other_prompts(repo, "HEAD"), other_prompts(repo), "block")
+
+    assert verdict(SYSTEM="one two\n", SAFETY="safe three\n") == (True, "")
+    passes, said = verdict(SAFETY="safe three four\n")  # more than SYSTEM.md lost
+    assert not passes and "grew by 5 bytes (11 -> 16): prompts/SAFETY.md +11, what left SYSTEM.md -6." in said
+    passes, said = verdict(SYSTEM="one two three four\n", SAFETY="safe\n", NEW="new\n")  # SYSTEM.md's own growth is the
+    assert not passes and "grew by 4 bytes (5 -> 9): prompts/NEW.md +4." in said  # request's, and a new prompt counts here
+
+
+@pytest.mark.parametrize("grown", ["low", "max", "nano"])
+def test_each_mode_of_the_first_request_is_held_by_itself(monkeypatch, capsys, grown):
+    """What one mode saved does not pay for another: Nano carries thirteen tools, so a shorter description it does not
+    carry leaves its request as large as it was."""
     consumer = sys.modules[__name__]
     monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
-    monkeypatch.setenv(MODE_ENV, mode)
+    monkeypatch.delenv(MODE_ENV, raising=False)
     monkeypatch.setattr(consumer, "growth_base", lambda repo, ref: "base")
-    monkeypatch.setattr(consumer, "ruled_text_bytes",
-                        lambda repo, measured, ref="": tip if measured == text_id and not ref else 100)
-    if passes:
-        test_a_change_does_not_grow_bible_or_the_prompts(capsys)
-    else:
-        with pytest.raises(AssertionError, match=f"{name} grew by 1 bytes"):
-            test_a_change_does_not_grow_bible_or_the_prompts(capsys)
-
-
-def test_the_verdict_names_bible_and_the_prompts():
-    assert book_growth_verdict("prompts", 10, 15, "approved") == (
-        True, "Prompts grows by 5 bytes; the repository owner approved it (book-growth label).")
-    passes, said = book_growth_verdict("constitution", 10, 11, "block")
-    assert not passes and said.startswith("BIBLE.md grew by 1 bytes (10 -> 11)") and "same text" in said
-    for req_id, label in (
-        ("first_request_low", "Assembled first request (Low)"),
-        ("first_request_max", "Assembled first request (Max)"),
-        ("first_request_nano", "Assembled first request (Nano)"),
-    ):
-        ok, msg = book_growth_verdict(req_id, 1000, 1001, "block")
-        assert not ok and msg.startswith(f"{label} grew by 1 bytes (1000 -> 1001)")
-        assert book_growth_verdict(req_id, 1000, 1001, "approved")[0] is True
-        assert book_growth_verdict(req_id, 1000, 1000, "block") == (True, "")
+    monkeypatch.setattr(consumer, "first_request",
+                        lambda repo, mode, ref="": {"BIBLE.md": 100 if ref else 101 if mode == grown else 50})
+    with pytest.raises(AssertionError) as red:
+        test_a_change_does_not_grow_the_first_request(capsys)
+    assert str(red.value).count("grew by") == 1
+    assert f"The first request ({grown.title()}) grew by 1 bytes (100 -> 101): BIBLE.md +1." in str(red.value)

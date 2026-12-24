@@ -238,7 +238,7 @@ def test_free_tool_json_reports_cumulative_books_with_an_explicit_byte_source(ca
     clean = _diagnose(ctx, source)
     note = clean["book_balance"]["note"]
     assert "+0 B vs HEAD" in note and "+18 B vs refs/remotes/official-renamed/ouroboros" in note
-    assert base in note and "nothing owed" not in note
+    assert base in note
     # Index and worktree deliberately carry different book growth.
     _write(repo, {chapter: body + "Committed growth.\nStaged.\n"})
     _git(repo, "add", chapter)
@@ -251,16 +251,16 @@ def test_free_tool_json_reports_cumulative_books_with_an_explicit_byte_source(ca
     assert result["source"] == source and result["book_balance"]["source"] == "worktree"
     note = result["book_balance"]["note"]
     assert "+18 B vs HEAD" in note and "+36 B vs refs/remotes/official-renamed/ouroboros" in note
-    # The grown lines stand in the chapter's opening, which the resident Body Map carries: the Map is a ruled text,
-    # so its growth states the rule. The book itself is a stated fact under no size rule.
+    # The grown lines stand in the chapter's opening, which the Body Map carries into the first request, so the note
+    # states the rule. The book itself is read on demand.
     assert "Body Map" in note and "local commits are not blocked" in note
-    assert "Architecture book" in note and "under no size rule" in note
+    assert "Architecture book" in note and "[read on demand]" in note
     assert _diagnose(ctx, source, paths=["change.py"])["book_balance"]["note"] == ""
 
 
 @pytest.mark.parametrize("source", ["worktree", "index"])
 def test_free_diagnostic_without_paths_measures_bible_and_the_prompts(candidate, source):
-    """Omitted paths mean every book and ruled text, so a grown prompt is never 'nothing owed'."""
+    """Omitted paths mean every book and ruled text, so a grown prompt is named and the rule stated."""
     repo = candidate.repo_dir
     _write(repo, {"ouroboros/reference_books.py": "# book contract\ndef body_map(): ...\n", "BIBLE.md": "# BIBLE\n",
                   "prompts/SYSTEM.md": "system\n"})
@@ -270,8 +270,8 @@ def test_free_diagnostic_without_paths_measures_bible_and_the_prompts(candidate,
     _git(repo, "update-ref", "refs/remotes/official/ouroboros", "HEAD")
     _write(repo, {"prompts/SYSTEM.md": "system, grown\n"})
     note = _diagnose(candidate, source)["book_balance"]["note"]
-    assert "Prompts 14 B: +7 B vs HEAD" in note and "BIBLE.md 8 B: +0 B vs HEAD" in note
-    assert "nothing owed" not in note and "local commits are not blocked" in note
+    assert "SYSTEM.md 14 B: +7 B vs HEAD" in note and "BIBLE.md 8 B: +0 B vs HEAD" in note
+    assert "local commits are not blocked" in note
 
 
 @pytest.mark.parametrize("source", ["worktree", "index"])
@@ -284,7 +284,6 @@ def test_free_book_diagnostic_distinguishes_foreign_and_unknown_baseline(candida
     result = _diagnose(candidate, source)
     assert result["status"] == "not_applicable"
     assert "contribution unknown" in result["book_balance"]["note"]
-    assert "nothing owed" not in result["book_balance"]["note"]
 
 
 @pytest.mark.parametrize("source", ["worktree", "index"])

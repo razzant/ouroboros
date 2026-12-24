@@ -7,6 +7,7 @@ blame the change, so both are unpacked into folders of one shape, no program is 
 """
 from __future__ import annotations
 
+import collections
 import functools
 import io
 import json
@@ -254,9 +255,22 @@ def first_request_texts(repo: pathlib.Path, ref: str = "") -> dict[str, str] | N
     return _revision_texts(pathlib.Path(repo).resolve(), ref)
 
 
-def first_request_bytes(repo: pathlib.Path, mode: str, ref: str = "") -> int | None:
-    texts = first_request_texts(repo, ref)
-    return None if texts is None else len(texts[mode].encode("utf-8"))
+def request_parts(text: str) -> dict[str, int]:
+    """The bytes of a measured request by its parts, which add up to it: each section of its messages by its heading, each
+    tool by its name, and the JSON around them."""
+    parts: collections.Counter = collections.Counter()
+    request = json.loads(text)
+    for message in request["messages"]:
+        blocks = message["content"] if isinstance(message["content"], list) else [{"text": message["content"]}]
+        for block in blocks:
+            section = f"the {message['role']} message"
+            for line in str(block.get("text", "")).splitlines(keepends=True):
+                section = line.strip("# \n") if line.startswith(("# ", "## ")) else section
+                parts[section] += len(line.encode("utf-8"))
+    for tool in request["tools"]:
+        described = tool.get("function") or tool
+        parts[f"tool {described.get('name')}"] += len(json.dumps(tool, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+    return {**parts, "JSON": len(text.encode("utf-8")) - sum(parts.values())}
 
 
 def first_difference(one: str, other: str) -> str:
