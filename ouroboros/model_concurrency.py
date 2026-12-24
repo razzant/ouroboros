@@ -281,13 +281,13 @@ def slot_wait_notes(note: Callable[[float, bool], None] | None):
         _NOTE.reset(token)
 
 
-def note_wait(started: float, noted: float | None, *said: Any) -> float | None:
+def note_wait(started: float, noted: float | None, *said: Any, patient: bool = False) -> float | None:
     """Give the bound work its note of a wait before a send, unless the last one (``noted``) is younger than the note
-    interval; returns when it was last given."""
+    interval; ``patient``: the first one waits an interval too. Returns when it was last given."""
     from ouroboros.config import NETWORK_WAIT_NOTE_INTERVAL_SEC
 
-    note, now = _NOTE.get(), time.monotonic()
-    if note is None or (noted is not None and now - noted < NETWORK_WAIT_NOTE_INTERVAL_SEC):
+    note, now, since = _NOTE.get(), time.monotonic(), started if patient and noted is None else noted
+    if note is None or (since is not None and now - since < NETWORK_WAIT_NOTE_INTERVAL_SEC):
         return noted
     with contextlib.suppress(Exception):  # a note never ends a wait or a send
         note(now - started, *said)
@@ -301,8 +301,8 @@ def note_engine_wait(started: float, noted: float | None, code: str, server_engi
         return noted
     work = {"runtime_install_in_progress": "being installed", "daemon_starting": "still starting",
             "daemon_recovery_only": "still starting"}.get(code)
-    return note_wait(started, noted if work else noted or started, False,
-                     f"The local Claudexor engine is {work or 'not answering'}; this request waits for it")
+    return note_wait(started, noted, False, f"The local Claudexor engine is {work or 'not answering'}; this request "
+                     "waits for it", patient=not work)
 
 
 @contextlib.contextmanager

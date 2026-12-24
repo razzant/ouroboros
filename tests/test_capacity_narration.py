@@ -103,6 +103,23 @@ def test_a_queued_send_tells_its_work_that_it_waits_and_keeps_its_model():
     assert usage == {loop_transport.SLOT_WAITED_KEY: 780.0}
 
 
+def test_a_call_for_its_engine_says_at_once_that_it_starts_and_a_silence_after_an_interval(monkeypatch):
+    clock, said = SimpleNamespace(now=1.0), []
+    monkeypatch.setattr(mc, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    with mc.slot_wait_notes(loop_transport.slot_wait_note(said.append)):
+        noted = mc.note_engine_wait(0.0, None, "daemon_unreachable")
+        assert noted is None and not said  # a moment's silence is not worth a line
+        noted = mc.note_engine_wait(0.0, noted, "daemon_starting")
+        assert mc.note_engine_wait(0.0, noted, "daemon_starting") == noted == 1.0
+        clock.now = 420.0
+        mc.note_engine_wait(0.0, noted, "daemon_not_answering")
+        assert mc.note_engine_wait(0.0, None, "daemon_starting", "another computer's engine") is None
+    assert said == [
+        "🌐 The local Claudexor engine is still starting; this request waits for it (nothing sent, $0) and keeps its model.",
+        "🌐 The local Claudexor engine is not answering; this request waits for it (7 min so far; nothing sent, $0) and "
+        "keeps its model."]
+
+
 def test_another_released_failure_and_an_unknown_outcome_keep_their_own_words(refused_usage):
     from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY
 
