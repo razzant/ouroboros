@@ -542,6 +542,20 @@ def _ctx_on_child(root, child):
     return SimpleNamespace(drive_root=child, budget_drive_root=root, task_metadata={})
 
 
+def test_an_index_line_cut_short_costs_only_itself(tmp_path):
+    """A disk that filled up inside one append leaves a line with no end; the record written next keeps its own row."""
+    def written():
+        return rl.write_record(tmp_path, rl.ReviewLedgerRecord(
+            record_id=rl.new_record_id(), state="settled", task_id="task-1", surface="result",
+            verdict={"aggregate": "PASS"}))["record_id"]
+
+    first = written()
+    with rl.index_path(tmp_path).open("a", encoding="utf-8") as index:
+        index.write('{"record_id": "rl-cut", "task_')
+    second = written()
+    assert [row["record_id"] for row in rl.recent_records(tmp_path, "task-1")] == [second, first]
+
+
 def test_sources_are_retained_before_the_index_row_and_survive_rotation_and_child_gc(tmp_path, monkeypatch):
     root, child = tmp_path / "canonical", tmp_path / "child"
     root.mkdir()
@@ -571,6 +585,40 @@ def test_sources_are_retained_before_the_index_row_and_survive_rotation_and_chil
         assert len(answers) == 3 and {rl.read_source(root, "task-1", ref) for ref in answers} == {b"[]", b"two-part answer"}
         assert all(ref["ref"]["path"].startswith("source_handles/context_checkpoints/review-ledger-") for ref in refs)
         assert all(rl.source_ref_resolvable(root, "task-1", ref) for ref in refs)
+
+
+def test_one_tasks_rows_are_found_in_the_archive_without_parsing_it_whole_again(tmp_path, monkeypatch):
+    """A segment is written once: its tasks are read once per process, and afterwards only the hot index and the
+    segments that name the task are opened. A rotation while the index is read hides nothing."""
+    from ouroboros import review_history, utils
+
+    def write(task):
+        return rl.write_record(tmp_path, rl.build_commit_gate_record(_facts(_panel(), task_id=task), drive_root=tmp_path))["record_id"]
+
+    monkeypatch.setattr(rl, "INDEX_MAX_BYTES", 1)  # every write after the first rotates the hot index
+    old = write("task-1")
+    for _ in range(3):
+        write("task-2")
+    opened, read = [], utils.iter_jsonl_objects
+    for owner in (utils, rl):
+        monkeypatch.setattr(owner, "iter_jsonl_objects", lambda path, **kwargs: (opened.append(pathlib.Path(path).name), read(path, **kwargs))[1])
+    rows, gaps = review_history.task_rows(tmp_path, "task-1")
+    assert ([row["record_id"] for row in rows], gaps) == ([old], set()) and len(opened) == 5
+    opened.clear()
+    assert review_history.task_rows(tmp_path, "task-1", surface="commit_gate")[0] == rows
+    assert len(opened) == 2 and opened[0] == "index.jsonl"
+    assert review_history.task_rows(tmp_path, "task-1", surface="result") == ([], set())
+
+    new = write("task-1")
+    hot, segments = rl.index_path(tmp_path), rl._index_segments
+
+    def rotated_meanwhile(root, gaps=None):  # after the hot index was read, before the archive is listed
+        monkeypatch.setattr(rl, "_index_segments", segments)
+        write("task-2")
+        return segments(root, gaps)
+    monkeypatch.setattr(rl, "_index_segments", rotated_meanwhile)
+    assert [row["record_id"] for row in review_history.task_rows(tmp_path, "task-1")[0]] == [new, old]
+    assert new not in hot.read_text(encoding="utf-8")
 
 
 def test_reuse_lookup_reads_the_hot_index_first_and_opens_the_archive_only_on_a_miss(tmp_path, monkeypatch):

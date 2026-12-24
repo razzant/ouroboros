@@ -1511,7 +1511,7 @@ def test_the_drive_custody_sweep_publishes_the_recovered_mark_live_once(tmp_path
         return False if declined[0] else real(*args, **kwargs)
 
     monkeypatch.setattr(chat_annotations, "append_chat_annotation", maybe_declined)
-    server_maintenance._run_drive_custody_pass()
+    server_maintenance._sweep_settled_mailboxes()
     assert _mailbox_path(tmp_path, "t-crash").exists()  # the declined write keeps the mailbox: nothing published
     assert _replay(tmp_path, "cm-s")["status"] == "delivered"
     before = len(_acks(frames))
@@ -1537,7 +1537,7 @@ def test_the_drive_custody_sweep_publishes_the_recovered_mark_live_once(tmp_path
             fault.setattr(chat_annotations, "_COMPACT_AT_BYTES", 1)
         if compaction == "busy":
             fault.setattr(dialogue_store, "carried_ids", busy_during_compaction)
-        server_maintenance._run_drive_custody_pass()
+        server_maintenance._sweep_settled_mailboxes()
     assert compaction_reads == ([True] if compaction == "busy" else [])
     receipt = _replay(tmp_path, "cm-s")  # the append is already durable, even if compaction failed
     assert (receipt["status"], receipt["cause"]) == ("unanswered", "Not answered: the turn ended before finishing")
@@ -1545,7 +1545,7 @@ def test_the_drive_custody_sweep_publishes_the_recovered_mark_live_once(tmp_path
     acks = [ack for ack in _acks(frames)[before:] if ack["client_message_id"] == "cm-s"]
     assert [(ack["status"], ack["cause"]) for ack in acks] == [
         ("unanswered", "Not answered: the turn ended before finishing")]
-    server_maintenance._run_drive_custody_pass()  # at rest: the pass adds no second ACK and no new claim
+    server_maintenance._sweep_settled_mailboxes()  # at rest: the pass adds no second ACK and no new claim
     assert not [ack for ack in _acks(frames)[before:] if ack["client_message_id"] == "cm-s"][1:]
     if compaction == "escaped_receipt":
         rows = [json.loads(line) for line in path.read_bytes().splitlines()]

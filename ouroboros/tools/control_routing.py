@@ -861,16 +861,18 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
     the delivery of the closure's System notice (``notice``, posted after it). The page meets the read floor every
     page meets: it seals the open rows the closing focus was shown whole or read and names the rest with their exact
     reader; a focus that read none of them writes no page and is told how many rows stay open and how to read them.
+    My human's messages it does not quote whole stay open there, page or none (``memory_coverage.owner_words``).
     Nothing open writes none; a page the store refuses, or memory not yet active, says why. The closure stands in
     every case: it is saved before this runs."""
     from ouroboros import chat_chain, memory_inventory
     from ouroboros.chronicle_store import ChronicleWriteUnconfirmed
     from ouroboros.memory_coverage import NotShown
+    from ouroboros.memory_fold_receipt import owner_lines
     from ouroboros.memory_view_work import entry_reader_rank  # D08->D03 is lazy-only
     from ouroboros.tool_call_log import chronicle_lead_metadata
     from ouroboros.tools.chronicle import _activated, _NotActivated, _signed_author, publish_covered_page
 
-    room = str(project["chat_id"])
+    room, open_left = str(project["chat_id"]), []
     try:
         entries = memory_inventory.open_room_rows(root, room)
         if not entries:
@@ -881,9 +883,11 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
         newest = chat_chain.format_address(max(entries, key=entry_reader_rank)[0])
         result, covers, facts, _stamp, _rows = publish_covered_page(
             root, _activated(root), author, room, note, {"to": newest}, closes_project=str(project["id"]), closure_delivery=notice,
-            reader=ctx, **chronicle_lead_metadata())
+            reader=ctx, open_left=open_left, **chronicle_lead_metadata())
     except NotShown as exc:  # the closing focus read nothing open there: no page by status alone
-        return f" No page: nothing open in its room was shown to me whole or read.{_left_open(exc.left)}"
+        why = ("only my human's own words are open there" if not exc.left else
+               "nothing open in its room was shown to me whole or read")
+        return "\n".join([f" No page: {why}.{_left_open(exc.left)}", *owner_lines(exc.standing, {"author": author, "metadata": {"told": exc.told}})])
     except _NotActivated:
         return " No page: my memory is not active yet; the closure stands."
     except ChronicleWriteUnconfirmed as exc:
@@ -893,8 +897,8 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
         return f" Its page was not written ({type(exc).__name__}: {exc}); the closure stands."
     if not result.ok:
         return f" Its page was not written ({result.reason}); the closure stands."
-    return (f" The closing note is its room's page {result.record['id']}, sealing {covers['count']} open rows."
-            + _left_open(facts.get("left_open") or {}))
+    return "\n".join([f" The closing note is its room's page {result.record['id']}, sealing {covers['count']} open rows."
+                      + _left_open(facts.get("left_open") or {}), *owner_lines(open_left, result.record)])
 
 
 def _left_open(left: Dict[str, Any]) -> str:

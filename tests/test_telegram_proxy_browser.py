@@ -211,9 +211,14 @@ def test_completion_toggle_is_independent_of_reply_editing(direct_server_with_da
             card.wait_for(state="attached")
             _emit_ws_frame(page, {**summary, "type": "chat", "role": "system", "system_type": "task_summary",
                 "chat_id": 1, "task_id": "notice-visual", "content": "Done with warnings"})
-            expect(card).to_contain_text("A tool this task used failed")
-            expect(card).to_contain_text("reviewers approved an earlier version")
-            text = card.inner_text()
+            # The failure takes the line; that only an earlier version was approved asks nothing and is said in Details.
+            line = card.locator("[data-live-activity]")
+            expect(line).to_contain_text("A tool this task used failed")
+            assert "reviewers approved an earlier version" not in card.inner_text()
+            card.locator("[data-live-disclosure]").click()
+            details = card.locator("[data-live-timeline]")
+            expect(details).to_contain_text("reviewers approved an earlier version")
+            text = details.inner_text()
             assert text.index("A tool this task used failed") < text.index("reviewers approved an earlier version")
             card.scroll_into_view_if_needed()
             page.screenshot(path=str(evidence / f"telegram-completion-card-{engine}.png"))
