@@ -364,8 +364,7 @@ def _repo_write(ctx: ToolContext, items: List[Dict[str, str]], binding_items: Tu
     write into an overwrite that destroyed every prior chunk while reporting
     success). An append chunk is not a full file, so the full-file syntax guard,
     the shrink guard, and the overwrite diff do not apply to it."""
-    write_list = [{"path": str(item.get("path") or ""), "content": str(item.get("content") or "")} for item in items]
-    for e in write_list:
+    for e in items:
         if e["content"].strip().startswith(_git()._CONTENT_OMITTED_PREFIX):
             return (
                 f"⚠️ WRITE_ERROR: content for '{e['path']}' looks like a compaction marker. "
@@ -380,7 +379,7 @@ def _repo_write(ctx: ToolContext, items: List[Dict[str, str]], binding_items: Tu
     # still discloses what the guard found in the success message.
     syntax_bypass_notes: List[str] = []
     if mode != "append":  # an append chunk is not a full file — the guard would block every chunk
-        for e, binding in zip(write_list, binding_items):
+        for e, binding in zip(items, binding_items):
             rel_path = _git()._binding_repo_rel(binding)
             syntax_err = _syntax_check(rel_path, e["content"])
             if not syntax_err:
@@ -409,7 +408,7 @@ def _repo_write(ctx: ToolContext, items: List[Dict[str, str]], binding_items: Tu
         return _with_path_facts(ctx, "write_file", text, binding_items[0].base_path, written_paths, unchanged,
                                 logical_root=root_fact, versions=captured or None)
 
-    for e, binding in zip(write_list, binding_items):
+    for e, binding in zip(items, binding_items):
         rel_path = _git()._binding_repo_rel(binding)
         # Append can only grow a file, so the truncation shrink-guard does not apply.
         shrink_warning = None if mode == "append" else _git()._check_shrink_guard(
@@ -540,14 +539,15 @@ def workspace_edit_note(ctx: ToolContext) -> str:
 
 def _finish_mutation(ctx: ToolContext, changed_paths: List[str], source_tool: str,
                      binding: ResolvedResourceBinding, facts: Dict[str, Any]) -> str:
-    """The advisory snapshot goes stale, and the words after an edit follow the place its binding resolved.
+    """The words after an edit follow the place its binding resolved; a repository's advisory snapshot goes stale.
 
     An installed skill's payload asks for its review. A repository lane says what is not committed, which protected
     surface or seed it touched, and what the workspace capture retained; into the receipt's ``facts`` go the
     ``versions`` an ``active_workspace`` write's own capture kept (#4314), never another root's in that folder. Any
     other place (a user file, scratch, the result shelf, runtime data) is told nothing about Git."""
-    _git()._invalidate_advisory(ctx, changed_paths=changed_paths, mutation_root=binding.base_path, source_tool=source_tool)
     lines: List[str] = []
+    if _repo_edit_binding(binding):
+        _git()._invalidate_advisory(ctx, changed_paths=changed_paths, mutation_root=binding.base_path, source_tool=source_tool)
     if binding.skill_name:
         lines.append("Run skill_review for this skill before enabling or declaring it ready.")
     elif _repo_edit_binding(binding) and binding_targets_system_repo(ctx, binding):

@@ -710,25 +710,25 @@ def test_write_file_batch_partial_failure_is_semantic_failure(tmp_path, monkeypa
     monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "light")
     registry, _repo, data, _desktop = _registry_under_fake_home(tmp_path, monkeypatch)
+    shelf = data / "task_results" / "artifacts" / "task1"
 
-    result = registry.execute(
-        "write_file",
-        {
-            "root": "artifact_store",
-            "files": [
-                {"path": "ok.html", "content": "<p>ok</p>"},
-                {"path": ".artifact_manifest.json", "content": "{}"},
-            ],
-        },
-    )
+    def batch(*files):
+        return registry.execute("write_file", {"root": "artifact_store", "files": [
+            {"path": path, "content": content} for path, content in files]})
 
+    # A target no tool may write refuses the call before its first write, as in a repository.
+    refused = batch(("ok.html", "<p>ok</p>"), (".artifact_manifest.json", "{}"))
+    assert refused.startswith("⚠️ WRITE_FILE_BLOCKED: .artifact_manifest.json: "), refused
+    assert "Nothing was written" in refused and not (shelf / "ok.html").exists()
+
+    # What only the landing can tell stays per item: the others stand, and the call is still a failure.
+    assert batch(("long.txt", "x" * 200)).startswith("OK:")
+    result = batch(("ok.html", "<p>ok</p>"), ("long.txt", "x"))
     assert result.startswith("⚠️ WRITE_FILE_BATCH_PARTIAL_FAILURE"), result
-    assert "OK:" in result
-    assert "WRITE_FILE_BLOCKED" in result
+    assert "OK:" in result and "accidental truncation" in result
     assert _is_tool_execution_failure(True, result)
     assert _extract_result_metadata("write_file", result, True)["status"] == "write_file_blocked"
-    assert (data / "task_results" / "artifacts" / "task1" / "ok.html").exists()
-    assert not (data / "task_results" / "artifacts" / "task1" / ".artifact_manifest.json").exists()
+    assert (shelf / "ok.html").exists() and (shelf / "long.txt").read_text(encoding="utf-8") == "x" * 200
 
 
 def test_run_script_light_explicit_task_drive_outputs_are_artifacts(tmp_path, monkeypatch):

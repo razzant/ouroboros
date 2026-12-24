@@ -108,18 +108,11 @@ def _data_skill_target(path: str, drive_root: pathlib.Path) -> SkillPayloadTarge
         return None
 
 
-def _blocked_tag(root: str) -> str:
-    """The refusal's own family: a data-plane write keeps the code its readers know."""
-    return "DATA_WRITE_BLOCKED" if root in {"runtime_data", "skill_payload"} else "WRITE_FILE_BLOCKED"
-
-
 def _land_write_item(ctx: ToolContext, tracker: NonRepoWriteReceipt, binding: ResolvedResourceBinding,
                      path: str, body: str, *, append: bool, force: bool) -> tuple[str, bool]:
-    """One item of a write outside the repository lanes: its result line and whether it stands. The line is empty
-    when the shelf already held these exact bytes. A skill's payload also keeps an admitted repair's hash chain (an
+    """One admitted item of a write outside the repository lanes: its result line and whether it stands. The line is
+    empty when the shelf already held these exact bytes. A skill's payload also keeps an admitted repair's hash chain (an
     append drifts it exactly like an overwrite)."""
-    if reason := write_block_reason(ctx, binding, path):
-        return f"⚠️ {_blocked_tag(tracker.normalized)}: {reason.rstrip('.')}.", False
     target = binding.target_path
     # An overwrite that loses much of the file asks for force=true; an append can only grow it.
     if not append and (shrink := _check_data_shrink_guard(target, body, force)):
@@ -190,12 +183,13 @@ def _write_file(
         if refusal:
             return refusal
     items = files or [{"path": path, "content": content}]
-    lacking = [f"file {number} has no {key}" for number, item in enumerate(items, 1) for key in ("path", "content")
-               if item.get(key) is None or key == "path" and not str(item[key]).strip()]
+    lacking = [f"file {number} has no {key}" if item.get(key) in (None, "") else f"file {number}: {key} must be a string"
+               for number, item in enumerate(items, 1) for key in ("path", "content")
+               if not isinstance(item.get(key), str) or key == "path" and not item[key].strip()]
     if lacking:  # an item written without its content emptied the file it named
         return publish_no_effect(ctx, argument_refusal(
             ctx, "TOOL_ARG_ERROR (write_file)", lacking,
-            effect='Nothing was written; pass content="" explicitly for an empty file.'), tool_name="write_file")
+            effect='Nothing was written; an empty file is content="".'), tool_name="write_file")
     try:
         binding_items = _resolved_binding if isinstance(_resolved_binding, tuple) else tuple(
             _direct_resource_binding(ctx, _resolved_binding, root=normalized, operation="write", path=str(item["path"]),
@@ -203,32 +197,30 @@ def _write_file(
     except Exception as exc:
         prefix = "SKILL_PAYLOAD_ARG_ERROR" if normalized == "skill_payload" else "WRITE_FILE_ERROR"
         return f"⚠️ {prefix}: {exc}"
+    refused = next((f"{item['path']}: {reason}" if files else reason for item, binding in zip(items, binding_items)
+                    if (reason := write_block_reason(ctx, binding, item["path"]))), "") or missing_payload_reason(binding_items)
+    if refused:  # a data-plane refusal keeps the code its readers know
+        tag = "DATA_WRITE_BLOCKED" if normalized in {"runtime_data", "skill_payload"} else "WRITE_FILE_BLOCKED"
+        return publish_no_effect(ctx, f"⚠️ {tag}: {refused.rstrip('.')}. Nothing was written.", tool_name="write_file")
     if normalized in {"active_workspace", "system_repo"}:
-        refused = next((reason for item, binding in zip(items, binding_items)
-                        if (reason := write_block_reason(ctx, binding, str(item.get("path") or "")))), "")
-        if refused:
-            return publish_no_effect(ctx, f"⚠️ WRITE_FILE_BLOCKED: {refused.rstrip('.')}. Nothing was written.", tool_name="write_file")
         result = _repo_write(ctx, items, binding_items, mode=mode, force=force, display_root=normalized)
         return with_argument_notes(ctx, result, notes)
-    if missing := missing_payload_reason(binding_items):
-        return publish_no_effect(ctx, f"⚠️ {_blocked_tag(normalized)}: {missing}. Nothing was written.", tool_name="write_file")
     begun = new_skill_targets(binding_items)
     tracker = NonRepoWriteReceipt(ctx, normalized, binding_items)
-    results, written, failed = [], 0, False
+    results, written, failed, broken = [], 0, False, ""
     try:
         for item, binding in zip(items, binding_items):
-            line, stands = _land_write_item(ctx, tracker, binding, str(item.get("path") or ""),
-                                            str(item.get("content") or ""), append=mode == "append", force=force)
+            line, stands = _land_write_item(ctx, tracker, binding, item["path"], item["content"],
+                                            append=mode == "append", force=force)
             if stands and binding in begun:
                 record_self_authored_skill(ctx, binding, "write_file")
             results += [line] if line else []
             written += bool(line and stands)
             failed = failed or not stands
-    except Exception as exc:
-        results.append(f"⚠️ WRITE_FILE_ERROR: {type(exc).__name__}: {exc}")
-        failed = True
-    text = "\n".join([*results, *([f"Resolved root: {tracker.base}"] if written else [])])
-    if files and failed:
+    except Exception as exc:  # the disk's answer, not a refusal of the call: it keeps the failure's own family
+        failed, broken = True, f"⚠️ FILE_WRITE_ERROR on '{item['path']}': {type(exc).__name__}: {exc}"
+    text = "\n".join([*([broken] if broken else []), *results, *([f"Resolved root: {tracker.base}"] if written else [])])
+    if files and failed and not broken:
         text = "⚠️ WRITE_FILE_BATCH_PARTIAL_FAILURE: one or more writes failed.\n" + text
     return with_argument_notes(ctx, tracker.publish(text, failed=failed), notes)
 

@@ -277,9 +277,9 @@ def _is_workspace_executor_control_state_path(target: pathlib.Path, data_root: p
 def write_block_reason(ctx: ToolContext, binding: Any, path: str, *, operation: str = "write") -> str:
     """Why no file tool writes ``binding``'s resolved target, or "".
 
-    The one rule ``write_file``, ``edit_text``, ``edit_batch`` and ``apply_patch`` ask about each target before they
-    write it (``operation="delete"`` for a patch's deletion). It judges the physical target the write will use, never
-    a different spelling of it. Cyber Pro keeps only the caller's own protected artifacts and the task store's
+    The one rule ``write_file``, ``edit_text``, ``edit_batch`` and ``apply_patch`` ask about every target of a call
+    before its first write (``operation="delete"`` for a patch's deletion). It judges the physical target the write
+    will use, never a different spelling of it. Cyber Pro keeps only the caller's own protected artifacts and the task store's
     returned files."""
     from ouroboros.artifacts import artifact_store_path_block_reason
     from ouroboros.config import SETTINGS_PATH, get_runtime_mode
