@@ -1,0 +1,95 @@
+{
+  "id": "ex-report",
+  "example": true,
+  "name": ["Отчёт по таблице продаж", "Report from a sales spreadsheet"],
+  "sub": [
+    "Анализ прикреплённой таблицы в чате, готовый отчёт в PDF и график на `Widgets`.",
+    "Spreadsheet analysis in chat, a finished PDF report and a chart kept on `Widgets`."
+  ],
+  "min": 3,
+  "what": [
+    "Отчёт по таблице — это анализ файла с данными, прикреплённого в чате. Ouroboros сравнивает показатели, присылает готовый PDF и строит график, который можно закрепить на странице `Widgets`.",
+    "A spreadsheet report turns a data file attached in chat into an analysis. Ouroboros compares your numbers, sends back a finished PDF and draws a chart you can pin on `Widgets`."
+  ],
+  "need": [
+    [
+      "Файл таблицы (например, `sales.xlsx`) или изображение с данными на компьютере.",
+      "A spreadsheet file (such as `sales.xlsx`) or data image on your computer."
+    ]
+  ],
+  "when": [
+    [
+      "Нужно сравнить показатели в таблице, не составляя формулы вручную.",
+      "You want to compare spreadsheet numbers without writing manual formulas."
+    ],
+    [
+      "Нужен готовый отчёт в PDF, который можно посмотреть и скачать из чата.",
+      "You want a finished PDF report to preview and download straight from chat."
+    ],
+    [
+      "Нужно закрепить график или таблицу на странице `Widgets`.",
+      "You want to keep a chart or table pinned on your `Widgets` page."
+    ]
+  ],
+  "steps": [
+    {
+      "t": ["Приложите таблицу и напишите запрос", "Attach the file and ask"],
+      "p": [
+        "Нажмите `+` → `Attach file` или перетащите sales.xlsx в чат. Напишите: «Сравни продажи с прошлым месяцем и сделай короткий отчёт в PDF.» и нажмите `Send`.",
+        "Click `+` → `Attach file` or drag sales.xlsx into chat. Type: “Compare sales with last month and make a short PDF report.” Then click `Send`."
+      ]
+    },
+    {
+      "t": ["Получите готовый PDF в чате", "Receive the PDF in chat"],
+      "p": [
+        "После завершения задачи Ouroboros прикрепит в чате файл `report.pdf` и напишет короткий итог. Нажмите на файл, чтобы открыть его или скачать.",
+        "When the task finishes, Ouroboros attaches `report.pdf` in chat with a brief summary. Click the file to preview or download the report."
+      ]
+    },
+    {
+      "t": ["Попросите график и закрепите его", "Request a chart and keep it"],
+      "p": [
+        "Попросите показать показатели на графике или в таблице. Когда появится карточка с данными, нажмите `Keep on Widgets`, чтобы закрепить её на странице `Widgets`.",
+        "Ask to show the numbers as a chart or table. When the data card appears, click `Keep on Widgets` to pin it on your `Widgets` page."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Прикреплённые файлы отправляются только после нажатия `Send`.",
+      "Attached files upload only after you click `Send`."
+    ],
+    [
+      "Кнопка `Keep on Widgets` закрепляет графики и таблицы, а интерактивные мини-программы сохраняются кнопкой `Make it a skill`.",
+      "`Keep on Widgets` pins chart and table cards, while interactive app cards use `Make it a skill` instead."
+    ],
+    [
+      "Убрать закреплённую карточку с данными можно кнопкой `Undo` в чате или через `⋯` → `Remove` на странице `Widgets`.",
+      "You can unpin a data card with `Undo` in chat or `⋯` → `Remove` on the `Widgets` page."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["Прикреплённая таблица не дошла до задачи", "The attached spreadsheet did not reach the task"],
+      "a": [
+        "Файл загрузился, но не попал в задачу. Положите таблицу в папку на странице [[files|`Files`]] и попросите прочитать её оттуда.",
+        "The file uploaded but did not reach the task. Put the spreadsheet in a folder on the [[files|`Files`]] page and ask Ouroboros to read it from there."
+      ]
+    },
+    {
+      "q": [
+        "На карточке с данными нет кнопки `Keep on Widgets`",
+        "There is no `Keep on Widgets` button on the data card"
+      ],
+      "a": [
+        "Ouroboros сделал интерактивную мини-программу, а не график. Нажмите `Make it a skill`, чтобы сохранить её на странице [[widgets|`Widgets`]].",
+        "Ouroboros built an interactive app card rather than a chart. Click `Make it a skill` to save it on [[widgets|`Widgets`]] as a skill."
+      ]
+    }
+  ],
+  "rel": ["files", "widgets", "work", "project"],
+  "keys": [
+    "аналитика, эксель, csv, презентация, дашборд, диаграмма, выгрузка",
+    "excel, csv, analytics, dashboard, export, visualization, deck"
+  ]
+}
