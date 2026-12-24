@@ -554,7 +554,9 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, tool
             toolGaps.open(deliveryGap || event?.failedSetup === true, recover || !before ? null : cover);
             return { first, reconnect, reopened, flight, current };
         },
-        // Whether a whole newest page begun for this return answers it: one it starts, or one still to come.
+        // Whether a whole newest page answers this return: one begun for it (or owed to the first open), or a recovery's,
+        // owed until it lands. A page asked for before it may be older than what was asked since, and a hide drops the
+        // quiet read that waits behind it.
         back() {
             if (!catchUp.newestRequest) return true;  // the first snapshot itself will be new enough
             // A return during connection setup leaves its debt for the first open. One already deferred from
@@ -565,12 +567,11 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, tool
             const gap = catchUp.owed, proof = claim();  // a quiet read not yet sent goes as this one, and stays quiet
             // Kept frames are the present, as in a room that stayed on screen, while the socket is heard: only what was
             // missed or failed is read. A newest page still on its way answers for itself unless it fails.
-            const kept = !gap && !proof && ws.heardLately?.() !== false, page = kept && inFlight();
+            const kept = !gap && !proof && ws.heardLately?.() !== false, out = inFlight(), page = kept && out;
             if (kept && !page && succeeded()) return false;
             const reason = catchUp.reconnectOwed ? 'reconnect' : 'resume', read = current => check(reason, current);
-            // Older physical work may finish painting, but only its successor can pay for this return.
             start(page ? current => page.then(() => succeeded() || current() && read(current)) : read, visit(), gap ? reason : '');
-            return !page;
+            return !out || catchUp.owed;
         },
     };
 }

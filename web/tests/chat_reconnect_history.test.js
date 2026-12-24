@@ -878,6 +878,16 @@ const QUIET_CUTS = {
         await until(() => r.reads.length === 2);
         cover(); await quiet();
     },
+    'a page asked for before it was still out when the socket fell silent': async (r, cover, uncover) => {
+        const earlier = r.hold('newest');
+        r.setHeard(false);
+        cover(); uncover();  // over a silent socket the return reads the newest page
+        await until(() => r.reads.length === 2);
+        await endCard(r);
+        cover(); uncover(); await quiet(); cover();  // the next one waits behind that page, and the hide drops it
+        earlier(); await quiet();
+        r.setHeard(true);
+    },
 };
 for (const [cut, make] of Object.entries(QUIET_CUTS)) test(`a quiet read is asked again by the return: ${cut}`, async (t) => {
     const children = [];
@@ -889,7 +899,7 @@ for (const [cut, make] of Object.entries(QUIET_CUTS)) test(`a quiet read is aske
     const nav = mainNavigation(t, r, 'Settings');
     const [cover, uncover] = cut.startsWith('Main was left') ? [nav.away, nav.back] : [() => r.setHidden(true), () => r.setHidden(false)];
     let hiddenAt;
-    await make(Object.assign(r, { children }), () => { cover(); hiddenAt = r.reads.length; });
+    await make(Object.assign(r, { children }), () => { cover(); hiddenAt = r.reads.length; }, uncover);
     assert.equal(r.reads.length, hiddenAt, 'nothing is asked while nobody sees it');
     uncover();
     await pause(1100);
