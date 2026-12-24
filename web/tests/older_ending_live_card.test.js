@@ -229,7 +229,7 @@ test('late answer delivery repaints only the shown ending of the same attempt, w
     const delayedFailed = { ...failed, revision: T2, ts: '2026-11-18T12:00:01.000000+00:00' };
     await withChat(async (log, _chat, card, { read, messages }) => {
         // The room already holds this work's narration and one answer, as on the browser path.
-        // A bare Failed ending has no activity to keep a card mounted once it becomes Done.
+        // A bare Stopped ending has no activity to keep a card mounted once it becomes Done.
         const work = 'Checking the trail map.';
         await read([
             { role: 'assistant', task_id: TASK, task_attempt: 2, ts: T1, history_id: 'progress',
@@ -239,9 +239,9 @@ test('late answer delivery repaints only the shown ending of the same attempt, w
                 history_id: 'answer', delivery_id: recovery.delivery_id, text: SECOND },
         ]);
         const mounted = card();
-        assert.ok(mounted?.isConnected && !mounted.hidden, 'the Failed card is already shown');
+        assert.ok(mounted?.isConnected && !mounted.hidden, 'the Stopped card is already shown');
         const chip = mounted.querySelector('[data-live-phase]');
-        assert.equal(chip.textContent, 'Failed');
+        assert.equal(chip.textContent, 'Stopped');
         mounted.querySelector('[data-live-disclosure]').click();
         assert.equal(mounted.dataset.expanded, '1');
         const timeline = mounted.querySelector('[data-live-timeline]');

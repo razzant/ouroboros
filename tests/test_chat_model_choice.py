@@ -669,7 +669,8 @@ def test_admission_stamps_owner_roots_only(room, extra, stamp):
     assert task.get("metadata", {}).get("lead") == (LEAD if stamp else None)
 
 
-def test_a_messengers_work_takes_its_projects_model_and_tier_and_nothing_of_the_main_chats(room):
+@pytest.mark.parametrize("writer", [None, "owner", "consciousness"])
+def test_a_messengers_work_takes_its_projects_model_and_tier_and_nothing_of_the_main_chats(room, writer):
     from ouroboros.composer_cognition import _update_room
 
     root, client = room
@@ -678,21 +679,48 @@ def test_a_messengers_work_takes_its_projects_model_and_tier_and_nothing_of_the_
     client.post("/api/owner/chat-model", json={**CHOSEN, "project_id": "alpha"})
     _update_room(root, "alpha", lambda row: row.update(processing_choice="fast"))
     place = {"presence_binding_authority": {"binding_id": "place"}}
-    inside = {"id": "inside", "project_id": "alpha", "metadata": dict(place)}
+    inherited = dict(place, schedule_writer_kind=writer) if writer else place
+    fresh = {"id": "inside", "source": "presence_promote", "project_id": "alpha"}
+    inside = dict(fresh, metadata=dict(inherited))
+    fast = {"source": "room", "tier": "fast"}
     route_choice.capture_lead(inside, root)
-    assert inside["metadata"] == {**place, "lead": LEAD, "processing": {"source": "room", "tier": "fast"}}
+    assert inside["metadata"] == {**inherited, "lead": LEAD, "processing": fast}
+    for lead, tier in ((LEAD, fast), ({**LEAD, "source": "owner_words", "cited": "a verified choice"}, fast),
+                       ({**LEAD, "source": "owner_press", "cited": "a verified press"}, fast),
+                       ({"source": "mind", "model": OPUS, "use_local": False}, None), ({"source": "main"}, None)):
+        selected = dict(fresh, metadata={**inherited, "lead": lead})
+        route_choice.capture_lead(selected, root)
+        assert selected["metadata"]["lead"] == lead and selected["metadata"].get("processing") == tier
+    retry = dict(fresh, _attempt=2, metadata={**inherited, "lead": LEAD})
+    route_choice.capture_lead(retry, root)
+    assert "processing" not in retry["metadata"]
     outside = {"id": "outside", "metadata": dict(place)}
     route_choice.capture_lead(outside, root)
     assert outside["metadata"] == place
-    # A Project on my human's routing rules gives a place's work its ordinary model, not the rules: they are for owner work.
-    ordinary = {key: LEAD[key] for key in ("model", "use_local")}
+    # A schedule's lineage still carries the routing policy's first-admission facts.
+    ordinary = {"model": "vendor/model", "use_local": False}
     _update_room(root, "alpha", lambda row: row.update(
         model_choice={"kind": "rules", "fallback": {"kind": "model", **ordinary}, "fallback_copied": True}))
-    ruled, owned = {"id": "ruled", "project_id": "alpha", "metadata": dict(place)}, {"id": "owned", "project_id": "alpha"}
+    ruled, owned = dict(fresh, metadata=dict(inherited)), {"id": "owned", "project_id": "alpha"}
     route_choice.capture_lead(ruled, root)
     route_choice.capture_lead(owned, root)
-    assert ruled["metadata"]["lead"] == owned["metadata"]["lead"] == {**LEAD, "copied": True}
-    assert "model_routing" not in ruled["metadata"] and "model_routing" in owned["metadata"]
+    assert ruled["metadata"]["lead"] == owned["metadata"]["lead"] == {"source": "room", **ordinary, "copied": True}
+    assert ("model_routing" in ruled["metadata"]) is bool(writer)
+    assert "model_routing" in owned["metadata"]
+    for local in (False, True):
+        route = normalize_model_choice({"kind": "model", **ordinary, "use_local": local})
+        lead = {"source": "owner_words", "model": route["model"], "use_local": route["use_local"], "cited": "verified"}
+        selected = dict(fresh, metadata={**inherited, "lead": lead})
+        route_choice.capture_lead(selected, root)
+        assert selected["metadata"]["lead"] == lead and selected["metadata"].get("processing") == (None if local else fast)
+    if writer:
+        scheduled = {**inherited, "schedule_id": "source-schedule"}
+        occurrence = dict(fresh, source="task_followup", metadata=dict(scheduled))
+        route_choice.capture_lead(occurrence, root)
+        assert occurrence["metadata"]["processing"] == fast and "model_routing" in occurrence["metadata"]
+        occurrence_with_lead = dict(occurrence, metadata={**scheduled, "lead": {"source": "main"}})
+        route_choice.capture_lead(occurrence_with_lead, root)
+        assert occurrence_with_lead["metadata"]["processing"] == fast
 
 
 def test_a_separately_started_root_reads_its_destination_on_its_own_admission(room):

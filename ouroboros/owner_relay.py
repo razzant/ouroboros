@@ -279,22 +279,19 @@ def retain_owner_message(ctx, row=None, *, client_message_id="", source_ref=None
 def quote_rows(ctx, handles) -> tuple[list, str]:
     if handles == []:
         return [], ""  # An unquoted note reads no owner source or account snapshot.
-    held = held_owner_messages(ctx)
-    from ouroboros.owner_words import REPLY_TARGET, _chat_ref, _reply_bodies, _tree_words, owner_place_accounts
+    from ouroboros.delegated_owner_projection import _reply_bodies
+    from ouroboros.owner_words import REPLY_TARGET, _chat_ref, _tree_words, owner_place_accounts
     from ouroboros.tool_access import canonical_data_root
     root = canonical_data_root(ctx)
     accounts = partial(owner_place_accounts, snapshots={})
-    current = {}
-    for handle, row in held.items():
-        source_root = row.get("_owner_source_root") or root
-        if quotable_owner_row(row, source_root, accounts=accounts):
-            current[handle] = row
+    current = {handle: row for handle, row in held_owner_messages(ctx).items()
+               if quotable_owner_row(row, row.get("_owner_source_root") or root, accounts=accounts)}
     if not isinstance(handles, list) or any(not isinstance(h, str) or h not in current for h in handles):
         return [], "QUOTE_NOT_HELD: choose only held owner handles: " + json.dumps(list(current), ensure_ascii=False)
     from ouroboros.chat_references import has_source
     selected, captured, targets = list(dict.fromkeys(handles)), {}, {}
-    if any(isinstance(reply := current[h].get("reply_to"), dict) and reply.get("excerpt")
-           and not has_source(current[h].get("_owner_reply_target")) for h in selected):
+    if any(isinstance(reply := current[h].get("reply_to"), dict) and not has_source(current[h].get("_owner_reply_target"))
+           and (reply.get("excerpt") or reply.get("kind") == "peer_letter") for h in selected):
         rows = _tree_words(ctx)[0]  # already captured words, never a new history read
         captured = {row["ref"]: row for row in rows if row["source"] != REPLY_TARGET}
         targets = _reply_bodies(rows)
@@ -302,20 +299,24 @@ def quote_rows(ctx, handles) -> tuple[list, str]:
     for handle in selected:
         row = current[handle]
         source = captured.get(_chat_ref(row) if row.get("client_message_id") else handle, {})
-        row = with_answer_limits(_with_captured_reply(row, source.get("reply_citation"), targets), limits)
-        quotes.append(owner_quote(root, row, address=handle))
+        full = _with_captured_reply(row, source.get("reply_citation"), targets)
+        quotes.append(owner_quote(root, with_answer_limits(full, limits), address=handle))
     return quotes, ""
 
 
 def _with_captured_reply(row: dict, citation, targets: dict) -> dict:
-    """Attach this same selection's already captured body without changing the canonical owner row's identity."""
-    from ouroboros.owner_words import _carried_selection, _same_selection
+    """Attach this passage's or letter part's already captured body without changing the canonical row's identity."""
+    from ouroboros import peer_letter_reply as peer_reply
+    from ouroboros.delegated_owner_projection import _carried_selection, _reply_body_key, same_passage
 
+    original = row.get("reply_to") or {}
+    if isinstance(original, dict) and peer_reply.is_key(original.get("address")):  # a letter part has no passage
+        body = targets.get(_reply_body_key(original["address"]), {})  # its acceptance capture for that exact key
+        return {**row, "_owner_reply_target": peer_reply.complete_target(original, body)} if takes_source(row, body) else row
     selection = _carried_selection(citation, targets, attachments=True)
     if selection and (selection.get("text") or selection.get("attachments")):
         selection.update({k: citation[k] for k in ("role",) if citation.get(k)})
-        original = row.get("reply_to") or {}
-        if _same_selection({**original, "author": original.get("author") or original.get("author_label")}, selection):
+        if same_passage({**original, "author": original.get("author") or original.get("author_label")}, selection):
             selection["author"] = original.get("author") or original.get("author_label") or selection["author"]
             return {**row, "_owner_reply_target": selection}
     return row
@@ -327,6 +328,7 @@ def owner_quote(root, row: dict, *, address: str = "") -> dict:
                                         late_quiz_input, living_card_input, press_record, row_source)
     from ouroboros.owner_quiz import late_answer_ref, recorded_answer_frame, resolved_late_quiz
     from ouroboros.owner_words import answered_card_source
+    from ouroboros import peer_letter_reply as peer_reply
     from ouroboros.projects_registry import list_reserved_projects
     root = row.get("_owner_source_root") or root
     labels = {int(p["chat_id"]): p["name"] for p in list_reserved_projects(root)}
@@ -337,13 +339,13 @@ def owner_quote(root, row: dict, *, address: str = "") -> dict:
                         "client_message_id": str(row.get("client_message_id") or "")},
              "owner_row": copy.deepcopy(_uncarried(row))}
     reply = row.get("_owner_reply_target") or row.get("reply_to")
-    if root and (any(row.get(k) for k in ("late_answer", "card_press", "card_delivery")) or isinstance(reply, dict) and reply.get("excerpt")):
+    peer = isinstance(reply, dict) and peer_reply.is_key(reply.get("address"))
+    if root and (any(row.get(k) for k in ("late_answer", "card_press", "card_delivery")) or peer or isinstance(reply, dict) and reply.get("excerpt")):
         quote["owner_row"].setdefault("_owner_source_root", str(root))
     if isinstance(reply, dict) and reply:
         from ouroboros.chat_references import stored_reply
-        # What the room, history and every client read of the relay (``relay.reply_to``, each ``quotes[i].reply_to``)
-        # is the preview alone; the selected passage's source stays on the internal owner row, beside its words.
-        quote["reply_to"] = stored_reply(copy.deepcopy(reply))
+        # Clients and history get just the preview. Captured words stay on the internal owner row.
+        quote["reply_to"] = stored_reply(copy.deepcopy((row.get("reply_to") or peer_reply.public_target(reply)) if peer else reply))
     if late := late_answer_ref(row.get("late_answer")):
         block = resolved_late_quiz(root, late)
         fact = late_quiz_input(late, block)
@@ -527,11 +529,14 @@ def with_reply_source(row: dict, root=None, *, again: bool = False, whole: bool 
     and preview, claiming no words. No Reply or a locator alone (work card, late result) is unchanged. An ordinary
     Reply marked ``unresolved`` is reread only ``again`` and at an exact row address. A recovered ``unresolved`` or
     whole-message frame takes the reader's author label if the reference kept none."""
+    from ouroboros import peer_letter_reply as peer_reply
     from ouroboros.chat_references import exact_row_address, has_source
     from ouroboros.dialogue_provenance import excerpt_citation
     from ouroboros.owner_words import reply_target
 
     reply, root = row.get("_owner_reply_target") or row.get("reply_to"), row.get("_owner_source_root") or root
+    if isinstance(reply, dict) and peer_reply.is_key(reply.get("address")):
+        return {**row, "_owner_reply_target": peer_reply.target(root if again or SOURCE_AVAILABLE not in reply else None, reply)}
     if root is None or not isinstance(reply, dict) or not (excerpt_citation(reply) or whole and (
             SOURCE_AVAILABLE in reply or not has_source(reply))):  # an ordinary Reply: a live frame's, no body held
         return row
@@ -565,6 +570,7 @@ def _quote_body(row: dict, line: str, living: dict | None = None, root=None, *,
                                         submitted_fields_line, unrecorded_entry_input, wordless_press)
     from ouroboros.dialogue_provenance import excerpt_citation
     from ouroboros.owner_words import OWNER_PRESS, answered_card_source
+    from ouroboros.reply_source import quote_context
 
     root = row.get("_owner_source_root") or root
     living = card_input(row, root) if living is None else living
@@ -587,10 +593,7 @@ def _quote_body(row: dict, line: str, living: dict | None = None, root=None, *,
     reply = row.get("_owner_reply_target") or row.get("reply_to")
     if isinstance(reply, dict) and reply:
         reply = reply if cited else with_reply_source(row, root).get("_owner_reply_target") or reply  # a passage's source
-        shown = {key: value for key, value in reply.items() if key != "excerpt" and not (cited and key == "text")}
-        body += ("\n[Host reference: the message these owner words reply to; context, not the owner's words"
-                 + ("; its words stand in its Reply source row above]\n" if cited is True else "]\n")
-                 + json.dumps(shown, ensure_ascii=False) + (f"\n{cited}" if isinstance(cited, str) and cited else ""))
+        body += quote_context({k: v for k, v in reply.items() if k != "excerpt"}, cited)
         if citation := excerpt_citation(reply):
             body += "\n" + citation
     if card and card.get("text") and not row.get("late_answer"):
@@ -824,7 +827,7 @@ def words_unseen_in(ctx: Any, text: Any) -> list[dict[str, Any]]:
     a stamp with its time (``_stamp_blocks``: the words whole at the block's head, never a substring of the text).
     Never the whole stamp: a row's source, and a referenced row's date, may change for a reader that did see it.
     A text with no stamp at all (unreadable, or rendered without words) holds no row: every row is unseen."""
-    from ouroboros.owner_words import REPLY_TARGET, _earlier_refs, work_words
+    from ouroboros.owner_words import REPLY_TARGET, _earlier_refs, named_parts, work_words
 
     rows = [row for row in work_words(ctx)[0] if row.get("source") != REPLY_TARGET]
     text = str(text or "")
@@ -837,7 +840,7 @@ def words_unseen_in(ctx: Any, text: Any) -> list[dict[str, Any]]:
         return bool(words) and any(when == row["ts"] and (block == words or block.startswith(words + "\n"))
                                    for when, block in blocks)
 
-    return [row for row in rows if not (seen and held(row))]
+    return named_parts([row for row in rows if not (seen and held(row))])
 
 
 def inject_carried(ctx, entry: dict, messages: list) -> list:
@@ -1260,14 +1263,15 @@ def _inherited_selection(field: dict, address: str, row: dict, *, earlier_ref: s
     """The birth-time citation a later source can complete, only for that same owner row and selection: an exact
     physical row's by its digest, else the legacy lookup by the reference its carrier printed, then the earlier one."""
     from ouroboros.chat_references import has_source
-    from ouroboros.owner_words import _carrier_ref, _same_selection
+    from ouroboros.delegated_owner_projection import same_passage
+    from ouroboros.owner_words import _carrier_ref
 
     inherited = (field.get(("row_sha256", owner_row_identity(row)["row_sha256"]))  # a field's rows are never empty
                  or field.get(_carrier_ref(row, canonical=address)) or field.get(earlier_ref) or {})
     citation = inherited.get("reply_citation") or {}
     target = row.get("_owner_reply_target")
     if (has_source(target) and citation.get("reply_view") == "unread" and citation.get("excerpt")
-            and inherited.get("text") == owner_text(row) and _same_selection(citation, target)):
+            and inherited.get("text") == owner_text(row) and same_passage(citation, target)):
         return inherited
     return {}
 
@@ -1283,8 +1287,8 @@ def _pristine_form(ctx, row: dict, targets: dict | None = None) -> tuple:
     message the row replies to (``REPLY_ADDRESS``) rides beside it too, by that address with its body where this set
     holds one: what it answers, never part of its address nor any authority."""
     from ouroboros.answer_facts import REBUILT_ANSWER_STAMP, accepted_answer_stamp, card_reference
-    from ouroboros.delegated_owner_projection import REPLY_ADDRESS, WORK_CARD_REPLY
-    from ouroboros.owner_words import _carried_selection, _reply_body_key
+    from ouroboros import peer_letter_reply as peer_reply
+    from ouroboros.delegated_owner_projection import REPLY_ADDRESS, WORK_CARD_REPLY, _carried_selection, _reply_body_key
 
     ref, client = str(row.get("ref") or ""), ""
     chat_id = _row_chat_id({"chat_id": getattr(ctx, "current_chat_id", None)})
@@ -1303,8 +1307,7 @@ def _pristine_form(ctx, row: dict, targets: dict | None = None) -> tuple:
         pristine["_owner_reply_target"] = card  # the accepted reference is not a byte of the rebuilt owner row
     elif (whole := row.get(REPLY_ADDRESS)) and "answer_input" not in row:
         body = (targets or {}).get(_reply_body_key(whole)) or {}
-        pristine["_owner_reply_target"] = {"address": whole, **{key: copy.deepcopy(body[key]) for key in (
-            "author", "text", "attachments") if body.get(key)}}
+        pristine["_owner_reply_target"] = peer_reply.restored_target(whole, copy.deepcopy(body))
     if "answer_input" in row or row["source"] in ("owner_press", "owner_card_input"):
         fact = row.get("answer_input") or {}
         address = fact.get("reply_address")
@@ -1333,10 +1336,9 @@ def _rows_to_carry(ctx, root) -> list:
     targets alone and context kept by the root alone. Carriage comes from ``member_carriage``; quotes use the held
     row without carriage or its recorded form. Identities are physical digests, else current and earlier addresses/refs.
     Copy events name shared words (``started_words``); rebuilt whole-Reply proofs stay outside the raw owner row."""
-    from ouroboros.delegated_owner_projection import AUTHORED_SOURCE, copy_facts
+    from ouroboros.delegated_owner_projection import AUTHORED_SOURCE, _reply_bodies, _reply_body_key, copy_facts
     from ouroboros.owner_mailbox import member_carriage
-    from ouroboros.owner_words import (REPLY_TARGET, _carrier_ref, _deduped, _earlier_refs, _held_words, _reply_bodies,
-                                      _reply_body_key, _tree_words)
+    from ouroboros.owner_words import REPLY_TARGET, _carrier_ref, _deduped, _earlier_refs, _held_words, _tree_words
 
     held = held_owner_messages(ctx)
     by_ref, by_hash, passive = {}, {}, set()

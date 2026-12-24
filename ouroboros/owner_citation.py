@@ -347,9 +347,11 @@ def _shown_view(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any, s
     """One shown row as Safety reads it, with what is known of its later life (``since``), and what it takes of the request
     beside that sentence: a row that was accepted once is not left out when the sentence grows."""
     from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, OWNER_PRESS
+    from ouroboros.peer_letter_reply import with_letter_once
     from ouroboros.presence_message_facts import posted_via_app
 
-    item, message = _corpus_item(ctx, address, row, accounts), _mapping(_mapping(row.get("transport")).get("message"))
+    item = with_letter_once(_corpus_item(ctx, address, row, accounts))
+    message = _mapping(_mapping(row.get("transport")).get("message"))
     said = {OWNER_PRESS: "their press of an offered option on the card in reply_to, with no words of their own (the label "
                          "belongs to the card)", "owner_quiz_answer": "their answer to the card in reply_to; the card is not "
                          "their wording", "place_owner": "a message from their confirmed account"}.get(item["source"], "their message")

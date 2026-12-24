@@ -38,9 +38,10 @@ from .lib.telegram_state import (
     _silent_progress, _set_silent_msg, _clear_silent_msg, _subagent_cards_enabled,
     _mirror_progress_enabled, _render_subagent_card, _reply_wait_here, _data_dir,
     _load_runtime_state, _child_row_held_for_root, _child_final_report,
-    _mirror_options, _owner_message_seen, _owner_ingress_fields, _confirmed_edit,
+    _mirror_options, _native_tables, _owner_message_seen, _owner_ingress_fields, _confirmed_edit,
     _quiet_progress, _reply_target, _reply_ingress_transport, _carried_here, _bridged,
 )
+from .lib.telegram_rich import rich_message_parts
 from .lib import telegram_i18n, telegram_inbound, telegram_mind, telegram_pairing, telegram_places, telegram_quiz
 from .lib.telegram_origin import origin_label
 from .lib.telegram_health import _collect_health, _build_menu_tasks
@@ -1049,7 +1050,7 @@ def _make_outbound(api, cue: TypingCue | None = None):
 
             # Card-internal host rows: the web shows them inside a task card, and
             # this transport has none. A child's row stays out while its root is
-            # unfinished (the lifecycle bubble above keeps saying `failed`, the
+            # unfinished (the lifecycle bubble above keeps its ending's word, the
             # root accounts for its children). A root's own placed row is an
             # ordinary progress note here and follows the progress toggle below.
             if _child_row_held_for_root(api, event):
@@ -1104,10 +1105,11 @@ def _make_outbound(api, cue: TypingCue | None = None):
             if not text:
                 return
             client = _telegram_client(api, event, chat_id)
-            # Honor the host's markdown hint: plain text (markdown=False) is sent
-            # verbatim so literal *, _, `, [] aren't mis-parsed as Telegram
-            # formatting; an absent/True hint renders markdown→HTML as before.
+            # Honor the host's markdown hint: plain text (markdown=False) is sent verbatim so literal *, _, `, []
+            # aren't mis-parsed as Telegram formatting; an absent/True hint renders markdown→HTML as before.
             parse_mode = "" if completion_summary or relayed or event.get("markdown") is False else "HTML"
+            native = (rich_message_parts(text, getattr(client, "text_limit", 4096))
+                      if parse_mode and _native_tables(event, chat_id, text) else [])  # none without a table
 
             # Silent mode mutes each authored message and the final answer, each its own message, and technical
             # progress, the host's typed notes included; only a one-message progress note is tracked, for the next
@@ -1140,7 +1142,8 @@ def _make_outbound(api, cue: TypingCue | None = None):
                                 _set_silent_msg(api, client.bot_id, chat_id, tracked_msg_id,
                                                 episode=episode, positions=positions, editing=True)
                             return
-                    msg_id = await client.send_message(chat_id, text, parse_mode=parse_mode, **({"disable_notification": True} if quiet else {}))
+                    msg_id = await (client.send_rich_parts(chat_id, native, disable_notification=quiet) if native else client.send_message(
+                        chat_id, text, parse_mode=parse_mode, **({"disable_notification": True} if quiet else {})))
                     if msg_id:
                         delivered()
 

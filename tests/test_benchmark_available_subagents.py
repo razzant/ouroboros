@@ -1006,6 +1006,42 @@ def test_editbench_seed_disables_but_records_effective_main_actor(tmp_path, monk
     assert "OUROBOROS_MODEL_HEAVY" not in payload
 
 
+def test_editbench_seed_omits_installation_routing_record(tmp_path, monkeypatch):
+    from devtools.benchmarks.editbench import run_editbench
+
+    model = "openrouter::test/bench"
+    router = {"model": "openrouter::test/router", "use_local": False}
+    live_settings = {
+        "OUROBOROS_MODEL": "openrouter::test/main",
+        "OUROBOROS_MODEL_LIGHT": "openrouter::test/light",
+        "OUROBOROS_EFFORT_TASK": "high",
+        "TOTAL_BUDGET": 17.0,
+        "OUROBOROS_MODEL_ROUTING": {
+            "policy": {
+                "router": "test-skill:route", "rules": "Synthetic routing rules", "evaluator": router,
+                "options": [{"id": "lead", "name": "Lead", "model": "openrouter::test/main", "use_local": False}],
+                "default": "lead", "reads": [],
+            },
+            "tool_models": {"test-skill": {"model": "openrouter::test/tool", "use_local": False, "reads": []}},
+            "approvals": {"router:test-skill:route": {"recipient": {"origin": "https://router.invalid"}}},
+            "revision": "synthetic-revision",
+            "policy_version": "synthetic-version",
+        },
+    }
+    fake_home = tmp_path / "home"
+    source = fake_home / "Ouroboros" / "data" / "settings.json"
+    source.parent.mkdir(parents=True)
+    source.write_text(json.dumps(live_settings), encoding="utf-8")
+    monkeypatch.setattr(run_editbench.pathlib.Path, "home", lambda: fake_home)
+
+    path = run_editbench._seed_settings(tmp_path / "isolated", model=model)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert "OUROBOROS_MODEL_ROUTING" not in payload
+    assert payload["OUROBOROS_MODEL"] == payload["OUROBOROS_MODEL_FALLBACKS"] == model
+    for key in ("OUROBOROS_MODEL_LIGHT", "OUROBOROS_EFFORT_TASK", "TOTAL_BUDGET"):
+        assert payload[key] == live_settings[key]
+
+
 @pytest.mark.parametrize("effort", ["", "low", "max"])
 def test_new_benchmark_settings_drop_retired_review_keys_and_keep_pool(effort):
     model = "vendor/measured"

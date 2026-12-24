@@ -92,10 +92,13 @@ def _subtask_outcome_summary(data: Dict[str, Any], receipts: list | None = None,
     data = project_task_output_readers(data)
     summary: Dict[str, Any] = {"outcome_axes": normalize_outcome_axes(data)}
     if isinstance(recovery := data.get("finalization_recovery"), dict):
+        from ouroboros.outcome_ending import stopped_by
         from ouroboros.project_dialogue import outcome_phase
 
-        # Preserve historical axes; the same current ending as the card travels beside them.
-        summary.update(finalization_recovery=dict(recovery), outcome_phase=outcome_phase(data, {}))
+        # Preserve historical axes; the same current ending as the card travels beside them, and who ended a Stopped one.
+        who = stopped_by(data)
+        summary.update(finalization_recovery=dict(recovery), outcome_phase=outcome_phase(data, {}),
+                       **({"stopped_by": who} if who else {}))
     if isinstance(data.get("execution_observation"), dict):
         summary["execution_observation"] = dict(data["execution_observation"])
     summary.update(holds_for_reader(data, reader, reader_dispatch=dispatch))

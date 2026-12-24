@@ -537,9 +537,8 @@ def _single_file_subject(tmp_path, path: str, source: bytes):
 @pytest.mark.parametrize("path, row", TARGET_ROWS)
 def test_a_tool_less_reviewer_without_the_snapshot_gets_the_target_row_of_the_touched_file(tmp_path, monkeypatch,
                                                                                          path, row):
-    """The target's chapter-1 tree row for a touched file (frozen here, verbatim) reaches a tool-less packet seat whose
-    snapshot was omitted, as on the pre-PR target: the selector excerpts the directory's lines naming a touched file.
-    A rule edited away in the directory turns this red."""
+    """A touched file's original directory row (frozen here verbatim) reaches a tool-less reviewer even when its
+    snapshot is omitted. Browser rows now open chapter 3. A rule lost from either list turns this red."""
     from ouroboros.tools import review as review_tool
 
     root = pathlib.Path(__file__).resolve().parents[1]
@@ -630,6 +629,7 @@ def test_a_chapter_opening_naming_a_touched_file_is_sent_once(tmp_path, monkeypa
 # from 102,600 (through 104,500). With this tree's code the target's documents give both from 101,500 and 102,550.
 UI_CONTRACTS = "docs/architecture/03-web-ui-pages-and-buttons.md#Navigation and shared UI contracts"
 DIRECTORY_ROWS = "docs/architecture/01-module-directory.md#opening block 2 (excerpt: its lines naming a touched file)"
+WEB_ROWS = "docs/architecture/03-web-ui-pages-and-buttons.md#opening block 2 (excerpt: its lines naming a touched file)"
 CI_TOPOLOGY = "docs/architecture/08-git-branching-ci-and-build.md#CI topology"
 # The change 0bd22b704587 (eleven files, ``scripts/context_gate.py`` among them), whose reviewer needs the CI trust
 # rules. The inline share alone left that section out over a band of route windows although the packet had room
@@ -676,14 +676,18 @@ def _source_section(root: pathlib.Path, address: str) -> str:
     return source[head.start():head.end() + following.start() if following else len(source)].strip()
 
 
-def _directory_rows(root: pathlib.Path, touched) -> list[str]:
-    """The module directory's own lines that name a touched file as a whole token (its path or its file name)."""
+def _directory_rows(root: pathlib.Path, address: str, touched) -> list[str]:
+    """The lines of the listing at ``address`` (the module directory, or chapter 3's list of browser modules) that name
+    a touched file as a whole token (its path or its file name), read from that chapter's own opening block. A packet
+    heads a listing only when it names one: no such line means a wrong address, never a unit that holds nothing."""
     import re
 
+    chapter, title = address.split("#", 1)
     names = {name for path in touched for name in (path, path.rsplit("/", 1)[-1])}
-    listing = (root / DIRECTORY_ROWS.split("#", 1)[0]).read_text(encoding="utf-8").splitlines()
-    return [line.strip() for line in listing
+    rows = [line.strip() for line in _opening_blocks(root, chapter)[int(title.split()[2]) - 1].splitlines()
             if any(re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", line) for name in names)]
+    assert rows, (address, sorted(names))
+    return rows
 
 
 def _lines(count: int, word: str) -> str:
@@ -763,7 +767,7 @@ def test_replayed_history_keeps_the_target_sections_and_directory_rows(tmp_path,
     for address in sections:
         unit = _delivered_unit(text, address)
         if address == DIRECTORY_ROWS:
-            assert [row.strip() for row in unit.splitlines()] == _directory_rows(root, files) != [], address
+            assert [row.strip() for row in unit.splitlines()] == _directory_rows(root, address, files), address
         else:
             assert unit == _source_section(root, address), address
     if CI_TOPOLOGY in sections:  # the rules this change is reviewed by: who runs keyless, what may hold credentials
@@ -775,6 +779,26 @@ def test_replayed_history_keeps_the_target_sections_and_directory_rows(tmp_path,
 
         [told] = [line for line in text.splitlines() if line.startswith(PACKET_LEFT_OUT)]
         assert f"`{UI_CONTRACTS}`" in told and DIRECTORY_ROWS not in told
+
+
+def test_a_change_to_a_stylesheet_and_a_browser_module_gets_the_rows_of_both_lists():
+    """A stylesheet's row stands in the module directory, a browser module's in the list that opens chapter 3, so one
+    change to both heads two excerpts: each carries exactly its own list's rows naming a touched file. The coverage
+    check reads each unit against that list: without any one of its rows the unit is not held, and a list that names no
+    touched file is an error, never a unit held for want of rows to compare."""
+    from ouroboros.tools.governance_context import governance_context
+
+    root, sheet, module = pathlib.Path(__file__).resolve().parents[1], "web/ui.css", "web/modules/chat_history.js"
+    files = (sheet, module)
+    text = governance_context(root, surface="commit", touched_paths=files, delivery="packet",
+                              usable_window_tokens=1_000_000).selected_inline
+    for address, path, other in ((DIRECTORY_ROWS, sheet, module), (WEB_ROWS, module, sheet)):
+        rows = [row.strip() for row in _delivered_unit(text, address).splitlines()]
+        assert rows == _directory_rows(root, address, files) == _directory_rows(root, address, [path]), address
+        assert _holds(root, text, address, files), address
+        assert not any(_holds(root, text.replace(row, ""), address, files) for row in rows), address
+        with pytest.raises(AssertionError):
+            _directory_rows(root, address, [other])
 
 
 MODULE_SIZE = "docs/development/03-module-size-and-complexity.md"
@@ -984,12 +1008,12 @@ def _opening_blocks(root: pathlib.Path, path: str) -> tuple:
 
 def _unit_fragments(root: pathlib.Path, head: str, touched) -> list | None:
     """What a packet heading a governance unit must hold of its source, for the units ``_unit_holds_its_source`` does
-    not read: a chapter's opening block as the selector cuts it, or the directory's own rows naming a touched file."""
+    not read: a chapter's opening block as the selector cuts it, or that block's own rows naming a touched file."""
     path, _, title = head.partition("#")
     if not title.startswith("opening block"):
         return None
     if "(excerpt: " in title:
-        return _directory_rows(root, touched)
+        return _directory_rows(root, head, touched)
     return [_opening_blocks(root, path)[int(title.split()[2]) - 1]]
 
 

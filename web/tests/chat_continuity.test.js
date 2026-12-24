@@ -132,14 +132,14 @@ test('durable detail terminality is narrow and outcome labels stay unchanged', (
             // #1110: an unfinished frame paints Working, and the KNOWN outcome
             // rides beside it as its own fact — the card states it in the chip
             // with `Finalizing…` next to it, instead of the whole frame having
-            // to claim `Failed` before the run is terminal.
+            // to claim `Stopped` before the run is terminal.
             assert.equal(summarizeChatLiveEvent(record).headline, 'Working');
             assert.equal(summarizeChatLiveEvent(record).observedOutcome,
-                status === 'failed' ? 'error' : 'done');
+                status === 'failed' ? 'cancelled' : 'done');
             // Logs is an event ledger, not a card chip: its row keeps the
             // outcome word this frame carries.
             assert.equal(summarizeLogEvent(record).headline,
-                status === 'failed' ? 'Failed' : 'Working');
+                status === 'failed' ? 'Stopped' : 'Working');
         }
     }
     assert.equal(isTerminalTaskDetail({
@@ -152,7 +152,7 @@ test('durable detail terminality is narrow and outcome labels stay unchanged', (
     }), true, 'failed/degraded');
     assert.equal(taskTerminalPhase({ status: 'completed' }), 'done');
     assert.equal(taskTerminalPhase({ status: 'cancelled' }), 'cancelled');
-    assert.equal(taskTerminalPhase({ status: 'failed' }), 'error');
+    assert.equal(taskTerminalPhase({ status: 'failed' }), 'cancelled');
 });
 
 // ---------------------------------------------------------------------------
@@ -231,8 +231,8 @@ test('history terminal truth requires a positive typed fact', () => {
 });
 
 test('typed terminal status is the phase authority even without a legacy status field', () => {
-    assert.equal(taskOutcomeSeverity({ task_terminal_status: 'failed' }), 'error');
-    assert.equal(taskTerminalPhase({ task_terminal_status: 'failed' }), 'error');
+    assert.equal(taskOutcomeSeverity({ task_terminal_status: 'failed' }), 'cancelled');
+    assert.equal(taskTerminalPhase({ task_terminal_status: 'failed' }), 'cancelled');
     assert.equal(taskOutcomeSeverity({ task_terminal_status: 'cancelled' }), 'cancelled');
     assert.equal(taskTerminalPhase({ task_terminal_status: 'completed' }), 'done');
 });

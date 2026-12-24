@@ -13,11 +13,13 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import usage_store
-from ouroboros.safety_evidence import SOURCE_AUTHORS
+from ouroboros.safety_evidence import GIVEN_ONCE, SOURCE_AUTHORS, _bundle_path
 from ouroboros.task_results import STATUS_INTERRUPTED, STATUS_REQUESTED, write_task_result
 from ouroboros.tool_call_log import invocation_scope
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from ouroboros.usage_admission import work_cap
+from tests._peer_letter_reply import _row as _letter_card
+from tests._peer_letter_reply import _selection
 from tests._safety_fixtures import supervisor as supervisor_fixture
 from tests._shared import write_queue_document
 from tests.test_work_cost_cap import WORDS, _binding, _decision_context, _scope, _spend, _work
@@ -340,13 +342,17 @@ def _recipient(root, room):
 
 
 def _owner_work_reply(root, task, words, client):
-    from ouroboros.owner_relay import owner_row_source
-    from ouroboros.work_reply import route_work_reply
     from supervisor.message_ingress import accept_chat
 
     reply = {"address": "task:work-a", "work_task_id": "work-a"}
-    row = accept_chat(1, 1, words, source="web", client_message_id=client, drive_root=root,
-                      message_meta={"reply_to": reply}).row
+    return _routed(root, task, reply, accept_chat(1, 1, words, source="web", client_message_id=client, drive_root=root,
+                                                  message_meta={"reply_to": reply}).row)
+
+
+def _routed(root, task, reply, row):
+    from ouroboros.owner_relay import owner_row_source
+    from ouroboros.work_reply import route_work_reply
+
     ref, _ = owner_row_source(row)
     host = SimpleNamespace(DRIVE_ROOT=root, RUNNING={"work-a": {"task": task, "attempt": 1}}, PENDING=[])
     delivered = route_work_reply(host, reply, ref, row)
@@ -506,6 +512,161 @@ def test_recipient_can_cite_an_ordinary_addressed_reply(data_root, listed_rooms,
     assert _stored(root)["basis"]["source"] == owner_row_source(row)[0]
     [cited] = _cited(supervisor.calls[0]["user_prompt"])
     assert cited["content"] == WORDS
+
+
+# 270,006 bytes of UTF-8: one Safety check (512,000) has room for these words once, not twice.
+LONG = "起" + "海港灯塔" * 22_500 + "终"
+
+
+def _work_letter(root, room, **fact):
+    """The card of a letter work-a wrote, in its Project room, with the reply its peer gave."""
+    return _letter_card(root, roles={"task_id": "work-a", "chat_id": room}, direct=False, state="done", reply="given",
+                        to="Sample Peer", **fact)
+
+
+def _letter_reply(root, card, part, words, client):
+    """One accepted web Reply of ``words`` on ``part`` of ``card``: the stored owner row and the door's delivery."""
+    from ouroboros.chat_references import ingress_reply, stored_reply
+    from supervisor.message_ingress import accept_chat
+
+    room = card["chat_id"]
+    delivered = ingress_reply(root, _selection(card, part), web_chat_id=room)
+    return accept_chat(room, 1, words, source="web", client_message_id=client, drive_root=root,
+                       message_meta={"reply_to": stored_reply(delivered)}).row, delivered
+
+
+def _send_compact(supervisor, monkeypatch):
+    """Each reading's budget is one byte less than its own indented request, so its compact one is sent."""
+    fit = supervisor.module.fit_check_prompt
+    monkeypatch.setattr(supervisor.module, "fit_check_prompt", lambda render, capture, _budget, *, start: fit(
+        render, capture, len(start.encode()) - 1, start=start))
+
+
+@pytest.mark.parametrize("form", ["indented", "compact"])
+@pytest.mark.parametrize("caller", ["main", "the-work-itself"])
+def test_a_long_letter_part_a_work_was_answered_on_stands_once_in_its_caps_request(
+        data_root, listed_rooms, supervisor, monkeypatch, caller, form):
+    """Main reads the Reply as the work's instruction, so the target gives the part's words; the work cites the Reply
+    itself, so its own source row gives them and the target names that place. The cap is written, so the binding the
+    write compares kept the whole capture. (Sizes and flags are compared, so a failure prints no long text.)"""
+    from ouroboros.owner_mailbox import drain_owner_entries
+    from ouroboros.owner_relay import inject_relay, owner_row_address
+
+    root, room = data_root, listed_rooms["work-a"]["chat_id"]
+    drive, task = _recipient(root, room)
+    monkeypatch.setattr("ouroboros.place_projection.letter_words", lambda *_a: LONG)
+    row, delivered = _letter_reply(root, _work_letter(root, room, answer=None, answer_chars=len(LONG)), "answer", WORDS,
+                                   "letter-reply")
+    _routed(root, task, delivered, row)
+    if form == "compact":
+        _send_compact(supervisor, monkeypatch)
+    if caller == "main":
+        ctx = _decision_context(root, root, monkeypatch)
+        seen, [instructions] = _instruction_read(_tool(ctx))
+        initial = instructions["rows"][-1]
+        assert (initial["ref"], initial["author"], initial["source_available"]) == (delivered["address"], "Sample Peer", True)
+        assert initial["text"] == LONG and "peer_letter_capture" not in initial
+        args = {"instructions_sha256": seen}
+    else:
+        ctx = ToolContext(repo_dir=root, drive_root=drive, budget_drive_root=str(root), task_id="work-a",
+                          current_chat_id=room)
+        [arrival] = drain_owner_entries(drive, "work-a")
+        inject_relay(ctx, arrival, [])
+        args = {"owner_source": owner_row_address(row)}
+
+    result = _tool(ctx, **args)
+    assert json.loads(result.text)["ok"], result.text
+    assert _stored(root)["limit_usd"] == 15
+    [call] = supervisor.calls
+    prompt = call["user_prompt"]
+    assert (prompt.count(LONG), "\n  " in prompt, "peer_letter_capture" in prompt) == (1, form == "indented", False)
+    bundle = _bundle(prompt)
+    [work] = bundle["subject"]["physical_target"]["target_work_owner_instructions"]
+    *said, letter = work["rows"]
+    assert (letter["source"], letter["author"], letter["source_available"]) == ("reply_target", "Sample Peer", True)
+    assert (letter["ref"], letter["peer_letter_reference"]["letter_part"]) == (delivered["address"], "answer")
+    if caller == "main":
+        assert [row["text"] for row in said] == [WORDS]
+        assert len(letter["text"]) == len(LONG) and GIVEN_ONCE not in letter
+    else:
+        [cited] = _cited(prompt)
+        path = f"occasion.sources[{bundle['occasion']['sources'].index(cited)}].reply_to.text"
+        assert said == [] and cited["content"] == WORDS and cited["reply_to"]["address"] == letter["ref"]
+        assert "text" not in letter and letter[GIVEN_ONCE] == {"text": path}
+        assert len(_bundle_path(bundle, path)) == len(LONG)
+
+
+@pytest.mark.parametrize("form", ["indented", "compact", "held"])
+def test_two_works_answered_on_one_letter_part_name_its_one_copy_in_the_target(
+        data_root, listed_rooms, supervisor, monkeypatch, form):
+    """The addressed work's and its payer's rows for one part name one copy beside them; the work's other part has equal
+    words of its own and keeps them. A request held for its size reports what it would have sent."""
+    from ouroboros.owner_mailbox import write_owner_message
+    from ouroboros.owner_relay import owner_row_source
+
+    root, room = data_root, listed_rooms["work-a"]["chat_id"]
+    _work(root, "payer-a", chat_id=room)
+    write_task_result(root, "work-a", "running", root_task_id="work-a", chat_id=room, billing_group=_binding("payer-a"))
+    _spend(_scope(root, "payer-a", "payer-a", "payer-a"), 2)
+    _spend(_scope(root, "work-a", "work-a", "payer-a"), 1)
+    equal = "Equal words. " * 2_000
+    card = _work_letter(root, room, text=equal, answer=equal)
+    for work, part in (("work-a", "answer"), ("work-a", "letter"), ("payer-a", "answer")):
+        client = f"{work}-{part}"
+        row, _ = _letter_reply(root, card, part, f"About the {part}, {work}.", client)
+        assert write_owner_message(root, row["text"], work, msg_id=client, origin_message_ref=owner_row_source(row)[0])
+    ctx = _decision_context(root, root, monkeypatch)
+    seen, _ = _instruction_read(_tool(ctx))
+    if form == "compact":
+        _send_compact(supervisor, monkeypatch)
+    elif form == "held":
+        monkeypatch.setattr(supervisor.module, "_SAFETY_BUNDLE_BYTE_BUDGET", 1_000)
+    result = _tool(ctx, instructions_sha256=seen)
+    with usage_store.read(root) as view:
+        cap = work_cap(view, "payer-a")
+    if form == "held":
+        [sizes] = [event["sizes"] for event in supervisor.events if event["type"] == "safety_hold"]
+        assert dict(sizes["parts"])["subject"] < sizes["bytes"] and cap is None and not supervisor.calls
+        return
+
+    assert json.loads(result.text)["ok"] and cap["limit_usd"] == 15, result.text
+    [call] = supervisor.calls
+    prompt = call["user_prompt"]
+    assert (prompt.count(equal), "\n  " in prompt) == (2, form == "indented")
+    bundle = _bundle(prompt)
+    target = bundle["subject"]["physical_target"]
+    works = target["target_work_owner_instructions"]
+    assert [[row["text"] for row in work["rows"] if row["source"] != "reply_target"] for work in works] == [
+        ["About the answer, work-a.", "About the letter, work-a."], ["About the answer, payer-a."]]
+    letters = {(work["task_id"], row["peer_letter_reference"]["letter_part"]): row
+               for work in works for row in work["rows"] if row["source"] == "reply_target"}
+    own = letters.pop(("work-a", "letter"))
+    assert own["author"] == "Ouroboros" and own["text"] == equal and GIVEN_ONCE not in own
+    [copy], path = target["letter_parts"], "subject.physical_target.letter_parts[0].text"
+    assert letters.keys() == {("work-a", "answer"), ("payer-a", "answer")} and _bundle_path(bundle, path) == equal
+    for row in letters.values():
+        assert "text" not in row and row[GIVEN_ONCE] == {"text": path}
+        assert (row["ref"], row["author"], row["source_available"]) == (copy["address"], copy["author"], True)
+
+
+@pytest.mark.parametrize("available", [True, False], ids=["given-empty", "source-unavailable"])
+def test_the_target_tells_a_given_empty_reply_from_an_unavailable_source(
+        data_root, listed_rooms, supervisor, monkeypatch, available):
+    root, room = data_root, listed_rooms["work-a"]["chat_id"]
+    _, task = _recipient(root, room)
+    row, delivered = _letter_reply(root, _work_letter(root, room, answer=""), "answer", "Check this.", "letter-reply")
+    _routed(root, task, delivered, row)
+    if not available:  # the card cannot be read again
+        monkeypatch.setattr("ouroboros.peer_letter_reply.resolve_row", lambda *_a, **_k: (None, {}))
+    ctx = _decision_context(root, root, monkeypatch)
+    seen, _ = _instruction_read(_tool(ctx))
+    assert json.loads(_tool(ctx, instructions_sha256=seen).text)["ok"]
+    [call] = supervisor.calls
+    [work] = _bundle(call["user_prompt"])["subject"]["physical_target"]["target_work_owner_instructions"]
+    said, letter = work["rows"]
+    assert said["text"] == "Check this." and "peer_letter_capture" not in letter and GIVEN_ONCE not in letter
+    assert (letter["ref"], letter["author"], letter["text"], letter["source_available"]) == (
+        delivered["address"], "Sample Peer", "", available)
 
 
 @pytest.mark.parametrize("moved", ["caller", "target"])

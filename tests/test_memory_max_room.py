@@ -63,7 +63,7 @@ def test_a_roomy_window_holds_max_and_names_the_measured_parts(monkeypatch):
             f"{dict(fact['parts'])['body map']:,}, reply reserve {fact['reserve']:,}, work room {fact['work']:,}; core ") in line
     assert f"story {fact['story']:,} (40 pages no part or account holds yet, {fact['unfolded']:,} tokens, most in " in line
     assert f"beside a Max room of {fact['allowance']:,}; Max held;" in line
-    assert "; marks in view 0" in line and "drafts awaiting" not in line and "shown only by address" not in line
+    assert "; marks in view 0" in line and "drafts awaiting" not in line and "reduced forms" not in line
 
 
 def test_the_measure_reads_each_host_section_by_whose_part_and_adds_up(monkeypatch):

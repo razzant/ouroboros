@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import unicodedata
 from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
@@ -11,6 +10,7 @@ from typing import Any, Callable, Collection, Iterable, List, Literal, Tuple
 
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, WEB_UI_CHAT_ID
 from ouroboros.host_notice import mind_text as notice_text, project_notice_skill, project_notice_words, standalone_host_row
+from ouroboros.utils import one_line
 
 # A recorded author who is not my human (#3873), written only by ``recorded_author``, the host's one constructor:
 # on the canonical row (``declared_author``) and on the turn that row starts (the task's top-level
@@ -24,11 +24,9 @@ PROGRAM_REPLY_SOURCES = ("agent_note", "late_result", "place_machine")
 
 
 def recorded_author(label: Any, *, basis: str = SELF_DECLARED, key_id: str = "") -> dict[str, str]:
-    """The one constructor of a non-owner author record: ``label`` with control and format characters (line breaks,
-    bidirectional overrides) made spaces and runs collapsed, 1 to ``AUTHOR_LABEL_MAX`` characters; ValueError
-    otherwise, never a cut label."""
-    clean = " ".join("".join(" " if unicodedata.category(char)[0] == "C" else char for char in label).split()) \
-        if isinstance(label, str) else ""
+    """The one constructor of a non-owner author record: ``label`` as ``one_line`` has it, 1 to ``AUTHOR_LABEL_MAX``
+    characters; ValueError otherwise, never a cut label."""
+    clean = one_line(label) if isinstance(label, str) else ""
     if not 0 < len(clean) <= AUTHOR_LABEL_MAX:
         raise ValueError(f"author.label must be text of 1 to {AUTHOR_LABEL_MAX} characters")
     if basis not in (SELF_DECLARED, LINK_KEY) or (basis == LINK_KEY) != bool(key_id):
@@ -929,6 +927,7 @@ def relation_text(entry: Mapping[str, Any], *, model: bool = False) -> str:
 
     def reference(ref: Mapping[str, Any]) -> str:
         from ouroboros.chat_uploads import attachment_ref_delivery_block
+        from ouroboros.peer_letter_reply import is_key, locator
 
         if ref.get("address") and (ref.get("project_notice") is True
                                    or model and ref.get("program_source") in PROGRAM_REPLY_SOURCES):
@@ -938,11 +937,12 @@ def relation_text(entry: Mapping[str, Any], *, model: bool = False) -> str:
         if citation := excerpt_citation(ref):
             return citation + suffix
         if ref.get("unresolved"):
-            return f"[Reply to {_text(ref.get('address'))}: not resolved]"
+            return f"[Reply to {_text(locator(ref))}: not resolved]"
         chars = ref.get("chars")  # a cut preview's whole length: the model reads how much the address holds
         size = f" [{chars} chars in full]" if isinstance(chars, int) and not isinstance(chars, bool) and chars else ""
-        return (f"[Reply to {_text(ref.get('author_label')) or 'a message'} {_text(ref.get('address'))}"
-                f" ({_text(ref.get('kind')) or 'message'}): {_text(ref.get('snippet'))}{size}]" + suffix)
+        line = (f"[Reply to {_text(ref.get('author_label')) or 'a message'} {_text(locator(ref))}"
+                f" ({_text(ref.get('kind')) or 'message'}): {_text(ref.get('snippet'))}{size}]")
+        return (" ".join(line.splitlines()) if is_key(ref.get("address")) else line) + suffix
 
     lines = [reference(ref)] if (ref := _mapping(entry.get("reply_to"))) else []
     for quote in relay_quotes(entry):

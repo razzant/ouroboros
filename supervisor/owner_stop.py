@@ -493,11 +493,12 @@ def owner_stop_ending(record: Dict[str, Any]) -> tuple:
 
     The command is the typed stop ``owner_stop_origin`` put on its terminal
     (``cancel_origin.stop_policy``): ``stop_now`` or ``wrap_up``. The ending is
-    ``stop`` for Stop now and for a Wrap up without a final answer (its own
-    failed execution), ``summary`` for a Wrap up's answer and for every record
-    without a command, which cannot say which button it was; ``""`` for any
-    other reason, except a provider wait ended by its recorded accepted Stop
-    control. The status fold (``project_dialogue.outcome_phase``) reads it.
+    ``stop`` for Stop now and for a request to finish that got no final answer
+    (its own failed execution, an outage's too), ``summary`` for the answer it
+    got; a record without a command cannot say which button it was. ``""`` for
+    any other reason, except a provider wait ended by its recorded accepted Stop
+    control.
+    The one classification of an ending (``outcome_ending``) reads it.
     """
     from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
 
@@ -510,7 +511,7 @@ def owner_stop_ending(record: Dict[str, Any]) -> tuple:
         return "", ""
     axes = record.get("outcome_axes") if isinstance(record.get("outcome_axes"), dict) else {}
     execution = axes.get("execution") if isinstance(axes.get("execution"), dict) else {}
-    unanswered = command == "wrap_up" and str(execution.get("status") or "") == "failed"
+    unanswered = str(execution.get("status") or "") in {"failed", "infra_failed"}
     return command, "stop" if command == "stop_now" or unanswered else "summary"
 
 

@@ -611,8 +611,8 @@ def estimate_context_prompt_tokens(
     A local server (``llm_openai_compatible.local_server_route`` of ``provider`` and ``base_url``, the sender's
     own predicate) is sent a declared leading system message as one system message and a notice opening the task,
     that system message as one string on the person's own server (``llm_openai_compatible.project_route_system``,
-    the sender's own copy), and is priced so; any other route, a compatible one whose address is not given
-    included, is priced as it is sent, without the notice."""
+    the sender's own copy), and is priced so; any other route, a compatible one whose address is not given included,
+    is priced on its canonical rows, without the short host rows OpenAI's family and Gemini get around them."""
     def serialized(projected_messages: Any, projected_tools: Any) -> str:
         text = _compact_json({"messages": _bounded_prompt_rows(projected_messages), "tools": projected_tools})
         counted("request_serializations", key=hash(text))

@@ -10,8 +10,9 @@ comes first: one room's oldest run of unfolded pages, whoever wrote them, folded
    later one when an older one is unreadable to the helper or already refused).
 2. Else the view showed old narrative only by pointer (``narrative``): adjacent unfolded
    runs of one kind of one room among those pointers, oldest first, folded into a part.
-2b. Else the view folded the words or the line of a room of my other conversations where my human or
-   I spoke (``other_room``): the oldest such room's oldest open segment.
+2b. Else, also where all those pointers are tellings or accounts, the mind's to fold: the view folded the words or
+   the line of a room of my other conversations where my human or I spoke (``other_room``): the oldest such room's
+   oldest open segment.
 3. Else, only after a root that was not a direct turn (the late phase of a direct turn
    blocks the owner's next message), the oldest unfolded period of the old memory,
    blocks 1-22 (block 0 is already a retelling of two months the mind folds itself):
@@ -293,17 +294,22 @@ def max_room_units(store: ChronicleStore) -> Iterator[FallbackUnit]:
 
 def candidate_units(root: Any, store: ChronicleStore, shortage: Optional[ShortageFact], *,
                     allow_legacy: bool) -> Iterator[FallbackUnit]:
-    """Units in consideration order: the shortage's disjoint runs, then old periods."""
-    root = pathlib.Path(root)
-    if shortage is not None and shortage.kind in ("open_rows", "other_room"):
+    """Units in consideration order: the shortage's disjoint runs, then old periods. Where no record it names can be
+    folded here (a telling or an account across rooms is the mind's), the room its view folded is offered instead."""
+    root, room = pathlib.Path(root), ""
+    if shortage is not None and shortage.kind == "narrative":
+        room = shortage.folded_room
+        for unit in _narrative_units(store, shortage.pointer_records):
+            room = ""
+            yield unit
+    elif shortage is not None and shortage.kind in ("open_rows", "other_room"):
+        room = shortage.room_id
+    if room:
         # Oldest run first; a later run only when an older one has no readable input or a receipt.
-        for segment in memory_inventory.open_segments(root, store, shortage.room_id,
-                                                      until=shortage.newest_addressed_row):
+        for segment in memory_inventory.open_segments(root, store, room, until=shortage.newest_addressed_row):
             first = segment.rows[0][0]["row_sha256"][:12]
             yield FallbackUnit("page", segment.room_id, f"open:{segment.room_id}:{first}", segment=segment,
                                head_sequence=segment.head_sequence)
-    elif shortage is not None and shortage.kind == "narrative":
-        yield from _narrative_units(store, shortage.pointer_records)
     if allow_legacy:
         yield from _legacy_units(root, store)
 

@@ -4,13 +4,13 @@
     {
       "name": "a typed terminal quota refusal names the quota, not a Continue offer",
       "record": {"status": "failed", "reason_code": "resource_refusal_no_resend", "model_execution": {"resource_refusal": {"transport_reason": "quota"}}},
-      "phase": "error", "headline": "Failed",
+      "phase": "cancelled", "headline": "Stopped",
       "acceptance_clause": "Model subscription quota ran out before the task could finish.", "exact_clause": true
     },
     {
       "name": "a historical resource refusal has a reason without guessing it was quota",
       "record": {"status": "failed", "reason_code": "resource_refusal_no_resend"},
-      "phase": "error", "headline": "Failed",
+      "phase": "cancelled", "headline": "Stopped",
       "acceptance_clause": "Model access did not become available, so the task could not finish.", "exact_clause": true
     },
     {
@@ -61,7 +61,7 @@
     {
       "name": "incomplete reply recovery ends incomplete with saved work",
       "record": {"status": "failed", "reason_code": "output_recovery_exhausted", "outcome_axes": {"execution": {"status": "infra_failed"}, "objective": {"status": "not_evaluated"}}},
-      "phase": "error", "headline": "Failed",
+      "phase": "cancelled", "headline": "Stopped",
       "acceptance_clause": "Incomplete model replies exhausted recovery; saved work remains available."
     },
     {
@@ -89,12 +89,12 @@
       "acceptance_clause": "The task hit its round limit before the answer could be reviewed · Some sub-task results were deferred instead of being folded into this answer."
     },
     {
-      "name": "accounting wait expiry is an infrastructure failure with a readable cause",
+      "name": "accounting wait expiry is a cut-off with a readable cause",
       "record": {
         "status": "failed", "reason_code": "accounting_wait_expired",
         "outcome_axes": {"execution": {"status": "infra_failed"}, "objective": {"status": "not_evaluated"}}
       },
-      "phase": "error", "headline": "Failed",
+      "phase": "cancelled", "headline": "Stopped",
       "acceptance_clause": "Accounting access did not recover within this turn’s wait window."
     },
     {
@@ -258,7 +258,7 @@
       "acceptance_clause": ""
     },
     {
-      "name": "a hard failure explains itself by its execution reason, not by the decision",
+      "name": "a cut-off whose code is only the old custody stamp says no cause was recorded, never the review's own decision",
       "record": {
         "status": "failed",
         "reason_code": "delegated_custody_unreconciled",
@@ -267,9 +267,9 @@
           "review": {"status": "degraded", "acceptance_decision": {"status": "finalized_unaccepted", "rationale": "No quorum."}}
         }
       },
-      "phase": "error",
-      "headline": "Failed",
-      "acceptance_clause": ""
+      "phase": "cancelled",
+      "headline": "Stopped",
+      "acceptance_clause": "The task was cut off before it could finish, and no cause was recorded."
     },
     {
       "name": "an objective warning is stated even when every status word is clean",
@@ -289,8 +289,8 @@
         "delegated_runs_unreconciled": ["run-a1"],
         "outcome_axes": {"execution": {"status": "failed", "reason_code": "provider_unavailable"}}
       },
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "cancelled",
+      "headline": "Stopped",
       "acceptance_clause": "The task could not get a usable model answer, so it could not finish · Some delegated work was never reconciled."
     },
     {
@@ -301,8 +301,8 @@
         "delegated_runs_unreconciled": [],
         "outcome_axes": {"execution": {"status": "failed", "reason_code": "provider_unavailable"}}
       },
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "cancelled",
+      "headline": "Stopped",
       "acceptance_clause": "The task could not get a usable model answer, so it could not finish."
     },
     {
@@ -312,8 +312,8 @@
         "reason_code": "delegated_custody_unreconciled",
         "outcome_axes": {"execution": {"status": "failed", "reason_code": "provider_unavailable"}}
       },
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "cancelled",
+      "headline": "Stopped",
       "acceptance_clause": "The task could not get a usable model answer, so it could not finish."
     },
     {
@@ -555,10 +555,10 @@
       "acceptance_clause": "Ouroboros repeated a call the Safety Supervisor had read as DANGEROUS, and the host let it through."
     },
     {
-      "name": "an awaited plan review does not hide missing artifacts",
+      "name": "an awaited plan review does not hide missing files: the delivered answer is Done with warnings",
       "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok", "reason_code": "final_message", "plan_review": "awaiting"}, "artifacts": {"status": "missing"}, "review": {"status": "skipped"}}},
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "warn",
+      "headline": "Done with warnings",
       "acceptance_clause": "Some result files are missing or could not be preserved."
     },
     {
@@ -859,10 +859,10 @@
       "acceptance_clause": "A tool this task used failed and nothing recovered it."
     },
     {
-      "name": "an internal error is a failure the owner can read",
+      "name": "an internal error is a cut-off the owner can read",
       "record": {"status": "failed", "reason_code": "task_exception", "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "task_exception"}}},
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "cancelled",
+      "headline": "Stopped",
       "acceptance_clause": "The task stopped on an internal error."
     },
     {
@@ -910,71 +910,71 @@
     {
       "name": "a grace window that produced no answer names the time limit, not the code",
       "record": {"status": "failed", "reason_code": "finalization_grace", "outcome_axes": {"execution": {"status": "failed", "reason_code": "finalization_grace"}}},
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "cancelled",
+      "headline": "Stopped",
       "acceptance_clause": "The task hit a time limit and had to wrap up before it could finish cleanly."
     },
     {
       "name": "the context-overflow rail says its own sentence",
       "record": {"status": "failed", "reason_code": "context_overflow", "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "context_overflow"}}},
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "cancelled",
+      "headline": "Stopped",
       "acceptance_clause": "The task outgrew its context before it could finish cleanly."
     },
     {
       "name": "a window that cannot hold the task's context says its own sentence",
       "record": {"status": "failed", "reason_code": "context_capacity", "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "context_capacity"}}},
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "cancelled",
+      "headline": "Stopped",
       "acceptance_clause": "The next request did not fit this model's context window; the work saved so far is kept."
     },
     {
       "name": "an unreadable handbook the task itself requires says its own sentence",
       "record": {"status": "failed", "reason_code": "required_reference_unavailable", "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "required_reference_unavailable"}}},
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "cancelled",
+      "headline": "Stopped",
       "acceptance_clause": "The handbook this task requires could not be read."
     },
     {
       "name": "a helper the host could not start says why in words, not its code",
       "record": {"status": "failed", "reason_code": "subagent_executor_unavailable", "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "subagent_executor_unavailable"}}},
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "cancelled",
+      "headline": "Stopped",
       "acceptance_clause": "This subagent could not start because its route was unavailable; it spent nothing."
     },
     {
       "name": "a helper whose working folder could not be prepared says so, not that its route was unavailable",
       "record": {"status": "failed", "reason_code": "subagent_workspace_unprepared", "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "subagent_workspace_unprepared"}}},
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "cancelled",
+      "headline": "Stopped",
       "acceptance_clause": "No start sent: working folder not prepared; nothing was spent."
     },
     {
       "name": "a helper whose input files could not be prepared says so, not that its route was unavailable or its folder",
       "record": {"status": "failed", "reason_code": "subagent_inputs_unprepared", "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "subagent_inputs_unprepared"}}},
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "cancelled",
+      "headline": "Stopped",
       "acceptance_clause": "No start sent: input files not prepared; nothing was spent."
     },
     {
       "name": "a reaped task names its absolute ceiling in owner words",
       "record": {"status": "failed", "reason_code": "absolute_ceiling", "outcome_axes": {"lifecycle": {"status": "failed"}, "execution": {"status": "infra_failed", "reason_code": "absolute_ceiling"}, "review": {"status": "skipped", "trigger": "supervisor_terminal"}}},
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "cancelled",
+      "headline": "Stopped",
       "acceptance_clause": "The task reached its maximum running time."
     },
     {
       "name": "a reaped task names its deadline in owner words",
       "record": {"status": "failed", "reason_code": "deadline", "outcome_axes": {"lifecycle": {"status": "failed"}, "execution": {"status": "infra_failed", "reason_code": "deadline"}, "review": {"status": "skipped", "trigger": "supervisor_terminal"}}},
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "cancelled",
+      "headline": "Stopped",
       "acceptance_clause": "The task reached its deadline."
     },
     {
       "name": "a reaped task names its idle timeout in owner words",
       "record": {"status": "failed", "reason_code": "idle_timeout", "outcome_axes": {"lifecycle": {"status": "failed"}, "execution": {"status": "infra_failed", "reason_code": "idle_timeout"}, "review": {"status": "skipped", "trigger": "supervisor_terminal"}}},
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "cancelled",
+      "headline": "Stopped",
       "acceptance_clause": "The task made no progress for too long."
     },
     {
@@ -1013,11 +1013,11 @@
       "acceptance_clause": ""
     },
     {
-      "name": "an older failed stamp read back as its own execution reason names no debt",
+      "name": "an older failed stamp read back as its own execution reason names no debt and says no cause was recorded",
       "record": {"status": "failed", "reason_code": "delegated_custody_unreconciled", "delegated_runs_unreconciled": [], "outcome_axes": {"execution": {"status": "failed", "reason_code": "delegated_custody_unreconciled"}, "objective": {"status": "not_evaluated", "source": "none", "warning": "delegated_custody_unreconciled", "warnings": ["delegated_custody_unreconciled"]}}},
-      "phase": "error",
-      "headline": "Failed",
-      "acceptance_clause": ""
+      "phase": "cancelled",
+      "headline": "Stopped",
+      "acceptance_clause": "The task was cut off before it could finish, and no cause was recorded."
     },
     {
       "name": "a healed custody stamp leaves the row's other warning standing",
@@ -1118,35 +1118,53 @@
       "exact_clause": true
     },
     {
-      "name": "a provider failure says its own sentence",
+      "name": "a provider failure says its own sentence beside Stopped",
       "record": {"status": "failed", "reason_code": "provider_failure", "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "provider_failure"}}},
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "cancelled",
+      "headline": "Stopped",
       "acceptance_clause": "The model provider failed to answer, so the task could not finish."
     },
     {
       "name": "an empty final text says its own sentence",
       "record": {"status": "failed", "reason_code": "empty_final_text", "outcome_axes": {"execution": {"status": "failed", "reason_code": "empty_final_text"}}},
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "cancelled",
+      "headline": "Stopped",
       "acceptance_clause": "The task ended without a final answer."
     },
     {
       "name": "an unavailable deep self-review says its own sentence",
       "record": {"status": "failed", "reason_code": "deep_self_review_unavailable", "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "deep_self_review_unavailable"}}},
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "cancelled",
+      "headline": "Stopped",
       "acceptance_clause": "The deep self-review could not run."
     },
     {
       "name": "a deep self-review error says its own sentence",
       "record": {"status": "failed", "reason_code": "deep_self_review_error", "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "deep_self_review_error"}}},
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "cancelled",
+      "headline": "Stopped",
       "acceptance_clause": "The deep self-review stopped on an error."
     },
+    {
+      "name": "a lost messenger turn says what stays unknown and that it will not run again",
+      "record": {"status": "failed", "reason_code": "presence_attempt_lost", "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "presence_attempt_lost"}}},
+      "phase": "cancelled", "headline": "Stopped",
+      "acceptance_clause": "The turn was cut off. Whether its last words or actions took effect is unknown, and it will not run again by itself.", "exact_clause": true
+    },
+    {
+      "name": "a cut-off that recorded no cause says so, never a bare Stopped",
+      "record": {"status": "failed"},
+      "phase": "cancelled", "headline": "Stopped",
+      "acceptance_clause": "The task was cut off before it could finish, and no cause was recorded.", "exact_clause": true
+    },
+    {
+      "name": "a result its reviewers rejected stays Failed when a provider failure ended the task after it",
+      "record": {"status": "failed", "reason_code": "provider_unavailable", "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "provider_unavailable"}, "objective": {"status": "fail", "source": "task_acceptance_review"}, "review": {"status": "fail"}}},
+      "phase": "error", "headline": "Failed",
+      "acceptance_clause": "The task could not get a usable model answer, so it could not finish."
+    },
     {"name": "generic unfinished stop states its own rationale without an acceptance decision", "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok", "task_completion": {"action": "stop", "rationale": "The **export** still fails on empty input."}}, "objective": {"status": "fail", "source": "task_completion", "reason": "author_stop"}, "review": {"status": "skipped"}}}, "phase": "cancelled", "headline": "Stopped", "acceptance_clause": "Ouroboros stopped with unfinished work · The export still fails on empty input."},
-    {"name": "a generic stop preserves a stronger failure", "record": {"status": "failed", "reason_code": "provider_failure", "outcome_axes": {"execution": {"status": "infra_failed", "task_completion": {"action": "stop", "rationale": "The **export** still fails on empty input."}}, "objective": {"status": "fail", "source": "task_completion", "reason": "author_stop"}, "review": {"status": "skipped"}}}, "phase": "error", "headline": "Failed", "acceptance_clause": "The model provider failed to answer, so the task could not finish · The export still fails on empty input."},
+    {"name": "a generic stop preserves a stronger cause outside the work", "record": {"status": "failed", "reason_code": "provider_failure", "outcome_axes": {"execution": {"status": "infra_failed", "task_completion": {"action": "stop", "rationale": "The **export** still fails on empty input."}}, "objective": {"status": "fail", "source": "task_completion", "reason": "author_stop"}, "review": {"status": "skipped"}}}, "phase": "cancelled", "headline": "Stopped", "acceptance_clause": "The model provider failed to answer, so the task could not finish · The export still fails on empty input."},
     {"name": "a generic stop preserves a stronger cancellation", "record": {"status": "cancelled", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "cancelled", "task_completion": {"action": "stop", "rationale": "The **export** still fails on empty input."}}, "objective": {"status": "fail", "source": "task_completion", "reason": "author_stop"}, "review": {"status": "skipped"}}}, "phase": "cancelled", "headline": "Stopped", "acceptance_clause": "The export still fails on empty input."},
     {
       "name": "Stop now that kept a prepared answer reads Stopped and names its button",
@@ -1179,22 +1197,52 @@
       "acceptance_clause": "Stopped from the app (Wrap up)"
     },
     {
-      "name": "Wrap up whose files could not be saved stays Failed beside its answer",
+      "name": "Wrap up whose files could not be saved keeps its answer with a warning",
       "record": {"status": "completed", "reason_code": "owner_requested_finalization", "cancel_origin": {"source": "http_graceful", "scope": "single", "reason": "owner requested finalize-then-stop", "requested_by": "owner", "stop_policy": "finalize_then_cancel"}, "artifact_status": "failed", "outcome_axes": {"execution": {"status": "best_effort", "reason_code": "owner_requested_finalization"}, "artifacts": {"status": "failed"}}},
-      "phase": "error", "headline": "Failed",
+      "phase": "warn", "headline": "Done with warnings",
       "acceptance_clause": "Some result files are missing or could not be preserved."
     },
     {
-      "name": "Wrap up without an answer and with unsaved files stays Failed and states both",
+      "name": "Wrap up without an answer and with unsaved files reads Stopped and states both",
       "record": {"status": "failed", "reason_code": "owner_requested_finalization", "cancel_origin": {"source": "http_graceful", "scope": "single", "reason": "owner requested finalize-then-stop", "requested_by": "owner", "stop_policy": "finalize_then_cancel"}, "artifact_status": "failed", "outcome_axes": {"execution": {"status": "failed", "reason_code": "owner_requested_finalization", "failure": {"kind": "agent", "reason_code": "owner_requested_finalization"}}, "artifacts": {"status": "failed"}}},
-      "phase": "error", "headline": "Failed",
+      "phase": "cancelled", "headline": "Stopped",
       "acceptance_clause": "Stopped from the app (Wrap up) · Some result files are missing or could not be preserved."
     },
     {
-      "name": "an older owner stop names no button and keeps its recorded Failed",
+      "name": "a technical cut-off with unsaved files reads Stopped and states both",
+      "record": {"status": "failed", "reason_code": "provider_unavailable", "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "provider_unavailable"}, "artifacts": {"status": "missing"}}},
+      "phase": "cancelled", "headline": "Stopped",
+      "acceptance_clause": "The task could not get a usable model answer, so it could not finish · Some result files are missing or could not be preserved."
+    },
+    {
+      "name": "an author's stop with unsaved files is still the author's stop",
+      "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok", "task_completion": {"action": "stop", "rationale": "The export still fails."}}, "artifacts": {"status": "failed"}, "objective": {"status": "fail", "source": "task_completion", "reason": "author_stop"}, "review": {"status": "skipped"}}},
+      "phase": "cancelled", "headline": "Stopped",
+      "acceptance_clause": "Ouroboros stopped with unfinished work · Some result files are missing or could not be preserved · The export still fails."
+    },
+    {
+      "name": "a delivered answer whose packaging was cut off and whose files are missing warns about the files",
+      "record": {"status": "failed", "reason_code": "finalization_incomplete", "terminal_origin": "model_final", "finalization_recovery": {"cause": "app_stop", "answer": "delivered", "delivery_id": "final:t:abc", "attempt": 1}, "outcome_axes": {"lifecycle": {"status": "failed"}, "execution": {"status": "infra_failed", "reason_code": "finalization_incomplete"}, "artifacts": {"status": "missing"}}},
+      "phase": "warn", "headline": "Done with warnings",
+      "acceptance_clause": "The answer was delivered. The task stopped before its review evidence, artifacts and cost accounting were stored · Some result files are missing or could not be preserved."
+    },
+    {
+      "name": "an older owner stop names no button and is still a person's Stopped",
       "record": {"status": "failed", "reason_code": "owner_requested_finalization", "outcome_axes": {"execution": {"status": "failed", "reason_code": "owner_requested_finalization", "failure": {"kind": "agent", "reason_code": "owner_requested_finalization"}}}},
-      "phase": "error", "headline": "Failed",
+      "phase": "cancelled", "headline": "Stopped",
       "acceptance_clause": ""
+    },
+    {
+      "name": "a Wrap up whose run then broke down is still the person's stop",
+      "record": {"status": "failed", "reason_code": "owner_requested_finalization", "cancel_origin": {"source": "http_graceful", "scope": "single", "stop_policy": "finalize_then_cancel"}, "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "owner_requested_finalization"}}},
+      "phase": "cancelled", "headline": "Stopped",
+      "acceptance_clause": "Stopped from the app (Wrap up)"
+    },
+    {
+      "name": "a chat turn the host's own shutdown stopped names the shutdown, never a person",
+      "record": {"status": "failed", "reason_code": "owner_requested_finalization", "cancel_origin": {"source": "server_shutdown", "control_reason": "owner_stopped_direct_chat_turn"}, "outcome_axes": {"execution": {"status": "failed", "reason_code": "owner_requested_finalization"}}},
+      "phase": "cancelled", "headline": "Stopped",
+      "acceptance_clause": "Server shutdown."
     },
     {
       "name": "an old Advisory refusal to re-review an unchanged answer reads Done with warnings and says why",
@@ -1241,11 +1289,11 @@
     {"name": "display projection False keeps affirmative answer evidence", "record": {"status": "completed", "reason_code": "final_message", "terminal_origin": "model_final", "outcome_axes": {"execution": {"status": "ok", "reason_code": "final_message"}, "objective": {"status": "fail", "source": "task_acceptance_review", "review_status": "degraded", "outcome_tier": "blocked_with_evidence", "reason": "identical_acceptance_refused"}, "review": {"status": "degraded", "aggregate_signals": ["DEGRADED"], "acceptance_decision": {"status": "finalized_unaccepted", "reason": "identical_acceptance_refused", "source": "task_acceptance_review", "enforcement": "advisory"}}}, "_result_text_present": false}, "phase": "error", "headline": "Failed", "acceptance_clause": "Nothing had changed since the last review, so the recorded verdict stands."},
     {"name": "Failed states the recorded review_degraded decision when execution has no cause", "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok", "reason_code": "final_message"}, "objective": {"status": "fail", "source": "task_acceptance_review", "review_status": "degraded", "outcome_tier": "blocked_with_evidence", "reason": "review_degraded"}, "review": {"status": "degraded", "aggregate_signals": ["DEGRADED"], "acceptance_decision": {"status": "finalized_unaccepted", "reason": "review_degraded", "source": "task_acceptance_review", "enforcement": "blocking"}}}, "result": "Done and merged: the reviewed change is in."}, "phase": "error", "headline": "Failed", "acceptance_clause": "The reviewers did not reach a verdict on this answer."},
     {"name": "Failed states the recorded review_cycles_exhausted decision when execution has no cause", "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok", "reason_code": "final_message"}, "objective": {"status": "fail", "source": "task_acceptance_review", "review_status": "degraded", "outcome_tier": "blocked_with_evidence", "reason": "review_cycles_exhausted"}, "review": {"status": "degraded", "aggregate_signals": ["DEGRADED"], "acceptance_decision": {"status": "finalized_unaccepted", "reason": "review_cycles_exhausted", "source": "task_acceptance_review", "enforcement": "advisory"}}}, "result": "Done and merged: the reviewed change is in."}, "phase": "error", "headline": "Failed", "acceptance_clause": "The task used up its review rounds before the answer was signed off."},
-    {"name": "Provider control owner_stopped_direct_chat_turn, reason provider_unavailable, policy immediate", "record": {"status": "failed", "reason_code": "provider_unavailable", "cancel_origin": {"source": "http_single", "stop_policy": "immediate", "control_reason": "owner_stopped_direct_chat_turn"}, "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "provider_unavailable"}}}, "phase": "cancelled", "headline": "Stopped"},
-    {"name": "Provider control absent, reason provider_unavailable, policy immediate", "record": {"status": "failed", "reason_code": "provider_unavailable", "cancel_origin": {"source": "http_single", "stop_policy": "immediate", "control_reason": ""}, "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "provider_unavailable"}}}, "phase": "error", "headline": "Failed"},
-    {"name": "Provider control deadline_local, reason provider_unavailable, policy immediate", "record": {"status": "failed", "reason_code": "provider_unavailable", "cancel_origin": {"source": "http_single", "stop_policy": "immediate", "control_reason": "deadline_local"}, "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "provider_unavailable"}}}, "phase": "error", "headline": "Failed"},
-    {"name": "Provider control owner_stopped_direct_chat_turn, reason worker_crash_signal, policy immediate", "record": {"status": "failed", "reason_code": "worker_crash_signal", "cancel_origin": {"source": "http_single", "stop_policy": "immediate", "control_reason": "owner_stopped_direct_chat_turn"}, "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "worker_crash_signal"}}}, "phase": "error", "headline": "Failed"},
-    {"name": "Provider control owner_stopped_direct_chat_turn, reason provider_unavailable, policy finalize_then_cancel", "record": {"status": "failed", "reason_code": "provider_unavailable", "cancel_origin": {"source": "http_single", "stop_policy": "finalize_then_cancel", "control_reason": "owner_stopped_direct_chat_turn"}, "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "provider_unavailable"}}}, "phase": "error", "headline": "Failed"},
+    {"name": "Provider control owner_stopped_direct_chat_turn, reason provider_unavailable, policy immediate", "record": {"status": "failed", "reason_code": "provider_unavailable", "cancel_origin": {"source": "http_single", "stop_policy": "immediate", "control_reason": "owner_stopped_direct_chat_turn"}, "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "provider_unavailable"}}}, "phase": "cancelled", "headline": "Stopped", "acceptance_clause": "Stopped from the app (Stop now)"},
+    {"name": "Provider control absent, reason provider_unavailable, policy immediate", "record": {"status": "failed", "reason_code": "provider_unavailable", "cancel_origin": {"source": "http_single", "stop_policy": "immediate", "control_reason": ""}, "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "provider_unavailable"}}}, "phase": "cancelled", "headline": "Stopped", "acceptance_clause": "The task could not get a usable model answer, so it could not finish."},
+    {"name": "Provider control deadline_local, reason provider_unavailable, policy immediate", "record": {"status": "failed", "reason_code": "provider_unavailable", "cancel_origin": {"source": "http_single", "stop_policy": "immediate", "control_reason": "deadline_local"}, "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "provider_unavailable"}}}, "phase": "cancelled", "headline": "Stopped", "acceptance_clause": "The task could not get a usable model answer, so it could not finish."},
+    {"name": "Provider control owner_stopped_direct_chat_turn, reason worker_crash_signal, policy immediate", "record": {"status": "failed", "reason_code": "worker_crash_signal", "cancel_origin": {"source": "http_single", "stop_policy": "immediate", "control_reason": "owner_stopped_direct_chat_turn"}, "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "worker_crash_signal"}}}, "phase": "cancelled", "headline": "Stopped", "acceptance_clause": "The worker process running the task crashed."},
+    {"name": "Provider control owner_stopped_direct_chat_turn, reason provider_unavailable, policy finalize_then_cancel", "record": {"status": "failed", "reason_code": "provider_unavailable", "cancel_origin": {"source": "http_single", "stop_policy": "finalize_then_cancel", "control_reason": "owner_stopped_direct_chat_turn"}, "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "provider_unavailable"}}}, "phase": "cancelled", "headline": "Stopped", "acceptance_clause": "The task could not get a usable model answer, so it could not finish."},
     {
       "name": "a recorded admission failure says the step could not start",
       "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok", "reason_code": "final_message", "unresolved_tool_errors": [{"tool": "label", "status": "host_error", "invocation_not_started": true}]}, "objective": {"status": "not_evaluated", "warning": "residual_tool_errors_without_review"}, "review": {"status": "skipped"}}},
@@ -1580,18 +1628,18 @@
       "exact_clause": true
     },
     {
-      "name": "the same adoption while the answer is only owed keeps Failed and the authored sentence",
+      "name": "the same adoption while the answer is only owed reads Stopped beside the authored sentence",
       "record": {"status": "failed", "reason_code": "finalization_incomplete", "terminal_origin": "model_final", "finalization_recovery": {"cause": "app_stop", "answer": "owed", "delivery_id": "final:t:abc", "attempt": 1}, "outcome_axes": {"lifecycle": {"status": "failed"}, "execution": {"status": "infra_failed", "reason_code": "finalization_incomplete"}, "artifacts": {"status": "not_applicable"}, "objective": {"status": "not_evaluated", "source": "none"}, "review": {"status": "skipped", "trigger": "supervisor_terminal"}}},
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "cancelled",
+      "headline": "Stopped",
       "acceptance_clause": "The answer was authored, but the task's finalization did not complete, so its review evidence, artifacts and cost accounting are incomplete.",
       "exact_clause": true
     },
     {
-      "name": "a delivered salvage receipt is not the model's answer: the adoption keeps Failed",
+      "name": "a delivered salvage receipt is not the model's answer: the adoption reads Stopped",
       "record": {"status": "failed", "reason_code": "finalization_incomplete", "terminal_origin": "host_salvage", "finalization_recovery": {"cause": "app_stop", "answer": "delivered", "delivery_id": "final:t:abc", "attempt": 1}, "outcome_axes": {"lifecycle": {"status": "failed"}, "execution": {"status": "infra_failed", "reason_code": "finalization_incomplete"}, "artifacts": {"status": "not_applicable"}, "objective": {"status": "not_evaluated", "source": "none"}, "review": {"status": "skipped", "trigger": "supervisor_terminal"}}},
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "cancelled",
+      "headline": "Stopped",
       "acceptance_clause": "The answer was authored, but the task's finalization did not complete, so its review evidence, artifacts and cost accounting are incomplete.",
       "exact_clause": true
     },
@@ -1606,16 +1654,16 @@
     {
       "name": "fresh delivered registry observation without subject binding is not confirmation of this final",
       "record": {"status": "failed", "reason_code": "finalization_incomplete", "terminal_origin": "model_final", "finalization_recovery": {"cause": "app_stop", "answer": "delivered", "delivery_bound": false, "delivery_id": "final:t:abc", "attempt": 2}, "outcome_axes": {"lifecycle": {"status": "failed"}, "execution": {"status": "infra_failed", "reason_code": "finalization_incomplete"}, "artifacts": {"status": "not_applicable"}, "objective": {"status": "not_evaluated", "source": "none"}, "review": {"status": "skipped", "trigger": "supervisor_terminal"}}},
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "cancelled",
+      "headline": "Stopped",
       "acceptance_clause": "The answer was authored, but the task's finalization did not complete, so its review evidence, artifacts and cost accounting are incomplete.",
       "exact_clause": true
     },
     {
       "name": "the delivery facts beside another failure's reason leave that failure as it is",
       "record": {"status": "failed", "reason_code": "worker_crash_signal", "terminal_origin": "model_final", "finalization_recovery": {"cause": "app_stop", "answer": "delivered", "delivery_id": "final:t:abc", "attempt": 1}, "outcome_axes": {"lifecycle": {"status": "failed"}, "execution": {"status": "infra_failed", "reason_code": "worker_crash_signal"}, "artifacts": {"status": "not_applicable"}, "objective": {"status": "not_evaluated", "source": "none"}, "review": {"status": "skipped", "trigger": "supervisor_terminal"}}},
-      "phase": "error",
-      "headline": "Failed",
+      "phase": "cancelled",
+      "headline": "Stopped",
       "acceptance_clause": "The worker process running the task crashed."
     },
     {"name": "an author's finish over a received FAIL of this answer says that decision, then the receipt of that exact answer in its room, then its reason", "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok"}, "objective": {"status": "pass", "source": "author_acceptance", "review_status": "fail", "reason": "author_finish", "warnings": ["answer_sent"], "warning": "answer_sent"}, "review": {"status": "fail", "source": "result_review", "author_finish": "author_finish", "author_finish_over": {"kind": "same_answer", "verdict": "FAIL"}, "acceptance_decision": {"status": "finalized_unaccepted", "source": "result_review", "reason": "author_finish", "enforcement": "advisory", "author_disposition": {"action": "finish", "rationale": "The owner asked for this exact report before the call; the finding is about wording the report already explains."}}}}}, "phase": "warn", "headline": "Done with warnings", "acceptance_clause": "Ouroboros received the reviewers' FAIL of this answer and chose to finish with it unchanged · Ouroboros sent this exact answer to the task's room · The owner asked for this exact report before the call; the finding is about wording the report already explains.", "exact_clause": true},
@@ -1623,6 +1671,7 @@
     {"name": "the same finish with a revised answer says that its own sending was confirmed, apart from that verdict", "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok"}, "objective": {"status": "pass", "source": "author_acceptance", "review_status": "fail", "reason": "author_finish", "warnings": ["answer_sent"], "warning": "answer_sent"}, "review": {"status": "fail", "source": "result_review", "author_finish": "author_finish", "author_finish_over": {"kind": "earlier_version", "verdict": "FAIL"}, "acceptance_decision": {"status": "finalized_unaccepted", "source": "result_review", "reason": "author_finish", "enforcement": "advisory", "author_disposition": {"action": "finish", "rationale": "The owner asked for this exact report before the call; the finding is about wording the report already explains."}}}}}, "phase": "warn", "headline": "Done with warnings", "acceptance_clause": "The reviewers judged an earlier version of this answer; Ouroboros chose to finish with a revised one they did not review · Ouroboros sent this exact answer to the task's room · The owner asked for this exact report before the call; the finding is about wording the report already explains.", "exact_clause": true},
     {"name": "an earlier version whose review formed no verdict is never said to have been judged", "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok"}, "objective": {"status": "pass", "source": "author_acceptance", "review_status": "degraded", "reason": "author_finish", "warnings": ["answer_delivery_unconfirmed"], "warning": "answer_delivery_unconfirmed"}, "review": {"status": "degraded", "source": "result_review", "author_finish": "author_finish", "author_finish_over": {"kind": "earlier_version", "verdict": ""}, "acceptance_decision": {"status": "finalized_unaccepted", "source": "result_review", "reason": "author_finish", "enforcement": "advisory", "author_disposition": {"action": "finish", "rationale": "The owner asked for this exact report before the call."}}}}}, "phase": "warn", "headline": "Done with warnings", "acceptance_clause": "No verdict formed on the review of an earlier version of this answer; Ouroboros chose to finish with a revised one nobody reviewed · Sending this exact answer to the task's room is not confirmed · The owner asked for this exact report before the call.", "exact_clause": true},
     {"name": "an earlier version whose review was never sent is said unsent, never judged or verdictless", "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok"}, "objective": {"status": "pass", "source": "author_acceptance", "review_status": "degraded", "reason": "author_finish", "warnings": ["answer_delivery_unconfirmed"], "warning": "answer_delivery_unconfirmed"}, "review": {"status": "degraded", "source": "result_review", "author_finish": "author_finish", "author_finish_over": {"kind": "earlier_version", "verdict": "NOT_DISPATCHED", "unsent": true}, "acceptance_decision": {"status": "finalized_unaccepted", "source": "result_review", "reason": "author_finish", "enforcement": "advisory", "author_disposition": {"action": "finish", "rationale": "The owner asked for this exact report before the call."}}}}}, "phase": "warn", "headline": "Done with warnings", "acceptance_clause": "The review of an earlier version of this answer was never sent; Ouroboros chose to finish with a revised one nobody reviewed · Sending this exact answer to the task's room is not confirmed · The owner asked for this exact report before the call.", "exact_clause": true},
-    {"name": "an earlier version whose wave may have reached a reviewer formed no verdict and is never said unsent", "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok"}, "objective": {"status": "pass", "source": "author_acceptance", "review_status": "degraded", "reason": "author_finish", "warnings": ["answer_delivery_unconfirmed"], "warning": "answer_delivery_unconfirmed"}, "review": {"status": "degraded", "source": "result_review", "author_finish": "author_finish", "author_finish_over": {"kind": "earlier_version", "verdict": "NOT_DISPATCHED"}, "acceptance_decision": {"status": "finalized_unaccepted", "source": "result_review", "reason": "author_finish", "enforcement": "advisory", "author_disposition": {"action": "finish", "rationale": "The owner asked for this exact report before the call."}}}}}, "phase": "warn", "headline": "Done with warnings", "acceptance_clause": "No verdict formed on the review of an earlier version of this answer; Ouroboros chose to finish with a revised one nobody reviewed · Sending this exact answer to the task's room is not confirmed · The owner asked for this exact report before the call.", "exact_clause": true}
+    {"name": "an earlier version whose wave may have reached a reviewer formed no verdict and is never said unsent", "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok"}, "objective": {"status": "pass", "source": "author_acceptance", "review_status": "degraded", "reason": "author_finish", "warnings": ["answer_delivery_unconfirmed"], "warning": "answer_delivery_unconfirmed"}, "review": {"status": "degraded", "source": "result_review", "author_finish": "author_finish", "author_finish_over": {"kind": "earlier_version", "verdict": "NOT_DISPATCHED"}, "acceptance_decision": {"status": "finalized_unaccepted", "source": "result_review", "reason": "author_finish", "enforcement": "advisory", "author_disposition": {"action": "finish", "rationale": "The owner asked for this exact report before the call."}}}}}, "phase": "warn", "headline": "Done with warnings", "acceptance_clause": "No verdict formed on the review of an earlier version of this answer; Ouroboros chose to finish with a revised one nobody reviewed · Sending this exact answer to the task's room is not confirmed · The owner asked for this exact report before the call.", "exact_clause": true},
+    {"name": "a turn its deadline ended before it started names the deadline, not the control that carried it", "record": {"status": "cancelled", "reason_code": "finalize_requested", "outcome_axes": {"lifecycle": {"status": "cancelled"}, "execution": {"status": "infra_failed", "reason_code": "deadline"}, "review": {"status": "skipped", "trigger": "before_task_start"}}}, "phase": "cancelled", "headline": "Stopped", "acceptance_clause": "The task reached its deadline."}
   ]
 }

@@ -1700,7 +1700,7 @@ def test_member_reads_look_records_up_by_id_and_never_capture_the_whole_index(tm
 
 
 @pytest.mark.parametrize("kind, marked", [("page", False), ("page", True), ("part", False), ("part", True),
-                                          ("account", False), ("decision", False)])
+                                          ("account", False), ("account", True), ("decision", False)])
 def test_a_receipt_read_that_fails_after_the_commit_answers_saved_with_the_record(tmp_path, monkeypatch, kind, marked):
     from ouroboros import memory_fold_receipt as fr, tool_call_log as calls
 
@@ -1729,7 +1729,7 @@ def test_a_receipt_read_that_fails_after_the_commit_answers_saved_with_the_recor
             "decision": dict(target_id=page, accepted=False, reason="back")}[kind]
     with calls.invocation_scope({"chronicle_lead_rule": 1} if marked else {}):
         reply = write(ctx, kind=kind, **args)
-    fact = [UNMARKED] if kind in ("page", "part") and not marked else []  # the committed record's own fact survives
+    fact = [UNMARKED] if kind in ("page", "part", "account") and not marked else []  # the committed record's own fact survives
     assert reply["ok"] and reply["effect"] == "\n".join([f"saved: {kind} {reply['node_id']}; the rest of this receipt "
                                                           "could not be read back (OSError)", *fact, CLOSE])
     monkeypatch.undo()
