@@ -1510,7 +1510,7 @@ def projects_summary(drive_root: Any, *, limit: Optional[int] = 50, chat_id: Any
         out.append({
             "id": project.get("id"),
             "name": project.get("name"),
-            **({"name_is_fallback": True} if has_project_name_fallback(project) else {}),
+            "name_is_fallback": has_project_name_fallback(project),
             "pinned": project.get("pinned") is True,
             "chat_id": project.get("chat_id"),
             "working_dir": project.get("working_dir") or "",

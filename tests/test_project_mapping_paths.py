@@ -139,11 +139,23 @@ def test_mapped_project_checks_exact_and_historical_copy_records_without_reopeni
     # An older copy record can name either a configured alias or an alias of the service host.
     historical = sw._record_file(alias / "copy", data, canonical=True)
     assert historical != exact and exact.is_file()
-    ordinary_stat = Path.stat
+    ordinary_stat, ordinary_lstat = os.stat, os.lstat
 
-    def no_path_stat(path, *args, **kwargs):
-        assert not path.is_relative_to(work) and not path.is_relative_to(alias)
-        return ordinary_stat(path, *args, **kwargs)
+    def check_path_read(path, *, follow_symlinks):
+        if isinstance(path, int):
+            return  # A held descriptor is allowed.
+        path = Path(os.fsdecode(path))
+        if not configured_alias and path == alias and not follow_symlinks:
+            return  # Inspect the service's link itself before entering the first mapped prefix.
+        assert not path.is_relative_to(work) and not path.is_relative_to(alias), path
+
+    def no_work_stat(path, *, dir_fd=None, follow_symlinks=True):
+        check_path_read(path, follow_symlinks=follow_symlinks)
+        return ordinary_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    def no_work_lstat(path, *, dir_fd=None):
+        check_path_read(path, follow_symlinks=False)
+        return ordinary_lstat(path, dir_fd=dir_fd)
 
     def no_samefile(*_args):
         pytest.fail("mapped Project copy comparison must use held directories")
@@ -151,7 +163,8 @@ def test_mapped_project_checks_exact_and_historical_copy_records_without_reopeni
     def attach(path):
         return validate_attach_path(path, system_repo_dir=base / "repo", drive_root=data)
 
-    monkeypatch.setattr(Path, "stat", no_path_stat)
+    monkeypatch.setattr(os, "stat", no_work_stat)  # Path.lstat goes through stat(follow_symlinks=False).
+    monkeypatch.setattr(os, "lstat", no_work_lstat)  # Cover os.path.realpath as well.
     monkeypatch.setattr(os.path, "samefile", no_samefile)
     assert "host-managed private copy" in attach(work / "copy" / "src")[1]
     exact.rename(historical)
