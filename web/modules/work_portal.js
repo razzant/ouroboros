@@ -237,14 +237,15 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
     function summary(record, source, view) {
         if (!isPortal(record) || !view.observedOutcome) return view;
         // Main's copy of an ending states its phase and cause: it does not carry every fact the host read them from. The
-        // page's own line, in its reader's language, stands where it read the same outcome and found the cause itself, one
-        // for Details alone ('') included: a sentence that only says there is none to name yields to the host's.
-        const { phase: told, cause } = endsWork(source) && source.completion_notice || {};
+        // page's own line, in its reader's language, stands where it read the same outcome and found the cause itself: a
+        // sentence that only says there is none to name yields to the host's. `neutral` is the host's word that the record
+        // holds only facts for Details; a copy saved before 23 Dec 2026 still stores them as its cause.
+        const { phase: told, cause, neutral } = endsWork(source) && source.completion_notice || {};
         const observedOutcome = observePortalOutcome(record, source, told || view.observedOutcome);
-        const own = told === view.observedOutcome && view.activityPreview !== undefined
+        const own = told === view.observedOutcome && view.activityPreview
             && !['cause_unrecorded', 'reason_undescribed'].some((code) => view.activityPreview.startsWith(taskReasonPhrase(code).replace(/\.$/, '')));
         return { ...view, observedOutcome, ...(view.terminal ? taskPresentation(observedOutcome, toldNobody(view)) : {}),
-            ...(observedOutcome === told && !own && cause !== undefined ? { activityPreview: cause } : {}) };
+            ...(observedOutcome === told && !own && cause !== undefined ? { activityPreview: neutral ? '' : cause } : {}) };
     }
 
     // Replace the live census line with the closing sentence or held cause, as on the finished card. An ending no census

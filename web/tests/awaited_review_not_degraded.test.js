@@ -135,7 +135,7 @@ test('an independent receipt_absent stays through a late PASS as a detail: Done,
     const outcome = lateOutcome(['receipt_absent']);
     const live = summarizeChatLiveEvent(lateEvent(outcome));
     assert.deepEqual([live.phase, live.headline, live.body, live.activityPreview],
-        ['done', 'Done', TASK_CAUSE_PHRASES.receipt_absent, '']);
+        ['done', 'Done', TASK_CAUSE_PHRASES.receipt_absent, undefined]);
     assert.equal(taskPresentation(taskTerminalPhase(outcome)).phase, outcome.outcome_phase, 'host phase twin');
 });
 

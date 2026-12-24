@@ -338,18 +338,25 @@ for (const [phase, heading, artifacts, cause] of [
     } finally { f.close(); }
 });
 
-// A copy saved before 23 Dec 2026 stores such a fact as its cause; a later one stores none. The page reads the typed facts of either.
-for (const stored of [TASK_CAUSE_PHRASES.receipt_absent, '']) test(`a portal says the closing sentence where the record holds only a fact for Details (${
-    stored ? 'stored as the cause' : 'no cause stored'})`, () => {
+// Main's copy carries the outcome axes, not the delivery to the Project's room or who stopped the work: only the host can say
+// those. A copy saved before 23 Dec 2026 stores a fact for Details as its cause, marked `neutral`; a later one stores none.
+const undelivered = 'Source Project: Sending the final answer was not confirmed after the delivery attempts ran out; no copy of the answer could be saved.';
+const byApp = 'Stopped from the app (Stop now).';
+for (const [name, notice, line, status_ = 'completed'] of [
+    ['an older copy stores it as the cause', { neutral: true, cause: TASK_CAUSE_PHRASES.receipt_absent }, 'Forty sources agree.'],
+    ['a later copy stores no cause', { neutral: true, cause: '' }, 'Forty sources agree.'],
+    ['the host names a lost delivery beside it', { neutral: false, detail: undelivered, cause: undelivered }, undelivered],
+    ['the host names who stopped the work beside it', { neutral: false, phase: 'cancelled', detail: byApp, cause: byApp }, byApp, 'cancelled'],
+]) test(`a portal keeps a fact for Details off its line and any other cause on it: ${name}`, () => {
     const f = fixture();
     try {
         f.frame(startedAudit);
         f.state(partial([work(audit)], [{ ...audit, task_attempt: 1, last_line: 'Comparing the source notes.' }]));
         f.frame({ role: 'system', system_type: 'project_completion_summary', task_id: 'w-1', project_id: 'p-1', project_name: 'Audit',
-            task_attempt: 1, status: 'completed', completion_answer: 'The audit is complete.', wake_summary: 'Forty sources agree.', ts: '2026-10-10T12:00:20Z',
-            outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok' }, objective: { status: 'pass', warnings: ['receipt_absent'] } },
-            completion_notice: { neutral: false, detail: '', phase: 'done', salvage: '', cause: stored, undescribed: [] } });
-        assert.deepEqual([status(f)[0], f.part('w-1', 'live-activity').textContent], ['Done', 'Forty sources agree.']);
+            task_attempt: 1, status: status_, completion_answer: 'The audit is complete.', wake_summary: 'Forty sources agree.', ts: '2026-10-10T12:00:20Z',
+            outcome_axes: { lifecycle: { status: status_ }, execution: { status: 'ok' }, objective: { status: 'pass', warnings: ['receipt_absent'] } },
+            completion_notice: { detail: '', phase: 'done', salvage: '', undescribed: [], ...notice } });
+        assert.deepEqual([status(f)[0], f.part('w-1', 'live-activity').textContent], [status_ === 'cancelled' ? 'Stopped' : 'Done', line]);
     } finally { f.close(); }
 });
 
