@@ -149,7 +149,7 @@ def receive_run_events(gateway: Any, run_id: str, read: RunEventsRead, *,
                        opened: Callable[[Any], None] = lambda _response: None,
                        max_bytes: int = MAX_READ_BYTES) -> RunEventsRead:
     """Append the run's journal after ``read.through_seq`` to ``read``, event by event, until the stream stops.
-    ``opened`` gets the open response, for ``cut_run_events`` from another thread.
+    ``opened`` gets the response once its headers are here, a refusal's too, for ``cut_run_events`` from another thread.
 
     A refusal or a transport failure before the stream opened raises the gateway's typed
     ``ClaudexorUnavailable``. An open stream that breaks, or closes without the journal's end, is no failure:
@@ -158,10 +158,10 @@ def receive_run_events(gateway: Any, run_id: str, read: RunEventsRead, *,
     read.problem, is_open, received = None, False, 0
     try:
         with gateway.open_run_events(run_id, read.through_seq) as response:
+            opened(response)  # before a refusal's body is read: that can stand still too
             if response.status_code >= 400:
                 raise _refusal(response)
             is_open = True
-            opened(response)
             frame: Dict[str, str] = {}
             for line in _lines(response.iter_text()):
                 received += len(line.encode("utf-8")) + 1

@@ -385,13 +385,16 @@ class Feed:
 
     def _receive(self, runtime: Any, tail: _Tail) -> None:
         """A receiver thread: one opening of the run's journal, on the run's own engine, from the last seq received
-        until it ends, breaks or is let go. It publishes nothing and nobody waits for it."""
+        until it ends, breaks or is let go. It publishes nothing and nobody waits for it, so it starts nothing that is
+        no longer wanted, and no tunnel: a remote engine is reached through the one its observer keeps."""
         from ouroboros.delegate_activity import shown_cursor
         from ouroboros.execution_domain import run_gateway, run_store_refusal
 
         entry = tail.entry
         try:
-            with contextlib.closing(run_gateway(entry, runtime._gateway)) as gateway:
+            if tail.left or not runtime.active:
+                return
+            with contextlib.closing(run_gateway(entry, runtime._gateway, attach=False)) as gateway:
                 if tail.shown is None:
                     ctx = SimpleNamespace(task_id=entry.task_id, drive_root=str(self.root), task_metadata={})
                     tail.shown = tail.read.through_seq = shown_cursor(ctx, entry.task_id, entry.run_id)

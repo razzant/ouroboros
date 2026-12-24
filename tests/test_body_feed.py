@@ -584,6 +584,41 @@ def test_the_body_stops_at_once_with_a_stream_still_waiting_for_its_headers_and_
     assert journal.shut == ["run-open", "run-waits"] and world.bus.frames() == []
 
 
+@pytest.mark.parametrize("why", ["body-stopped", "task-over"])
+def test_a_receiver_that_comes_too_late_starts_nothing(world, monkeypatch, why):
+    """Its thread runs only after the body stopped or the run's task was over: it opens no connection, whose handshake
+    could outlive the body."""
+    from types import SimpleNamespace
+
+    late = []
+
+    class Late:
+        def __init__(self, *, target, args, **_kw):
+            self.run = lambda: target(*args)
+
+        def start(self):
+            late.append(self)
+
+        def is_alive(self):
+            return True
+
+    started(world.root, "run-s", "task-s")
+    _asleep(world, "task-s")
+    journal, made = Journal(), []
+    factory = _engine(journal, made=made)
+    with _body(world, factory) as (runtime, tick):
+        _knows_the_journal(runtime, factory)
+        monkeypatch.setattr(delegate_feed, "threading", SimpleNamespace(Thread=Late))
+        _beat(runtime, tick)
+        made.clear()
+        if why == "task-over":
+            world.queue.PENDING.clear()
+            _beat(runtime, tick)
+            late[0].run()
+    late[0].run()
+    assert len(late) == 1 and made == [] and journal.opens == []
+
+
 @pytest.mark.parametrize("engine", ["another-store", "peer"])
 def test_a_run_whose_engine_cannot_serve_its_journal_opens_nothing(world, monkeypatch, engine):
     """A recovered run is read from its own store alone, and a linked Ouroboros serves no journal: neither is dialled,
@@ -864,7 +899,8 @@ def test_a_refusal_with_nothing_new_publishes_the_shown_ranges_availability_once
 
 
 def test_a_run_on_a_work_engine_is_followed_through_that_engine(world, monkeypatch):
-    """#3054: a run started on a work engine is read through that engine; the owned engine's transport never reads it."""
+    """#3054: a run started on a work engine is read through that engine; the owned engine's transport never reads it.
+    Only the body's observer attaches to an engine elsewhere; the journal goes through what the observer holds open."""
     from ouroboros import execution_domain
 
     bound = {"kind": "work", "descriptor": "/work/descriptor", "store": "work-store"}
@@ -872,10 +908,11 @@ def test_a_run_on_a_work_engine_is_followed_through_that_engine(world, monkeypat
     _asleep(world, "task-w")
     journal, made, seen = Journal({"run-w": [_frames([_speech("run-w", 1, "from the work engine")])]}), [], []
     work = _engine(journal, details={"run-w": [_running("run-w")]})
-    monkeypatch.setattr(execution_domain, "bound_gateway", lambda ref, **_kw: seen.append(ref) or work())
+    monkeypatch.setattr(execution_domain, "bound_gateway",
+                        lambda ref, **kw: seen.append((ref, kw.get("attach", True))) or work())
     with _body(world, _engine(None, routes=(), made=made)) as (runtime, tick):
         assert _until(lambda: _beat(runtime, tick) or world.bus.frames())
-        assert journal.opens == [("run-w", 0)] and made == [] and seen == [bound, bound], \
+        assert journal.opens == [("run-w", 0)] and made == [] and seen == [(bound, True), (bound, False)], \
             "one client observes the run, one receives its journal"
     assert "from the work engine" in world.bus.frames()[0]["text"]
 

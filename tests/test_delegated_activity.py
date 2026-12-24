@@ -135,6 +135,7 @@ class LoopbackEngine:
     def __init__(self, journal, *, tail="", run_id="run-1", detail=None, attention=None):
         self.journal, self.tail, self.run_id, self.detail, self.attention = journal, tail, run_id, detail, attention
         self.requests, self.silent = [], None  # ``silent``: an event the open stream says nothing more until
+        self.refuses = None  # the status an opening is refused with, its body then held back until ``silent``
 
     def stream_reads(self):
         """The ``Last-Event-ID`` of every event stream request, in order."""
@@ -180,6 +181,11 @@ class LoopbackEngine:
                     return self._json({"operations": [_STREAM_ROUTE, {"method": "POST", "path": "/v2/runs/wait-many"}]})
                 if self.path == f"/v2/runs/{engine.run_id}":
                     return self._json(engine.detail)
+                if engine.refuses:
+                    self.send_response(engine.refuses)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    return engine.silent.wait(30)
                 after = int(self.headers.get("Last-Event-ID") or 0)
                 self._head("text/event-stream", **{"Transfer-Encoding": "chunked"})
                 for frame in [": connected\n\n", *(f"id: {e['seq']}\nevent: {e['type']}\ndata: {json.dumps(e)}\n\n"
@@ -299,6 +305,30 @@ def test_no_silence_ends_an_open_stream_and_a_cut_from_another_thread_ends_it_at
             receiver.join(timeout=5)
             assert not receiver.is_alive() and (read.ended, read.through_seq) == (False, 1)
             cut_run_events(opened[0])  # already over: nothing to say
+        finally:
+            engine.silent.set()
+
+
+def test_a_refusal_whose_body_never_comes_is_cut_like_an_open_stream():
+    engine, opened, raised = LoopbackEngine([]), [], []
+    engine.silent, engine.refuses = threading.Event(), 410
+
+    def receive():
+        with pytest.raises(gateway_module.ClaudexorUnavailable):
+            receive_run_events(gateway, "run-1", RunEventsRead(), opened=opened.append)
+        raised.append(True)
+
+    with engine.serving() as gateway:
+        receiver = threading.Thread(target=receive, daemon=True)
+        receiver.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not opened and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert receiver.is_alive() and [response.status_code for response in opened] == [410]
+            cut_run_events(opened[0])
+            receiver.join(timeout=5)
+            assert not receiver.is_alive() and raised == [True]
         finally:
             engine.silent.set()
 
