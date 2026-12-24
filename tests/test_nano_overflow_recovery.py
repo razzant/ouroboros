@@ -1087,6 +1087,32 @@ def test_the_price_of_the_whole_request_opens_no_card_while_a_smaller_one_follow
     assert [row.mode for row in sent[4:]].count("nano") == (2 if covered else 3)
 
 
+@pytest.mark.parametrize("route", ["the-ordinary-one", "an-exact-one", "wait-on-the-primary"])
+@pytest.mark.parametrize("about", ["a-sign-in", "a-spent-subscription", "money", "money-once-its-size-was-refused"])
+def test_a_question_about_the_account_reaches_my_human_at_a_full_window(long_work, cards, route, about):
+    """Files I chose fill the window, and the answer to this round's request is about the account, not about its size: a sign-in,
+    a subscription's quota, no money, on the request past the estimate or on a smaller one that fits. Nothing goes through
+    before my human answers. On every route one card asks them, a helper's exact one and a wait they chose included, and the
+    work goes on; it does not end on a question nobody was asked."""
+    from ouroboros.llm_claudexor import ClaudexorModelError
+
+    work, seen = long_work.begin(300_000), []
+    work.ctx.exact_model_route = route == "an-exact-one"
+
+    def turn(size, _kwargs):
+        work.ctx.route_wait_on_primary = route == "wait-on-the-primary"
+        if len(work.sent) > 4 and not cards:
+            seen.append(size)
+            if about.endswith("refused") and len(seen) == 1:
+                _too_long()
+            if about.startswith("money"):
+                _no_money()
+            raise ClaudexorModelError({"code": "auth_required" if "sign" in about else "subscription_window_exhausted", "message": "The account needs you."})
+
+    sent = work.live(turn, *work.readings(4, size=199_000), loop_world.call("list_files", {"path": "."}, "list"), loop_world.DONE)
+    assert seen and cards == ["primary"] and {row.model for row in sent} == {"primary"}
+
+
 @pytest.mark.parametrize("window,preferred,words,chosen", [(300_000, "nano", 50_000, True), (80_000, "max", 8_000, True), (300_000, "max", 30_000, False)],
                          ids=["a-nano-i-chose", "a-small-window", "a-request-cut-to-fit"])
 def test_a_price_is_a_price_where_the_size_is_no_question(long_work, window, preferred, words, chosen):

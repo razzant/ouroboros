@@ -883,8 +883,8 @@ def _dispatch_round_model(
         if waiter is not None:
             access_wait = not (restricted or letter or ctx.output_recovery_fallback or round_provider_outcome_unknown(ctx.accumulated_usage))
             held_override = waiter.overrides.get(role)
-            defer_allowed = waiter.waits_allowed and (getattr(ctx, "past_estimate", None) and nano_follows(  # what the larger form costs asks nobody yet
-                ctx, plan, ctx.active_context_mode) or (_fallback_route_follows(ctx) if round_entry else defer_wait))
+            defer_allowed = waiter.waits_allowed and (candidate_predicate is None and getattr(ctx, "past_estimate", None) and nano_follows(
+                ctx, plan, ctx.active_context_mode) or (_fallback_route_follows(ctx) if round_entry else defer_wait))  # the asked request alone: a smaller one follows
             deferral = binding.enter_context(waiter.defer_resource_wait(role, defer_allowed=defer_allowed))
             binding.enter_context(waiter.register_reprepare(
                 role, lambda kwargs: _reprepare_waiting_main(ctx, kwargs, max_tokens, hint=hint, held_override=held_override,
@@ -1445,7 +1445,8 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
         if retry_msg is None and (sized and ctx.accumulated_usage.get("_last_llm_error_kind") == "request_too_large" or cited_limit_refusal(
                 ctx.accumulated_usage, _loop().last_physical_attempt_capture(), fit.measurement, ctx.context_fit_plan)):
             ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow"
-        if (retry_msg is None and ctx.accumulated_usage.get("_last_llm_error_kind") in (("request_too_large", "quota_exhausted") if asking else ("request_too_large",))
+        if (retry_msg is None and (ctx.accumulated_usage.get("_last_llm_error_kind") in (("request_too_large", "quota_exhausted") if asking else ("request_too_large",))
+                                   or asking and getattr(ctx.tools._ctx, "_deferred_resource_refusal", None))  # its question waits for the smaller form's own
                 and nano_follows(ctx, ctx.context_fit_plan, ctx.active_context_mode)):
             ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow"  # of the reply alone, or of the price of the whole request:
             break  # the miss that opened this recovery stays the round's while its last step still asks for less
