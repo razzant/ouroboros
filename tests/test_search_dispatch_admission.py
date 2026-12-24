@@ -8,7 +8,8 @@ from ouroboros.presence_authority import PresenceToolGrant, presence_ceiling_pay
 from ouroboros.task_results import write_task_result
 from tests._extension_loader_shared import _clear_loader_state  # noqa: F401 (autouse loader isolation)
 from tests._presence_authority_fixtures import _ceiling
-from tests.test_search_sources import ADAPTER, BOTH, ELSEWHERE, FOUND, OWN_TOOL, stand  # noqa: F401 (fixture)
+from tests.test_search_sources import ADAPTER, BOTH, ELSEWHERE, FOUND, OWN_TOOL
+from tests.test_search_sources import stand as stand
 
 
 @BOTH
