@@ -105,16 +105,16 @@ def test_a_plan_that_declares_nothing_gets_what_every_body_plan_is_held_to_and_i
 
 
 def test_a_small_packet_leaves_a_chapter_out_by_name_and_keeps_its_sections_that_name_the_files():
-    declared = ("ouroboros/tools/plan_packet.py", "ouroboros/tools/plan_ask.py")
-    prompts = _prompts(*declared)
-    whole, least = prompts.packet(), _prompts().packet()
-    assert SECOND in _carried(whole) and not prompts.pack.left_out(whole)
-    room = len(least) + 50_000  # the chapter alone is larger
+    prompts = _prompts("ouroboros/tools/plan_packet.py", "ouroboros/tools/plan_ask.py")
+    whole, planning = prompts.packet(), "docs/architecture/06-5-planning-memory-and-skills.md"
+    assert {SECOND, planning} <= _carried(whole) and not prompts.pack.left_out(whole)
+    chapters = [source for source in prompts.pack.chosen if not source.section and not source.excerpt]
+    room = len(prompts.packet(0)) + min(len(source.text) for source in chapters)  # too little for any chapter whole
     small = prompts.packet(room)
-    assert len(small) <= room and SECOND not in _carried(small)
-    assert f"`{SECOND}`" in prompts.pack.left_out(small)
-    assert f"Left out of this packet for room: `{SECOND}`" in small
-    assert f'## `{SECOND}`, section "' in small, "what its sections say of these files still rides"
+    assert len(small) <= room and not {SECOND, planning} & _carried(small)
+    assert {f"`{SECOND}`", f"`{planning}`"} <= set(prompts.pack.left_out(small))
+    assert f"Left out of this packet for room: `{SECOND}`; `{planning}`" in small
+    assert f'## `{planning}`, section "' in small, "what its sections say of these files still rides"
     many = _prompts(*(f"ouroboros/tools/plan_{name}.py" for name in ("ask", "dialogue", "evidence", "packet", "review", "spec")),
                     "ouroboros/loop.py", "supervisor/workers.py", "web/app.js")
     least, whole = len(many.packet(0)), len(many.packet())
