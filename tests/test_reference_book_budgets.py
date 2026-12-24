@@ -231,7 +231,9 @@ def test_a_revision_without_the_assembler_is_absent_and_a_broken_one_is_unmeasur
         "import ouroboros.missing_internal_dep\ndef _capture_context_core(): pass\n_build_context_fit_plan = None\n",
         encoding="utf-8",
     )
-    (broken_repo / "ouroboros" / "context_fit.py").write_text("def build_context_fit_plan(): pass\n", encoding="utf-8")
+    (broken_repo / "ouroboros" / "context_fit.py").write_text(
+        "def build_context_fit_plan(): pass\n_route_calibration_ratio = None\n", encoding="utf-8"
+    )
     (broken_repo / "ouroboros" / "tool_policy.py").write_text("def initial_tool_schemas(): pass\n", encoding="utf-8")
     (broken_repo / "ouroboros" / "settings_integrity.py").write_text(
         "def task_settings_scope(): pass\ndef task_settings_snapshot(): pass\n", encoding="utf-8"
