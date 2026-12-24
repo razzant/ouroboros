@@ -253,7 +253,7 @@ class OllamaUpgradeRequired(OllamaRouteUnsettledError):
 
 
 def _metadata(target, path, body=None):
-    from ouroboros.transport_custody import is_loopback_base_url
+    from ouroboros.loopback_http import is_loopback_base_url
     method = "POST" if body is not None else "GET"
     if admit := waited_admission():
         admit()  # after a wait, the caller's word comes before every read; the sender asks again before the chat
