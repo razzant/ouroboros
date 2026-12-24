@@ -44,9 +44,15 @@ def _worker(place, root_id, task_id=""):
                        task_metadata={"root_task_id": root_id})
 
 
-def _continue(place, root_id):
+def _continue(place, root_id, predecessor=FIRST):
+    """The two rows an admitted Continue leaves: the claim on the episode that ended, the new root that names it."""
+    from ouroboros.owner_continue import binding_sha
+
+    binding = {"predecessor_task_id": predecessor, "successor_task_id": root_id}
+    write_task_result(place / "data", predecessor, "failed", root_task_id=predecessor, continued_by={
+        "binding": binding, "binding_sha256": binding_sha(binding), "successor_task_id": root_id, "state": "admitted"})
     write_task_result(place / "data", root_id, "running", root_task_id=root_id,
-                      metadata={"continuation": {"predecessor_task_id": FIRST, "work_id": FIRST}})
+                      metadata={"continuation": {"predecessor_task_id": predecessor, "work_id": FIRST}})
 
 
 def _folders(place):
@@ -132,14 +138,25 @@ def test_an_unreadable_record_mints_no_second_folder(place, monkeypatch):
     assert _folders(place) == [Path(built).name]
 
 
-@pytest.mark.parametrize("found", [1, 2])
-def test_a_work_begun_before_addresses_were_kept_keeps_its_folder(place, found):
-    """The two rows as the version before this one stored them: only the helper's own grant names the folder."""
+def test_an_episode_that_cannot_be_read_mints_no_second_folder(place):
+    """A work begun before addresses were kept: the lost episode may be the one whose helpers had the folder."""
+    write_task_result(place / "data", "third-root", "running", root_task_id="third-root",
+                      metadata={"continuation": {"predecessor_task_id": "lost-root", "work_id": FIRST}})
+    refused = shared_root(_worker(place, "third-root"), "third-root")
+    assert refused.startswith("⚠️ COOP_WORKSPACE_ERROR") and "write_root" in refused and _folders(place) == []
+
+
+@pytest.mark.parametrize("episode,found", [(FIRST, 1), (FIRST, 2), ("middle-root", 1)])
+def test_a_work_begun_before_addresses_were_kept_keeps_its_folder(place, episode, found):
+    """The two rows as the version before this one stored them: only the helper's own grant names the folder,
+    whichever episode of the work had scheduled it."""
     saved = json.loads(OLD.read_text(encoding="utf-8"))
-    old = json.loads(json.dumps(saved).replace(saved["tmp"], str(place)))
-    helper, folder = old["helper"], Path(old["write_root"])
-    write_task_result(place / "data", FIRST, "running", **{k: v for k, v in old["root"].items()
-                                                         if k not in ("task_id", "status")})
+    old = json.loads(json.dumps(saved).replace(saved["tmp"], place.as_posix()).replace(FIRST, episode))
+    helper, folder = old["helper"], place / "projects" / f"coop_{episode[:12]}"
+    if episode != FIRST:
+        _continue(place, episode)
+    write_task_result(place / "data", episode, "running", **{k: v for k, v in old["root"].items()
+                                                           if k not in ("task_id", "status")})
     second = folder.with_name(folder.name + "_1")
     for number, root in enumerate([folder, second][:found]):
         root.mkdir(parents=True)
@@ -150,7 +167,7 @@ def test_a_work_begun_before_addresses_were_kept_keeps_its_folder(place, found):
         write_task_result(place / "data", f"helper-{number}", "completed",
                           **{k: v for k, v in row.items() if k not in ("task_id", "status")})
     assert SHARED_WORKSPACE not in read_document(place / "data", FIRST)
-    _continue(place, "continued-root")
+    _continue(place, "continued-root", episode)
     answer = shared_root(_worker(place, "continued-root"), "continued-root")
     if found == 1:
         assert answer == str(folder) == read_document(place / "data", FIRST)[SHARED_WORKSPACE]

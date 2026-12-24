@@ -754,9 +754,11 @@ def _kept_shared_tree(data_dir: Any, root_id: str) -> tuple[str, str]:
 
     A Continue is a new root of the same work and names the first one (``continuation.work_id``). A missing tree is
     named and never replaced: an empty folder in its place would look like the work's own. Work that shared a tree
-    before its address was kept has it only in the helpers' own grants: one such tree is adopted, several are named."""
+    before its address was kept has it only in the grants of its helpers, under whichever episode scheduled them: one
+    such tree is adopted, several are named, and none found while an episode could not be read is no answer."""
     from ouroboros.genesis_project import genesis_head
     from ouroboros.task_store import read_document, select_lineage
+    from supervisor.continuation_admission import continuation_ancestry
 
     record = read_document(data_dir, root_id) or {}
     metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
@@ -768,17 +770,20 @@ def _kept_shared_tree(data_dir: Any, root_id: str) -> tuple[str, str]:
         raise LookupError(f"no stored record of work {work_id!r}")
     shared = str(record.get(SHARED_WORKSPACE) or "")
     if not shared:
-        granted = {}
-        for episode in dict.fromkeys((work_id, str(continuation.get("predecessor_task_id") or root_id), root_id)):
+        granted, episodes = {}, continuation_ancestry(data_dir, root_id)
+        for episode in dict.fromkeys((work_id, *reversed(episodes))):
             minted = re.compile(re.escape(f"coop_{episode[:12]}") + r"(_\d+)?")
             for child in select_lineage(data_dir, episode, episode):
-                root = pathlib.Path(str((child.get("task_constraint") or {}).get("write_root") or ""))
-                if minted.fullmatch(root.name):
+                grant = child.get("task_constraint") or {}
+                root = pathlib.Path(str(grant.get("write_root") or ""))
+                if grant.get("surface") == "external_workspace" and minted.fullmatch(root.name):
                     granted[str(root)] = True
         if len(granted) > 1:
             return work_id, _coop_error("earlier helpers of this work built in more than one shared folder: "
                                         + ", ".join(granted))
         if not granted:
+            if work_id not in episodes:  # the walk back ended before the first one
+                raise LookupError(f"not every earlier episode of work {work_id!r} could be read")
             return work_id, ""
         shared = _keep_shared_tree(data_dir, work_id, *granted)
     if not genesis_head(shared):
