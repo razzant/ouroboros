@@ -821,20 +821,19 @@ def bounded_workspace_preflight(workspace_root: Any, *, timeout_sec: float = 8.0
     from ouroboros.workspace_preflight import collect_workspace_preflight, summarize_workspace_preflight
 
     report: dict = {"workspace_root": str(workspace_root)}
-    failure: list[str] = []
 
     def _run() -> None:
         try:
             collect_workspace_preflight(pathlib.Path(str(workspace_root)), report)
         except Exception as exc:  # noqa: BLE001 — preflight is advisory context
-            failure.append(f"{type(exc).__name__}: {exc}")
+            report["error"] = f"{type(exc).__name__}: {exc}"
 
     worker = threading.Thread(target=_run, name="room-workspace-preflight", daemon=True)
     worker.start()
     worker.join(timeout=max(1.0, float(timeout_sec)))
     if worker.is_alive():
-        failure.append(f"preflight exceeded {timeout_sec:.0f}s cap at admission; the rest of the snapshot skipped (disclosed)")
-    return {**summarize_workspace_preflight(dict(report)), **({"error": failure[0]} if failure else {})}
+        report["error"] = f"preflight exceeded {timeout_sec:.0f}s cap at admission; the rest of the snapshot skipped"
+    return summarize_workspace_preflight(dict(report))  # a copy: the late thread still writes into its own
 
 
 def _workspace_insertion(description: str) -> tuple[str, str] | None:

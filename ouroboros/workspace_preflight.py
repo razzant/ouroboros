@@ -86,6 +86,8 @@ def collect_workspace_preflight(workspace_root: pathlib.Path, report: Optional[D
     head, head_state = git_head_basis(root)
     report.update(schema_version=1, created_at=utc_now_iso(), workspace_root=str(root),
                   git={"head": head, "head_state": head_state}, path_bootstrap={"added_dirs": added_dirs})
+    branch = _git_stdout(root, ["git", "rev-parse", "--abbrev-ref", "HEAD"], timeout=5) or ""
+    report["git"] = {**report["git"], "branch": branch.strip()}
     report["manifests"] = manifests = _collect_manifests(root)
     inferred_tools = sorted(set(_infer_tools_from_manifests(manifests)))
     probe_tools = sorted(set(_platform_curated_tools()).union(inferred_tools))
@@ -146,6 +148,7 @@ def summarize_workspace_preflight(preflight: Dict[str, Any]) -> Dict[str, Any]:
             # byte-identical.
             **({"broken": broken} if broken else {}),
         }} if "tools" in preflight else {}),
+        **({"error": preflight["error"]} if preflight.get("error") else {}),
     }
 
 
@@ -790,12 +793,10 @@ def git_head_basis(root: pathlib.Path, *, work_probe=None) -> Tuple[str, str]:
 
 
 def _git_status(root: pathlib.Path) -> Dict[str, Any]:
-    """The branch and what is uncommitted, None where Git did not answer: nobody looked, which is not "clean"."""
-    branch = (_git_stdout(root, ["git", "rev-parse", "--abbrev-ref", "HEAD"], timeout=5) or "").strip()
+    """What is uncommitted, None where Git did not answer: nobody looked, which is not "clean"."""
     status = _git_stdout(root, ["git", "status", "--porcelain=v1", "--untracked-files=all"], timeout=8)
     entries = [line for line in (status or "").splitlines() if line.strip()]
     return {
-        "branch": branch,
         "dirty": None if status is None else bool(entries),
         "status_count": None if status is None else len(entries),
         "status_porcelain": entries[:200],

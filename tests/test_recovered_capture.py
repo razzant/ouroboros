@@ -179,7 +179,7 @@ def test_required_unknown_or_missing_basis_never_becomes_unborn(tmp_path, monkey
             return run(cmd, **kw)
         with monkeypatch.context() as patch:
             patch.setattr(subprocess, "run", timed_out)
-            git = preflight._git_snapshot(repo)
+            git = preflight.collect_workspace_preflight(repo)["git"]
         assert git["head_state"] == "unknown"
     elif basis == "missing_field":
         git = {}
