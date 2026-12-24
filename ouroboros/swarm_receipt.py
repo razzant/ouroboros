@@ -212,8 +212,8 @@ def refresh_for_task(root, task, *, _refreshed=None):
 
 
 def repair_open_receipt(root, task_id):
-    """After a write of fields no receipt reads (a task's file and mail custody). A fold there can only carry what a busy
-    store refused before, so a provisional receipt gets it; a closed tree is not folded once more for each helper."""
+    """After a write of fields no receipt reads (a task's file and mail custody). A fold there can only carry what an
+    earlier publication missed, so a provisional receipt gets it; a closed tree is not folded again for each helper."""
     from ouroboros.task_store import receipt_closed
 
     try:

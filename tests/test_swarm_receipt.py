@@ -214,17 +214,22 @@ def test_late_settlement_replaces_unknown_cost_of_same_attempt(tmp_path, monkeyp
     assert reads == ["root"] and load_task_result(tmp_path, "root")["swarm_receipt"] == result
 
 
+def _ended(value):
+    return {row["id"] for row in value["actor_intervals"] if row["terminal"]}
+
+
 def test_a_custody_write_folds_a_provisional_tree_and_never_a_closed_one(tmp_path, monkeypatch):
     """No receipt reads what drive settlement writes. While the receipt is provisional, a write that changes the row
     folds the tree once, which carries an earlier publication a busy store refused; the same settlement tried again
-    writes and folds nothing. Once the tree is closed, a write is saved whole and folds nothing either: the pass
+    writes and folds nothing. Once the tree is closed, a changed row is saved whole and folds nothing either: the pass
     settles the helpers of a tree one after another, and each used to fold all of them."""
     from ouroboros import task_custody, task_store
     from ouroboros.store import StoreBusy
 
     write_task_result(tmp_path, "root", "running", started_at="2026-10-22T00:00:00Z")
-    write_task_result(tmp_path, "child", "running", root_task_id="root", parent_task_id="root",
-                      started_at="2026-10-22T00:01:00Z")
+    for helper in ("child", "sibling"):
+        write_task_result(tmp_path, helper, "running", root_task_id="root", parent_task_id="root",
+                          started_at="2026-10-22T00:01:00Z")
     receipt.publish(tmp_path, "root")
     write_task_result(tmp_path, "root", "completed", _terminal_observed=True)
     patch, held = task_store.patch_document, [StoreBusy("publication held", reason="contention")]
@@ -237,7 +242,7 @@ def test_a_custody_write_folds_a_provisional_tree_and_never_a_closed_one(tmp_pat
     monkeypatch.setattr(task_store, "patch_document", publication)
     write_task_result(tmp_path, "child", "completed", _terminal_observed=True)  # its publication is refused
     stale = load_task_result(tmp_path, "root")["swarm_receipt"]
-    assert stale["state"] == "provisional" and not held
+    assert not held and "task:child" not in _ended(stale)
     reads = _count_tree_reads(monkeypatch)
     rows = ['{"kind": "owner_text", "text": "words no attempt read"}']
 
@@ -248,13 +253,17 @@ def test_a_custody_write_folds_a_provisional_tree_and_never_a_closed_one(tmp_pat
     settle()
     current = load_task_result(tmp_path, "root")["swarm_receipt"]
     assert reads == ["root"] and load_task_result(tmp_path, "child")["unread_mailbox"]["rows"] == rows
-    assert current["state"] == "closed" and current["revision"] > stale["revision"]
+    assert current["state"] == "provisional" and "task:child" in _ended(current)  # the sibling still works
     reads.clear()
     before = load_task_result(tmp_path, "child")
     for _attempt in range(3):
         settle()
     assert reads == [], "a covered projection wrote nothing: no fold of the tree for it"
     assert load_task_result(tmp_path, "child") == before and load_task_result(tmp_path, "root")["swarm_receipt"] == current
+    write_task_result(tmp_path, "sibling", "completed", _terminal_observed=True)
+    current = load_task_result(tmp_path, "root")["swarm_receipt"]
+    assert current["state"] == "closed"
+    reads.clear()
     rows.append('{"kind": "owner_text", "text": "more words"}')
     settle()
     assert reads == [] and load_task_result(tmp_path, "child")["unread_mailbox"]["rows"] == rows
