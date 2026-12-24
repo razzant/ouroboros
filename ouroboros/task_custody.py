@@ -649,7 +649,7 @@ def _write_custody_fields(canonical_root: Any, task_id: str, observed: Dict[str,
                           basis: Optional[tuple] = None, closed: Optional[Callable[[], bool]] = None) -> None:
     """Same-status write of the custody fields ``fields_for(CURRENT)`` yields for the row-locked CURRENT (never a row
     read earlier): a changed attempt basis aborts, a generation ``closed()`` at the commit retains, and a covered
-    projection writes nothing: no timestamp churn, and no fold of the tree for a swarm receipt only a write changes."""
+    projection writes nothing: no timestamp churn. No swarm receipt reads these fields (``repair_open_receipt``)."""
     wrote = [False]  # the projector's last run produced a patch (the store may run it more than once for one write)
     def project(current: Dict[str, Any], _incoming: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         wrote[0] = False
@@ -661,11 +661,11 @@ def _write_custody_fields(canonical_root: Any, task_id: str, observed: Dict[str,
         wrote[0] = bool(patch)
         return {**patch, "status": current["status"]} if patch else None
 
-    stored = write_task_result(canonical_root, task_id, str(observed.get("status") or ""), _field_projector=project,
-                               strict_existing_dict=True, _refresh_swarm_receipt=False)
-    if wrote[0]:  # the receipt folds its whole tree: only for a row this write changed
-        from ouroboros.swarm_receipt import refresh_for_task
-        refresh_for_task(canonical_root, stored)
+    write_task_result(canonical_root, task_id, str(observed.get("status") or ""), _field_projector=project,
+                      strict_existing_dict=True, _refresh_swarm_receipt=False)
+    if wrote[0]:
+        from ouroboros.swarm_receipt import repair_open_receipt
+        repair_open_receipt(canonical_root, task_id)
 
 
 # ------------------------------------------------------------ store view (pure)
