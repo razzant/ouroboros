@@ -293,7 +293,8 @@ class _Observer:
 
     def _requested(self, req):
         if req.is_navigation_request():  # a new document boots
-            self._boot_read, self._socket_heard = None, False
+            self._boot_read = self._replaced = None
+            self._socket_heard = False
         elif self._boot_read is None and urlsplit(req.url).path == "/api/state":
             self._boot_read = req
 
@@ -487,8 +488,15 @@ def test_the_observer_forgives_only_the_boot_read_an_open_replaced():
         answered()
         fire("requestfailed", request())  # a later read, lost for no known reason
         answered()
-    assert [bool(row.get("benign")) for row in observer.rows] == [True, False, False, False]
-    assert len(observer.outside(set())) == 3
+    request("/")
+    boot = request()
+    fire("websocket", _Event(on=lambda _event, fn: fn("connection_profile")))
+    fire("requestfailed", boot)
+    request("/")  # the next document's socket and answer say nothing about this one's read
+    fire("websocket", _Event(on=lambda _event, fn: fn("connection_profile")))
+    answered()
+    assert [bool(row.get("benign")) for row in observer.rows] == [True, False, False, False, False]
+    assert len(observer.outside(set())) == 4
 
 
 def test_batch1_unknown_controls_and_tool_history_reach_the_real_spa(batch1_clone, tmp_path, monkeypatch):
