@@ -8,6 +8,8 @@ intents and a real Git folder; no capture is mocked except the one made to fail.
 from __future__ import annotations
 
 import subprocess
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -155,3 +157,33 @@ def test_a_stop_of_the_whole_work_ends_what_runs_before_it_looks_at_what_is_park
     monkeypatch.setattr(env.q, "cancel_task_custody", lambda task_id, **_k: order.append(task_id) or env.q.CANCEL_CANCELLED)
     task_lifecycle._cancel_subtree_sweep(env.q, "lead", already=set())
     assert order == ["helper", "lead", "deeper", "parked"]
+
+
+def test_a_second_pass_waits_for_a_helper_that_is_still_being_saved(env, tmp_path_factory, monkeypatch):
+    """The running root ends first. The watchdog then saw nobody alive and told the tree's one summary, for good, with the
+    helper "running" and unsaved, while its folder was still being read."""
+    from supervisor import ended_work_helpers, task_lifecycle, task_reaper
+
+    lead = {"id": "lead", "type": "task", "chat_id": 7, "root_task_id": "lead", "admitted_dispatch": "possible"}
+    helper = {**lead, "id": TASK, "parent_task_id": "lead", "delegation_role": "subagent", "depth": 1, **_folder(tmp_path_factory)}
+    for row in (lead, helper):
+        write_task_result(env.root, row["id"], "running", task_attempt=1, **{key: row[key] for key in row if key != "id"})
+    dead = SimpleNamespace(pid=None, is_alive=lambda: False, join=lambda **_k: None)
+    monkeypatch.setattr(task_reaper, "_respawn_after_reap", lambda *_a, **_k: env.workers.WORKERS.clear())
+    env.workers.WORKERS[1] = env.workers.Worker(1, dead, None, busy_task_id="lead")
+    env.workers.RUNNING["lead"] = {"worker_id": 1, "task": lead}
+    env.workers.PENDING.append(helper)
+    save, passes = ended_work_helpers.save_before_stop, []
+
+    def interrupted(q, task, task_id, **kwargs):
+        if task_id == TASK:
+            passes.append(task_lifecycle.sweep_cancel_intents(now=time.time() + 60))
+            assert ci.active_intent(env.root, "lead") and "cancel_receipt" not in load_task_result(env.root, "lead")
+        return save(q, task, task_id, **kwargs)
+
+    monkeypatch.setattr(ended_work_helpers, "save_before_stop", interrupted)
+    ci.request_cancel(env.root, "lead", scope=ci.SCOPE_CASCADE, source="http_cascade", requested_by="owner")
+    assert env.q.cancel_task_by_id("lead") is True and passes == [{"lead": env.q.CANCEL_FAILED}]
+    told = load_task_result(env.root, "lead")["cancel_receipt"]["children"]
+    assert [(child["task_id"], child["outcome"]) for child in told] == [(TASK, "cancelled")]
+    assert "saved by the task" in _patch(env) and not ci.active_intents(env.root)

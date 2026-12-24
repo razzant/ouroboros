@@ -247,7 +247,8 @@ def cancel_task_by_id(task_id: str, *, observation: Optional[CascadeObservation]
     task_id = str(task_id or "").strip()
     if not task_id:
         return False
-    from ouroboros.cancel_intents import INTENT_REQUESTED, SCOPE_CASCADE, SETTLED_NOT_FOUND, active_intent, settle_intent
+    from ouroboros.cancel_intents import (
+        INTENT_REQUESTED, SCOPE_CASCADE, SETTLED_NOT_FOUND, active_intent, active_intents, settle_intent)
 
     # An unreadable projection is not an empty tree. Only the ingress can widen
     # a Stop; this driver neither turns a single Stop into a cascade nor drives Close.
@@ -369,6 +370,9 @@ def cancel_task_by_id(task_id: str, *, observation: Optional[CascadeObservation]
                     if task_has_live_ownership(task_id, ownership=reads):
                         return False
                     outcome = SETTLED_NOT_FOUND
+            if any(row.get("source") == "cascade_descendant" and row.get("requested_by") == task_id
+                   for row in active_intents(q.DRIVE_ROOT, strict=True).values()):
+                return False  # another pass is still saving a member, whose only account is the summary below
             root_intent = active_intent(q.DRIVE_ROOT, task_id, strict=True) or {}
         except Exception:
             log.warning("Cascade completion authority could not be read for %s", task_id, exc_info=True)
