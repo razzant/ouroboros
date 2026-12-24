@@ -29,6 +29,7 @@ from ouroboros.tools.review_subject import (
     review_reuse_key,
     review_round_sha,
 )
+from tests._seat_brief import seat_brief
 
 
 def _git(repo, *args, **kw):
@@ -549,8 +550,6 @@ def test_the_pulse_of_a_frozen_range_speaks_of_that_ranges_own_two_sides(tmp_pat
     commit (A..B) made is not this change's removed prose and a manual only A..B touched is not "in this change".
     The gate's own index subject keeps the contribution base for its totals, as the commit gate's pulse does, and
     reads its manuals and removed prose against HEAD: what the earlier commits did is not the staged change's."""
-    from ouroboros.tools.review_admission import build_two_part_brief
-
     manifest = '[domains]\nD01 = "Core"\n[references]\nD01 = ["docs/DESIGN.md"]\n[modules]\n"ouroboros/core.py" = "D01"\n'
     repo = _repo(tmp_path / "fork", files={"README.md": "A fork of the body.\n"})
     (repo / "docs").mkdir()
@@ -575,7 +574,7 @@ def test_the_pulse_of_a_frozen_range_speaks_of_that_ranges_own_two_sides(tmp_pat
     spec = ReviewSubjectSpec(root_kind="system_repo", root=str(repo), kind="base..head", base=left, head=right,
                              layer="body")
     with isolated_checkout(ctx, spec) as frozen:
-        brief = build_two_part_brief(frozen, seat, goal="Add a focus.", scope="One module.")["system"]
+        brief = seat_brief(frozen, seat, drive_root=tmp_path / "drive", goal="Add a focus.", scope="One module.")["system"]
     assert f"Diff pulse since the subject's parent {left[:12]}: files 2, lines +2/-0" in brief
     assert "- ouroboros/new_focus.py: docs/DESIGN.md (not in this change)" in brief
     assert "Removed governed prose" not in brief and "approved old instruction" not in brief
@@ -583,7 +582,7 @@ def test_the_pulse_of_a_frozen_range_speaks_of_that_ranges_own_two_sides(tmp_pat
     # removed is the staged change's own line, never the one an earlier commit of the contribution dropped.
     (repo / "docs/DESIGN.md").write_text("A third instruction.\n", encoding="utf-8")
     _git(repo, "add", "-A")
-    gate = build_two_part_brief(freeze_subject(ctx, _index_spec(repo)), seat, goal="Add a focus.")["system"]
+    gate = seat_brief(freeze_subject(ctx, _index_spec(repo)), seat, drive_root=tmp_path / "drive", goal="Add a focus.")["system"]
     assert f"Diff pulse since canonical/ouroboros merge-base {official[:12]}" in gate
     assert f"Of the staged change alone, since HEAD {right[:12]}" in gate
     assert "- docs/DESIGN.md: A different instruction." in gate
