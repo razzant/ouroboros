@@ -684,16 +684,17 @@ def _counts_more(monkeypatch, model, times):
     monkeypatch.setattr(ce, "resolve_main_token_density", lambda _root, _fp, name, *_a, **_kw: (dense(name), "fresh_model_usage"))
 
 
-@pytest.mark.parametrize("later", [False, True], ids=["at-once", "after-its-first-model-made-room"])
-def test_a_work_a_fallback_took_over_in_nano_makes_its_room_and_is_in_low_with_the_next_request(long_work, monkeypatch, later):
-    """A Codex work that has to go to Claude, in small: the account of its model is refused, and the only fallback is narrower
-    and counts my text 1.4 times. For this one request the length decides, so it is answered in Nano, with every page I
-    have read still whole. From the next one on it is the model the work runs on: my oldest pages go to their addresses, the
-    work stands in Low, and my human reads no line about a Nano that lasted one request."""
+@pytest.mark.parametrize("first,window,count", [(1_000_000, 300_000, 5), (300_000, 250_000, 8), (1_000_000, 1_000_000, 10)],
+                         ids=["in-small", "after-its-first-model-made-room", "750k-to-a-window-of-1m"])
+def test_a_work_a_fallback_took_over_in_nano_makes_its_room_and_is_in_low_with_the_next_request(long_work, monkeypatch, first, window, count):
+    """A Codex work that has to go to Claude: the account of its model is refused, and the only fallback counts my text 1.4 times.
+    For this one request the length decides, so it is answered in Nano, with every page I have read still whole. From the
+    next one on it is the model the work runs on: my oldest pages go to their addresses, the work stands in Low, and my
+    human reads no line about a Nano that lasted one request."""
     _counts_more(monkeypatch, "small", 1.4)
-    monkeypatch.setitem(loop_world.WINDOWS, "small", 250_000 if later else 300_000)
-    whole, count = [], 8 if later else 5
-    work = long_work.begin(300_000 if later else 1_000_000, fallbacks=("small",))
+    monkeypatch.setitem(loop_world.WINDOWS, "small", window)
+    whole, later = [], first < 1_000_000
+    work = long_work.begin(first, fallbacks=("small",))
 
     def turn(_size, kwargs):
         whole.append(_whole(work.sent[-1], count))
@@ -712,7 +713,8 @@ def test_no_work_ends_because_its_fallback_is_too_small_for_it_in_low(long_work,
     """The primary fails with no Retry-After on a work whose 200,000 tokens of my human's words nothing may take away. The first
     fallback, 300,000 tokens, holds a Low start of this work, not this length: it is asked in Nano at once and answers, as
     before this rule, a wider one behind it or not. The next request tries Low there once, for nothing else can yield, and
-    that round's last step stands the work in Nano for its length: from then on nobody asks again, and my human reads one line."""
+    that round's last step stands the work in Nano for its length: from then on nobody asks again, it changes form no more, and
+    my human reads one line."""
     tried = []
     work = long_work.begin(1_000_000, fallbacks=("small", "other") if wider else ("small",), words=160_000)
 
@@ -723,12 +725,12 @@ def test_no_work_ends_because_its_fallback_is_too_small_for_it_in_low(long_work,
         if size > loop_world.WINDOWS[kwargs["model"]] - 8_192:
             _too_long()
 
-    look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(3)]
+    look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(5)]
     sent = work.live(turn, *look, loop_world.DONE)
-    assert [(row.model, row.mode) for row in sent if row.model != "primary"] == [("small", "nano")] * 3
+    assert [(row.model, row.mode) for row in sent if row.model != "primary"] == [("small", "nano")] * 5
     assert [line.partition(" (")[0] for line in work.lines] == [f"Task {loop_world.TASK} runs in Nano, the reduced form, until the window of small"]
     assert "the work itself is too long for that" in work.lines[0]
-    assert tried[1] == 0 < tried[2] == tried[3] and {refused.rendered_mode for refused in work.refused} == {"low"}
+    assert tried[1] == 0 < tried[2] and set(tried[2:]) == {tried[2]} and {refused.rendered_mode for refused in work.refused} == {"low"}
 
 
 def test_a_route_that_said_no_is_asked_again_once_its_answers_prove_the_text_lighter(long_work, monkeypatch):
