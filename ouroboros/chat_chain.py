@@ -820,12 +820,12 @@ def dated_rows(root: Any, *, upper: int, matches: Callable[[str], bool]) -> Iter
     yield from _bodies(root, "chat", chosen, 500, 500)  # ``dialogue_store.iter_rows``' page
 
 
-def _newest_first(root: Any, keys: list, upper: int) -> Iterator[list]:
+def _newest_first(root: Any, keys: list, upper: int, **within: Any) -> Iterator[list]:
     """The keys' chat candidates below ``upper``, newest first: one, then batches that double, so a room whose newest
     candidate is its own decodes that one and a run of another room's rows costs few reads."""
     size = 1
     while True:
-        rows = ds.probe_rows(root, "chat", keys, before=upper, limit=size)
+        rows = ds.probe_rows(root, "chat", keys, before=upper, limit=size, **within)
         yield rows
         if len(rows) < size:
             return
@@ -894,6 +894,15 @@ def last_room_position(root: Any, room_id: Any) -> int:
             if seq in kept:
                 return pos
     return found
+
+
+def last_reply_position(root: Any, room_id: Any, after: int, mine: Callable[[Dict[str, Any], int], bool]) -> int:
+    """The position of my newest reply in the room past ``after``, told or not, else ``after``: the newest outgoing row
+    there that ``mine`` takes. One indexed read, newest first."""
+    keys, _openings, admits, upper = room_keys(root, room_id, include_origin_rows=False)
+    pages = _newest_first(root, keys, upper, lower=dp.position_window(root, after + 1)[0], direction="out")
+    return next((pos for page in pages for _address, row, pos in addressed_rows(root, page)
+                 if pos > after and admits(row) and mine(row, pos)), after)
 
 
 def held_from(root: Any, room_id: Any, entries: Iterable[tuple], lower: int, *, start_pos: Optional[int] = None) -> set:

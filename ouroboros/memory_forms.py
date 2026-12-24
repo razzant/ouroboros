@@ -495,7 +495,7 @@ def list_elements(snapshot):
     return sorted(listed, key=lambda e: order[stages[e[0], e[1]]])
 
 
-def mark_reply_protection(lane1, task):
+def mark_reply_protection(lane1, task, replied=-1):
     """Mark this room's rows a view keeps whole by identity, never by position alone: my human's words that govern this
     work (their ref, or without one their exact text), the message that opened it, and their words after my last reply
     are ``immune``; my last reply and every reply of mine those words answer is a ``protected_reply`` (its own stage),
@@ -520,7 +520,7 @@ def mark_reply_protection(lane1, task):
     last = max((r["pos"] for r in lane1 if r["kind"] == "ouroboros" and r.get("via") != "own_account"), default=-1)
     for r in lane1:
         keys = {k for k in (r.get("ref"), r.get("address"), r.get("text_sha256")) if k}
-        r["immune"] = r.get("owner_side", False) and (r["pos"] > last or bool(keys & owner_ids))
+        r["immune"] = r.get("owner_side", False) and (r["pos"] > max(last, replied) or bool(keys & owner_ids))
         r["carried"] = False  # open rows have no page coverage; a reply alone is not proof of carried commitments
     targets |= {r["reply_to"] for r in lane1 if r["immune"] and r.get("reply_to")}
     for r in lane1:

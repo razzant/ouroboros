@@ -871,6 +871,9 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
     if spec.room_lanes and entries:
         facts["since"] = _minute(facts["facts"]["earliest"])  # the rows' first stored time, not the first row read
         facts["lane1"], facts["lane2"] = _lanes(root, entries, lineage, summaries)
+        last = max((r["pos"] for r in facts["lane1"] if r["kind"] == "ouroboros" and r.get("via") != "own_account"), default=-1)
+        facts["replied"] = chat_chain.last_reply_position(root, room, last, lambda row, pos: (  # my last one, told or not
+            (cls := row_class(row, pos=pos, **lineage))["lane"], cls["author"]["kind"]) == (1, "ouroboros"))
     if sealed and project:  # never Main: my human's project rows that left the open conversation, whole and dated
         from ouroboros.owner_words import project_words
         from ouroboros.unanswered_owner_mail import annotate_unanswered_project_words
@@ -1003,7 +1006,7 @@ def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec
             if room.get("origin_gaps") and word_sources.get("gaps"):
                 # Only fold gaps the host already rendered, never similar text inside an owner's message.
                 room["origin_gaps"] = [g for g in room["origin_gaps"] if f"[Host fact: {g}]" not in word_sources["gaps"]]
-            mark_reply_protection(room["lane1"], task)  # what stays whole, by identity
+            mark_reply_protection(room["lane1"], task, room.get("replied", -1))  # what stays whole, by identity
     except MemoryError:
         raise
     except Exception as exc:  # a journal that turns unreadable mid-capture still leaves a view with its reason

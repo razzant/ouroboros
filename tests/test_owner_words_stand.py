@@ -9,13 +9,15 @@ import json
 
 import pytest
 
-from ouroboros import memory_floor as mf, memory_inventory as mi, memory_view as mv, places
-from ouroboros.chat_chain import format_address
+from ouroboros import context_fit as cf, memory_floor as mf, memory_inventory as mi, memory_view as mv, places
+from ouroboros.chat_chain import format_address, row_address
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.memory_view_account import kept_quotes
 from ouroboros.tools.chronicle import _chronicle_write, _memory_read, _signed_author
-from tests import _memory_inventory_shared as shared
+from tests import _memory_inventory_shared as shared, _memory_scale_fixture as scale
 from tests.test_chronicle_telling import CHILD, ctx_for, read_rows, say, sha, tag, tell, whole
+from tests.test_context_fit_walk_equality import _core, _env, resolver
+from tests.test_memory_fallback import _Light, _consciousness, _run, light_route
 from tests.test_memory_reading_follows_delivery import read
 from tests.test_memory_view_room import _addr, _install, _view, MAIN_TASK
 from tests.test_memory_view_telling import block, entry_of, span, story_of
@@ -726,3 +728,63 @@ def test_a_rebuilt_index_holds_the_same_open_rows_and_the_same_story(tmp_path):
     before = open_in(tmp_path), story_of(tmp_path)[1:]
     ChronicleStore(tmp_path).index_path.unlink()
     assert (open_in(tmp_path), story_of(tmp_path)[1:]) == before and sha(his) in before[0]
+
+
+def start(root, task, window=80_000):
+    """The next start of this room on a small window: my human's open rows, those of them it shortens, its facts."""
+    snapshot = _view(root, task)[0]
+    core = _core(root, connections=2000, snap=snapshot)
+    plan = cf.build_context_fit_plan(_env(core), core, task, preferred_mode="nano", tool_schemas=scale.tools(),
+                                     route_resolver=resolver(window))
+    facts = plan.projection(plan.initial_mode).memory_facts
+    return ([row for row in snapshot.room["lane1"] if row["owner_side"]],
+            set(dict(mf.kept_level(snapshot, facts).addressed).get("F7", ())), facts)
+
+
+@pytest.mark.parametrize("by", ["my telling", "a page of Light"])
+def test_a_room_whose_replies_are_all_told_still_starts_on_a_small_window(tmp_path, monkeypatch, by):
+    """The window's last cut may not shorten what came after my last reply. A told reply is still my last one, else every
+    message that stands counts as newer, nothing is left to shorten and the next turn never begins."""
+    shared.import_all(tmp_path)
+    ChronicleStore(tmp_path).ensure_activated()
+    rows = [shared.msg(f"2026-10-01T{8 + n // 4:02d}:{n % 4 * 15:02d}:{at}+00:00", words, **more) for n in range(40)
+            for at, words, more in (("00", scale.text(f"Request {n}: ", 500), {"client_message_id": f"c{n}"}),
+                                    ("40", f"I checked order {n}.", {"direction": "out", "task_id": f"item{n:04d}"}))]
+    shared.append(tmp_path / "logs" / "chat.jsonl", *rows)
+    his, short, facts = start(tmp_path, MAIN_TASK)
+    assert len(his) == 40 and short and not any(row["immune"] for row in his)
+    if by == "my telling":
+        ctx = ctx_for(tmp_path, "close001")
+        read_rows(ctx, 1, rows[0], rows[-1])
+        assert write(ctx, "telling", over=[span(rows[0], rows[-1])])["ok"]
+    else:
+        light_route(monkeypatch).window = 80_000
+        _consciousness(monkeypatch, False)
+        run = _run(tmp_path, _Light(json.dumps({"text": "I checked the orders.", "quotes": []})), trace={mi.VIEW_TRACE_KEY: facts})
+        assert run.record_id, run
+    assert open_in(tmp_path) == {sha(row) for row in rows if row["direction"] == "in"}
+    news, more = (shared.msg(f"2026-10-02T08:0{n}:00+00:00", words, client_message_id=f"today{n}")
+                  for n, words in enumerate(("Any news?", "Of the last one above all.")))
+    shared.append(tmp_path / "logs" / "chat.jsonl", news, more)
+    his, short, _facts = start(tmp_path, {**MAIN_TASK, "origin_message_ref": row_address(news)})
+    assert len(his) == 42 and [row["address"] for row in his if row["immune"]] == [_addr(news), _addr(more)]
+    assert short and not short & {_addr(news), _addr(more)}
+
+
+def test_only_a_reply_of_my_own_in_this_room_is_my_last_one_whether_open_or_told(tmp_path):
+    elsewhere = _install(tmp_path)[0]["alpha"]
+    answered, mine = say(tmp_path, 30, "Which hall?"), say(tmp_path, 31, "The north one.", direction="out")
+    waits = say(tmp_path, 32, "And from what time?")
+    kid = say(tmp_path, 33, "The hall opens at nine.", direction="out", task_id="kid00001", subagent_task_id="kid00001",
+              parent_task_id="close001", delegation_role="subagent")
+    say(tmp_path, 34, "On my way.", direction="out", room=elsewhere)
+
+    def newer():
+        return {row["address"] for row in _view(tmp_path, MAIN_TASK)[0].room["lane1"]
+                if row["immune"]} & {_addr(answered), _addr(waits)}
+    assert newer() == {_addr(waits)}
+    ctx = ctx_for(tmp_path, "close001")
+    read_rows(ctx, 1, answered, kid)
+    told = write(ctx, "telling", over=[span(answered, kid)])
+    assert told["ok"] and {sha(answered), sha(waits)} <= open_in(tmp_path) and not {sha(mine), sha(kid)} & open_in(tmp_path)
+    assert newer() == {_addr(waits)}  # the reply I told answered the first; a helper's report and another room do not count
