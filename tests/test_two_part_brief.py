@@ -610,7 +610,8 @@ def test_a_chapter_opening_naming_a_touched_file_is_sent_once(tmp_path, monkeypa
 # Re-measured 24 Dec 2026 on 27dc010fad: the longer chapter 10 (``MEASURED_DELIVERY``'s comment), and the handbook's
 # design chapter, 2,104 bytes longer since it took the rule of owner notifications from chapter 3, which now stands in the
 # share of both changes ahead of the contracts. Scanned in 500-token steps, both units ride from 104,000 and 104,100
-# (through 109,500); the windows below stand about 1,500 clear.
+# (through 109,500); the windows below stand about 1,500 clear. Scanned again 25 Dec 2026 in 1,000-token steps, when a
+# matched rule comes with its own section and no more with its whole chapter: both units ride from 100,500 and 103,100.
 UI_CONTRACTS = "docs/architecture/03-web-ui-pages-and-buttons.md#Navigation and shared UI contracts"
 DIRECTORY_ROWS = "docs/architecture/01-module-directory.md#opening block 2 (excerpt: its lines naming a touched file)"
 WEB_ROWS = "docs/architecture/03-web-ui-pages-and-buttons.md#opening block 2 (excerpt: its lines naming a touched file)"
@@ -630,12 +631,12 @@ HISTORY = [
     ({"docs/DESIGN.md": (1, 1, 317_362), "tests/test_phone_keyboard_recovery_browser.py": (5, 5, 81_942),
       "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 105_500, "diff",
      (UI_CONTRACTS, DIRECTORY_ROWS)),
-    # the same change at 91,100, where no rendering holds all the share selected (89,600 to 92,100 in the same scan):
+    # the same change at 93,100, where no rendering holds all the share selected (92,100 to 94,100 in the same scan):
     # its units return in its order, each against the packet's measured size, so the directory's rows (108 tokens) ride;
     # a sum of standalone prices had left them out. The contracts (1,538, never the share's own here) do not fit beside
     # them and are named as left out.
     ({"docs/DESIGN.md": (1, 1, 317_362), "tests/test_phone_keyboard_recovery_browser.py": (5, 5, 81_942),
-      "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 91_100, "diff",
+      "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 93_100, "diff",
      (DIRECTORY_ROWS,)),
     (CI_CHANGE, 340_892, "diff", (CI_TOPOLOGY,)),
     (CI_CHANGE, 344_811, "diff", (CI_TOPOLOGY,)),
@@ -759,7 +760,7 @@ def test_replayed_history_keeps_the_target_sections_and_directory_rows(tmp_path,
         trust = [row for row in _delivered_unit(text, CI_TOPOLOGY).splitlines()
                  if row.startswith(("| Context PRs", "| Read-only checks", "| Trusted skill matrix"))]
         assert len(trust) == 3, trust
-    if window == 91_100:
+    if window == 93_100:
         from ouroboros.tools.governance_context import PACKET_LEFT_OUT
 
         [told] = [line for line in text.splitlines() if line.startswith(PACKET_LEFT_OUT)]
