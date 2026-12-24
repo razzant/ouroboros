@@ -837,7 +837,7 @@ def test_the_loopback_post_reaches_only_the_chosen_installations_publication(mon
         def read(self, _limit):
             return b'{"ok": true}'
 
-    monkeypatch.setattr(cards.urllib.request, "urlopen", lambda request, timeout: sent.append(request) or Answer())
+    monkeypatch.setattr(cards, "open_url", lambda request, timeout: sent.append(request) or Answer())
     path, body = "/api/extensions/demo/settings/save", {"DEMO_CODE": CODE}
     assert cards._loopback_post(path, body, dict(CHOSEN)) == (200, {"ok": True})
     headers = {key.lower(): value for key, value in sent[0].header_items()}
