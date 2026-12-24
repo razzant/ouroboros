@@ -182,7 +182,7 @@ def test_mixed_import_keeps_allowance_and_attribution_at_both_window_edges(data_
         "accounted_usd": 2.750001, "reserved_usd": 0.25, "unresolved_upper_bound_usd": 0.5,
         "unknown_unmetered": 3, "non_final_rows": 4, "accounting_open_rows": 3,
         "roots": [bound, legacy, "orphan"], "window_rows": 6, "integrity_degraded": False,
-        "resets_at": _iso(T0), "room_after": _iso(T0), "window_changes_at": T0,
+        "resets_at": _iso(T0), "room_after": _iso(T0),
         "spend_by_cause": [
             {"cause": "own", "label": "own thoughts", "usd": 1.250001, "accounted_usd": 1.250001,
              "unmetered_calls": 2, "non_final_rows": 2},
@@ -194,7 +194,7 @@ def test_mixed_import_keeps_allowance_and_attribution_at_both_window_edges(data_
     assert (after["status"], after["settled_usd"], after["accounted_usd"], after["window_rows"]) == (
         "available", 0.0, 0.75, 3)
     assert after["roots"] == [bound, "orphan"] and after["unknown_unmetered"] == 2
-    assert after["room_after"] is None and after["window_changes_at"] == T0 + 23 * HOUR
+    assert after["room_after"] is None
 
 
 def test_allowance_read_batches_many_roots_and_uses_addressed_ranges(data_root, monkeypatch):
@@ -677,7 +677,7 @@ def test_room_returns_when_enough_old_spend_leaves_and_the_real_window_agrees(da
     _wake(data_root, monkeypatch, T0 - 2 * HOUR, 1.5, task_id="wake-2")
     window = allowance.allowance_window(data_root, now=T0, forecast=True)
     assert window["status"] == "exhausted"
-    assert window["room_after"] == _iso(T0 + 4 * HOUR) and window["window_changes_at"] == T0 + 4 * HOUR
+    assert window["room_after"] == _iso(T0 + 4 * HOUR)
     _frees_exactly_after(data_root, T0 + 4 * HOUR)
 
 
@@ -688,8 +688,9 @@ def test_a_later_leaving_row_decides_when_one_old_row_is_not_enough(data_root, m
     _wake(data_root, monkeypatch, T0 - 1 * HOUR, 1.5, task_id="wake-3")
     window = allowance.allowance_window(data_root, now=T0, forecast=True)
     # The first leaving row ($0.50) still leaves $3.50 counted; room needs the $2 row to go as well.
-    assert window["window_changes_at"] == T0 + 4 * HOUR
     assert window["room_after"] == _iso(T0 + 14 * HOUR)
+    # ... and once it has gone the same instant still stands: a display may keep the window until then.
+    assert allowance.allowance_window(data_root, now=T0 + 5 * HOUR, forecast=True)["room_after"] == window["room_after"]
     _frees_exactly_after(data_root, T0 + 14 * HOUR)
 
 
@@ -727,10 +728,9 @@ def test_the_forecast_is_withheld_where_it_would_not_be_true(data_root, monkeypa
         monkeypatch.setattr(usage_store, "integrity_degraded", lambda _root: True)
     window = allowance.allowance_window(data_root, now=T0, forecast=case != "admission")
     if case == "admission":  # an admission's read is unchanged: no forecast, no horizon query
-        assert "room_after" not in window and "window_changes_at" not in window
+        assert "room_after" not in window
         return
     assert window["room_after"] is None
-    assert window["window_changes_at"] == T0 + 22 * HOUR  # the cache's end stays known
     assert window["status"] == ("available" if case == "available" else "exhausted")
 
 

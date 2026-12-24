@@ -4248,10 +4248,10 @@ whenever the bar itself is narrow, on a phone or in a narrow window, Restart and
 next wake and mark beside the name, before Restart and the budget (owner 17.11, 2A).
 A Project's bar holds its name and status, the same chip and Panic
 (`web/modules/chat_header.js`); the chip leads the end group, so a status word never moves it. The chip is
-the brain and a future next attempt's time (the allowance reset when exhausted, or the sooner retry a changed limit brings),
+the brain and a future next attempt's time (with the allowance spent too: the clock's own next check, never the reset),
 or `since HH:MM` only for `due` (appointment, `due` if unknown), with the `still` mark.
 Its word uses the viewer's zone and a short date when not today; passed explained
-outcomes and passed allowance resets show no time.
+outcomes show no time.
 `Evolving` replaces the word during a campaign, even when off; Off is grey.
 Running shows moving dots, never a breathing glyph; a held own wake its cause's mark without time (the amber dot for a
 spending limit or a stop only the owner's Resume releases, two bars for a Pause, the still mark for a sleep or a queued

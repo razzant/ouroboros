@@ -38,8 +38,7 @@ with their inclusive edges. Subtracting the leaving rows' contributions from the
 of rows leaving at the same instant at a time, finds ``room_after``: the instant after which known spend first
 falls below the limit, IF nothing is charged, settled or revised meanwhile (an estimate that settles moves its
 row and its amount either way). It is withheld for a zero limit, a degraded ledger and a window not exhausted.
-``window_changes_at`` is the instant the first counted row leaves, when a cached view stops being this window.
-No admission reads either.
+No admission reads it.
 """
 
 from __future__ import annotations
@@ -132,31 +131,28 @@ def _decode_window(captured: Sequence[Any]) -> list:
     return [(ts, row) for ts, row in ((row_ts_epoch(row), row) for row in rows) if ts is not None]
 
 
-def room_after(window: list, newest: Dict[str, float], limit: float) -> tuple:
-    """``(room_after, window_changes_at)`` for ``window`` (``(ts, row)`` pairs of the counted rows) under ``limit``.
+def room_after(window: list, newest: Dict[str, float], limit: float) -> Optional[float]:
+    """``room_after`` for an exhausted ``window`` (``(ts, row)`` pairs of the counted rows) under ``limit``.
 
     A row counts while now <= its exit, min(ts + 24 h, its root's newest category row + 48 h) (both selections
     are ``>=``). The leaving rows' contributions come off the one reducer's running state (``Bucket``, the state
     ``_summary`` renders) one exit instant at a time, every row leaving at that instant together, and the rendered
-    known spend meets the limit by the allowance's own comparison. ``room_after`` is the exit after which it first
-    falls below; ``None`` when it already does or a root has no horizon (nothing is guessed)."""
+    known spend meets the limit by the allowance's own comparison: the answer is the exit after which it first falls
+    below, ``None`` when a root has no horizon (nothing is guessed)."""
     total, leaving = Bucket(), {}
     for ts, row in window:
         horizon = newest.get(row["root_task_id"])
         if horizon is None:
-            return None, None
+            return None
         delta = summary_delta(row)
         total.add(delta)
         leaving.setdefault(min(ts + WINDOW_SEC, float(horizon) + ROOT_HORIZON_SEC), []).append(delta)
-    first = min(leaving, default=None)
-    if float(total.render_summary()["settled_usd"]) < limit:
-        return None, first
     for exit_at in sorted(leaving):
         for delta in leaving[exit_at]:
             total.add(delta, -1)
         if float(total.render_summary()["settled_usd"]) < limit:
-            return exit_at, first
-    return None, first
+            return exit_at
+    return None
 
 
 def capture_dispatch_allowance(view: Any, root_task_id: str) -> Sequence[Any]:
@@ -177,7 +173,7 @@ def allowance_window(
 
     ``allow_stale`` is the STATUS view's read (it admits nothing): after the short display
     wait it reports ``allowance_unknown``. Every admission of a wake reads exactly. ``forecast`` (a display's
-    read only) adds ``room_after`` and ``window_changes_at`` (module docstring)."""
+    read only) adds ``room_after`` (module docstring)."""
     from ouroboros import usage_store
 
     now_ts = time.time() if now is None else float(now)
@@ -231,9 +227,9 @@ def allowance_window(
         "integrity_degraded": degraded,
     }
     if forecast:
-        after, changes = room_after(window, newest, limit)
-        withheld = result["status"] != STATUS_EXHAUSTED or limit <= 0 or degraded or after is None or after < now_ts
-        result.update(room_after=None if withheld else _iso(after), window_changes_at=changes)
+        withheld = result["status"] != STATUS_EXHAUSTED or limit <= 0 or degraded
+        after = None if withheld else room_after(window, newest, limit)
+        result["room_after"] = None if after is None or after < now_ts else _iso(after)
     return result
 
 
