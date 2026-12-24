@@ -104,14 +104,11 @@ class _DispatchPathNormalization:
 
 
 def _payload_write_paths(name: str, args: Dict[str, Any]) -> List[str]:
-    """Repo paths a write tool will touch, in the spelling its guards must judge.
+    """The paths a write call names, as it spells them: what an omitted root is inferred from and an explicit
+    `user_files` path is checked against. The gates judge the bound targets instead.
 
-    write_file/edit_text carry `path`/`files[]` and were already canonicalized by
-    `_normalize_dispatch_path_args`. apply_patch addresses files inside the patch
-    text (`*** Update File: <path>`) and edit_batch inside `edits[]`, so their
-    paths reach this point RAW and are canonicalized here — otherwise a
-    protected-path gate reads `repo/BIBLE.md` (not a protected-table member)
-    while the write lands on `BIBLE.md`.
+    write_file/edit_text carry `path`/`files[]`; apply_patch addresses files inside the patch text
+    (`*** Update File: <path>`) and edit_batch inside `edits[]`.
     """
 
     paths: List[str] = []
