@@ -201,28 +201,35 @@ def test_drive_settlement_refreshes_ownership_after_its_own_publication(env, mon
     assert task_results.load_task_result(env, 'root')['owner_mailbox']['read_complete'] is True
 
 
-@pytest.mark.parametrize('how', ['a refused id', 'a busy store'])
+@pytest.mark.parametrize('how', ['a refused id', 'a busy store', 'a busy store nobody named'])
 def test_a_pass_with_a_failed_read_leaves_nothing_in_memory(env, monkeypatch, how):
     """A server pass reads the bodies of hundreds of tasks. The refusal it keeps for one of them held its traceback, the
-    frames held the reader, and every body of the pass stayed until a full collection: 50 GB in two hours and a half."""
+    frames held the reader, and every body of the pass stayed until a full collection."""
     from ouroboros.store import StoreBusy
 
     def one_pass():
         reads = TaskOwnershipRead(env)
         gone = weakref.ref(reads)
         assert reads.load('root')['result'] == 'Retained answer'
-        if how == 'a busy store':
+        if how != 'a refused id':
             def busy(*_args, **_kwargs):
-                raise ValueError('unreadable now') from StoreBusy('held', reason='contention')
+                try:
+                    raise StoreBusy('held', reason='contention')
+                except StoreBusy as held:
+                    if how == 'a busy store':
+                        raise ValueError('unreadable now') from held
+                    raise ValueError('unreadable now')
             monkeypatch.setattr(task_results, 'load_task_result', busy)
         refused = []
         for _look in range(2):  # not ``pytest.raises``: what it keeps would hold this frame, and the reader, itself
             try:
                 reads.load('no such/id')
             except ValueError as exc:
-                refused.append((type(exc), str(exc), type(exc.__cause__), getattr(exc.__cause__, 'reason', None)))
+                under = exc.__cause__ or exc.__context__
+                refused.append((type(exc), str(exc), type(under), getattr(under, 'reason', None)))
+                del under
         assert len(refused) == 2 and refused[0] == refused[1], 'asked again, it is refused in the same words'
-        assert refused[0][2:] == ((StoreBusy, 'contention') if how == 'a busy store' else (type(None), None))
+        assert refused[0][2:] == ((type(None), None) if how == 'a refused id' else (StoreBusy, 'contention'))
         return gone
 
     gc.collect()

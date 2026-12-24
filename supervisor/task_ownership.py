@@ -53,8 +53,10 @@ def without_stack(exc):
     except Exception:  # its class takes other arguments than it keeps
         kept = type(exc).__new__(type(exc), *exc.args)
         kept.__dict__.update(exc.__dict__)
-    if exc.__cause__ is not None:  # a busy store is told from damage by the cause
+    if exc.__cause__ is not None:  # a busy store is told from damage by what lies under the error, named or not
         kept.__cause__ = without_stack(exc.__cause__)
+    elif exc.__context__ is not None:
+        kept.__context__ = without_stack(exc.__context__)
     return kept.with_traceback(None)
 
 
