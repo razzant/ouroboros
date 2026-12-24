@@ -29,6 +29,7 @@ from ouroboros.deployment_extensions import admission_refusal
 from ouroboros.event_bus import get_global_event_bus
 from ouroboros.config import WS_RELAY_BURST, WS_RELAY_REFILL_PER_SEC
 from ouroboros.gateway._helpers import run_sync_to_completion
+from ouroboros.owner_commands import read_command
 from ouroboros.server_control import dispatch_accepted_restart, pin_panic_root
 from ouroboros import chat_uploads, starlette_backport
 from ouroboros.chat_uploads import store_upload
@@ -566,7 +567,7 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
     try:
         payload = await request.json()
         panic_text = str(payload.get("text") or payload.get("image_caption") or "")
-        is_panic = panic_text.strip().lower().startswith("/panic")
+        is_panic = read_command(panic_text).name == "/panic"
         from ouroboros.panic_source import source_evidence
         from ouroboros.server_control import PANIC_UNCONFIRMED, panic_input_confirmed, request_panic
         if is_panic and request_panic(

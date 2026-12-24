@@ -59,10 +59,6 @@ _DEFER_FALLBACK = ("the deferral could not select the other changes (their scan 
 # `-n`): inherited, it would make the battery's own controller take itself for a worker.
 _OUTER_WORKER_KEYS = ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_TESTRUNUID", "PYTEST_XDIST_WORKER_COUNT")
 _INTERRUPT_EXPORT_SEC, _INTERRUPT_TERM_SEC = 7, 2  # busy xdist workers already spend ~5 s in teardown
-# An xdist worker imports every module of its pass and keeps every test of it to the end. Of the whole suite (3,957 modules,
-# 106,625 tests) that was 1.75 GB a worker before its first test and up to 3 GB at the last, and the four of a 16 GB runner
-# met the memory guard more often than not (#6040).
-_PASS_MODULES = 2000
 # In a pass's evidence directory while its producer (tests/ci_evidence.py) has put no new journal there: the
 # results.json and events.jsonl an earlier session left describe no current one. Spelled once, here, where a
 # selected run sets it aside with an attempt's files; the producer and its readers take it from this file
@@ -368,20 +364,10 @@ def _retain_selected_evidence(root: pathlib.Path) -> None:
     print(f"=== selected: earlier evidence kept with suffix {suffix}", flush=True)
 
 
-def _parts(files) -> dict:
-    """The xdist pass of a selected run by label: whole, or in parts of at most ``_PASS_MODULES`` modules that run one after
-    another, each in workers of its own. Every part takes each n-th module: their sizes differ by one at most."""
-    from ouroboros.preflight_runner import _preflight_pass_specs
-
-    workers = _preflight_pass_specs()[0].parallel  # the one-process rollback (OUROBOROS_PREFLIGHT_SERIAL) has none to fill
-    count = max(1, -(-len(files) // _PASS_MODULES)) if workers else 1
-    return {f"parallel-{part + 1}" if part else "parallel": files[part::count] for part in range(count)}
-
-
 def _selected(args, evidence) -> int:
-    from ouroboros.preflight_inventory import _placed, inventory_problem, launch_args, read_inventory, selection_passes
+    from ouroboros.preflight_inventory import in_parts, inventory_problem, launch_args, parts, read_inventory, selection_passes
     from ouroboros.preflight_probe import probe_dir, record_admission, write_worker_probe
-    from ouroboros.preflight_runner import _make_pass
+    from ouroboros.test_parallelism import admission
     from ouroboros.test_selection import select_tests
 
     if evidence is not None:
@@ -409,14 +395,16 @@ def _selected(args, evidence) -> int:
     identity = {"github": _github_identity(), "system": _system()}
     record = {**selection.record(), **identity}
     record["inventory"] = {}
-    record["outcomes"] = dict.fromkeys((*_parts(selection.files), "serial"), "skipped")
+    # One reading divides the xdist pass; each part then reserves for itself, and a run that holds slots now may have ended.
+    admitted = admission(_cpu_default(), alone=True)
+    record["outcomes"] = dict.fromkeys((*parts(selection.files, admitted), "serial"), "skipped")
     output = root / "selection.json"
     output.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     print(f"=== selection evidence: {output}", flush=True)
     if args.defer_full and selection.tier == "full":
         fell_back = []
         selection = _defer_full(selection, fell_back)
-        outcomes = dict.fromkeys((*_parts(selection.files), "serial"), "skipped")
+        outcomes = dict.fromkeys((*parts(selection.files, admitted), "serial"), "skipped")
         record = {**selection.record(), **identity, "inventory": {}, "outcomes": outcomes, "deferred_full": True,
                   **({"selection_problem": fell_back[0]} if fell_back else {})}
         output.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
@@ -437,12 +425,11 @@ def _selected(args, evidence) -> int:
     os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(probe_dir(root)), previous)))
     try:
         probe = write_worker_probe(root)  # its admission is the one its pass reserves
-        passes = selection_passes(selection, probe_module=probe, temp_root=root) if code == 0 or args.keep_going else []
-        if passes and len(parts := _parts(selection.files)) > 1:
-            flags = passes[0].args[passes[0].args.index("tests/") + 1:-2]  # what `_placed` put around them goes
-            passes[:1] = [_make_pass(label, _placed(flags, modules, None, temp_root=root, inventory_dir=root, label=label))
-                          for label, modules in parts.items()]
+        passes = in_parts(selection_passes(selection, probe_module=probe, temp_root=root), selection.files, admitted,
+                          temp_root=root) if code == 0 or args.keep_going else []
         for spec in passes:
+            if red and not args.keep_going and not spec.parallel:
+                break  # a red ends the run before its next pass
             command = [sys.executable, "-m", "pytest", *launch_args(spec.args),
                        "--ci-evidence-dir", str(root / spec.label)]
             if probe in command:
@@ -456,12 +443,13 @@ def _selected(args, evidence) -> int:
             output.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
             if problem and (inventory.get("problem") or code in (0, _PYTEST_EXIT_NO_TESTS)):
                 print(f"{spec.label} inventory failed: {problem}", file=sys.stderr)
+            tests_failed = code == inventory.get("exitcode") == 1 and not inventory.get("problem")
             if code in (0, _PYTEST_EXIT_NO_TESTS):
                 code = int(bool(problem))
             if code:
                 red = _fold(red, code)  # a later abnormal status is never hidden by an earlier normal red
-                if not args.keep_going:
-                    break
+                if not (args.keep_going or tests_failed):
+                    break  # only failed tests let the other parts of their pass run, as one pass would
         code = red or code
         # A test failure and a missing floor can coexist. Check the floor only against readable collections.
         if code == 0 or (args.keep_going and all(row.get("collection_reports") for row in record["inventory"].values())):

@@ -383,11 +383,11 @@ class TestCouplingPromptMatrixContract:
         assert "stating WHY it passes" not in prompt and "reviewer failure" not in prompt.lower()
 
     def test_one_behavioral_countercheck_per_brief(self, tmp_path):
-        from ouroboros.tools.review_helpers import anti_pattern_lock_guard
+        from ouroboros.tools.review_helpers import REPO_ANTI_PATTERN_LOCK_GUARD
 
         prompt = _brief(tmp_path)
         # Count the complete instruction, not its heading or a documentation pointer.
-        countercheck = anti_pattern_lock_guard("body").strip()
+        countercheck = REPO_ANTI_PATTERN_LOCK_GUARD.strip()
         assert prompt.count(countercheck) == 1
         assert "exactly one FAIL" not in prompt
         flat = re.sub(r"\s+", " ", prompt)

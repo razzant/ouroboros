@@ -212,7 +212,6 @@ def test_one_managed_fixture_feeds_all_review_consumers_and_binds(tmp_path, monk
     import ouroboros.tools.git as git_mod
     from ouroboros.tools.review_helpers import REPO_ROOT
     from ouroboros.tools.review_subject import (
-        build_triad_session_task,
         capture_review_diff,
         managed_review_subject,
     )
@@ -233,17 +232,14 @@ def test_one_managed_fixture_feeds_all_review_consumers_and_binds(tmp_path, monk
     # Triad + scope api packets read the SHARED capture — byte-identical artifact.
     assert capture_review_diff(ctx, repo) == delta
 
-    # Both retrieving deliveries (a packet seat's session task, the two-part
-    # brief) inline the same artifact.
-    triad_task = build_triad_session_task(subject=subject, **tmrs._SESSION_SECTIONS)
+    # The retrieving delivery (the two-part brief) inlines the same artifact.
     brief_text, _manifest = build_retrieving_brief(repo, BriefInputs(
         commit_message="land the update",
         intent=BriefIntent(goal="g", scope="s"),
         governance_repo_dir=pathlib.Path(REPO_ROOT), managed_subject=subject,
     ))
-    for task_text in (triad_task, brief_text):
-        assert "AUTHORITATIVE review subject" in task_text
-        assert "resolved by the agent" in task_text
+    assert "AUTHORITATIVE review subject" in brief_text
+    assert "resolved by the agent" in brief_text
 
     # Binding: only GATE subjects registered a tree (advisory never does), it
     # is exactly the tree the commit would write, and the honest candidate
