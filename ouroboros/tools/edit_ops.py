@@ -867,7 +867,8 @@ def _commit_edits(
     facts = shelf_facts(binding, contents, created, deletes)
 
     def partial(rel: str, detail: str, unread: bool = False) -> str:
-        kept = [previous[targets[name]] for name in changed if targets[name] in previous]
+        touched = [*changed, *([rel] if unread else [])]
+        kept = [previous[targets[name]] for name in touched if targets.get(name) in previous]
         return _partial_write_failure(ctx, changed, source_tool, tag, detail, binding, recovery=[*kept, *recovery],
                                       pending=order[order.index(rel) + 1:], facts=facts, unread=unread)
 
@@ -892,10 +893,9 @@ def _commit_edits(
     if repair:
         advance_repair_expected_hash(repair.state_drive_root, constraint, task_id=ctx.task_id, local_edit=local_edit)
     footer = _finish_mutation(ctx, changed, source_tool, binding, facts)
-    body = [*head(changed),
+    body = [*head(changed), *(previous[targets[rel]] for rel in contents if targets[rel] in previous),
             *(f"Context after {rel}:\n{numbered_edit_preview(text, sites[rel] or [0])}" for rel, text in contents.items()),
-            *(["Recovery copies:\n" + "\n".join(recovery)] if recovery else []),
-            *(previous[targets[rel]] for rel in contents if targets[rel] in previous), *registered]
+            *(["Recovery copies:\n" + "\n".join(recovery)] if recovery else []), *registered]
     if unchanged:
         body.append("Unchanged, not rewritten (already held exactly this content): " + ", ".join(unchanged))
     return with_argument_notes(ctx, _with_path_facts(

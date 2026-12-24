@@ -437,6 +437,7 @@ def _repo_write(ctx: ToolContext, items: List[Dict[str, str]], binding_items: Tu
     written_paths: List[str] = []
     unchanged: List[str] = []  # already held exactly this content: not rewritten, not captured as a new result
     overwrite_diffs: List[str] = []
+    kept: List[str] = []
     capture_notes: List[str] = []
     from ouroboros.workspace_file_outputs import capture_known_workspace_outputs
 
@@ -463,7 +464,7 @@ def _repo_write(ctx: ToolContext, items: List[Dict[str, str]], binding_items: Tu
                     source_tool="write_file",
                 )
             return receipt("\n".join([
-                shrink_warning, *([f"Successfully written: {', '.join(written)}"] if written else []), *capture_notes]))
+                shrink_warning, *([f"Successfully written: {', '.join(written)}"] if written else []), *kept, *capture_notes]))
         try:
             target = binding.target_path
             if mode == "append":
@@ -489,7 +490,7 @@ def _repo_write(ctx: ToolContext, items: List[Dict[str, str]], binding_items: Tu
                 except Exception:
                     old_content = None
             land_bytes(ctx, target, e["content"])
-            capture_notes += [previous[target]] if target in previous else []
+            kept += [previous[target]] if target in previous else []
             written.append(f"{display_root}:{rel_path} ({len(e['content'])} chars)")
             written_paths.append(rel_path)
             note = capture_known_workspace_outputs(
@@ -509,11 +510,8 @@ def _repo_write(ctx: ToolContext, items: List[Dict[str, str]], binding_items: Tu
                     source_tool="write_file",
                 )
             already = ", ".join(written) if written else "(none)"
-            return receipt(
-                f"⚠️ FILE_WRITE_ERROR on '{e['path']}': {exc}\n"
-                f"Successfully written before error: {already}"
-                + ("\n" + "\n".join(capture_notes) if capture_notes else "")
-            )
+            return receipt("\n".join([f"⚠️ FILE_WRITE_ERROR on '{e['path']}': {exc}",
+                                      f"Successfully written before error: {already}", *kept, *capture_notes]))
 
     if unchanged and not written:
         return _unchanged_result(ctx, [f"{display_root}:{rel}" for rel in unchanged], binding_items[0].base_path)
@@ -523,25 +521,16 @@ def _repo_write(ctx: ToolContext, items: List[Dict[str, str]], binding_items: Tu
         mutation_root=binding_items[0].base_path,
         source_tool="write_file",
     )
-    summary = ", ".join(written)
+    landed = "\n".join([f"✅ Written {len(written)} file(s): {', '.join(written)}", *kept, ""])
     system_target = _git()._binding_targets_system_repo(ctx, binding_items[0])
     if capture_notes:
-        result = f"✅ Written {len(written)} file(s): {summary}\n" + "\n".join(capture_notes)
+        result = landed + "\n".join(capture_notes)
     elif ctx.is_workspace_mode() and not system_target:
-        result = (
-            f"✅ Written {len(written)} file(s): {summary}\n"
-            "Files are on disk in the active workspace. " + workspace_edit_note(ctx)
-        )
+        result = landed + "Files are on disk in the active workspace. " + workspace_edit_note(ctx)
     elif not system_target:
-        result = (
-            f"✅ Written {len(written)} file(s): {summary}\n"
-            "Files are on disk in the active workspace."
-        )
+        result = landed + "Files are on disk in the active workspace."
     else:
-        result = (
-            f"✅ Written {len(written)} file(s): {summary}\n"
-            "Files are on disk but NOT committed. Run commit_reviewed when ready."
-        )
+        result = landed + "Files are on disk but NOT committed. Run commit_reviewed when ready."
     if unchanged:
         result += "\nUnchanged, not rewritten (already held exactly this content): " + ", ".join(
             f"{display_root}:{rel}" for rel in unchanged)

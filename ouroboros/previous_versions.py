@@ -56,8 +56,8 @@ def keep(ctx: Any, changes: Iterable[Tuple[Any, str]]) -> Tuple[Dict[pathlib.Pat
     for binding, text in changes:
         target = pathlib.Path(binding.target_path)
         try:
-            if not _persons_file(ctx, binding) or work_domain.kind(target) != "file":
-                continue
+            if not _persons_file(ctx, binding) or work_domain.kind(target) not in {"file", "link"}:
+                continue  # a link is left only on a container's path, whose writer goes through it
             measured = _measure(target)
         except Exception as exc:  # noqa: BLE001 - the person's bytes are still in place
             lost[target] = exc
@@ -90,7 +90,9 @@ def keep(ctx: Any, changes: Iterable[Tuple[Any, str]]) -> Tuple[Dict[pathlib.Pat
 
 
 def _persons_file(ctx: Any, binding: Any) -> bool:
+    from ouroboros.config import SETTINGS_PATH
     from ouroboros.contracts.task_constraint import normalize_task_constraint
+    from ouroboros.settings_launch_inputs import settings_control_path
     from ouroboros.tool_access_user_files import ouroboros_owns
 
     if binding.skill_name or binding.root not in {"user_files", "active_workspace"}:
@@ -99,7 +101,8 @@ def _persons_file(ctx: Any, binding: Any) -> bool:
         constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
         if "self_worktree" in {getattr(ctx, "workspace_mode", ""), constraint.surface if constraint else ""}:
             return False  # an isolated copy: the original stands in the project's own folder
-    return not ouroboros_owns(ctx, pathlib.Path(binding.target_path))
+    target = pathlib.Path(binding.target_path)
+    return not ouroboros_owns(ctx, target) and settings_control_path(target, SETTINGS_PATH) is None
 
 
 def _measure(target: pathlib.Path) -> Dict[str, Any]:
@@ -111,14 +114,14 @@ def _measure(target: pathlib.Path) -> Dict[str, Any]:
 def _committed(present: List[Tuple[Any, Dict[str, Any]]]) -> Set[pathlib.Path]:
     """The workspace targets whose very bytes are committed, by content: an empty ``git status`` proves less (a local
     setting hides untracked files, ``skip-worktree`` hides an edit, an outer repository says nothing of a submodule).
-    No repository, no Git or a refusal of it commits nothing."""
+    By content as Git stores it: a project's own line-end conversion is what a checkout gives back. No repository, no
+    Git or a refusal of it commits nothing."""
     targets = [pathlib.Path(binding.target_path) for binding, _ in present if binding.root == "active_workspace"]
     if not targets:
         return set()
     from ouroboros.git_observation import host_git_env
 
     base = next(pathlib.Path(binding.base_path) for binding, _ in present if binding.root == "active_workspace")
-    names = [target.relative_to(base).as_posix() for target in targets]
 
     def git(*command: str) -> Optional[str]:
         answer = work_domain.run(["git", "--literal-pathspecs", *command, "--", *names], cwd=str(base),
@@ -126,6 +129,7 @@ def _committed(present: List[Tuple[Any, Dict[str, Any]]]) -> Set[pathlib.Path]:
         return answer.stdout.decode("utf-8", errors="surrogateescape") if answer.returncode == 0 else None
 
     try:
+        names = [target.relative_to(base).as_posix() for target in targets]
         tree, blobs = git("ls-tree", "-z", "HEAD"), git("hash-object")
     except (OSError, ValueError):
         return set()
@@ -149,8 +153,9 @@ def _store(ctx: Any, target: pathlib.Path, measured: Dict[str, Any]) -> pathlib.
     if not work_domain.is_work(target):
         copy_artifact_file(target, kept, expected=measured)
         return kept
+    held = work_domain.lstat(target).st_mode
     with tempfile.TemporaryFile() as spool:  # a container's file is read out by its confined intake first
         work_domain.measure(target, spool)
         spool.flush()
-        copy_artifact_file(spool, kept, expected=measured, mode=stat.S_IMODE(work_domain.lstat(target).st_mode))
+        copy_artifact_file(spool, kept, expected=measured, mode=0o600 if stat.S_ISLNK(held) else stat.S_IMODE(held))
     return kept
