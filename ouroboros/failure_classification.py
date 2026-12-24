@@ -477,7 +477,7 @@ def replacement_account(call: Any, role: str, account: Optional[str], route: tup
     if read_again:
         checked, account = None, task_model_binding(
             {"model_role": role, "task_metadata": getattr(slot, "task_metadata", {})},
-            overrides=getattr(current_model_wait(), "overrides", None))[1]
+            overrides=getattr(current_model_wait(), "overrides", None), send_route=route)[1]
     recovery = getattr(call, "walk_recovery", None) or RecoveryRoutes(call.accumulated_usage, call.round_idx)
     target = route or (call.active_model, call.active_use_local)
     pin = unheld_account(slot, role, target, checked if account is None else account, recovery)

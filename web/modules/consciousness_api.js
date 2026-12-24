@@ -278,8 +278,7 @@ export function normalizeConsciousness(raw, { enabled } = {}) {
         dailyUsd: amount(bg.daily_usd),
         unknownUnmetered: count(bg.unknown_unmetered) || 0,
         integrityDegraded: bg.integrity_degraded === true,
-        allowanceResetsAt: text(bg.allowance_resets_at),
-        // The current window's own verdict, its rows that can still settle, and when room returns if nothing more
+        // The 24 h window as last read: its verdict, its rows that can still settle, and when room returns if nothing more
         // is charged (a display forecast; '' when withheld).
         allowanceStatus: text(bg.allowance_status),
         allowanceOpenRows: count(bg.allowance_open_rows),
@@ -547,9 +546,11 @@ export function parseRoster(raw) {
     } catch { return null; }
 }
 
-/** The roster with one row (or none, with '') marked as the row that re-checks flagged actions. */
+/** The roster with one row (or none, with '') marked as the row that re-checks flagged actions. A row is found by its id
+ *  as the server reads it, spaces around it trimmed, and keeps it as written. */
 export function markRecheckRow(roster, rowId) {
-    return { ...roster, items: roster.items.map((item) => ({ ...item, rechecks_flags: Boolean(rowId) && text(item?.subagent_id) === rowId })) };
+    const id = text(rowId).trim();
+    return { ...roster, items: roster.items.map((item) => ({ ...item, rechecks_flags: Boolean(id) && text(item?.subagent_id).trim() === id })) };
 }
 
 // A computer's name is an engine's, read by the one route grammar; `local` is this computer, `this_computer` a name.

@@ -7,6 +7,7 @@ place document are real, only the Supervisor's model call is scripted.
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -166,7 +167,8 @@ def test_what_he_wrote_in_that_chat_afterwards_is_shown_as_it_was_written_and_ne
     _post(tmp_path, "", "60.9", 21, sent=15, **GONE)  # of the message in that other thread, filed under its own id
     lifted = _post(tmp_path, "", "70.1", 22, sent=10, **GONE)
     row, *followed = shown_rows(work)
-    assert row["msg_id"] == shown and "and what became of it, follows as rows of their own, in the order it was written; other threads and rooms" in row["host_note"]
+    assert row["msg_id"] == shown and "and what became of it, follows as rows of their own" in row["host_note"]
+    assert "relative order" in row["host_note"] and "other threads and rooms were not searched" in row["host_note"]
     assert [(item["msg_id"], item.get("content"), item.get("changes")) for item in followed] == [
         (stop, "Stop, wait for me.", None), (again, "Go on then.", stop), (older, "Do not touch stand six.", None),
         (reply, "And only that one.", None), (gone, None, reply), (lifted, None, older)]
@@ -211,6 +213,186 @@ def test_later_words_stand_in_the_order_they_were_written_whatever_came_first(tm
     assert [(item["msg_id"], item.get("changes")) for item in followed] == [
         (first, None), (after, None), (stop, None), (go, stop), (back, go), (proceed, None), (undone, back), (gone, proceed), (voice, None), (last, None), (taken, last)]
     assert "voice" in followed[8]["chat_facts"] and "changed" not in followed[8]["author"]
+
+
+def _connected(root, provider="telegram"):
+    """A connected chat whose events the production writer stores. ``say``: one event received at ``minute``; its address."""
+    from ouroboros.presence_bindings import conversation_key
+    from ouroboros.presence_runner import PresenceTurnEvent, _log_dialogue
+
+    place = places.connect_place(root, connector="bridge", provider=provider, account_id="9")
+    places.edit_place(root, place.place_id, "confirm_owner_account", author="owner", platform_actor_id="55", account_id="9")
+    key, held = conversation_key(provider, "9", "-100", ""), {"place_id": place.place_id}
+
+    def say(text, ident, minute, *, actor="55", **message):
+        event = PresenceTurnEvent(f"ev-{ident}-{minute}", provider, "9", "-100", "", key, {"platform_actor_id": actor}, {},
+                                  {"message_id": ident, **message}, text)
+        _log_dialogue(root, direction="in", chat_id=places.conversation_chat_id(key), user_id=7, text=text, event=event,
+                      task={"id": "turn", "metadata": {"focus": held, "presence": {"binding_id": "b", **held}}}, task_id="turn",
+                      ts=f"2026-03-04T10:{minute}:09+00:00")
+        return format_address(row_address(list(dialogue_store.iter_rows(root, "chat"))[-1].row))
+
+    return say
+
+
+def _epoch(minute):
+    """A send time as older Telegram connectors told it, alone."""
+    return {"sent_at_epoch": int(datetime.fromisoformat(f"2026-03-04T10:{minute}:00+00:00").timestamp())}
+
+
+def test_late_rows_that_kept_no_order_are_told_as_they_were_written(tmp_path, work, monkeypatch):
+    """Rows of an older connector (an epoch alone) and of an older body (no ``source_order`` kept), delivered late: what follows
+    a shown message and the time each is told with agree, and neither the rows nor their room's order change."""
+    from ouroboros.place_arrivals import reading_key
+
+    say = _connected(tmp_path)
+    edit = say("Leave stand five alone.", 78, 13, event_kind="edited_message", **_epoch(10))  # delivered before its message
+    closed = say("Stand five too.", 78, 20, **_epoch(10))
+    stop = say("Only stand four.", 81, 21, **_epoch(20))
+    shown = say(WORDS, 80, 30, **_epoch(12))
+    say("An older question.", 79, 40, **_epoch(11))
+    with monkeypatch.context() as older:
+        older.setattr("ouroboros.presence_history.source_order_block", lambda *_a, **_k: None)
+        say("An older answer.", 77, 41, sent_at="2026-03-04T10:09:00+00:00")
+    ahead = say("Without the prices.", 82, 42, **_epoch(59))  # a send time after its receipt is none: the receipt stands
+    again = say("Only stand four, tonight.", 81, 43, event_kind="edited_message", **_epoch(20))
+    assert row_at(work, closed) == (None, f"that message was changed or deleted later, by {edit}")
+    assert evidence_refusal(work, shown) is None and cited_owner_basis(work, shown)[0]["ts"] == "2026-03-04T10:12:00+00:00"
+    rows = shown_rows(work)
+    assert [(row["msg_id"], row.get("ts", "")[14:19]) for row in rows] == [
+        (shown, "12:00"), (stop, "20:00"), (ahead, ""), (again, "20:00")]
+    assert rows[2]["received_at"] == "2026-03-04T10:42:09+00:00"
+    assert all("source_order" not in entry.row and reading_key(entry.row, 0) == (entry.row["ts"], -1, 0)
+               for entry in dialogue_store.iter_rows(tmp_path, "chat"))
+
+
+@pytest.mark.parametrize("received_minute", [21, 31])
+def test_telegram_message_numbers_settle_missing_clocks_even_when_the_followup_arrived_first(tmp_path, work, received_minute):
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.owner_continue import owner_corpus_rows
+    from ouroboros.owner_words import _item_time
+    from ouroboros.tools.control_routing import _attach_drafted_objective
+
+    say = _connected(tmp_path)
+    stop = say("Only stand four.", 81, received_minute, **_epoch(20))
+    say("Original earlier by message number.", 79, 31, **_epoch(19))
+    shown = say(WORDS, 80, 30)
+    edit = say("Stand five is closed.", 79, 34, event_kind="edit", edited_at="2026-03-04T10:33:00+00:00", **_epoch(19))
+    assert evidence_refusal(work, shown) is None
+    original, later, revision = shown_rows(work)
+    received = "2026-03-04T10:30:09+00:00"
+    assert original["received_at"] == received and "ts" not in original
+    assert (later["msg_id"], revision["msg_id"]) == (stop, edit)
+    assert revision["ts"] == "2026-03-04T10:19:00+00:00" and revision["edited_at"] == "2026-03-04T10:33:00+00:00"
+    basis, why = cited_owner_basis(work, shown)
+    assert not why and basis["received"] == received and "ts" not in basis
+    draft = {}
+    _attach_drafted_objective(work, draft, owner_basis=basis)
+    continuation = owner_corpus_rows({"later": draft["owner_corpus"]})
+    for metadata in (draft, {"owner_corpus": continuation, "objective_author": {"kind": "continuation"}}):
+        child = _work(tmp_path, **metadata)
+        _initialize_owner_directives(child, [{"role": "user", "content": "Draft in private."}])
+        source, = child._owner_directives
+        assert _item_time(source) == f"received {received}" and source["row_sha256"] == basis["row_sha256"]
+    note = _configure(work, "add_note", _place(tmp_path), owner_words=shown)["notes"][-1]["text"]
+    assert f"received {received}, {shown}" in note
+
+
+@pytest.mark.parametrize(("provider", "follows"), [("telegram", (78,)), ("slack", (76, 78))])
+def test_within_a_second_the_given_order_stands_then_a_telegram_id_and_no_other_number(tmp_path, work, provider, follows):
+    say = _connected(tmp_path, provider)
+    at = {ident: say(f"Word {ident}.", ident, minute, sent_at="2026-03-04T10:12:05+00:00") for minute, ident in ((12, 77), (13, 76), (14, 78))}
+    assert evidence_refusal(work, at[77]) is None
+    assert [row["msg_id"] for row in shown_rows(work)] == [at[77], *(at[ident] for ident in follows)]
+    other = _work(tmp_path)  # here the ids run against the order the connector gave
+    given = {order: say(f"Order {order}.", 90 - order, 20 + order, sent_at="2026-03-04T10:19:05+00:00", source_order=order) for order in (2, 1, 3)}
+    assert evidence_refusal(other, given[2]) is None and [row["msg_id"] for row in shown_rows(other)] == [given[2], given[3]]
+
+
+def test_missing_send_clocks_do_not_reverse_later_words_or_an_explicit_order(tmp_path, work):
+    say = _connected(tmp_path)
+    # Both undated follow-ups arrived backwards, with ids opposite the connector's explicit order.
+    stop = say("Wait.", 76, 12, source_order=103)
+    first = say("Go ahead.", 77, 13, source_order=102)
+    shown = say(WORDS, 78, 14, source_order=101)
+    say("Earlier.", 79, 15, source_order=100)
+    assert evidence_refusal(work, shown) is None
+    assert [entry['msg_id'] for entry in shown_rows(work)] == [shown, first, stop]
+
+
+def test_an_undated_typed_edit_of_an_earlier_message_keeps_its_uncertainty(tmp_path, work):
+    say = _connected(tmp_path)
+    say("Blue only.", 75, 11, **_epoch(10))
+    shown = say(WORDS, 76, 12, **_epoch(12))
+    changed = say("Wait for my reply.", 75, 14, event_kind="edit", **_epoch(10))
+    assert evidence_refusal(work, shown) is None
+    selected, edit = shown_rows(work)
+    assert edit['msg_id'] == changed and 'unverified' in edit['host_note'] and 'relative order' in selected['host_note']
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["original-first", "edit-first"])
+@pytest.mark.parametrize("ident", [81, ""], ids=["by-number", "by-previous-event"])
+@pytest.mark.parametrize("actor", ["55", "56"], ids=["theirs", "another-hand"])
+def test_later_edit_follows_its_original_when_only_the_edit_has_a_clock(tmp_path, work, reverse, ident, actor):
+    from ouroboros.chat_chain import resolve_row, source_row_id
+
+    say = _connected(tmp_path)
+    anchor = say(WORDS, 80, 25)
+    first, second = (31, 30) if reverse else (30, 31)
+    edited = "2026-03-04T10:20:00+00:00"
+    previous = {} if ident else {"previous_source_event_id": f"ev-{ident}-{first}"}
+    events = [("Proceed.", first, {}), ("Stop.", second, dict(actor=actor, event_kind="edit", edited_at=edited, **previous))]
+    ids = {text: say(text, ident, minute, **fields) for text, minute, fields in (reversed(events) if reverse else events)}
+    post_id, edit_id = ids["Proceed."], ids["Stop."]
+    assert evidence_refusal(work, anchor) is None
+    rows = shown_rows(work)
+    assert [row["msg_id"] for row in rows] == [anchor, post_id, edit_id]
+    _, original, edit = rows
+    assert original["content"] == "Proceed." and original["received_at"] == f"2026-03-04T10:{first}:09+00:00"
+    assert edit["changes"] == post_id
+    if actor == "55":
+        assert edit["content"] == "Stop." and edit["said_as"] == "place_owner"
+    else:
+        assert edit["told"] == "Stop." and "said_as" not in edit
+    assert "ts" not in original and "ts" not in edit and edit["edited_at"] == edited
+    for entry in (original, edit):
+        assert entry["row_sha256"] == source_row_id(resolve_row(tmp_path, entry["msg_id"])[0])
+
+
+@pytest.mark.parametrize("ident", [81, ""], ids=["by-number", "by-previous-event"])
+def test_later_edit_uses_the_loaded_original_after_the_link_lookup_budget(tmp_path, work, ident):
+    say = _connected(tmp_path)
+    anchor = say(WORDS, 80, 25)
+    previous = {} if ident else {"previous_source_event_id": "ev--31"}
+    edit = say("Another hand's change.", ident, 30, actor="56", event_kind="edit", **previous,
+               edited_at="2026-03-04T10:20:00+00:00")
+    original = say("Proceed.", ident, 31)
+    unknown = say("A revision without its original.", 82, 32, event_kind="edit")
+    for number in range(100, 228):
+        say("Unrelated change.", number, 33, actor="56", event_kind="edit")
+
+    assert evidence_refusal(work, anchor) is None
+    selected, post, changed, missing = shown_rows(work)
+    assert [row["msg_id"] for row in (selected, post, changed, missing)] == [anchor, original, edit, unknown]
+    assert post["content"] == "Proceed." and post["received_at"] == "2026-03-04T10:31:09+00:00" and "ts" not in post
+    assert changed["changes"] == original and changed["told"] == "Another hand's change." and "said_as" not in changed
+    assert "not the owner's words" in changed["author"]
+    assert missing["told"] == "A revision without its original." and "said_as" not in missing
+    assert "linked revisions could not all be read" in missing["host_note"]
+
+
+def test_only_a_telegram_timestamp_and_number_supply_missing_facts():
+    from ouroboros.place_arrivals import writing_key
+
+    def moment(ident, epoch, provider="Telegram"):
+        return writing_key({"ts": "2026-03-04T10:13:09+00:00", "transport": {"provider": provider, "message": {
+            "message_id": ident, "sent_at_epoch": epoch}}})
+
+    at = _epoch(12)["sent_at_epoch"]
+    assert moment("81", at) == ("2026-03-04T10:12:00+00:00", 81)
+    assert moment(81, at, "slack") == (None, -1)
+    for number in (True, 0, -1, 1.5, "not a date", "7" * 5000, 2 ** 64):
+        assert moment(number, number) == (None, -1)
 
 
 def test_what_became_of_his_later_message_is_told_as_what_it_is_and_never_as_his_word(tmp_path, work):

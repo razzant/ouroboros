@@ -332,7 +332,7 @@ def observed_store(root, data):
     from ouroboros.consciousness_authority import schedule_requires_own_time
     from supervisor import schedule_watch
     from supervisor.consciousness_carriers import observe_own_time
-    from supervisor.schedule_view import _is_consumed_once, apply_own_time_observation
+    from supervisor.schedule_view import apply_own_time_observation, finished
 
     out = copy.deepcopy(data)
     own_time = None
@@ -350,7 +350,7 @@ def observed_store(root, data):
         row["relation"] = view["relation"]
         row["requires_consciousness"] = schedule_requires_own_time(row)
         relevant = (row["requires_consciousness"] and row.get("enabled", True) is not False
-                    and not row.get("delete_requested_at") and not _is_consumed_once(row))
+                    and not row.get("delete_requested_at") and not finished(row))
         if relevant and own_time is None:
             own_time = observe_own_time(root)
         apply_own_time_observation(row, own_time if relevant else None)

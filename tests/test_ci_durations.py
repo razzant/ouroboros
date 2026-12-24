@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 from collections import Counter
+from fnmatch import fnmatchcase
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import stat
+from string import Template
 import subprocess
 import sys
 import time
@@ -22,11 +26,12 @@ from ouroboros.preflight_runner import LANE_EXCLUSION_EXPR
 from ouroboros.test_evidence import TEST_DURATIONS_ENV as OWNERS_TABLE_KEY
 from ouroboros.test_parallelism import NESTED_WORKERS_ENV
 from tests import browser_lane, default_lane
+from tests._ci_workflow import desktop_plan, workflow_value
 from tests._shared import suite_python
-from tests.ci_evidence import file_shards, node_shards, reconcile_shards
+from tests.ci_evidence import _main as evidence_main, file_shards, node_shards, reconcile_shards
 from tests.ci_verdicts import (
     DURATIONS_ENV, TEST_DURATIONS_ENV, collect_durations, durations_table, platform_name, record_session_durations,
-    recorded_durations_table,
+    recorded_durations_table, render_run_verdict,
 )
 
 REPO = Path(__file__).resolve().parents[1]
@@ -107,7 +112,7 @@ def test_durations_sum_each_file_per_system_and_each_ui_node(tmp_path):
     _projection(root / "default-ci-manifest-Linux" / "parallel", [], system="Linux",
                 default_parallel=_block("parallel"))
     _projection(root / "default-ci-shard-Linux-1" / "parallel" / "retry-1", [_row(a, 60.0)], system="Linux")
-    _verdict(root / "default-ci-shard-Linux-1" / "parallel", flaky=[a])
+    _verdict(root / "default-ci-shard-Linux-1" / "parallel", flaky=[a], platform="linux")
     _projection(root / "ci-evidence-full-test-linux" / "size", [_row("tests/test_size.py::t", 3.0)], system="Linux")
     _projection(root / "elsewhere" / "parallel", [_row(a, 3.0)], system="Plan9")
     # An unsharded full-suite pass: a `parallel` or `serial` directory without a lane block.
@@ -162,13 +167,13 @@ def test_a_ui_test_weighs_its_first_complete_execution_in_its_session_or_a_round
     _projection(one / "retry-1", [*_test(b, 0.1, 0.1, 0.1), *_test(c, 0.2, 1.0, 0.3), *_test(d, 0.3, 2.0, 0.2),
                                   _row(e, 0.1, "setup"), _row(e, 0.0, "crash", "failed"),
                                   *_test(g, 0.25, 0.25, 0.25), *_test(x, 5.0, 5.0, 5.0)], system="Linux")
-    _verdict(one, "red", flaky=[b, d, g], failed=[e], not_run=[f])
+    _verdict(one, "red", flaky=[b, d, g], failed=[e], not_run=[f], platform="linux")
     # Shard 2 was killed before its export, with y in flight; the round that completed y was killed after it.
     two = root / "ui-ci-full-shard-2-1" / "host"
     _killed(two, [*_test(x, 1.0, 1.0, 1.0), _row(y, 0.5, "setup")], block="ui_browser",
             lane={"full": full, "shard": [2, 2], "assigned": [x, y]})
     _killed(two / "retry-1", _test(y, 0.2, 0.2, 0.2))
-    _verdict(two, flaky=[y])
+    _verdict(two, flaky=[y], platform="linux")
     # Shard 3: the 500 ms of a failed setup must not stand for the 31 s its retry really took.
     failed, skipped, no_setup, no_call, late, earlier, unrun, only_skipped, red_teardown, body_skip, called = (
         f"tests/test_ui.py::test_{name}" for name in ("failed", "skipped", "no_setup", "no_call", "late", "earlier",
@@ -191,7 +196,7 @@ def test_a_ui_test_weighs_its_first_complete_execution_in_its_session_or_a_round
                                     *_test(called, 1.0, 2.0, 1.0)],
                 system="Linux")
     _projection(three / "retry-2", [*_test(late, 3.0, 3.0, 1.0), *_test(earlier, 9.0, 9.0, 9.0)], system="Linux")
-    _verdict(three, "red", rounds=(".", "retry-1", "retry-2"), flaky=[failed, late], failed=[unrun])
+    _verdict(three, "red", rounds=(".", "retry-1", "retry-2"), flaky=[failed, late], failed=[unrun], platform="linux")
     _projection(root / "default-ci-shard-Linux-1-1" / "parallel",
                 _no_body("tests/test_d.py::test_d", 0.4, 0.1, "failed"), system="Linux",
                 default_parallel=_block("parallel", [1, 1]))
@@ -212,7 +217,7 @@ def test_of_one_ui_shard_only_the_highest_attempt_that_timed_a_test_counts(tmp_p
     first = root / "ui-ci-full-shard-1-1" / "host"
     _projection(first, _test(a, 1.0, 1.0, 1.0), system="Linux", ui_browser=lane)
     _projection(first / "retry-1", [*_test(b, 2.0, 2.0, 2.0), *_test(c, 3.0, 3.0, 3.0)], system="Linux")
-    verdict = _verdict(first)
+    verdict = _verdict(first, platform="linux")
     _killed(root / "default-ci-shard-Linux-1" / "parallel", _test("tests/test_d.py::test_d", 1.0, 1.0, 1.0),
             block="default_parallel", lane=_block("parallel", [1, 1]))
 
@@ -221,13 +226,13 @@ def test_of_one_ui_shard_only_the_highest_attempt_that_timed_a_test_counts(tmp_p
     assert table()["ui_nodes"] == {a: 3000, b: 6000, c: 9000} and table()["platforms"] == {}
     verdict.unlink()
     assert table()["ui_nodes"] == {a: 3000}
-    _verdict(first)
+    _verdict(first, platform="linux")
     _projection(root / "ui-ci-full-shard-1-2" / "host", _test(a, 0.5, 0.5, 0.5), system="Linux", attempt="2",
                 ui_browser=lane)
     _projection(root / "ui-ci-full-shard-1-3" / "host", [_row(a, 0.1, "setup"), _row(a, 0.0, "crash", "failed")],
                 system="Linux", attempt="3", ui_browser=lane)
     _projection(root / "ui-ci-full-shard-1-3" / "host" / "retry-1", _test(b, 1.0, 1.0), system="Linux")
-    _verdict(root / "ui-ci-full-shard-1-3" / "host", "red", failed=[a], attempt="3")
+    _verdict(root / "ui-ci-full-shard-1-3" / "host", "red", failed=[a], attempt="3", platform="linux")
     assert table()["ui_nodes"] == {a: 1500}
     shutil.copytree(root / "ui-ci-full-shard-1-2", root / "ui-ci-full-shard-1-2-copy")
     assert table()["ui_nodes"] == {a: 1500}
@@ -1180,10 +1185,10 @@ def _default_run(tmp_path, *, lane="default_parallel", system="Windows"):
 
 
 def _verdict(directory, verdict="flaky", *, rounds=(".", "retry-1"), flaky=(), failed=(), accepted=(), not_run=(),
-             run_id=RUN, attempt="1", payload=None):
+             run_id=RUN, attempt="1", platform="windows", payload=None):
     return _write(Path(directory) / "verdict.json", payload if payload is not None else {
         "format": 1, "pass": Path(directory).name, "github": {"sha": SHA, "run_id": run_id, "run_attempt": attempt},
-        "platform": "windows", "rounds": [{"dir": name, "exit": 0, "ran": 1} for name in rounds],
+        "platform": platform, "rounds": [{"dir": name, "exit": 0, "ran": 1} for name in rounds],
         "flaky": [{"nodeid": node, "first": {"phase": "call", "error_type": "AssertionError"}} for node in flaky],
         "failed": [{"nodeid": node, "attempts": [{"phase": "call", "error_type": "AssertionError"}] * 2}
                    for node in failed],
@@ -1333,66 +1338,313 @@ def test_a_system_filter_reconciles_one_operating_system_of_a_shared_tree(tmp_pa
 def test_the_run_verdict_lists_every_test_completely_and_links_accepted_issues(tmp_path):
     root = tmp_path / "evidence"
     many = [f"tests/test_many.py::test_{index:02}" for index in range(12)]
-    first = _verdict(root / "ci-evidence-full-test-windows-shard-1-77-1" / "parallel", flaky=many)
-    # The same pass downloaded in a second artifact is listed once; a round's directory is never a pass.
-    _write(root / "default-ci-shard-1-77-1" / "parallel" / "verdict.json", first.read_text(encoding="utf-8"))
-    _verdict(root / "ci-evidence-full-test-windows-shard-1-77-1" / "parallel" / "retry-1", flaky=["tests/x.py::t"])
-    _verdict(root / "ci-evidence-full-test-windows-shard-1-77-1" / "serial", "red",
+    shard = f"ci-evidence-full-test-windows-latest-shard-1-{RUN}-1"
+    persist = f"ci-evidence-journal-persist-ubuntu-latest-{RUN}-1"
+    _verdict(root / shard / "parallel", flaky=many)
+    _verdict(root / shard / "parallel" / "retry-1", flaky=["tests/x.py::t"])
+    _verdict(root / shard / "serial", "red",
              failed=["tests/test_f.py::test_fails", "tests/test_k.py::test_known"],
              accepted=["tests/test_k.py::test_known"], not_run=["tests/test_n.py::test_never"])
-    _write(root / "ci-evidence-full-test-linux-77-1" / "serial" / "verdict.json", "{")
-    _verdict(root / "ui-ci-full-shard-2-77-1" / "host", "green", rounds=(".",))
+    _write(root / persist / "serial" / "verdict.json", "{")
+    _verdict(root / persist / "parallel", "green", rounds=(".",), platform="linux")
     summary = tmp_path / "summary.md"
     result = subprocess.run(
         CLI + ["run-verdict", "--evidence-root", str(root), "--summary", str(summary), "--out", str(tmp_path / "v.json"),
-               "--required-lanes", "ci-evidence-full-test-*/parallel", "ui-ci-full-shard-9-*/host"],
+               "--run-id", RUN, "--sha", SHA, "--run-attempt", "1", "--scope", "tests",
+               "--legs", '[{"os": "windows-latest", "shard": 1}]', "--persist", '["ubuntu-latest"]'],
         env={**os.environ, "GITHUB_REPOSITORY": "owner/repo"}, capture_output=True, text=True, encoding="utf-8",
         timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
     text, facts = summary.read_text(encoding="utf-8"), _json(tmp_path / "v.json")
-    assert text.startswith("## CI test verdicts — FLAKY 12, ACCEPTED 1, FAILED 1, NOT RUN 1")
+    assert text.startswith("## CI test verdicts — FLAKY 12, ACCEPTED 1, FAILED 1, NOT RUN 1, NO VERDICT 1\n")
     assert all(node in text for node in many) and text.count("tests/test_many.py::test_00") == 1
     assert "- tests/test_k.py::test_known — [#7](https://github.com/owner/repo/issues/7)" in text
     assert "- tests/test_f.py::test_fails (call, AssertionError; call, AssertionError)" in text
     assert text.count("tests/test_k.py::test_known") == 1, "an accepted failure is not listed as failed"
-    assert "| ci-evidence-full-test-linux-77-1/serial | unreadable | 0 |" in text
-    assert "**NO VERDICT** for the required lane `ui-ci-full-shard-9-*/host`." in text
-    assert "tests/x.py::t" not in text and "default-ci-shard-1-77-1" not in text
+    assert facts["missing"] == [f"{persist}/serial: its retry verdict is unreadable"]
+    assert all(f"\n- {item}\n" in text.partition("| Job / pass |")[0] for item in facts["missing"])
+    assert "tests/x.py::t" not in text
     assert [row["nodeid"] for row in facts["flaky"]] == many
-    assert {row["label"] for row in facts["flaky"]} == {"ci-evidence-full-test-windows-shard-1-77-1/parallel"}
-    assert facts["accepted"] == [{"label": "ci-evidence-full-test-windows-shard-1-77-1/serial",
+    assert {row["label"] for row in facts["flaky"]} == {f"{shard}/parallel"}
+    assert facts["accepted"] == [{"label": f"{shard}/serial",
                                   "nodeid": "tests/test_k.py::test_known", "issue": 7}]
     assert [row["nodeid"] for row in facts["failed"]] == ["tests/test_f.py::test_fails"]
-    assert facts["not_run"] == [{"label": "ci-evidence-full-test-windows-shard-1-77-1/serial",
+    assert facts["not_run"] == [{"label": f"{shard}/serial",
                                  "nodeid": "tests/test_n.py::test_never"}]
-    assert facts["missing"] == ["ui-ci-full-shard-9-*/host"] and len(facts["lanes"]) == 4
+    assert len(facts["lanes"]) == 3
     # Diagnostic only: neither an empty tree nor a usage error fails its step.
-    for arguments in (["--evidence-root", str(tmp_path / "none"), "--summary", str(summary), "--out",
-                       str(tmp_path / "w.json")], ["--evidence-root", str(root)]):
-        quiet = subprocess.run(CLI + ["run-verdict", *arguments], capture_output=True, text=True, timeout=30)
-        assert quiet.returncode == 0, quiet.stdout + quiet.stderr
+    assert evidence_main(["run-verdict", "--evidence-root", str(root)]) == 0
+    assert evidence_main(["run-verdict", "--evidence-root", str(tmp_path / "none"), "--summary", str(summary),
+                          "--out", str(tmp_path / "w.json")]) == 0
     assert "No retry verdict was found" in summary.read_text(encoding="utf-8")
+    assert "NO VERDICT unknown" in summary.read_text(encoding="utf-8")
+    assert _json(tmp_path / "w.json")["missing"], "a run whose plan is unknown is not called complete"
+
+
+def test_a_lane_list_alone_or_one_misshapen_report_keeps_the_rest_of_the_table(tmp_path):
+    """The `--required-lanes` call names the patterns no verdict matches without asking for a plan. A verdict with a
+    field of the wrong type costs the table only what that field is: its own pass, or the details of a FAILED test."""
+    root, known, bad = tmp_path / "evidence", "tests/test_f.py::test_fails", "tests/test_bad.py::test_a"
+    shard = "ci-evidence-full-test-windows-latest-shard-{}-" + RUN + "-1"
+    for k in (1, 2, 3):
+        _verdict(root / shard.format(k) / "parallel", "green", rounds=(".",))
+    _verdict(root / shard.format(1) / "serial", "red", failed=[known])
+
+    def table(*arguments):
+        summary = tmp_path / "s.md"
+        summary.unlink(missing_ok=True)
+        assert evidence_main(["run-verdict", "--evidence-root", str(root), "--summary", str(summary),
+                              "--out", str(tmp_path / "v.json"), *arguments]) == 0
+        return _json(tmp_path / "v.json"), summary.read_text(encoding="utf-8")
+
+    facts, text = table("--required-lanes", "ci-evidence-full-test-*/parallel", "ui-ci-full-shard-*/host")
+    assert facts["missing"] == ["ui-ci-full-shard-*/host: no retry verdict matches this required lane"]
+    assert text.startswith("## CI test verdicts — FLAKY 0, ACCEPTED 0, FAILED 1, NOT RUN 0, NO VERDICT 1\n")
+    assert len(facts["lanes"]) == 4
+
+    broken = root / shard.format(2) / "parallel" / "verdict.json"
+    _write(broken, {**_json(broken), "verdict": []})
+    facts, text = table()
+    assert facts["missing"][0].startswith(f"{shard.format(2)}/parallel:")
+    assert "which passes were planned is unknown" in facts["missing"]
+    assert "NO VERDICT 1 named (total unknown)" in text.splitlines()[0]
+    assert len(facts["lanes"]) == 3 and [row["nodeid"] for row in facts["failed"]] == [known]
+
+    _write(broken, {**_json(broken), "verdict": "red", "failed": [{"nodeid": bad, "attempts": 42}]})
+    facts, text = table("--required-lanes", "*/parallel")
+    assert facts["missing"] == [] and len(facts["lanes"]) == 4
+    assert [row["nodeid"] for row in facts["failed"]] == [known, bad] and f"\n- {bad}\n" in text
 
 
 # ---------------------------------------------------------------- the run's verdict list and diagnostics
 
 
 def test_a_pass_rerun_in_a_later_attempt_counts_only_there(tmp_path):
-    """A re-run of a red shard that comes back green must not leave its first attempt's failure
-    in the table the release reads; a pass that was not re-run keeps its own verdict."""
-    root, rerun, kept = tmp_path / "evidence", "tests/test_b.py::test_rerun", "tests/test_c.py::test_kept"
+    """A matching newer verdict replaces the old one; an incomplete or absent rerun archive cannot do so."""
+    root, kept, untold = tmp_path / "evidence", "tests/test_c.py::test_kept", "tests/test_d.py::test_untold"
     shard = "ci-evidence-full-test-ubuntu-latest-shard-{}-" + RUN + "-{}"
-    _verdict(root / shard.format(1, 1) / "parallel", "red", failed=[rerun])
-    _verdict(root / shard.format(1, 2) / "parallel", "green", rounds=(".",), attempt="2")
-    _verdict(root / shard.format(2, 1) / "parallel", "red", failed=[kept])
-    result = subprocess.run(CLI + ["run-verdict", "--evidence-root", str(root), "--summary", str(tmp_path / "s.md"),
-                                   "--out", str(tmp_path / "v.json")],
-                            capture_output=True, text=True, encoding="utf-8", timeout=30)
-    assert result.returncode == 0, result.stdout + result.stderr
-    facts = _json(tmp_path / "v.json")
-    assert [row["nodeid"] for row in facts["failed"]] == [kept]
+    for k in (1, 3):
+        _verdict(root / shard.format(k, 1) / "parallel", "red", failed=[f"tests/test_b.py::test_rerun[{k}]"],
+                 platform="linux")
+        _verdict(root / shard.format(k, 2) / "parallel", "green", rounds=(".",), attempt="2", platform="linux")
+    _verdict(root / shard.format(1, 1) / "serial", "red", failed=[untold], platform="linux")
+    _verdict(root / shard.format(2, 1) / "parallel", "red", failed=[kept], platform="linux")
+    # The wildcard can succeed with only the first archive of a job that reran. Neither
+    # missing a newer directory entirely nor an old green test count proves it carried forward.
+    quick = f"ci-evidence-quick-test-1-{RUN}-1"
+    for name in ("parallel", "serial"):
+        _verdict(root / quick / name, "green", rounds=(".",), platform="linux")
+    text, facts = render_run_verdict(root, run_id=RUN, sha=SHA, run_attempt=2, planned=())
+    assert [row["nodeid"] for row in facts["failed"]] == [untold, kept]
     assert sorted(lane["label"] for lane in facts["lanes"]) == [
-        shard.format(1, 2) + "/parallel", shard.format(2, 1) + "/parallel"]
+        shard.format(1, 1) + "/serial", *(shard.format(*pair) + "/parallel" for pair in ((1, 2), (2, 1), (3, 2))),
+        quick + "/parallel", quick + "/serial"]
+    assert facts["missing"] == [
+        f"{shard.format(1, 2)}/serial: attempt 2 left no verdict of this pass; the table keeps an older one"]
+    assert facts["earlier_attempts"] == [shard.format(1, 1) + "/serial", shard.format(2, 1) + "/parallel",
+                                         quick + "/parallel", quick + "/serial"]
+    assert facts["not_run"] == [] and all(item in text for item in facts["missing"])
+    assert "NO VERDICT 1, EARLIER REPORT 4" in text.splitlines()[0]
+    assert {lane["label"] for lane in facts["lanes"] if "From attempt 1" in lane["reason"]} == set(
+        facts["earlier_attempts"])
+
+
+@pytest.mark.parametrize("field, wrong", [("run_id", "901"), ("sha", "e" * 40), ("run_attempt", "1"),
+                                         ("pass", "serial"), ("platform", "windows")])
+def test_a_foreign_verdict_cannot_clear_the_older_failure(tmp_path, field, wrong):
+    shard = f"ci-evidence-full-test-ubuntu-latest-shard-1-{RUN}"
+    red = "tests/test_red.py::test_kept"
+    _verdict(tmp_path / (shard + "-1") / "parallel", "red", failed=[red], platform="linux")
+    fresh = _verdict(tmp_path / (shard + "-2") / "parallel", "green", rounds=(".",), attempt="2", platform="linux")
+    original = _json(fresh)
+    altered = {**original, field: wrong} if field in ("pass", "platform") else {
+        **original, "github": {**original["github"], field: wrong}}
+    _write(fresh, altered)
+    options = {"run_id": RUN, "sha": SHA, "run_attempt": 2, "planned": (shard + "/parallel",)}
+    _, facts = render_run_verdict(tmp_path, **options)
+    assert [row["nodeid"] for row in facts["failed"]] == [red]
+    assert len(facts["missing"]) == 1 and facts["missing"][0].startswith(shard + "-2/parallel:")
+    assert field in facts["missing"][0].split(": ", 1)[1]
+    assert facts["earlier_attempts"] == [shard + "-1/parallel"]
+    _write(fresh, original)
+    _, facts = render_run_verdict(tmp_path, **options)
+    assert facts["failed"] == facts["missing"] == facts["earlier_attempts"] == []
+    assert facts["lanes"][0]["label"] == shard + "-2/parallel"
+
+
+def test_proof_and_diagnostic_copies_share_one_job_and_pass_identity(tmp_path):
+    proof = "default-ci-shard-{}-{}-" + SHA + "-" + RUN + "-{}"
+    diagnostic = "ci-evidence-full-test-windows-latest-shard-{}-" + RUN + "-{}"
+    _verdict(tmp_path / proof.format("Windows", 1, 1) / "parallel", "red", failed=["tests/x.py::test_old"])
+    green = _verdict(tmp_path / diagnostic.format(1, 2) / "parallel", "green", rounds=(".",), attempt="2")
+    duplicate, unrelated = ("extra/" + proof.format("Windows", n, 2) + "/parallel" for n in (1, 2))
+    for label in (duplicate, unrelated):
+        _write(tmp_path / label / "verdict.json", _json(green))
+    linux = proof.format("Linux", 1, 2) + "/parallel"
+    _verdict(tmp_path / linux, "green", rounds=(".",), attempt="2", platform="linux")
+    planned = [f"ci-evidence-full-test-{os}-latest-shard-{n}-{RUN}/parallel"
+               for os, n in (("windows", 1), ("windows", 2), ("ubuntu", 1))]
+    _, facts = render_run_verdict(tmp_path, planned=planned, run_id=RUN, sha=SHA, run_attempt=2)
+    assert facts["failed"] == facts["missing"] == []
+    assert {lane["label"] for lane in facts["lanes"]} == {diagnostic.format(1, 2) + "/parallel", unrelated, linux}
+
+
+def test_run_verdict_reads_the_pass_root_and_unnamed_artifacts(tmp_path):
+    root = tmp_path / "parallel"
+    _verdict(root, "red", failed=["tests/x.py::test_local"])
+    _verdict(root / "retry-1", "red", failed=["tests/x.py::test_retry"])
+    _verdict(root / "download" / "serial", "green", rounds=(".",))
+    _verdict(root / "2026-12-24" / "parallel", "red", failed=["tests/x.py::test_dated"])
+    _, facts = render_run_verdict(root, planned=())
+    assert facts["missing"] == []
+    assert [row["nodeid"] for row in facts["failed"]] == ["tests/x.py::test_local", "tests/x.py::test_dated"]
+    assert [lane["label"] for lane in facts["lanes"]] == [".", "2026-12-24/parallel", "download/serial"]
+
+    shard = f"ci-evidence-full-test-macos-latest-shard-3-{RUN}"
+    archive = tmp_path / f"{shard}-3"
+    for name in ("parallel", "serial"):
+        _verdict(archive / name, "green", rounds=(".",), attempt="3", platform="darwin")
+    _, facts = render_run_verdict(archive, planned=(f"{shard}/parallel", f"{shard}/serial"),
+                                  run_id=RUN, sha=SHA, run_attempt=3)
+    assert facts["missing"] == facts["earlier_attempts"] == []
+    assert [lane["label"] for lane in facts["lanes"]] == ["parallel", "serial"]
+
+
+def test_newest_artifact_absence_takes_precedence_over_an_intermediate_broken_verdict(tmp_path):
+    shard = f"ci-evidence-full-test-ubuntu-latest-shard-1-{RUN}"
+    old, broken, latest = (f"extra/{shard}-{i}" for i in range(1, 4))
+    red = "tests/x.py::test_older"
+    _verdict(tmp_path / old / "serial", "red", failed=[red], platform="linux")
+    _write(tmp_path / broken / "serial/verdict.json", "{")
+    _verdict(tmp_path / latest / "parallel", "green", rounds=(".",), attempt="3", platform="linux")
+    _, facts = render_run_verdict(tmp_path, run_id=RUN, sha=SHA, run_attempt=3,
+                                  planned=(shard + "/parallel", shard + "/serial"))
+    assert facts["missing"] == [f"{latest}/serial: attempt 3 left no verdict of this pass; the table keeps an older one"]
+    assert facts["earlier_attempts"] == [old + "/serial"]
+    assert [row["nodeid"] for row in facts["failed"]] == [red]
+
+
+def _wrapped_passes(ci, event, legs, persist):
+    """Read the real matrices, wrapper steps, uploads and download predicates for this event."""
+    def render(text, values):
+        return re.sub(r"\$\{\{ ([\w.]+) \}\}", lambda match: str(values.get(match[1], match[0])), text)
+
+    ui, action = (yaml.safe_load((REPO / ".github" / name).read_text(encoding="utf-8")) for name in (
+        "workflows/ui-browser.yml", "actions/test-evidence/action.yml"))
+    jobs, passes = ci["jobs"], []
+    run = {"github.sha": SHA, "github.run_id": PLANNED, "github.run_attempt": 1}
+    job = jobs["test-verdict"]
+    assert workflow_value(job["if"], **event)
+    downloads = {step["id"]: (render(step["with"]["pattern"], run), workflow_value(step.get("if", ""), **event))
+                 for step in job["steps"] if str(step.get("uses", "")).startswith("actions/download-artifact@")}
+    assert {name: admitted for name, (_, admitted) in downloads.items()} == {
+        "evidence": True, "ui_evidence": event["scope"] != "tests"}
+    for job in (*jobs.values(), {**ui["jobs"]["ui-shard"], "if": jobs["ui-smoke"]["if"]}):
+        steps, matrix = job.get("steps", []), job.get("strategy", {}).get("matrix", {})
+        directories = re.findall(r'ci_retry\.py --evidence-dir "[^"]*/([\w-]+)"',
+                                 "\n".join(step.get("run", "") for step in steps))
+        if not directories or not workflow_value(job["if"], **event):
+            continue
+        uploads = [render(action["runs"]["steps"][0]["with"]["name"], {"inputs.name": step["with"]["name"]})
+                   if step["uses"] == "./.github/actions/test-evidence" else step["with"]["name"]
+                   for step in steps if "name" in step.get("with", {})]
+        key = next(iter(matrix), "")  # `include`: shard-plan's legs; `os`: its PERSIST systems; `shard`: a list of its own.
+        for row in legs if key == "include" else [
+                {key: value} for value in (persist if key == "os" else matrix.get(key, [1]))]:
+            names = [render(name, {**run, **{f"matrix.{part}": row[part] for part in row}}) for name in uploads]
+            artifact, = [name for name in names if any(admitted and fnmatchcase(name, pattern)
+                                                       for pattern, admitted in downloads.values())]
+            passes += [f"{artifact}/{directory}" for directory in directories]
+    return jobs["test-verdict"], passes, {name: "success" if admitted else "skipped"
+                                         for name, (_, admitted) in downloads.items()}
+
+
+@pytest.mark.parametrize("event, ref, scope, macos", [
+    ("push", "refs/tags/v7.0.0", "", ""),
+    ("workflow_dispatch", "refs/heads/candidate", "release", "false"),
+    ("workflow_dispatch", "refs/heads/candidate", "tests", "false"),
+    ("workflow_dispatch", "refs/heads/candidate", "tests", "true"),
+])
+def test_the_run_verdict_names_every_planned_pass_whose_report_did_not_arrive(monkeypatch, tmp_path, event, ref,
+                                                                            scope, macos):
+    """#5694: a UI shard failed a test, its report never arrived and the table did not say so. The job's own step over
+    every pass of the run: equal green bytes stay apart, and a lost report is neither a test result nor silence."""
+    workflow = yaml.safe_load((REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    legs, _, persist = desktop_plan(workflow, monkeypatch, tmp_path, scope=scope, macos=macos)
+    job, passes, outcomes = _wrapped_passes(workflow, dict(event=event, ref=ref, scope=scope, macos=macos == "true"),
+                                           legs, persist)
+    step, = [step for step in job["steps"] if "run" in step]
+    evidence, summary = tmp_path / "verdict" / "evidence", tmp_path / "step-summary"
+    assert "shard-plan" in job["needs"]
+    command = shlex.split(step["run"])
+    assert command[:4] == ["python3", "-I", "-S", "tests/ci_evidence.py"]
+
+    def table(outcomes, attempt="1"):
+        values = {"inputs.scope": scope, "needs.shard-plan.outputs.legs": json.dumps(legs),
+                  "needs.shard-plan.outputs.persist": json.dumps(persist),
+                  **{f"steps.{name}.outcome": outcome for name, outcome in outcomes.items()}}
+        bound = {name: values[expression[4:-3]] for name, expression in step["env"].items()}
+        bound.update(RUNNER_TEMP=str(tmp_path), GITHUB_STEP_SUMMARY=str(summary), GITHUB_SHA=SHA,
+                     GITHUB_RUN_ID=PLANNED, GITHUB_RUN_ATTEMPT=attempt)
+        summary.unlink(missing_ok=True)
+        assert evidence_main([Template(word).substitute(bound) for word in command[4:]]) == 0
+        facts = _json(tmp_path / "verdict" / "test-verdict.json")
+        named = [item.partition(": ")[0] for item in facts["missing"] if "/" in item]
+        return facts, named, summary.read_text(encoding="utf-8")
+
+    red, lost = "tests/test_ui.py::test_red", passes[-1].partition("/")[0]
+    for name in passes:
+        platform = "darwin" if "-macos-" in name else "windows" if "-windows-" in name else "linux"
+        _verdict(evidence / name, "red" if name == passes[-1] else "green", rounds=(".",),
+                 failed=[red] if name == passes[-1] else (), run_id=PLANNED, platform=platform)
+    facts, _, text = table(outcomes)
+    assert [lane["label"] for lane in facts["lanes"]] == sorted(passes) and [row["nodeid"] for row in facts["failed"]] == [red]
+    assert facts["missing"] == [] and "Incomplete" not in text
+    if event == "push":
+        # On a rerun with successful downloads of only the old archives, the real
+        # summary step passes the current attempt to the reporter, keeping the old red.
+        old, named, old_text = table(outcomes, attempt="2")
+        assert named == [] and old["earlier_attempts"] == sorted(passes)
+        assert old["failed"] == facts["failed"] and old["not_run"] == []
+        assert f"NO VERDICT 0, EARLIER REPORT {len(passes)}" in old_text.splitlines()[0]
+        assert old_text.count("Their current status is unverified") == 1
+        partial, named, partial_text = table({**outcomes, "evidence": "failure"}, attempt="2")
+        assert named == [] and partial["earlier_attempts"] == sorted(passes)
+        assert "did not succeed (failure)" in partial["missing"][0]
+        assert f"NO VERDICT unknown, EARLIER REPORT {len(passes)}" in partial_text.splitlines()[0]
+
+    planned = sorted(name.replace("-1/", "/") for name in passes)
+    gone = [name for name in planned if f"{name.partition('/')[0]}-1" == lost]
+    shutil.rmtree(evidence / lost)
+    facts, named, text = table({**outcomes, "evidence" if scope == "tests" else "ui_evidence": "failure"})
+    assert named == gone and len(facts["lanes"]) == len(passes) - len(gone) and "(failure)" in facts["missing"][-1]
+    assert facts["failed"] == facts["not_run"] == []
+    assert f", FAILED 0, NOT RUN 0, NO VERDICT {len(gone)} named (total unknown)\n" in text
+    assert all(item in text.partition("| Job / pass |")[0] for item in facts["missing"])
+    shutil.rmtree(evidence)
+    facts, named, _ = table(outcomes)
+    assert named == planned and facts["lanes"] == []
+
+
+@pytest.mark.parametrize("legs_lost, persist_lost", [(True, False), (False, True), (True, True)])
+def test_a_lost_desktop_plan_keeps_the_independently_known_passes(tmp_path, legs_lost, persist_lost):
+    root, summary, out = tmp_path / "empty", tmp_path / "summary.md", tmp_path / "verdict.json"
+    assert evidence_main(["run-verdict", "--evidence-root", str(root), "--summary", str(summary), "--out", str(out),
+                          "--run-id", RUN, "--sha", SHA, "--run-attempt", "1", "--scope", "release",
+                          "--legs", "" if legs_lost else '[{"os": "ubuntu-latest", "shard": 1}]',
+                          "--persist", "null" if persist_lost else '["windows-latest"]']) == 0
+    facts = _json(out)
+    missing = facts["missing"]
+    assert facts["failed"] == facts["not_run"] == []
+    assert all(any(f"ci-evidence-system-e2e-mock-{RUN}/{name}:" in item for item in missing)
+               for name in ("scenarios", "cancellation"))
+    for prefix, planned in (("ci-evidence-quick-test-", True), ("ui-ci-full-shard-", True),
+                            ("ci-evidence-full-test-", not legs_lost),
+                            ("ci-evidence-journal-persist-", not persist_lost)):
+        assert any(item.startswith(prefix) for item in missing) is planned
+    for job, lost in (("full-test-runs", legs_lost), ("journal-persist", persist_lost)):
+        assert any(job in item and "unknown" in item for item in missing) is lost
+    assert "total unknown" in summary.read_text(encoding="utf-8").splitlines()[0]
 
 
 def test_summary_and_annotations_follow_the_verdict_of_a_retried_pass(tmp_path):

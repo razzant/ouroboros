@@ -229,9 +229,8 @@ and the applied server strips ambient provider/model environment before adding
 only its selected OpenRouter key.  The manifest records settings-file grants and this
 runtime-injected grant separately by fingerprint.
 The measured task reasoning effort is `high`; review, scope-review, and deep-self-review
-use the stronger supported `max` tier.  The structured reviewer panel has one
-triad row and one scope row, both on that exact model, with the optional
-advisory lane disabled.  Task review runs in `off` mode, while enforcement is
+use the stronger supported `max` tier.  The automatic review pool is one API packet seat on
+that exact model.  Task review runs in `off` mode, while enforcement is
 `advisory`, and the shared review-cycle cap is `2`.  No local model, Claude
 session, legacy heavy slot, or hidden fallback family is inherited.
 

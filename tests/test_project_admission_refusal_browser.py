@@ -129,7 +129,7 @@ def _legacy_refusal(host, data_dir: Path, task_id: str, chat: int, objective: st
     registry.bind_task_to_project(data_dir, task_id, PROJECT, chat, origin={"absent": "system"})
     _persist_promote_rejection(host.ctx, {"task_id": task_id, "project_id": PROJECT, "objective": objective,
                                           "routing_token": f"{task_id}-token"},
-                               {"task_id": task_id, "reason": "project_routing_fence_changed"})
+                               {"task_id": task_id, "reason": "project_routing_fence_changed", "project_id": PROJECT})
     stored = load_task_result(data_dir, task_id, strict=True)
     assert stored["status"] == "failed" and "admission_outcome" not in stored
     return stored

@@ -735,6 +735,197 @@ def test_role_option_write_binds_the_provider_shown_before_commit(document, monk
     assert document.read_bytes() == before
 
 
+@pytest.mark.parametrize("case", ["scoped", "launch", "same-source", "local-lane", "explicit-maps", "same-valued", "route-only", "generic"])
+def test_main_save_resets_only_carried_options_on_a_source_change(document, monkeypatch, case):
+    from ouroboros.gateway.safety_settings import api_owner_safety_model
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY as accounts, MODEL_CONTEXT_WINDOWS_KEY as windows
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers
+    from ouroboros.settings_launch_inputs import role_map_layer_key
+
+    light, local = "OUROBOROS_MODEL_LIGHT", "USE_LOCAL_MAIN"
+    for key in (accounts, windows, tiers, local, "OUROBOROS_ENGINE_CONNECTIONS", "USE_LOCAL_LIGHT", "USE_LOCAL_CONSCIOUSNESS"):
+        monkeypatch.delenv(key, raising=False)
+    pins = {"main": "before", "light": "same-spelling", "consciousness": "other-role"}
+    limits = {"main": 96_000, "light": 64_000, "vision": 24_000, "consciousness": 128_000}
+    processing = {"light": "standard"}
+    seed = {MAIN: "claudexor::codex=old", local: False, light: "", "OUROBOROS_MODEL_SAFETY": "",
+            "OUROBOROS_MODEL_VISION": "claudexor::codex=vision", "OUROBOROS_MODEL_CONSCIOUSNESS": "",
+            "USE_LOCAL_CONSCIOUSNESS": True, "LOCAL_MODEL_SOURCE": "fixture/local",
+            "TOTAL_BUDGET": 91, tiers: processing}
+    if case == "generic":  # ordinary Settings can change Main without moving this explicit checker
+        seed["OUROBOROS_MODEL_SAFETY"] = "claudexor::codex=checker"
+    for key, values in ((accounts, pins), (windows, limits)):
+        if case == "launch":
+            monkeypatch.setenv(key, json.dumps(values))
+        else:
+            seed[key] = values
+    document.write_text(json.dumps(seed), encoding="utf-8")
+    client = _client(monkeypatch, document)
+    endpoint = "/api/owner/safety-model"
+    client.app.routes.append(Route(endpoint, api_owner_safety_model, methods=["POST"]))
+    read = client.get("/api/settings").json()
+    assert json.loads(read[accounts]) == pins and json.loads(read[windows]) == limits
+    tokens = {key: read["_meta"]["tokens"][key] for key in (MAIN, local, accounts, windows, tiers)}
+
+    fields = {MAIN: "claudexor::claude=next"}
+    if case == "same-source":
+        fields[MAIN] = "claudexor@default::codex=next"  # normalized spelling, same engine and source
+    elif case == "local-lane":
+        fields = {local: True}
+    elif case == "explicit-maps":
+        fields[accounts] = {**pins, "main": "picked"}
+    payload = {"settings": fields, "if_unchanged": tokens}
+    if case in ("scoped", "launch", "same-source", "same-valued"):
+        fields.update({accounts: {"main": pins["main"] if case == "same-valued" else "picked"},
+                       windows: {"main": limits["main"] if case == "same-valued" else 120_000}})
+        payload["role_options"] = "main"
+
+    def press(conditions):
+        if case == "generic":
+            return _save(client, {**fields, "if_unchanged": conditions})
+        return client.post(endpoint, json={**payload, "if_unchanged": conditions}, headers=APP)
+
+    before = document.read_bytes()
+    refused = press({**tokens, MAIN: "stale"})
+    assert refused.status_code == 409 and refused.json()["saved"] is False and document.read_bytes() == before
+    saved = press(tokens)
+    assert saved.status_code == 200, saved.text
+    after = client.get("/api/settings").json()
+    disk = _stored(document)
+    assert disk["TOTAL_BUDGET"] == 91 and json.loads(after[tiers]) == processing
+    assert after["OUROBOROS_MODEL_SAFETY"] == seed["OUROBOROS_MODEL_SAFETY"]
+    if case == "local-lane":
+        assert after[local] is True and after[MAIN] == seed[MAIN]
+    else:
+        assert after[MAIN] == fields[MAIN]
+
+    expected_pins, expected_limits = dict(pins), dict(limits)
+    if accounts in fields:
+        expected_pins["main"] = fields[accounts]["main"]
+    if windows in fields:
+        expected_limits["main"] = fields[windows]["main"]
+    if case not in ("same-source", "local-lane"):
+        for key, expected in ((accounts, expected_pins), (windows, expected_limits)):
+            if not (case == "explicit-maps" and key == accounts):
+                if key not in fields:
+                    expected.pop("main")
+                for role in ("light", "consciousness"):
+                    expected.pop(role)
+    if case == "launch":
+        assert all(disk[role_map_layer_key(key)] is True for key in (accounts, windows))
+        for role in ("light", "consciousness"):
+            expected_pins[role], expected_limits[role] = "", 0  # suppress stale launch values; keep the independent Vision entry live
+        assert json.loads(disk[accounts]) == expected_pins
+        assert json.loads(disk[windows]) == {role: value for role, value in expected_limits.items() if role != "vision"}
+    assert json.loads(after[accounts]) == expected_pins
+    assert json.loads(after[windows]) == expected_limits
+    for key in (accounts, windows):
+        if json.loads(read[key]) != json.loads(after[key]):
+            assert saved.json()["changes"][key]["token"] == after["_meta"]["tokens"][key]
+    if case == "local-lane":
+        fields[local] = False
+        saved = press({key: after["_meta"]["tokens"][key] for key in tokens})
+        assert saved.status_code == 200, saved.text
+        back = client.get("/api/settings").json()
+        assert back[local] is False and json.loads(back[accounts]) == pins and json.loads(back[windows]) == limits
+
+
+@pytest.mark.parametrize("switch_source", [False, True])
+def test_proposed_light_options_follow_the_dormant_source_across_local(document, monkeypatch, switch_source):
+    from ouroboros.gateway.safety_settings import api_owner_safety_model
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY as pins, MODEL_CONTEXT_WINDOWS_KEY as windows
+
+    local, light = "USE_LOCAL_MAIN", "OUROBOROS_MODEL_LIGHT"
+    for key in (pins, windows, light, local, "USE_LOCAL_LIGHT", "USE_LOCAL_FALLBACK", "OUROBOROS_ENGINE_CONNECTIONS"):
+        monkeypatch.delenv(key, raising=False)
+    document.write_text(json.dumps({MAIN: "claudexor::codex=fixture", "OPENROUTER_API_KEY": KEY_A,
+        "LOCAL_MODEL_SOURCE": "fixture/local", pins: {"light": "fixture-pick"},
+        windows: {"light": 64_000, "vision": 32_000}, "OUROBOROS_MODEL_VISION": "claudexor::codex=own"}))
+    client = _client(monkeypatch, document)
+    endpoint = "/api/owner/safety-model"
+    client.app.routes.append(Route(endpoint, api_owner_safety_model, methods=["POST"]))
+
+    def read():
+        return client.get("/api/settings").json()
+
+    def save(fields, before):
+        response = client.post(endpoint, json={"settings": fields, "if_unchanged": {
+            key: before["_meta"]["tokens"][key] for key in (MAIN, local, light, pins, windows)}}, headers=APP)
+        assert response.status_code == 200, response.text
+        return read()
+
+    initial = read()
+    assert initial[light] == "" and light not in initial["_meta"]["role_models_authored"]
+    assert MAIN in initial["_meta"]["role_models_authored"]
+    local_view = save({local: True}, initial)
+    assert local_view[light] and light not in local_view["_meta"]["role_models_authored"]
+    assert json.loads(local_view[pins]) == {"light": "fixture-pick"}
+    assert json.loads(local_view[windows]) == {"light": 64_000, "vision": 32_000}
+    if switch_source:
+        local_view = save({MAIN: "claudexor::claude=fixture"}, local_view)
+        assert local_view[local] is True and local_view[light]
+        assert json.loads(local_view[pins]) == {} and json.loads(local_view[windows]) == {"vision": 32_000}
+    back = save({local: False}, local_view)
+    assert back[light] == "" and not back[local]
+    assert json.loads(back[pins]) == ({"light": "fixture-pick"} if not switch_source else {})
+    assert json.loads(back[windows]) == ({"light": 64_000, "vision": 32_000} if not switch_source else {"vision": 32_000})
+    assert light not in _stored(document)
+
+
+@pytest.mark.parametrize("explicit_fallback", [False, True])
+def test_fallback_source_change_drops_only_unselected_positional_options(document, monkeypatch, explicit_fallback):
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY as pins, MODEL_CONTEXT_WINDOWS_KEY as windows
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers
+
+    chain, local = "OUROBOROS_MODEL_FALLBACKS", "USE_LOCAL_FALLBACK"
+    for key in (pins, windows, tiers, chain, local, "OUROBOROS_ENGINE_CONNECTIONS"):
+        monkeypatch.delenv(key, raising=False)
+    document.write_text(json.dumps({MAIN: "claudexor::codex=main", "OUROBOROS_MODEL_SAFETY": "claudexor::codex=checker",
+        chain: "claudexor::codex=old, claudexor::claude=kept", local: False,
+        pins: {"fallback": ["picked", "neighbor"], "main": "own"}, windows: {"fallback": [64_000, 96_000], "main": 160_000}}))
+    client = _client(monkeypatch, document)
+    before = client.get("/api/settings").json()
+    route = "claudexor::claude=new, claudexor@default::claude=next"
+    body = {chain: route, "if_unchanged": {key: before["_meta"]["tokens"][key] for key in (chain, local, pins, windows, tiers)}}
+    if explicit_fallback:
+        body.update(role_options="fallback", **{pins: {"fallback": ["picked", "neighbor"]}})
+    saved = _save(client, body)
+    assert saved.status_code == 200, saved.text
+    after = client.get("/api/settings").json()
+    assert after[chain] == route
+    assert json.loads(after[pins]) == {"fallback": ["picked" if explicit_fallback else "", "neighbor"], "main": "own"}
+    assert json.loads(after[windows]) == {"fallback": [0, 96_000], "main": 160_000}
+
+
+@pytest.mark.parametrize("explicit_safety", [False, True])
+def test_light_source_change_resets_only_options_that_follow_light(document, monkeypatch, explicit_safety):
+    from ouroboros.gateway.safety_settings import api_owner_safety_model
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY as accounts, MODEL_CONTEXT_WINDOWS_KEY as windows
+    from ouroboros.route_choice import following_route
+
+    light, safety = "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_SAFETY"
+    for key in (accounts, windows, "USE_LOCAL_MAIN", "USE_LOCAL_LIGHT", "OUROBOROS_ENGINE_CONNECTIONS"):
+        monkeypatch.delenv(key, raising=False)
+    seed = {MAIN: "claudexor::claude=fixture", light: "claudexor::codex=fixture",
+            safety: "claudexor::codex=checker" if explicit_safety else "",
+            accounts: {"light": "work", "safety": "work", "vision": "independent"},
+            windows: {"light": 64_000, "safety": 54_000, "vision": 32_000}}
+    document.write_text(json.dumps(seed), encoding="utf-8")
+    client = _client(monkeypatch, document)
+    endpoint = "/api/owner/safety-model"
+    client.app.routes.append(Route(endpoint, api_owner_safety_model, methods=["POST"]))
+    first = client.get("/api/settings").json()
+    tokens = {key: first["_meta"]["tokens"][key] for key in (MAIN, light, safety, accounts, windows)}
+    saved = client.post(endpoint, json={"settings": {light: ""}, "if_unchanged": tokens}, headers=APP)
+    assert saved.status_code == 200, saved.text
+    after = client.get("/api/settings").json()
+    assert following_route("safety", read=after.get) == (seed[safety] if explicit_safety else seed[MAIN], False)
+    for key in (accounts, windows):
+        assert json.loads(after[key]) == {role: value for role, value in seed[key].items()
+                                         if role == "vision" or (role == "safety" and explicit_safety)}
+        assert saved.json()["changes"][key]["token"] == after["_meta"]["tokens"][key]
+
+
 @pytest.mark.parametrize("key,main,rotated,vision,cleared", [
     ("OUROBOROS_MODEL_CONTEXT_WINDOWS", 32_000, 96_000, 64_000, 0),
     ("OUROBOROS_MODEL_ACCOUNTS", "launch-main", "rotated-main", "picked-vision", ""),

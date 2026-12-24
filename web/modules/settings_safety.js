@@ -7,7 +7,9 @@
 import { APP_SETTINGS_ORIGIN, apiClient } from './api_client.js';
 import { recheckFromSettings, saveCheckerSettings } from './consciousness_api.js';
 import { API_PROVIDER_LABELS } from './harness_presentation.js';
-import { API_PROVIDER_ORDER, PROCESSING_CHOICES, composeModelSource, compoundSessionEffort, parseModelSource, processingLabel } from './route_editor_primitives.js';
+import { API_PROVIDER_ORDER, PROCESSING_CHOICES, composeModelSource, compoundSessionEffort, optionsOf, parseModelSource, processingSelectHtml, subscriptionDraftBinding } from './route_editor_primitives.js';
+import { modelCatalog } from './model_catalog_store.js';
+import { canChooseTier, routeTiers, tierChoices } from './processing_choice.js';
 import { commitSetting, outcomeLine, paintWithRow, settingsReadMessage, settingsSnapshot } from './settings_controls.js';
 import { deploymentOf, safetyExitsNote } from './settings_policy.js';
 import { rowById } from './settings_rows.js';
@@ -275,9 +277,8 @@ function buildSecondCheckRoute(source, modelInput, anchor = '') {
 /** Dedicated Second check page (`permissions/second-check`): one optional blind model route, Off by default,
  *  saved via POST /api/owner/safety-model with app origin and optimistic read tokens (atomically clears any legacy
  *  Agents mark). */
-export function mountSecondCheckPage(container, { ctx, save = saveCheckerSettings } = {}) {
+export function mountSecondCheckPage(container, { ctx, save = saveCheckerSettings, catalog = modelCatalog } = {}) {
     const sourceOptions = SECOND_CHECK_SOURCES.map(({ value, label }) => `<option value="${value}">${label}</option>`).join('');
-    const procOptions = PROCESSING_CHOICES.map((value) => `<option value="${value}">${processingLabel(value)}</option>`).join('');
     container.innerHTML = `<section class="ui-card settings-card" data-setting-row="${SAFETY_RECHECK_MODEL_KEY}">
             <p class="settings-card-lead">A second model checks only actions flagged by the Safety Supervisor, without seeing the first verdict. Its verdict replaces the first; both stay recorded. Saving here requests High effort unless the model name sets the level.</p>
             <p class="settings-card-note" data-recheck-legacy hidden></p>
@@ -295,10 +296,7 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
                     placeholder="Auto" data-recheck-account />
             </label>
             <label class="ui-field"><span>Processing</span>
-                <select id="settings-safety-recheck-processing" class="ui-control" data-recheck-processing disabled>
-                    <option value="">Default</option>
-                    ${procOptions}
-                </select>
+                ${processingSelectHtml('id="settings-safety-recheck-processing" data-recheck-processing disabled', '', { inheritedLabel: 'Default' })}
             </label>
             <div class="ui-action-row">
                 <button type="button" class="btn btn-save" data-editor-save disabled>Save</button>
@@ -323,8 +321,33 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
     let baseline = null;
     let draftBaseline = null;  // kept frozen while dirty so a background read never refreshes tokens beneath user edits
     let anchor = '';
-    let readSeq = 0;
+    let readSeq = 0, intentSeq = 0;
+    let lastSource = '', pendingSources = null;
     const say = (words) => setResult(result, words || {});
+    const currentSource = () => {
+        const composed = buildSecondCheckRoute(sourceSelect.value, modelInput.value, anchor);
+        return composed ? splitSecondCheckRoute(composed).source : sourceSelect.value;
+    };
+    const sourceTiers = (source = currentSource()) => {
+        const route = subscriptionDraftBinding(source), index = catalog.index();
+        return route && index.tiers(route)?.ceiling ? routeTiers({ index, route, account: null }) : null;
+    };
+    const readSources = ({ again = false } = {}) => {
+        const source = currentSource();
+        if (!again && source === lastSource) return;
+        lastSource = source;
+        if (!fixed && draftBaseline?._meta?.setup_contract?.scopedModelCatalogs === true
+            && subscriptionDraftBinding(source) && !sourceTiers(source) && !catalog.index().omits(source) && !pendingSources) {
+            pendingSources = catalog.readSources().finally(() => { pendingSources = null; });
+        }
+    };
+    const syncProcessing = (selected = procSelect.value) => {
+        const options = optionsOf(processingSelectHtml('', selected, {
+            inheritedLabel: 'Default', choices: tierChoices(PROCESSING_CHOICES, sourceTiers(), selected),
+        }));
+        if (procSelect.innerHTML !== options) procSelect.innerHTML = options;
+        procSelect.value = selected;
+    };
     const ensureSourceOption = (value) => {
         if (!value || [...(sourceSelect.options || [])].some((o) => o.value === value)) return;
         if (typeof globalThis.document?.createElement === 'function') {
@@ -334,7 +357,7 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
             sourceSelect.appendChild(opt);
         }
     };
-    const locked = () => fixed || saving || !baseline;
+    const locked = () => gone || fixed || saving || !baseline;
     const syncDisabled = () => {
         const on = locked();
         sourceSelect.disabled = modelInput.disabled = accountInput.disabled = procSelect.disabled = saveBtn.disabled = offBtn.disabled = on;
@@ -386,8 +409,9 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
                 : (legacyActive ? String(legacyRow?.route?.credential_profile_id || '') : '');
             const proc = dedicated ? String(settings?.[SAFETY_RECHECK_PROCESSING_KEY] ?? '')
                 : (legacyActive ? String(legacyRow?.processing_preference || '') : '');
-            procSelect.value = PROCESSING_CHOICES.includes(proc) ? proc : '';
-        }
+            syncProcessing(PROCESSING_CHOICES.includes(proc) ? proc : '');
+        } else syncProcessing();
+        readSources();
         syncDisabled();
         syncOff();
     };
@@ -416,13 +440,13 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
         const map = Object.fromEntries(keys.filter((k) => tokens[k]).map((k) => [k, tokens[k]]));
         return Object.keys(map).length ? map : null;
     };
-    const write = async (payload) => {
+    const write = async (payload, ifUnchanged = buildIfUnchanged()) => {
         if (locked()) return;
         saving = true;
         syncDisabled();
         saveBtn.setAttribute('aria-busy', 'true');
         try {
-            await save(payload, { ifUnchanged: buildIfUnchanged(), headers: APP_SETTINGS_ORIGIN });
+            await save(payload, { ifUnchanged, headers: APP_SETTINGS_ORIGIN });
             if (gone) return;
             dirty = false;
             await read();
@@ -476,19 +500,35 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
             }
         }
     };
-    const onInput = () => { dirty = true; say(null); syncOff(); };
-    const onSave = () => {
-        const composed = buildSecondCheckRoute(sourceSelect.value, modelInput.value, anchor);
+    const onInput = () => { ++intentSeq; dirty = true; say(null); syncOff(); syncProcessing(); readSources(); };
+    const readDraft = () => [buildSecondCheckRoute(sourceSelect.value, modelInput.value, anchor), accountInput.value.trim(), procSelect.value];
+    const onSave = async () => {
+        if (locked()) return;
+        const intent = ++intentSeq;
+        const draft = readDraft();
+        const [composed, account, tier] = draft;
+        const ifUnchanged = buildIfUnchanged();
+        if (composed && pendingSources && subscriptionDraftBinding(currentSource()) && !['', 'standard'].includes(tier)) {
+            await pendingSources;
+            // Edits and later presses supersede this press; a settings read can also replace a clean draft.
+            if (locked() || intent !== intentSeq || readDraft().some((value, i) => value !== draft[i])) return;
+        }
+        if (composed && !canChooseTier(tier, sourceTiers() || {})) {
+            say({ text: 'Choose a listed processing tier or Default for this source.', tone: 'danger' });
+            return;
+        }
         return write({
             [SAFETY_RECHECK_MODEL_KEY]: composed,
-            [SAFETY_RECHECK_ACCOUNT_KEY]: composed ? accountInput.value.trim() : '',
-            [SAFETY_RECHECK_PROCESSING_KEY]: composed ? procSelect.value : '',
-        });
+            [SAFETY_RECHECK_ACCOUNT_KEY]: composed ? account : '',
+            [SAFETY_RECHECK_PROCESSING_KEY]: composed ? tier : '',
+        }, ifUnchanged);
     };
-    const onOff = () => write({
-        [SAFETY_RECHECK_MODEL_KEY]: '', [SAFETY_RECHECK_ACCOUNT_KEY]: '', [SAFETY_RECHECK_PROCESSING_KEY]: '',
-    });
-    const onShown = (event) => { if (event.detail?.path === 'permissions/second-check') void read(); };
+    const onOff = () => {
+        if (locked()) return;
+        ++intentSeq;
+        return write({ [SAFETY_RECHECK_MODEL_KEY]: '', [SAFETY_RECHECK_ACCOUNT_KEY]: '', [SAFETY_RECHECK_PROCESSING_KEY]: '' });
+    };
+    const onShown = (event) => { if (event.detail?.path === 'permissions/second-check') void read().then(() => { if (!gone) readSources({ again: true }); }); };
     sourceSelect.addEventListener('change', onInput);
     modelInput.addEventListener('input', onInput);
     accountInput.addEventListener('input', onInput);
@@ -496,10 +536,12 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
     saveBtn.addEventListener('click', onSave);
     offBtn.addEventListener('click', onOff);
     globalThis.window?.addEventListener?.('ouro:settings-page-shown', onShown);
+    const disposeTiers = catalog.subscribe(() => syncProcessing());
     if (settingsSnapshot()) adopt(settingsSnapshot());
     void read();
     return { unmount() {
         gone = true;
+        disposeTiers();
         sourceSelect.removeEventListener('change', onInput);
         modelInput.removeEventListener('input', onInput);
         accountInput.removeEventListener('input', onInput);

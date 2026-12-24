@@ -85,7 +85,7 @@ brew install --cask razzant/ouroboros/ouroboros
 - On Fedora or RHEL, download the generic `.rpm` above and run `sudo dnf install ./ouroboros-*.x86_64.rpm`. RED OS 8 has its own `red80` package.
 - On another x86_64 distribution, download the AppImage, make it executable with `chmod +x Ouroboros-*.AppImage`, and run it (see [Packaged Linux details](#packaged-linux-details) for Git requirements and install steps).
 
-To run tasks, choose a connected Codex account as the Main model source, configure a supported remote provider API key, or use a local GGUF model. Main needs a model with a context window of about 45,000 tokens to start and 80,000 to work; the wizard says when the chosen one states less. Claude Code and Cursor subscriptions can run delegated coding and review; they are not Main model sources. The first-run wizard guides accounts and models, access, background consciousness, the skills to start with, and budget setup.
+To run tasks, choose a connected Codex account as the Main model source, configure a supported remote provider API key, or use a local GGUF model. Main needs a model with a context window of about 45,000 tokens to start and 80,000 to work; the wizard says when the chosen one states less. Claude Code and Cursor subscriptions can run delegated coding and review. Cursor is not a Main model source; Claude Code is one only after you turn it on, [under these conditions](#connected-coding-subscriptions). The first-run wizard guides accounts and models, access, background consciousness, the skills to start with, and budget setup.
 
 Spending limits: out of the box, new paid work stops once known spend reaches $200 in total, or $50 for one task and its helpers; charges already in flight can pass a limit. Background consciousness starts with the setup wizard's switch, which is on unless you turn it off (without the wizard it stays off until you start it), and then has $15 for each 24 hours. Settings changes all three.
 
@@ -263,6 +263,16 @@ Use your **Codex, Claude Code, or Cursor subscription** for delegated coding and
 
 With a compatible Claudexor engine and Codex subscription, ask in chat: “Run this task with my Codex GPT-6.3 Astra agent in Persistent mode.” The row in **Agents** must name that model and have effort set to **Auto**. Persistent can take longer and consume more subscription quota. The choice applies to the delegated task, not to Main or your defaults. If the requested mode is unavailable, Ouroboros explains why without starting in a different mode. Ouroboros 7.14.7 bundles Claudexor 6.7.0, which does not support Persistent mode.
 
+**Claude Code as a Main model source** is off by default and is for your own use on this computer. Check that Anthropic allows this for your account and deployment before turning it on. Ouroboros has no confirmation that it does. See Anthropic's [credential rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) and [Agent SDK terms](https://code.claude.com/docs/en/agent-sdk/overview#get-started). Do not share access: any client with this Claudexor's token can use the source, through a tunnel too. Your Claudexor version must have the source; 6.7.0 and 6.8.0 do not.
+
+1. In **Settings → Accounts and keys → Claude Code**, choose a Claude Code profile managed by this Claudexor and sign in with your own claude.ai account. Your regular terminal login (`~/.claude`), API keys and manually supplied OAuth tokens won’t work for this source.
+2. On that page, turn on **Claude Code as a Main model source** and press **Restart Claudexor**. The restart ends every run on that Claudexor, other programs' included, and model calls in flight; the dialog first says what will end. Restarting only Ouroboros normally leaves Claudexor running with the earlier choice.
+3. In **Settings → Models → Main model**, select the Claude subscription source and a model. Under **More**, set **Context window** if you know it: the source reports no window. Press **Save**. In the chat, choose **Main** to follow this setting. By default Light, Vision and consciousness follow Main, and Safety follows Light.
+
+Each step of Main starts the unmodified `claude` once with the whole conversation. This takes more time than an API call. Claude Code can retry within that launch, drawing on the same quota as your Claude Code agents and reviews. With **Usage credits** (formerly **Extra usage**) on, Anthropic may charge for use beyond your plan. Ouroboros does not receive the billed amount, so its spending limits do not cover these charges. Check [Settings → Usage on claude.ai](https://claude.ai/settings/usage). The switch’s details list the other limits.
+
+Without the interface, start Ouroboros with `OUROBOROS_CLAUDE_MODEL_SOURCE=true`; a choice saved in Settings wins over it. If the settings cannot be read when Claudexor starts, the source stays off and `daemon.claude_model_source` in `GET /api/claudexor/status` says so.
+
 ### Headless CLI with uv
 
 For a user-level CLI/server install without cloning a working tree, uv can
@@ -355,6 +365,7 @@ ouroboros run --workspace /path/to/project --memory-mode forked --patch-out resu
 ouroboros tasks list
 ouroboros logs tail progress --task-id <task_id>
 ouroboros schedule add --name nightly-review --cron "0 2 * * *" "Run a maintenance review"
+ouroboros schedule add --name status-report --cron "*/5 * * * *" --until "<future ISO 8601 timestamp with UTC offset>" "Write a status report"
 ouroboros schedule list
 ```
 
@@ -503,7 +514,7 @@ Output: `dist/Ouroboros-<VERSION>.dmg`, containing `Ouroboros.app`, an `Applicat
 
 ### Linux (.AppImage and .tar.gz)
 
-The bundled GTK3/WebKitGTK window targets **Ubuntu 22.04 (Jammy) x86_64, glibc 2.35 and its graphics stack** ([Linux packaging notes](packaging/appimage/README.md)). Its qualification is pending; it promises no minimum distribution, and older glibc and newer host drivers are unqualified. `--no-ui` selects an external UI host; with `DISPLAY` and `WAYLAND_DISPLAY` both unset, the app takes the browser/headless path. If WebKit's page renderer ends unexpectedly, Main and Setup explain it and try once to open their proved local server in the browser. Startup Failed, Git Required and the notice when both setup pages are missing show their explanations without opening a browser. The already-running notice is outside this fallback. A graphics abort in the app itself still ends it.
+The bundled GTK3/WebKitGTK window targets **x86_64 with glibc 2.35 (built on Ubuntu 22.04)** and uses the computer's own graphics drivers, C++ runtime and Wayland client ([Linux packaging notes](packaging/appimage/README.md)). Its qualification is pending and it promises no minimum distribution. `--no-ui` selects an external UI host; with `DISPLAY` and `WAYLAND_DISPLAY` both unset, or no loadable `libGLESv2.so.2` (`libgles2` on Debian/Ubuntu), the app takes the browser/headless path and `launcher.log` says why. If WebKit's page renderer ends unexpectedly, Main and Setup explain it and try once to open their proved local server in the browser. Startup Failed, Git Required and the notice for two missing setup pages explain without opening a browser. The already-running notice is outside this fallback. A graphics abort in the app itself still ends it.
 
 ```bash
 bash scripts/download_python_standalone.sh
@@ -514,18 +525,18 @@ Outputs: `dist/Ouroboros-<VERSION>-linux-<arch>.AppImage` and the extraction-fri
 
 On a build host where system packages are managed separately, set `OUROBOROS_SKIP_PLAYWRIGHT_INSTALL_DEPS=1`; Chromium and WebKit are still downloaded and bundled, but the build does not invoke `sudo` to install host libraries.
 
-`OUROBOROS_BUNDLE_LINUX_GTK=auto` (default) selects the bundled closure on Ubuntu 22.04 x86_64. Other Linux builders, including aarch64, retain the previous host-backend build and browser fallback, without a self-contained window claim. Set `=0` explicitly for that path or `=1` to require the closure and fail on missing/unsupported inputs; release CI requires `=1`. Native builds also produce `dist/native-sources-linux-<VERSION>.tar.gz` and its SHA-256. The release page provides this source archive alongside the Linux packages. Verify it with `SHA256SUMS`.
+`OUROBOROS_BUNDLE_LINUX_GTK=auto` (default) selects the bundled closure on Ubuntu 22.04 x86_64. Other Linux builders, including aarch64, keep the host-backend build and browser fallback, without a self-contained window. Set `=0` explicitly for that path or `=1` to require the closure and fail on missing/unsupported inputs; release CI requires `=1`. Native builds also produce `dist/native-sources-linux-<VERSION>.tar.gz` and its SHA-256. The release page provides this source archive alongside the Linux packages. Verify it with `SHA256SUMS`.
 
 ### Linux (.deb and .rpm)
 
-Wraps the payload `build_linux.sh` just produced, so run it afterwards: The native packages and tarball use the same `Ouroboros` entry wrapper as the AppImage, including caller-environment preservation. Package smoke is headless; it does not qualify a native window or graphics-driver compatibility on those distributions.
+Wraps the payload `build_linux.sh` just produced, so run it afterwards. The packages and tarball use the same `Ouroboros` entry wrapper as the AppImage, including caller-environment preservation. Package smoke is headless; it does not qualify a native window or graphics drivers there.
 
 ```bash
 sudo apt-get install -y dpkg-dev rpm   # rpm provides rpmbuild
 bash scripts/build_linux_packages.sh
 ```
 
-Output: `dist/ouroboros_<VERSION>_amd64.deb`, `dist/ouroboros-<VERSION>-1.x86_64.rpm` and `dist/ouroboros-<VERSION>-1.red80.x86_64.rpm` (RED OS 8). All three declare Git as a runtime dependency instead of carrying the pinned copy and install to `/opt/ouroboros` with a `/usr/bin/ouroboros` symlink, a desktop entry, and an opt-in systemd user unit. Portable Python builds the launcher, but the bundled native payload also carries Jammy libraries: its native-window and launcher-side behaviour targets glibc 2.35 and the Jammy graphics stack, not an invariant portable-Python glibc floor. `bash scripts/smoke_linux_packages.sh official <deb> <rpm> <red80-rpm>` installs all three through `apt` or `dnf` in Ubuntu 22.04 and Fedora 42 containers, resolves Git, verifies the installed unit, and checks both the real CLI and a bounded desktop-launcher start; this lane gates the release.
+Output: `dist/ouroboros_<VERSION>_amd64.deb`, `dist/ouroboros-<VERSION>-1.x86_64.rpm` and `dist/ouroboros-<VERSION>-1.red80.x86_64.rpm` (RED OS 8). All three declare Git as a runtime dependency instead of carrying the pinned copy and install to `/opt/ouroboros` with a `/usr/bin/ouroboros` symlink, a desktop entry, and an opt-in systemd user unit. Portable Python builds the launcher, but the payload also carries Jammy libraries: its native window and launcher target glibc 2.35 and the host's graphics libraries, not an invariant portable-Python glibc floor. `bash scripts/smoke_linux_packages.sh official <deb> <rpm> <red80-rpm>` installs all three through `apt` or `dnf` in Ubuntu 22.04 and Fedora 42 containers, resolves Git, verifies the installed unit, and checks both the real CLI and a bounded desktop-launcher start; this lane gates the release.
 
 `astra <deb>` and `redos <red80-rpm>` check the pinned Astra Linux 1.8 and RED OS 8 images. Locally, `vendor <deb> <rpm> <red80-rpm>` runs Astra Linux first and RED OS second. Local runs use an exact cached image when available. A cache miss uses Docker’s ordinary registry TLS and can fail while the vendor serves an incomplete or incorrect chain. CI reports each vendor independently. Only its GitHub-hosted RED OS image download uses the pinned issuing CA for `registry.red-soft.ru`. Both vendor checks are informational.
 

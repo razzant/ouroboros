@@ -380,7 +380,7 @@ def get_task_review_mode() -> str:
 
 
 FLAG_SETTING_KEYS = ("OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS", "OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS",
-                     "OUROBOROS_STARTER_SKILLS_TURN_ON")  # read by ``_settings_flag_enabled``
+                     "OUROBOROS_STARTER_SKILLS_TURN_ON", "OUROBOROS_CLAUDE_MODEL_SOURCE")  # on/off, spelled as ``flag_value`` reads
 
 
 def flag_value(raw: Any) -> bool:
@@ -507,7 +507,7 @@ def _guard_context_mode_lowering(settings: dict, *, allow_context_lowering: bool
 def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str] = (),
         allow_context_lowering: bool = False, allow_safety_lowering: bool = False,
         judge: Optional[Callable[[dict], None]] = None, unset: Sequence[str] = (),
-        drive_root: Any = None, whole_document: bool = False) -> dict:
+        drive_root: Any = None, whole_document: bool = False, explicit_role_options: Optional[Mapping[str, str]] = None) -> dict:
     """Normalize settings writes under existing ratchets. Only the actual writer names authored_keys; a defaults
     merge preserves absent disk-owned intent, forwarded environment choices (an absent ``SAVED_CHOICE_SETTINGS``
     key stays absent) and install-time provenance. An unreadable pre-image refuses, as does deployment policy,
@@ -532,7 +532,8 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
         nonlocal tier_chosen
         prepared, tier_chosen = _prepare_settings_document(
             document, stored, authored_keys=authored_keys, unset=unset,
-            allow_context_lowering=allow_context_lowering, allow_safety_lowering=allow_safety_lowering)
+            allow_context_lowering=allow_context_lowering, allow_safety_lowering=allow_safety_lowering,
+            explicit_role_options=explicit_role_options)
         from ouroboros.settings_launch_inputs import without_unset
 
         return without_unset(prepared, unset) if unset else prepared
@@ -555,7 +556,7 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
 
 def _prepare_settings_document(settings: dict, stored: dict | None, *, authored_keys: Sequence[str],
                                unset: Sequence[str], allow_context_lowering: bool,
-                               allow_safety_lowering: bool) -> tuple[dict, bool]:
+                               allow_safety_lowering: bool, explicit_role_options: Optional[Mapping[str, str]]) -> tuple[dict, bool]:
     """Apply compatibility and the existing ratchets before the deciding read of the saved document."""
     authored = set(authored_keys or ())
     unauthored = unauthored_saved_choices(settings, stored, authored)
@@ -631,8 +632,8 @@ def _prepare_settings_document(settings: dict, stored: dict | None, *, authored_
     _guard_context_mode_lowering(prepared, allow_context_lowering=allow_context_lowering)
     _guard_safety_mode_lowering(prepared, allow_safety_lowering=allow_safety_lowering)
     from ouroboros import remote_recipients  # what goes to a server engine needs the owner's answer on this write
-    remote_recipients.judge_settings_write(stored if isinstance(stored, dict) else None, prepared, unset=unset, authority=(
-        allow_safety_lowering or runtime_mode_at_least(get_runtime_mode(), "cyber_pro")))  # the checker guard's own
+    remote_recipients.judge_settings_write(stored, prepared, unset=unset, explicit_options=explicit_role_options,
+        authority=allow_safety_lowering or runtime_mode_at_least(get_runtime_mode(), "cyber_pro"))  # the checker guard's own
     _guard_safety_configuration(prepared, stored=stored, owner_write=allow_safety_lowering, unset=unset)
     if runtime_mode_at_least(get_runtime_mode(), "cyber_pro") and prepared.get("OUROBOROS_CONTEXT_MODE") == "low":
         # Cyber may author Low. Keep that explicit choice distinct from retired auto-Low.
@@ -808,7 +809,7 @@ def _coerce_setting_value(key: str, value, *, fallback: Any = None, clamp_wake_b
     closed choice that does not parse; an effort tier its range does not know) reads the key's own fallback, or
     ``fallback`` when given. An optional bound or cap reads a typo as its finite value by design, never refused."""
     default = SETTINGS_DEFAULTS.get(key)
-    if key == "OUROBOROS_MODEL_ROUTING":
+    if key in ("OUROBOROS_MODEL_ROUTING", "OUROBOROS_WEBSEARCH_APPROVAL"):
         return dict(value) if isinstance(value, dict) else default
     if key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY):
         return normalize_model_role_options(key, value)[1]

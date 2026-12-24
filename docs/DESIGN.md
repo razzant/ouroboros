@@ -541,7 +541,9 @@ number in its field across an inherited route change (§7); it still belongs to
 the route read when it was entered. A late confirmation applies only to the
 edit and route that were sent. Web search is its own Source and Model:
 Auto lists the routes it may use, a chosen source is strict, and skills, MCP
-and browser tools stay independent.
+and browser tools stay independent. A skill's search service can be the Source:
+it takes no Model (the saved one is kept) and gets queries only once the owner
+confirms its destination.
 
 Tabs are views of one page, never a section's pages, which are its list
 (§10 "A section with pages"); they expose one selected view and one keyboard entry point. Arrow keys and
@@ -895,26 +897,29 @@ Beside the toast for news, the other channels:
 | The program retries by itself | One phrase in the status while the person has something to wait for; otherwise nothing | Success, or the move to failed |
 
 Activity rows separate schedule lifecycle (`active`, `disabled`, `consumed once ·
-history`, `withdrawn`, `deletion pending · work in flight`) from actions
+history`, `ended · history`, `withdrawn`, `deletion pending · work in flight`) from actions
 (Disable/Enable, Restore, Delete) and the last run's outcome. The run shows its
 stored `completed`, `failed` or `cancelled`, `ran · no message` if it told nobody, or
 `outcome not observed yet` until read. Its line is the host notice, else the
 whole authored sentence or answer's end. A legacy report has no excerpt; the
 door opens that run's card in its actual room, and Details reads the saved
-report on demand without posting it. Only the host's observation says
-`previous run still open`. One-shot history implies no result. The row's name
+report on demand without posting it. A recurring row says `until` its end, or
+`no end` (`until unreadable` if the host cannot read it); on a bounded row, an
+ambiguous end or next run adds its UTC offset. Without a named zone, the row labels server cadence and
+viewer times separately. Only the host's observation says `previous run still open`.
+One-shot history implies no result. The row's name
 heads a readable, touch-expandable instruction. A Consciousness wait keeps Disable and explains Off, Panic or
 an unavailable reading inline. Details names the assignment, including unknown, separately from a known wait
 on an older task. Ordinary controls keep the assignment; the separate, confirmed “Make it my assignment”
 changes future runs only.
 Consumed and withdrawn rows remain actionable under Finished and Withdrawn. A withdrawn
 row says who withdrew it, when and why, and keeps Restore through the retention
-window once no hold remains on it; Restore cancels the withdrawal and brings
-the row back enabled, even if it was paused before, but never re-arms a one-shot
-that already fired. A consumed row keeps only Delete, since Enable on a schedule
-that cannot fire again would be a lie. A withdrawn row whose accepted work is
-known to be in flight stays in the standing list and says so; an exact hold release (Restore
-hold) stays separate and preserves the withdrawal.
+window when the host offers it. Restore cancels the withdrawal, never re-arming a fired
+one-shot; past a series' end it reads `Restore to Finished`.
+Finished rows keep Delete and any saved hold's release, which starts no run and preserves a
+withdrawal. An unsaved restriction on an ended row is never `pending`. If a series is extended
+since its history-only Restore was shown, Activity explains the refusal and reads the current
+actions. A withdrawn row with work known to be in flight stays in the standing list and says so.
 
 A record of what the owner did earlier is history, not status. A skill's
 OuroborosHub submission (the version it sent and its PR link) lives in the
@@ -1648,8 +1653,13 @@ fresh end or keeps the older passage, disclosures and selection (unless dismisse
 ↓ marked and arrivals unread. A hidden window holds the selected room's deliveries
 undrawn and settles send echoes. Main does the same while covered. On show, kept
 deliveries appear at once, with Copy and links. A room that stays visible paints even
-without focus. Show or returning focus quietly checks the newest page; a break, lost
-coverage or unfinished catch-up still needs recovery. The first answer, close or
+without focus. Show or returning focus asks history for nothing it did not miss: a
+newest read that failed or a quiet one cut short is asked again, the first return reads
+what came between the opening page and the first connection, and a connection silent
+past the server's 15 s beat has its newest page checked quietly; a break, lost
+coverage or unfinished catch-up still needs recovery. One that died within that beat shows
+the last known chat until the watchdog closes it, as a room left on screen does; the dispatch
+mark of a saved send, which no frame tells, waits for the next page. The first answer, close or
 secret cancellation after return reads the current question before sending. An old
 routing choice checks its row in this profile. A late read never replays a press, yet
 a pending jump to a card still waits for the covering read and learns from it.
@@ -1839,6 +1849,14 @@ keys, an MCP server's headers. Settings draws a list as heads (§7 “Settings�
   `.ui-checkbox` in setup's form), with its own accessible name and target. An entry switched
   off is not dimmed, locked or removed: it stays editable and keeps its own status, and the
   switch never merges into the availability axis beside it.
+- **Which entries hold a role** (Settings › Agents › Reviewers) has its own view, offered even when
+  none does: those entries without switches, one switched off marked `Off`, under a line that counts
+  how many are enabled for it and ends in its one action. That opens a choice over every entry,
+  holders on top: a head is its check's label and opens no page, neither a press nor an ordinary
+  answer moves a row, and one taken out stays on top for the visit. Count, Cancel and Save float over
+  the rows in the menus' opaque material; the first entry, and whatever the keyboard reaches, stands
+  clear of them. Save writes the changed marks alone, once, into the list as it stands then (an agent
+  taken out of review still takes tasks); a failed Save or a declined question keeps the choice.
 
 ### Reviews inside task cards
 
@@ -3588,7 +3606,8 @@ values write on leaving the field. The line shows `Saved`, the prior value and `
 It names delays from the server: next model call or wake, new tasks (and the next owned Claudexor start), app or
 local model restart. Pending restart shows both values. A refusal keeps the typed text and says why. Raising
 Access, lowering a Safety level, opening to the network, turning automatic grants on, updating the local runtime
-past the verified version and removal ask first. Multi-field editors and the owner's rules keep their own Save.
+past the verified version and removal ask first. Multi-field editors, a choice over a whole list (§5 “List
+editors”) and the owner's rules keep their own Save.
 
 **Claudexor engines** (a Settings page beside Accounts and keys): an engine runs Claude Code, Codex,
 Cursor and subscription models with its own computer's sign-ins; models paid by key use none and are called from this
@@ -4234,10 +4253,10 @@ whenever the bar itself is narrow, on a phone or in a narrow window, Restart and
 next wake and mark beside the name, before Restart and the budget (owner 17.11, 2A).
 A Project's bar holds its name and status, the same chip and Panic
 (`web/modules/chat_header.js`); the chip leads the end group, so a status word never moves it. The chip is
-the brain and a future next attempt's time (the allowance reset when exhausted, or the sooner retry a changed limit brings),
+the brain and a future next attempt's time (with the allowance spent too: the clock's own next check, never the reset),
 or `since HH:MM` only for `due` (appointment, `due` if unknown), with the `still` mark.
 Its word uses the viewer's zone and a short date when not today; passed explained
-outcomes and passed allowance resets show no time.
+outcomes show no time.
 `Evolving` replaces the word during a campaign, even when off; Off is grey.
 Running shows moving dots, never a breathing glyph; a held own wake its cause's mark without time (the amber dot for a
 spending limit or a stop only the owner's Resume releases, two bars for a Pause, the still mark for a sleep or a queued

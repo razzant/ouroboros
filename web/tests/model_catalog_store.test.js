@@ -4,6 +4,28 @@
 // a lead take, and the settings document's connections read once.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+
+test('a scoped engine read with no accounts withdraws that source only', () => {
+    const store = createModelCatalogStore();
+    const descriptors = { store_id: 'engine', model_sources_complete: true,
+        model_sources: [{ id: 'claude' }, { id: 'codex' }] };
+    const claude = { source: 'claude', accounts: [{ credentialProfileId: 'claude-work' }] };
+    const codex = { source: 'codex', accounts: [{ credentialProfileId: 'codex-work' }] };
+    store.adoptEngine(descriptors);
+    const scoped = (source, account_catalogs) => store.adoptEngine({ source, store_id: 'engine', read: {
+        items: [], ...(account_catalogs && { account_catalogs }),
+    } });
+    scoped('claude', [claude]);
+    assert.deepEqual(store.catalog().current.account_catalogs, [claude]);
+    scoped('claude', []);
+    assert.equal(store.catalog().current.account_catalogs, undefined);
+    assert.equal(store.catalog().account_catalogs, undefined);
+    scoped('claude', [claude]);
+    scoped('codex', [codex]);
+    scoped('claude');
+    assert.deepEqual(store.catalog().current.account_catalogs, [codex]);
+    assert.deepEqual(store.catalog().account_catalogs, [codex]);
+});
 import { describeRoute } from '../modules/chat_model_routes.js';
 import { apiConnectionOf, createModelCatalogStore, dropTransport, revisionIn } from '../modules/model_catalog_store.js';
 

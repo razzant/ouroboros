@@ -208,9 +208,9 @@ def _ready_consciousness() -> Any:
     return _consciousness if _supervisor_ready.is_set() else None
 
 
-def _describe_bg_consciousness_state(requested_enabled: bool | None) -> dict:
+def _describe_bg_consciousness_state(requested_enabled: bool | None, *, behind: bool = False) -> dict:
     clock = _ready_consciousness()
-    return describe_consciousness_state(clock.status_snapshot() if clock is not None else {}, requested_enabled,
+    return describe_consciousness_state(clock.status_snapshot(behind=behind) if clock is not None else {}, requested_enabled,
                                         supervisor_failed=bool(_supervisor_error))
 
 
@@ -1339,7 +1339,7 @@ app.app.state.app_start = APP_START  # type: ignore[attr-defined]
 app.app.state.supervisor_ready_event = _supervisor_ready  # type: ignore[attr-defined]
 app.app.state.supervisor_init_done_event = _supervisor_init_done  # type: ignore[attr-defined]
 app.app.state.get_supervisor_error = lambda: _supervisor_error  # type: ignore[attr-defined]
-app.app.state.describe_bg_consciousness_state = _describe_bg_consciousness_state  # type: ignore[attr-defined]
+app.app.state.describe_bg_consciousness_state = partial(_describe_bg_consciousness_state, behind=True)  # type: ignore[attr-defined]
 app.app.state.describe_consciousness = lambda: describe_consciousness(_ready_consciousness(), supervisor_failed=bool(_supervisor_error))  # type: ignore[attr-defined]
 app.app.state.startup_owner_command = _startup_owner_command
 app.app.state.request_restart = _request_restart_exit  # type: ignore[attr-defined]
@@ -1416,7 +1416,7 @@ def _emergency_process_cleanup() -> dict:
     supervisor = _supervisor_thread  # includes final dialogue handoff after a timed-out join
     clock = sys.modules.get("ouroboros.consciousness")  # no cold import on teardown
     return {"worker_exits": worker_exits, "owned_stop": owned_stop, "display_pass_alive": not drain_display_projections(share),
-            "telemetry_pass_alive": telemetry_in_flight(), "consciousness_pass_alive": bool(clock and clock.tick_in_flight()),
+            "telemetry_pass_alive": telemetry_in_flight(), "consciousness_pass_alive": bool(clock and clock.tick_in_flight(share)),
             "supervisor_alive": supervisor is not None and supervisor.is_alive(), **dialogue_exit_facts(DATA_DIR),
             "live_children": multiprocessing.active_children() + live_background_children(background)}
 

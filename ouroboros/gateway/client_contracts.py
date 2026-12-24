@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Union
 
 from ouroboros.delegate_custody_usage import CostCustody
 from ouroboros.cost_projection import CostPresentation
+from ouroboros.gateway.model_route_contracts import WebSearchSource
 from ouroboros.gateway.peer_contracts import PeerLinkView
 from ouroboros.gateway.reference_contracts import HostNotice
 from ouroboros.gateway.work_contracts import (  # the owner's model and tier choices live with the routes they name
@@ -273,6 +274,7 @@ class SettingsSaveRequest(TypedDict, total=False):
     recipient_confirmation: RecipientConfirmation
     undo: Dict[str, str]
     role_options: Literal["fallback"]  # positional map entries only, with the chain's read tokens
+    websearch_confirmation_token: str  # the preview's token: the owner confirms who a skill's web search sends to
 
 
 class SettingsChange(TypedDict, total=False):
@@ -314,6 +316,7 @@ class SettingsReadResponse(TypedDict, total=False):
     ``...``) and ``_meta``. Sending a masked value back means "unchanged"; ``""`` clears."""
 
     _meta: _contracts.SettingsMeta
+    websearch_sources: List[WebSearchSource]  # skills Settings can offer as the web search Source, the saved one always
 
 
 class _MainMemoryBudgetCounts(TypedDict, total=False):
@@ -564,6 +567,7 @@ class OwnerSafetyModelRequest(TypedDict):
 
 class OwnerSafetyModelResponse(SettingsReceipt):
     ok: bool
+    warnings: NotRequired[List[str]]  # the review pool's, as in ``SettingsSaveResponse``
 
 
 class OwnerEnabledRequest(TypedDict):
@@ -1090,6 +1094,7 @@ class ScheduleUpsertRequest(TypedDict, total=False):
     description: str
     enabled: bool  # default true
     timezone: str  # an IANA name
+    until: str  # cron: the exclusive end, an ISO 8601 instant with its UTC offset; omitted keeps it, "" is no end
     trigger: Required[ScheduleTriggerRequest]
     task: ScheduleTaskTemplate
     reason: str
@@ -1104,6 +1109,7 @@ class ScheduleActionRequest(TypedDict):
     expected_hold_id: NotRequired[str]
     relation: NotRequired[str]
     expected_assignment_revision: NotRequired[str]  # required for make_owner; echo the listed definition's revision
+    history_only: NotRequired[bool]  # Restore to Finished or release the exact hold on ended history
 
 
 # `accept_unknown` returns the opaque IDs of the refusal's `acceptable_unknown`, never reconstructed ones;

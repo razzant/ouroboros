@@ -174,7 +174,8 @@ export function tierPriceWords(detail, tier, { media = false } = {}) {
 /**
  * One bound route's word on every tier, for the strip and for Settings: `supportOf(tier)`, `carries(tier)` (its
  * transport is known to carry it), `priceOf(tier)` (a key's tier says what its endpoints list or
- * that its price is unknown; a subscription names none) and `explain(tier)`. `account`: '' Auto, null not known.
+ * that its price is unknown; a subscription names none) and `explain(tier)`. `standardOnly`: its source says it sends
+ * no tier past Standard (`sourceCeiling`). `account`: '' Auto, null not known.
  */
 export function routeTiers({ index = null, route = null, account = '', detail = null, sourceLabel = '', media = false } = {}) {
     const { lane, ceiling } = index?.tiers?.(route) || {};
@@ -188,7 +189,7 @@ export function routeTiers({ index = null, route = null, account = '', detail = 
     const unsent = (tier) => !subscription && Boolean(ceiling) && !ceiling.includes(tier);
     // An ordinary-only host adapter has no tier field; a subscription or a model's endpoint list is not that proof.
     const ordinaryDefault = !subscription && ceiling?.length === 1 && ceiling[0] === 'standard';
-    return { supportOf, priceOf, accountLabel, ordinaryDefault, unsent, carries: (tier) => tierCarried(index, route, tier),
+    return { supportOf, priceOf, accountLabel, ordinaryDefault, standardOnly: ceiling?.length === 0, unsent, carries: (tier) => tierCarried(index, route, tier),
         explain: (tier) => tierExplanation(tier, { support: supportOf(tier), route, sourceLabel, price: priceOf(tier), unsent: unsent(tier) }) };
 }
 

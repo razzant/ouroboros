@@ -277,6 +277,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/claudexor_credits.py" = "D07"
 "ouroboros/claudexor_daemon.py" = "D07"
 "ouroboros/claudexor_ca.py" = "D07"  # the owner's extra CA file a new engine gets at our own start
+"ouroboros/claudexor_model_source.py" = "D07"  # the owner's Claude Code model source a new engine gets at our own start
 "ouroboros/remote_engines.py" = "D07"  # named remote Claudexor engines: attach-only SSH tunnel, gateway, binding
 "ouroboros/remote_fact_mirror.py" = "D07"  # a remote run's fact files: one return allowance per read, snapshots the run readers open
 "ouroboros/remote_stops.py" = "D07"  # Emergency Stop's owed remote stops, unknown starts and the re-adoption gate
@@ -327,6 +328,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/confined_files.py" = "D18"
 "ouroboros/model_slots.py" = "D12"
 "ouroboros/search_routes.py" = "D12"
+"ouroboros/search_sources.py" = "D12"  # a reviewed skill as the explicit Source of built-in web_search
 "ouroboros/review_model_routes.py" = "D12"
 "ouroboros/runtime_limits.py" = "D12"
 "ouroboros/settings_defaults.py" = "D12"
@@ -1766,6 +1768,7 @@ lazy_only = [
   "D10->D14",
   "D10->D15",
   "D12->D01",
+  "D12->D04",
   "D12->D05",
   "D12->D06",
   "D12->D10",

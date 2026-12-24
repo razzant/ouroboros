@@ -478,7 +478,8 @@ class _Waiter:
             if fd is None:
                 if outcome.get("reason") == "contention":
                     return False
-                raise ModelSlotUnavailable("Model slot queue could not be locked")
+                raise ModelSlotUnavailable("Model slot queue could not be locked (platform outcome "
+                                           f"{outcome.get('reason', 'unknown')}, errno {outcome.get('errno')})")
             try:
                 self.remaining()
                 files = self._live_files()

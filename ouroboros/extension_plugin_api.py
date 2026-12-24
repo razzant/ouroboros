@@ -62,6 +62,7 @@ from ouroboros.extension_registry_state import (
     _load_failures,
     _lock,
     _model_routers,
+    _search_adapters,
     _record_companion_name,
     _routes,
     _realtime_providers,
@@ -81,6 +82,8 @@ from ouroboros.extension_surface_names import (
     extension_surface_name,
 )
 from ouroboros.extension_ui_validation import (
+    SEARCH_ADAPTER,
+    declares_search,
     read_module_sources,
     _assert_ws_message_type,
     validate_runtime_ui_render as _validate_runtime_ui_render,
@@ -96,7 +99,7 @@ from ouroboros.skill_loader import (
     compute_content_hash,
     requested_core_setting_keys,
 )
-from ouroboros.skill_token import SkillToken, watch_host_token, watch_settings_scope
+from ouroboros.skill_token import SkillToken, WatchSettings, watch_host_token, watch_settings_scope
 from ouroboros.utils import atomic_write_json, json_update_lock, read_json_dict, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -654,8 +657,10 @@ class PluginAPIImpl:
         # keyword-only / zero-arg handlers). Dispatch reads this stored flag.
         from ouroboros.extension_process_runner import _handler_wants_ctx
         wants_ctx = _handler_wants_ctx(handler)
+        adapter = short == SEARCH_ADAPTER and declares_search(getattr(self._loaded_skill, "manifest", None))
         with _lock:
-            self._stage_surface_locked(_tools, self._staged.tools, full, {
+            self._stage_surface_locked(*((_search_adapters, self._staged.search_adapters) if adapter else
+                                         (_tools, self._staged.tools)), full, {
                 "name": full,
                 "handler": self._wrap_runtime_handler(handler),
                 "wants_ctx": wants_ctx,
@@ -1535,6 +1540,20 @@ def readable_settings_keys(keys: Sequence[str], settings: Dict[str, Any], *, env
         if settings_key not in readable:
             readable.append(settings_key)
     return readable
+
+
+def readable_settings_pin(manifest: Any, grants: Dict[str, Any], document: Dict[str, Any] | None = None) -> WatchSettings:
+    """Pin exactly what the skill's PluginAPI reads: its readable keys and their values in the effective document
+    (``skill_settings`` unless the caller holds the ``document`` it judges). An isolated child reads that same document
+    through the operator settings its dispatch forwards (``_operator_settings_for_child`` in the filtered private
+    payload), which stand in only where the document leaves a key unset, so a document save during a long call still
+    reaches its next read."""
+    declared, keys = list(manifest.env_from_settings or []), ()
+    if declared and "read_settings" in {str(item).strip() for item in manifest.permissions or []}:
+        document = skill_settings(strict=True) if document is None else document
+        keys = tuple(readable_settings_keys(declared, document, env_allow=declared, granted_upper=[
+            str(key).strip().upper() for key in grants.get("granted_keys") or []]))
+    return WatchSettings(keys, WatchSettings.fingerprint(keys, document or {}))
 
 
 def commit_while_published(api: Any, commit: Callable[[], Any]) -> Any:

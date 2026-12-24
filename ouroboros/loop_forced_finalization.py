@@ -26,6 +26,7 @@ import pathlib
 import queue
 
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+from ouroboros import delivery_seal
 from ouroboros.deadline_utils import owner_deadline_exhausted
 from ouroboros.finalization_timing import finalization_child_scope
 from ouroboros._usage_wait import receiver_abandonable
@@ -64,10 +65,10 @@ log = logging.getLogger("ouroboros.loop")
 def _loop():
     """The parent loop module, read at call time.
 
-    The loop's members stay monkeypatch-addressable at their historical
-    ``ouroboros.loop`` bindings (tests rebind them there), so this leaf
-    resolves every cross-reference through the module at each call instead
-    of freezing whatever object a from-import saw at import time.
+    Shared loop names stay monkeypatch-addressable at their historical
+    ``ouroboros.loop`` bindings (tests rebind them there): each is resolved
+    through the module instead of a from-import's frozen object. The root
+    seal's release is called, and patched, directly at ``delivery_seal``.
     """
     from ouroboros import loop
 
@@ -525,7 +526,7 @@ def _bind_forced_route(ctx: _RoundLimitContext) -> bool:
         waiter = getattr(tools_ctx, "model_wait_context", None)
         role, account = task_model_binding({"model_role": acting_model_role(tools_ctx, model_role=getattr(ctx, "model_role", "")),
             "task_metadata": getattr(tools_ctx, "task_metadata", {})},
-            context_fit_plan=plan, overrides=getattr(waiter, "overrides", None))
+            context_fit_plan=plan, overrides=getattr(waiter, "overrides", None), send_route=(ctx.active_model, ctx.active_use_local))
         _loop()._rebind_context_fit_plan(
             plan, tools, ctx.messages, model=ctx.active_model, use_local=ctx.active_use_local,
             tool_schemas=list(getattr(ctx, "tool_schemas", None) or []), model_role=role, credential_profile_id=account,
@@ -832,7 +833,7 @@ def _drain_forced_owner_directives(
     if after <= before:
         return "carried" if controls.get("owner_carried_addressed") else False
     if getattr(tools._ctx, "_task_acceptance_sealed_fence_token", None):
-        _loop()._release_for_owner_followup(tools._ctx, llm_trace)
+        delivery_seal._release_for_owner_followup(tools._ctx, llm_trace)
     _loop()._delivery_evidence_state(tools, ctx, llm_trace)
     return True
 

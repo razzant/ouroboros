@@ -1138,7 +1138,7 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
     monkeypatch.setattr(llm_claudexor, "_attempt_request", late_size)
     monkeypatch.setattr(llm_claudexor, "model_sources", lambda **_kw: {
         "sources": [{"id": "codex", "processingPreferences": ["standard", "economy"]}]})
-    monkeypatch.setattr(model_slots, "send_processing_options", lambda *_a, **_kw: {"processing_preference": "economy"})
+    monkeypatch.setenv(model_slots.MODEL_PROCESSING_PREFERENCES_KEY, '{"main":"economy"}')
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda plan, *_a, **kw: (plan, kw["start_mode"]))
     monkeypatch.setattr(loop, "_measure_round_main_fit", lambda *_a, **_kw: measured)
     monkeypatch.setattr(loop, "_task_deadline_epoch", lambda *_a: None)

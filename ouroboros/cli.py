@@ -56,6 +56,19 @@ def _read_http_error(exc: urllib.error.HTTPError, base_url: str) -> str:
         raise err from read_exc
 
 
+def _http_error(exc: urllib.error.HTTPError, base_url: str) -> CLIError:
+    raw = _read_http_error(exc, base_url)
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        parsed = None
+    payload = parsed if isinstance(parsed, dict) else None
+    err = CLIError(f"HTTP {exc.code}: {(payload or {}).get('error') or raw or str(exc)}")
+    err.status_code = exc.code  # type: ignore[attr-defined]
+    err.payload = payload  # type: ignore[attr-defined]
+    return err
+
+
 class OuroborosHTTPClient:
     started_here = False
 
@@ -86,18 +99,7 @@ class OuroborosHTTPClient:
             with urllib.request.urlopen(req, timeout=self.timeout if timeout is None else timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
-            raw = _read_http_error(exc, self.base_url)
-            payload = None
-            try:
-                parsed = json.loads(raw)
-                payload = parsed if isinstance(parsed, dict) else None
-                message = (parsed.get("error") if isinstance(parsed, dict) else None) or raw
-            except Exception:
-                message = raw or str(exc)
-            err = CLIError(f"HTTP {exc.code}: {message}")
-            err.status_code = exc.code  # type: ignore[attr-defined]
-            err.payload = payload  # type: ignore[attr-defined]
-            raise err from exc
+            raise _http_error(exc, self.base_url) from exc
         except urllib.error.URLError as exc:
             if isinstance(exc.reason, (http.client.HTTPException, TimeoutError, ConnectionResetError, BrokenPipeError)):
                 raise StreamInterruptedCLIError(
@@ -127,18 +129,7 @@ class OuroborosHTTPClient:
                     return b""
                 return resp.read()
         except urllib.error.HTTPError as exc:
-            raw = _read_http_error(exc, self.base_url)
-            payload = None
-            try:
-                parsed = json.loads(raw)
-                payload = parsed if isinstance(parsed, dict) else None
-                message = (parsed.get("error") if isinstance(parsed, dict) else None) or raw
-            except Exception:
-                message = raw or str(exc)
-            err = CLIError(f"HTTP {exc.code}: {message}")
-            err.status_code = exc.code  # type: ignore[attr-defined]
-            err.payload = payload  # type: ignore[attr-defined]
-            raise err from exc
+            raise _http_error(exc, self.base_url) from exc
         except urllib.error.URLError as exc:
             raise ConnectionCLIError(f"cannot download from Ouroboros server at {self.base_url}: {exc}") from exc
 
@@ -702,13 +693,12 @@ def _schedule_command(args: argparse.Namespace) -> int:
         return 0
     if args.schedule_command == "add":
         prompt = " ".join(args.prompt).strip() or args.name
-        body = {
-            "name": args.name,
-            "description": prompt,
-            "timezone": args.timezone or "",
-            "trigger": {"type": "cron", "expr": args.cron},
-            "task": {"type": "task", "text": prompt, "description": prompt, **effort},
-        }
+        body = {"name": args.name, "description": prompt, "timezone": args.timezone or "", "until": args.until,
+                "trigger": {"type": "cron", "expr": args.cron},
+                "task": {"type": "task", "text": prompt, "description": prompt, **effort}}
+        from ouroboros.schedule_contract import until_refusal  # an older core drops an end it does not know
+        if args.until and (refusal := until_refusal(client.request)):
+            raise CLIError(refusal)
         _print_json(client.request("POST", "/api/schedules", body))
         return 0
     if args.schedule_command == "remove":
@@ -726,29 +716,56 @@ def _settings_get_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _show_settings_confirmation(preview: dict, token: str, prompt: str) -> int:
+    _print_json(preview)
+    print(f"{prompt} Repeat this command with --confirm {token}", file=sys.stderr)
+    return 1
+
+
 def _settings_set_command(args: argparse.Namespace) -> int:
-    value: Any = args.value
+    from ouroboros.search_sources import SOURCE_KEY, is_skill_source
+
     try:
         value = json.loads(args.value)
     except Exception:
-        pass
-    if args.confirm and args.key != "GITHUB_REPO":
-        raise CLIError("--confirm belongs to settings set GITHUB_REPO")
-    if args.key == "GITHUB_REPO":
-        if value is None or isinstance(value, str) and not value.strip():
-            _print_json(_client(args).request("POST", "/api/settings/github-origin", {"action": "local_only"}))
-            return 0
-        if not isinstance(value, str):
+        value = args.value
+    key, confirmation = args.key, args.confirm
+    if confirmation and key not in ("GITHUB_REPO", SOURCE_KEY):
+        raise CLIError(f"--confirm belongs to settings set GITHUB_REPO or {SOURCE_KEY}")
+    if key == "GITHUB_REPO":
+        if value is not None and not isinstance(value, str):
             raise CLIError("GITHUB_REPO must be a repository name or empty.")
-        body = {"action": "connect", "target": value.strip(), "confirmation": args.confirm}
+        body = ({"action": "connect", "target": value.strip(), "confirmation": confirmation}
+                if value and value.strip() else {"action": "local_only"})
         answer = _client(args).request("POST", "/api/settings/github-origin", body)
-        _print_json(answer)
-        if answer.get("status") != "preview":
-            return 0
-        print("Not connected yet. Check the account, repository and visibility above, then repeat this command with "
-              f"--confirm {answer.get('confirmation')}", file=sys.stderr)
-        return 1
-    _print_json(_client(args).request("POST", "/api/settings", {args.key: value}))
+        if answer.get("status") == "preview":
+            return _show_settings_confirmation(answer, answer.get("confirmation"),
+                "Not connected yet. Check the account, repository and visibility above.")
+    else:
+        client = _client(args)
+        if key == SOURCE_KEY and isinstance(value, str) and is_skill_source(source_id := value.strip()):
+            value = source_id
+            preview = client.request("GET", f"/api/settings?websearch_preview=1&backend={urllib.parse.quote(source_id, safe='')}")
+            source = preview.get("extension_source") if isinstance(preview, dict) else None
+            status = source.get("status") if isinstance(source, dict) and source.get("id") == source_id else None
+            if status == "unavailable":
+                raise CLIError(source.get("reason") or "This web search source is unavailable.")
+            if status not in ("ready", "needs_confirmation"):
+                raise CLIError(f"This server did not confirm support for {source_id}. Update it or choose a built-in source.")
+            if not source.get("recipient"):
+                raise CLIError(f"This server did not confirm the recipient for {source_id}. Nothing was saved.")
+            if status == "needs_confirmation":
+                token = source.get("confirmation_token")
+                if not isinstance(token, str) or not token.strip():
+                    raise CLIError("The server preview supplied no confirmation token. Nothing was saved.")
+                if not confirmation:
+                    return _show_settings_confirmation(source, token,
+                        "Not saved yet. Check the recipient above; confirmation covers its full configured address.")
+        body = {key: value}
+        if confirmation:
+            body["websearch_confirmation_token"] = confirmation
+        answer = client.request("POST", "/api/settings", body)
+    _print_json(answer)
     return 0
 
 
@@ -969,30 +986,26 @@ def build_parser() -> argparse.ArgumentParser:
     logs_follow.set_defaults(func=_logs_follow_command)
 
     evolve = subparsers.add_parser("evolve", help="control evolution mode")
+    evolve.set_defaults(func=_evolve_command)
     evo_sub = evolve.add_subparsers(dest="evolve_command", required=True)
-    for name in ("start", "stop", "status"):
-        p = evo_sub.add_parser(name)
-        if name == "start":
-            p.add_argument("objective", nargs="*", help="Optional evolution campaign objective")
-        p.set_defaults(func=_evolve_command)
-    evo_watch = evo_sub.add_parser("watch")
-    evo_watch.add_argument("--interval", type=float, default=5.0)
-    evo_watch.set_defaults(func=_evolve_command)
+    evo_sub.add_parser("start").add_argument("objective", nargs="*", help="Optional evolution campaign objective")
+    evo_sub.add_parser("stop")
+    evo_sub.add_parser("status")
+    evo_sub.add_parser("watch").add_argument("--interval", type=float, default=5.0)
 
     schedule = subparsers.add_parser("schedule", help="manage scheduled tasks")
+    schedule.set_defaults(func=_schedule_command)
     schedule_sub = schedule.add_subparsers(dest="schedule_command", required=True)
-    schedule_sub.add_parser("list").set_defaults(func=_schedule_command)
+    schedule_sub.add_parser("list")
     schedule_add = schedule_sub.add_parser("add")
     schedule_add.add_argument("--name", required=True)
     schedule_add.add_argument("--cron", required=True, help="5-field cron expression")
     schedule_add.add_argument("--timezone", default="", help="Optional IANA timezone")
+    schedule_add.add_argument("--until", default="", help="When the series ends: ISO 8601 with a UTC offset (blank = no end)")
     schedule_add.add_argument("--reasoning-effort", default=None,
                               help="explicit starting effort of each fired task; omitted = the Task default")
     schedule_add.add_argument("prompt", nargs="*", help="Task prompt to enqueue")
-    schedule_add.set_defaults(func=_schedule_command)
-    schedule_remove = schedule_sub.add_parser("remove")
-    schedule_remove.add_argument("schedule_id")
-    schedule_remove.set_defaults(func=_schedule_command)
+    schedule_sub.add_parser("remove").add_argument("schedule_id")
 
     _add_settings_parser(subparsers)
     _add_skills_parser(subparsers)
@@ -1014,7 +1027,8 @@ def _add_settings_parser(subparsers: argparse._SubParsersAction) -> None:
     setp = sub.add_parser("set")
     setp.add_argument("key")
     setp.add_argument("value")
-    setp.add_argument("--confirm", default="", help="GITHUB_REPO only: the confirmation its preview returned")
+    setp.add_argument("--confirm", default="", help="for GITHUB_REPO or a skill as OUROBOROS_WEBSEARCH_BACKEND: the "
+                                                    "confirmation this command showed")
     setp.set_defaults(func=_settings_set_command)
     mode = sub.add_parser("runtime-mode")
     mode.add_argument("mode", choices=["light", "advanced", "pro", "cyber_pro"])
@@ -1029,45 +1043,36 @@ def _add_settings_parser(subparsers: argparse._SubParsersAction) -> None:
 
 def _add_skills_parser(subparsers: argparse._SubParsersAction) -> None:
     skills = subparsers.add_parser("skills", help="skills lifecycle wrappers")
+    skills.set_defaults(func=_skills_command)
     sub = skills.add_subparsers(dest="skills_command", required=True)
-    sub.add_parser("list").set_defaults(func=_skills_command)
-    sub.add_parser("queue").set_defaults(func=_skills_command)
+    sub.add_parser("list")
+    sub.add_parser("queue")
     toggle = sub.add_parser("toggle")
     toggle.add_argument("name")
     toggle.add_argument("--enabled", action=argparse.BooleanOptionalAction, default=True)
-    toggle.set_defaults(func=_skills_command)
     grants = sub.add_parser("grants")
     grants.add_argument("name")
     grants.add_argument("items", nargs="+")
-    grants.set_defaults(func=_skills_command)
 
 
 def _add_marketplace_parser(subparsers: argparse._SubParsersAction) -> None:
     market = subparsers.add_parser("marketplace", help="marketplace wrappers")
     market.add_argument("hub", choices=["clawhub", "sources", "ouroboroshub"], help="ouroboroshub is an alias of sources")
+    market.set_defaults(func=_marketplace_command)
     sub = market.add_subparsers(dest="marketplace_command", required=True)
-    search = sub.add_parser("search")
-    search.add_argument("query", nargs="?")
-    search.set_defaults(func=_marketplace_command)
-    sub.add_parser("installed").set_defaults(func=_marketplace_command)
-    preview = sub.add_parser("preview")
-    preview.add_argument("slug")
-    preview.set_defaults(func=_marketplace_command)
-    install = sub.add_parser("install")
-    install.add_argument("slug")
-    install.set_defaults(func=_marketplace_command)
-    update = sub.add_parser("update")
-    update.add_argument("name")
-    update.set_defaults(func=_marketplace_command)
-    uninstall = sub.add_parser("uninstall")
-    uninstall.add_argument("name")
-    uninstall.set_defaults(func=_marketplace_command)
+    sub.add_parser("search").add_argument("query", nargs="?")
+    sub.add_parser("installed")
+    for verb in ("preview", "install"):
+        sub.add_parser(verb).add_argument("slug")
+    for verb in ("update", "uninstall"):
+        sub.add_parser(verb).add_argument("name")
 
 
 def _add_local_model_parser(subparsers: argparse._SubParsersAction) -> None:
     local = subparsers.add_parser("local-model", help="local model lifecycle wrappers")
+    local.set_defaults(func=_local_model_command)
     sub = local.add_subparsers(dest="local_model_command", required=True)
-    sub.add_parser("status").set_defaults(func=_local_model_command)
+    sub.add_parser("status")
     start = sub.add_parser("start")
     start.add_argument("source")
     start.add_argument("--filename", default="")
@@ -1075,21 +1080,17 @@ def _add_local_model_parser(subparsers: argparse._SubParsersAction) -> None:
     start.add_argument("--n-gpu-layers", type=int, default=-1)
     start.add_argument("--n-ctx", type=int, default=0)
     start.add_argument("--chat-format", default="")
-    start.set_defaults(func=_local_model_command)
     for name in ("stop", "test", "install-runtime"):
-        sub.add_parser(name).set_defaults(func=_local_model_command)
+        sub.add_parser(name)
 
 
 def _add_mcp_parser(subparsers: argparse._SubParsersAction) -> None:
     mcp = subparsers.add_parser("mcp", help="MCP wrappers")
+    mcp.set_defaults(func=_mcp_command)
     sub = mcp.add_subparsers(dest="mcp_command", required=True)
-    sub.add_parser("status").set_defaults(func=_mcp_command)
-    refresh = sub.add_parser("refresh")
-    refresh.add_argument("--server-id", default="")
-    refresh.set_defaults(func=_mcp_command)
-    test = sub.add_parser("test")
-    test.add_argument("--server-id", default="")
-    test.set_defaults(func=_mcp_command)
+    sub.add_parser("status")
+    for verb in ("refresh", "test"):
+        sub.add_parser(verb).add_argument("--server-id", default="")
 
 
 def _client(args: argparse.Namespace, *, start: bool = False) -> OuroborosHTTPClient:
