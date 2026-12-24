@@ -441,12 +441,13 @@ def saved_file_paths(manifest):
     return [row["path"] for row in [*(manifest.get("file_output_changes") or ()), *unapplied_file_rows(manifest)]]
 
 
-def left_out_rows(manifest: Any, held: Iterable[str] = ()) -> List[dict]:
+def left_out_rows(manifest: Any, held: Iterable[str] = (), made: Callable[[str], bool] | None = None) -> List[dict]:
     """What this capture left out by its rules, as a reader needs it named: each file with its reason, temporary files
-    of one kind in one folder as one row with their number (``files``), then what no person looks for (``aside``): what
-    was made for the moment, and what tools leave behind (their own folders, system files), one row for each kind, named
-    by its place or, found in several, by its pattern. From the reasons the capture recorded, whichever version wrote
-    them: nothing is decided again. ``held``: files that came as their own results."""
+    of one kind in one folder as one row with their number (``files``), then what no person looks for: what was made for
+    the moment, and what tools leave behind (their own folders, system files), one row for each kind, named by its place
+    or, found in several, by its pattern. From the reasons the capture recorded, whichever version wrote them: nothing
+    is decided again. ``held``: files that came as their own results. ``made``: for a person's card, which files are this
+    task's; the last group is left out of it."""
     held, kinds = set(held), {}
     for key in ("sensitive_blocked", "untracked_excluded", "tracked_excluded"):
         for item in (manifest or {}).get(key) or ():
@@ -468,13 +469,14 @@ def left_out_rows(manifest: Any, held: Iterable[str] = ()) -> List[dict]:
                     kind, aside = f"**/{name}", True
                 elif name.endswith(_JUNK_SUFFIXES):
                     kind = f"{path[:-len(name)]}*{pathlib.PurePosixPath(name).suffix or name}"
+            if made and (aside or not made(path)):
+                continue
             row = kinds.setdefault(kind, {"places": set(), "files": 0, "reason": reason, "aside": aside})
             row["places"].add(place)
             row["files"] += 1
-    rows = [{"path": next(iter(row["places"])) if len(row["places"]) == 1 else kind, "reason": row["reason"],
-             **({"files": row["files"]} if row["files"] > 1 else {}), **({"aside": True} if row["aside"] else {})}
-            for kind, row in kinds.items()]
-    return sorted(rows, key=lambda row: "aside" in row)
+    return [{"path": next(iter(row["places"])) if len(row["places"]) == 1 else kind, "reason": row["reason"],
+             **({"files": row["files"]} if row["files"] > 1 else {})}
+            for kind, row in sorted(kinds.items(), key=lambda item: item[1]["aside"])]
 
 
 def format_patch_exclusions(manifest: Any, carried=None, outcome: str = "retained", unstaged=()) -> str:

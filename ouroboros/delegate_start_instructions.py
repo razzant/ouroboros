@@ -73,7 +73,7 @@ EVIDENCE_DIRNAME = ".review-evidence"
 CHECK_BYPRODUCTS = ("build or dependency output that only serves your checks (environments, dependency "
                     "installs, compiled output, tool caches)")
 # What of an evidence-only copy of a Project's prepared folder becomes its task's files
-# (``delegate_folder_results._selected``), and where the rest stays: a rule-named path (``remote_returns._rule``; a
+# (``delegate_folder_results._selected``), and where the rest stays: a rule-named path (``exclude_reason_by_name``; a
 # dotenv name only in a mode that keeps that rule) never leaves a remote engine's host (``RemoteReturn.kept``).
 FOLDER_RESULTS = ("Each file you create or change at an ordinary path of this copy also becomes one of this run's "
                   "result files under its own name, which your parent can open and select again. A hidden path (a "

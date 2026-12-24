@@ -27,7 +27,8 @@ import tempfile
 import threading
 from contextlib import ExitStack
 from hashlib import sha256
-from typing import Any, BinaryIO, Dict, Iterable, List, Optional, Sequence, Tuple
+from datetime import datetime
+from typing import Any, BinaryIO, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from ouroboros import work_domain
 from ouroboros.delegate_named_evidence import _held_named_evidence as _held_named_evidence, workspace_evidence_exclusions
@@ -61,7 +62,7 @@ from ouroboros.workspace_patch_rules import (
 # imports this (headless is the lower-level module).
 SCRATCH_MANIFEST_NAME = ".scratch_manifest.json"
 _GIT_UNBORN_HEAD = "(unborn)"
-_LEFT_OUT_SHOWN = 50  # skipped files one stored result row names, beside every kind of thing set aside
+_LEFT_OUT_SHOWN = 50  # skipped files one stored result row names; the manifest holds every one
 _PATCH_FILE_REFERENCE_BYTES = 50 * 1024 * 1024
 
 
@@ -81,6 +82,23 @@ def _evidence_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
     """The manifest's compact row for a retained (or unretained) evidence folder."""
     return {**{key: summary[key] for key in ("status", "evidence_dir", "summary_path", "error", "retained_bytes") if key in summary},
             "files": len(summary.get("files") or []), "gaps": len(summary.get("gaps") or [])}
+
+
+def _changed_since(root: pathlib.Path, started_at: Any) -> Callable[[str], bool]:
+    """Whether a file of the folder changed after the task began: a person's own old ``.env`` is not its doing. Unknown
+    says yes: no start on record, or a folder of another domain, where every look is a call of its own."""
+    try:
+        began = 0.0 if work_domain.managed() else datetime.fromisoformat(str(started_at)).timestamp()
+    except ValueError:
+        began = 0.0
+
+    def changed(rel: str) -> bool:
+        try:
+            return not began or os.lstat(root / rel).st_mtime >= began
+        except OSError:
+            return True
+
+    return changed
 
 
 def write_workspace_patch_artifacts(
@@ -106,12 +124,12 @@ def write_workspace_patch_artifacts(
     def publish_manifest(manifest):
         # Successful and failed manifests both carry the measured identity of the bytes we publish.
         atomic_write_json(manifest_path, manifest, trailing_newline=True)
-        left_out = left_out_rows(manifest, (row.get("path") for row in manifest.get("file_output_changes") or ()))
+        left_out = left_out_rows(manifest, (row.get("path") for row in manifest.get("file_output_changes") or ()),
+                                 made=_changed_since(root, task.get("started_at")))
         return {"kind": "workspace_patch_manifest", "name": manifest_path.name, "path": str(manifest_path),
                 **stream_artifact_file(manifest_path), "workspace_root": str(root),
-                # The row a card, a parent and a client read names what stayed out; the manifest holds every file.
-                **({"left_out": [row for index, row in enumerate(left_out) if index < _LEFT_OUT_SHOWN or "aside" in row],
-                    "left_out_total": len(left_out)} if left_out else {})}
+                # What a person's card names: files of this task that its result does not hold.
+                **({"left_out": left_out[:_LEFT_OUT_SHOWN], "left_out_total": len(left_out)} if left_out else {})}
 
     errors: List[Dict[str, Any]] = []
     diagnostics: List[Dict[str, Any]] = []

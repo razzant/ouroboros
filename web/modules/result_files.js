@@ -178,16 +178,13 @@ function earlierFilesHtml(files) {
         + `<div>${files.map((file) => fileRow(fileHtml(file))).join('')}</div></details>`;
 }
 
-// What the host left out of the result by its rules. The person hears of files; what was made for the moment or left
-// behind by tools (`aside`) stays in the reply and in the manifest.
+// Files of this task that the host left out of its result by its rules.
 function leftOutHtml({ rows, total }) {
-    const files = rows.filter((row) => !row.aside);
     const name = (row) => artifactNameText(String(row.path)) + (row.files ? ` (${fileCountText(row.files)})` : '');
-    if (!files.length) return '';
-    const names = files.slice(0, RESULT_FILE_ROWS).map(name);
-    const more = files.length - names.length + total - rows.length;
+    const names = rows.slice(0, RESULT_FILE_ROWS).map(name);
+    const more = total - names.length;
     if (more > 0) names.push(fmt('… {count} more', { count: number(more) }));
-    const reasons = files.map((row) => `${name(row)}: ${row.reason}`).join('\n');
+    const reasons = rows.map((row) => `${name(row)}: ${row.reason}`).join('\n');
     return `<span class="md-li" title="${escapeHtmlAttr(reasons)}">${escapeHtml(
         fmt('Not included in the result: {names}', { names: names.join(', ') }))}</span>`;
 }

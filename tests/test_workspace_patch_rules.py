@@ -243,9 +243,24 @@ def test_every_skipped_file_is_named_and_what_tools_leave_is_one_row_with_its_co
                  "**/__pycache__/ (2 files: env/cache directory)", ".DS_Store (junk artifact)", "export/orders.rdb (junk artifact)"):
         assert kind in said, kind
     [row] = [row for row in rows if row["kind"] == "workspace_patch_manifest"]
-    assert (len(row["left_out"]), row["left_out_total"]) == (53, 65)  # fifty of the files, every kind set aside
+    # The card's own list: the first fifty, and nothing that only tools left there.
+    assert (len(row["left_out"]), row["left_out_total"]) == (50, 62)
     assert {"path": "part00.env", "reason": "dotenv secret"} in row["left_out"]
-    assert {"path": "node_modules/", "files": 12, "reason": "env/cache directory", "aside": True} in row["left_out"]
+
+
+def test_a_persons_own_old_file_is_not_named_on_every_later_card(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    from ouroboros.headless import write_workspace_patch_artifacts
+
+    repo = _genesis_repo(tmp_path / "repo")
+    _files(repo, ".env.local", "made.env")
+    os.utime(repo / ".env.local", (1, 1))
+    began = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    for task, named in (({"started_at": began}, ["made.env"]), ({}, [".env.local", "made.env"])):  # no start: unknown
+        rows, manifest = write_workspace_patch_artifacts(repo, tmp_path / f"a{len(named)}", task=task)
+        assert [row["path"] for row in next(r for r in rows if r["kind"] == "workspace_patch_manifest")["left_out"]] == named
+        assert len(manifest["sensitive_blocked"]) == 2  # the reply and the manifest hold both
 
 
 def test_a_manifest_written_by_the_previous_rules_is_read_as_it_was_written():
@@ -265,7 +280,8 @@ def test_a_manifest_written_by_the_previous_rules_is_read_as_it_was_written():
     held = {"untracked_excluded": [{"path": path, "reason": f"junk artifact: {path}"} for path in ("src/appendonlydir_a.py", "src/b_coverage.xml")]}
     assert [row["path"] for row in left_out_rows(held)] == ["src/appendonlydir_a.py", "src/b_coverage.xml"]
     probe = {"untracked_excluded": [{"path": "probe.py", "reason": "declared ephemeral scratch (v6.52.2)"}]}
-    assert left_out_rows(probe) == [{"path": "probe.py", "reason": "declared ephemeral scratch (v6.52.2)", "aside": True}]
+    assert left_out_rows(probe) == [{"path": "probe.py", "reason": "declared ephemeral scratch (v6.52.2)"}]
+    assert left_out_rows(probe, made=lambda _path: True) == []  # a person looks for no probe
 
 
 @pytest.mark.parametrize("name,kept", [

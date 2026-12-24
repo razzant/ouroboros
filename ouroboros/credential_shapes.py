@@ -77,14 +77,13 @@ RUNTIME_SECRET_FILE_NAMES = frozenset({
 })
 
 
-# What an environment loader reads, and its copies: ``.env``, ``.envs`` (a folder of them), direnv's ``.envrc`` and
-# ``NAME.env``, each also with a separated tail (``.env.local``, ``.env-prod``, ``prod.env~``, ``prod.env.bak``), the
-# short name also with an environment's word joined (``.envprod``). A name that only begins with those letters
+# What an environment loader reads, and its copies: ``.env``, direnv's ``.envrc`` and ``NAME.env``, each also with a
+# separated tail (``.env.local``, ``.env-prod``, ``prod.env~``, ``prod.env.bak``), and ``.env`` with letters joined and
+# nothing after them (``.envprod``, ``.envbak``). A name that only begins so and has an ending of its own
 # (``.envoy.yaml``, ``.environment.yml``) is an ordinary file, and so is source code named after its subject
 # (``app.env.ts``; a shell script is not in that list, it often is the values). Examples, templates and type declarations of the format hold no values and are made to be shared:
 # they end in one of ``ENV_EXAMPLE_SUFFIXES``.
-_ENV_FILE_NAME = re.compile(
-    r"\.env(?:s|rc|local|dev|development|prod|production|test|stage|staging)?(?:[^a-z].*)?|.+\.env(?:[^a-z].*)?", re.DOTALL)
+_ENV_FILE_NAME = re.compile(r"\.env[a-z]*|\.env(?:rc)?[^a-z].*|.+\.env(?:[^a-z].*)?", re.DOTALL)
 _SOURCE_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".py", ".rb", ".php",
                     ".go", ".rs", ".java", ".kt", ".swift", ".cs", ".md")
 ENV_EXAMPLE_SUFFIXES = (".example", ".sample", ".template", ".dist", ".tpl", ".tmpl", ".j2", ".erb", ".d.ts")
