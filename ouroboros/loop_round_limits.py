@@ -446,7 +446,7 @@ def _drain_incoming_messages(
             controls["agent_note"] = controls["files_decided"] = True  # no new words; read before any final or stop
         from ouroboros.owner_relay import carry_to_members
         grown = len(getattr(owner_ctx, "_owner_directives", None) or []) > before_rows
-        if grown or arrivals or controls.get("owner_carried_addressed") or controls.get("files_decided"):
+        if grown or controls.get("owner_carried_addressed") or controls.get("files_decided"):  # a row that went elsewhere informs
             void_unread_answers(owner_ctx)
         carry_to_members(owner_ctx, delivered=delivered or grown)
         if place_live_runs:  # and the sessions this run holds open, each row once per run (and the host's facts)
@@ -908,8 +908,8 @@ def _handle_forced_finalization(ctx: _RoundLimitContext, reason: str) -> Tuple[s
 
 
 def _handle_direct_turn_hard_stop(ctx: _RoundLimitContext, reply: Any = None) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
-    """Stop now for an in-process turn ends with its candidate, the ``reply`` its last call just gave, or a typed host fallback, without a paid Wrap up.
-
+    """Stop now for an in-process turn ends, without a paid Wrap up, with its candidate, the ``reply`` its last call
+    just gave, or a typed host fallback.
     Unlike a killed pooled worker it can still reach post-work: ``emit_task_results`` copies the skip marker
     to the task before ``post_task_checkpoint.is_root_post_task`` decides, preventing any post-Stop model call.
     """
@@ -942,12 +942,12 @@ def _handle_direct_turn_hard_stop(ctx: _RoundLimitContext, reply: Any = None) ->
 def _handle_owner_stop_finalization(
     ctx: _RoundLimitContext, control_text: str,
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
-    """Owner-requested finalization: zero or one tool-less model turn."""
+    """Owner-requested finalization: zero or one tool-less model turn; one where words it has not read hold the answer."""
     live_trace = getattr(ctx, "llm_trace", None)
     llm_trace = live_trace if isinstance(live_trace, dict) else {}
     fallback = "⚠️ The owner requested finalize-then-stop; no final answer could be produced inside the grace window."
     candidate = _loop()._current_delivery_candidate(ctx, llm_trace)
-    if candidate is not None or _owner_stop_window_elapsed(ctx):
+    if candidate is not None and candidate.finalization_control != "owner_revision_required" or _owner_stop_window_elapsed(ctx):
         _loop()._finalize_forced_services(ctx, llm_trace)
         ctx.accumulated_usage.update(execution_status="failed", reason_code=REASON_OWNER_REQUESTED_FINALIZATION)
         return _loop()._forced_fallback_result(

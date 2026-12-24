@@ -389,8 +389,57 @@ def test_a_ready_selection_is_held_once_for_an_addressed_carried_row_and_stands_
     assert facts(held) == (1, "selection", "owner_followup", "owner_carried", sha("Written before the correction"))
     said = "\n".join(str(m.get("content")) for m in turn.calls[1])  # the words, why the answer waits, and its hash
     assert (said.index(_carried_line(row, address))
-            < said.index("Completion held: new words for this work arrived after this answer was prepared")
+            < said.index("Completion held, nothing was sent: new words for this work arrived after this answer was prepared")
             < said.index("The complete answer is retained as " + sha("Written before the correction")))
+
+
+@pytest.mark.parametrize("form", ["prose", "finish", "stop"])
+@pytest.mark.parametrize("words, pressed", [("mine", "stop_now"), ("mine", "wrap_up"), ("carried", "wrap_up")])
+def test_a_stop_pressed_beside_new_words_still_ends_the_work_whichever_drain_reads_both(tmp_path, monkeypatch, form, words,
+                                                                                       pressed):
+    """My human writes and presses Stop now or Wrap up while the answer is being written. The closing drain of a prose
+    answer, the round top after a finish and a stop's own drain each read both at once and nothing repeats the control:
+    Stop now ends the turn with no further call, and the wrap-up's one call reads the words before anything leaves."""
+    from ouroboros import cancel_intents
+    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
+    from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, write_owner_message
+    from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN, owner_stop_control_id
+    from tests.test_helper_owner_words_flow import LATEST, _carried_mail, _late_row
+
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    task = "helper" if words == "carried" else "author-task"
+    turn = runner(tmp_path, monkeypatch, task_id=task)
+    if words == "carried":
+        turn.registry._ctx.is_direct_chat = False
+        turn.registry._ctx.task_metadata = {"delegation_role": "subagent", "root_task_id": "root", "parent_task_id": "root"}
+    turn.registry._ctx.owner_message_admission_lock = threading.Lock()
+    turn.registry._ctx.owner_message_admission_agent = SimpleNamespace(_busy=True, _current_task_id=task,
+                                                                        _accepting_owner_messages=True)
+    said = LATEST if words == "carried" else "And leave the prices out."
+
+    def first():
+        if words == "carried":
+            _carried_mail(tmp_path, task, *_late_row(tmp_path), went_to="")
+        else:
+            assert write_owner_message(tmp_path, said, task)
+        if pressed == "stop_now":
+            assert write_owner_message(tmp_path, REASON_OWNER_STOPPED_DIRECT_TURN, task, kind=KIND_FINALIZE_NOW)
+        else:
+            intent = cancel_intents.request_cancel(tmp_path, task, requested_stop_policy=cancel_intents.STOP_POLICY_FINALIZE)
+            assert write_owner_message(tmp_path, REASON_OWNER_REQUESTED_FINALIZATION, task, kind=KIND_FINALIZE_NOW,
+                                       msg_id=owner_stop_control_id(intent))
+        return {"content": "Before the words."} if form == "prose" else finish(
+            "Before the words.", action=form, **({"rationale": "Unfinished"} if form == "stop" else {}))
+
+    text, usage, _trace = turn.run([first, {"content": "After the words."}, {"content": "One more ordinary round."}])
+
+    assert usage["reason_code"] == REASON_OWNER_REQUESTED_FINALIZATION
+    if pressed == "stop_now":
+        assert len(turn.calls) == 1 and "no further work was done" in text
+        return
+    assert text == "After the words." and len(turn.calls) == 2
+    last = json.dumps(turn.calls[1], ensure_ascii=False)
+    assert said in last and "[OWNER_STOP]" in last
 
 
 # --- Review answers settled since the mind's last read reach it before delivery (cec586e9) ------

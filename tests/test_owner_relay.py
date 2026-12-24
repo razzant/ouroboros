@@ -1076,7 +1076,7 @@ def test_a_finish_chosen_before_its_files_were_decided_is_held_at_the_next_round
     first, second = ([plain(m.get("content")) for m in call] for call in turn.calls)
     assert any(PENDING_COPY in row for row in first) and not any(header in row for row in first)
     decided = [i for i, row in enumerate(second) if header in row]
-    notice = [i for i, row in enumerate(second) if "Completion held: context arrived" in row]
+    notice = [i for i, row in enumerate(second) if "Completion held, nothing was sent: context arrived" in row]
     assert decided and notice and decided[0] <= notice[0] and copied.read_bytes() == b"owner evidence"
     assert not [m for m in turn.calls[1] if m.get("role") == "assistant"
                 and plain(m.get("content")) == "Answer before the file"]  # no prose turn is made up for the hold
@@ -1114,7 +1114,7 @@ def test_an_authored_stop_waits_one_round_for_files_decided_after_it(tmp_path, m
     assert shown and copied.read_bytes() == b"owner evidence"
     if decided_at == "stop_drain":
         later = [plain(m.get("content")) for m in second[shown[0]:]]
-        assert not said and any("Completion held: context arrived" in row for row in later)
+        assert not said and any("Completion held, nothing was sent: context arrived" in row for row in later)
     else:
         assert said and said[-1] < shown[0]
 

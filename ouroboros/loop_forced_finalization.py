@@ -640,9 +640,8 @@ def _read_presence_declaration(tools_ctx: Any, extracted: str) -> None:
     """Record the nested ``presence_finish`` of an armed forced body without rewriting that body.
 
     The resolver keeps reading the original bytes (``envelope_keys`` admits this one
-    key), so the parser's duplicate-key evidence still reaches every rail, the
-    acceptance subject included. A declaration is valid only in an envelope that
-    repeats no key anywhere. Each read records its non-speaking verdict at once; a
+    key), so the parser's duplicate-key evidence still reaches every rail. A
+    declaration is valid only in an envelope that repeats no key anywhere. Each read records its non-speaking verdict at once; a
     valid declaration speaks only once its answer becomes the model final.
     """
     from ouroboros.loop_delivery import _parse_delivery_control_object
@@ -1010,9 +1009,9 @@ def _publish_stale_forced_candidate(
     stale_candidate: DeliveryCandidate,
     reason_code: str,
     suffix: str,
-    *, work_replies: tuple[dict[str, str], list[dict]] | None = None, degraded_reason: str = "",
+    *, degraded_reason: str = "",
 ) -> Optional[DeliveryCandidate]:
-    """Preserve old text; a separately addressed reply still needs matching material evidence."""
+    """Preserve old text beside the record it was prepared on, never as current."""
 
     tools = getattr(ctx, "tools", None)
     if tools is None:
@@ -1053,8 +1052,6 @@ def _publish_stale_forced_candidate(
         f"\n\n⚠️ STALE-EVIDENCE NOTICE — RESUME REQUIRED (host): {detail} The preserved answer has not been "
         "regenerated or accepted against the current evidence and does not claim to incorporate it. "
         "Resume the task to produce and review a complete answer against the latest evidence.")
-    if published["owner_source_current"] is False:
-        _dispatch_forced_work_replies(tools, llm_trace, work_replies, retained=True)
     return candidate
 
 
@@ -1150,7 +1147,7 @@ def _forced_fallback_result(
             llm_trace,
             live_candidate,
             reason_code,
-            suffix, work_replies=work_replies, degraded_reason=candidate_reason,
+            suffix, degraded_reason=candidate_reason,
         )
         if candidate is not None:
             if provider_terminal or host_words is not None:  # stale retained text is model bytes

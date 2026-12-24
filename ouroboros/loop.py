@@ -287,21 +287,13 @@ def _finalize_loop_candidate(content, limit_ctx, tools, emit_progress, *, after_
     # A park records its hold; after tools, no selection ends only at a final schedule refusal.
     if not selected and (after_tools or park_for_left_review(tools, limit_ctx, content, emit_progress, origin)):
         return refused_door_end(tools, limit_ctx, after_tools=True) if after_tools else None
-    if selected:
-        from ouroboros.loop_messages import owner_source_sha256
-        observation = ctx._completion_selected.get("observation") or {}
-        if observation.get("owner_source_sha256") != owner_source_sha256(ctx):
-            ctx._completion_selected = ctx._presence_completion = None
-            ctx._delivery_candidate.control_episode_seen = True
-            _arm_delivery_control(tools, limit_ctx, limit_ctx.llm_trace, control="owner_revision_required")
-            observe_completion_hold(tools, limit_ctx, origin, "owner_input_changed")
-            return None
+    if selected:  # what came since its own request, the round top's drain held (``drain_before_completion``)
         content = ctx._delivery_candidate.full_text
         chosen, shown = ctx._completion_selected, content if offer_checked(ctx, ctx._delivery_candidate) else None
         author = chosen.get("_drafted_by", chosen.get("_answer_route"))
         if (not resume_candidate and chosen.get("action") == "finish" and not chosen.get("wake_silent")
                 and shown is None):  # words a finish chose that this offering never showed checked: new ones (a
-            # literal, a reply_later's prose), an offered draft, words kept unspoken; its own checked offer goes again
+            # literal, a reply_later's prose), or words kept unspoken; its own checked offer goes again
             go_on, content, picked = _first_display(content, limit_ctx, tools, emit_progress, chosen=True, author=author)
             if not go_on:
                 return content

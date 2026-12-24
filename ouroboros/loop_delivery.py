@@ -507,9 +507,8 @@ def _delivery_control_prompt(candidate: DeliveryCandidate, *, pending_review_cho
             "to select complete answer bytes or this answer_sha256. action=finish delivers the selection unless "
             "the host holds it; action=stop with a rationale records unfinished work without cancelling children. "
             "Interim prose is activity, not a new completion selection."
-            + (" Pending critics: choose pending_review=wait (default) or finish where permitted. Answer a status question "
-               "through send_user_message: a progress reply does not replace the retained answer."
-               if pending_review_choice else ""))
+            + (" Pending critics: choose pending_review=wait (default) or finish where permitted. A status reply through "
+               "send_user_message leaves the retained answer in place." if pending_review_choice else ""))
 
 
 def hold_completion_response(content: Any, tools: ToolRegistry, ctx: Any, trace: dict,
@@ -1300,17 +1299,17 @@ def _no_tool_final_answer(
                     messages, incoming_messages, limit_ctx.drive_root, limit_ctx.task_id,
                     limit_ctx.event_queue, owner_msg_seen, owner_ctx=tools._ctx, defer_content_ack=True,
                 )
-        if len(getattr(tools._ctx, "_owner_directives", []) or []) > before_directives:
+        grown = len(getattr(tools._ctx, "_owner_directives", []) or []) > before_directives
+        if grown or post_controls.get("owner_carried_addressed"):  # my human's words for this work, read by no round yet
+            sealed = sealed and grown  # a carried row leaves the corpus, its hash and the seal untouched
             solving_again(release_seal=sealed)
             if sealed:
                 emit_progress("An owner follow-up reopened the sealed task; Main decides about the retained answer.")
             mark_owner_revision(sealed)
-            return held("owner_followup")
-        if post_controls.get("owner_carried_addressed"):  # my human's row for this work, read by no round yet:
-            solving_again()  # one round reads it; corpus, acknowledgement hash and seal are untouched
-            mark_owner_revision()
-            return held("owner_followup", "owner_carried")
-        if provisional_assistant is not None and messages[-1] is provisional_assistant:
+            held("owner_followup", "" if grown else "owner_carried")
+            if not post_controls.get("finalize_now"):  # a Stop or Wrap up beside them is spent with this drain
+                return None
+        elif provisional_assistant is not None and messages[-1] is provisional_assistant:
             messages.pop()
         if post_controls.get("finalize_now"):
             text, usage, forced_trace = _loop()._maybe_early_finalize(limit_ctx, tools, post_controls)
@@ -1417,21 +1416,22 @@ def finish_completed_stop(tools: ToolRegistry, ctx: Any, emit_progress: Any,
         return None
     controls = _loop()._drain_incoming_messages(ctx.messages, ctx.incoming_messages, ctx.drive_root,
         ctx.task_id, ctx.event_queue, ctx.owner_msg_seen, owner_ctx=tools._ctx, defer_content_ack=True)
-    from ouroboros.loop_messages import owner_source_sha256
     from ouroboros.deadline_utils import dispatch_window_remaining_sec
     from ouroboros.loop_completion_schema import hold_selection_for_context
-    changed = request["observation"].get("owner_source_sha256") != owner_source_sha256(tools._ctx)
-    if changed or controls.get("owner_carried_addressed"):  # a carried row for this work moves no hash
-        return hold_selection_for_context(tools, ctx, origin="selection", words=(
-            ("owner_input_changed",) if changed else ("owner_followup", "owner_carried")))  # None, as every hold here
     reason = str(controls.get("finalize_now") or "").splitlines()
     cause = reason[0].strip() if reason else ""
     from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN, presence_stop_now
-    # Stop now (a direct turn's control, a Presence turn's open intent) keeps this stop, unsent, before
-    # a hard rail below could publish it without the ordinary admission's read.
+    # Stop now (a direct turn's control, a Presence turn's open intent) keeps this stop, unsent, before words could
+    # hold it for one more round or a hard rail below publish it without the ordinary admission's read.
     if cause == REASON_OWNER_STOPPED_DIRECT_TURN or presence_stop_now(tools._ctx):
         from ouroboros.loop_round_limits import _handle_direct_turn_hard_stop
         return _handle_direct_turn_hard_stop(ctx)
+    changed = delivery_seal._owner_generation_changed(tools._ctx)
+    if changed or controls.get("owner_carried_addressed"):  # a carried row for this work moves no hash
+        hold_selection_for_context(tools, ctx, origin="selection", words=(
+            ("owner_input_changed",) if changed else ("owner_followup", "owner_carried")))
+        # A Wrap up beside them is spent with this drain: its own call reads them.
+        return _loop()._maybe_early_finalize(ctx, tools, controls) if cause else None
     waiter = getattr(tools._ctx, "model_wait_context", None)
     hard = waiter.control_reason() if waiter is not None else ""
     if not cause and hard in {"absolute_ceiling", "execution_deadline"}:

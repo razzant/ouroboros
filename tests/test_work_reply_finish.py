@@ -259,7 +259,7 @@ def test_a_keyed_reply_survives_recovery_at_the_first_final_scope_read(tmp_path,
 
     monkeypatch.setattr(outcomes, "read_context_verification_receipts", read_receipts)
     retained = loop._replace_delivery_candidate(registry, ctx, trace, LOCAL, control="candidate")
-    original_binding = retained.evidence_revision, retained.evidence_fingerprint, retained.owner_source_sha256
+    original_binding = retained.evidence_revision, retained.evidence_fingerprint
     assert trace["delivery_candidate"]["evidence_current"] is True
     [(row, address)] = _replies(tmp_path, "Late Reply")
     rid, missing = f"work-reply:{address}", "work-reply:missing"
@@ -296,8 +296,9 @@ def test_a_keyed_reply_survives_recovery_at_the_first_final_scope_read(tmp_path,
     assert child_reads[-1:] == [True] and child_reads.count(True) == 1 and False in child_reads
     assert receipt_samples == [True, not receipt_gap]
     assert text == LOCAL and tool_ctx._delivery_candidate is retained
-    assert (retained.evidence_revision, retained.evidence_fingerprint, retained.owner_source_sha256) == original_binding
-    assert tool_ctx._acceptance_ack_source_sha256 == tool_ctx._completion_observation["owner_source_sha256"]
+    assert (retained.evidence_revision, retained.evidence_fingerprint) == original_binding
+    assert (retained.owner_source_sha256 == tool_ctx._acceptance_ack_source_sha256
+            == tool_ctx._completion_observation["owner_source_sha256"]), "chosen again by a request that carried the Reply"
     assert out["forced_completion_request"]["reason"] == "stale_evidence" and "task_completion" not in out
     assert out["forced_finalization"]["source"] == "retained_candidate"
     assert out["delivery_candidate"]["evidence_current"] is (not receipt_gap)

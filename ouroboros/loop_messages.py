@@ -549,19 +549,6 @@ def work_reply_finish_hold(tools: Any, messages: List[Dict[str, Any]], content: 
     return True
 
 
-def queue_inspection_unknown(ctx: Any, exc: BaseException) -> Dict[str, Any]:
-    """The one typed stamp for a queue inspection that could not be read.
-
-    Unknown queue state is not evidence that a new message arrived; the stamp is
-    disclosed on the execution trace and returned for the caller's own record.
-    """
-    mark = {"status": "unknown", "reason": "queue_inspection_failed", "error_type": type(exc).__name__}
-    trace = getattr(ctx, "_execution_trace", None)
-    if isinstance(trace, dict):
-        trace.setdefault("review_decision", {})["admission_inspection"] = mark
-    return mark
-
-
 def owner_authority_kinds(entries: List[Dict[str, Any]]) -> List[str]:
     """Typed kinds of drained mailbox entries carrying owner authority (excluding passive carriage, context-only task
     mail, and note-only ``tell_task`` relays — matching the ordinary drain's owner-corpus boundary)."""

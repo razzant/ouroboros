@@ -271,7 +271,7 @@ def _digest(text: str) -> str:
 def offer_checked(ctx: Any, answer: Any) -> bool:
     """Whether the kept ``answer`` of this very version showed its words with their diagrams checked (``note_checked``):
     a selection of that offering again, or of the held response that showed them, checks nothing. Another emission of
-    equal words (an offered draft, words kept unspoken, a new literal) proves nothing (``loop._finalize_loop_candidate``)."""
+    equal words (words kept unspoken, a new literal) proves nothing (``loop._finalize_loop_candidate``)."""
     proof = getattr(ctx, "_display_checked", None)
     return (isinstance(proof, dict) and answer is not None
             and [proof.get("revision"), proof.get("sha256")] == [answer.revision, answer.content_sha256])

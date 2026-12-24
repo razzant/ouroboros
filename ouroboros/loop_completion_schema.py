@@ -298,8 +298,8 @@ def hold_selection_for_context(tools: Any, ctx: Any, *, origin: str, words: tupl
 
     _void_selection(tools._ctx, ctx.messages)
     arrived = "new words for this work" if words else "context"
-    _append_or_merge_user_message(ctx.messages, f"[SYSTEM NOTICE] Completion held: {arrived} arrived after this answer "
-                                  "was prepared. Read what is shown above before selecting an answer again.", slot=tools._ctx)
+    _append_or_merge_user_message(ctx.messages, f"[SYSTEM NOTICE] Completion held, nothing was sent: {arrived} arrived "
+                                  "after this answer was prepared (shown above).", slot=tools._ctx)
     if arm:
         _arm_delivery_control(tools, ctx, ctx.llm_trace, control="owner_revision_required" if words else "awaiting_control")
     observe_completion_hold(tools, ctx, origin, *(words or ("agent_note",)))
@@ -310,7 +310,7 @@ def drain_before_completion(tools: Any, ctx: Any, *, pending_candidate: bool, dr
 
     A batch takes its own finish at once (``loop_delivery.finish_completed_stop``); one still staged here was cut by a
     restart. It is taken first, as that batch would have: its answer is the kept one, and the words read below hold it."""
-    from ouroboros.delivery_seal import _release_for_owner_followup
+    from ouroboros.delivery_seal import _owner_generation_changed, _release_for_owner_followup
     from ouroboros.loop_delivery import consume_completion_request
     from ouroboros.loop_round_limits import _drain_incoming_messages
 
@@ -323,7 +323,7 @@ def drain_before_completion(tools: Any, ctx: Any, *, pending_candidate: bool, dr
         controls["agent_note"] = controls["files_decided"] = True
     selected, candidate = getattr(live, "_completion_selected", None), getattr(live, "_delivery_candidate", None)
     note, restored = controls.get("agent_note"), controls.get("restored_owner_input_changed")
-    words = ("owner_input_changed",) if restored else (
+    words = ("owner_input_changed",) if restored or selected and _owner_generation_changed(live) else (
         ("owner_followup", "owner_carried") if controls.get("owner_carried_addressed") else ())
     if restored and candidate is None:
         live._restored_owner_revision = None  # nothing prepared waits to be revised (``ends_before_revision``)
@@ -331,8 +331,8 @@ def drain_before_completion(tools: Any, ctx: Any, *, pending_candidate: bool, dr
         candidate.finalization_control = "owner_revision_required"
     if words and pending_candidate and not note:
         _void_selection(live, ctx.messages)  # the loop's own hold of a resumed answer reads them
-    # Held here, before the loop's tail closes the selection: the one-shot control is spent, no later drain repeats it,
-    # and carried words move no corpus hash the tail could compare. An agent's note alone does not hold a stop.
+    # Held here, before the loop's tail closes the selection: this drain is spent, and no later one repeats it. An
+    # agent's note alone does not hold a stop.
     elif (selected or restored and pending_candidate) and (
             words or note and (controls.get("files_decided") or selected.get("action") != "stop")):
         if restored:

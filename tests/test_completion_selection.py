@@ -674,7 +674,7 @@ def test_a_loop_selects_the_held_answer_by_hash_after_reading_new_mail(turn, tmp
     registry, calls, notes, run = turn
     answer = 'Answer predating the new input.\nExact bytes: ё.  \nEnd.'
     sha = hashlib.sha256(answer.encode()).hexdigest()
-    written = []
+    written, read = [], []
 
     def response():
         if mail == 'press':
@@ -689,6 +689,9 @@ def test_a_loop_selects_the_held_answer_by_hash_after_reading_new_mail(turn, tmp
         assert registry._ctx._delivery_candidate.full_text == answer and not registry._ctx._completion_selected
         sent = json.dumps(calls[-1], ensure_ascii=False)
         assert sha in sent and registry._ctx._completion_observation['owner_source_sha256'] not in sent
+        assert sent.count('Completion held, nothing was sent: new words for this work arrived') == 1, 'one hold, said once'
+        assert sent.count(f'The complete answer is retained as {sha}') == 1
+        read.append(registry._ctx._completion_observation['owner_source_sha256'])
         return finish(answer_sha256=sha)
 
     if kept:
@@ -697,6 +700,8 @@ def test_a_loop_selects_the_held_answer_by_hash_after_reading_new_mail(turn, tmp
     assert len(calls) == 2 + kept and 'completion_refusals' not in trace
     assert text == answer and answer not in notes, 'a held answer is not shown before it is chosen'
     assert not loop._owner_generation_changed(registry._ctx)
+    published = trace['delivery_candidate']
+    assert published['owner_source_current'] is True and published['owner_source_sha256'] == read[0], 'its own record says so'
 
 
 def test_first_silent_draft_is_not_published_when_a_new_owner_reply_is_owed(turn, tmp_path):
@@ -760,7 +765,7 @@ def test_a_saved_finish_is_taken_first_and_held_for_words_the_restart_brought(tm
         live = ctxs[-1]
         content = json.dumps(live.messages, ensure_ascii=False)
         assert words in content and f'The complete answer is retained as {sha}' in content
-        assert content.index(words) < content.index('new words for this work arrived after this answer was prepared')
+        assert content.index(words) < content.index('new words for this work arrived after this answer was prepared (shown above)')
         assert live._completion_request is None and live._completion_selected is None
         assert (live._delivery_candidate.full_text, live._delivery_candidate.quiet) == (draft, silent)
         return finish(answer_sha256=sha)
