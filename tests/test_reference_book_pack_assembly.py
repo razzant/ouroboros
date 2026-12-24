@@ -54,7 +54,7 @@ def test_a_body_plan_packet_carries_the_chapters_its_files_need_and_names_every_
     tails = _chapter_tails()
     assert all(prompt.count(tails[path]) == 1 for path in (OWNER, SECOND, *CONTRACTS))
     assert prompt.index(tails[OWNER]) < prompt.index(tails[SECOND]), "the first owner comes first"
-    assert "`docs/architecture/01-module-directory.md`: its rows name 2 of the declared files" in prompt
+    assert "`docs/architecture/01-module-directory.md`: mentions 2 touched file(s)" in prompt
     for path in tails:  # the index names what is not here, with line ranges to ask by
         assert path.rsplit("/", 1)[-1] in prompt, path
 
@@ -80,8 +80,21 @@ def test_the_declared_files_choose_the_chapters_however_the_plan_spells_them():
     assert owned("docs/architecture/04-server-api-endpoints.md") in reads("ouroboros/gateway")
     assert owned("docs/development/02-naming-and-boundaries.md") in reads("prompts/SYSTEM.md")
     assert owned("docs/architecture/05-supervisor-loop.md") in reads("docs/architecture/05-supervisor-loop.md")
-    unknown = reads("ouroboros/not_written_yet.py", "https://example.org/a/b.py")
+    unknown = reads("ouroboros/not_written_yet.py", "https://example.org/a/b.py", "tests/test_not_written_yet.py")
     assert "No chapter owns or names `ouroboros/not_written_yet.py`." in unknown and "example.org" not in unknown
+    assert "manuals of their own, not carried here: `docs/PERSISTENCE.md`" in reads("ouroboros/memory.py")
+
+
+def test_a_section_that_names_a_module_only_by_its_function_is_found():
+    """``owner_hurry.plan_gate_decision``: the rule that a pending answer of the council never holds the final one stands
+    in the planning chapter, which does not own that module. A one-word module (``loop.py``) is a common word."""
+    from ouroboros.tools.governance_context import _mentions, _touched_names
+
+    text = _prompts("ouroboros/owner_hurry.py").packet()
+    assert "owner_hurry.plan_gate_decision" in text.split("## What the books say about the files this plan declares", 1)[1]
+    names = _touched_names(["ouroboros/owner_hurry.py", "ouroboros/loop.py"])
+    assert _mentions("`owner_hurry.plan_gate_decision` and `owner_hurry.py`", names) == (1, 1)
+    assert _mentions("the loop. It ends; `loop.run` too, and my_owner_hurry.gate", names) == (0, 0)
 
 
 def test_a_plan_that_declares_nothing_gets_what_every_body_plan_is_held_to_and_is_told_so():
@@ -102,6 +115,11 @@ def test_a_small_packet_leaves_a_chapter_out_by_name_and_keeps_its_sections_that
     assert f"`{SECOND}`" in prompts.pack.left_out(small)
     assert f"Left out of this packet for room: `{SECOND}`" in small
     assert f'## `{SECOND}`, section "' in small, "what its sections say of these files still rides"
+    many = _prompts(*(f"ouroboros/tools/plan_{name}.py" for name in ("ask", "dialogue", "evidence", "packet", "review", "spec")),
+                    "ouroboros/loop.py", "supervisor/workers.py", "web/app.js")
+    least, whole = len(many.packet(0)), len(many.packet())
+    for room in range(least, whole, (whole - least) // 60):  # one character over the room loses the seat its place
+        assert len(many.packet(room)) <= room, room
 
 
 def test_a_packet_seat_with_a_272k_window_takes_a_plan_that_changes_the_body(monkeypatch):

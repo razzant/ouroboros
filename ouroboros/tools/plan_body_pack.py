@@ -78,13 +78,15 @@ def _body_path(root: pathlib.Path, declared: Any) -> str:
 
 def plan_sources(root: pathlib.Path, architecture: Any, handbook: Any, manifest: Any,
                  affected_paths: Iterable[Any]) -> tuple[tuple, tuple, list]:
-    """``(floor, chosen, unknown)``: ``CONTRACT_CHAPTERS``; what the books say about the declared files, the most needed
-    first; the declared paths they say nothing about.
+    """``(floor, chosen, gaps)``: ``CONTRACT_CHAPTERS``; what the books say about the declared files, the most needed
+    first; a sentence for each thing the books lack or leave to a manual of its own.
 
     The chapters that own a file come first, whole. A declared chapter owns itself; any other path has the manuals that
     ``ouroboros/domains.toml`` ``[references]`` names for it, the first of them before the others. Then come the sections
     of other Architecture chapters that name a declared file, the match a packet reviewer of a change gets
     (``governance_context._architecture_units``). A book of one physical file is the floor itself: nothing to choose."""
+    from ouroboros.code_shape_facts import is_test_source
+
     if architecture.legacy:
         entry = architecture.entrypoint
         return (BookSource(entry.source_path, "", entry.text, "the whole book, one file"),), (), []
@@ -98,13 +100,10 @@ def plan_sources(root: pathlib.Path, architecture: Any, handbook: Any, manifest:
     owners = {path: [path] if path in chapters else [manual for manual in (manifest.manuals_for(path) if manifest else ())
                                                      if manual in chapters] for path in paths}
     names = {path: _touched_names([path]) for path in paths}  # none for a folder, whose name is a common word
-    sections = []
-    for (listing, *_order), address, text, _why in _architecture_units(
-            architecture.chapters, [group for found in names.values() for group in found], resident_selectable=False)[0]:
-        path, title = address.split("#", 1)
-        count = sum(bool(_mentions(text, group)[0]) for group in names.values())
-        sections.append(source(path, text, f"{'its rows name' if listing else 'names'} {count} of the declared files",
-                               section="" if listing else title, excerpt=bool(listing)))
+    units, _skipped = _architecture_units(architecture.chapters, [group for found in names.values() for group in found],
+                                          resident_selectable=False)
+    sections = [source(path, text, why, section="" if listing else title, excerpt=bool(listing))
+                for (listing, *_order), address, text, why in units for path, title in [address.split("#", 1)]]
     first = Counter(found[0] for found in owners.values() if found)
     others = Counter(manual for found in owners.values() for manual in found[1:] if manual not in first)
     whole = [path for path, _count in (*first.most_common(), *others.most_common()) if path not in CONTRACT_CHAPTERS]
@@ -114,8 +113,22 @@ def plan_sources(root: pathlib.Path, architecture: Any, handbook: Any, manifest:
     chosen += [part for part in sections if part.path not in (*whole, *CONTRACT_CHAPTERS)]
     floor = [source(path, chapters[path].text, "every plan for the body is held to it")
              for path in CONTRACT_CHAPTERS if path in chapters]
-    return tuple(floor), tuple(chosen), [path for path in paths if not owners[path]
-                                         and not any(_mentions(part.text, names[path])[0] for part in sections)]
+
+    def listed(items: Iterable[str]) -> str:
+        return ", ".join(f"`{item}`" for item in items)
+
+    gaps = [f"This body's Architecture holds no `{path}`." for path in CONTRACT_CHAPTERS if path not in chapters]
+    unknown = [path for path in paths if not owners[path] and not is_test_source(path)
+               and not any(_mentions(part.text, names[path])[0] for part in sections)]
+    beside = dict.fromkeys(manual for path in paths if path not in chapters and manifest
+                           for manual in manifest.manuals_for(path) if manual not in chapters)
+    if unknown:
+        gaps.append(f"No chapter owns or names {listed(unknown)}.")
+    if beside:
+        gaps.append(f"These files also have manuals of their own, not carried here: {listed(beside)}.")
+    if not paths:
+        gaps.append("This ask declares no file of the body, so no chapter was chosen for it.")
+    return tuple(floor), tuple(chosen), gaps
 
 
 @dataclass(frozen=True)
@@ -190,7 +203,7 @@ class BodyPack:
                 inline.append(source)
                 room = None if room is None else room - size
             else:
-                left_out.append(source)
+                left_out += [source] if source in self.chosen else []  # its parts add no names: the room counts the chosen
                 queue[:0] = source.parts
         return self._texts(inline, left_out, managed)
 
@@ -246,12 +259,5 @@ def body_governance(system_root: Any, read_text: Callable[[pathlib.Path, str], s
         except (OSError, ValueError, KeyError) as exc:
             gaps.append(f"The table of owning chapters could not be read ({exc}), so only sections that name a declared "
                         "file were chosen.")
-    floor, chosen, unknown = plan_sources(root, book, handbook, manifest, affected_paths)
-    if not book.legacy:
-        held = {source.path for source in floor}
-        gaps += [f"This body's Architecture holds no `{path}`." for path in CONTRACT_CHAPTERS if path not in held]
-        if unknown:
-            gaps.append("No chapter owns or names " + ", ".join(f"`{path}`" for path in unknown) + ".")
-        elif not chosen:
-            gaps.append("This ask declares no file of the body, so no chapter was chosen for it.")
-    return BodyPack(root, bible, floor, chosen, tuple(gaps), read_text(root, "docs/DESIGN.md") or None, book, handbook)
+    floor, chosen, lacking = plan_sources(root, book, handbook, manifest, affected_paths)
+    return BodyPack(root, bible, floor, chosen, (*gaps, *lacking), read_text(root, "docs/DESIGN.md") or None, book, handbook)

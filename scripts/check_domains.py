@@ -215,7 +215,9 @@ def render_domain_map(manifest: Manifest) -> str:
 
 def reference_findings(manifest, root: pathlib.Path) -> list[str]:
     """``[references]``: every domain names its owning manuals, each an existing file; a
-    non-domain key is an existing path prefix. The ``module_map`` lookup reads this table."""
+    non-domain key is an existing path prefix; every Architecture chapter but the module directory
+    has a row that names it, or no change would be told of it. The ``module_map`` lookup and the
+    council on a plan read this table."""
     findings = [f"references: domain {d} has no [references] row" for d in sorted(manifest.domains)
                 if not manifest.references.get(d)]
     for key, paths in sorted(manifest.references.items()):
@@ -223,6 +225,10 @@ def reference_findings(manifest, root: pathlib.Path) -> list[str]:
             findings.append(f"references: key {key!r} is neither a domain nor an existing path")
         findings.extend(f"references: {key!r} names a missing manual {ref}"
                         for ref in paths if not (root / ref).is_file())
+    named = {ref for paths in manifest.references.values() for ref in paths}
+    findings.extend(f"references: no row names the chapter {chapter}" for chapter in sorted(
+        path.relative_to(root).as_posix() for path in (root / "docs" / "architecture").glob("*.md"))
+        if chapter not in named and not chapter.endswith("-module-directory.md"))
     return findings
 
 

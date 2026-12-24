@@ -31,7 +31,7 @@ BOOKS = {
                                '[modules]\n"ouroboros/loop.py" = "D01"\n'),
 }
 OWNED = f"## `{OWNER}`: owns 1 of the declared files"
-BESIDE = '## `docs/architecture/06-other.md`, section "Beside": names 1 of the declared files'
+BESIDE = '## `docs/architecture/06-other.md`, section "Beside": mentions 1 touched file(s), 1 time(s)'
 
 
 @pytest.fixture
@@ -82,6 +82,17 @@ def test_a_later_revision_that_declares_another_file_changes_what_the_council_re
     assert OWNED in second and "NOT NEEDED." not in second
     shared = first[:first.index("## What the books say about the files this plan declares")]
     assert second.startswith(shared)  # what every plan carries stays one cached prefix
+
+
+def test_an_ask_whose_book_cannot_be_assembled_calls_nobody_and_writes_nothing(council):
+    (council.system / OWNER).unlink()
+    substrate = council.install({})
+    ctx = council.make_ctx(active_workspace=False)
+    _call(ctx, goal="Ship it", done_when=[{"id": "c1", "claim": "it ships", "support": "run it"}],
+          affected_paths=["ouroboros/loop.py"], plan="One step.")
+    text, _result = _call(ctx, ask="council")
+    assert "PLAN_ASK_PACK_INCOMPLETE" in text and "could not be assembled" in text
+    assert substrate.calls == [] and _record(council)["asks"] == []
 
 
 def test_a_window_too_small_for_what_every_plan_is_held_to_is_refused_and_shrinks_nobody(council, monkeypatch):

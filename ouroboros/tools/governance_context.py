@@ -235,8 +235,8 @@ def _normalize(path: Any) -> str:
 
 
 def _touched_names(touched_paths: Optional[Iterable[Any]]) -> tuple[tuple[re.Pattern, ...], ...]:
-    """One group per touched file: its repo-relative path and its basename, each compiled once as a token
-    matcher (a broad change matches hundreds of names against every candidate text).
+    """One group per touched file: its repo-relative path, its basename and a Python module's member as the books write
+    it, each compiled once as a token matcher (a broad change matches hundreds of names against every candidate text).
 
     Directory prefixes are deliberately absent — ``web/`` or ``ouroboros/``
     would match nearly every chapter and so select nothing."""
@@ -248,8 +248,10 @@ def _touched_names(touched_paths: Optional[Iterable[Any]]) -> tuple[tuple[re.Pat
             continue
         seen.add(rel)
         base = rel.rsplit("/", 1)[-1]
-        groups.append(tuple(re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])")
-                            for name in ((rel,) if base == rel else (rel, base))))
+        stem, _dot, suffix = base.rpartition(".")  # a stem of one word is a common word: ``owner_hurry.gate``, never ``loop.x``
+        member = [rf"{re.escape(stem)}\.(?!py\b)[A-Za-z_]\w*"] if suffix == "py" and "_" in stem.strip("_") else []
+        groups.append(tuple(re.compile(rf"(?<![A-Za-z0-9_-])(?:{name})(?![A-Za-z0-9_-])")
+                            for name in (*dict.fromkeys((re.escape(rel), re.escape(base))), *member)))
     return tuple(groups)
 
 
