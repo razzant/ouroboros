@@ -38,8 +38,8 @@ UNREADABLE_WORDS = ("Saved provider preferences for OpenRouter can't be read, an
                     "no conversation is sent there. Clear them in Dashboard › Costs › Provider preferences and tell Ouroboros again "
                     "what you still want, or repair state/serving_preferences.json.")
 ROW_UNUSABLE_WORDS = ("This version can't use the provider preference saved for this model, and it may limit who receives your "
-                      "messages. Clear it in Dashboard › Costs › Provider preferences and tell Ouroboros again what you still "
-                      "want, or repair state/serving_preferences.json.")
+                      "messages. Update Ouroboros, or clear it in Dashboard › Costs › Provider preferences and tell Ouroboros "
+                      "again what you still want.")
 
 log = logging.getLogger(__name__)
 
