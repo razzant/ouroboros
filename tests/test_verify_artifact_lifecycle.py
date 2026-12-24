@@ -22,7 +22,7 @@ def _ctx(tmp_path):
 
 def test_observation_reconciles_on_all_paths_before_the_review_display_limit(tmp_path):
     from ouroboros.outcomes import read_verification_receipts
-    from ouroboros.review_evidence import _accept_verification_summary
+    from ouroboros.review_evidence_sections import _accept_verification_summary
     from ouroboros.tools.verify import _verify_and_record
 
     ctx, work = _ctx(tmp_path)
@@ -123,7 +123,7 @@ def test_observation_keeps_a_spaces_only_name_as_one_exact_name(tmp_path):
     """Spaces are filename bytes: a file named by them is observed and recorded exactly beside an ordinary file, in the
     receipt and its reviewer identity. Absent, that exact name is the missing one; the empty string alone names nothing."""
     from ouroboros.outcomes import read_verification_receipts
-    from ouroboros.review_evidence import _accept_verification_summary
+    from ouroboros.review_evidence_sections import _accept_verification_summary
     from ouroboros.tools.verify import _verify_and_record
 
     ctx, work = _ctx(tmp_path)
@@ -415,7 +415,7 @@ def test_ledger_preserves_verification_receipt_criterion_id():
 
 
 def test_acceptance_summary_surfaces_missing_after():
-    from ouroboros.review_evidence import _accept_verification_summary
+    from ouroboros.review_evidence_sections import _accept_verification_summary
 
     summary = _accept_verification_summary([
         {"status": "pass", "check": "a", "artifacts_missing_after": ["/work/out.so"]},
