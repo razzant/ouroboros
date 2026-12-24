@@ -47,11 +47,11 @@ from ouroboros.platform_layer import (
 )
 from ouroboros.config import SETTINGS_DEFAULTS, load_settings, runtime_environ
 from ouroboros.owned_shutdown import stop_begun, stop_deadline
+from ouroboros.server_control import panic_termination_requested
 from ouroboros.tools.process_facts import _format_process_output, _publish_unfinished_process_facts, _service_memory_note
 from ouroboros.tools.registry import ToolContext
 from ouroboros.deadline_utils import deadline_clamped_timeout_sec, deadline_expired
-from ouroboros.workspace_executor import executor_ref_from_ctx
-from ouroboros.workspace_executor import map_host_path as executor_map_host_path
+from ouroboros.workspace_executor import executor_ref_from_ctx, map_host_path as executor_map_host_path
 
 log = logging.getLogger(__name__)
 
@@ -59,7 +59,7 @@ log = logging.getLogger(__name__)
 # never take a lock: a cleanup holding ``_subprocess_lock`` cannot keep a started child unnamed.
 _active_subprocesses: set = set()
 _subprocess_lock = threading.Lock()
-_panic_requested = False
+_panic_requested = False  # Panic asked this table; one it did not find loaded reads ``panic_termination_requested``
 _spawning_subprocesses = 0  # admitted starts not yet published, or published into a stop not yet handed over
 _start_settled = threading.Condition()  # guards only that count and its admission check; never held across I/O
 _quiet_frontier: Optional[tuple[float, float]] = None  # ordinary generation deadline, time the registry settled
@@ -239,15 +239,15 @@ def tracked_start():
     global _spawning_subprocesses
     finalizing = getattr(_FINALIZING, "active", False)
     with _start_settled:
-        if _panic_requested or (not finalizing and stop_begun()):
-            raise CommandAdmissionClosed("Emergency Stop has retired command admission" if _panic_requested else
+        if (panicked := _panic_requested or panic_termination_requested()) or (not finalizing and stop_begun()):
+            raise CommandAdmissionClosed("Emergency Stop has retired command admission" if panicked else
                                          "this server generation's stop has begun: command admission is closed")
         _spawning_subprocesses += 1
     stopping: list = []
 
     def publish(proc):
         _active_subprocesses.add(proc)
-        if _panic_requested or (stop_begun() and not finalizing):
+        if _panic_requested or panic_termination_requested() or (stop_begun() and not finalizing):
             stopping.append(proc)
         return proc
 

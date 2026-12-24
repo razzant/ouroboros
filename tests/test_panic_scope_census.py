@@ -148,7 +148,7 @@ def _panic(monkeypatch, tmp_path, *, census):
     from ouroboros.startup_historical_audit import audit
 
     monkeypatch.setattr(audit, "stop", lambda: None)
-    monkeypatch.setattr("ouroboros.tools.shell.kill_all_tracked_subprocesses", lambda **kw: [])
+    monkeypatch.setattr("ouroboros.tools.shell_process.kill_all_tracked_subprocesses", lambda **kw: [])
     monkeypatch.setattr("ouroboros.workspace_executor.kill_all_foreground", lambda *a, **kw: [])
     monkeypatch.setattr("ouroboros.tools.services.kill_all_services", lambda *a, **kw: [])
     monkeypatch.setattr("ouroboros.extension_companion.panic_kill_all", lambda **kw: [])
@@ -167,8 +167,8 @@ def _panic(monkeypatch, tmp_path, *, census):
 
     started = time.monotonic()
     with pytest.raises(_ExitCalled) as exit_info:
-        server_control.execute_panic_stop(consciousness=None, kill_workers_fn=lambda **kw: None,
-                                          data_dir=tmp_path, panic_exit_code=120, log=SimpleNamespace(critical=report))
+        server_control.execute_panic_stop(None, data_dir=tmp_path, panic_exit_code=120,
+                                          log=SimpleNamespace(critical=report))
     assert exit_info.value.args == (120,)
     return diagnostics[0], time.monotonic() - started
 

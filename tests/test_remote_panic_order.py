@@ -307,7 +307,8 @@ def test_panic_asks_the_forwards_stop_beside_the_census_and_never_joins_its_remo
                 if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "request_deadline")
     census = next(index for index, (_line, call) in enumerate(attempts) if call.startswith("attempt('scope-census'"))
     request, settle = [call for _line, call in attempts if call.startswith("attempt('remote-engines'")]
-    assert request.endswith("join_request=False)") and settle.endswith("settle=True), settle=True)")
+    assert request.endswith("join_request=False)")
+    assert settle.endswith("settle=True), loads='ouroboros.remote_stops', settle=True)")
     assert attempts[census + 1][1] == settle and attempts[census + 1][0] < join
     assert any(isinstance(node, ast.If) and ast.unparse(node.test) == "not settle and join_request"
                and "request_threads.append(thread)" in ast.unparse(node) for node in ast.walk(tree))

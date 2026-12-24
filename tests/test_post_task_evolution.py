@@ -491,7 +491,7 @@ def test_execute_panic_stop_wires_owner_stop(tmp_path, monkeypatch):
     monkeypatch.setattr("multiprocessing.active_children", lambda: [])
     monkeypatch.setattr(platform_layer, "kill_process_on_port", lambda *a, **k: None)
     monkeypatch.setattr(platform_layer, "force_kill_pid", lambda *a, **k: None)
-    import ouroboros.tools.shell as _shell
+    import ouroboros.tools.shell_process as _shell
     import ouroboros.local_model as _lm
     monkeypatch.setattr(_shell, "kill_all_tracked_subprocesses", lambda *a, **k: None)
     monkeypatch.setattr(_lm, "get_manager", lambda **_: types.SimpleNamespace(stop_server=lambda: None, panic_stop=lambda **_: []))
@@ -508,8 +508,7 @@ def test_execute_panic_stop_wires_owner_stop(tmp_path, monkeypatch):
     consciousness = types.SimpleNamespace(stop=lambda: None)
     with pytest.raises(_StopPanic):
         sc.execute_panic_stop(
-            consciousness, lambda **k: None,
-            data_dir=tmp_path, panic_exit_code=99, log=logging.getLogger("panic-test"),
+            consciousness, data_dir=tmp_path, panic_exit_code=99, log=logging.getLogger("panic-test"),
         )
 
     assert saved.get("evolution_owner_stopped") is True    # durable owner-stop sentinel SET

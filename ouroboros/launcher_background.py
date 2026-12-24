@@ -726,7 +726,7 @@ class Background:
             walked.wait(CAPTURED_STOP_WAIT_SEC)
             from ouroboros.server_control import execute_panic_stop
 
-            execute_panic_stop(None, None, data_dir=DATA_DIR, panic_exit_code=PANIC_EXIT_CODE, log=log)
+            execute_panic_stop(None, data_dir=DATA_DIR, panic_exit_code=PANIC_EXIT_CODE, log=log)
 
         try:  # A main() returning at the shutdown latch must not lose the stop marker.
             threading.Thread(target=stop, name="ouroboros-indicator-panic", daemon=False).start()

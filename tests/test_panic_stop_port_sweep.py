@@ -62,7 +62,7 @@ def _harness(monkeypatch, tmp_path, *, port_kill=None):
     monkeypatch.setattr("ouroboros.claudexor_daemon.get_owned_daemon", lambda **kw: SimpleNamespace(
         panic_stop=lambda **kw: _phase("owned_daemon", **kw),
         stop_outcome=lambda: _phase("owned_daemon")))
-    monkeypatch.setattr("ouroboros.tools.shell.kill_all_tracked_subprocesses", lambda **kw: _phase("shells", **kw))
+    monkeypatch.setattr("ouroboros.tools.shell_process.kill_all_tracked_subprocesses", lambda **kw: _phase("shells", **kw))
     monkeypatch.setattr("ouroboros.workspace_executor.kill_all_foreground",
                         lambda *a, **kw: _phase("foreground", request_only=kw.get("request_only", False)))
     monkeypatch.setattr("ouroboros.tools.services.kill_all_services",
@@ -85,7 +85,7 @@ def _harness(monkeypatch, tmp_path, *, port_kill=None):
         raise _ExitCalled(code)
 
     monkeypatch.setattr(server_control.os, "_exit", exit_for_test)
-    return events, lambda **kw: _record("kill_workers", kw)
+    return events
 
 def _sentinel_listener():
     """A foreign process listening on a free loopback port; the caller stops it."""
@@ -105,12 +105,12 @@ def test_panic_sweeps_no_port_and_a_foreign_listener_survives(monkeypatch, tmp_p
     sentinel, port = _sentinel_listener()
     try:
         # The recorder forwards to the REAL primitive: the old sweep would have killed the sentinel.
-        events, kill_workers = _harness(monkeypatch, tmp_path, port_kill=platform_layer.kill_process_on_port)
+        events = _harness(monkeypatch, tmp_path, port_kill=platform_layer.kill_process_on_port)
         monkeypatch.setattr("ouroboros.gateway.host_service.host_service_port", lambda: port)
         monkeypatch.setattr(server, "DEFAULT_PORT", port)
         monkeypatch.setattr(server, "DATA_DIR", tmp_path)
         with pytest.raises(_ExitCalled) as exit_info:
-            server._execute_panic_stop(SimpleNamespace(stop=lambda: None), kill_workers)
+            server._execute_panic_stop(SimpleNamespace(stop=lambda: None))
         assert exit_info.value.args[0] == server.PANIC_EXIT_CODE
         time.sleep(0.5)
         assert sentinel.poll() is None, "Panic killed an unrelated listener by port"
@@ -129,7 +129,7 @@ def test_requests_precede_settlement_and_persistence_before_hard_exit(monkeypatc
     import server
     from ouroboros import server_control
 
-    events, kill_workers = _harness(monkeypatch, tmp_path)
+    events = _harness(monkeypatch, tmp_path)
     write = server_control._write_panic_flag
 
     def write_beside_requests(root):
@@ -142,11 +142,11 @@ def test_requests_precede_settlement_and_persistence_before_hard_exit(monkeypatc
     monkeypatch.setattr(server, "DATA_DIR", tmp_path)
     child = SimpleNamespace(pid=12345, _ouroboros_stop_backstop=None)
     monkeypatch.setattr("multiprocessing.active_children", lambda: [child])
-    monkeypatch.setattr("supervisor.worker_pool_lifecycle.kill_worker_tree",
-                        lambda pid, *, panic_process: events.append(("owned_worker_request", pid, panic_process)))
+    monkeypatch.setattr("ouroboros.platform_layer.request_process_tree_kill",
+                        lambda held: events.append(("owned_worker_request", held.pid, held)))
 
     with pytest.raises(_ExitCalled):
-        server._execute_panic_stop(SimpleNamespace(stop=lambda: None), kill_workers)
+        server._execute_panic_stop(SimpleNamespace(stop=lambda: None))
 
     names = [event[0] for event in events]
     direct_requests = {"local_model_request", "owned_daemon_request", "shells_request",
@@ -162,7 +162,6 @@ def test_requests_precede_settlement_and_persistence_before_hard_exit(monkeypatc
     assert {name for name in names if name.endswith("_settlement")} == {
         "local_model_settlement", "owned_daemon_settlement", "shells_settlement",
         "foreground_settlement", "services_settlement", "companions_settlement"}
-    assert not any(name == "kill_workers" for name in names)
     assert (tmp_path / "state" / "panic_stop.flag").read_text(encoding="utf-8") == "panic"
 
 

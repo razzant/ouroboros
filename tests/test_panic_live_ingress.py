@@ -100,7 +100,7 @@ def _exercise(surface):
     mp.setattr(audit, "stop", lambda: None)
     mp.setattr("ouroboros.local_model.get_manager", lambda **_kw: None)
     mp.setattr("ouroboros.claudexor_daemon.get_owned_daemon", lambda **_kw: None)
-    mp.setattr("ouroboros.tools.shell.kill_all_tracked_subprocesses", request_only)
+    mp.setattr("ouroboros.tools.shell_process.kill_all_tracked_subprocesses", request_only)
     mp.setattr("ouroboros.workspace_executor.kill_all_foreground", lambda *_a, **_k: [])
     mp.setattr("ouroboros.tools.services.kill_all_services", lambda *_a, **_k: [])
     mp.setattr("ouroboros.extension_companion.panic_kill_all", lambda **_kw: [])
@@ -280,7 +280,7 @@ def test_accepted_panic_claims_termination_before_starting_callback(monkeypatch,
     door.observe_owner({"initialization_id": "i", "owner_external_id": 17, "owner_external_chat_id": 23})
 
     def thread(*, target, name, daemon):
-        assert target is stop and name == "panic-ingress" and daemon is True
+        assert name == "panic-ingress" and daemon is True
 
         def start():
             assert server_control._restart_stop_requested is True
@@ -618,7 +618,7 @@ def _durable(barrier):
     mp.setattr(audit, "stop", (lambda: None) if barrier == "flush_held" else forever.wait)
     mp.setattr("ouroboros.local_model.get_manager", lambda **_kw: None)
     mp.setattr("ouroboros.claudexor_daemon.get_owned_daemon", lambda **_kw: None)
-    mp.setattr("ouroboros.tools.shell.kill_all_tracked_subprocesses", lambda **_kw: [])
+    mp.setattr("ouroboros.tools.shell_process.kill_all_tracked_subprocesses", lambda **_kw: [])
     mp.setattr("ouroboros.workspace_executor.kill_all_foreground", lambda *_a, **_k: [])
     mp.setattr("ouroboros.tools.services.kill_all_services", lambda *_a, **_k: [])
     mp.setattr("ouroboros.extension_companion.panic_kill_all", lambda **_kw: [])

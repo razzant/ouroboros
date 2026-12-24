@@ -1373,6 +1373,7 @@ def test_a_stop_or_panic_of_the_worker_leaves_no_browser_and_no_new_request(lane
     import sys
 
     from ouroboros.cancel_intents import request_cancel
+    from ouroboros.platform_layer import request_process_tree_kill
     from supervisor.worker_pool_lifecycle import kill_worker_tree
 
     copy = str(pathlib.Path(__file__).resolve().parents[1])
@@ -1396,7 +1397,7 @@ def test_a_stop_or_panic_of_the_worker_leaves_no_browser_and_no_new_request(lane
             assert lane.server.since(stopping, "/poll") == []  # nothing new between the Stop and the kill
             kill_worker_tree(worker.pid, keep_services=True)  # the cancel custody's kill
         else:
-            kill_worker_tree(worker.pid, panic_process=worker)  # the Panic request for this worker
+            request_process_tree_kill(worker)  # the Panic request for this worker
         worker.wait(10)
         killed = time.time()
         assert _settle(processes) == [], "a browser process of the stopped worker survived"

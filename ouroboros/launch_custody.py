@@ -18,6 +18,7 @@ import logging
 import pathlib
 import re
 import stat
+import sys
 import time
 from itertools import chain
 from typing import Any, Dict, List, Literal, NamedTuple, Optional, TypedDict
@@ -799,16 +800,15 @@ def panic_stop_kept(drive_root: Any) -> Dict[str, Any]:
     joined past Panic's deadline. ``completed``: every target's exit confirmed by a strict re-read of the set;
     ``unconfirmed`` names what stays recorded; ``unknown`` adds ``note``: a store, a leader or a stamp it could not
     read or write."""
-    from ouroboros import workspace_executor as executor
     from ouroboros.owned_shutdown import _stamp, _stop_records, installation_root, owned_records
     from ouroboros.process_census import launch_id
-    from ouroboros.tools import services
 
     root = installation_root(drive_root)
     rows, indexed, unknown, gaps = _kept_launches(root)
-    held = {launch_id(record.scope_marker) for record in services._SERVICES.copy().values()}
-    held |= {launch_id(record.scope_marker) for record in executor._SERVICES.copy().values()
-             if record.local_proc is not None}
+    tables = [getattr(sys.modules.get(name), "_SERVICES", {}).copy().values()  # one never loaded here holds none
+              for name in ("ouroboros.tools.services", "ouroboros.workspace_executor")]
+    held = {launch_id(record.scope_marker) for record in tables[0]}
+    held |= {launch_id(record.scope_marker) for record in tables[1] if record.local_proc is not None}
     wanted = indexed - held
     rows = [row for row in rows if "kernel_birth" in row and pc.custody_record_id(row) in wanted]
     leaders = _kept_leaders(rows)

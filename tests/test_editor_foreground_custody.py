@@ -288,7 +288,7 @@ def test_panic_does_not_wait_for_a_hung_editor_and_completes_nothing(hung_editor
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     try:
         started = time.monotonic()
-        future = pool.submit(server_control.execute_panic_stop, None, lambda **_kw: None,
+        future = pool.submit(server_control.execute_panic_stop, None,
                              data_dir=h.root, panic_exit_code=99, log=logging.getLogger("panic-editor-test"))
         with pytest.raises(SystemExit):
             future.result(timeout=10)

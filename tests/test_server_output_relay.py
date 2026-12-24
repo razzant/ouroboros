@@ -344,7 +344,7 @@ if __name__ == "__main__":
             time.sleep(0.3)
             mark(phase="panicking")
             from ouroboros.server_control import execute_panic_stop
-            execute_panic_stop(None, lambda: None, data_dir=pathlib.Path(config["data"]), panic_exit_code=99,
+            execute_panic_stop(None, data_dir=pathlib.Path(config["data"]), panic_exit_code=99,
                                log=logging.getLogger("panic"))
         threading.Thread(target=panic, daemon=True).start()
         mark(phase="exiting")
@@ -522,7 +522,7 @@ if __name__ == "__main__":
         time.sleep(0.5)
         mark(phase="panicking")
         from ouroboros.server_control import execute_panic_stop
-        execute_panic_stop(None, lambda: None, data_dir=pathlib.Path(config["data"]), panic_exit_code=99,
+        execute_panic_stop(None, data_dir=pathlib.Path(config["data"]), panic_exit_code=99,
                            log=logging.getLogger("panic"))
 '''
 

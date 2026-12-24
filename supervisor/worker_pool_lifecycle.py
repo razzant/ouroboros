@@ -740,8 +740,8 @@ def _release_booting_slot(
     })
 
 
-def kill_worker_tree(pid: int, *, keep_services: bool = False, kept: Any = None, panic_process=None):
-    """The ONE worker process-tree kill, for every teardown and backstop.
+def kill_worker_tree(pid: int, *, keep_services: bool = False, kept: Any = None):
+    """The ONE worker process-tree kill, for every teardown and backstop but Panic, which asks each child it holds.
 
     A worker's tree is not the worker's property: the installation's daemon roots (``daemon``-scope
     custody rows — the shared Claudexor daemon when a task worker was the first to need it) outlive
@@ -751,14 +751,7 @@ def kill_worker_tree(pid: int, *, keep_services: bool = False, kept: Any = None,
     read); a generation change ends those services with the generation, so the pool paths leave it
     off. The platform helper applies the same retained-subtree contract on every OS.
     """
-    from ouroboros.platform_layer import kill_pid_tree, request_process_tree_kill
-    if panic_process is not None:
-        # Explicit Panic has already requested installation-owned daemon stops.
-        # The supplied multiprocessing handle proves ownership without reading
-        # custody under the pool/queue locks. Ordinary teardown is unchanged.
-        if panic_process.pid != pid:
-            raise ValueError("Panic worker identity mismatch")
-        return request_process_tree_kill(panic_process)
+    from ouroboros.platform_layer import kill_pid_tree
     from supervisor import queue as _q
 
     spared = _q._retained_daemon_pids()
