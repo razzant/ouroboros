@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from ouroboros.cli import PatchCLIError, _patch_from_result
+from ouroboros.cli import PatchCLIError, _patch_bytes_from_result
 
 
 class FilesClient:
@@ -23,5 +23,5 @@ def test_strict_patch_names_complete_file_result(manifest):
     result = {"artifact_status": "ready", "artifacts": [
         {"kind": "workspace_patch_manifest", "name": "workspace_patch.json"}]}
     with pytest.raises(PatchCLIError, match="complete files.*workspace_patch.json"):
-        _patch_from_result(FilesClient(manifest), "task-a", result, strict=True)
-    assert _patch_from_result(FilesClient(manifest), "task-a", result, strict=False) == ""
+        _patch_bytes_from_result(FilesClient(manifest), "task-a", result, strict=True)
+    assert _patch_bytes_from_result(FilesClient(manifest), "task-a", result, strict=False) == b""

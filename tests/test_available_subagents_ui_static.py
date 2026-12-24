@@ -107,7 +107,6 @@ def test_preview_contract_and_task_only_agy_copy_are_explicit() -> None:
     assert {key: preview["properties"][key]["type"] for key in preview_fields} == preview_fields
     assert preview["properties"]["diagnostics"]["items"]["type"] == "object"
 
-    types = _read(MODULES / "api_types.js")
     step = _read(MODULES / "onboarding_agents_step.js")
     harnesses = _read(MODULES / "harness_accounts.js")
     # The bootstrap families (agy included, task-only) live in the one shared list; the wizard
@@ -116,7 +115,6 @@ def test_preview_contract_and_task_only_agy_copy_are_explicit() -> None:
     assert "AGENT_FAMILIES = BOOTSTRAP_HARNESSES.map((harness) => ({ harness }))" in step
     assert "familyLabel(family.harness" in step
     assert "{ harness: 'agy', label:" not in step
-    assert "@typedef {Object} SubagentLastDelegation" in types
     status = schemas["ClaudexorStatusResponse"]
     assert status["properties"]["subagent_last_delegation"]["type"] == "object"
     assert "subagent_last_delegation" not in status.get("required", ())

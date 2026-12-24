@@ -36,14 +36,23 @@ may be decimal strings. content.query accepts uri, projection, selection,
 selection_args, sort, offset and limit (default 100, no silent clipping).
 content.call accepts uri, method, arg, extras; insert/update accept typed values;
 update/delete accept selection/selection_args. content.read uses uri, offset,
-length (default 65536); content.write requires uri, mode and data_base64.
+length (default 65536, at most 2097152 bytes in one answer) and answers next_offset,
+the offset of the next page, or null at the end. --output FILE follows the pages
+and writes the whole file into FILE, a long video included; a run that is killed
+leaves its share in FILE.<its pid>.part, which nothing removes. To find a video:
+{"method":"content.query","params":{"uri":"content://media/external/video/media",
+"projection":["_id","_display_name","_size"],"sort":"date_added DESC","limit":5}};
+a row's own uri is that address with /<its _id> after it.
+content.write requires uri, mode and data_base64.
 Paging is not a database snapshot. Provider access uses the host app's grants.
 Transport loss after sending means an unknown outcome: inspect before retrying.
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -110,19 +119,50 @@ def call(request: dict, address: str, timeout: float, *, ensure_host: bool = Fal
             "retry_automatically": False}}
 
 
+def read_to(output: Path, request: dict, address: str, timeout: float, *, ensure_host: bool = False) -> dict:
+    """The whole source, page by page; FILE appears, or is replaced, only when everything has arrived."""
+    params = request.get("params") if isinstance(request, dict) else None
+    if not isinstance(params, dict) or request.get("method") != "content.read" or {"offset", "length"} & params.keys():
+        raise ValueError("--output takes a content.read request without offset and length: it writes the whole source")
+    if output.is_dir():  # said before the first page, not after the last
+        raise IsADirectoryError(f"FILE is a folder: {output}")
+    params = {**params, "length": 2 * 1024 * 1024}
+    part, written = output.with_name(f"{output.name}.{os.getpid()}.part"), 0
+    try:
+        with part.open("wb") as stream:
+            while True:
+                response = call({**request, "params": params}, address, timeout, ensure_host=ensure_host)
+                if not response["ok"]:
+                    return response
+                page = response["result"]
+                written += stream.write(base64.b64decode(page["data_base64"]))
+                if page["next_offset"] is None:
+                    break
+                params["offset"] = page["next_offset"]
+        os.replace(part, output)
+    finally:
+        part.unlink(missing_ok=True)
+    return {"id": response["id"], "ok": True, "result": {"source_uri": page["source_uri"], "output": str(output),
+                                                         "written_bytes": written}}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--request", type=Path, help="JSON request file; default: stdin")
     parser.add_argument("--socket", default="@ai.ouroboros.android.rpc", help="@abstract-name or filesystem socket; host service must be running")
     parser.add_argument("--timeout", type=float, default=60, help="Socket inactivity timeout in seconds; not cancellation")
-    args = parser.parse_args()
+    parser.add_argument("--output", type=Path, metavar="FILE", help="With content.read, without offset and length: write the whole file here, page by page")
+    args, saving = parser.parse_args(), False
     try:
         if args.timeout <= 0:
             raise ValueError("--timeout must be positive")
         request = json.loads(args.request.read_text() if args.request else sys.stdin.read())
-        response = call(request, args.socket, args.timeout, ensure_host=True)
+        saving = args.output is not None  # from here an unusable file is FILE, not the request
+        response = (read_to(args.output, request, args.socket, args.timeout, ensure_host=True) if args.output
+                    else call(request, args.socket, args.timeout, ensure_host=True))
     except (OSError, ValueError) as error:
-        response = {"ok": False, "error": {"type": type(error).__name__, "message": str(error), "outcome": "not_dispatched"}}
+        response = {"ok": False, "error": {"type": type(error).__name__, "message": str(error),
+            "outcome": "not_saved" if saving and isinstance(error, OSError) else "not_dispatched"}}
     print(json.dumps(response, ensure_ascii=False, allow_nan=False))
     return 0 if response["ok"] else 1
 
