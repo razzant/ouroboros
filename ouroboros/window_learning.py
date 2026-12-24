@@ -327,8 +327,7 @@ def leave_nano(ctx) -> None:
     from ouroboros.capability_evidence import is_known
     from ouroboros.loop_model_call import _route_now
 
-    plan = ctx.context_fit_plan
-    if ctx.active_context_mode != "nano" or in_walk(ctx) or step_route(plan) == ctx.accumulated_usage.get(NANO_STEP_KEY):
+    if ctx.active_context_mode != "nano" or in_walk(ctx) or step_route(plan := ctx.context_fit_plan) == ctx.accumulated_usage.get(NANO_STEP_KEY):
         return
     route = dict(model=ctx.active_model, use_local=ctx.active_use_local, **sent_as(ctx, ctx.tools, plan))
     if low_unasked(plan, ctx.accumulated_usage, ctx.messages, lambda: is_known(_route_now(plan, ctx.tools, **route)[1], require_fresh=True)):
