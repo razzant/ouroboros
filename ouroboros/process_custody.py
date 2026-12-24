@@ -43,7 +43,6 @@ from ouroboros.platform_layer import (
     pid_is_alive,
     process_command,
     process_group_id,
-    process_plain_command,
     process_start_date,
     process_start_time,
     process_start_time_legacy,
@@ -112,11 +111,6 @@ def _live_cmd_sha256(pid: int) -> str:
     if not command:
         return ""
     return hashlib.sha256(command.encode("utf-8", errors="replace")).hexdigest()
-
-
-def _plain_cmd_sha256(pid: int) -> str:
-    command = process_plain_command(pid)
-    return hashlib.sha256(command.encode("utf-8", errors="replace")).hexdigest() if command else ""
 
 
 def process_fingerprint(pid: int, cmd: Any = None) -> Dict[str, str]:
@@ -266,9 +260,9 @@ def _recorded_identity(entry: Dict[str, Any]) -> tuple[Optional[bool], Dict[str,
 
     Two validated births of one kind settle it alone: an ``exec`` changes the command, never the birth. A row an older
     release wrote on a Mac holds only ``ps``'s date, and ticks without a boot id come round again after a reboot. Such a
-    birth needs the command beside it, to prove the process as much as to refute it; ``ps`` spells both in the asker's
-    language and zone, so each is compared in this process's spelling and in the plain one, and another process is
-    told only where a date was recorded, both were read and neither agrees."""
+    birth needs the command beside it, to prove the process as much as to refute it. ``ps`` spells the date in the
+    asker's language and zone, so it is compared in this process's spelling and in the plain one; another process is
+    told only where a date was recorded, both spellings were read, and neither the date nor the command agrees."""
     pid = int(entry.get("pid") or 0)
     recorded = entry.get("fingerprint") if isinstance(entry.get("fingerprint"), dict) else {}
     birth, date, command = (str(recorded.get(key) or "") for key in ("start_time_boot", "start_time", "cmd_sha256"))
@@ -283,12 +277,10 @@ def _recorded_identity(entry: Dict[str, Any]) -> tuple[Optional[bool], Dict[str,
     measured["cmd_sha256"] = _live_cmd_sha256(pid)
     if not command or not measured["cmd_sha256"]:
         return None, measured, []
-    commanded = command == measured["cmd_sha256"] or bool(dates) and command == _plain_cmd_sha256(pid)
-    if same or live in (birth, date) or date in dates:
-        return True if commanded else None, measured, []
-    if dates and all(dates) and not commanded:
+    dated, commanded = bool(same or live in (birth, date) or date in dates), command == measured["cmd_sha256"]
+    if not dated and not commanded and dates and all(dates):
         return False, measured, ["start_time", "cmd_sha256"]
-    return None, measured, []
+    return True if dated and commanded else None, measured, []
 
 
 def process_fingerprint_matches(entry: Dict[str, Any], *, require_measured: bool = False) -> bool:

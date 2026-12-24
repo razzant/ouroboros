@@ -33,24 +33,17 @@ def proc_start_ticks(pid: int) -> int:
         return 0
 
 
-def _ps(pid: int, field: str, *, plain: bool = False) -> str:
-    """One field of one process. ``plain``: asked in the C locale without ``TZ``, so one text whoever asks."""
-    env = {**{key: value for key, value in os.environ.items() if key != "TZ"}, "LC_ALL": "C"} if plain else None
+def _ps_start(pid: int, env: dict | None = None) -> str:
     try:
-        out = subprocess.run(["ps", "-ww", "-o", field, "-p", str(pid)], capture_output=True, text=True, timeout=5, env=env)
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5, env=env)
     except Exception:
         return ""
     return (out.stdout or "").strip() if out.returncode == 0 else ""
 
 
 def process_start_date(pid: int) -> str:
-    """``ps``'s own date of a start, in its plain spelling."""
-    return _ps(pid, "lstart=", plain=True)
-
-
-def process_plain_command(pid: int) -> str:
-    """The command line in ``ps``'s plain spelling: every other language escapes a letter outside ASCII its own way."""
-    return _ps(pid, "command=", plain=True)
+    """``ps``'s own date of a start, asked in the C locale without ``TZ``: one text whoever asks."""
+    return _ps_start(pid, {**{key: value for key, value in os.environ.items() if key != "TZ"}, "LC_ALL": "C"})
 
 
 def process_start_time_legacy(pid: int) -> str:
@@ -62,7 +55,7 @@ def process_start_time_legacy(pid: int) -> str:
         return ""
     if platform.IS_WINDOWS:
         return platform.process_start_time(pid)
-    return _ps(pid, "lstart=") or str(proc_start_ticks(pid) or "")
+    return _ps_start(pid) or str(proc_start_ticks(pid) or "")
 
 
 def windows_process_observation(pid: int) -> tuple[str | None, bool | None]:

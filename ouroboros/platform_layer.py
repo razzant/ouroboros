@@ -23,7 +23,7 @@ from ouroboros import platform_tcp_owner as windows_tcp_owner  # noqa: F401 — 
 from ouroboros.platform_process_target import (  # noqa: F401 — platform facade
     capture_process_stop_target, observe_child_exit, retained_child_group, job_members_running, release_job_members,
     linux_process_stat, proc_start_ticks as _proc_start_ticks, windows_process_observation,
-    process_plain_command, process_start_date, process_start_time_legacy,
+    process_start_date, process_start_time_legacy,
 )
 
 log = logging.getLogger(__name__)

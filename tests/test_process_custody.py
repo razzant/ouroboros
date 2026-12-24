@@ -1630,8 +1630,7 @@ def test_what_each_recorded_form_can_tell(tmp_path, monkeypatch, live, recorded,
     proc, entry = _fingerprint_entry(tmp_path, start_time=recorded)
     try:
         assert _told(entry) is same_command
-        for name in ("_live_cmd_sha256", "_plain_cmd_sha256"):
-            monkeypatch.setattr(process_custody, name, lambda pid: "another")
+        monkeypatch.setattr(process_custody, "_live_cmd_sha256", lambda pid: "another")
         assert _told(entry) is another_command
         monkeypatch.setattr(process_custody, "_live_cmd_sha256", lambda pid: "")  # unread
         assert _told(entry) is (same_command if same_command == another_command else None)
