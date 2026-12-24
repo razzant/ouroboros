@@ -1,6 +1,6 @@
 # 3.2 Settings and Accounts
 
-This chapter describes the pages where my human sets me up, connects agent accounts, picks reviewers and prepares a Windows computer for connections.
+Here my human sets me up and connects accounts and reviewers.
 
 ### Settings and onboarding
 

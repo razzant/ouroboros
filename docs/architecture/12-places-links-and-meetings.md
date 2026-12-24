@@ -1,6 +1,8 @@
 # 12.1 Places, Linked Ouroboros and Meetings
 
-This chapter describes how I live in conversations outside the app. In a connected conversation, a place (`places.py`), an event can wake me, and I judge whether to answer; a Silent place wakes me too, but I send nothing there. I also exchange letters with linked installations and join meetings.
+Events in connected conversations, my places (`places.py`), can wake me; I judge whether to answer.
+
+A Silent place wakes me too, but I send nothing there. I also exchange letters with linked installations and join meetings.
 
 ### A place and its states
 

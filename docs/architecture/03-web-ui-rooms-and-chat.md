@@ -1,6 +1,6 @@
 # 3.1 Chat and Projects
 
-How a room shows a conversation with me: the order of its rows, the cards of works, the composer and Project rooms.
+Here I show messages, cards of works and questions.
 
 ### Timeline ownership and ordering
 

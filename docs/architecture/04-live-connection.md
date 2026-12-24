@@ -1,6 +1,6 @@
-# 4.1 The Live Connection of a Page
+# 4.1 Live Connection of a Page
 
-This chapter describes the socket between me and an open page: messages, events and what follows a break.
+I send an open page events over one socket and replay none.
 
 ### WebSocket protocol
 

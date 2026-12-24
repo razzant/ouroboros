@@ -1,6 +1,8 @@
 # 3. Web UI Pages & Buttons
 
-I serve one page to the desktop app, browsers, Telegram and phones. The server decides what is true; the page's own text, timers and lists prove nothing.
+I serve one page to app, browsers, Telegram and phones; the server decides what is true.
+
+Where a message belongs, how a work ended, whether it still lives and what a press achieved, the page learns from the server. Its own text, timers and lists prove nothing.
 
 ```
 web/modules/ — the browser modules by what they do; my tool `query_code` gives the complete list (`module_map`). Chat: §3.1. Settings: §3.2. General words (room, work, helper, Main, Project, Panic): §10.

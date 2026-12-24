@@ -1,6 +1,8 @@
 # 13. External Skills Layer
 
-Skills give me new instructions, scripts, tools and screens. I find them with `skill_search`, add them with `skill_install` and have them checked with `skill_review`. Switching one on does not by itself let it run.
+Skills give me new tools, scripts and screens. I find them with `skill_search`, add them with `skill_install` and have them checked with `skill_review`.
+
+Switching a skill on does not by itself let it run ("Skill gates").
 
 ### Finding and using a skill
 

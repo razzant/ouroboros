@@ -13,7 +13,7 @@ Keep three layers current: **Structural** components, modules, endpoints, flows 
 - [3.1 Chat and Projects](architecture/03-web-ui-rooms-and-chat.md)
 - [3.2 Settings and Accounts](architecture/03-web-ui-settings-and-accounts.md)
 - [4. Server API Endpoints](architecture/04-server-api-endpoints.md)
-- [4.1 The Live Connection of a Page](architecture/04-live-connection-of-a-page.md)
+- [4.1 Live Connection of a Page](architecture/04-live-connection.md)
 - [5. Supervisor Loop](architecture/05-supervisor-loop.md)
 - [6.1 Agent Core — Loop, Tools & Safety](architecture/06-1-loop-tools-and-safety.md)
 - [6.2 Agent Core — Model Calls, Usage & Budget](architecture/06-2-model-calls-and-budget.md)

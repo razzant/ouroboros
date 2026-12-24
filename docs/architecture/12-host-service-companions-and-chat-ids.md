@@ -1,6 +1,8 @@
 # 12. Host Service, Companion Processes, and Chat IDs
 
-This chapter covers how skills and the processes they run reach me through the local Host Service, and how a message is addressed to one chat: Main, a Project, an outside conversation, the hidden chat or a chat between agents.
+Skills and their processes reach me here, and every message goes to one chat.
+
+That chat is Main, a Project, an outside conversation, the hidden chat or a chat between agents ("Chat ID types and direct lanes").
 
 ### Host Service boundary
 

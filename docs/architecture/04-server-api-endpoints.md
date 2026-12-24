@@ -1,6 +1,6 @@
 # 4. Server API Endpoints
 
-This chapter lists the routes by which the interface, the CLI, my skills and another Ouroboros reach me.
+The page, CLI and skills reach me by these routes.
 
 ### Who is let in
 

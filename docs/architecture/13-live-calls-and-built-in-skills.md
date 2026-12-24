@@ -1,6 +1,6 @@
 # 13.1 Built-in Skills and Live Calls
 
-This chapter describes the skills that come with me: a bridge to Telegram, control of a desktop, letters to other coding agents and live calls.
+With me come Telegram, desktop control, letters to coding agents and live calls.
 
 ### Telegram built-in
 
