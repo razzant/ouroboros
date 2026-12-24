@@ -178,8 +178,8 @@ def _scope(root: Path, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]],
                           for room, held in _by_room(taken).items()}} if entries else {})}
 
 
-def _answer(ctx: Any, result: PublishResult, store: ChronicleStore, standing: Iterable[Any] = (), offers: Iterable[Any] = ()) -> str:
-    """The reply of a saved (or repeated) telling, from its committed record, what it left ``standing`` and the ``offers`` it took."""
+def _answer(ctx: Any, result: PublishResult, store: ChronicleStore, standing: Iterable[Any] = ()) -> str:
+    """The reply of a saved (or repeated) telling, from its committed record and what it left ``standing``."""
     record = result.record or {}
     over, offer = record["over"], bool((record.get("metadata") or {}).get("candidate"))
     repeated = None
@@ -191,9 +191,7 @@ def _answer(ctx: Any, result: PublishResult, store: ChronicleStore, standing: It
     return _published(ctx, result, offer=offer or None, repeated=repeated, records=len(over["tellings"]), cites=len(record.get("cite") or ()),
                       rows=sum(not str(ref).startswith("note:") for refs in over["rooms"].values() for ref in refs),
                       rooms=sorted(over["rooms"]), left=over.get("left"), through_gist=over.get("through_gist"),
-                      effect=receipts.fold_receipt(record, lambda: [
-                          *receipts.telling_lines(record), *receipts.owner_lines(standing, record),
-                          *(line for offer in offers for line in receipts.owner_lines((), offer))],
+                      effect=receipts.fold_receipt(record, lambda: receipts.telling_lines(record) + receipts.owner_lines(standing, record),
                                                    (lambda: receipts.OFFERED) if offer else (lambda: receipts.CLOSE)))
 
 
@@ -334,14 +332,11 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         if unread:
             left.setdefault("unread", []).append({"room": room, "count": unread, "unit": "record",
                                                   "reader": f"memory_read(room_id='{room}', members=true)"})
-    offers = [found for found in held_records if found["id"] in accept]
-    offered = coverage.claims(root, offers, lineage)
+    if hidden := [each for found in held_records if found["id"] in accept for each in coverage.untold(root, found, lineage)]:
+        return _refused(ctx, "hides_untold", HIDES_UNTOLD, untold=hidden)
     taken, standing, quotes, fact = coverage.owner_words(
-        root, author, lineage, [*sorted_rows[coverage.READ], *sorted_rows[coverage.GIST], *offered], quotes=quotes, told=told,
+        root, author, lineage, sorted_rows[coverage.READ] + sorted_rows[coverage.GIST], quotes=quotes, told=told,
         held=held_records, unread=sorted_rows[coverage.UNREAD])
-    if loose := [each for each in offered if each in standing]:
-        return _refused(ctx, "hides_untold", HIDES_UNTOLD, untold=[chat_chain.format_address(entry[0]) for _room, entry in loose])
-    taken = [each for each in taken if each not in offered]
     for room, entries in _by_room(taken).items():
         rooms_out[room] = [entry[0]["row_sha256"] for entry in entries] + rooms_out.get(room, [])
     # To stand over a record and to cite it are opposite instructions; neither is dropped for the other, however
@@ -389,4 +384,4 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
                   "terminal_after_pos": ends, **chronicle_lead_metadata()})
     if not result.ok and result.reason in ("already_sealed", "already_held") and not retried:
         return write_telling(ctx, root, store, author, a, retried=True)  # another writer took something meanwhile
-    return _answer(ctx, result, store, standing, offers) if result.ok else _published(ctx, result)
+    return _answer(ctx, result, store, standing) if result.ok else _published(ctx, result)

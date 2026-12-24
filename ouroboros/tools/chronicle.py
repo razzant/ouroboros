@@ -67,7 +67,7 @@ from ouroboros.dialogue_provenance import (memory_row_header, quote_parts, quote
 from ouroboros.knowledge import focus_signature
 from ouroboros.mark_anchors import anchor_problem, describe as describe_anchor
 from ouroboros import memory_fold_receipt as receipts
-from ouroboros.memory_coverage import RUNNING_LEFT, NotShown, bound, claims, foldable, owner_words
+from ouroboros.memory_coverage import RUNNING_LEFT, NotShown, bound, foldable, owner_words, untold
 from ouroboros.memory_reading import note_listed, note_node, note_read, record_of, row_window_fingerprint
 from ouroboros.memory_view_account import kept_quotes, quote_line, selection_facts, source_change_lines, told_by
 from ouroboros.store import StoreError
@@ -253,8 +253,8 @@ def _write_decision(ctx: Any, root: Path, store: ChronicleStore, author: Dict[st
             return _refused(ctx, "not_read", "Nothing was decided: an offer takes what it names once accepted, and it "
                             "is accepted only by a focus that read it; read it with memory_read(node_id=…) first",
                             conflict_ids=[item["id"] for item in unread], left={"unread": unread})
-        if loose := claims(root, pending, row_lineage(root)):
-            return _refused(ctx, "hides_untold", HIDES_UNTOLD, untold=[chat_chain.format_address(entry[0]) for _room, entry in loose])
+        if hidden := [each for found in pending for each in untold(root, found, row_lineage(root))]:
+            return _refused(ctx, "hides_untold", HIDES_UNTOLD, untold=hidden)
     if not several:
         result = store.decide(str(a["target_id"]), a["accepted"], author, str(a["reason"] or ""))
         return _published(ctx, result, effect=receipts.fold_receipt(

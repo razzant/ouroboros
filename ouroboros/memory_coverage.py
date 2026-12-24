@@ -18,7 +18,7 @@ from functools import cache
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, TypeVar
 
 from ouroboros import chat_chain
-from ouroboros.chat_chain import format_address
+from ouroboros.chat_chain import address_text, format_address
 from ouroboros.chronicle_quotes import same_words
 from ouroboros.chronicle_rules import own_draft
 from ouroboros.chronicle_store import ChronicleStore
@@ -313,18 +313,21 @@ def open_words(root: Any, placed: Iterable[_Placed], lineage: Mapping[str, Any],
     return [(room, entry) for room, entries in rooms.items() for entry in open_candidate_rows(root, room, entries, every=every)]
 
 
-def claims(root: Any, offers: Iterable[Mapping[str, Any]], lineage: Mapping[str, Any]) -> List[_Placed]:
-    """My human's messages that offers would take from view once taken, held whole by no quote they show: offers from
-    before they stood until told, or from before their sender was confirmed as my human."""
-    from ouroboros.memory_inventory import open_room_rows
+def untold(root: Any, offer: Mapping[str, Any], lineage: Mapping[str, Any]) -> List[str]:
+    """My human's messages an offer names or hides that no quote it shows holds whole, open now or not: it was written
+    before they stood until told, or before their sender was confirmed. Taken, it would be all that is left of them."""
+    from ouroboros.memory_inventory import _room_entries
     from ouroboros.memory_members import _rooms_of
 
-    store, offers = ChronicleStore(root), list(offers)
-    rows = ((room, judged(root, {"address": address, "text": ""})[1]) for offer in offers for room, refs in _rooms_of(offer).items()
-            for address, *_facts in open_room_rows(root, room) if address["row_sha256"] in refs)
-    _taken, standing, _quotes, fact = owner_words(root, {}, lineage, rows, held=offers, quotes=[
-        quote for offer in offers for quote in (*(offer.get("quotes") or ()), *(kept_quotes(store, offer) or ()))])
-    return [*standing, *((None, judged(root, store.get(ident)["quotes"][n])[1]) for ident, n in fact.get("kept", ()))]
+    store = ChronicleStore(root)
+    rows = [(room, judged(root, {"address": address, "text": ""})[1]) for room, refs in _rooms_of(offer).items()
+            for address, *_facts in _room_entries(root, store, room) if address["row_sha256"] in refs]
+    taken, _standing, _quotes, fact = owner_words(
+        root, {}, lineage, rows, held=[store.get(ref["id"]) for ref in (offer.get("over") or {}).get("tellings", ())],
+        quotes=[*(offer.get("quotes") or ()), *(kept_quotes(store, offer) or ())])
+    known = {id(each) for each in taken}
+    return [*(format_address(each[1][0]) for each in rows if id(each) not in known),
+            *(address_text(store.get(ident)["quotes"][n]["address"]) for ident, n in fact.get("kept", ()))]
 
 
 def judged(root: Any, quote: Any) -> Tuple[str, Any, Optional[str]]:
@@ -337,7 +340,7 @@ def judged(root: Any, quote: Any) -> Tuple[str, Any, Optional[str]]:
     try:
         row, found = chat_chain.resolve_row(root, quote["address"])
         if row is None:
-            return chat_chain.address_text(quote["address"]), None, None
+            return address_text(quote["address"]), None, None
         card, typed = answered_card_source(row, root)[0], str(row.get("text") or "")
         more = (row.get("type") == "quiz_closed" or row.get("kind") == "card_input" or pressed_index(card) is not None
                 or any(row.get(key) for key in ("text_placeholder", "card_press", "card_delivery", "corpus_answer"))
@@ -375,12 +378,12 @@ def owner_words(root: Any, author: Mapping[str, Any], lineage: Optional[Mapping[
     store, lineage, mine, entries = ChronicleStore(root), lineage or {}, author.get("kind") == "mind", list(entries)
     names, said = [str(name).strip() for name in told], [(quote, *judged(root, quote)) for quote in quotes]
     his = [(format_address(entry[0]), room, entry) for room, entry in open_words(root, entries, lineage, every=True)]
-    held = [each for record in held if record for each in (  # an offer takes with it the records it names
-        *(store.get(ref["id"]) for ref in (record.get("over") or {}).get("tellings", ()) if store.holder_of(ref["id"]) is None), record) if each]
-    below = [(quote["kept"], *judged(root, quote)) for record in held  # not what a record from before this rule hid
-             if ((over := store.holder_of(record["id"])) is None or kept_quotes(store, store.get(over)) is not None)
+    below = [(quote["kept"], *judged(root, quote)) for record in held if record for over in [store.get(store.holder_of(record["id"]) or "")]
+             for left in [None if over is None or kept_quotes(store, over) is not None else [  # a holder from before this rule: what it
+                 (address_text(each["address"]), each["text"]) for each in over.get("quotes") or ()]]  # shows itself, the rest it hid
              for quote in (*({**quote, "kept": [record["id"], n]} for n, quote in enumerate(record.get("quotes") or ())),
-                           *(kept_quotes(store, record) or ())) if quote.get("speaker") == "human"]
+                           *(kept_quotes(store, record) or ()))
+             if quote.get("speaker") == "human" and (left is None or (address_text(quote["address"]), quote["text"]) in left)]
     below = [each for each in below if each[1] and (each[2] is None or whose(each[2][1], each[2][2], lineage) == "his")]
     whole = {address for _quote, address, _entry, words in said if words is not None}
     named = {address for address in (*(each[0] for each in his), *(each[1] for each in below))

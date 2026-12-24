@@ -307,7 +307,7 @@ def decision_lines(store: Any, decision: Mapping[str, Any]) -> List[str]:
     kind, ident, by = target["kind"], target["id"], draft_signer(target.get("author"))
     head = f"the {kind} {ident} by {by} (it was {prior})"
     if decision.get("accepted"):
-        return [f"accepted: {head} is accepted", *owner_lines((), target)]
+        return [f"accepted: {head} is accepted"]
     covers = target.get("covers") if isinstance(target.get("covers"), dict) else {}
     over = target.get("over") if kind == "telling" and isinstance(target.get("over"), dict) else {}
     # A telling keeps what it stands over in ``over`` (rows and notes by ref a room, records by id); a page in ``covers``.

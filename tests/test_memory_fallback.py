@@ -1064,7 +1064,8 @@ def test_a_room_of_their_words_alone_sends_the_writer_on_to_old_narrative_and_to
     assert len(llm.prompts) == 2 and not any("alpha once more" in prompt for prompt in llm.prompts)
 
 
-def test_a_sender_confirmed_as_my_human_while_light_writes_keeps_the_message_open(tmp_path, monkeypatch, light):
+@pytest.mark.parametrize("held", [False, True])
+def test_a_sender_confirmed_as_my_human_while_light_writes_keeps_the_message_open(tmp_path, monkeypatch, light, held):
     from ouroboros import places
 
     shared.world(tmp_path)
@@ -1073,9 +1074,16 @@ def test_a_sender_confirmed_as_my_human_while_light_writes_keeps_the_message_ope
     asked["transport"]["actor"]["platform_actor_id"] = "17"
     shared.append(tmp_path / "logs" / "chat.jsonl", asked, _to_ann(11, "Cancelled."))
     accounts = places.OwnerAccounts({"p": (places.OwnerAccount("17", "Ann", ""),)})
-    llm = _Light(during=lambda: monkeypatch.setattr(places, "place_owner_accounts", lambda _root: accounts))
+    def meanwhile():
+        monkeypatch.setattr(places, "place_owner_accounts", lambda _root: accounts)
+        if held:  # and another record holds the message now: it may let go before the draft is saved
+            _mind_page(tmp_path, "777", 20, 20)
+
+    llm = _Light(during=meanwhile)
     run = _run(tmp_path, llm, direct=True, trace=_shortage("777", 21, tmp_path))
     assert (run.outcome, run.kind) == ("conflict", "revision_conflict") and _drafts(tmp_path) == []
+    if held:
+        return
     # Asked again, it drafts my reply alone and leaves the message with the mind.
     assert "cancel the courier" in llm.prompts[0] and _run(tmp_path, llm, direct=True, trace=_shortage("777", 21, tmp_path)).outcome == "published"
     assert "cancel the courier" not in llm.prompts[1] and [pos for _a, _m, pos in mi.open_room_rows(tmp_path, "777")] == [20]
@@ -1095,6 +1103,24 @@ def test_replies_that_fit_together_only_by_address_are_drafted_from_the_one_that
     whole = mf._chars_measure(draft(20, None).prompt)  # a window that holds this one and not one address more
     shared.append(chat, *reports[1:])
     assert draft(23, whole).covers["rows"] == [_addresses(tmp_path)[20]["row_sha256"]]
+
+
+def test_a_reply_that_fits_whole_beside_one_address_is_not_passed_over(tmp_path):
+    """The first and the third fit nowhere; the second fits beside the first one's address and not beside two."""
+    shared.world(tmp_path)
+    store, chat = ChronicleStore(tmp_path), tmp_path / "logs" / "chat.jsonl"
+
+    def draft(newest, budget):
+        unit = next(mf.candidate_units(tmp_path, store, mi.shortage_from_trace(_shortage("778", newest, tmp_path)), allow_legacy=False))
+        return mf.build_writer_input(tmp_path, store, unit, budget_tokens=budget)
+
+    reports = [{**_to_ann(10 + n, f"{n}. " + "a long report " * size), "chat_id": 778} for n, size in enumerate((2_000, 900, 2_000))]
+    shared.append(chat, *reports[:2])
+    second = [_addresses(tmp_path)[21]["row_sha256"]]
+    roomy = draft(21, 5_000)
+    assert roomy.covers["rows"] == second
+    shared.append(chat, reports[2])
+    assert draft(22, mf._chars_measure(roomy.prompt) + 5).covers["rows"] == second  # less than one more address line
 
 
 def test_a_part_over_parts_reads_the_quotes_they_keep(tmp_path, monkeypatch, light):

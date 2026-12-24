@@ -633,7 +633,8 @@ def _page_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, b
     head, label = _head(root, _PAGE, _QUOTES), _room_label(root, unit.room_id)
     full = host_stamp(root, read["covers"]["task_ids"], rows=(item.entry for item in items))
     stamps = {entry["task_id"]: entry for entry in full["tasks"]}
-    for size in (len(items) >> k for k in range(len(items).bit_length())):  # where only addresses would fit, half of it
+    alone = (n for n, item in enumerate(items, 1) if budget is not None and measure(item.line) <= budget)
+    for size in itertools.chain([len(items)], alone):  # where only addresses would fit: up to the first row that fits whole
         n, addressed, refs = _floor(items[:size], budget, measure,
                                     lambda k, a, r: _compose(head, label, items, k, a, owners, r, stamps, tail))
         kept = [item for index, item in enumerate(items[:n]) if index not in addressed and not item.address_only]
@@ -782,8 +783,8 @@ def _publish(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, draf
                                   author=author, expected_sequence=unit.head_sequence, quotes=quotes,
                                   metadata=metadata, host_stamp=draft.stamp, quote_resolver=resolver)
     *_facts, rows = _expand(root, unit.room_id, lineage, from_addr=unit.segment.from_addr, to_addr=draft.fitted_to)
-    _taken, standing, _quotes, told = owner_words(root, author, lineage, ((unit.room_id, entry) for entry in rows))
-    if {entry[0]["row_sha256"] for _room, entry in standing}.intersection(draft.covers["rows"]):
+    taken, _standing, _quotes, told = owner_words(root, author, lineage, ((unit.room_id, entry) for entry in rows))
+    if set(draft.covers["rows"]) - {entry[0]["row_sha256"] for _room, entry in taken}:
         return refuse("revision_conflict", "a sender of these rows was confirmed as my human while Light wrote")
     metadata.update(room_label=page_room_label(root, unit.room_id, unit.segment.rows), told=told)
     return store.publish_page(room_id=unit.room_id, text=answer["text"], covers=draft.covers, author=author,

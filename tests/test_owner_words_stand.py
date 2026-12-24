@@ -220,17 +220,59 @@ def test_an_offer_that_would_close_a_message_without_a_word_about_it_is_refused(
     read(ctx, call_id="offer", node_id=offer)
     take = dict(over=[offer], accept=[offer], reason="true")
     refused = write(ctx, "decision", target_id=offer, accepted=True, reason="true") if door == "decision" else tell(ctx, text="Seen.", **take)
-    # An offer written since keeps the page's quote itself, and so does my own telling; an old one taken by a decision keeps none.
-    hidden = [_addr(old)] if (door, offered) == ("decision", "before the rule") else []
-    assert (refused["ok"], refused["reason"], refused["untold"]) == (False, "hides_untold", [_addr(his), *hidden])
+    hidden = [_addr(his), *([_addr(old)] if offered == "before the rule" else [])]  # one written since keeps the page's quote itself
+    assert (refused["ok"], refused["reason"], refused["untold"]) == (False, "hides_untold", hidden)
+    if door == "telling":  # a name or a quote on my telling would leave with it, and I have not read the message
+        assert tell(ctx, text="Seen.", told=tag(his), quotes=whole(his), **take)["reason"] == "hides_untold"
     assert sha(his) in open_in(tmp_path, room) and store.holder_of(page) is None
-    if door == "telling":  # named by the call that takes the offer, it is told by it
-        done = tell(ctx, text="Seen; the gate stays shut.", told=tag(his), **take)
-    else:  # the way the refusal gives: my own telling over the same rows and records
-        read_rows(ctx, room, his, his, "his")
-        done = tell(ctx, text="Seen; the gate stays shut.", over=[page, span(his, his, room)], told=tag(his))
+    # The way the refusal gives: my own telling over the same rows and records.
+    read_rows(ctx, room, his, his, "his")
+    done = tell(ctx, text="Seen; the gate stays shut.", over=[page, span(his, his, room)], told=tag(his))
     assert fact(tmp_path, done)["named"] == [_addr(his)] and sha(his) not in open_in(tmp_path, room)
     assert f"- kept quote (human, {_addr(old)}): {old['text']}" in block(story_of(tmp_path)[1], done["node_id"])
+
+
+def test_each_offer_answers_for_itself_whoever_holds_or_quotes_the_message_meanwhile(tmp_path, monkeypatch):
+    _install(tmp_path)
+    store, ctx, kid = ChronicleStore(tmp_path), ctx_for(tmp_path, "close001"), ctx_for(tmp_path, "kid00001", meta=CHILD)
+    mine, his = [say(tmp_path, 30 + n, f"plan {n}", direction="out") for n in range(2)], in_a_messenger(tmp_path, 32, "keep the north gate shut")
+    read_rows(ctx, 1, *mine)
+    pages = [write(ctx, "page", covers=span(row, row))["node_id"] for row in mine]
+    for n, page in enumerate(pages):
+        read(kid, call_id=f"p{n}", node_id=page)
+    read_rows(kid, 777, his, his)
+    claims = tell(kid, text="One.", over=[pages[0], span(his, his, 777)])["node_id"]  # before the sender was confirmed
+    quotes = tell(kid, text="Two.", over=[pages[1]], quotes=whole(his))["node_id"]
+    confirmed(monkeypatch)
+    for offer in (claims, quotes):
+        read(ctx, call_id=offer, node_id=offer)
+    both = write(ctx, "decision", target_ids=[claims, quotes], accepted=True, reason="true")
+    assert (both["ok"], both["reason"], both["untold"]) == (False, "hides_untold", [_addr(his)])
+    # Another page holds the message now. It may let go before the offer is saved: what the offer lacks is asked of the offer.
+    read_rows(ctx, 777, his, his, "his")
+    assert write(ctx, "page", room_id="777", covers=span(his, his), quotes=whole(his))["ok"] and sha(his) not in open_in(tmp_path, 777)
+    assert write(ctx, "decision", target_id=claims, accepted=True, reason="true")["reason"] == "hides_untold"
+    assert write(ctx, "decision", target_id=quotes, accepted=True, reason="true")["ok"] and store.holder_of(pages[0]) is None
+
+
+@pytest.mark.parametrize("door", ["decision", "telling"])
+def test_withdrawing_what_took_an_offer_leaves_its_message_in_view_or_opens_it(tmp_path, door):
+    _install(tmp_path)
+    store, ctx, kid = ChronicleStore(tmp_path), ctx_for(tmp_path, "close001"), ctx_for(tmp_path, "kid00001", meta=CHILD)
+    mine, his = say(tmp_path, 30, "Ready.", direction="out"), say(tmp_path, 31, "wait until I am back")
+    read_rows(ctx, 1, mine, mine)
+    page = write(ctx, "page", covers=span(mine, mine))["node_id"]
+    read(kid, call_id="page", node_id=page)
+    read_rows(kid, 1, his, his)
+    offer = tell(kid, text="The wait.", over=[page, span(his, his)], quotes=whole(his))["node_id"]
+    read(ctx, call_id="offer", node_id=offer)
+    if door == "telling":
+        top = tell(ctx, text="Taken.", over=[offer], accept=[offer], reason="true")["node_id"]
+        assert store.decide(top, False, shared.MIND, "said better soon").ok
+    else:
+        assert write(ctx, "decision", target_id=offer, accepted=True, reason="true")["ok"]
+    assert sha(his) not in open_in(tmp_path) and his["text"] in block(story_of(tmp_path)[1], offer)
+    assert store.decide(offer, False, shared.MIND, "not so").ok and sha(his) in open_in(tmp_path)
 
 
 # --- a write over nothing but my human's words, and the later act ---------------------------------------------------
@@ -348,25 +390,17 @@ def test_the_answer_names_only_messages_this_write_left_open(tmp_path):
     assert "the integrating mind tells these; a helper's draft names none" in said.split("\n")  # no act it cannot do is offered to it
 
 
-def test_a_draft_taken_says_what_it_leaves_open_through_a_decision_and_through_my_own_telling(tmp_path):
+def test_taking_a_draft_does_not_call_open_what_was_open_when_it_was_written(tmp_path):
     _install(tmp_path)
-    his, mine = zip(*((say(tmp_path, 30 + 2 * n, f"wish {n}"), say(tmp_path, 31 + 2 * n, f"answer {n}", direction="out")) for n in range(2)))
+    his, mine = say(tmp_path, 30, "a wish"), say(tmp_path, 31, "an answer", direction="out")
     kid, parent = ctx_for(tmp_path, "kid00001", meta=CHILD), ctx_for(tmp_path, "root0001")
-    read_rows(kid, 1, his[0], mine[1])
-    drafts = [tell(kid, text=f"Part {n}.", over=[span(his[n], mine[n])])["node_id"] for n in range(2)]
-    stands = [f"open in their own words, the ordinary outcome: room 1: 1, {_addr(row)} to {_addr(row)}" for row in his]
-    said = write(parent, "decision", target_ids=drafts, accepted=True, reason="true")["effect"]
-    assert all(each in said for each in stands) and {sha(row) for row in his} <= open_in(tmp_path)
-    gone = write(parent, "decision", target_id=drafts[0], accepted=False, reason="wrong")["effect"]
-    assert "open in their own words" not in gone  # a withdrawal releases: it leaves nothing open to name
-    # An offer over a record of mine, taken inside my own telling.
-    read_rows(parent, 1, mine[0], mine[0])
-    page = write(parent, "page", covers=span(mine[0], mine[0]))["node_id"]
-    read(kid, call_id="page", node_id=page)
-    offer = tell(kid, text="The first wish.", over=[page, span(his[0], his[0])])["node_id"]
-    read(parent, call_id="offer", node_id=offer)
-    taken = tell(parent, text="Told.", over=[offer], accept=[offer], reason="true")
-    assert taken["ok"] and stands[0] in taken["effect"] and sha(his[0]) in open_in(tmp_path)
+    read_rows(kid, 1, his, mine)
+    draft = tell(kid, text="A part.", over=[span(his, mine)])["node_id"]
+    read_rows(parent, 1, his, his)
+    assert tell(parent, text="The wish is met.", told=[_addr(his)])["ok"]
+    said = write(parent, "decision", target_id=draft, accepted=True, reason="true")["effect"]
+    assert "my human's messages" not in said
+    assert f"open in their own words, the ordinary outcome: room 1: 1, {_addr(his)} to {_addr(his)}" in read(parent, call_id="d", node_id=draft)
 
 
 # --- the second level: their whole quotes stay in view beside whatever takes the record that holds them -------------
@@ -483,6 +517,23 @@ def test_a_telling_over_an_account_chosen_anew_keeps_what_the_account_kept_since
         assert tell(ctx, text="Mondays are settled.", over=[account], told=tag(first), quotes=whole(second))["ok"]
         text = story_of(tmp_path)[1]
         assert first["text"] not in text and text.count(second["text"]) == 1
+
+
+@pytest.mark.parametrize("then", ["a part", "another account"])
+def test_a_quote_an_account_from_before_the_rule_shows_itself_is_carried_on(tmp_path, then):
+    """Page and account both hold the message whole. What the old account only hid stays hidden (the test below)."""
+    _install(tmp_path)
+    store, ctx = ChronicleStore(tmp_path), ctx_for(tmp_path, "close001")
+    page, full, _part = quoted_page(tmp_path, ctx, 0)
+    old = write(ctx, "account", sources=[page], quotes=whole(full))["node_id"]
+    assert store.select_account(old, replaces=[page], author=shared.MIND, reason="before the rule").ok
+    if then == "a part":
+        top = write(ctx, "part", member_ids=[page], expected_sequence=store.room_head("1"))["node_id"]
+    else:
+        top = write(ctx, "account", text="Told anew.", sources=[page])["node_id"]
+        assert write(ctx, "selection", target_id=top, replaces=[page], reason="told anew")["ok"]
+    assert write(ctx, "selection", target_id=old, replaces=[], reason="done with it", shown=False)["ok"]
+    assert kept_line(full) in block(story_of(tmp_path)[1], top)
 
 
 def moved_answer(root, alpha, words):
