@@ -124,20 +124,24 @@ def _source_lines(entry: Mapping[str, Any], of: str = "account") -> List[str]:
 
 def kept_quotes(store: ChronicleStore, record: Mapping[str, Any]) -> Optional[List[Dict[str, Any]]]:
     """My human's whole quotes that stay beside a record from what it took out of view, never copied: ``told.kept`` of
-    its ``metadata`` (``memory_coverage.owner_words``) names each by record and place. A shown account's are on the
-    selection that shows it. None for a record from before my human's messages stood until told."""
+    its ``metadata`` (``memory_coverage.owner_words``) names each by record and place. An account's are on the selection
+    that shows it, read there also by a telling over it: that choice may be later than the telling's own list. None for a
+    record from before my human's messages stood until told."""
     if record.get("kind") == "account":
         chosen = store.interpret([record], sources=False)[0]["selection"] or {}
         record = (store.get(chosen["id"]) if chosen.get("shown") else None) or {}
     if (told := (record.get("metadata") or {}).get("told")) is None:
         return None
-    found = ((ident, n, (store.get(ident) or {}).get("quotes") or ()) for ident, n in told.get("kept") or ())
-    return [{**quotes[n], "kept": [ident, n]} for ident, n, quotes in found if n < len(quotes)]  # none on a journal gap
+    refs = [*told.get("kept", ()), *(quote["kept"] for ref in (record.get("over") or {}).get("tellings", ()) if ref["kind"] == "account"
+                                     for quote in kept_quotes(store, store.get(ref["id"])) or ())]
+    found = {quote["address"]: {**quote, "kept": [ident, n]} for ident, n in refs  # none on a journal gap
+             for quote in ((store.get(ident) or {}).get("quotes") or ())[n:n + 1]}
+    own = {(quote["address"], quote["text"]) for quote in record.get("quotes") or ()}
+    return [quote for address, quote in found.items() if address not in told.get("named", ()) and (address, quote["text"]) not in own]
 
 
 def quote_line(quote: Mapping[str, Any]) -> str:
-    """A verified quote under a page's, part's or account's words: who spoke, the row's address, the words. ``kept``:
-    it stands on a record this one took out of view."""
+    """A verified quote under a page's, part's or account's words, or kept from a record below: who spoke, where, the words."""
     return f"- {'kept ' if quote.get('kept') else ''}quote ({quote.get('speaker')}, {quote.get('address')}): {quote.get('text')}"
 
 

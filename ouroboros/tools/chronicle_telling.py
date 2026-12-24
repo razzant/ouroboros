@@ -334,7 +334,6 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         if unread:
             left.setdefault("unread", []).append({"room": room, "count": unread, "unit": "record",
                                                   "reader": f"memory_read(room_id='{room}', members=true)"})
-    # An offer taken here closes what it named when it was written: my human's messages in it by a quote or a name too.
     offers = [found for found in held_records if found["id"] in accept]
     offered = coverage.claims(root, offers, lineage)
     taken, standing, quotes, fact = coverage.owner_words(

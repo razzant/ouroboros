@@ -562,8 +562,7 @@ def folded_rooms(groups: Iterable[Mapping[str, Any]], gone: Mapping[str, Iterabl
     considered. Unread words, reactions and repeats are host facts wherever they yield: alone (F6w), in their room's
     or conversation's line, or in the window's global count. A group line owes a telling unless that count names the
     room's unread words; past that the room owes one for a yielded word that is not unread, a reaction or a repeat.
-    Standalone host notices, repeats and reactions are host facts too, and my human's words stand until I tell them: a
-    room holding only those owes no telling."""
+    Host notices, repeats and reactions alone owe no telling, nor do my human's words, which stand until I tell them."""
     words = {ident.removeprefix("bare:") for ident in gone.get("F6w", ())}
     lined = {g["key"] for g in groups if group_form(g, gone) or g["key"] in gone.get("F6a", ())}
     def needs_telling(group, room):

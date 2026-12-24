@@ -451,24 +451,38 @@ def test_a_whole_quote_outlives_every_later_choice_of_what_stands_over_its_page(
     assert kept_line(full) in block(story_of(tmp_path)[1], top)
 
 
-@pytest.mark.parametrize("door", ["decision", "telling"])
-def test_an_offer_over_an_account_chosen_anew_does_not_hide_what_the_account_kept_since(tmp_path, door):
+@pytest.mark.parametrize("door", ["decision", "telling", "in the same instant"])
+def test_a_telling_over_an_account_chosen_anew_keeps_what_the_account_kept_since(tmp_path, monkeypatch, door):
     _install(tmp_path)
     ctx, kid = ctx_for(tmp_path, "close001"), ctx_for(tmp_path, "kid00001", meta=CHILD)
     (one, first, _part), (two, second, _part2) = quoted_page(tmp_path, ctx, 0), quoted_page(tmp_path, ctx, 1)
     account = write(ctx, "account", sources=[one, two])["node_id"]
     assert write(ctx, "selection", target_id=account, replaces=[one], reason="told once")["ok"]
-    read(kid, call_id="account", node_id=account)
-    offer = tell(kid, text="The account, told again.", over=[account])["node_id"]
-    assert write(ctx, "selection", target_id=account, replaces=[one, two], reason="one page more")["ok"]
-    read(ctx, call_id="offer", node_id=offer)
-    if door == "decision":
-        refused = write(ctx, "decision", target_id=offer, accepted=True, reason="true")
-        assert (refused["ok"], refused["reason"], refused["untold"]) == (False, "hides_untold", [_addr(second)])
-        offer = account  # the way the refusal gives: my own telling over what the offer names
-        read(ctx, call_id="account", node_id=account)
-    top = tell(ctx, text="Both pages.", over=[offer], **({"accept": [offer], "reason": "true"} if door == "telling" else {}))["node_id"]
-    assert all(kept_line(row) in block(story_of(tmp_path)[1], top) for row in (first, second))
+    for reader in (ctx, kid):
+        read(reader, call_id="account", node_id=account)
+
+    def chosen_anew():
+        assert write(ctx, "selection", target_id=account, replaces=[one, two], reason="one page more")["ok"]
+
+    if door == "in the same instant":  # another work chooses while this telling is on its way into the store
+        publish = ChronicleStore.publish_telling
+        monkeypatch.setattr(ChronicleStore, "publish_telling", lambda self, **kwargs: (chosen_anew(), publish(self, **kwargs))[1])
+        top = tell(ctx, text="Both pages.", over=[account])["node_id"]
+    else:
+        top = tell(kid, text="The account, told again.", over=[account])["node_id"]  # an offer, taken after the new choice
+        chosen_anew()
+        read(ctx, call_id="offer", node_id=top)
+        if door == "decision":
+            assert write(ctx, "decision", target_id=top, accepted=True, reason="true")["ok"]
+        else:
+            top = tell(ctx, text="Both pages.", over=[top], accept=[top], reason="true")["node_id"]
+    assert all(block(story_of(tmp_path)[1], top).count(kept_line(row)) == 1 for row in (first, second))
+    if door != "telling":  # what the telling itself names or quotes again does not come back through the account
+        assert ChronicleStore(tmp_path).decide(top, False, shared.MIND, "told anew").ok
+        read(ctx, call_id="again", node_id=account)
+        assert tell(ctx, text="Mondays are settled.", over=[account], told=tag(first), quotes=whole(second))["ok"]
+        text = story_of(tmp_path)[1]
+        assert first["text"] not in text and text.count(second["text"]) == 1
 
 
 def moved_answer(root, alpha, words):

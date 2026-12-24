@@ -18,6 +18,7 @@ from functools import cache
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, TypeVar
 
 from ouroboros import chat_chain
+from ouroboros.chat_chain import format_address
 from ouroboros.chronicle_quotes import same_words
 from ouroboros.chronicle_rules import own_draft
 from ouroboros.chronicle_store import ChronicleStore
@@ -314,7 +315,7 @@ def open_words(root: Any, placed: Iterable[_Placed], lineage: Mapping[str, Any],
 
 def claims(root: Any, offers: Iterable[Mapping[str, Any]], lineage: Mapping[str, Any]) -> List[_Placed]:
     """My human's messages that offers would take from view once taken, held whole by no quote they show: offers from
-    before they stood until told or before their sender was confirmed as my human, or over an account chosen anew since."""
+    before they stood until told, or from before their sender was confirmed as my human."""
     from ouroboros.memory_inventory import open_room_rows
     from ouroboros.memory_members import _rooms_of
 
@@ -358,8 +359,6 @@ def owner_words(root: Any, author: Mapping[str, Any], lineage: Optional[Mapping[
     open now. A helper names none. The records in ``held`` leave the view with this write: their whole quotes of my
     human stay beside it by reference (``kept``: ``memory_view_account.kept_quotes``) unless quoted or named again, and
     ``partial`` are messages open nowhere whose last quote in view held a part. ``fact`` is its ``metadata.told``."""
-    format_address = chat_chain.format_address
-
     def codes(addresses: Iterable[str]) -> set:
         return {code for address in addresses for code in (address, "#" + address.rpartition("#")[2])}
 
