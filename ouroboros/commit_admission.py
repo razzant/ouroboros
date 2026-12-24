@@ -28,25 +28,25 @@ log = logging.getLogger("ouroboros.commit_admission")
 def changed_worktree_paths(
     repo_dir: pathlib.Path, paths: list[str] | None = None, *, strict: bool = False
 ) -> list[str]:
-    """Changed worktree paths; admission uses strict errors instead of empty-on-error."""
-    from ouroboros.tools.review_helpers import parse_changed_paths_from_porcelain
+    """Changed worktree paths under Git's exact names, an untracked folder as one ``dir/`` row; admission and
+    readiness use strict errors instead of empty-on-error."""
+    from ouroboros.git_observation import host_git_env
+    from ouroboros.tools.review_helpers import parse_changed_paths_from_porcelain_z
 
     path_args = (["--"] + [str(p) for p in paths]) if paths else []
     try:
         result = subprocess.run(
-            ["git", "--no-optional-locks", "status", "--porcelain"] + path_args,
-            cwd=str(repo_dir), capture_output=True, timeout=10,
+            ["git", "status", "--porcelain", "-z"] + path_args,
+            cwd=str(repo_dir), capture_output=True, timeout=10, env=host_git_env(),
         )
-        stdout = result.stdout.decode("utf-8")
+        if result.returncode != 0:
+            raise RuntimeError(f"git status failed (rc={result.returncode}): "
+                               + result.stderr.decode("utf-8", "replace").strip())
     except Exception:
         if strict:
             raise
         return []
-    if result.returncode != 0:
-        if strict:
-            raise RuntimeError("git status failed")
-        return []
-    return parse_changed_paths_from_porcelain(stdout)
+    return parse_changed_paths_from_porcelain_z(result.stdout)
 
 
 def _version_sync_due(repo_dir: pathlib.Path, paths: list[str] | None) -> bool:

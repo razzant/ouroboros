@@ -16,7 +16,7 @@ class TestCheckWorktreeReadiness:
 
     def test_clean_worktree_returns_no_changes_warning(self, tmp_path):
         """A clean git worktree should produce a 'no changes' warning."""
-        with patch("ouroboros.tools.review_helpers.subprocess.run") as mock_run:
+        with patch("ouroboros.commit_admission.subprocess.run") as mock_run:
             mock_run.return_value = MagicMock(
                 returncode=0, stdout="", stderr=""
             )
@@ -40,7 +40,7 @@ class TestCheckWorktreeReadiness:
                 result.stdout = ""
             return result
 
-        with patch("ouroboros.tools.review_helpers.subprocess.run", side_effect=side_effect):
+        with patch("ouroboros.commit_admission.subprocess.run", side_effect=side_effect):
             warnings = check_worktree_readiness(tmp_path)
             assert warnings == []
 
@@ -62,7 +62,7 @@ class TestCheckWorktreeReadiness:
 
         warnings = {}
         for diff_chars in (10, 500_000):
-            with patch("ouroboros.tools.review_helpers.subprocess.run", side_effect=side_effect_for(diff_chars)):
+            with patch("ouroboros.commit_admission.subprocess.run", side_effect=side_effect_for(diff_chars)):
                 warnings[diff_chars] = check_worktree_readiness(tmp_path)
         assert warnings[500_000] == warnings[10]
         assert not any("large diff" in w.lower() for w in warnings[500_000])
@@ -79,7 +79,7 @@ class TestCheckWorktreeReadiness:
                 result.stdout = ""
             return result
 
-        with patch("ouroboros.tools.review_helpers.subprocess.run", side_effect=side_effect):
+        with patch("ouroboros.commit_admission.subprocess.run", side_effect=side_effect):
             with patch("ouroboros.tools.review_helpers.check_worktree_version_sync",
                        return_value="VERSION mismatch: 1.0 vs 2.0"):
                 warnings = check_worktree_readiness(tmp_path)
@@ -98,13 +98,13 @@ class TestCheckWorktreeReadiness:
 
         assert "uv.lock" in warning
 
-    def test_git_error_does_not_crash(self, tmp_path):
-        """If git subprocess fails, the gate should not crash."""
-        with patch("ouroboros.tools.review_helpers.subprocess.run",
+    def test_an_unanswered_git_status_is_named_never_read_as_clean(self, tmp_path):
+        """The gate does not crash on it either: the checks that need no Git status still run."""
+        with patch("ouroboros.commit_admission.subprocess.run",
                    side_effect=subprocess.TimeoutExpired(cmd="git", timeout=10)):
             warnings = check_worktree_readiness(tmp_path)
-            # Should return empty or a graceful warning, not raise
-            assert isinstance(warnings, list)
+            assert [w for w in warnings if "git status did not answer" in w and "timed out" in w]
+            assert not any("no uncommitted changes" in w.lower() for w in warnings)
 
     def test_paths_scoping(self, tmp_path):
         """When paths are provided, only those paths should be checked."""
@@ -115,7 +115,7 @@ class TestCheckWorktreeReadiness:
             result.stdout = "" if "--" in cmd else " M README.md\n"
             return result
 
-        with patch("ouroboros.tools.review_helpers.subprocess.run", side_effect=side_effect) as mock_run:
+        with patch("ouroboros.commit_admission.subprocess.run", side_effect=side_effect) as mock_run:
             warnings = check_worktree_readiness(tmp_path, paths=selected)
         status_cmd = mock_run.call_args_list[0].args[0]
         assert status_cmd[status_cmd.index("--") + 1:] == selected
@@ -123,7 +123,7 @@ class TestCheckWorktreeReadiness:
 
     def test_returns_list_type(self, tmp_path):
         """check_worktree_readiness must always return a list, never a generator."""
-        with patch("ouroboros.tools.review_helpers.subprocess.run") as mock_run:
+        with patch("ouroboros.commit_admission.subprocess.run") as mock_run:
             mock_run.return_value = MagicMock(returncode=0, stdout=" M foo.py\n", stderr="")
             result = check_worktree_readiness(tmp_path)
             assert isinstance(result, list), f"Expected list, got {type(result)}"
@@ -161,7 +161,7 @@ class TestReadinessGateBlocksBeforeAlreadyFresh:
                 result.stdout = ""
             return result
 
-        with patch("ouroboros.tools.review_helpers.subprocess.run", side_effect=side_effect):
+        with patch("ouroboros.commit_admission.subprocess.run", side_effect=side_effect):
             warnings = check_worktree_readiness(tmp_path)
             # Must include "no uncommitted changes" warning
             assert any("no uncommitted changes" in w.lower() for w in warnings)
@@ -179,7 +179,7 @@ class TestReadinessGateBlocksBeforeAlreadyFresh:
                 result.stdout = ""
             return result
 
-        with patch("ouroboros.tools.review_helpers.subprocess.run", side_effect=side_effect):
+        with patch("ouroboros.commit_admission.subprocess.run", side_effect=side_effect):
             warnings = check_worktree_readiness(tmp_path)
             # Should have stopped early — only the initial status check ran
             assert any("no uncommitted changes" in w.lower() for w in warnings)
@@ -192,10 +192,7 @@ class TestSharedGitReviewHelpers:
     """Regression coverage for shared review/git parsing helpers."""
 
     def test_name_status_preflight_preserves_rename_and_copy_semantics(self):
-        from ouroboros.tools.review_helpers import (
-            format_name_status_for_preflight,
-            paths_from_name_status,
-        )
+        from ouroboros.tools.review_helpers import format_name_status_for_preflight
 
         raw = (
             "R100\touroboros/old.py\ttools/new.py\n"
@@ -209,24 +206,6 @@ class TestSharedGitReviewHelpers:
             "A  ouroboros/new_copy.py\n"
             "D  README.md"
         )
-        assert paths_from_name_status(raw) == [
-            "ouroboros/old.py",
-            "tools/new.py",
-            "ouroboros/base.py",
-            "ouroboros/new_copy.py",
-            "README.md",
-        ]
-
-    def test_porcelain_line_helper_can_return_current_or_both_paths(self):
-        from ouroboros.tools.review_helpers import paths_from_porcelain_line
-
-        line = "R  docs/old.py -> ouroboros/new.py"
-
-        assert paths_from_porcelain_line(line) == ["docs/old.py", "ouroboros/new.py"]
-        assert paths_from_porcelain_line(
-            line,
-            include_sources_for_renames=False,
-        ) == ["ouroboros/new.py"]
 
     def test_porcelain_z_helper_can_include_rename_sources(self):
         from ouroboros.tools.review_helpers import parse_changed_paths_from_porcelain_z
