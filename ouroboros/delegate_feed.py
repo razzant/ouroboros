@@ -10,18 +10,19 @@ one made for a run:
   turn), has one stream of its journal open (``gateways.claudexor_run_events``; the compact wait
   carries no speech) on a transport and thread of its own that only receive. It stays open between beats: an
   engine takes in one new connection per turn of its loop, so one per run and beat would keep a slow engine
-  silent for everybody. One speech thread per body (``Feed.speak``) publishes what arrived, once per beat and at a
-  journal's end: a run's events become one typed record, or consecutive records where skipped seqs would need
+  silent for everybody. One speech thread per body (``Feed.speak``) publishes what arrived once per beat, a journal's
+  last words at its end: a run's events become one typed record, or consecutive records where skipped seqs would need
   more gap names than one record carries (``delegate_activity._frames``), each handed over by
-  ``delegate_progress.emit_stream``; what the bus did not take is offered again from memory. The body's looks only
-  hand that thread their listing, so one held up by the queue or a store delays no speech. A stream that broke
-  is opened again after the last seq received, a journal that ended never: until custody records that end the body
-  asks for the run by its address (``Feed.ended``), so it hears it also when its shared watch goes unanswered. A
-  new body resumes at the last retained range (re-read once: a reader keeps each seq once). After the body records
-  the run's terminal the stream stays until the journal's end or a whole beat that brings nothing; words in hand
-  when the task is over are offered to its card once more. An engine without the stream, or a journal the
-  engine refused for good (``journal_refused``: what it served is shown first, it is never read again), keeps the
-  window view: each detail the body reads gives the record of its new timeline rows (``delegate_progress.emit``).
+  ``delegate_progress.emit_stream``; what the bus did not take is offered again from memory. The body's looks only hand
+  that thread their listing, so one held up by the queue or a store delays no speech. A stream that broke is opened
+  again after the last seq received, at most once per beat. A journal that ended is not, while the run is followed:
+  until custody records that end the body asks for the run by its address (``Feed.ended``), so it hears it also when
+  its shared watch goes unanswered. A new body resumes at the last retained range (re-read once: a reader keeps each
+  seq once). After the body records the run's terminal the stream stays until the journal's end or a whole beat that
+  brings nothing, broken or not; words in hand when the task is over are offered to its card once more. An engine
+  without the stream, or a journal the engine refused for good (``journal_refused``: what it served is shown first, it
+  is never read again), keeps the window view: each detail the body reads gives the record of its new timeline rows
+  (``delegate_progress.emit``).
 * **Engine unreachable.** A pass nothing answered (a socket that carried nothing, never a slow read or
   a refusal) opens one episode; the first answer closes it. Each live task holding an observed run hears
   both once per episode through its own progress channel.
