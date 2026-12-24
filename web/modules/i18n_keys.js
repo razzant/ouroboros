@@ -24,6 +24,10 @@ export function numberSlots(core) {
 /** A translated number template with the rendered string's own numbers back in their places. */
 export const fillNumbers = (text, values) => text.replace(/\{n(\d*)\}/g, (slot, at) => values[at ? at - 1 : 0] ?? slot);
 
+const PLACEHOLDER_RE = /\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+/** A template with its `{name}` places filled. */
+export const fill = (template, params) => String(template).replace(PLACEHOLDER_RE, (match, name) => (name in params ? String(params[name]) : match));
+
 // A web address, a path or a timestamp: no words, whatever letters it has.
 const ADDRESS_RE = /^(?:https?:\/\/|\/|~\/|[A-Za-z]:\\)|^\d{4}-\d{2}-\d{2}[T ]/;
 

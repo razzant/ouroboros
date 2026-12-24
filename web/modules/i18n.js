@@ -26,8 +26,8 @@
  * portaled there (`data-i18n-authored`).
  */
 import { apiClient } from './api_client.js';
-import { anyNumbers, fillNumbers, keyText, looksVolatile, missKeyFor, numberSlots } from './i18n_keys.js';
-import { factsOf, noteFinished } from './i18n_phrases.js';
+import { anyNumbers, fill, fillNumbers, keyText, looksVolatile, missKeyFor, numberSlots } from './i18n_keys.js';
+import { factsOf, isFinished, madeOf, noteFinished } from './i18n_phrases.js';
 
 export { keyText, missKeyFor };
 
@@ -287,11 +287,18 @@ function lookupRenderedString(text, element, entries = state.entries, earlier = 
     return { text, found: false };
 }
 
+/** A phrase `fmt` made, and any phrase inside it, in the words the memory holds now; any other text as it is. */
+function sayAgain(text) {
+    const [key, params, template] = madeOf(text) || [];
+    return key === undefined ? text : fmt(key, Object.fromEntries(Object.entries(params).map(([name, value]) => [name,
+        typeof value === 'string' && keyText(value) !== text ? sayAgain(value) : value])), template);
+}
+
 /** As the overlay reads what stands on the page: a string the memory knows whole, else a line fact by fact. */
 function lookupLine(text, element = null) {
     const whole = lookupString(text, element);
-    const facts = whole.found ? [] : factsOf(text).map((fact) => (fact.finished ? fact : lookupString(fact.text, element)));
-    if (facts.length < 2) return whole;
+    const facts = whole.found ? [] : factsOf(text).map((fact) => (fact.finished ? { ...fact, text: sayAgain(fact.text) } : lookupString(fact.text, element)));
+    if (facts.length < 2 && !facts[0]?.finished) return whole;
     const said = facts.map((fact) => fact.text).join(' · ').trim();
     return { text: said === keyText(text) ? text : text.replace(/\S(?:[\s\S]*\S)?/, () => said),
         found: facts.some((fact) => fact.found) && facts.every((fact) => fact.finished || fact.found) };
@@ -404,12 +411,6 @@ export function tx(text, sharedCode = '', { passive = false } = {}) {
     return said;
 }
 
-const PLACEHOLDER_RE = /\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
-
-function fill(template, params) {
-    return String(template).replace(PLACEHOLDER_RE, (match, name) => (name in params ? String(params[name]) : match));
-}
-
 /** A composed string: the translated template (plural form by `params.n`) or `template`,
  *  with `{name}` placeholders filled. The key IS the English template unless `template` is given.
  *  A generated entry translates its `source`, else its text key: one written for another English
@@ -427,7 +428,7 @@ export function fmt(key, params = {}, template = key, { passive = false } = {}) 
         else if (!passive) noteMiss(key, { source: template, params: Object.keys(params), ...(other ? { stale: true } : {}) });
     }
     const said = fill(chosen, params);
-    if (said !== chosen) noteFinished(said, Object.values(params));
+    if (said !== chosen) noteFinished(said, Object.values(params), [key, params, template]);
     return said;
 }
 
@@ -491,6 +492,7 @@ function isInlineComposite(element) {
     for (const child of element.childNodes) {
         if (child.nodeType === TEXT_NODE) {
             if (String(child.nodeValue).trim()) textCount += 1;
+            if (isFinished(textSource(child))) return false;  // `fmt` made it: what stands beside it is another phrase
         } else if (child.nodeType === ELEMENT_NODE) {
             if (!INLINE_TAGS.has(child.tagName)) return false;
             if (child.tagName !== 'BR' && child.childNodes && !externalLinkLabel(child)

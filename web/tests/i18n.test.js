@@ -953,7 +953,7 @@ test('what fmt filled is a finished phrase wherever it is put: its template is a
     createTranslator().applyTo(root);
     assert.equal(tx(fmt('{name}: {message}', { name: 'Atlas', message: 'the server closed the connection' })), 'Atlas: the server closed the connection');
     // Both directions: the names never leave, while each template and the plain labels beside them are asked for.
-    assert.deepEqual(pendingMisses(), ['{name} · last seen {when}', 'Use {name} in rotation', 'Remove', 'Use', 'Paused by you'],
+    assert.deepEqual(pendingMisses(), ['{name} · last seen {when}', 'Use {name} in rotation', 'Remove', 'Use', 'Paused by you', 'Remove {name}'],
         'a template of values alone has no words to ask for');
     // Later passes of the overlay, with newer numbers in the same phrase, leave it too.
     const clock = (minutes) => fmt('{name} · last seen {when}', { name: 'Alice Quill', when: `${minutes} minutes ago` });
@@ -981,6 +981,24 @@ test('a finished phrase is known as the page reads it back and in a line of piec
     assert.deepEqual(pendingMisses(), ['Show {name}', 'Confirmed in the room of {name}', 'Opened {when} by {name}', '{name} · seen {when}', 'Run by {name}', 'Stopped {name}. Its log is kept.', 'Read only', 'Accept', 'Sources',
         '{n} files', 'read only', '{n} tasks'], 'the page\'s own facts beside a finished phrase are still asked for');
     applyPayload(EN);
+});
+
+test('a finished phrase on the page changes its words in place when its translation arrives or the language changes', () => {
+    applyPayload({ ...RU, entries: { Settings: { text: 'Настройки' } } });
+    const kept = fmt('Kept by {name}', { name: 'Settings' });
+    const page = el('div', {}, el('p', { title: fmt('Use {name} now', { name: 'Settings' }) }, `${kept} · 3 files`),
+        el('p', {}, `${kept} `, el('strong', {}, 'Settings')), el('p', {}, fmt('{line}. {note}', { line: kept, note: 'Quill said no' })), el('p', {}, fmt('{word}', { word: 'Settings' })));
+    const shown = () => [text(page.childNodes[0]), page.childNodes[0].getAttribute('title'), text(page.childNodes[1]), text(page.childNodes[1].childNodes[1]), text(page.childNodes[2])];
+    createTranslator().applyTo(page);
+    assert.deepEqual(shown(), ['Kept by Settings · 3 files', 'Use Settings now', 'Kept by Settings ', 'Настройки', 'Kept by Settings. Quill said no'],
+        'a phrase beside a tag is no part of one sentence with it');
+    applyPayload({ ...RU, revision: 2, entries: { 'Kept by {name}': { text: 'Хранит {name}' }, 'Use {name} now': { text: 'Взять {name}' }, '{n} files': { text: 'файлов: {n}' } } });
+    for (let pass = 0; pass < 2; pass += 1) createTranslator().applyTo(page);
+    assert.deepEqual(shown(), ['Хранит Settings · файлов: 3', 'Взять Settings', 'Хранит Settings ', 'Settings', 'Хранит Settings. Quill said no'],
+        'a phrase inside a phrase too, and a name in it stays');
+    applyPayload(EN);
+    createTranslator().applyTo(page);
+    assert.deepEqual(shown(), ['Kept by Settings · 3 files', 'Use Settings now', 'Kept by Settings ', 'Settings', 'Kept by Settings. Quill said no']);
 });
 
 test('a line of facts is translated and asked for fact by fact, and an entry for the whole line still answers first', () => {
