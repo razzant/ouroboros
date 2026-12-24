@@ -216,11 +216,13 @@ def test_every_paused_trees_sends_cost_the_statements_of_one(tmp_path):
         close_connections_under(root)  # the meter counts the connections opened under it
         with CostMeter(root) as meter:
             answers = tagged(name, lambda: tree_census.trees_model_handoffs(root, trees))
-            counts = meter.snapshot(name)["counts"]
+            seen = meter.snapshot(name)
         assert {tree: [row["kind"] for row in rows] for tree, rows in answers.items()} == {
             tree: ["model_handoff"] for tree in trees}
         assert {row["attempt_id"].rsplit("-", 2)[1] for rows in answers.values() for row in rows} == {"held"}
-        return {key: counts.get(key, 0) for key in ("begins", "statements", "rows_crossed", "task_body_reads")}
+        # A connection sets its wait again when the milliseconds left have changed: that PRAGMA is time, not work.
+        asked = sum(count for sql, count in seen["statements"].items() if not sql.startswith("PRAGMA"))
+        return {"asked": asked, **{key: seen["counts"].get(key, 0) for key in ("begins", "rows_crossed", "task_body_reads")}}
 
     one, many = measured("one", 1), measured("many", 13)
     assert one == many and one["begins"] == 2 and one["task_body_reads"] == 0, (one, many)
