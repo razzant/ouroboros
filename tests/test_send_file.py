@@ -140,7 +140,7 @@ class TestSendFile:
         resolved = tmp_path / name
         text = _file_not_found(ctx, name, resolved)
         result = getattr(ctx, _TOOL_RESULT_ATTR)
-        assert (result.status, result.code, result.text) == ("error", "LEGACY_TOOL_ERROR", text)
+        assert (result.status, result.code, result.text) == ("error", "TOOL_ARG_ERROR", text)
         first, second = text.encode("utf-8").decode("utf-8").split(" (resolved: ", 1)
         prefix = "⚠️ File not found: "
         assert first.startswith(prefix)

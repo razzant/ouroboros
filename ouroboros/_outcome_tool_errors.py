@@ -328,12 +328,14 @@ def _user_file_basenames(args: Dict[str, Any]) -> set[str]:
 
 
 # What a built-in call acts on, by argument name. The words a call carries are not here: a retry with corrected words is
-# the same act. The second row only tells two such things apart. A call addressed under any other name has an address
-# this record does not know, and unknown equals nothing: a gap in the list loses a match, it never invents one.
-_ADDRESS_ARGS = ("path", "paths", "file_path", "cmd", "script", "name", "outputs", "target", "number", "pr_number", "branch",
+# the same act; nor is how much of it a call takes (a commit's ``paths``): a repair takes one file more. The second row
+# only tells two such things apart. A call addressed under any other name has an address this record does not know, and
+# unknown equals nothing: a gap in the list loses a match, it never invents one.
+_ADDRESS_ARGS = ("path", "file_path", "cmd", "script", "name", "outputs", "target", "number", "pr_number", "branch",
                  "sha", "shas", "task_id", "task_ids", "run_id", "place_id", "destination", "project_id", "topic", "skill",
                  "id", "service_id", "schedule_id", "source_id", "server", "key")
 _PLACE_ARGS = ("root", "cwd", "repo", "bucket", "skill_name", "scope")
+_ACT_ARGS = ("action", "method", "state", "event")  # one tool, several acts: a comment closes no issue, a look deletes none
 _CREATED_ARGS = ("title", "objective")  # a call that makes a new thing goes nowhere yet: it is known by what it makes
 
 
@@ -350,7 +352,8 @@ def _call_address(call: Dict[str, Any]) -> Dict[str, Any]:
         return {}
     named = next((found for keys in (_ADDRESS_ARGS, _CREATED_ARGS)
                   if (found := {key: args[key] for key in keys if args.get(key) not in (None, "", [])})), {})
-    return {**named, **{key: args[key] for key in _PLACE_ARGS if args.get(key) not in (None, "")}} if named else {}
+    apart = _PLACE_ARGS if tool == "pr_merge" else _PLACE_ARGS + _ACT_ARGS  # a merge's method is only the way of it
+    return {**named, **{key: args[key] for key in apart if args.get(key) not in (None, "")}} if named else {}
 
 
 def _call_files(call: Dict[str, Any]) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:

@@ -22,6 +22,11 @@ from ouroboros.utils import path_for_prose
 _MAX_PHOTO_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
 
 
+def _refused(ctx: ToolContext, text: str) -> str:
+    """A delivery refused for what the call named, before anything was sent: a corrected call repairs it."""
+    return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=text))
+
+
 def _delivery_path(ctx: ToolContext, file_path: str) -> tuple[Optional[pathlib.Path], str]:
     """The file a delivery verb names, or its published refusal. A relative path means the active workspace
     (read_file's default root), never the process cwd, and refuses without one; absolute and ``~`` stay as is."""
@@ -31,16 +36,14 @@ def _delivery_path(ctx: ToolContext, file_path: str) -> tuple[Optional[pathlib.P
             from ouroboros.tools.registry import active_repo_dir_for
             fp = pathlib.Path(active_repo_dir_for(ctx)).expanduser() / fp
         except Exception as e:
-            text = f"⚠️ Relative file path {file_path!r} has no active workspace to resolve against: {e}. Name the file by its absolute path."
-            return None, _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=text))
+            return None, _refused(ctx, f"⚠️ Relative file path {file_path!r} has no active workspace to resolve against: {e}. Name the file by its absolute path.")
     return fp.resolve(), ""
 
 
 def _file_not_found(ctx: ToolContext, file_path: str, fp: pathlib.Path) -> str:
     """A delivery miss; a relative request also names the workspace file it looked for."""
     where = "" if pathlib.Path(file_path).expanduser().is_absolute() else f" (resolved: {path_for_prose(str(fp))})"
-    text = f"⚠️ File not found: {path_for_prose(file_path)}{where}"
-    return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=text))
+    return _refused(ctx, f"⚠️ File not found: {path_for_prose(file_path)}{where}")
 
 
 def _detect_image_mime(data: bytes) -> str:
@@ -72,7 +75,7 @@ def _send_photo(ctx: ToolContext, file_path: str = "", image_base64: str = "",
         if not fp.exists():
             return _file_not_found(ctx, file_path, fp)
         if fp.stat().st_size > _MAX_PHOTO_FILE_BYTES:
-            return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ File too large ({fp.stat().st_size} bytes). Max: {_MAX_PHOTO_FILE_BYTES} bytes."))
+            return _refused(ctx, f"⚠️ File too large ({fp.stat().st_size} bytes). Max: {_MAX_PHOTO_FILE_BYTES} bytes.")
         try:
             raw = fp.read_bytes()
             mime, name = _detect_image_mime(raw), fp.name
@@ -82,15 +85,15 @@ def _send_photo(ctx: ToolContext, file_path: str = "", image_base64: str = "",
     elif image_base64:
         if image_base64 == "__last_screenshot__":
             if not ctx.browser_state.last_screenshot_b64:
-                return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text="⚠️ No screenshot stored. Take one first with browse_page(output='screenshot')."))
+                return _refused(ctx, "⚠️ No screenshot stored. Take one first with browse_page(output='screenshot').")
             actual_b64, name = ctx.browser_state.last_screenshot_b64, "last browser screenshot"
         else:
             actual_b64 = image_base64
     else:
-        return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text="⚠️ Provide either file_path or image_base64."))
+        return _refused(ctx, "⚠️ Provide either file_path or image_base64.")
 
     if not actual_b64 or len(actual_b64) < 100:
-        return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text="⚠️ Image data is empty or too short."))
+        return _refused(ctx, "⚠️ Image data is empty or too short.")
 
     from ouroboros.tools.owner_delivery import (
         deliver_owner_event,
@@ -131,7 +134,7 @@ def _send_video(ctx: ToolContext, file_path: str = "", caption: str = "") -> str
     if chat_id is None or chat_id == "":
         return _publish_tool_result(ctx, ToolResult(status="unavailable", code="LEGACY_UNAVAILABLE", text="⚠️ No active chat — cannot send video."))
     if not file_path:
-        return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text="⚠️ Provide a file_path."))
+        return _refused(ctx, "⚠️ Provide a file_path.")
 
     fp, refusal = _delivery_path(ctx, file_path)
     if fp is None:
@@ -139,7 +142,7 @@ def _send_video(ctx: ToolContext, file_path: str = "", caption: str = "") -> str
     if not fp.exists():
         return _file_not_found(ctx, file_path, fp)
     if fp.stat().st_size > _MAX_VIDEO_FILE_BYTES:
-        return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ File too large ({fp.stat().st_size} bytes). Max: {_MAX_VIDEO_FILE_BYTES} bytes."))
+        return _refused(ctx, f"⚠️ File too large ({fp.stat().st_size} bytes). Max: {_MAX_VIDEO_FILE_BYTES} bytes.")
 
     try:
         raw = fp.read_bytes()
@@ -180,7 +183,7 @@ def _send_file(ctx: ToolContext, file_path: str = "", caption: str = "") -> str:
     if chat_id is None or chat_id == "":
         return _publish_tool_result(ctx, ToolResult(status="unavailable", code="LEGACY_UNAVAILABLE", text="⚠️ No active chat — cannot send file."))
     if not file_path:
-        return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text="⚠️ Provide a file_path."))
+        return _refused(ctx, "⚠️ Provide a file_path.")
 
     fp, refusal = _delivery_path(ctx, file_path)
     if fp is None:
