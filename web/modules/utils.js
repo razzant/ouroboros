@@ -235,11 +235,14 @@ export function savedTerminalRowNote(row) {
  * Chromium, WebKit and Firefox: a NUL and control signs come back as they were). So the breaks are put back: `kept` is
  * the exact text before this change, `shown` what the field holds after it, the same text with one stretch replaced. A
  * break outside that stretch stays what it was (an Excel table has \r\n rows and bare \n inside its cells); a new one
- * takes the break before it, else the one after it, else the first of `original`.
+ * takes the break before it, else the one after it, else the first of `original`, the text as it was read. Everything
+ * undone, the field shows that text again, and it is that text again.
  */
 export function keepLineBreaks(kept, shown, original = kept) {
+    const plainOf = (text) => text.replace(/\r\n?/g, '\n');
+    if (shown === plainOf(original)) return original;
     const breaks = kept.match(/\r\n|\r|\n/g) || [];
-    const plain = kept.replace(/\r\n?/g, '\n');
+    const plain = plainOf(kept);
     const count = (text) => text.split('\n').length - 1;
     const all = count(shown), room = Math.min(plain.length, shown.length);
     let head = 0, tail = 0;

@@ -231,6 +231,10 @@ test('an edit keeps every line break outside it, whatever breaks the file mixes'
     ]) assert.equal(keepLineBreaks(table, edited), saved, JSON.stringify(edited));
     assert.equal(keepLineBreaks('', 'a\nb\n', 'x\r\ny'), 'a\r\nb\r\n', 'emptied and typed anew: the file\'s own break');
     assert.equal(keepLineBreaks('a\nb', 'a\nb\nc'), 'a\nb\nc');
+    // A cell deleted with its own \n and brought back by undo: the file as it was read, nothing left to save.
+    const cut = keepLineBreaks(table, shown(table).replace('two\nlines', ''), table);
+    assert.equal(cut, table.replace('two\nlines', ''));
+    assert.equal(keepLineBreaks(cut, shown(table), table), table);
     // One stretch replaced anywhere (typing, a paste, a deletion): the text saved reads back as the text shown, and what
     // stands before and after the stretch is the file's own. The generator is seeded, so a failure repeats.
     let seed = 20261224;

@@ -315,7 +315,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         markField(textarea, 'placeholder', options.isNew ? 'Start typing file contents...' : '');
         textarea.addEventListener('input', () => {
             draftRevision += 1;
-            state.editorValue = mark + keepLineBreaks(state.editorValue.slice(mark.length), textarea.value, state.editorOriginal);
+            state.editorValue = mark + keepLineBreaks(state.editorValue.slice(mark.length), textarea.value, state.editorOriginal.slice(mark.length));
             state.editorDirty = state.editorValue !== state.editorOriginal || state.editorFilename !== state.editorOriginalFilename;
             showStatus('');
             updateEditorActions();
