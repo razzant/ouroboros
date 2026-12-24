@@ -1,0 +1,82 @@
+{
+ "request": {
+  "call_type": "deep_self_review",
+  "checking_source": {},
+  "checklist": "",
+  "deadline_at": "",
+  "default_temperature": null,
+  "drain_deadline": null,
+  "evidence": {
+   "head": "e210776aa4ab"
+  },
+  "evidence_refs": [
+   {
+    "kind": "file",
+    "path": "BIBLE.md"
+   }
+  ],
+  "goal": "Review the body against its constitution",
+  "max_tokens": 100000,
+  "messages": [
+   {
+    "content": "You review.",
+    "role": "system"
+   },
+   {
+    "content": "Прочти и ответь.",
+    "role": "user"
+   }
+  ],
+  "no_proxy": true,
+  "policy": {
+   "output_contract": "JSON findings array"
+  },
+  "reconcile_only": false,
+  "reconciliation_identity": {
+   "epoch": "",
+   "review_contract": "12b7907600a4c3333119c85cbbbaf6609a1d9fbb796225f940d7a69e193ed224",
+   "root_task_id": "old-root",
+   "roster_hash": "901e73cd25270ecb350b711943401534385e751681507a4f8896dc389f1d013b",
+   "subject_hash": "e287061be0276b5bf83ac939acd61fd51eca17db9b52c33be6134c65d802dda4",
+   "task_attempt": 1
+  },
+  "resolved_wave_id": "wave-d20f89c4e73e4a1a",
+  "retry_key": "",
+  "scope": "ouroboros/",
+  "session_host_sources": {},
+  "session_root": "",
+  "session_task": "",
+  "session_threads": {},
+  "slot_messages": {},
+  "slot_session_tasks": {},
+  "slot_source_delivery": {},
+  "subject": "whole tree",
+  "surface": "deep_self_review",
+  "task_attempt": 1,
+  "task_id": "old-review",
+  "temperature": null,
+  "usage_attribution": {}
+ },
+ "slot": {
+  "declared_effort": "",
+  "default_temperature": null,
+  "effort": "high",
+  "engine": "",
+  "max_tokens": 100000,
+  "model": "openai/gpt-5.6-terra",
+  "native_retrieval_override": null,
+  "processing_preference": null,
+  "role_hint": "deep self-reviewer",
+  "route": "api_chat",
+  "session_access": "",
+  "session_profile": "",
+  "session_target": "",
+  "slot_id": "deep_review_slot_1",
+  "subagent_id": "",
+  "temperature": null,
+  "timeout_sec": null,
+  "transport_timeout_sec": null,
+  "use_local": false
+ },
+ "request_key": "9e880156ce5e44da1e073436f520bac89756b872b8a144cf52a2e8003294abb5"
+}
