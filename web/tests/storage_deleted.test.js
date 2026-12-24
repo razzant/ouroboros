@@ -249,7 +249,7 @@ test('files opened from chat have their row as soon as a copy stands, counted or
     for (const bridge of [null, api]) {
         const [text, button] = await row({ count: counted }, bridge);
         assert.match(text, /Files opened from chat/);
-        assert.match(text, /A copy you changed stays until you delete it\. An unchanged one is removed 1 day after you last opened it\./);
+        assert.match(text, /A copy you changed stays until you delete it\. An unchanged one is removed by the app’s own cleanup 1 day after you last opened it\./);
         assert.match(text, /Largest partsreport\.docx3\.0 MB/, 'the file\'s name, without the digest its folder ends in');
         assert.deepEqual([button, text.includes('data/opened_files')], [Boolean(bridge), !bridge], 'the button leads there, elsewhere the folder is named');
     }

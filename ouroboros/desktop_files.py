@@ -37,12 +37,13 @@ OPENED_DIR = "opened_files"
 _DIGEST_CHARS = 12  # of the folder's name: enough to tell documents and edits apart, short enough to read past
 _STEM_CHARS, _SUFFIX_CHARS = 40, 10  # of the document's name in its folder's: a Windows path has little room
 _COPY_FOLDER = re.compile(r".*-([0-9a-f]{%d})" % _DIGEST_CHARS, re.DOTALL)
-_FOLDER_LITTER = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})  # what a file manager leaves where it looked
+_FOLDER_LITTER = frozenset({".DS_Store", "Thumbs.db"})  # what a file manager leaves where it looked
 Write = Callable[[BinaryIO], Any]
 
 
 def _leaf(filename: Any) -> str:
-    return pathlib.Path(str(filename or "download")).name or "download"
+    name = pathlib.Path(str(filename or "")).name
+    return name if name.strip(".") else "download"
 
 
 def _digest(path: pathlib.Path) -> str:
@@ -86,9 +87,9 @@ def save_new(directory: pathlib.Path, filename: Any, write: Write) -> pathlib.Pa
                 return target
 
 
-def open_copy(data_root: Any, filename: Any, write: Write) -> tuple[pathlib.Path, bool]:
-    """The one copy of this document to hand to another program, and whether the person has changed it: the copy they
-    opened before, else a new one."""
+def open_copy(data_root: Any, filename: Any, write: Write) -> Dict[str, Any]:
+    """The ``path`` of the one copy of this document to hand to another program, the copy opened before or a new one;
+    whether the person has ``edited`` it, and what they saved ``beside`` it last under another name ("": nothing)."""
     root, name = pathlib.Path(data_root) / OPENED_DIR, _leaf(filename)
     with _whole(root, name, write) as staged:
         digest = _digest(staged)
@@ -101,7 +102,10 @@ def open_copy(data_root: Any, filename: Any, write: Write) -> tuple[pathlib.Path
         except FileExistsError:
             edited = _unchanged(copy, digest) is False
     os.utime(copy.parent)  # last opened: its term starts again
-    return copy, edited
+    beside = [path for path in copy.parent.iterdir() if path != copy and not path.name.startswith((".", "~$"))
+              and path.name not in _FOLDER_LITTER]  # an editor's locks and its swap file are nobody's work
+    latest = max(beside, key=lambda path: path.lstat().st_mtime, default=None)
+    return {"path": str(copy), "edited": edited, "beside": latest.name if latest else ""}
 
 
 def prune_unchanged_copies(data_root: Any, retention_days: Optional[int] = None, *, now: Optional[float] = None) -> Dict[str, Any]:
@@ -198,12 +202,12 @@ class FileBridge:
         return self._answer(act)
 
     def open_file_with_default_app(self, url: str, filename: str) -> dict:
-        """Open the document's copy in the system's own program, never in the app's window (its full screen locked up).
-        ``edited``: this copy was opened before and no longer holds what was delivered."""
+        """Open the document's copy in the system's own program, never in the app's window (its full screen locked up);
+        the answer is ``open_copy``'s."""
         def act() -> Dict[str, Any]:
-            copy, edited = open_copy(self._data_root, filename, self._fetch(url))
-            open_path_external(copy)
-            return {"path": str(copy), "edited": edited}
+            copy = open_copy(self._data_root, filename, self._fetch(url))
+            open_path_external(pathlib.Path(copy["path"]))
+            return copy
         return self._answer(act)
 
     def open_listed_file(self, path: str) -> dict:
@@ -223,9 +227,9 @@ class FileBridge:
             root = pathlib.Path(self._data_root) / OPENED_DIR
             folder = pathlib.Path(path).parent if path else root
             if folder != root and folder.parent != root:
-                raise ValueError("only the folder of an opened document can be shown")
+                raise ValueError("Only the folder of an opened document can be shown.")
             if not folder.is_dir():
-                raise FileNotFoundError("the folder is no longer there")
+                raise FileNotFoundError("The folder is no longer there.")
             open_path_external(folder)
             return {}
         return self._answer(act)

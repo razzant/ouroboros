@@ -116,10 +116,13 @@ export async function openViaHostBridge(url, filename = 'file', { browserUrl = '
         const result = keeps ? await api.open_file_with_default_app(browserUrl || url, filename)
             : await api.download_file_to_downloads?.(url, filename, true) ?? { error: 'Desktop file opening is unavailable' };
         if (!result.ok) return bridgeRefusalFallback(url, new Error(result.error || 'open failed'), browserUrl, toast);
-        // The document in its program is the answer to Open. Two things it does not show are said: that these are the
-        // person's own changes, not what the chat delivered, and that an older launcher left a file in Downloads.
+        // The document in its program is the answer to Open. What it does not show is said: that these are the person's
+        // own changes, not what the chat delivered; that what they saved under another name stands beside it; and that an
+        // older launcher left a file in Downloads.
         const opened = { ...result, native: true };
-        if (result.edited) editedNotice = leavesOnceSeen(toast(fmt('Opened your edited copy of {name}. Download gives the original.', { name: filename }), 'info',
+        const yours = result.edited ? fmt('Opened your edited copy of {name}. Download gives the original.', { name: filename })
+            : result.beside ? fmt('Opened {name}. You also saved {other} beside it.', { name: filename, other: result.beside }) : '';
+        if (yours) editedNotice = leavesOnceSeen(toast(yours, 'info',
             { translate: false, ttl: 0, replace: editedNotice, action: { label: fmt('Show file'), run: () => showOpenedFiles(result.path, toast) } }));
         else if (!keeps) saySaved(opened, filename, toast);
         return opened;

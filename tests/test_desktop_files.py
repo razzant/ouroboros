@@ -67,14 +67,14 @@ def _prune(shell, days_later: float = 8, retention: int = 7) -> tuple[int, int]:
 def test_an_edited_copy_outlives_every_cleanup_and_opens_again_with_its_changes(shell):
     first = shell.api.open_file_with_default_app(REPORT, "report.docx")
     copy = pathlib.Path(first["path"])
-    assert first == {"ok": True, "path": str(copy), "edited": False} and shell.opened == [copy]
+    assert first == {"ok": True, "path": str(copy), "edited": False, "beside": ""} and shell.opened == [copy]
     assert copy.name == "report.docx" and copy.read_bytes() == shell.served[REPORT]
     assert copy.parent.name.startswith("report.docx-") and StorageCounter().projection(shell.data)["opened_files"] is True
     copy.write_bytes(b"my words")
 
     assert _prune(shell, days_later=400) == (0, 1) and _files(shell.data) == {str(copy.relative_to(shell.data)): b"my words"}
     again = shell.api.open_file_with_default_app(REPORT, "report.docx")
-    assert again == {"ok": True, "path": str(copy), "edited": True} and copy.read_bytes() == b"my words"
+    assert again == {"ok": True, "path": str(copy), "edited": True, "beside": ""} and copy.read_bytes() == b"my words"
     assert len(_files(shell.data)) == 1, "one copy of one document, however often it is opened"
     # Download gives the document as it was delivered; a newer one of the same name has a copy of its own.
     assert pathlib.Path(shell.api.download_file_to_downloads(REPORT, "report.docx")["path"]).read_bytes() == shell.served[REPORT]
@@ -99,14 +99,16 @@ def test_an_unchanged_copy_goes_a_term_after_it_was_last_opened_and_its_folder_a
     copy.unlink()
     (copy.parent.parent / ".DS_Store").write_bytes(b"Show files leads here")
     assert _prune(shell) == (0, 0) and StorageCounter().projection(shell.data)["opened_files"] is False, "with the last of them the place goes, and its row"
-    assert shell.api.open_file_with_default_app(REPORT, "report.docx") == {"ok": True, "path": str(copy), "edited": False}
+    assert shell.api.open_file_with_default_app(REPORT, "report.docx") == {"ok": True, "path": str(copy), "edited": False, "beside": ""}
 
 
-@pytest.mark.parametrize("beside", ["~$report.docx", ".~lock.report.docx#", "report for Lena.pdf"])
-def test_whatever_stands_beside_a_copy_keeps_it_and_is_read_once_a_term(shell, monkeypatch, beside):
-    """An editor's lock says the document is open there; a file saved beside it is the person's own."""
+@pytest.mark.parametrize("beside, said", [("~$report.docx", ""), (".~lock.report.docx#", ""), ("report.pages", "report.pages")])
+def test_whatever_stands_beside_a_copy_keeps_it_and_is_read_once_a_term(shell, monkeypatch, beside, said):
+    """An editor's lock says the document is open there; what the person saved beside it is theirs, and the next Open,
+    which hands over the document itself, names it."""
     copy = pathlib.Path(shell.api.open_file_with_default_app(REPORT, "report.docx")["path"])
     (copy.parent / beside).write_bytes(b"beside")
+    assert shell.api.open_file_with_default_app(REPORT, "report.docx") == {"ok": True, "path": str(copy), "edited": False, "beside": said}
     before, read, digest = _files(shell.data), [], desktop_files._digest
     monkeypatch.setattr(desktop_files, "_digest", lambda path: read.append(path) or digest(path))
     os.utime(copy.parent, (time.time() - 30 * DAY,) * 2)
@@ -160,6 +162,8 @@ def test_show_file_opens_the_folder_of_an_opened_copy_and_no_other_place(shell, 
     shell.opened.clear()
     assert shell.api.show_file(str(copy)) == {"ok": True} and shell.api.show_file() == {"ok": True}
     assert shell.opened == [copy.parent, copy.parent.parent]
+    assert shell.api.open_file_with_default_app(REPORT, "..")["path"].endswith("download"), "no name is another folder's"
+    shell.opened.pop()
     hidden = shell.api.open_file_with_default_app(REPORT, ".env")
     assert pathlib.Path(hidden["path"]).name == ".env" and not pathlib.Path(hidden["path"]).parent.name.startswith("."), "a folder a file manager shows"
     shell.opened.pop()

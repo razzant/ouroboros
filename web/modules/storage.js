@@ -53,7 +53,7 @@ const PLACE_WORDS = {
     memory_skills: { label: 'Memory, notes and skills', why: 'Kept until you delete that project or skill.' },
     project_folders: { label: 'Project folders', why: 'Your project files. Not deleted here.' },
     deliverables: { label: 'Deliverables', why: 'Files Ouroboros made for you. Not deleted here.' },
-    opened_files: { label: 'Files opened from chat', why: 'A file opened from chat in the desktop app gets a copy here. A copy you changed stays until you delete it. An unchanged one is removed {term} after you last opened it.', parts: true },
+    opened_files: { label: 'Files opened from chat', why: 'A file opened from chat in the desktop app gets a copy here. A copy you changed stays until you delete it. An unchanged one is removed by the app’s own cleanup {term} after you last opened it.', parts: true },
     work_folders: { label: 'Task work folders', why: 'Removed by the app’s own cleanup {days} days after a task finishes.' },
     working_copies: { label: 'Worktrees', why: 'Worktrees subagents work in. Removed {days} days after they were made, once their task has finished, their work is saved and you have not asked to keep them.' },
     session_scratch: { label: 'Session scratch', why: 'Short-lived folders coding sessions write test files and package caches into, outside the data folder. Released by the app once their task or reviewer seat is over; the Storage line says what still holds them.' },

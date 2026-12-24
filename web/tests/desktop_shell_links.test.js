@@ -407,6 +407,10 @@ test('Open is silent, an edited copy is said and leads to its folder; a shell th
         assert.equal(replaced, `notice ${words}`, 'one such notice at a time');
         await again.run();
         assert.deepEqual(said.pop().slice(0, 2), ['gone', 'error'], 'a folder that could not be shown is said');
+        // The document itself is untouched, what the person made of it stands beside it: named, with the same way there.
+        await open({ ...keeping(false), open_file_with_default_app: bridge('open', { ok: true, path: kept, edited: false, beside: 'r.pages' }) });
+        const [other, , there] = said.pop();
+        assert.deepEqual([other, there.label], [`Opened ${name}. You also saved r.pages beside it.`, 'Show file']);
         calls.length = 0;
 
         // An older launcher answers Open too, and erases that copy with its changes at its next start: never asked for it.
