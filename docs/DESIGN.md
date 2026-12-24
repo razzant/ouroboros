@@ -1844,6 +1844,14 @@ keys, an MCP server's headers. Settings draws a list as heads (§7 “Settings�
   `.ui-checkbox` in setup's form), with its own accessible name and target. An entry switched
   off is not dimmed, locked or removed: it stays editable and keeps its own status, and the
   switch never merges into the availability axis beside it.
+- **Which entries hold a role** (Settings › Agents › Reviewers) has its own view, offered even when
+  none does: those entries without switches, one switched off marked `Off`, under a line that counts
+  how many are enabled for it and ends in its one action. That opens a choice over every entry,
+  holders on top: a head is its check's label and opens no page, neither a press nor an ordinary
+  answer moves a row, and one taken out stays on top for the visit. Count, Cancel and Save float over
+  the rows in the menus' opaque material; the first entry, and whatever the keyboard reaches, stands
+  clear of them. Save writes the changed marks alone, once, into the list as it stands then (an agent
+  taken out of review still takes tasks); a failed Save or a declined question keeps the choice.
 
 ### Reviews inside task cards
 
@@ -3593,7 +3601,8 @@ values write on leaving the field. The line shows `Saved`, the prior value and `
 It names delays from the server: next model call or wake, new tasks (and the next owned Claudexor start), app or
 local model restart. Pending restart shows both values. A refusal keeps the typed text and says why. Raising
 Access, lowering a Safety level, opening to the network, turning automatic grants on, updating the local runtime
-past the verified version and removal ask first. Multi-field editors and the owner's rules keep their own Save.
+past the verified version and removal ask first. Multi-field editors, a choice over a whole list (§5 “List
+editors”) and the owner's rules keep their own Save.
 
 **Claudexor engines** (a Settings page beside Accounts and keys): an engine runs Claude Code, Codex,
 Cursor and subscription models with its own computer's sign-ins; models paid by key use none and are called from this

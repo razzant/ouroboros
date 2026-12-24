@@ -18,7 +18,8 @@ The record lands when the call's result returns; an echo the connector delivers 
 later use (a turn's opening, its drain, a Safety check, a history view), and only a decision taken in that moment
 (an admission's snapshot) can still have seen it as my human's.
 Connector sends are not kept here: a connector never returns its own sends as arrivals (CREATING_SKILLS "Who the
-connector writes as").
+connector writes as"), and one that another connector heard is told by its receipt where the message is opened by its
+address (``place_arrivals.another_hand``).
 
 ``state/own_sends.json`` holds the newest ``KEEP`` identities (about 120 bytes each); every write drops the oldest. An
 unreadable document reads as no recorded send and the next record starts it afresh: it only keeps my human's name off

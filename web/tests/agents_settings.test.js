@@ -8,7 +8,8 @@ import { APP_SETTINGS_ORIGIN } from '../modules/api_client.js';
 import { forgetSettingRows, readSettings } from '../modules/settings_controls.js';
 import { settingsPageFor } from '../modules/settings_pages.js';
 import { HAND_WRITTEN, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
-import { agentName, parseAvailableSubagentsSetting, rosterResult } from '../modules/subagents_settings.js';
+import { agentName, parseAvailableSubagentsSetting } from '../modules/subagents_settings.js';
+import { rosterResult } from '../modules/agents_list_view.js';
 import { createAgentModelCatalog, legacySessionAnswered } from '../modules/agent_model_catalog.js';
 import { modelCatalog } from '../modules/model_catalog_store.js';
 import { claudexorStatus } from '../modules/claudexor_status_store.js';
@@ -65,8 +66,10 @@ function fakeServer(env, { items = ROSTER(), saved = true, meta = {}, hold = nul
         if (roster.items.length && !pool.length && body.allow_empty_review_pool !== true) {
             return response({ saved: false, code: 'empty_review_pool', error: EMPTY_POOL }, 400);
         }
-        Object.assign(server, { roster: structuredClone(roster), saved: true, version: server.version + 1 });
-        return response({ ok: true, changes: { [KEY]: { withheld: 'structure', token: server.token() } } });
+        // Its receipt names only what moved: a list it already held is taken as the owner's, and the receipt is empty.
+        const held = server.saved && JSON.stringify(roster) === JSON.stringify(server.roster);
+        Object.assign(server, { roster: structuredClone(roster), saved: true, version: server.version + Number(!held) });
+        return response({ ok: true, changes: held ? {} : { [KEY]: { withheld: 'structure', token: server.token() } } });
     };
     env.routes.set('/api/settings', async (_url, init = {}) => {
         if (init.method !== 'POST') {
@@ -119,7 +122,7 @@ async function open(t, path = 'agents', options = {}) {
     const answers = options.answers || [];
     const opened = [];
     const ctx = { readSettings, openSettings: (to) => { opened.push(to); return true; },
-        ask: async (question) => { asked.push(question); return answers.length ? answers.shift() : true; } };
+        ask: async (question) => { asked.push(question); return answers.length ? answers.shift() : true; }, ...options.ctx };
     const handle = settingsPageFor(path).mount(container, { path, row: '', view: options.view || '', ctx });
     await settle();
     const head = (id) => container.querySelector(`[data-entry-id="${id}"]`);
@@ -476,6 +479,19 @@ test('a late session verdict reaches the mounted list: the warning, the Unavaila
         assert.deepEqual(fromAll.heads(), ['s']);
     });
 
+    // A reviewer's title says it as well, patched in place; its name, which carries no sign there, stays an authored one.
+    await withPage('Reviewers: the late verdict reaches a head that has no switch', {
+        view: 'reviewers', items: [session('s', 'agy=claude-x', { review_eligible: true })],
+        meta: { setup_contract: { scopedModelCatalogs: true }, connections: [] },
+    }, async (page, arrive) => {
+        const head = page.head('s'), title = head.querySelector('.ui-row-title');
+        const said = () => [title.querySelectorAll('[data-i18n-authored]').map((node) => node.textContent).join(), title.querySelectorAll('.ui-chip').map((node) => node.textContent).join()];
+        assert.deepEqual(said(), ['claude-x', '']);
+        arrive();
+        await settle();
+        assert.deepEqual([page.head('s') === head, ...said(), title.querySelector('.ui-door-sign')], [true, 'claude-x', 'Unavailable', null]);
+    });
+
     for (const scope of ['work', 'owned', undefined]) {
         await withPage(`saved Cursor pin: ${scope ?? 'legacy core'}`, {
             items: [session('s', 'cursor=context/1m/gemini-4-neon-xhigh', { route: {
@@ -532,7 +548,8 @@ test('a late session verdict reaches the mounted list: the warning, the Unavaila
         assert.ok(zeroChip, 'selected zero-count filter stays present');
         assert.deepEqual(chipSays(zeroChip), ['Unavailable', '0']);
         assert.equal(zeroChip.getAttribute('aria-pressed'), 'true');
-        assert.equal(emptySelected.container.querySelector('[data-agents-filter="reviewers"]'), null, 'inactive zero-count filter is omitted');
+        assert.equal(emptySelected.container.querySelector('[data-agents-filter="off"]'), null, 'inactive zero-count filter is omitted');
+        assert.deepEqual(chipSays(emptySelected.container.querySelector('[data-agents-filter="reviewers"]')), ['Reviewers', '0'], 'but Reviewers: the first one is chosen there');
     }, { holdCatalog: false });
 });
 
@@ -743,6 +760,783 @@ test('a door\'s view is the list\'s first filter: Reviewers opens the list on it
     assert.deepEqual(plain.heads(), ['reviewer', 'recheck', 'scout']);
 });
 
+// Who reviews (agents_list_view.js createReviewersChoice): the Reviewers view says it, and one check per agent chooses it
+// there for a moment. POOL holds every kind of agent: plain, marked, marked but off, off.
+const POOL = () => [
+    api('helper', 'vendor/model-a'),
+    session('reviewer', 'codex=gpt-test', { review_eligible: true }),
+    api('quiet', 'vendor/model-b', { review_eligible: true, enabled: false }),
+    api('scout', 'openai::gpt-6-luna', { enabled: false }),
+    session('second', 'cursor=grok-test', { review_eligible: true, effort: 'high' }),
+];
+const ALONE = 'None is on: the main model will review alone', SAVED = 'Saved · applies to new tasks';
+const listSwitch = (page) => page.container.querySelector(`[data-setting-row="${KEY}"]`).querySelector('[data-setting-control]');
+async function keepOne(page) {
+    const button = page.container.querySelector('[data-review-pool-keep-one]');
+    await button.fire('click', { target: button });
+    await settle();
+}
+async function openReviewers(t, options = {}) {
+    const page = await open(t, 'agents', { items: POOL(), view: 'reviewers', ...options });
+    const button = (name) => page.container.querySelector(`[data-subagent-field="reviewers-${name}"]`);
+    const check = (id) => page.head(id).querySelector('[data-subagent-field="reviews"]');
+    const line = () => page.container.querySelector('[data-reviewers-said]'), bar = () => page.container.querySelector('.agents-choice');
+    return Object.assign(page, { button, check, line,
+        // The bar holds its two words, the count and the warning, and shows one of them.
+        said: () => (bar()?.hasAttribute('data-alone') ? bar().querySelector('.ui-status') : line()).textContent,
+        warns: () => line().getAttribute('data-tone') === 'warn',
+        // What the choice's own Save said; `result` is what any other write of the list did.
+        answer: () => page.container.querySelector('[data-reviewers-result]').textContent,
+        choosing: () => Boolean(button('save')),
+        ticked: () => page.heads().filter((id) => isOn(check(id))),
+        marked: () => page.server.roster.items.filter((row) => row.review_eligible === true).map((row) => row.subagent_id),
+        async act(name) { await button(name).fire('click'); await settle(); },
+        async tick(id, on) { await page.press(check(id), on); } });
+}
+// From now on each read of the settings answers what `script(document, nth)` leaves of it, or fails where that throws.
+// `nth` counts from 1: a Save pressed next takes the first read for itself, before it posts. Answers the way back.
+function scriptReads(page, script) {
+    const answer = page.env.routes.get('/api/settings');
+    let reads = 0;
+    page.env.routes.set('/api/settings', async (url, init = {}) => {
+        if (init.method === 'POST') return answer(url, init);
+        const nth = (reads += 1), doc = await (await answer(url, init)).json();
+        await script(doc, nth);
+        return response(doc);
+    });
+    return () => page.env.routes.set('/api/settings', answer);
+}
+const offline = () => { throw new TypeError('offline'); };
+const offlineAfterItsOwn = (_doc, nth) => { if (nth > 1) offline(); };
+
+test('Reviewers at rest: who is marked, Off included, how many of them are on, no switch, and one way to change it', async (t) => {
+    const page = await openReviewers(t);
+    const facts = (id) => {
+        const [title, actions] = ['.ui-row-title', '.ui-row-actions'].map((part) => page.head(id).querySelector(part));
+        return [title.querySelectorAll('[data-i18n-authored]').map((node) => node.textContent).join(''), title.querySelectorAll('.ui-chip').map((node) => node.textContent).join(),
+            ...[title, actions].map((part) => Boolean(part.querySelector('.ui-door-sign'))), Boolean(page.toggle(id))];
+    };
+    // The name (authored, never translated), its chips, then where the door's sign stands: at the row's end, for no switch is there.
+    assert.deepEqual(page.heads().map((id) => [id, ...facts(id)]), [['reviewer', 'gpt-test', '', false, true, false],
+        ['quiet', 'model-b', 'Off', false, true, false], ['second', 'grok-test/high', '', false, true, false]]);
+    assert.deepEqual([page.said(), page.warns()], ['2 of 3 enabled for review · 1 is Off, so reviews skip it', false]);
+    assert.deepEqual([page.button('edit').textContent, page.choosing()], ['Edit reviewers', false]);
+    await page.head('second').fire('click', { target: page.head('second') });
+    assert.deepEqual(page.opened, ['agents/second'], 'a head opens its agent');
+    // Every other view keeps its switch at the row's end, the sign after the name and the Reviewer mark, and says nothing of who reviews.
+    await page.container.querySelector('[data-agents-filter="all"]').fire('click');
+    assert.deepEqual(page.heads().map((id) => [id, ...facts(id)]), [['helper', 'model-a', '', true, false, true],
+        ['reviewer', 'gpt-test', 'Reviewer', true, false, true], ['quiet', 'model-b', 'Reviewer', true, false, true],
+        ['scout', 'gpt-6-luna', '', true, false, true], ['second', 'grok-test/high', 'Reviewer', true, false, true]]);
+    assert.deepEqual([page.button('edit'), page.line(), page.server.posts.length], [null, null, 0]);
+});
+
+// One agent, two places: a task starts it on the default Engine, a review seats it on this computer with its account here
+// (the rule: review_pool_copies.test.js "a review seat is said"). Only here is that account known, and it is switched off.
+test('who reviews is named and judged by its review seat, in every other view by where a task starts it', async (t) => {
+    const status = { daemon: { state: 'running' }, harnesses: [{ id: 'codex', display_name: 'Codex' }], quota: [], reads: { catalog: 'ok', accounts: 'ok', quota: 'ok' },
+        profiles: { profiles: [{ profile: { harness_id: 'codex', profile_id: 'mac-pin', enabled: false }, status: { verification: 'passed' } }] } };
+    const pinned = { kind: 'agent_session', target_id: 'codex=gpt-test', credential_profile_id: 'mac-pin' };
+    const page = await openReviewers(t, { status, view: '', items: ['follows', 'copy', 'moved'].map((id) => session(id, '', { route: pinned, review_eligible: true })),
+        plain: { OUROBOROS_NEW_SESSIONS_COMPUTER: 'other-box', OUROBOROS_SUBAGENT_COMPUTERS: '{"moved":"test-box"}' } });
+    const filter = (key) => page.container.querySelector(`[data-agents-filter="${key}"]`);
+    const facts = (id) => { const title = page.head(id).querySelector('.ui-row-title'); return [title.children[0].textContent.trim(), title.querySelectorAll('.ui-chip').map((node) => node.textContent).join()]; };
+    const copies = () => page.container.querySelector('[data-review-pool-copies-text]').textContent.split(' are copies')[0];
+    const [helper, seat, moved] = ['gpt-test/on:other-box', 'gpt-test/@mac-pin', 'gpt-test/on:test-box'];
+    assert.deepEqual([facts('follows'), facts('moved'), copies()], [[helper, 'Reviewer'], [moved, 'Reviewer'], `${helper} and ${helper}`]);
+    assert.equal(filter('unavailable'), null, 'the filters count by where a task starts');
+    await filter('reviewers').fire('click');
+    for (const act of ['', 'edit']) {
+        if (act) await page.act(act);
+        assert.deepEqual([facts('follows'), facts('moved'), copies()], [[seat, 'Unavailable'], [moved, ''], `${seat} and ${seat}`]);
+    }
+    await page.act('cancel');
+    assert.equal(filter('unavailable'), null);
+});
+
+test('choosing who reviews lists every agent, those that review on top: a head is its own check\'s label, and a press moves no row', async (t) => {
+    const page = await openReviewers(t, { items: [...POOL(), session('twin', 'cursor=gpt-test')] });
+    await page.act('edit');
+    assert.deepEqual(page.container.querySelector('.settings-rows').children.map((node) => node.dataset.entryId || node.textContent),
+        ['reviewer', 'quiet', 'second', 'Other agents', 'helper', 'scout', 'twin'], 'each part in the list\'s order');
+    assert.equal(page.container.querySelector('.agents-filters'), null, 'the bar stands in the filters\' place');
+    assert.deepEqual([page.said(), page.ticked(), page.handle.unsaved()], ['3 chosen', ['reviewer', 'quiet', 'second'], false]);
+    const groups = page.container.querySelector('.agents-root').querySelectorAll('[role="group"]').map((node) => node.getAttribute('aria-label'));
+    assert.deepEqual([groups.length, new Set(groups).size], [2, 2], 'the bar and the list are told apart by name');
+    const part = (ref) => page.container.querySelector(`#${ref}`);
+    const named = (id) => part(page.check(id).getAttribute('aria-labelledby')).children.map((node) => node.textContent);
+    const described = (id) => page.check(id).getAttribute('aria-describedby').split(' ').map((ref) => part(ref).textContent);
+    const heads = page.heads().map((id) => page.head(id));
+    for (const head of heads) {
+        const check = head.querySelector('input');
+        assert.deepEqual([head.tagName, check.closest('label') === head, head.querySelectorAll('input').length, head.querySelectorAll('button').length], ['label', true, 1, 0]);
+        await head.fire('click', { target: head });
+    }
+    assert.deepEqual(page.opened, [], 'nothing leads away while it is chosen');
+    // Two agents of one model share a name; where each runs and what it is for tell their checks apart.
+    assert.deepEqual(['reviewer', 'twin', 'scout'].map(named), [['gpt-test'], ['gpt-test'], ['gpt-6-luna', 'Off']]);
+    assert.deepEqual(['reviewer', 'twin'].map(described), [['Codex · agent', 'reviewer notes'], ['Cursor · agent', 'twin notes']]);
+    for (const [id, on, words] of [['reviewer', false, '2 chosen'], ['scout', true, '3 chosen'],
+        ['second', false, ALONE], ['quiet', false, ALONE], ['scout', false, ALONE], ['second', true, '1 chosen']]) {
+        await page.tick(id, on);
+        assert.equal(page.said(), words);
+    }
+    assert.ok(page.heads().every((id, at) => page.head(id) === heads[at]), 'no row moved or was drawn anew');
+    assert.equal(page.handle.unsaved(), true, 'left now, the page is kept as it is');
+    // Cancel keeps the stored reviewers and forgets the presses; so does Save when each press was taken back.
+    await page.act('cancel');
+    assert.deepEqual([page.choosing(), page.heads(), page.handle.unsaved()], [false, ['reviewer', 'quiet', 'second'], false]);
+    await page.act('edit');
+    assert.deepEqual(page.ticked(), ['reviewer', 'quiet', 'second']);
+    await page.tick('helper', true);
+    await page.tick('helper', false);
+    assert.equal(page.handle.unsaved(), false);
+    await page.act('save');
+    assert.deepEqual([page.choosing(), page.server.posts.length, page.server.generic.length], [false, 0, 0]);
+});
+
+test('Save writes the marks that changed, once, into the list as it stands: nothing another window changed is undone', async (t) => {
+    const page = await openReviewers(t, { items: [...POOL(), api('gone', 'vendor/model-z')] });
+    const { server } = page;
+    await page.act('edit');
+    for (const [id, on] of [['reviewer', false], ['helper', true], ['gone', true]]) await page.tick(id, on);
+    // Elsewhere: another reviewer, one agent on and one off, words rewritten, one agent gone and one new, another order, the list's switch off.
+    server.agent('scout').review_eligible = true;
+    delete server.agent('quiet').enabled;
+    Object.assign(server.agent('second'), { enabled: false, recommended_use: 'Rewritten elsewhere.' });
+    server.roster = { enabled: false, items: [api('fresh', 'vendor/model-a', { review_eligible: true }), server.agent('second'),
+        ...server.roster.items.filter((row) => !['second', 'gone'].includes(row.subagent_id))] };
+    server.version = 7;
+    const items = structuredClone(server.roster.items).map((row) => (row.subagent_id === 'helper' ? { ...row, review_eligible: true } : row));
+    delete items.find((row) => row.subagent_id === 'reviewer').review_eligible;
+    await page.act('save');
+    assert.deepEqual(server.posts.map(({ body }) => body), [{ if_unchanged: { [KEY]: 'roster@7' }, settings: { [KEY]: { enabled: false, items } } }]);
+    assert.deepEqual([server.generic.length, page.asked.length, page.answer()], [0, 0, SAVED]);
+    assert.deepEqual([page.heads(), page.said()], [['fresh', 'second', 'helper', 'quiet', 'scout'], '3 of 5 enabled for review · 2 are Off, so reviews skip them']);
+});
+
+test('an agent taken out stays on top for the rest of the visit, to be put back; a new visit forgets it', async (t) => {
+    const page = await openReviewers(t);
+    await page.act('edit');
+    await page.tick('reviewer', false);
+    await page.act('save');
+    assert.deepEqual([page.heads(), page.marked()], [['quiet', 'second'], ['quiet', 'second']]);
+    await page.act('edit');
+    assert.deepEqual([page.heads(), page.ticked()], [['reviewer', 'quiet', 'second', 'helper', 'scout'], ['quiet', 'second']]);
+    page.handle.unmount();
+    const later = await openReviewers(t, { env: page.env, server: page.server });
+    await later.act('edit');
+    assert.deepEqual(later.heads(), ['quiet', 'second', 'helper', 'reviewer', 'scout']);
+});
+
+test('leaving no reviewer on asks for this very Save: No keeps the choice as it is, Yes sends the same body with the flag', async (t) => {
+    const page = await openReviewers(t, { items: POOL().slice(0, 4), answers: [false, true] });
+    await page.act('edit');
+    await page.tick('reviewer', false);  // what is left is marked and off
+    await page.act('save');
+    assert.deepEqual([page.asked.map(({ title }) => title), page.server.posts.length, page.marked()], [['Save without reviewers?'], 1, ['reviewer', 'quiet']], 'declined: nothing more is sent');
+    assert.deepEqual([page.choosing(), page.ticked(), page.said(), page.answer()], [true, ['quiet'], ALONE, '']);
+    await page.act('save');
+    const [, again, confirmed] = page.server.posts.map(({ body }) => body);
+    assert.deepEqual([page.asked.length, page.server.posts.length, again.allow_empty_review_pool], [2, 3, undefined], 'the next Save is judged and asked about for itself');
+    assert.deepEqual(confirmed, { ...again, allow_empty_review_pool: true });
+    assert.deepEqual([page.server.agent('quiet'), page.server.agent('reviewer').enabled], [POOL()[2], undefined], 'no on/off changed: one taken out keeps taking tasks');
+    assert.deepEqual([page.choosing(), page.heads(), page.said(), page.warns()],
+        [false, ['quiet'], '0 of 1 enabled for review · 1 is Off, so the main model reviews alone: one model, no second opinion', true]);
+});
+
+test('a Save that does not land keeps the choice over the list as it stands now, says why, and is never sent again by itself', async (t) => {
+    const page = await openReviewers(t);
+    await page.act('edit');
+    await page.tick('second', false);
+    await page.tick('helper', true);
+    page.server.answers.push(() => {  // changed elsewhere between this Save's own read and its post
+        page.server.roster.items.push(api('late', 'vendor/model-c', { review_eligible: true }));
+        page.server.version = 4;
+        return response({ saved: false, code: 'settings_changed_elsewhere', error: 'The agents list changed elsewhere.' }, 409);
+    });
+    await page.act('save');
+    assert.deepEqual([page.server.posts.length, page.answer()], [1, 'Not saved. Settings changed elsewhere. Your draft is still here.']);
+    assert.deepEqual([page.choosing(), page.heads(), page.ticked()],
+        [true, ['reviewer', 'quiet', 'second', 'helper', 'scout', 'late'], ['reviewer', 'quiet', 'helper', 'late']], 'what is there now, under what was pressed');
+    // The server's own refusal (one agent twice, say) stands in the bar; the next press ends it.
+    page.server.answers.push(() => response({ saved: false, error: TWINS }, 400));
+    await page.act('save');
+    assert.equal(page.container.querySelector('.agents-choice').querySelector('[data-reviewers-result]').textContent, `Not saved. ${TWINS}`);
+    await page.tick('scout', true);
+    assert.equal(page.answer(), '');
+    await page.tick('scout', false);
+    // A lost answer: it had landed. The choice stays until a read says so; pressed again it is found made, and nothing is posted.
+    page.server.answers.push((body) => { page.server.accept(body); throw new TypeError('connection lost'); });
+    await page.act('save');
+    assert.deepEqual([page.choosing(), page.answer(), page.server.posts.length], [true, 'Not confirmed yet', 3]);
+    await page.act('save');
+    assert.deepEqual([page.choosing(), page.server.posts.length, page.heads(), page.answer()], [false, 3, ['helper', 'reviewer', 'quiet', 'late'], '']);
+});
+
+// The choice's own Save answers beside it (`answer`), every other write of the list in the list's line (`result`): in the
+// bar, another write's Saved would be read as the choice's, which Cancel may still let go.
+test('each write of the list answers where it was asked: never one for another, whichever began first', async (t) => {
+    const twins = ['one', 'two'].map((id) => api(id, 'vendor/model-a', { review_eligible: true }));
+    const page = await openReviewers(t, { items: [...twins, api('third', 'vendor/model-c')] });
+    const said = () => [page.answer(), page.result()], filter = (key) => page.container.querySelector(`[data-agents-filter="${key}"]`).fire('click');
+    await page.act('edit');
+    await page.tick('third', true);
+    await keepOne(page);
+    assert.deepEqual([said(), page.marked(), page.ticked()], [['', SAVED], ['one'], ['one', 'third']], 'the copy is gone, the press still waits for its Save');
+    await page.act('cancel');
+    assert.deepEqual([said(), page.marked(), page.server.posts.length], [['', ''], ['one'], 1], 'no Saved stands over what Cancel let go');
+    await page.act('edit');
+    await page.tick('third', true);
+    await page.act('save');
+    assert.deepEqual(said(), [SAVED, '']);
+    // A switch pressed before the choice is opened, and answered into it. Its start ended what the last choice had said.
+    await filter('all');
+    let answer;
+    page.server.answers.push(async (body) => { await new Promise((resolve) => { answer = resolve; }); return page.server.accept(body); });
+    await page.press(page.toggle('third'), false);
+    await filter('reviewers');
+    assert.deepEqual(said(), ['', '']);
+    await page.act('edit');
+    await page.tick('one', false);
+    answer();
+    await settle();
+    assert.deepEqual([said(), page.choosing(), page.ticked(), page.server.agent('third').enabled], [['', SAVED], true, ['third'], false]);
+    page.server.answers.push(() => response({ saved: false, error: TWINS }, 400));
+    await page.act('save');
+    assert.deepEqual(said(), [`Not saved. ${TWINS}`, SAVED]);
+    await page.tick('one', true);
+    assert.deepEqual(said(), ['', SAVED], 'a press ends the answer to the choice alone');
+});
+
+test('what the server warns of in a Save that landed is said whole by Edit reviewers, as a warning; the marks stay as chosen', async (t) => {
+    const page = await openReviewers(t), warning = 'Every reviewer now reads the packet alone.';
+    page.server.answers.push(async (body) => response({ ...await page.server.accept(body).json(), warnings: [warning] }));
+    await page.act('edit');
+    await page.tick('helper', true);
+    await page.act('save');
+    const said = page.container.querySelector('[data-reviewers]').querySelector('[data-reviewers-result]');
+    assert.deepEqual([said.textContent, said.dataset.tone], [`${SAVED}. ${warning}`, 'warn']);
+    assert.deepEqual([page.choosing(), page.result(), page.marked()], [false, '', ['helper', 'reviewer', 'quiet', 'second']]);
+});
+
+// Another window takes `quiet` out while this one chooses, and no read gets through after the Save's own. What stands then
+// is the list the Save read: the one it wrote, or the one found already so, where nothing is posted or said to be saved.
+const madeElsewhere = ({ agent }) => { agent('helper').review_eligible = true; };
+for (const [what, elsewhere, automatic, posts, left] of [
+    ['that lands', () => {}, false, 1, ['helper', 'reviewer', 'second']],
+    ['already made elsewhere in the owner\'s list', madeElsewhere, false, 0, ['helper', 'reviewer', 'second']],
+    ['already made in a list that follows Main', madeElsewhere, true, 0, ['helper', 'reviewer', 'second']],
+    ['of an agent removed elsewhere', ({ roster }) => { roster.items = roster.items.filter((row) => row.subagent_id !== 'helper'); }, false, 0, ['reviewer', 'second']],
+]) {
+    test(`a Save ${what} shows the list it read, though no read comes after it`, async (t) => {
+        const facts = { source: 'configured', automatic: !automatic };
+        const page = await openReviewers(t, { meta: { available_subagents: facts } });
+        await page.act('edit');
+        const keys = new Map(page.heads().map((id) => [id, page.head(id).dataset.subagentRow]));
+        await page.tick('helper', true);
+        page.server.roster.items = page.server.roster.items.filter((row) => row.subagent_id !== 'quiet');
+        elsewhere(page.server);
+        facts.automatic = posts ? true : automatic;  // as the Save's own read finds it; a list it writes is the owner's
+        page.server.version += 1;
+        scriptReads(page, offlineAfterItsOwn);
+        await page.act('save');
+        assert.deepEqual([page.server.posts.length, page.marked()], [posts, left]);
+        assert.deepEqual([page.choosing(), page.heads(), page.said(), page.answer()],
+            [false, left, `${left.length} of ${left.length} enabled for review`, posts ? SAVED : '']);
+        assert.equal(Boolean(page.container.querySelector('[data-agents-automatic]')), automatic);
+        assert.deepEqual(left.map((id) => page.head(id).dataset.subagentRow), left.map((id) => keys.get(id)), 'each agent under its own key');
+    });
+}
+
+test('while a Save is on its way its choice is held, however often it is drawn; refused, the bar and the keyboard come back', async (t) => {
+    const page = await openReviewers(t);
+    await page.act('edit');
+    await page.tick('helper', true);
+    let answer;
+    page.server.answers.push(async () => { await new Promise((resolve) => { answer = resolve; }); return response({ saved: false, error: TWINS }, 400); });
+    const held = () => [page.button('save').disabled, page.button('save').getAttribute('aria-busy'), page.button('cancel').disabled,
+        ...new Set(page.heads().map((id) => page.check(id).disabled))];
+    page.button('save').focus();
+    const saving = page.button('save').fire('click');
+    await settle();
+    assert.deepEqual([held(), page.server.posts.length], [[true, 'true', true, true], 1]);
+    // A read that lands meanwhile draws the bar and the rows anew: they are drawn held, and no press of them counts.
+    const pressed = page.button('save');
+    page.server.roster.items.push(api('late', 'vendor/model-c'));
+    page.server.version += 1;
+    await page.shown();
+    globalThis.document.activeElement = globalThis.document.body;  // the browser's: the focused Save was taken out
+    assert.notEqual(page.button('save'), pressed);
+    assert.deepEqual(held(), [true, 'true', true, true]);
+    for (const name of ['save', 'cancel']) void page.button(name).fire('click');
+    await page.tick('second', false);
+    assert.deepEqual([page.choosing(), page.ticked(), page.said(), page.server.posts.length], [true, ['reviewer', 'quiet', 'second', 'helper'], '4 chosen', 1]);
+    answer();
+    await saving;
+    assert.deepEqual([page.choosing(), page.answer(), held()], [true, `Not saved. ${TWINS}`, [false, null, false, false]]);
+    assert.equal(globalThis.document.activeElement, page.button('save'));
+    await page.act('save');
+    assert.deepEqual([page.choosing(), page.server.posts.length, page.marked()], [false, 2, ['helper', 'reviewer', 'quiet', 'second']]);
+    await page.act('edit');
+    assert.deepEqual(held(), [false, null, false, false], 'the next choice starts free');
+});
+
+// The shell puts a level with a choice aside while its Save is out (section_levels.js close): it leaves the document, and no
+// read reaches it. The answer settles it where it is, and the shell is asked to let it go once it holds nothing.
+for (const refused of [true, false]) {
+    test(`a Save ${refused ? 'refused' : 'that lands'} while its level is put aside settles it there`, async (t) => {
+        const released = [];
+        const page = await openReviewers(t, { ctx: { releaseAside: (path) => released.push([path, page.handle.unsaved()]) } });
+        await page.act('edit');
+        await page.tick('helper', true);
+        let answer;
+        page.server.answers.push(async (body) => {
+            await new Promise((resolve) => { answer = resolve; });
+            return refused ? response({ saved: false, error: TWINS }, 400) : page.server.accept(body);
+        });
+        const saving = page.button('save').fire('click');
+        await settle();
+        assert.deepEqual([page.server.posts.length, page.handle.unsaved()], [1, true], 'a Save on its way keeps its level');
+        const online = scriptReads(page, offline);
+        page.container.remove();
+        answer();
+        await saving;
+        assert.deepEqual(released, [['agents', refused]]);
+        assert.deepEqual([page.choosing(), page.answer()], refused ? [true, `Not saved. ${TWINS}`] : [false, SAVED]);
+        if (refused) {  // back in view it stands as it settled, and its next Save goes like any other
+            page.env.mount.appendChild(page.container);
+            online();
+            await page.shown();
+            assert.deepEqual([page.ticked(), page.button('save').disabled, page.button('cancel').disabled, page.check('helper').disabled],
+                [['reviewer', 'quiet', 'second', 'helper'], false, false, false]);
+            await page.act('save');
+        }
+        assert.deepEqual([page.choosing(), page.heads(), page.marked(), page.server.posts.length],
+            [false, ['helper', 'reviewer', 'quiet', 'second'], ['helper', 'reviewer', 'quiet', 'second'], refused ? 2 : 1]);
+    });
+}
+
+test('a read that was out before a Save and answers after it never stands over what was saved', async (t) => {
+    const page = await openReviewers(t);
+    await page.act('edit');
+    await page.tick('reviewer', false);
+    const held = [];
+    let reads = 0;
+    scriptReads(page, async (_doc, nth) => { reads = nth; if (nth !== 2) await new Promise((resolve) => { held.push(resolve); }); });
+    await page.shown();  // the page's read, out before the Save's own (the second) and still unanswered
+    const saving = page.button('save').fire('click');
+    await settle();
+    assert.deepEqual([page.marked(), page.choosing(), page.heads(), reads], [['quiet', 'second'], false, ['quiet', 'second'], 2], 'what was saved is drawn at once');
+    held.shift()();
+    await settle();
+    assert.deepEqual([page.heads(), reads], [['quiet', 'second'], 3], 'the older list is not drawn: the page reads again');
+    held.shift()();
+    await saving;
+    assert.deepEqual([page.choosing(), page.heads(), page.answer()], [false, ['quiet', 'second'], SAVED]);
+});
+
+// A Save is over with its answer, not with the read after it: what that read finds open by then is another choice.
+for (const saving of [false, true]) {
+    test(`the read after a Save, answering ${saving ? 'while the next Save is out' : 'into the next choice'}, leaves that one as it is`, async (t) => {
+        const page = await openReviewers(t), late = [];
+        const now = () => [page.choosing(), page.button('save').disabled, page.button('cancel').disabled, ...new Set(page.heads().map((id) => page.check(id).disabled)),
+            page.answer(), page.ticked().join(), globalThis.document.activeElement === page.button('save')];
+        scriptReads(page, (_doc, nth) => (nth % 2 ? null : new Promise((resolve) => { late.push(resolve); })));  // a Save's own read answers, the page's after it waits
+        await page.act('edit');
+        await page.tick('helper', true);
+        void page.button('save').fire('click');
+        await settle();
+        assert.deepEqual([page.choosing(), page.answer(), late.length], [false, SAVED, 1]);
+        await page.act('edit');
+        await page.tick('scout', true);
+        page.button('save').focus();
+        let answer = () => {};
+        if (saving) {
+            page.server.answers.push(async (body) => { await new Promise((resolve) => { answer = resolve; }); return page.server.accept(body); });
+            void page.button('save').fire('click');
+            await settle();
+        }
+        const before = now();
+        assert.deepEqual(before, [true, saving, saving, saving, '', 'helper,reviewer,quiet,second,scout', true]);
+        late.shift()();
+        await settle();
+        assert.deepEqual(now(), before);
+        if (!saving) void page.button('save').fire('click');
+        answer();
+        await settle();
+        assert.deepEqual([page.choosing(), page.answer(), page.marked(), page.server.posts.length], [false, SAVED, ['helper', 'reviewer', 'quiet', 'scout', 'second'], 2]);
+    });
+}
+
+test('what a read says of the pool counts for the list it was asked about: overtaken by a newer list or a newer answer it is dropped, and not asked for again', async (t) => {
+    const page = await openReviewers(t), asked = [];
+    const note = () => { const node = page.container.querySelector('[data-review-pool-note]'); return node.hidden ? '' : node.textContent.split(': ').at(-1); };
+    page.env.routes.set('/api/review-pool', () => new Promise((resolve) => { asked.push(async (fact) => { resolve(response({ pool: [], row_costs: {}, config_error: fact })); await settle(); }); }));
+    await page.shown();
+    await page.shown();
+    await asked[1]('newer');
+    await asked[0]('older');
+    assert.equal(note(), 'newer');
+    await page.shown();
+    await page.act('edit');
+    await page.tick('helper', true);
+    scriptReads(page, offlineAfterItsOwn);
+    await page.act('save');
+    await asked[2]('of the list before the Save');
+    assert.deepEqual([page.marked(), note(), asked.length], [['helper', 'reviewer', 'quiet', 'second'], '', 3]);
+});
+
+test('a discovery tick patches what is chosen from in place; a list read with another agent is drawn anew under the same choice', async (t) => {
+    const items = [api('a', 'vendor/model-a', { review_eligible: true }), api('b', 'vendor/model-b'), api('c', 'vendor/model-c')];
+    modelCatalog.adopt({ read_state: 'ok', errors: [], items: [] });
+    t.after(() => modelCatalog.adopt({ read_state: 'ok', errors: [], items: [], model_sources: [] }));
+    const page = await openReviewers(t, { items, meta: { connections: [{ id: 'openrouter', configured: true }] }, catalog: () => response({}, 503) });
+    await page.act('edit');
+    await page.tick('a', false);
+    await page.tick('b', true);
+    const drawn = () => [...page.heads().flatMap((id) => [page.head(id), page.check(id)]), page.button('save'), page.button('cancel'), page.line()];
+    const before = drawn();
+    page.check('b').focus();
+    modelCatalog.adopt({ read_state: 'ok', errors: [], items: [{ value: 'vendor/model-b', price: { input: 3, output: 15 } }] });
+    await settle();
+    assert.equal(page.head('b').querySelector('[data-subagent-rate]').textContent, '$3 in / $15 out per 1M tokens', 'the read is there');
+    assert.ok(drawn().every((node, at) => node === before[at]), 'every row, check and button stays');
+    assert.equal(globalThis.document.activeElement, page.check('b'));
+    for (const [id, control] of [['new', () => page.button('save')], ['newer', () => page.check('b')]]) {
+        control().focus();
+        page.server.roster.items.push(api(id, `vendor/${id}`));
+        page.server.version += 1;
+        await page.shown();
+        assert.equal(globalThis.document.activeElement, control(), 'the caret is on the control drawn in its place');
+    }
+    assert.deepEqual([page.heads(), page.ticked(), page.said()], [['a', 'b', 'c', 'new', 'newer'], ['b'], '1 chosen']);
+    await page.act('save');
+    assert.deepEqual(page.marked(), ['b']);
+});
+
+test('the keyboard goes on where the press was: into the bar, then back to Edit reviewers; a press that held no focus moves none', async (t) => {
+    const page = await openReviewers(t);
+    const at = () => globalThis.document.activeElement;
+    page.button('edit').focus();
+    await page.act('edit');
+    assert.equal(at(), page.button('cancel'));
+    await page.act('cancel');
+    assert.equal(at(), page.button('edit'));
+    await page.act('edit');
+    await page.tick('helper', true);
+    page.button('save').focus();
+    await page.act('save');
+    assert.equal(at(), page.button('edit'), 'after a Save too');
+    globalThis.document.activeElement = globalThis.document.body;
+    await page.act('edit');
+    await page.act('cancel');
+    assert.equal(at(), globalThis.document.body, 'WebKit focuses no pressed button: nothing is stolen');
+});
+
+test('opening the choice brings its first agent out from under the bar, once; a press there moves nothing, nor does it take the focus', async (t) => {
+    const page = await openReviewers(t), shown = [];
+    NodeStub.prototype.scrollIntoView = function scrollIntoView(options) { shown.push([this.dataset.entryId ?? this.className, options]); };
+    t.after(() => { delete NodeStub.prototype.scrollIntoView; });
+    const before = globalThis.document.activeElement;
+    await page.act('edit');
+    assert.deepEqual(shown.splice(0), [['reviewer', { block: 'nearest' }]]);
+    for (const [id, on] of [['reviewer', false], ['scout', true]]) await page.tick(id, on);
+    assert.deepEqual([shown, globalThis.document.activeElement], [[], before]);
+    await page.act('cancel');
+    assert.deepEqual(shown, [['agents-reviewers', { block: 'nearest' }]], 'at rest it is the reviewers\' line that is shown');
+});
+
+test('with nobody marked Reviewers stays, at 0, and the first one is chosen there; an empty list has nobody to choose', async (t) => {
+    const page = await openReviewers(t, { items: [api('helper', 'vendor/model-a'), api('scout', 'openai::gpt-6-luna', { enabled: false })], view: '' });
+    const chip = page.container.querySelector('[data-agents-filter="reviewers"]');
+    const alone = () => page.container.querySelector('[data-review-pool-empty]');
+    assert.deepEqual([chipSays(chip), alone().hidden], [['Reviewers', '0'], false], 'the whole list says under its rows that the main model reviews alone');
+    await chip.fire('click');
+    assert.deepEqual([page.heads(), page.said(), page.warns()], [[], 'No agent reviews now, so the main model reviews alone: one model, no second opinion', true]);
+    assert.deepEqual([alone().hidden, page.container.querySelector('.available-subagents-empty')], [true, null], 'said once');
+    await page.act('edit');
+    assert.deepEqual([page.heads(), page.said(), page.container.querySelector('.agents-choice-rest')],
+        [['helper', 'scout'], ALONE, null], 'one group needs no name');
+    await page.tick('helper', true);
+    await page.act('save');
+    assert.deepEqual([page.marked(), page.heads(), page.said(), page.warns()], [['helper'], ['helper'], '1 of 1 enabled for review', false]);
+    page.handle.unmount();
+    const none = await openReviewers(t, { items: [] });
+    assert.deepEqual([none.line(), none.button('edit')], [null, null]);
+    assert.match(none.container.querySelector('.available-subagents-empty').textContent, /^No agents yet/);
+    await none.container.querySelector('[data-agents-filter="all"]').fire('click');
+    assert.equal(none.container.querySelector('[data-agents-filter="reviewers"]'), null);
+});
+
+test('the list\'s own switch and the choice are two facts: each is written by itself, keeps the other and shows what it left', async (t) => {
+    const page = await openReviewers(t);
+    const stays = () => page.container.querySelector('[data-review-pool-stays]');
+    await page.act('edit');
+    await page.tick('helper', true);
+    await page.press(listSwitch(page), false);
+    assert.deepEqual([page.server.roster.enabled, page.marked()], [false, ['reviewer', 'quiet', 'second']]);
+    assert.deepEqual([page.choosing(), page.ticked(), stays().hidden], [true, ['reviewer', 'quiet', 'second', 'helper'], false]);
+    page.server.roster.enabled = true;  // meanwhile another window turns subagents on again
+    page.server.version += 1;
+    scriptReads(page, offlineAfterItsOwn);
+    await page.act('save');
+    assert.deepEqual([page.server.roster.enabled, page.marked()], [true, ['helper', 'reviewer', 'quiet', 'second']]);
+    assert.deepEqual([page.choosing(), listSwitch(page).checked, stays().hidden], [false, true, true]);
+});
+
+test('with subagents off the list says that marked agents still review only where one of them does', async (t) => {
+    const [helper, on, off] = POOL();
+    for (const [what, items, saved, shown] of [['one is on', [helper, on, off], true, true], ['each is Off', [helper, off], true, false], ['nothing is saved yet', [helper, on, off], false, false]]) {
+        const page = await openReviewers(t, { items, saved });
+        page.server.roster.enabled = false;
+        page.server.version += 1;
+        await page.shown();
+        assert.deepEqual([listSwitch(page).checked, !page.container.querySelector('[data-review-pool-stays]').hidden, page.marked().length], [false, shown, items.length - 1], what);
+        page.handle.unmount();
+    }
+});
+
+// The Save's own read decides what is written. One cut short, malformed or without the list's token, or a list its parser
+// refuses, is nothing to write into: nothing is sent, no row of another window's is lost, and the choice stays.
+const PREVIEW = '/api/onboarding/subagents/preview';
+const respelled = (change) => (doc) => { const roster = JSON.parse(doc[KEY]); doc[KEY] = JSON.stringify(change(roster) ?? roster); };
+for (const [what, saved, spoil] of [
+    ['without the list', true, (doc) => { delete doc[KEY]; }],
+    ['with the list cut short', true, (doc) => { doc[KEY] = doc[KEY].slice(0, 30); }],
+    ['without its tokens', true, (doc) => { delete doc._meta; }],
+    ['of a list never saved, without its token', false, (doc) => { delete doc._meta.tokens[KEY]; }],
+    ['with a bare list of rows', true, respelled((roster) => roster.items)],
+    ['with a row that has no id', true, respelled((roster) => { roster.items.splice(1, 0, { recommended_use: 'By hand.', route: { kind: 'api_model', target_id: 'vendor/model-x' } }); })],
+    ['with a row that has no model', true, respelled((roster) => { roster.items.push(api('broken', '')); })],
+]) {
+    test(`a whole-list write whose own read comes back ${what} sends nothing, and what was pressed stays`, async (t) => {
+        const page = await openReviewers(t, { saved });
+        await page.act('edit');
+        await page.tick('helper', true);
+        page.server.roster.items.push(api('added', 'vendor/model-d'));  // another window's row, or one more suggestion
+        if (saved) page.server.version += 1;
+        const once = () => scriptReads(page, (doc, nth) => { if (nth === 1) spoil(doc); });
+        let whole = once();
+        await page.act('save');
+        assert.deepEqual([page.server.posts.length, page.server.generic.length, page.answer()], [0, 0, 'Not saved. This list could not be read.']);
+        assert.deepEqual([page.choosing(), page.ticked()], [true, ['reviewer', 'quiet', 'second', 'helper']]);
+        whole();
+        whole = once();
+        await page.press(listSwitch(page), false);
+        assert.deepEqual([page.server.posts.length, listSwitch(page).checked], [0, true], 'the list\'s own switch says what is stored');
+        whole();
+        await page.act('save');
+        assert.deepEqual(page.server.posts.map(({ body }) => body.settings[KEY].items.map((row) => [row.subagent_id, row.review_eligible === true])),
+            [[...POOL().map((row) => [row.subagent_id, row.subagent_id === 'helper' || row.review_eligible === true]), ...(saved ? [['added', false]] : [])]],
+            'read whole, one write of the marks; the offer being chosen from is not swapped for a newer one');
+    });
+}
+
+test('an agent is found by its id as the server reads it and keeps it as written: for its mark, its switch and Keep one per model', async (t) => {
+    const padded = api(' padded ', 'vendor/model-p', { recommended_use: 'As the environment spells it.', delivery: 'packet' });
+    const twin = api('twin', 'vendor/model-p', { delivery: 'packet', review_eligible: true }), others = [...POOL(), twin];
+    const page = await openReviewers(t, { items: [...others, padded] });
+    const written = () => page.server.posts.at(-1).body.settings[KEY].items;
+    await page.act('edit');
+    assert.equal(page.heads().at(-1), 'padded');
+    await page.tick('padded', true);
+    await page.act('save');
+    assert.deepEqual([page.choosing(), page.heads().at(-1), written()], [false, 'padded', [...others, { ...padded, review_eligible: true }]]);
+    await page.container.querySelector('[data-agents-filter="all"]').fire('click');
+    await page.press(page.toggle('padded'), false);
+    assert.deepEqual([isOn(page.toggle('padded')), written()], [false, [...others, { ...padded, review_eligible: true, enabled: false }]]);
+    await page.press(page.toggle('padded'), true);
+    await keepOne(page);
+    assert.deepEqual([page.asked.at(-1).title, written()], ['Remove 1 copy?', others]);
+});
+
+test('a list only suggested says that nobody reviews yet; its first Save, pressed or not, makes it the owner\'s for good', async (t) => {
+    const page = await openReviewers(t, { saved: false });
+    assert.deepEqual([page.heads(), page.said(), page.warns()],
+        [['reviewer', 'quiet', 'second'], '3 suggested, not saved yet: until then the main model reviews alone', true], 'not what the suggestion would do');
+    const suggested = response({ available_subagents: { enabled: true, items: [api('other', 'vendor/model-z', { review_eligible: true })] }, source: 'undecided' });
+    const asked = [], arrive = async () => { asked.splice(0).forEach((answer) => answer()); await settle(); };
+    page.env.routes.set(PREVIEW, () => new Promise((resolve) => { asked.push(() => resolve(suggested)); }));
+    await page.shown();
+    await page.act('edit');
+    assert.ok(asked.length, 'a suggestion is on its way');
+    await arrive();
+    assert.deepEqual([page.ticked(), page.said()], [['reviewer', 'quiet', 'second'], '3 chosen'], 'one that arrives while another is chosen from does not replace it');
+    await page.act('cancel');
+    await page.shown();
+    await page.act('edit');
+    scriptReads(page, offlineAfterItsOwn);
+    await page.act('save');
+    const facts = (row) => [row.subagent_id, row.review_eligible, row.enabled];
+    assert.deepEqual(page.server.posts.map(({ body }) => body.settings[KEY].items.map(facts)), [POOL().map(facts)], 'nothing pressed, and still one write: the list as it was suggested');
+    await arrive();
+    assert.deepEqual([page.choosing(), page.heads(), page.said(), page.warns()],
+        [false, ['reviewer', 'quiet', 'second'], '2 of 3 enabled for review · 1 is Off, so reviews skip it', false], 'no late suggestion stands over what was saved');
+    assert.equal(page.container.querySelector('[data-agents-automatic]'), null);
+    await page.act('edit');
+    await page.act('save');
+    assert.equal(page.server.posts.length, 1, 'a saved list with nothing pressed has nothing to write');
+    page.handle.unmount();
+    // A list the server runs unsaved (its rows follow Main, or an environment names them) is no suggestion: it reviews now.
+    const running = await openReviewers(t, { meta: { available_subagents: { source: 'configured', candidate: null, automatic: true } } });
+    assert.ok(running.container.querySelector('[data-agents-automatic]'));
+    assert.deepEqual([running.said(), running.warns()], ['2 of 3 enabled for review · 1 is Off, so reviews skip it', false]);
+});
+
+// A plain read suggests API agents alone; the subscription agent came with the preview, so a read after a failed first Save
+// does not name it. The offer that was chosen from stays, the agent and its check with it, and the same body goes again.
+for (const declined of [false, true]) {
+    test(`a first Save ${declined ? 'declined for an empty pool' : 'the server refused'} keeps the offer it was chosen from, subscription agents included`, async (t) => {
+        const items = declined ? [api('local', 'openai::gpt-test')] : [];
+        const offer = { enabled: true, items: [...items, session('subscription', 'codex=gpt-test', { review_eligible: declined })] };
+        const page = await openReviewers(t, { saved: false, items, answers: [false, true] });
+        let previews = 0;
+        page.env.routes.set(PREVIEW, () => { previews += 1; return response({ available_subagents: offer }); });
+        await page.shown();
+        await page.act('edit');
+        await page.tick('subscription', !declined);
+        const chosen = [page.heads(), page.ticked(), page.said()], before = previews;
+        if (!declined) page.server.answers.push(() => response({ saved: false, error: 'The settings store is busy.' }, 503));
+        await page.act('save');
+        assert.deepEqual([page.server.saved, page.server.posts.length, page.asked.length], [false, 1, Number(declined)]);
+        await page.shown();
+        assert.deepEqual([page.choosing(), page.heads(), page.ticked(), page.said()], [true, ...chosen]);
+        assert.deepEqual([page.handle.unsaved(), page.button('save').disabled, previews], [true, false, before], 'nor is another suggestion asked for');
+        await page.act('save');
+        const [first, again, confirmed] = page.server.posts.map(({ body }) => body);
+        assert.deepEqual([again, confirmed], [first, declined ? { ...first, allow_empty_review_pool: true } : undefined]);
+        assert.deepEqual([page.server.saved, page.choosing(), page.server.roster.items.map((row) => row.subagent_id), page.marked()],
+            [true, false, offer.items.map((row) => row.subagent_id), declined ? [] : ['subscription']]);
+    });
+}
+
+test('a list saved elsewhere takes the place of the offer being chosen from; only the presses that still change it are saved', async (t) => {
+    const page = await openReviewers(t, { saved: false });
+    await page.act('edit');
+    await page.tick('helper', true);
+    await page.tick('reviewer', false);
+    const other = { enabled: false, items: [api('other', 'vendor/model-o', { review_eligible: true }), api('helper', 'vendor/model-a')] };
+    Object.assign(page.server, { roster: other, saved: true, version: 1 });
+    await page.shown();
+    assert.deepEqual([page.heads(), page.ticked()], [['other', 'helper'], ['other', 'helper']]);
+    await page.act('save');
+    assert.deepEqual(page.server.posts.map(({ body }) => body), [{ if_unchanged: { [KEY]: 'roster@1' },
+        settings: { [KEY]: { ...other, items: [other.items[0], { ...other.items[1], review_eligible: true }] } } }]);
+});
+
+test('an accepted switch shows its answer before the reread, never over a later press', async (t) => {
+    const page = await open(t);
+    let releaseRead, releaseWrite;
+    scriptReads(page, (_doc, nth) => nth === 2 && new Promise((resolve) => { releaseRead = resolve; }));
+    await page.press(page.toggle('scout'), false);
+    assert.equal(typeof releaseRead, 'function');
+    assert.equal(Boolean(page.toggle('scout').disabled), false);
+    assert.equal(page.result(), SAVED);
+
+    page.server.answers.push(async (body) => {
+        await new Promise((resolve) => { releaseWrite = resolve; });
+        return page.server.accept(body);
+    });
+    await page.press(page.toggle('scout'), true);
+    assert.equal(page.server.posts.length, 2);
+    releaseRead();
+    await settle();
+    assert.equal(page.result(), '');
+    releaseWrite();
+    await settle();
+    assert.deepEqual([isOn(page.toggle('scout')), page.result()], [true, SAVED]);
+});
+
+// Two presses in a row: the one line is the later press's, and a switch stands as it was pressed until its own answer.
+for (const refused of [false, true]) {
+    test(`an earlier switch ${refused ? 'the server refused' : 'the owner declined'} says nothing over a later one, however late its reread comes`, async (t) => {
+        const page = await open(t, 'agents', { answers: [false] });
+        let release;
+        scriptReads(page, (_doc, nth) => nth === 2 && new Promise((resolve) => { release = resolve; }));
+        if (refused) page.server.answers.push(() => response({ saved: false, error: TWINS }, 400));
+        await page.press(page.toggle('reviewer'), false);
+        await page.press(page.toggle('scout'), false);
+        assert.equal(page.result(), SAVED);
+        release();
+        await settle();
+        assert.deepEqual([page.result(), isOn(page.toggle('reviewer')), isOn(page.toggle('scout')), page.server.posts.length],
+            [SAVED, true, false, 2]);
+    });
+}
+
+// The next `count` writes stay out until the test lets each be accepted, in turn.
+function holdWrites(page, count) {
+    const out = [];
+    for (let i = 0; i < count; i += 1) {
+        page.server.answers.push(async (body) => { await new Promise((resolve) => { out.push(resolve); }); return page.server.accept(body); });
+    }
+    return async () => { out.shift()(); await settle(); };
+}
+
+for (const [path, id, name, on] of [['agents', 'recheck', 'enabled', false], ['agents/scout', 'scout', 'review_eligible', true]]) {
+    test(`${path}: a switch pressed while another write is out stays pressed and busy through that one's redraw`, async (t) => {
+        const page = await open(t, path), accept = holdWrites(page, 2);
+        const first = () => page.head('scout').querySelector('[data-subagent-field="enabled"]');
+        const second = () => page.head(id).querySelector(`[data-subagent-field="${name}"]`);
+        const pressed = second(), facts = (box) => [isOn(box), box.disabled, box.getAttribute('aria-busy')];
+        await page.press(first(), false);
+        await page.press(pressed, on);
+        await accept();
+        assert.ok(second() !== pressed, 'the first answer drew it anew');
+        assert.deepEqual([facts(second()), facts(first()), page.result()], [[on, true, 'true'], [false, false, null], '']);
+        await accept();
+        assert.deepEqual([facts(second()), page.result()], [[on, false, null], SAVED]);
+        assert.deepEqual([page.server.agent('scout').enabled, page.server.agent(id)[name]], [false, on]);
+    });
+}
+
+test('the list\'s own switch pressed behind an agent\'s stays pressed and busy until its own answer; each is told in its own line', async (t) => {
+    const page = await open(t), own = listSwitch(page), accept = holdWrites(page, 2);
+    await page.press(page.toggle('scout'), false);
+    own.checked = false;
+    const saving = own.fire('change', { target: own });  // its handler waits for its write
+    await settle();
+    await accept();
+    assert.deepEqual([own.checked, own.disabled, page.result()], [false, true, SAVED]);
+    await accept();
+    await saving;
+    assert.deepEqual([own.checked, own.disabled, page.server.roster.enabled, page.result()], [false, false, false, SAVED]);
+});
+
+// A switch as it is seen and as it is read aloud, then whether it is held.
+const sides = (page, id) => { const box = page.toggle(id); return [isOn(box), box.getAttribute('aria-checked'), box.disabled, box.getAttribute('aria-busy')]; };
+
+// No read comes after the press's own answer. Turned down, it goes back to what is stored, drawn anew meanwhile or not;
+// one whose answer was lost stays as it was pressed.
+test('a switch turned down alone goes back to what is stored, though the read after it fails', async (t) => {
+    const page = await open(t, 'agents', { answers: [false] });
+    scriptReads(page, offlineAfterItsOwn);
+    await page.press(page.toggle('reviewer'), false);
+    assert.deepEqual([sides(page, 'reviewer'), page.result()], [[true, 'true', false, null], '']);
+});
+for (const [what, answer, on, said] of [
+    ['the owner declined', null, true, ''],
+    ['the server refused', () => response({ saved: false, error: TWINS }, 400), true, `Not saved. ${TWINS}`],
+    ['whose answer was lost', offline, false, 'Not confirmed yet'],
+]) {
+    test(`a queued switch ${what} stands ${on ? 'as it is stored' : 'as it was pressed'}, though the read after it fails`, async (t) => {
+        const items = ROSTER();
+        items[1].review_eligible = true;
+        const page = await open(t, 'agents', { items, answers: [false] }), next = holdWrites(page, 2);
+        scriptReads(page, (_doc, nth) => nth === 4 && offline());
+        await page.press(page.toggle('reviewer'), false);
+        await page.press(page.toggle('recheck'), false);
+        const pressed = sides(page, 'recheck');
+        await next();  // the first one's answer draws the list anew
+        assert.deepEqual([pressed, sides(page, 'recheck')], [[false, 'false', true, 'true'], [false, 'false', true, 'true']]);
+        if (answer) page.server.accept = answer;
+        await next();
+        assert.deepEqual([sides(page, 'reviewer'), sides(page, 'recheck'), page.result()],
+            [[false, 'false', false, null], [on, String(on), false, null], said]);
+    });
+}
+
 test('a plain row\'s switch writes that one entry at once through the checker\'s endpoint, with the read\'s token', async (t) => {
     const page = await open(t);
     await page.press(page.toggle('scout'), false);
@@ -761,6 +1555,28 @@ test('a plain row\'s switch writes that one entry at once through the checker\'s
     assert.equal(page.server.posts[1].body.settings[KEY].items[2].enabled, true);
     assert.equal(isOn(page.toggle('scout')), true);
 });
+
+// Another window did it already: what is sent moves nothing, and the server's receipt is empty. The list stands as it
+// was sent, the owner's from then on, though no read comes after the write's own.
+for (const [what, elsewhere, press] of [
+    ['an agent\'s switch', ({ agent }) => { agent('scout').enabled = false; }, (page) => page.press(page.toggle('scout'), false)],
+    ['the list\'s own switch', ({ roster }) => { roster.enabled = false; }, (page) => page.press(listSwitch(page), false)],
+    ['Keep one per model', ({ roster }) => { roster.items.pop(); }, keepOne],
+]) {
+    test(`${what} pressed to what another window already saved keeps the list in view, with nothing to say`, async (t) => {
+        const page = await open(t, 'agents', { items: [...ROSTER(), api('one', 'vendor/model-a', { review_eligible: true }), api('two', 'vendor/model-a', { review_eligible: true })],
+            meta: { available_subagents: { source: 'configured', automatic: true } } });
+        elsewhere(page.server);
+        page.server.version += 1;
+        scriptReads(page, offlineAfterItsOwn);
+        await press(page);
+        const { items, enabled } = page.server.roster;
+        assert.deepEqual([page.server.posts.length, page.server.token(), page.result()], [1, 'roster@1', '']);
+        assert.deepEqual([page.heads(), listSwitch(page).checked, listSwitch(page).disabled], [items.map((row) => row.subagent_id), enabled, false]);
+        assert.deepEqual(items.map((row) => isOn(page.toggle(row.subagent_id))), items.map((row) => row.enabled !== false));
+        assert.equal(page.container.querySelector('[data-agents-automatic]'), null);
+    });
+}
 
 test('a row with the re-check mark and the roster\'s own switch take the same owner transaction', async (t) => {
     const page = await open(t);
@@ -956,7 +1772,7 @@ for (const pasted of [false, true]) {
     });
 }
 
-test('Save guards the roster and Engine together and retains both drafts on a conflict', async (t) => {
+test('Save guards the roster and Engine together, retains both drafts on a conflict and shows what it saved', async (t) => {
     const computers = 'OUROBOROS_SUBAGENT_COMPUTERS';
     const page = await open(t, 'agents/reviewer');
     const field = (name) => page.container.querySelector(`[data-subagent-field="${name}"]`);
@@ -993,6 +1809,49 @@ test('Save guards the roster and Engine together and retains both drafts on a co
     assert.equal(page.server.posts.length, 2, 'only the explicit retry');
     assert.equal(page.server.generic.length, 0);
     assert.equal(page.server.agent('reviewer').recommended_use, 'Keep this description');
+    // No read comes after the next Save: the form stands as it was saved, never with the Engine read before it.
+    page.server.meta.tokens = { [KEY]: page.server.token(), [computers]: 'computers@2' };
+    field('computer').value = 'local';
+    await field('computer').fire('change', { target: field('computer') });
+    page.server.answers.push((body) => {  // the agents stay as they were, so its receipt names the Engine alone
+        page.server.plain[computers] = JSON.stringify(body.settings[computers]);
+        return response({ ok: true, changes: { [computers]: { withheld: 'structure', token: 'computers@3' } } });
+    });
+    scriptReads(page, offlineAfterItsOwn);
+    await save();
+    assert.deepEqual([page.server.posts.length, JSON.parse(page.server.plain[computers])], [3, { other: 'lab', reviewer: 'local' }]);
+    assert.deepEqual([field('computer').value ?? field('computer').querySelector('option[selected]')?.getAttribute('value'), page.result()],
+        ['local', 'Saved · applies to new tasks']);
+});
+
+// Choosing who reviews reads the roster alone, so another agent's Engine saved between its own read and its post refuses
+// nothing. The other whole-list writes keep the guard of the Engines' map; Keep one per model reads the default Engine too.
+test('a whole-list write is guarded by what it reads: who reviews by the roster alone', async (t) => {
+    const [computers, sessions] = ['OUROBOROS_SUBAGENT_COMPUTERS', 'OUROBOROS_NEW_SESSIONS_COMPUTER'];
+    let engines = 'computers@0';
+    const guarded = (page) => {
+        Object.defineProperty(page.server.meta, 'tokens', { configurable: true, enumerable: true,
+            get: () => ({ [KEY]: page.server.token(), [computers]: engines, [sessions]: 'sessions@0' }) });
+        return () => page.server.posts.map(({ body }) => body.if_unchanged);
+    };
+    const reviewers = await openReviewers(t), chosen = guarded(reviewers);
+    await reviewers.act('edit');
+    await reviewers.tick('helper', true);
+    reviewers.server.answers.push((body) => { engines = 'computers@1'; return reviewers.server.accept(body); });
+    await reviewers.act('save');
+    assert.deepEqual([chosen(), reviewers.answer()], [[{ [KEY]: 'roster@0' }], SAVED]);
+    reviewers.handle.unmount();
+    const list = await open(t), switched = guarded(list);
+    await list.press(listSwitch(list), false);
+    assert.deepEqual(switched(), [{ [KEY]: 'roster@0', [computers]: engines }], 'the list\'s own switch');
+    list.handle.unmount();
+    const agent = await open(t, 'agents/recheck'), marked = guarded(agent);
+    await agent.press(agent.container.querySelector('[data-recheck-mark="recheck"]'), false);
+    assert.deepEqual(marked(), [{ [KEY]: 'roster@0', [computers]: engines }], 'the re-check mark');
+    agent.handle.unmount();
+    const copies = await open(t, 'agents', { items: ['one', 'two'].map((id) => api(id, 'vendor/model-a', { review_eligible: true })) }), kept = guarded(copies);
+    await keepOne(copies);
+    assert.deepEqual([kept(), copies.server.roster.items.map((row) => row.subagent_id)], [[{ [KEY]: 'roster@0', [computers]: engines, [sessions]: 'sessions@0' }], ['one']]);
 });
 
 test('an agent\'s page: a switch never publishes its unsaved form, and Save writes the form into its own entry only', async (t) => {
@@ -1322,6 +2181,7 @@ test('the roster\'s switch follows the reads made anywhere: its own fails while 
     // Nothing read is nothing counted: the filter's count is an empty mark and the card names no size, never "All 0".
     const sizes = () => [...chipSays(container.querySelector('[data-agents-filter="all"]')), container.querySelector('.agents-card-title').textContent];
     assert.deepEqual(sizes(), ['All', '', 'Agents'], 'an unread roster has no count');
+    assert.equal(container.querySelector('[data-agents-filter="reviewers"]'), null, 'nor a Reviewers at 0');
     assert.deepEqual(countedFilterFaults(container), [], 'its chips still write the shared parts');
     const elsewhere = readSettings();
     await settle();

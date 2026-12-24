@@ -9,6 +9,7 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from tests._safety_fixtures import settings_install as install_fixture
+from tests.test_packet_only_review_pool import READING, WARNING
 from tests.test_safety_second_check import catalog
 
 install = install_fixture
@@ -159,7 +160,8 @@ def test_catalog_owner_endpoint_uses_same_roster_judgement(settings_client):
     assert owner.json()["error"] == generic.json()["error"]
     assert path.read_bytes() == before
     accepted = client.post("/api/owner/safety-model", json={"settings": {"OUROBOROS_SUBAGENTS": valid}})
-    assert accepted.status_code == 200 and accepted.json() == {"ok": True, "changes": ROSTER_CHANGED}
+    assert accepted.status_code == 200
+    assert accepted.json() == {"ok": True, "changes": ROSTER_CHANGED, "warnings": [WARNING]}
     stored = json.loads(json.loads(path.read_text())["OUROBOROS_SUBAGENTS"])
     assert stored["items"][0]["rechecks_flags"] is True
 
@@ -241,6 +243,28 @@ def test_empty_review_pool_needs_same_explicit_confirmation(settings_client, unc
     assert repeated.status_code == 200 and repeated.json() == {"ok": True, "changes": {}}
 
 
+def test_a_pool_left_to_packet_reviewers_saves_with_the_generic_saves_warning(settings_client):
+    """Unmarking the last reviewer that reads the repository is saved and said. Every save over such a pool repeats it,
+    through this door as through the generic one, until a reading reviewer is marked again."""
+    client, path = settings_client
+    reading = READING["a reading API reviewer"]
+    packet_only = copy.deepcopy(reading)
+    del packet_only["items"][1]["review_eligible"]
+
+    def save(settings):
+        answer = client.post("/api/owner/safety-model", json={"settings": settings})
+        assert answer.status_code == 200, answer.json()
+        return answer.json()
+
+    for roster, said in ((reading, {}), (packet_only, {"warnings": [WARNING]})):
+        assert save({"OUROBOROS_SUBAGENTS": roster}) == {"ok": True, "changes": ROSTER_CHANGED, **said}
+        assert json.loads(json.loads(path.read_text())["OUROBOROS_SUBAGENTS"]) == roster
+    generic = client.post("/api/settings", json={"TOTAL_BUDGET": "25"})
+    assert generic.status_code == 200 and generic.json()["warnings"] == [WARNING]
+    assert save({"OUROBOROS_MODEL_LIGHT": "fixture/checker"})["warnings"] == [WARNING]
+    assert save({"OUROBOROS_SUBAGENTS": reading}) == {"ok": True, "changes": ROSTER_CHANGED}
+
+
 def test_operator_checker_is_not_replaced_by_generic_save_of_the_disk_default(settings_client, monkeypatch):
     from ouroboros import config
 
@@ -317,7 +341,7 @@ def test_owner_roster_save_retires_legacy_lanes_only_with_catalog(settings_clien
     assert model_only.status_code == 200, model_only.json()
     assert json.loads(path.read_text())["OUROBOROS_REVIEWER_SLOTS"] == "invalid legacy lanes"
     roster = client.post("/api/owner/safety-model", json={"settings": {"OUROBOROS_SUBAGENTS": catalog(review_eligible=True)}})
-    assert roster.status_code == 200 and roster.json() == {"ok": True, "changes": {
+    assert roster.status_code == 200 and roster.json() == {"ok": True, "warnings": [WARNING], "changes": {
         **ROSTER_CHANGED, "OUROBOROS_REVIEWER_SLOTS": {"old": "invalid legacy lanes", "token": ANY}}}
     assert "OUROBOROS_REVIEWER_SLOTS" not in json.loads(path.read_text())
 

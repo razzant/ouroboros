@@ -92,13 +92,18 @@ the agent reaches data only through counted QUERY actions).
   manifest under `strict_sequential`.
 - **Safety mode `light`** (bench-template decision; see §6 fidelity).
 - **Single-model:** every active model slot (main/light/fallback/review/scope)
-  is pinned to the solve model, and the rendered settings carry exactly one
-  canonical `api_model` Available-subagent row on that model. No default scout,
-  second family, session substrate, or stronger reviewer can enter silently.
-- **Effort `low`, uniform** across all effort knobs — parity with the Claude
-  Code reference, which runs a single low-effort knob. (Known confound: models
-  whose native default is high effort, e.g. Sonnet 5, are under-served at
-  forced-low; see §5.)
+  is pinned to the solve model. The rendered Available-subagent roster carries
+  one canonical `api_model` actor plus one marked review seat on that model.
+  No default scout, second family, session substrate, or stronger reviewer can
+  enter silently.
+  The reviewer seat is packet because the template's rows declare it; for a new
+  series drop `"delivery": "packet"` there, so the reviewer opens files itself as
+  in an ordinary install (a different review axis from the packet runs).
+- **Task effort:** `--effort` supplies `OUROBOROS_EFFORT_TASK` (`low` in the
+  template). The generated reviewer seat is Auto: absent a model-named effort
+  or explicit review order, it uses the executing runtime's effort ceiling.
+  A low task effort therefore does not establish low review effort. See §5
+  for the effect of forced-low solving in the reference run.
 - **Tools:** full local toolset, minus external/irrelevant surfaces —
   web/browser (could look up answers), vision (no images in CL-Bench), and
   `claude_code_edit` (external coding gateway; bench-template decision) —
