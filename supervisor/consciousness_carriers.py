@@ -122,10 +122,10 @@ def observed_stop_here(drive_root) -> bool | None:
     return clock.stopped_here(drive_root) if clock is not None else None
 
 
-def observed_allowance() -> dict | None:
-    """The bound clock's last allowance window, without a read; None if this process cannot observe the clock."""
+def observed_allowance(drive_root) -> dict | None:
+    """The allowance window the bound clock shows a polled page now (``polled_allowance``); None as above."""
     clock = _local_clock()
-    return clock.last_allowance if clock is not None else None
+    return clock.polled_allowance(drive_root) if clock is not None else None
 
 
 def _stopped_here(drive_root) -> bool:

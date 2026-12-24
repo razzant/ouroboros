@@ -1559,6 +1559,14 @@ def test_a_wakes_check_is_shown_unless_it_lacks_the_spent_days_forecast(windows)
     assert view(T0 + 41)["room_after"] and windows.reads == ["display", "wake", "wake", "display"]
 
 
+def test_a_window_is_due_after_its_minute_whichever_way_the_clock_was_set(windows):
+    view = windows.clock._allowance_view
+    view(T0)
+    windows.row = dict(AVAILABLE, settled_usd=3.0)
+    assert view(T0 - 3600)["settled_usd"] == 3.0, "read in what is now the future: due, not fresh for an hour"
+    assert view(T0 - 3600 + 59)["settled_usd"] == 3.0 and len(windows.reads) == 2
+
+
 def test_a_polling_reader_takes_the_last_numbers_while_one_thread_reads_the_next(windows):
     view = windows.clock._allowance_view
     first = view(T0)
@@ -1612,6 +1620,29 @@ def test_no_display_read_begins_once_a_stop_has(windows, monkeypatch):
     assert view(T0 + 61, behind=True) is first
     _landed(_reader())
     assert len(windows.reads) == 1 and not clock_module.tick_in_flight()
+
+
+@pytest.mark.parametrize("lands_first", ["older", "newer"])
+@pytest.mark.parametrize("newer", ["a page that asked once", "a wake's check", "a failed read"])
+def test_of_two_reads_the_one_that_began_later_is_kept(windows, newer, lands_first):
+    """Whoever asked and whichever lands last: an older read hides neither newer spend nor a newer failure."""
+    view = windows.clock._allowance_view
+    view(T0)
+    older = windows.gate = threading.Event()
+    view(T0 + 61, behind=True)
+    _reading(windows, 2)
+    windows.row = None if newer == "a failed read" else dict(AVAILABLE, settled_usd=9.0)
+    windows.gate = threading.Event()
+    asking = threading.Thread(target=windows.clock._read_allowance, args=(T0 + 62,),
+                              kwargs={"admits": newer == "a wake's check"}, daemon=True)
+    asking.start()
+    _reading(windows, 3)
+    landings = [(older, _reader()), (windows.gate, asking)]
+    for gate, thread in landings if lands_first == "older" else landings[::-1]:
+        gate.set()
+        _landed(thread)
+    assert view(T0 + 63).get("settled_usd") == (None if newer == "a failed read" else 9.0)
+    assert len(windows.reads) == 3, "what was kept is reused for its minute, a failure too"
 
 
 def test_a_display_read_never_covers_a_check_that_came_after_it_began(windows):
@@ -1670,6 +1701,15 @@ def test_an_unread_ledger_has_no_last_numbers_to_show(windows):
     assert view(T0, behind=True) is view(T0 + 59, behind=True) and len(windows.reads) == 1
     windows.row = dict(AVAILABLE)
     assert view(T0 + 61, behind=True)["status"] == "available" and len(windows.reads) == 2
+
+
+def test_a_spent_day_on_a_degraded_ledger_is_read_again_after_its_minute(windows):
+    """It names no ``room_after``, so only a read can tell that its room has returned: no answer shows it for longer."""
+    view, windows.row = windows.clock._allowance_view, dict(SPENT, integrity_degraded=True, room_after=None)
+    view(T0)
+    windows.row = dict(AVAILABLE, settled_usd=19.0)
+    assert view(T0 + 59, behind=True)["status"] == "exhausted" and len(windows.reads) == 1
+    assert view(T0 + 61, behind=True)["settled_usd"] == 19.0
 
 
 def test_only_the_polled_state_shows_the_last_numbers(windows, monkeypatch):

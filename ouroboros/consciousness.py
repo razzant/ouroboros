@@ -165,7 +165,7 @@ class BackgroundConsciousness:
                  *, routing_metadata_fn: Optional[Callable[[int], Dict[str, Any]]] = None,
                  now: Optional[float] = None) -> None:
         self._drive_root, self._repo_dir = pathlib.Path(drive_root), pathlib.Path(repo_dir)
-        self._owner_chat_id_fn, self._lock = owner_chat_id_fn, threading.RLock()
+        self._owner_chat_id_fn, self._lock, self._allowance_lock = owner_chat_id_fn, threading.RLock(), threading.Lock()
         self._routing_metadata_fn = routing_metadata_fn
         self._switch_epoch = self._settlement_epoch = 0
         self._settling: dict | None = None  # a matched terminal owns the clock even after its row left RUNNING
@@ -219,7 +219,7 @@ class BackgroundConsciousness:
         except (TypeError, ValueError):
             bootstrap = persisted_last_wake or self._booted_at
         self._observation_bootstrap_since = bootstrap
-        self._backoff, self._allowance = 1, (0.0, {}, False)  # (when its read ended, the window, whether a display may show it)
+        self._backoff, self._allowance = 1, ((0, 0.0), 0.0, {})  # its read began (wakes settled, instant), ended; what it shows
         self._last_skip = None  # a skip decided by this clock; an inherited record already lives in the state
         self._skip_basis = _money_skip_basis(state.get(LAST_SKIP_STATE_KEY), persisted)
         self._in_flight = ""  # the id this process is binding, until its admission answers
@@ -232,7 +232,10 @@ class BackgroundConsciousness:
     ceiling = property(lambda self: get_bg_wakeup_max_sec())  # the owner's longest wait; None: they gave none
     enabled = property(lambda self: self._enabled is True)
     next_wake_at = property(lambda self: self._next_wake_at)
-    last_allowance = property(lambda self: self._allowance[1])  # the last window read, whoever asked
+
+    def polled_allowance(self, drive_root) -> Optional[Dict[str, Any]]:
+        """The window a polled status of this clock's installation shows now; a look that finds it due starts its read."""
+        return self._allowance_view(time.time(), behind=True) if self._drive_root == pathlib.Path(drive_root) else None
 
     def stopped_here(self, drive_root) -> bool:
         """Veto only for this clock's installation; admission may already hold the queue lock."""
@@ -801,7 +804,7 @@ class BackgroundConsciousness:
             if self._own_wake is not wake or (current is not None and not current()):
                 return
             now = time.time()
-            self._settlement_epoch += 1  # invalidate old preparation even after the claim is released
+            self._settlement_epoch += 1  # invalidate old preparation, and the spend shown, even after the claim is released
             self._last_wake_at, self._last_wake_task_id = now, str(task_id)
             finished = self._own_wake = {**wake, "finished": True}
             if observation and (captured := parse_deadline_ts(observation[OBSERVATION_STATE_KEY].get("captured_at"))) is not None:
@@ -1068,49 +1071,42 @@ class BackgroundConsciousness:
                 "counted_roots": root_views(live_consciousness_roots(), places), "places": places}
 
     def _allowance_view(self, now: float, *, behind: bool = False) -> Dict[str, Any]:
-        """The window a status shows, while it stands, read again once its read is a TTL old. A reader that polls
-        (``behind``) then takes the last known numbers at once while the process's one read brings the next."""
-        read_at, window, shown = self._allowance
-        if shown and self._stands(window, now):
-            if now - read_at < ALLOWANCE_VIEW_TTL_SEC:
-                return window
-            if behind and window.get("status") != STATUS_UNKNOWN:  # an unread ledger has no last numbers
-                if _VIEW_FLIGHT.take():
-                    try:
-                        threading.Thread(target=self._read_behind, args=(now,), name="consciousness-allowance", daemon=True).start()
-                    except Exception:  # no thread to start (a PID-limited container): this answer reads for itself
-                        return self._read_behind(now)
-                return window
-        return self._read_allowance(now)
+        """The window a status shows, until its ``room_after`` (the instant at which rows that leave turn its verdict) or
+        a new limit. It is due a TTL from the end of its read, whichever way the clock was set, and once a wake settled
+        since that read began: a reader that polls (``behind``) takes it at once while the process's one read brings the next."""
+        began, read_at, window = self._allowance
+        room = parse_deadline_ts(window.get("room_after"))
+        stands = window.get("limit_usd") == float(get_consciousness_daily_usd()) and (room is None or now <= room.timestamp())
+        if stands and began[0] == self._settlement_epoch and abs(now - read_at) < ALLOWANCE_VIEW_TTL_SEC:
+            return window
+        if not (behind and stands and (window.get("status") == STATUS_AVAILABLE or window.get("integrity_degraded") is False)):
+            return self._read_allowance(now)  # also for an unread ledger, and a spent day whose degraded one names no room
+        if _VIEW_FLIGHT.take():
+            try:
+                threading.Thread(target=self._read_behind, args=(now,), name="consciousness-allowance", daemon=True).start()
+            except Exception:  # no thread to start (a PID-limited container): this answer reads for itself
+                return self._read_behind(now)
+        return window
 
     def _read_behind(self, now: float) -> Dict[str, Any]:
         """The display read that holds ``_VIEW_FLIGHT``: none once a stop has begun, and a later stop's census counts it."""
         try:
-            return self._allowance[1] if owned_shutdown.stop_begun() else self._read_allowance(now)
+            return self._allowance[2] if owned_shutdown.stop_begun() else self._read_allowance(now)
         finally:
             _VIEW_FLIGHT.done()
 
-    @staticmethod
-    def _stands(window: Dict[str, Any], now: float) -> bool:
-        """Whether ``window`` is still the day's: under the limit it was read for, until its own ``room_after``, the one
-        instant at which rows that leave turn its verdict."""
-        room = parse_deadline_ts(window.get("room_after"))
-        return (window.get("limit_usd") == float(get_consciousness_daily_usd())
-                and (room is None or now <= room.timestamp()))
-
     def _read_allowance(self, now: float, *, admits: bool = False) -> Dict[str, Any]:
-        """One read of the window, kept for the status from the moment it ENDED, so a long read is reused like a short
-        one. A wake's (``admits``) is exact and carries no display forecast, which only a spent day has: that one is
-        not shown. A status read that began before another landed is kept only where that one no longer stands: it
-        never covers a wake's later check."""
-        held, started = self._allowance, time.monotonic()
+        """One read of the window, dated from the moment it ENDED, so a long read is reused like a short one. Of two
+        reads the status keeps the one that BEGAN later, whoever asked and whichever lands last. A wake's (``admits``)
+        is exact and carries no display forecast, which only a spent day has: such a day leaves nothing to show."""
+        began = (self._settlement_epoch, time.monotonic())
         try:
             window = allowance_window(self._drive_root, now=now, allow_stale=not admits, **({} if admits else {"forecast": True}))
         except Exception as exc:  # the reader types every failure; this is the last net
-            window = {"status": STATUS_UNKNOWN, "error": f"{type(exc).__name__}: {exc}"}
-        if admits or self._allowance is held or not self._stands(self._allowance[1], now):
-            self._allowance = (now + time.monotonic() - started, window,
-                               not admits or window.get("status") == STATUS_AVAILABLE)
+            window = {"status": STATUS_UNKNOWN, "error": f"{type(exc).__name__}: {exc}", "limit_usd": float(get_consciousness_daily_usd())}
+        shown = window if not admits or window.get("status") == STATUS_AVAILABLE else {}
+        with self._allowance_lock:
+            self._allowance = max((began, now + time.monotonic() - began[1], shown), self._allowance, key=lambda read: read[0])
         return window
 
     def _routing_facts(self, chat_id: int) -> Dict[str, Any]:

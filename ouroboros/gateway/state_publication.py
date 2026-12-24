@@ -45,7 +45,7 @@ mid-production makes the next probe differ: one more production, never a stale b
 ``panic_recovery_ready`` whether task startup and saved queue custody were established before the census, and if not why
              (``_panic_queue_state``): an unreadable saved queue is a different publication from an unowned one.
 ``consciousness_stop_here`` the serving clock's local veto, which still changes when saving Stop fails.
-``consciousness_allowance`` the serving clock's last 24 h window, whose read may end behind the body that asked for it.
+``consciousness_allowance`` the 24 h window the serving clock shows now: this look, not a new body, refreshes a due one.
 
 A component that cannot prove itself unchanged (a registry file written within the clock tick, a
 service file likewise) makes the key unequal to every other, so it is never reused. The same holds when the census
@@ -60,7 +60,7 @@ as the last production read them: the in-memory value ``/api/health`` serves wit
 
 Display only: no mutation authority is derived from a publication (every door re-reads its own);
 its generation and age ride the response headers. A parked deadline bounds reuse on the ordinary state poll;
-other clock-only wording (consciousness due, rolling allowance) refreshes at the next revision move.
+other clock-only wording (consciousness due) refreshes at the next revision move.
 """
 from __future__ import annotations
 
@@ -377,7 +377,7 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
         ("bindings", _bindings_revision(str(drive_root))),
         ("files", _file_stamps(_service_files())),
         ("consciousness_stop_here", observed_stop_here(drive_root)),
-        ("consciousness_allowance", observed_allowance()),
+        ("consciousness_allowance", observed_allowance(drive_root)),
         ("places", _file_stamps(_place_files(str(drive_root)))),
         ("checkout", *(checkout if checkout is not None else checkout_identities(builtin_dir))),
         ("live", json.dumps(direct_rows, sort_keys=True, default=str), complete, _post_task_owners(str(drive_root)),
