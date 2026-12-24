@@ -641,6 +641,8 @@ def test_classify_llm_exception_distinguishes_retryable_rate_limit():
 ])
 def test_a_servers_own_failure_is_known_by_its_status_before_any_word(status, words, kind):
     error = _ProviderError(words, status_code=status) if status else RuntimeError(words)
+    error.physical_attempt_capture = SimpleNamespace(  # as every send that raised leaves it
+        state="unresolved", provider="openai-compatible", route_is_loopback=False)
     found = classify_llm_exception(error)
     assert (found.kind, found.retry_same_request) == (kind, kind == "provider_transient")
 
