@@ -56,6 +56,10 @@ def test_a_refusal_that_quotes_the_contract_is_kept_as_words_and_an_earlier_vers
     [actor] = run.actors
     late = review_failure_facts({**actor, "status": actor["outcome"]["status"], "reported_cause": ""})["reported_cause"]
     assert actor["reason"] and late.startswith("I reviewed NOTHING")  # its words, not the host's note that none were read
+    lost = {**actor["outcome"], "answers": {"result": {"status": "unanswered", "error": "1 FAIL did not say whether it is critical or advisory",
+                                                        "discarded": [{"reason": "a race"}]}}}
+    assert review_failure_facts({**actor, "status": "parse_failure", "reported_cause": "", "outcome": lost})["reported_cause"] == (
+        "1 FAIL did not say whether it is critical or advisory: a race")
     raw = triad_review.parse_seat_answer({**actor, "text": actor["raw_text"]}, ["result"]).to_dict()
     facts = _facts([raw], surface="result")
     record = ledger.write_record(tmp_path, ledger.build_commit_gate_record(facts, drive_root=tmp_path))
@@ -75,6 +79,10 @@ def test_a_refusal_that_quotes_the_contract_is_kept_as_words_and_an_earlier_vers
     record = ledger.write_record(tmp_path, ledger.build_commit_gate_record(_facts([raw], surface="result"), drive_root=tmp_path))
     [seat] = uncounted_answers(lambda: tmp_path, record)
     assert seat["words"] == "Tests: 14 passed.\n\nIts earlier report:\n\nThe lock is never released."
+    unread = {**raw, "usage": {"paired_output": {"final": {"gap": "not read whole"}, "earlier": {"gap": "artifact gone"}, "votes": False}}}
+    unread = ledger.write_record(tmp_path, ledger.build_commit_gate_record(_facts([unread], surface="result"), drive_root=tmp_path))
+    [seat] = uncounted_answers(lambda: tmp_path, unread)  # two texts nobody could read are no empty answer
+    assert seat["words"] == "(not read: not read whole)\n\nIts earlier report:\n\n(not read: artifact gone)"
     assert [source["role"] for source in _card(record)["sources"]] == ["response"]
 
     saved = {"outcome_id": "op:seat", "operation_id": "op", "slot_id": "seat", "parts": ["result"], "transport": "success",
@@ -152,6 +160,7 @@ def test_an_empty_answer_is_called_empty_and_a_row_that_kept_no_text_is_not(tmp_
     record = ledger.write_record(tmp_path, ledger.build_wave_record(_facts([raw], surface=part), surface=part, drive_root=tmp_path))
     [seat] = uncounted_answers(lambda: tmp_path, record)
     assert seat["words"] == "" and "returned an empty answer" in seat["said"] and _card(record)["sources"] == []
+    assert _card(record)["reported_cause"] == "It returned an empty answer."
     [older] = uncounted_answers(lambda: tmp_path, {**record, "rows": [{**seat, "source_refs": []}]})
     assert older["words"] == "(no text of its answer was saved)" and "no verdict could be read" in older["said"]
     ctx = SimpleNamespace()

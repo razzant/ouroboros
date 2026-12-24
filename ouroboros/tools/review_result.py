@@ -502,6 +502,8 @@ def _result_rows(ctx: Any) -> List[Dict[str, Any]]:
             rows, gaps = [], {type(exc).__name__}
         if not gaps - DAMAGED_ROWS:
             break
+    if unread := sorted(gaps - DAMAGED_ROWS):
+        log.warning("result records of %s read in part: %s", task_id, ", ".join(unread))
     ctx._result_rows_gaps = sorted(gaps)
     return [row for row in rows if not advisers_only(row)]
 
