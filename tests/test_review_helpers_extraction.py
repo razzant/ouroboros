@@ -34,8 +34,6 @@ _LEAVES = (review_prompt_text, review_file_pack, review_checklist)
 _MOVED_OWNERS = {
     "REVIEW_PREAMBLE": review_prompt_text,
     "REPO_ANTI_PATTERN_LOCK_GUARD": review_prompt_text,
-    "REPO_ANTI_PATTERN_LOCK_GUARD_CORE": review_prompt_text,
-    "anti_pattern_lock_guard": review_prompt_text,
     "author_questions_block": review_prompt_text,
     "goal_with_author_questions": review_prompt_text,
     "BODY_CHECKLIST_SECTION": review_checklist,
