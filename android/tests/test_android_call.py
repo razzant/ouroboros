@@ -143,12 +143,16 @@ class AndroidCallTest(unittest.TestCase):
 
     def test_a_file_that_cannot_be_written_here_is_said_to_be_unsaved(self):
         with tempfile.TemporaryDirectory(prefix="obo-rpc-") as directory:
-            request, said = Path(directory) / "request.json", io.StringIO()
+            folder, request = Path(directory), Path(directory) / "request.json"
             request.write_text(json.dumps({"method": "content.read", "params": {"uri": "content://media/7"}}))
-            command = ["android-call", "--request", str(request), "--output", str(Path(directory) / "absent/video.mp4")]
-            with mock.patch.object(sys, "argv", command), contextlib.redirect_stdout(said):
-                self.assertEqual(CLIENT["main"](), 1)
-        self.assertEqual(json.loads(said.getvalue())["error"]["outcome"], "not_saved")
+            (folder / "refused.json").write_text(json.dumps({"method": "content.write", "params": {}}))
+            for asked, output, outcome in ((request, folder / "absent/video.mp4", "not_saved"), (request, folder, "not_saved"),
+                                           (folder / "refused.json", folder / "video.mp4", "not_dispatched"),
+                                           (folder / "no-request.json", folder / "video.mp4", "not_dispatched")):
+                command, said = ["android-call", "--request", str(asked), "--output", str(output)], io.StringIO()
+                with mock.patch.object(sys, "argv", command), contextlib.redirect_stdout(said):
+                    self.assertEqual(CLIENT["main"](), 1)
+                self.assertEqual(json.loads(said.getvalue())["error"]["outcome"], outcome)
 
 
 if __name__ == "__main__":

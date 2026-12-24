@@ -30,7 +30,7 @@ final class StreamPage {
         int wanted = (int) Math.min(asked, MAX_BYTES);
         while (skipped < from) {
             long count = input.skip(from - skipped);
-            if (count == 0) { if (input.read() == -1) break; count = 1; }
+            if (count <= 0) { if (input.read() == -1) break; count = 1; }  // a source of declared length answers -1 at its end
             skipped += count;
         }
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();

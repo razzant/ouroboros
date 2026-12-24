@@ -11,13 +11,14 @@ HARNESS = """package ai.ouroboros.android;
 import java.io.*;
 import java.util.*;
 public class PageTest {
-    /** A file of any length without its bytes: the byte at a position is computed, and a skip only moves. */
+    /** A file of any length without its bytes: the byte at a position is computed, and a skip only moves. At the end it
+        answers -1, as Android's AssetFileDescriptor does for a source of declared length. */
     static final class Synthetic extends InputStream {
         final long size; long at;
         Synthetic(long size) { this.size = size; }
         static byte byteAt(long position) { return (byte) (position * 31 + (position >>> 16)); }
         public int read() { return at >= size ? -1 : byteAt(at++) & 0xff; }
-        public long skip(long count) { long moved = Math.min(count, size - at); at += moved; return moved; }
+        public long skip(long count) { if (at == size) return -1; long moved = Math.min(count, size - at); at += moved; return moved; }
     }
     static void require(boolean value, String detail) { if (!value) throw new AssertionError(detail); }
 
@@ -39,8 +40,8 @@ public class PageTest {
         List<Integer> pages = new ArrayList<>();
         int max = StreamPage.MAX_BYTES;
         if (args[0].equals("whole_file_request")) {
-            require(follow(2L * max + 5, 0, "5000000000", pages) == 2L * max + 5, "bytes lost");
-            require(pages.equals(Arrays.asList(max, max, 5)) && max == 2 * 1024 * 1024, "pages " + pages);
+            require(follow(64L * max + 5, 0, "5000000000", pages) == 64L * max + 5, "bytes lost");
+            require(pages.size() == 65 && Collections.max(pages) == max && pages.get(64) == 5 && max == 2 * 1024 * 1024, "pages " + pages);
         } else if (args[0].equals("past_two_gib")) {
             long size = (1L << 31) + 70000;
             require(follow(size, (1L << 31) - 65536, "65536", pages) == size, "bytes lost");
@@ -78,7 +79,7 @@ def page_java(tmp_path_factory):
     assert compiled.returncode == 0, compiled.stdout + compiled.stderr
 
     def invoke(scenario):
-        # A heap that holds one page many times over and never the file.
+        # A heap that holds one page many times over and never the 128 MiB file.
         result = subprocess.run([java, "-Xmx64m", "-cp", str(output), "ai.ouroboros.android.PageTest", scenario],
             capture_output=True, text=True, timeout=60)
         assert result.returncode == 0, result.stdout + result.stderr
