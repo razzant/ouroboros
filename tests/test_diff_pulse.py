@@ -619,7 +619,7 @@ def test_the_pulse_names_each_touched_files_owning_manuals_and_whether_the_chang
     # A rule may be a bold paragraph with a second one below it; a loose line after a
     # list item, a heading and the text above the first rule belong to none.
     _write(repo, "docs/architecture/10-key-invariants.md", 1, "# 10. Key Invariants\n\n`core.py` stands above.\n\n"
-           "5. A list item.\n\nA loose line names `core.py`.\n\n**14. One owner.** `core.py` owns x.\n\nIts second paragraph names `core.py`.\n\n"
+           "5. A list item.\n\nA loose line names `core.py`.\n\n**14. One owner.** It owns x.\n\nIts second paragraph names `core.py`.\n\n"
            "**3. Another.** `tools/core.py` only.\n\n### 10.1 A map\n\n`core.py` again.\n")
     _git(repo, "add", "docs/architecture/10-key-invariants.md")
     assert "key invariants that name it: 14\n" in diff_pulse(repo)

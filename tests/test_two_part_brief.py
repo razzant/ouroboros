@@ -299,7 +299,7 @@ def _fixture_js(lines: int, word: str = "fixture") -> bytes:
 # owner's choice of that day), 8,355 bytes more. The whole design section now holds through about 270 added test lines
 # (was 395), its principles through about 337, the protocol chapter through about 460, and the last reviewed size is about
 # 572 (was 697). The whole source holds through about 277 touched lines (was 403), and at 131,072 through about 949. The
-# rows stand 33 to 56 lines clear of those edges on either side, so a few words more or less in a book need no re-measure
+# rows stand 33 to 63 lines clear of those edges on either side, so a few words more or less in a book need no re-measure
 # and a growth of about 3,400 characters fails.
 
 # (comment-touched file lines, added test file lines or 0, window, the delivery held)
@@ -630,7 +630,7 @@ HISTORY = [
     ({"docs/DESIGN.md": (1, 1, 317_362), "tests/test_phone_keyboard_recovery_browser.py": (5, 5, 81_942),
       "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 105_500, "diff",
      (UI_CONTRACTS, DIRECTORY_ROWS)),
-    # the same change at 91,100, where no rendering holds all the share selected (89,600 to 92,100 in the scan above):
+    # the same change at 91,100, where no rendering holds all the share selected (89,600 to 92,100 in the same scan):
     # its units return in its order, each against the packet's measured size, so the directory's rows (108 tokens) ride;
     # a sum of standalone prices had left them out. The contracts (1,538, never the share's own here) do not fit beside
     # them and are named as left out.
