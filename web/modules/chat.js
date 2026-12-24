@@ -516,7 +516,7 @@ export function createChatInstance({
     const catchUp = createCatchUp(() => { syncChatStatus(); if (!historyUpdating() && isInstanceVisible()) updateScrollButton(); }, 300, pendingSubmissions,
         () => ({ chatId, sessionId: chatSessionId, localOwnerRow: ownerSends.local }));
     const roomReturn = createRoomHistoryReturn({ ws, connected: wsUp, isHidden: () => document.hidden, catchUp,
-        toolGaps, profile: roomProfile, visit: roomVisit, succeeded: () => lastHistorySyncSucceeded, inFlight: () => historySyncPromise,
+        toolGaps, profile: roomProfile, visit: roomVisit, succeeded: () => lastHistorySyncSucceeded && !historyWindow?.failed, inFlight: () => historySyncPromise,
         read: args => historyPager.read(args), whenIdle: () => historyPager.whenIdle() });
     const { unopened, canRead: canReadLive } = roomReturn;
     let pendingRestartNotice = '';

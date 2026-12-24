@@ -2142,6 +2142,30 @@ test('Main: after a return the state snapshot that names an unread revision asks
         [['after', 'read_receipt']], 'the cheap confirmation alone');
 });
 
+// ↓ from a passage of old history that failed is a newest read that failed: the return asks for the present again.
+test('Main: a failed ↓ is asked again by the return, once', async (t) => {
+    const old = { role: 'assistant', chat_id: 1, text: 'Old words', content: 'Old words', ts: ts(0), history_id: 'chat:0',
+        history_position: { source: 'chat', offset: 0 }, row_address: `row:1@${ts(0)}#000000000000` };
+    const r = makeReconnectRoom(t, { chatId: 1, around: () => ({ ok: true, status: 200, json: async () => ({ profile_scope: PREVIEW_SCOPE,
+        messages: [old], progress: [], has_more: false, page_cursor: 'around:1', next_cursor: null, after_cursor: null,
+        window: { complete: false, truncated_by: ['page'] }, coverage: null, anchor: { state: 'found', history_id: 'chat:0' } }) }) });
+    await until(() => r.instance.hasPaintedHistory());
+    await quiet();
+    await r.instance.revealSource(old.row_address);
+    const latest = r.instance.page.querySelector('.chat-scroll-bottom-btn');
+    r.failNextHistory();
+    latest.click();
+    await until(() => latest.getAttribute('aria-label') === 'Retry loading latest messages');
+    const failed = r.reads.length;
+    r.setFocused(false); r.setFocused(true);
+    await pause(1100);
+    assert.deepEqual(r.reads.slice(failed).map(({ mode, reason }) => [mode, reason]), [['newest', 'resume']]);
+    assert.notEqual(latest.getAttribute('aria-label'), 'Retry loading latest messages');
+    r.setFocused(false); r.setFocused(true);
+    await pause(1100);
+    assert.equal(r.reads.length, failed + 1, 'healed, the next return asks for nothing');
+});
+
 // An old final with no key of its own, kept while hidden and drawn on return, may come again (a redelivery): it is the
 // row already shown and ends no turn sent since (Astra, RC2: it cleared that send's Sending before dedupe).
 for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) test(`${room}: an old final delivered again after a return ends no later send`, async (t) => {
