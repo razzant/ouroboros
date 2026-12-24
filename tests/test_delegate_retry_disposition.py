@@ -1423,7 +1423,7 @@ def test_unreceipted_legacy_capture_replays_its_raw_projection(tmp_path, monkeyp
     assert {path: path.read_bytes() for path in saved} == saved
 
 
-_RULES_REFUSED = ("rules_unknown", "rules_missing", "rules_711_exclusion_changed", "rules_711_copy_changed",
+_RULES_REFUSED = ("rules_711_exclusion_changed", "rules_711_copy_changed",
                   "rules_711_path_drift_apply", "rules_711_path_drift_reject")
 # 7.11's writer (rules version 3) spelled these two exclusion reasons differently.
 _RULES_711_RENAMES = {
@@ -1444,7 +1444,7 @@ _LEGACY_RENAME_CASES = {
                                   "diffstat_only_apply", "diffstat_only_reject", "rules_711_apply", "rules_711_reject",
                                   "rules_711_evidence_apply", "rules_711_evidence_reject",
                                   "rules_711_lockfile_apply", "rules_711_lockfile_reject",
-                                  *_RULES_REFUSED])
+                                  "rules_unknown", "rules_missing", *_RULES_REFUSED])
 def test_saved_legacy_capture_is_decided_only_on_its_own_copy_captured_again(tmp_path, monkeypatch, case):
     import shutil
     from ouroboros import workspace_patch_capture
@@ -1469,7 +1469,7 @@ def test_saved_legacy_capture_is_decided_only_on_its_own_copy_captured_again(tmp
     if case.startswith("rules_"):  # 7.11's writer stamped rules version 3 on these same fields; or another label
         manifest_path = cap_dir / "workspace_patch.json"
         manifest = json.loads(manifest_path.read_bytes())
-        assert manifest["exclude_rules_version"] == 4
+        assert manifest["exclude_rules_version"] == 5
         manifest["exclude_rules_version"] = 2 if case == "rules_unknown" else 3
         if case == "rules_missing":
             del manifest["exclude_rules_version"]
@@ -1778,40 +1778,22 @@ def test_wrap_up_distinguishes_legacy_recovery_files_from_a_clean_modern_capture
     assert not (target / r"a\b").exists() and not (target / "a/b").exists()
 
 
-def test_legacy_exclusion_rows_tolerate_only_a_confirmed_rename_of_a_string_reason():
-    """A saved exclusion label is tolerated only as one of the confirmed strings: a non-string one is
-    an ordinary mismatch (never an exception), and an unknown one is not a rename either."""
+def test_a_saved_legacy_manifest_is_proven_by_its_files_never_by_its_labels():
+    """The copy is captured again, so the version stamp and the words of a reason prove nothing either way: another
+    version's label passes over the same files, and any difference in the files themselves does not."""
     from ouroboros.workspace_patch_rules import NAMED_EVIDENCE_EXCLUSION, legacy_manifest_mismatch
 
-    current = {"path": ".review-evidence/x", "reason": NAMED_EVIDENCE_EXCLUSION}
-    fresh = {"exclude_rules_version": 4, "untracked_excluded": [current]}
-    renamed = {**current, "reason": _RULES_711_RENAMES[NAMED_EVIDENCE_EXCLUSION]}
-    assert legacy_manifest_mismatch(fresh, {"exclude_rules_version": 3, "untracked_excluded": [renamed]}) is False
-    for label in (None, 7, [renamed["reason"]], {renamed["reason"]: True}):
-        saved = {"exclude_rules_version": 3, "untracked_excluded": [{**renamed, "reason": label}]}
-        assert legacy_manifest_mismatch(fresh, saved) is True, label
-    assert legacy_manifest_mismatch(  # a confirmed old label is tolerated only with exactly its new spelling
-        {"exclude_rules_version": 4, "untracked_excluded": [{**current, "reason": "named evidence"}]},
-        {"exclude_rules_version": 3, "untracked_excluded": [renamed]}) is True
-    assert legacy_manifest_mismatch(  # an unknown string label is no rename either, even with no reason at all
-        {"exclude_rules_version": 4, "untracked_excluded": [{"path": "out.log"}]},
-        {"exclude_rules_version": 3, "untracked_excluded": [{"path": "out.log", "reason": "log file"}]}) is True
+    held = {"path": ".review-evidence/x", "reason": NAMED_EVIDENCE_EXCLUSION}
+    fresh = {"exclude_rules_version": 5, "sha256": "a", "untracked_included": ["b.txt"], "untracked_excluded": [held]}
+    for version in (2, 3, 4, None):
+        for reason in (_RULES_711_RENAMES[NAMED_EVIDENCE_EXCLUSION], "log file", None):
+            saved = {**fresh, "exclude_rules_version": version, "untracked_excluded": [{**held, "reason": reason}]}
+            assert legacy_manifest_mismatch(fresh, saved) is False, (version, reason)
+    for changed in ({"sha256": "b"}, {"untracked_included": ["b.txt", ".envoy.yaml"]}, {"untracked_excluded": []},
+                    {"untracked_excluded": [{**held, "path": ".envoy.yaml"}]}, {"untracked_excluded": None},
+                    {"sensitive_blocked": [{"path": ".envoy.yaml", "reason": "dotenv secret"}]}):
+        assert legacy_manifest_mismatch(fresh, {**fresh, "exclude_rules_version": 4, **changed}) is True, changed
 
-
-def test_legacy_manifest_mismatch_tolerates_only_the_confirmed_rules_transition():
-    """The stamped version is tolerated only inside the confirmed 3 → 4 pair: another pair stays a
-    mismatch even with the very same rows, and even with the rows that pair would have tolerated."""
-    from ouroboros.workspace_patch_rules import NAMED_EVIDENCE_EXCLUSION, legacy_manifest_mismatch
-
-    current = {"path": ".review-evidence/x", "reason": NAMED_EVIDENCE_EXCLUSION}
-    renamed = {**current, "reason": _RULES_711_RENAMES[NAMED_EVIDENCE_EXCLUSION]}
-    assert legacy_manifest_mismatch({"exclude_rules_version": 4, "untracked_excluded": [current]},
-                                    {"exclude_rules_version": 3, "untracked_excluded": [renamed]}) is False
-    for (saved_version, fresh_version), saved_rows in (((3, 5), [current]), ((3, 5), [renamed]),
-                                                       ((2, 4), [renamed])):
-        assert legacy_manifest_mismatch({"exclude_rules_version": fresh_version, "untracked_excluded": [current]},
-                                        {"exclude_rules_version": saved_version,
-                                         "untracked_excluded": saved_rows}) is True, (saved_version, fresh_version)
 
 
 def test_staged_postimage_reads_the_head_basis_and_only_the_touched_index_entries(tmp_path, monkeypatch):

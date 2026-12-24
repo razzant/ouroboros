@@ -604,7 +604,9 @@ def _git_delta(area: pathlib.Path, source: Mapping[str, Any], evidence: pathlib.
         payload_capture_git_env, payload_git_metadata_refusal, stage_raw_payload_inventory,
     )
 
-    from ouroboros.workspace_patch_rules import _ANY_SEGMENT_EXCLUDE_DIRS, _TOP_LEVEL_EXCLUDE_DIRS
+    from ouroboros.workspace_patch_rules import (
+        _ANY_SEGMENT_EXCLUDE_DIRS, _TOP_LEVEL_EXCLUDE_DIRS, environment_roots, store_folder_reason,
+    )
 
     # A linked worktree's objects are where its marker recorded them; its own ``.git`` file is never read.
     if not git and (refusal := payload_git_metadata_refusal(area)):
@@ -615,9 +617,10 @@ def _git_delta(area: pathlib.Path, source: Mapping[str, Any], evidence: pathlib.
     # controls and hash raw bytes without invoking the reviewer's attributes or filters.
     with payload_capture_git_env(area, objects=pathlib.Path(str(git["objects"])) if git else None) as env:
         _git(area, "read-tree", str(source["tree"]), env=env)
-        gitlinks = {}
+        gitlinks, tracked = {}, set()
         for entry in _git(area, "ls-files", "--stage", "-z", env=env).stdout.split(b"\0"):
             metadata, _, name = entry.partition(b"\t")
+            tracked.add(name)
             if metadata.startswith(b"160000 "):
                 gitlinks[name.decode("utf-8", "surrogateescape")] = metadata.split()[1]
         listing_env = {**env, "LC_ALL": "C", "LANGUAGE": "C",
@@ -640,10 +643,12 @@ def _git_delta(area: pathlib.Path, source: Mapping[str, Any], evidence: pathlib.
                 return False
 
         paths, kept_gitlinks, junctions = set(), [], set()
-        for raw in sorted(set(inventory.stdout.split(b"\0")) - {b""}):
+        listed = set(inventory.stdout.split(b"\0")) - {b""}
+        environments = environment_roots(map(os.fsdecode, listed - tracked))
+        for raw in sorted(listed):
             relative = os.fsdecode(raw)
             rel = pathlib.PurePosixPath(relative)
-            if rel.parts[0] in excluded:
+            if rel.parts[0] in excluded or raw not in tracked and store_folder_reason(relative, environments):
                 continue
             # A tracked directory replaced with a link contributes the link, never its external target. Git keeps
             # no junction: one here or above (looked for from the top, never through it) is a named gap.

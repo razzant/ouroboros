@@ -47,6 +47,8 @@ from ouroboros.workspace_patch_rules import (
     _incidental_lockfile_excludes,
     _patch_exclude_reason,
     _sensitive_untracked_reason,
+    environment_roots,
+    left_out_rows,
 )
 
 
@@ -57,6 +59,7 @@ from ouroboros.workspace_patch_rules import (
 # imports this (headless is the lower-level module).
 SCRATCH_MANIFEST_NAME = ".scratch_manifest.json"
 _GIT_UNBORN_HEAD = "(unborn)"
+_LEFT_OUT_SHOWN = 50  # names one stored result row carries of its manifest's skipped files and folders
 _PATCH_FILE_REFERENCE_BYTES = 50 * 1024 * 1024
 
 
@@ -101,8 +104,11 @@ def write_workspace_patch_artifacts(
     def publish_manifest(manifest):
         # Successful and failed manifests both carry the measured identity of the bytes we publish.
         atomic_write_json(manifest_path, manifest, trailing_newline=True)
+        left_out = left_out_rows(manifest, (row.get("path") for row in manifest.get("file_output_changes") or ()))
         return {"kind": "workspace_patch_manifest", "name": manifest_path.name, "path": str(manifest_path),
-                **stream_artifact_file(manifest_path), "workspace_root": str(root)}
+                **stream_artifact_file(manifest_path), "workspace_root": str(root),
+                # The row a card, a parent and a client read names what stayed out; the manifest holds every file.
+                **({"left_out": left_out[:_LEFT_OUT_SHOWN], "left_out_total": len(left_out)} if left_out else {})}
 
     errors: List[Dict[str, Any]] = []
     diagnostics: List[Dict[str, Any]] = []
@@ -147,6 +153,7 @@ def write_workspace_patch_artifacts(
     # A tracked WAL index (committed beside its database, or staged in a copy) is shared memory as an
     # untracked one is: never diffed, and never named for an integration to stage over the target's own.
     untracked = _git_path_list(["git", "ls-files", "-z", "--others", "--exclude-standard"], root, errors)
+    environments = environment_roots(untracked)
     tracked_names = set(changed_tracked)
     wal_candidates = tracked_names | (selected_files & set(untracked)) | (selected_files & base_sizes.keys())
     wal_indexes = {rel: reason for rel in sorted(wal_candidates) if (reason := _wal_index_reason(root, rel))}
@@ -201,7 +208,8 @@ def write_workspace_patch_artifacts(
             excluded.append({"path": rel, "reason": "declared ephemeral scratch (v6.52.2)"})
             continue
         reason = untracked_capture_veto_reason(
-            root, rel, file_outputs=file_output_paths, warnings=diagnostics, binary_verdicts=binary_verdicts)
+            root, rel, file_outputs=file_output_paths, warnings=diagnostics, binary_verdicts=binary_verdicts,
+            environments=environments)
         if reason:
             records = sensitive if _sensitive_untracked_reason(rel) else excluded
             records.append({"path": rel, "reason": reason})
@@ -209,7 +217,7 @@ def write_workspace_patch_artifacts(
             included_untracked.append(rel)
     captured_inputs: List[str] = []
     for rel in sorted(set(file_input_paths) | git_received):
-        if rel not in base_sizes and (reason := _patch_exclude_reason(rel)):
+        if rel not in base_sizes and (reason := _patch_exclude_reason(rel, environments)):
             excluded.append({"path": rel, "reason": reason})
         elif reason := _sensitive_untracked_reason(rel) or pem_capture_refusal(root, rel, warnings=diagnostics):
             sensitive.append({"path": rel, "reason": reason})
@@ -954,9 +962,10 @@ def binary_verdict_candidates(root: pathlib.Path, rels: Sequence[str]) -> List[s
     from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
 
     unrestricted = mode_has_unrestricted_agency(get_runtime_mode())
+    environments = environment_roots(rels)
     out: List[str] = []
     for rel in rels:
-        if (not rel or _sensitive_untracked_reason(rel) or _patch_exclude_reason(rel)
+        if (not rel or _sensitive_untracked_reason(rel) or _patch_exclude_reason(rel, environments)
                 or _wal_index_reason(root, rel)):
             continue
         try:
@@ -1050,24 +1059,23 @@ def untracked_binary_verdicts(root: pathlib.Path, rels: Sequence[str], *, warnin
 
 
 def untracked_capture_veto_reason(root: pathlib.Path, rel: str, *, file_outputs: Optional[List[str]] = None,
-                                  warnings=None, binary_verdicts: Optional[Dict[str, bool]] = None) -> str:
+                                  warnings=None, binary_verdicts: Optional[Dict[str, bool]] = None,
+                                  environments: Iterable[str] = ()) -> str:
     """Classify an untracked file for Git, file-reference transfer, or exclusion.
 
-    The delegated-run baseline snapshot
-    (``subagent_worktrees.provision_execution_snapshot``) asks the SAME three
-    checks, in the SAME order, that ``write_workspace_patch_artifacts`` applies
-    to untracked files: the dotenv spellings and exact credential leaves first,
-    then the static junk rules, then the blob veto, which reads the head bytes
-    for a PEM private-key header before the size cap and the binary check. One
-    combined predicate here so the snapshot and the patch cannot drift apart
-    about eligibility.
+    In order: the environment-file spellings, the tools' own folders and junk names, then the
+    blob veto, which reads the head bytes for a PEM private-key header before the size cap and
+    the binary check. A delegated run's result commit asks none of this: it carries what the
+    copy's Git does not ignore (``subagent_worktrees.snapshot_commit``).
     Returns the human-readable patch exclusion reason, or "" for a Git input.
     ``file_outputs`` receives eligible binary/large files which use file
     artifacts rather than Git blobs; credential/junk exclusions never enter it.
     ``binary_verdicts`` comes from one :func:`untracked_binary_verdicts` batch over
-    the whole inventory (``None`` = per-file git verdict, see the blob check).
+    the whole inventory (``None`` = per-file git verdict, see the blob check), and
+    ``environments`` from one ``environment_roots`` over it.
     """
-    reason = _sensitive_untracked_reason(rel) or _patch_exclude_reason(rel) or _wal_index_reason(root, rel)
+    reason = (_sensitive_untracked_reason(rel) or _patch_exclude_reason(rel, environments)
+              or _wal_index_reason(root, rel))
     if reason:
         return reason
     return _untracked_blob_exclude_reason(root, rel, file_outputs=file_outputs, warnings=warnings,

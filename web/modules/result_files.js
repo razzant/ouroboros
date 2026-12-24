@@ -128,6 +128,10 @@ export function syncResultFilesItem(record, detail) {
         view.captureGap = (typeof detail.artifact_error === 'string' && detail.artifact_error.trim())
             || (retired ? RETIRED_CAPTURE_GAP : EARLIER_CAPTURE_GAP);
     }
+    const manifest = view && records?.find((row) => row?.kind === 'workspace_patch_manifest');
+    if (Array.isArray(manifest?.left_out) && manifest.left_out.length) {
+        view.leftOut = { rows: manifest.left_out, total: Number(manifest.left_out_total) || manifest.left_out.length };
+    }
     const key = `files|${record.groupId}`;
     const index = record.items.findIndex((item) => item.dedupeKey === key);
     const current = record.items[index];
@@ -174,6 +178,16 @@ function earlierFilesHtml(files) {
         + `<div>${files.map((file) => fileRow(fileHtml(file))).join('')}</div></details>`;
 }
 
+// What the saved patch does not hold by the host's rules: each file by its name, a tool's own folder with its count.
+function leftOutHtml({ rows, total }) {
+    const names = rows.map((row) => artifactNameText(String(row.path))
+        + (row.files ? ` (${fileCountText(row.files)})` : ''));
+    if (total > rows.length) names.push(fmt('… {count} more', { count: number(total - rows.length) }));
+    const reasons = rows.map((row) => `${artifactNameText(String(row.path))}: ${row.reason}`).join('\n');
+    return `<span class="md-li" title="${escapeHtmlAttr(reasons)}">${escapeHtml(
+        fmt('Left out of the saved patch: {names}', { names: names.join(', ') }))}</span>`;
+}
+
 // Saved work and earlier captures that explain a gap stay reachable ahead of the ordinary file preview.
 function resultArtifactsHtml(view, limit = RESULT_FILE_ROWS) {
     const reason = CAPTURE_GAPS.has(view.captureGap) ? tx(view.captureGap) : view.captureGap;
@@ -207,7 +221,8 @@ function resultArtifactsHtml(view, limit = RESULT_FILE_ROWS) {
     const ordinary = view.captureGap ? rows.filter((row) => !row.historical) : rows;
     const hidden = ordinary.slice(limit).reduce((sum, row) => sum + row.files, 0);
     return gap + saved + [...earlier, ...ordinary.slice(0, limit)].map((row) => row.html).join('')
-        + (hidden ? `<span class="md-li">${escapeHtml(fileCountText(hidden, true))}</span>` : '');
+        + (hidden ? `<span class="md-li">${escapeHtml(fileCountText(hidden, true))}</span>` : '')
+        + (view.leftOut ? leftOutHtml(view.leftOut) : '');
 }
 
 /** The timeline markup of a Files item (`item.resultArtifacts`, see `syncResultFilesItem`). */
