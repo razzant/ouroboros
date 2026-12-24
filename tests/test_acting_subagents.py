@@ -1153,6 +1153,12 @@ def test_a_folder_inside_a_repository_is_refused_with_the_workspace_code_naming_
     assert admit("external_workspace", proj)[3] == ""
     stale = admit("external_workspace", proj, base_sha="0" * 40)[3]
     assert "base_sha is stale" in stale and getattr(stale, "reason_code", None) is None
+    # A home under Git holds Ouroboros's own folders: its root can never be taken, so it is not offered.
+    _init_repo(tmp_path, {"trip/plan.txt": "y\n"})
+    for surface in ("external_workspace", "self_worktree"):
+        home = admit(surface, tmp_path / "trip")[3]
+        assert "so no writing child takes it; a repository of its own (git init) makes the folder a root." in home, home
+        assert f"_root={tmp_path.resolve()}," not in home
     monkeypatch.setenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "false")
     disabled = admit("external_workspace", proj)[3]
     assert "are disabled here" in disabled and getattr(disabled, "reason_code", None) is None

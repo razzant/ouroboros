@@ -45,9 +45,9 @@ log = logging.getLogger(__name__)
 class WorkspaceRootError(ValueError):
     """A workspace_root that is missing, overlapping, or has invalid Git geometry. An overlap refusal keeps the guard's
     own reason (``overlap``): the Ouroboros root it overlaps and whether the path lies ``inside`` it or holds it
-    (``around``); a folder inside a repository keeps that repository's root (``git_root``) and which Ouroboros root it
-    holds or lies in, if any (``git_root_holds``). So a caller names what works instead without resolving the path again
-    (``child_source_hint``)."""
+    (``around``); a folder inside a repository keeps that repository's root (``git_root``) and the overlap that would
+    refuse that root in turn (``git_root_holds``), if any. So a caller names what works instead without resolving the
+    path again (``child_source_hint``)."""
 
     def __init__(self, message: str, *, overlap: tuple[str, str] = ("", ""), git_root: str = "", git_root_holds: str = "") -> None:
         super().__init__(message)
@@ -331,8 +331,13 @@ def inspect_workspace_root(
             raise WorkspaceRootError(f"workspace_root Git worktree could not be resolved: {reason}")
         return WorkspaceAdmission(root)
     if not matches_git_root(root, git_root):
-        raise WorkspaceRootError(f"workspace_root must be the git worktree root: {git_root}", git_root=str(git_root),
-                                 git_root_holds=protected_overlap(git_root, system_repo_dir=system_repo_dir, drive_root=drive_root))
+        holds = ""
+        try:  # would the root itself be admitted: asked as for the folder above, a copy source's own area included
+            _refuse_protected_overlap(git_root, system_repo_dir=system_repo_dir, drive_root=drive_root, admitted=copy_source_area)
+        except WorkspaceRootError as refused:
+            holds = refused.overlap[0]
+        raise WorkspaceRootError(f"workspace_root must be the git worktree root: {git_root}",
+                                 git_root=str(git_root), git_root_holds=holds)
     if str(git_root) != str(root):
         _refuse_protected_overlap(git_root, system_repo_dir=system_repo_dir, drive_root=drive_root,
                                   admitted=copy_source_area)
@@ -439,7 +444,7 @@ def child_source_hint(exc: BaseException, *, operation: str = "in_place", own_ta
     ``""``: every other refusal keeps its own text."""
     if (git_root := getattr(exc, "git_root", "")) and operation != "delegated":
         if held := exc.git_root_holds:  # a home under Git, say: its root is no folder a child can take
-            return f". {git_root} overlaps the {held}, so no child takes it; a repository of its own (git init) makes the folder a root."
+            return f". {git_root} overlaps the {held}, so no writing child takes it; a repository of its own (git init) makes the folder a root."
         takes = (f"A worktree child copies the whole repository: workspace_root={git_root}" if operation == "copy" else
                  f"A child writing in place takes the whole worktree: write_root={git_root}, workspace_root the same or omitted")
         return f". {takes}, with the subfolder named in its objective."
