@@ -389,7 +389,10 @@ def test_a_mixed_delivery_identifies_only_the_new_speech(tmp_path):
 @pytest.mark.parametrize("reverse", [False, True])
 def test_a_bot_original_before_the_anchor_is_not_lost_when_its_typed_edit_follows(tmp_path, reverse):
     w = _world("telegram", tmp_path, captured=True)
-    original = lambda: w.say("Automatic.", ident=76, facts=BOT, stored_at="2026-11-20T09:00:04+00:00")
+
+    def original():
+        return w.say("Automatic.", ident=76, facts=BOT, stored_at="2026-11-20T09:00:04+00:00")
+
     if not reverse:
         original()
     anchor = w.say(WORDS, stored_at="2026-11-20T09:00:06+00:00")
