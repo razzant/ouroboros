@@ -498,7 +498,7 @@ def changed_sources(settings: Dict[str, Any], change: Optional[SourcesChange] = 
     if place is not None:  # this one alone: a second item under its id then stands by itself, and may be in use again
         del saved[place]
     elif (remove or "").startswith("#"):
-        raise SkillSourceError("This saved source has changed since the list was read. Look at the list again.")
+        raise SkillSourceError("This saved source has changed since the list was read. Refresh the list and try again.")
     elif remove is not None and remove not in {row["id"] for row in before} | {source_id for _item, source_id, row, _why in saved if row}:
         raise SkillSourceError(f"No source {remove!r}.")
     after = change(before) if change else [row for row in before if row["id"] != remove]
