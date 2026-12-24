@@ -157,7 +157,7 @@ def _custody_hold(starts: Any, runs: Any) -> tuple:
     ``("", "")`` when neither does. ``run_open`` while one of them may still end or be found. ``run_fate_unknown``, dated
     by the oldest, once the engine was asked about each and cannot say what became of it
     (``delegate_custody_reconcile.look_up_ended_review_starts``, a run closed as absent): such a copy stays too, counted
-    apart, for no pass will release it."""
+    apart, for neither its age nor another pass releases it, only a later answer of the engine."""
     from ouroboros.delegate_custody import TERMINAL_STATES
 
     unended = [run for run in runs if run.terminal_state not in TERMINAL_STATES]
@@ -704,10 +704,10 @@ def retire_orphan_checkouts(data_root: Any, chosen: list, live: Callable[[str], 
 
 
 def prune_in_turns(data_root: Any, live_task_ids: Any, seconds: float, **options: Any) -> Dict[str, Any]:
-    """The server's pass of SECONDS. At most half of it asks the engine about ended reviews' lost starts, for a copy can
-    only follow what became of its start; a failure there never keeps the copies from being judged. The rest judges them
-    from the place the last pass left on the job row: a lap over hundreds of copies outlives a server; one that began
-    again at the first name with every restart never reached the last."""
+    """The server's pass of SECONDS. Until half of it is gone it asks the engine about ended reviews' lost starts, for a
+    copy can only follow what became of its start; a failure there never keeps the copies from being judged. The rest
+    judges them from the place the last pass left on the job row: a lap over hundreds of copies outlives a server; one
+    that began again at the first name with every restart never reached the last."""
     from ouroboros import maintenance_jobs
     from ouroboros.delegate_custody_reconcile import look_up_ended_review_starts
 

@@ -429,11 +429,11 @@ def look_up_ended_review_starts(drive_root: Any, live: Callable[[str], Any], adm
     holding every copy a run could still be bound into (``review_checking_prune``, whose pass asks here first). Each start
     is read as Reset reads it (``_observe_pending_invocation``): at the engine it was recorded for, attached to and never
     started, under its own key, never sent again. An accepted run is bound and settled by the sweep like any other; a
-    start is closed only by its own claim, which the engine refused or which was never issued (``settle_saved``). An
-    answer that leaves it unknown (``_engine_cannot_say``) is kept on its row (``START_LOOKED_UP``) with the store and
-    engine release that gave it, and that start is asked for again only once another store or release serves: a request
-    body can be tens of megabytes, and the heaviest go last. ``admitted()`` is asked before each start. Returns the
-    starts this pass bound or closed."""
+    start is closed only by its own claim, which the engine refused or which its dead sender never saved
+    (``settle_saved``). An answer that leaves it unknown (``_engine_cannot_say``) is kept on its row
+    (``START_LOOKED_UP``) with the store and engine release that gave it, and that start is asked for again only once
+    another store or release serves: a request body can be tens of megabytes, and the heaviest go last. ``admitted()``
+    is asked before each start. Returns the starts that no longer wait: bound (here or by another reader) or closed."""
     from ouroboros.execution_domain import engine_factory, engine_groups
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.remote_stops import owed
@@ -727,9 +727,10 @@ def _observe_pending_invocation(drive_root: Any, gateway: Any, record: Dict[str,
     protected, a paused owner's included), and bind it once (``delegate_accepted.recover``). A review's
     start is read as its panel reads it: one that carries a credit approval, at its own store alone.
 
-    A watcher only reads; it can record an engine decision already made, never seal a new one. Only Reset's
-    post-stop lane passes ``settle`` to permit a decision for a saved claim. A miss keeps the owner, retry token
-    and Pause intact. Neither lane re-sends or cancels; the existing owners of an open run still own its fate.
+    A watcher only reads; it can record an engine decision already made, never seal a new one. Only the lanes that
+    know its owner gone, Reset's after the stop and ``look_up_ended_review_starts``, pass ``settle`` to permit a
+    decision for a saved claim. A miss keeps the owner, retry token and Pause intact. No lane re-sends or cancels;
+    the existing owners of an open run still own its fate.
     """
     from ouroboros.delegate_accepted import recover
     from ouroboros.delegate_engine_claims import opted_in, settle_saved

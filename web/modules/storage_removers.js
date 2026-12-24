@@ -64,7 +64,7 @@ export function holdsPhrase(fact, now) {
     const unknown = Array.isArray(fact.holds) ? fact.holds.filter((hold) => hold && hold.class && hold.count === null) : [];
     const held = holds.length ? holds.reduce((sum, hold) => sum + hold.count, 0) : (fact.held > 0 ? fact.held : 0);
     const said = (hold) => (causeWords(hold.class) ? fmt(causeWords(hold.class)) : String(hold.class || '').replace(/_/g, ' '));
-    // No pass ends this hold; what may be done about it is judged by its age, so the class's own date is said beside its count.
+    // Only a later answer of the engine ends this hold. What else may be done is judged by its age, so its own date is said.
     const words = (hold) => (hold.class === 'run_fate_unknown' && hold.since
         ? fmt('{reason} (the oldest from {when})', { reason: said(hold), when: whenLabel(hold.since, now) }) : said(hold));
     const parts = unknown.map((hold) => (hold.since ? fmt('held since {when}: {reason}', { when: whenLabel(hold.since, now), reason: words(hold) })

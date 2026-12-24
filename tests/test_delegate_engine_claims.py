@@ -2193,11 +2193,11 @@ def test_reset_only_retires_an_empty_review_reservation_after_its_sender_died(tm
 
 @pytest.mark.parametrize("sender, claim, state", [
     ("dead", "open", "failed_definite"), ("dead", "consumed", "started"), ("dead", "", "failed_definite"),
-    ("alive", "open", "pending")], ids=["refused", "accepted", "never-issued", "still-sending"])
+    ("alive", "open", "pending")], ids=["refused", "accepted", "never-saved", "still-sending"])
 def test_an_ended_reviews_lost_claim_ends_by_its_own_decision(tmp_path, monkeypatch, sender, claim, state):
     """A start that creates only through a claim is never left unknown once its sender is proven gone: the engine seals
-    its refusal, which closes the start, or names the run it accepted; a claim never issued closes it with no engine
-    asked. A sender that may still create is only watched."""
+    its refusal, which closes the start, or names the run it accepted; a claim never saved created nothing and closes it
+    with no settlement asked. A sender that may still create is only watched."""
     from ouroboros import delegate_custody_reconcile, review_operation
     from ouroboros.task_results import write_task_result
 
