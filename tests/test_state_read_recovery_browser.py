@@ -1,12 +1,13 @@
 """One state read that never answers no longer owns the page's state (#2343): the real SPA on Chromium and WebKit.
 
-The fixture holds the page's first ``/api/state`` reads. The socket waits for none of them: it opens beside the first,
-retires it and asks again, and live words are drawn meanwhile. That second read, let go, paints the budget. A later
-read is held and never answered, and a socket open retires it: the page reads past it at once and paints nothing
-unavailable. A Project the fixture adds to those later answers shows that the page-wide read (not ws.js's own probe)
-applied while the older read still hung. Screenshots record the held, the recovered and the read-past views. The
-header Restart reads the census before it asks: with every state read held, its confirmation still opens at the
-read's lifetime, and its send is a recorder.
+The fixture holds the page's ``/api/state`` reads and never answers them. The socket waits for none: it opens beside
+the first, retires it and asks again, and live words are drawn meanwhile. That second read ends at its lifetime (the
+browser clock jumps past it instead of waiting a minute): the page paints it as Unavailable, and a later poll reads the
+server's real answer. A later read is held the same way and a socket open retires it: the page reads past it at once and
+paints nothing unavailable. A Project the fixture adds to those later answers shows that the page-wide read (not ws.js's
+own probe) applied while the older read still hung. Screenshots record the held, the failed, the recovered and the
+read-past views. The header Restart reads the census before it asks: with every state read held, its confirmation still
+opens at the read's lifetime, and its send is a recorder.
 """
 import json
 import re
@@ -15,7 +16,9 @@ import pytest
 
 from tests._shared import producer_evidence_dir
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
-from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET, _TEST_SOCKET_OPEN, _emit_ws_frame, state_reads
+from tests.ui_chat_viewport_smoke import (
+    _CAPTURE_TEST_SOCKET, _OBSERVE_STATE_READS, _TEST_SOCKET_OPEN, _emit_ws_frame, _wait_state_reads_quiescent, state_reads,
+)
 
 pytestmark = [pytest.mark.ui_browser]
 
@@ -81,12 +84,15 @@ def test_a_state_read_that_never_answers_releases_the_page(direct_server_with_da
         page.on("requestfailed", lambda request: failed.append(request.url) if state_reads(request.url) else None)
         page.on("requestfinished", lambda request: finished.append(request.url) if state_reads(request.url) else None)
         page.add_init_script(f"({_CAPTURE_TEST_SOCKET})();")
+        page.add_init_script(f"({_OBSERVE_STATE_READS})();")
         page.route(state_reads, state_read)
+        page.clock.install()
         try:
             page.goto(server["url"], wait_until="domcontentloaded")
             page.locator("#chat-input").wait_for(state="visible")
             budget = page.locator("#chat-budget-text")
-            page.wait_for_function(_TEST_SOCKET_OPEN, timeout=30_000)
+            # An open socket brings chat frames only once it has proven its profile (ws.js).
+            page.wait_for_function("() => Boolean(window.__ouroWs?.servingProfileScope())", timeout=30_000)
             _wait(page, lambda: len(held) == 2, "the socket's open retired the page's first state read and asked again")
             expect(budget).to_have_text("Loading…")
             for second, (chat_id, words) in enumerate([(_READ_PAST["chat_id"], "Project-only words"), (1, "Main words")]):
@@ -99,13 +105,24 @@ def test_a_state_read_that_never_answers_releases_the_page(direct_server_with_da
             stages.append("first reads held: the socket is open and a stamped Project frame stays out of Main")
             page.screenshot(path=str(evidence / "held-first-read.png"))
 
+            for _ in range(2):  # the socket is heard between the two halves: a whole minute of silence closes it
+                page.clock.fast_forward(LIFETIME_MS // 2 + 1000)
+                _emit_ws_frame(page, {"type": "heartbeat"})
+            expect(budget).to_have_text("Unavailable", timeout=30_000)
+            assert not finished, "no state read was answered yet"
+            stages.append("past the lifetime: the open's own read failed and is painted so")
+            page.screenshot(path=str(evidence / "failed-read.png"))
+
             mode["hold"] = False
-            held[1].continue_()  # the open's own read; the first one is gone with its retirement
+            for route in held[2:]:  # a poll's read begun meanwhile
+                route.continue_()
+            page.clock.fast_forward(3_000)  # the shown room's poll
             expect(budget).not_to_have_text(_NO_FIGURE, timeout=30_000)
-            assert finished, "the socket's own state read was answered"
-            stages.append("the server's answer painted the budget")
+            assert finished, "a newer state read was answered"
+            stages.append("the next poll's answer painted the budget")
             page.screenshot(path=str(evidence / "recovered.png"))
 
+            _wait_state_reads_quiescent(page)
             before, mode["hold"] = len(held), True
             _emit_ws_frame(page, {"type": "projects_changed"})  # app.js forces a page-wide read
             _wait(page, lambda: len(held) > before, "a later page-wide read reached the fixture and is held")
