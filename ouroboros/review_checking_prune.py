@@ -704,10 +704,10 @@ def retire_orphan_checkouts(data_root: Any, chosen: list, live: Callable[[str], 
 
 
 def prune_in_turns(data_root: Any, live_task_ids: Any, seconds: float, **options: Any) -> Dict[str, Any]:
-    """The server's pass of SECONDS. Until half of it is gone it asks the engine about ended reviews' lost starts, for a
-    copy can only follow what became of its start; a failure there never keeps the copies from being judged. The rest
-    judges them from the place the last pass left on the job row: a lap over hundreds of copies outlives a server; one
-    that began again at the first name with every restart never reached the last."""
+    """The server's pass of SECONDS. Until half of it is gone it takes up ended reviews' lost starts and asks the engine
+    about each, for a copy can only follow what became of its start; a failure there never keeps the copies from being
+    judged. The rest judges them from the place the last pass left on the job row: a lap over hundreds of copies outlives
+    a server; one that began again at the first name with every restart never reached the last."""
     from ouroboros import maintenance_jobs
     from ouroboros.delegate_custody_reconcile import look_up_ended_review_starts
 

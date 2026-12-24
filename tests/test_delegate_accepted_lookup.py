@@ -1512,16 +1512,20 @@ def test_an_answer_that_leaves_an_ended_reviews_start_unknown_stands_until_anoth
         tmp_path, monkeypatch, request_body, answer, reason):
     """No such answer closes the start, whatever its age: it stays pending with what the engine said, read once and not
     asked for again while the same store and engine release serve. Another release or store is asked once more."""
+    from ouroboros import observability
     from tests import _delegated_transport_shared as transport
 
     engine = Engine(tmp_path)
     engine.answer = answer
     _left_start(tmp_path, request=request_body)
+    read, bodies = observability.read_blob_ref, []
+    monkeypatch.setattr(observability, "read_blob_ref", lambda root, ref, **kw: bodies.append(ref) or read(root, ref, **kw))
     for _pass in range(3):
         assert _look(tmp_path, monkeypatch, engine) == []
     assert len(engine.lookups) == 1 and engine.creates == []
     row, = c.pending_invocations(tmp_path)
     said = row["start_lookup"]
+    assert bodies == [row["request_ref"]], "a body can be tens of megabytes: read once, to ask"
     assert (said["store_id"], said["engine_version"], said["reason"]) == ("store-a", transport.CLAUDEXOR_MIN_VERSION, reason)
     assert said["requested_at"] == c.invocation_record(tmp_path, "left")["requested_at"] < said["ts"]
     assert c.invocation_record(tmp_path, "left")["state"] == "pending" and _rows(tmp_path, c.START_FAILED, "left") == []
@@ -1582,10 +1586,14 @@ def test_a_reviews_start_with_a_credit_approval_is_asked_for_at_its_own_store_al
     request = {**LEFT, "creditApproval": {"approved": True}}
     _left_start(tmp_path, request=request)
     run = engine.commands[engine.accept("left", request, state="succeeded")]["run"]
-    engine.store = "store-b"
     look = {"ended": lambda: _look(tmp_path, monkeypatch, engine),
             "reset": lambda: reconcile.observe_review_pending_starts(tmp_path)}[lane]
     monkeypatch.setattr(reconcile, "attach_only_gateway", engine.gateway)
+    with monkeypatch.context() as moved:  # greeted, then its descriptor moved: which store reads the request is unproven
+        moved.setattr(cx.ClaudexorGateway, "store_identity", property(lambda _gateway: ""))
+        look()
+        assert engine.lookups == [] and "start_lookup" not in c.pending_invocations(tmp_path)[0]
+    engine.store = "store-b"
     look()
     row, = c.pending_invocations(tmp_path)
     assert engine.lookups == engine.creates == []

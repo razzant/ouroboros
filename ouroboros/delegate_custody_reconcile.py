@@ -434,6 +434,7 @@ def look_up_ended_review_starts(drive_root: Any, live: Callable[[str], Any], adm
     (``START_LOOKED_UP``) with the store and engine release that gave it, and that start is asked for again only once
     another store or release serves: a request body can be tens of megabytes, and the heaviest go last. ``admitted()``
     is asked before each start. Returns the starts that no longer wait: bound (here or by another reader) or closed."""
+    from ouroboros.delegate_invocation import snapshot
     from ouroboros.execution_domain import engine_factory, engine_groups
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.remote_stops import owed
@@ -465,10 +466,10 @@ def look_up_ended_review_starts(drive_root: Any, live: Callable[[str], Any], adm
                     if read["action"] != "invocation_retained":
                         outcomes.append(read)
                     elif _engine_cannot_say(read, serving["store_id"]):
-                        asked = _custody().invocation_record(drive_root, record["invocation_id"]) or {}
+                        held, _runs = snapshot(drive_root, [record["invocation_id"]])[record["invocation_id"]]  # no body
                         _custody().emit(drive_root, _custody().START_LOOKED_UP, {
                             "run_id": "", "invocation_id": record["invocation_id"], "task_id": task_id, **serving,
-                            "reason": read["reason"], "requested_at": str(asked.get("requested_at") or ""),
+                            "reason": read["reason"], "requested_at": str(((held or {}).get("request") or {}).get("ts") or ""),
                             **({"detail": read["lookup_detail"]} if read.get("lookup_detail") else {})})
         except ClaudexorUnavailable:
             log.debug("Review starts of ended tasks wait: their engine does not answer now", exc_info=True)
