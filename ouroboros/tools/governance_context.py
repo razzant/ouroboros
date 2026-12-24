@@ -236,9 +236,10 @@ def _normalize(path: Any) -> str:
     return str(path or "").replace("\\", "/").lstrip("./")
 
 
-def _touched_names(touched_paths: Optional[Iterable[Any]]) -> tuple[tuple[re.Pattern, ...], ...]:
-    """One group per touched file: its repo-relative path and its basename, each compiled once as a token
-    matcher (a broad change matches hundreds of names against every candidate text).
+def _touched_names(touched_paths: Optional[Iterable[Any]]) -> tuple[tuple[tuple[str, re.Pattern], ...], ...]:
+    """One group per touched file: its repo-relative path, its basename and a Python module's member as the books write
+    it, each as ``(its letters, a token matcher)``: a broad change asks hundreds of names of every candidate text, and
+    the letters alone answer most of that at once.
 
     Directory prefixes are deliberately absent — ``web/`` or ``ouroboros/``
     would match nearly every chapter and so select nothing."""
@@ -250,12 +251,15 @@ def _touched_names(touched_paths: Optional[Iterable[Any]]) -> tuple[tuple[re.Pat
             continue
         seen.add(rel)
         base = rel.rsplit("/", 1)[-1]
-        groups.append(tuple(re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])")
-                            for name in ((rel,) if base == rel else (rel, base))))
+        stem, _dot, suffix = base.rpartition(".")  # a stem of one word is a common word: ``owner_hurry.gate``, never ``loop.x``
+        spelled = {name: re.escape(name) for name in (rel, base)}
+        if suffix == "py" and "_" in stem.strip("_"):
+            spelled[f"{stem}."] = rf"{re.escape(stem)}\.(?!(?:py|js|jsonl?|md|sqlite)\b)[A-Za-z_]\w*"
+        groups.append(tuple((name, re.compile(rf"(?<![A-Za-z0-9_-])(?:{as_token})(?![A-Za-z0-9_-])")) for name, as_token in spelled.items()))
     return tuple(groups)
 
 
-def _mentions(text: str, groups: Iterable[tuple[re.Pattern, ...]]) -> tuple[int, int]:
+def _mentions(text: str, groups: Iterable[tuple[tuple[str, re.Pattern], ...]]) -> tuple[int, int]:
     """``(touched files mentioned, mentions)`` of those files in ``text``.
 
     A name matches only as its own token: ``git.py`` inside ``review_git.py`` is
@@ -264,7 +268,7 @@ def _mentions(text: str, groups: Iterable[tuple[re.Pattern, ...]]) -> tuple[int,
     beside its own basename is one mention, not two."""
     files = mentions = 0
     for group in groups:
-        found = max(len(pattern.findall(text)) for pattern in group)
+        found = max((len(pattern.findall(text)) for name, pattern in group if name in text), default=0)
         if found:
             files += 1
             mentions += found
@@ -376,7 +380,6 @@ def _architecture_units(chapters, names, *, resident_selectable: bool) -> tuple[
     preamble) is skipped unless ``resident_selectable``; the flag returned says a skipped one named a touched file."""
     from ouroboros.reference_books import _preamble
 
-    any_name = re.compile("|".join(pattern.pattern for group in names for pattern in group))
     units, skipped_resident = [], False
     for chapter in chapters:
         if chapter.source_path == BODY_INVARIANTS_CHAPTER:  # tier 1, whole
@@ -391,7 +394,7 @@ def _architecture_units(chapters, names, *, resident_selectable: bool) -> tuple[
                 skipped_resident = skipped_resident or bool(_mentions(body, names)[0])
                 continue
             if is_code:
-                body = "\n".join(line for line in body.splitlines() if any_name.search(line))
+                body = "\n".join(line for line in body.splitlines() if _mentions(line, names)[0])
                 title += " (excerpt: its lines naming a touched file)"
             files, mentions = _mentions(body, names)
             if files:

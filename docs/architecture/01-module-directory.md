@@ -603,6 +603,7 @@ ouroboros/ — agent core and shared runtime (§6)
     plan_review_references.py — `review_reference` invalidation events (no plan authority)
     plan_review.py — `plan_task` (free write/read, paid ask, `PLAN_*` refusals; §6 Plan construction and review)
     plan_ask.py — ask participants, delivery, dispatch, settlement
+    plan_body_pack.py — what governs a plan that changes my body: BIBLE, §10, §11, the chapters its files need, the rest by name
     plan_review_runtime.py — `run_plan_review_slots`/`plan_review_slots`
     plan_spec.py — `resolve_constitutional`, earlier-schema reads (no I/O)
     plan_evidence.py — evidence manifest
