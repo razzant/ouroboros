@@ -812,40 +812,29 @@ def bounded_workspace_preflight(workspace_root: Any, *, timeout_sec: float = 8.0
 
     The promote path runs on the supervisor event-drain thread, which must stay
     responsive (the gateway path is an async handler and can afford the full run).
-    The collection runs in a daemon thread; on timeout a DISCLOSED degraded summary
-    is returned instead of blocking event delivery (P1 — the cut is visible, the
-    task still admits). Never raises."""
+    The collection runs in a daemon thread and fills ``report`` part by part, the starting
+    commit first; what was measured by the timeout is summarized with a DISCLOSED ``error``
+    instead of blocking event delivery (P1 — the cut is visible, the task still admits).
+    Never raises."""
     import threading
 
-    result: dict = {}
+    from ouroboros.workspace_preflight import collect_workspace_preflight, summarize_workspace_preflight
+
+    report: dict = {"workspace_root": str(workspace_root)}
+    failure: list[str] = []
 
     def _run() -> None:
         try:
-            from ouroboros.workspace_preflight import (
-                collect_workspace_preflight,
-                summarize_workspace_preflight,
-            )
-
-            preflight = collect_workspace_preflight(pathlib.Path(str(workspace_root)))
-            result["summary"] = summarize_workspace_preflight(preflight)
-            result["preflight"] = preflight
+            collect_workspace_preflight(pathlib.Path(str(workspace_root)), report)
         except Exception as exc:  # noqa: BLE001 — preflight is advisory context
-            result["summary"] = {
-                "schema_version": 1,
-                "workspace_root": str(workspace_root),
-                "error": f"{type(exc).__name__}: {exc}",
-            }
+            failure.append(f"{type(exc).__name__}: {exc}")
 
     worker = threading.Thread(target=_run, name="room-workspace-preflight", daemon=True)
     worker.start()
     worker.join(timeout=max(1.0, float(timeout_sec)))
-    if worker.is_alive() or "summary" not in result:
-        return {
-            "schema_version": 1,
-            "workspace_root": str(workspace_root),
-            "error": f"preflight exceeded {timeout_sec:.0f}s cap at admission; snapshot skipped (disclosed)",
-        }
-    return dict(result["summary"])
+    if worker.is_alive():
+        failure.append(f"preflight exceeded {timeout_sec:.0f}s cap at admission; the rest of the snapshot skipped (disclosed)")
+    return {**summarize_workspace_preflight(dict(report)), **({"error": failure[0]} if failure else {})}
 
 
 def _workspace_insertion(description: str) -> tuple[str, str] | None:
