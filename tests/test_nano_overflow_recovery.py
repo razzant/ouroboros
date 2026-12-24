@@ -775,6 +775,28 @@ def test_no_word_of_my_human_leaves_the_view_while_nano_still_holds_them_all(lon
     assert [row.mode for row in sent[2:]] == ["nano", "nano"] and all(first in row.text and second in row.text for row in sent[2:])
 
 
+@pytest.mark.parametrize("ends", ["a-short-failure", "a-word-about-the-reply-alone"])
+def test_a_work_at_its_wall_outlives_an_end_of_the_asked_request_that_is_no_word_on_its_size(long_work, ends):
+    """At the wall this host stops a request before it is sent; what goes out then, cut or past the estimate, is the first one
+    the provider sees in that round. An overloaded server is asked again, as of any first request. An answer that only the reply
+    is too large for the room left says nothing of my reads: they stand, and the refusal that opened the recovery is still
+    the round's, so its last step takes the work on in Nano."""
+    work, met = long_work.begin(300_000), []
+
+    def turn(size, _kwargs):
+        if ends == "a-word-about-the-reply-alone" and size + (8_192 if work.sent[-1].mode == "nano" else 65_536) > 300_000:
+            _refuse(400, "invalid_request_error", "The requested max_tokens is too large for the remaining space.")
+        if ends == "a-short-failure" and work.refused and size not in met and (not met or size > 300_000 - 65_536):
+            met.append(size)
+            _refuse(503, "overloaded", "The server is overloaded, try again.")
+
+    sent = work.live(turn, *work.readings(6 if ends == "a-short-failure" else 4, size=199_000), loop_world.DONE)
+    if met:  # once a cut request, once a whole one past the estimate
+        assert met[0] <= 300_000 - 65_536 < met[1] and "nano" not in {row.mode for row in sent} and work.lines == []
+    else:
+        assert sent[-1].mode == "nano" and _whole(sent[-1], 4) == [0, 1, 2, 3]
+
+
 def test_a_server_that_counts_exactly_only_the_second_time_has_refused_by_its_own_word(long_work, monkeypatch):
     """The built-in server was busy when this host asked for the count, so an estimate stopped the request; asked with the same
     request again it counts, and refuses before anything is sent. That is the refusal the reads I chose wait for: the shown

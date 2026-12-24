@@ -1455,7 +1455,9 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
             return None, cost, ctx.active_context_mode
         moved, asking = steps == (INPUT_POINTER_STEP,), steps == ASKED  # the work went to its source: the reply follows the view it left
         try:
-            retry_msg, retry_cost = _loop()._dispatch_round_model(ctx, fit, attempt_cap=1, tell_changes=False, start_captions=start_captions,
+            retry_msg, retry_cost = _loop()._dispatch_round_model(
+                ctx, fit, attempt_cap=1 if provider_started else ctx.attempt_cap,  # the first request the provider sees is an ordinary one
+                tell_changes=False, start_captions=start_captions,
                 candidate_predicate=None if asking else _strict_context_shrink_predicate(failed_capture, moved=moved, exact=steps == (REFRESHED_INPUT_STEP,)),
                 max_tokens=None if moved else min(int(getattr(failed_capture, "max_completion_tokens", 0) or 0) or MAIN_REPLY_RESERVE_TOKENS, MAIN_REPLY_RESERVE_TOKENS))
         except PhysicalAttemptPreconditionFailed:
