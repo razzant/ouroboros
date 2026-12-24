@@ -196,7 +196,7 @@ def connection_routes(rows: Iterable[Mapping[str, Any]]) -> list[RouteParts]:
 
 def configured_connections(settings: Mapping[str, Any] | None = None) -> list[tuple[str, str]]:
     """``(kind, name)`` of every connection that can serve now, in owner order (``name`` '' = built-in). GigaChat's
-    launch token is access, not a choice: it stands here where nothing else serves, no key and no lane on this computer,
+    launch token is access, not a choice: it stands here where nothing else serves, no key and no Main on this computer,
     and beside either it takes no role by itself (a model that names GigaChat still runs on it)."""
     read, rows = settings_view(settings)
 
@@ -204,9 +204,8 @@ def configured_connections(settings: Mapping[str, Any] | None = None) -> list[tu
         return [(route.kind, route.connection) for route in connection_routes(rows)
                 if connection_configured(route, read, rows, launch=launch)]
 
-    here = any(_text(read(key, "")).lower() in {"1", "true", "yes", "on"}
-               for key in ("USE_LOCAL_MAIN", "USE_LOCAL_LIGHT", "USE_LOCAL_FALLBACK"))
-    return serving(False) or ([] if here else serving(True))
+    local_main = _text(read("USE_LOCAL_MAIN", "")).lower() in {"1", "true", "yes", "on"}
+    return serving(False) or ([] if local_main else serving(True))
 
 
 def model_connection_profile(model: str, settings: Mapping[str, Any] | None = None,
