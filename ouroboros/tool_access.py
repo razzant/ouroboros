@@ -456,7 +456,7 @@ def profile_readable_root_paths(ctx: Any, *, operation: Operation = "read") -> l
 
 
 def shell_cwd_block_message(ctx: Any, cwd: str = "", *, operation: Operation = "shell", error: Exception | None = None) -> str:
-    """Why a process folder was refused, with the exact folders the chooser does take as cwd."""
+    """Why a process folder was refused, with the exact folders a command can start in."""
     offered, also = [], ""
     try:
         from ouroboros.tool_access_reads import outside_home_allowed
@@ -467,13 +467,15 @@ def shell_cwd_block_message(ctx: Any, cwd: str = "", *, operation: Operation = "
             # The bare label is the Deliverables container; the home itself often holds Ouroboros and is refused.
             container = _deliverables_root()
             offered += [] if user_files_path_block_reason(ctx, container) else [f"user_files={container}"]
-            also = f"; also any existing folder{'' if outside_home_allowed(ctx) else f' under {home}'} that holds no part of Ouroboros"
+            limited = user_files_path_block_reason(ctx, resource_root_path(ctx, "system_repo"))  # not on Cyber Pro
+            also = (f"; also any existing folder{'' if outside_home_allowed(ctx) else f' under {home}'}"
+                    + (", unless it holds or belongs to Ouroboros or keeps credentials" if limited else ""))
     except Exception:
         pass  # what was gathered stays true: a refusal never fails on its own advice
     hint = f"Allowed cwd roots for this tool/profile: {', '.join(offered)}" if offered else "No process cwd root is available to this tool/profile"
     detail = f" ({type(error).__name__}: {error})" if error is not None else ""
     return (
-        f"⚠️ SHELL_CWD_BLOCKED: CWD_BLOCKED: cwd {str(cwd or '.')} is outside allowed roots for {operation}{detail}. "
+        f"⚠️ SHELL_CWD_BLOCKED: CWD_BLOCKED: cwd {str(cwd or '.')} was refused for {operation}{detail}. "
         f"{hint}{also}. Use one of those exact paths as cwd (or root=task_drive/artifact_store/user_files in file tools)."
     )
 
@@ -570,7 +572,7 @@ def _select_process_target(
         own = [root / safe_relpath(normalized) for label, root in _side_effect_free_process_roots(ctx, operation)
                if label == "active_workspace"]  # a project folder may carry a root's name: ``deliverables/web``
         spelled = f". The project's folder of that name is cwd='active_workspace/{normalized}'"
-        raise ValueError(decision.reason + (spelled if own and work_domain.kind(own[0]) == "dir" else ""))
+        raise ValueError(decision.reason + (spelled if own and work_domain.is_dir(own[0]) else ""))
     include_skill = reserved_root == "skill_payload"
     constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
     if include_skill and constraint and constraint.has_selected_skill:
@@ -602,7 +604,7 @@ def _select_process_target(
             reason = user_files_path_block_reason(ctx, selected)
             if reason:
                 raise ValueError(reason)
-        if materialize and label in {"task_drive", "artifact_store"}:
+        if materialize and (label in {"task_drive", "artifact_store"} or selected == _deliverables_root()):
             try:
                 selected.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
@@ -617,10 +619,7 @@ def _select_process_target(
             if label != reserved_root:
                 continue
             if label == "user_files" and not reserved_subdir:
-                deliverables = _deliverables_root()
-                if materialize:
-                    deliverables.mkdir(parents=True, exist_ok=True)
-                return _finish(record, deliverables)
+                return _finish(record, _deliverables_root())
             target = (base / safe_relpath(reserved_subdir or ".")).resolve(strict=False)
             if not path_is_relative_to(target, base):
                 raise ValueError(f"cwd escapes {label}")
@@ -653,7 +652,8 @@ def _select_process_target(
         profile=profile, root="user_files", operation=operation,
     ).allow:
         for target in physical_candidates:
-            if not target.is_absolute() or user_files_path_block_reason(ctx, target):
+            if reason := user_files_path_block_reason(ctx, target):
+                refused = refused or ValueError(reason)
                 continue
             record = ("user_files", target, "user_files", "")
             return _finish(record, target, scoped_allowed=[*allowed, ("user_files", target)])

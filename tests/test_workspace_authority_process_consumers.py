@@ -127,6 +127,8 @@ def test_external_absolute_cwd_fallback_is_not_shared_by_plain_workspace(
             ctx, operation="shell", process_cwd=str(outside)
         )
     ctx.workspace_mode = "external"
+    with pytest.raises(ValueError, match="overlaps the Ouroboros repo/runtime workspace"):  # its own reason, not a general one
+        build_resolved_resource_binding(ctx, operation="shell", process_cwd=str(tmp_path))
     binding = build_resolved_resource_binding(
         ctx, operation="shell", process_cwd=str(outside)
     )
@@ -144,13 +146,16 @@ def test_a_folder_refusal_says_why_and_offers_only_folders_the_chooser_takes(tmp
     with pytest.raises(ValueError, match="overlaps the Ouroboros repo/runtime workspace") as refused:
         build_resolved_resource_binding(ctx, operation="shell", process_cwd=str(tmp_path))
     message = shell_cwd_block_message(ctx, str(tmp_path), error=refused.value)
-    assert not (task / "task_drives").exists(), "advice creates nothing"
+    assert "unless it holds or belongs to Ouroboros" in message
     offered = dict(entry.split("=", 1) for entry in message.partition("tool/profile: ")[2].partition(";")[0].split(", "))
     assert set(offered) == {"active_workspace", "system_repo", "task_drive", "artifact_store", "user_files"}, message
     assert str(tmp_path) not in offered.values()
-    for path in offered.values():
+    assert not any(pathlib.Path(offered[root]).exists() for root in ("task_drive", "artifact_store", "user_files")), "advice creates nothing"
+    for path in offered.values():  # a folder nobody has used yet is made: a command can start there
         binding = build_resolved_resource_binding(ctx, operation="shell", process_cwd=path)
-        assert binding.target_path == pathlib.Path(path), message
+        assert binding.target_path == pathlib.Path(path) and binding.target_path.is_dir(), message
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")  # nothing is refused there for whose folder it is
+    assert "unless it holds" not in shell_cwd_block_message(ctx, "missing")
 
 
 def test_a_project_folder_named_like_a_root_is_told_its_own_spelling(tmp_path):
@@ -183,6 +188,30 @@ def test_a_command_folder_and_a_file_tool_read_one_spelling_alike(tmp_path, monk
             build_resolved_resource_binding(ctx, operation="shell", process_cwd=spelling)
         with pytest.raises(ValueError, match="another operating system"):
             resolve_user_file_path(ctx, spelling, operation="write")
+
+
+def test_a_home_spelling_without_a_root_names_the_home_not_a_project_folder(tmp_path, monkeypatch):
+    """``write_file(path="~/Desktop/x.txt")`` made a folder called ``~`` in the project and answered OK."""
+    home = tmp_path / "home"
+    (home / "Desktop").mkdir(parents=True)
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(home))
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
+    ctx, system, active, canonical, _task = _ctx(tmp_path)
+    registry = ToolRegistry(repo_dir=system, drive_root=canonical)
+    registry.set_context(ctx)
+
+    for tool, call in (("write_file", {"path": "~/Desktop/a.txt", "content": "one\n"}),
+                       ("edit_text", {"path": "~/Desktop/a.txt", "old_str": "one", "new_str": "one two"}),
+                       ("apply_patch", {"patch": "*** Add File: ~/Desktop/b.txt\n+three\n"})):
+        assert registry.execute_result(tool, call).status == "ok", tool
+    assert [(home / "Desktop" / name).read_text(encoding="utf-8") for name in ("a.txt", "b.txt")] == ["one two\n", "three\n"]
+    assert "one two" in registry.execute("read_file", {"path": "~/Desktop/a.txt"})
+    assert "b.txt" in registry.execute("list_files", {"path": "~/Desktop"})
+    assert not list(active.iterdir())
+    # A name that only begins with the sign is a file of the project.
+    assert registry.execute_result("write_file", {"path": "~$draft.txt", "content": "x"}).status == "ok"
+    assert (active / "~$draft.txt").is_file()
 
 
 def test_exact_non_native_skill_binding_and_service_refusal(tmp_path, monkeypatch):

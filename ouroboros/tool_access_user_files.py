@@ -271,7 +271,7 @@ def foreign_path_reason(text: str) -> str:
     """Why an absolute spelling of another operating system (``C:\\x`` on POSIX) is no path here, or "": resolved from
     the current folder it would invent a file of that name there."""
     if _tool_access().is_absolute_path_text(text) and not pathlib.Path(text).anchor:
-        return f"{text!r} is an absolute path of another operating system and names nothing on this one"
+        return f"{text} is an absolute path of another operating system and names nothing on this one"
     return ""
 
 
