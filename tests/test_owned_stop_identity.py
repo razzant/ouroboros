@@ -94,19 +94,23 @@ def test_a_group_the_process_does_not_lead_is_its_parents_and_is_never_signalled
 
 def test_an_older_release_s_date_refutes_nothing_without_another_command_too(tmp_path, monkeypatch, member):
     """Its row holds ``ps``'s date in the language and zone of its writer: another date alone, like another command
-    alone, may still be this process. It stays recorded and unsignalled; both together are another process."""
+    alone, may still be this process, and so may one whose date nobody could read. It stays recorded and unsignalled;
+    both together, both read, are another process. ``ps`` spells an argument outside ASCII by language too: the plain
+    spelling of the same command is the same command."""
     row, state, signals = member
     row["pgid"], row["fingerprint"]["start_time"] = 0, "четверг, 24 декабря 2026 г. 07:41:59"
     assert owned.record_ledgered_process(tmp_path, row)
-    monkeypatch.setattr(custody, "process_start_date", lambda _: "")
-    ours, another = row["fingerprint"]["cmd_sha256"], "another-command"
-    for read, command in (("", ours), ("Thu Dec 24 07:41:59 2026", ours), (row["fingerprint"]["start_time"], another)):
-        monkeypatch.setattr(custody, "process_start_time_legacy", lambda _, read=read: read)
+    ours, another, english = row["fingerprint"]["cmd_sha256"], "another-command", "Thu Dec 24 07:41:59 2026"
+    for read, command, plain in (("", ours, ""), (english, ours, ""), (row["fingerprint"]["start_time"], another, ""),
+                                 ("", another, another), (english, another, ours)):
+        for name in ("process_start_time_legacy", "process_start_date"):
+            monkeypatch.setattr(custody, name, lambda _, read=read: read)
+        monkeypatch.setattr(custody, "_plain_cmd_sha256", lambda _, plain=plain: plain)
         state["command"] = command
         assert custody._fingerprint_matches(row) and custody.measured_identity_mismatch(row) == {}
         assert not custody._fingerprint_matches(row, require_measured=True)
         assert not _stop(tmp_path) and signals == [] and len(owned.owned_records(tmp_path)) == 1
-    monkeypatch.setattr(custody, "process_start_time_legacy", lambda _: "Thu Dec 24 07:41:59 2026")
+    monkeypatch.setattr(custody, "_plain_cmd_sha256", lambda _: another)
     assert custody.measured_identity_mismatch(row)["mismatches"] == ["start_time", "cmd_sha256"]
 
 

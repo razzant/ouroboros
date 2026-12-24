@@ -189,43 +189,31 @@ def test_windows_job_refusal_still_requests_exact_handle_without_taskkill(monkey
     assert receipt == {"pid": 123, "requested": True, "scope": "process", "error": "Job termination unconfirmed"}
 
 
-@pytest.mark.skipif(not platform.IS_MACOS, reason="native Darwin exit watch")
-def test_darwin_exit_watch_refusal_stays_invalid_after_repeated_requests(tmp_path):
-    proc = _child(tmp_path, "watch-test")
-    target = platform.capture_process_stop_target(proc.pid)
-    try:
-        proc.kill()
-        proc.wait(timeout=2)
-        first = platform.request_process_tree_kill(target)
-        assert not first["requested"] and target["handle"].closed
-        second = platform.request_process_tree_kill(target)
-        assert not second["requested"]
-    finally:
-        platform.request_process_tree_kill(proc)
-        proc.wait(timeout=5)
-        target["handle"].close()
-
-
-@pytest.mark.skipif(not platform.IS_MACOS, reason="native Darwin exit watch")
-@pytest.mark.parametrize("holder", ["the captured process", "another process"])
+@pytest.mark.skipif(not platform.IS_MACOS, reason="other platforms hold a handle that signals")
+@pytest.mark.parametrize("holder", ["the captured process", "another process", "nobody"])
 def test_a_captured_darwin_target_is_ended_by_its_birth(tmp_path, holder):
-    """An exit watch cannot signal, so the request reads the captured birth again: Panic's first request reaches an
-    engine an earlier server started, and whatever took its PID since is left alone."""
+    """No handle signals there, so the request reads the captured birth again: Panic's first request reaches an engine
+    an earlier server started; whatever took its PID since is left alone, and a target that ended stays refused."""
     proc = _child(tmp_path, "birth-test")
     target = platform.capture_process_stop_target(proc.pid)
     try:
         if holder == "another process":
             target["birth"] = platform.process_start_time(os.getpid())
-        receipt = platform.request_process_tree_kill(target)
-        assert receipt["requested"] is (holder == "the captured process"), receipt
-        if receipt["requested"]:
-            assert proc.wait(timeout=10) == -signal.SIGKILL
-        else:
-            assert proc.poll() is None
+        elif holder == "nobody":
+            proc.kill()
+            proc.wait(timeout=10)
+            with pytest.raises(ProcessLookupError):
+                platform.capture_process_stop_target(proc.pid)
+        for _again in range(2):
+            receipt = platform.request_process_tree_kill(target)
+            assert receipt["requested"] is (holder == "the captured process"), receipt
+            if receipt["requested"]:
+                assert proc.wait(timeout=10) == -signal.SIGKILL
+                holder = "nobody"
+        assert (proc.poll() is None) is (holder == "another process")
     finally:
         platform.request_process_tree_kill(proc)
         proc.wait(timeout=5)
-        target["handle"].close()
 
 
 def test_failed_panic_control_write_is_reported_after_independent_steps(monkeypatch, tmp_path):

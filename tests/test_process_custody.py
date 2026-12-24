@@ -1598,10 +1598,11 @@ def test_boot_id_read_failure_retries_then_latches(monkeypatch, boom):
 #   Q  boot-qualified "<ticks>.<boot id>"    — Linux, boot id readable
 #   Q2 same ticks, DIFFERENT boot            — the cross-boot impostor
 #   P  ps's date                             — a pre-change row, or a live token without a boot id
+#   P2 another date                          — a pre-change row of another process, or of this one read elsewhere
 #   S  "<ticks>."                            — last resort (no boot id AND no ps)
 #   B  bare "<ticks>"                        — pre-change ps-failed fallback only
 _Q, _Q2 = "4242." + "aabbccdd" * 4, "4242." + "bbbbbbbb" * 4
-_P, _S, _B = "Mon Aug 25 12:00:00 2026", "4242.", "4242"
+_P, _P2, _S, _B = "Mon Aug 25 12:00:00 2026", "Tue Aug 26 13:00:00 2026", "4242.", "4242"
 
 
 @_POSIX_ONLY
@@ -1609,25 +1610,28 @@ _P, _S, _B = "Mon Aug 25 12:00:00 2026", "4242.", "4242"
     (_Q, _Q, True, True),  # one birth: whatever it runs by now
     (_Q, _Q2, False, False),  # the same ticks of another boot
     (_Q, _P, True, None),  # a pre-change row, its date read the same way
-    (_Q, _B, None, False),  # a tick without a boot id proves nothing beside ps's date
-    (_Q, _S, None, False),
+    (_Q, _P2, None, False),  # another date and another command, both read: another process
+    (_Q, _B, None, None),  # a tick without a boot id proves nothing, and refutes nothing
+    (_Q, _S, None, None),
     (_P, _P, True, None),
-    (_P, _Q, None, False),
-    (_P, _B, None, False),
+    (_P, _P2, None, False),
+    (_P, _Q, None, None),  # the birth cannot be read now
+    (_P, _B, None, None),
     (_S, _S, True, None),  # boot-relative on both sides: the command decides with it
     (_S, _B, True, None),
-    (_S, _P, None, False),  # ps is broken here: the date cannot be read again
+    (_S, _P, None, None),  # ps is broken here: the date cannot be read again
 ])
 def test_what_each_recorded_form_can_tell(tmp_path, monkeypatch, live, recorded, same_command, another_command):
     """Every (live form x recorded form) pair, for the recorded command and for another one."""
-    legacy = _P if live in (_Q, _P) else _B
+    legacy, plain = (_P, _P) if live in (_Q, _P) else (_B, "")
     monkeypatch.setattr(process_custody, "process_start_time_legacy", lambda pid: legacy)
-    monkeypatch.setattr(process_custody, "process_start_date", lambda pid: legacy)
+    monkeypatch.setattr(process_custody, "process_start_date", lambda pid: plain)
     monkeypatch.setattr(process_custody, "process_start_time", lambda pid: live)
     proc, entry = _fingerprint_entry(tmp_path, start_time=recorded)
     try:
         assert _told(entry) is same_command
-        monkeypatch.setattr(process_custody, "_live_cmd_sha256", lambda pid: "another")
+        for name in ("_live_cmd_sha256", "_plain_cmd_sha256"):
+            monkeypatch.setattr(process_custody, name, lambda pid: "another")
         assert _told(entry) is another_command
         monkeypatch.setattr(process_custody, "_live_cmd_sha256", lambda pid: "")  # unread
         assert _told(entry) is (same_command if same_command == another_command else None)

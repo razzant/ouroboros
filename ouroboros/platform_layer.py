@@ -23,7 +23,7 @@ from ouroboros import platform_tcp_owner as windows_tcp_owner  # noqa: F401 — 
 from ouroboros.platform_process_target import (  # noqa: F401 — platform facade
     capture_process_stop_target, observe_child_exit, retained_child_group, job_members_running, release_job_members,
     linux_process_stat, proc_start_ticks as _proc_start_ticks, windows_process_observation,
-    process_start_date, process_start_time_legacy,
+    process_plain_command, process_start_date, process_start_time_legacy,
 )
 
 log = logging.getLogger(__name__)
@@ -752,9 +752,8 @@ def request_process_tree_kill(proc, *, job_handle=None, exit_code: int = 1) -> d
             handle = proc["handle"] if pinned else getattr(proc, "_handle", None)
             _winapi.TerminateProcess(handle if handle is not None else proc._popen._handle, exit_code)
         elif pinned:
-            if IS_MACOS:  # an exit watch signals nobody: the birth captured with it, read again here, stands for the pin
-                proc["handle"].close()
-                if not (birth := proc["birth"]) or start_token(pid) != birth:
+            if IS_MACOS:  # no handle signals here: the captured birth, read again at the signal, stands for one
+                if start_token(pid) != proc["birth"]:
                     raise ProcessLookupError("the captured process no longer holds this PID")
                 os.kill(pid, signal.SIGKILL)
             else:
