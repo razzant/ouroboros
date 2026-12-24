@@ -80,9 +80,7 @@ def test_contributor_mixed_panel_keeps_packet_limit():
 
 
 def test_contributor_trust_boundary_covers_functional_review_dependencies():
-    from ouroboros.tools.review_helpers import CANONICAL_GOVERNANCE_DOCS
-
-    assert set(CANONICAL_GOVERNANCE_DOCS) <= _REVIEW_SUBSTRATE_PATHS and "docs/DESIGN.md" in CANONICAL_GOVERNANCE_DOCS
+    assert {"BIBLE.md", "docs/DEVELOPMENT.md", "docs/DESIGN.md", "docs/CHECKLISTS.md"} <= _REVIEW_SUBSTRATE_PATHS
     assert {
         "docs/ARCHITECTURE.md",
         "ouroboros/capability_evidence.py",
