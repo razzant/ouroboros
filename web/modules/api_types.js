@@ -18,7 +18,7 @@
  * @property {string} last_error
  * @property {?number} spent_24h_usd  // null when the ledger could not be read
  * @property {?number} daily_usd
- * @property {string} allowance_resets_at  // ISO instant the oldest counted spend leaves the 24 h window
+ * @property {string} allowance_resets_at  // ISO instant the oldest counted spend leaves the 24 h window, as that window was read: may have passed; the next check is `next_wake_at`
  * @property {number} tasks_running  // live roots consciousness started
  * @property {number} max_tasks
  * @property {string} live_wake_task_id  // own wake through direct custody, queue and settlement; "" when absent

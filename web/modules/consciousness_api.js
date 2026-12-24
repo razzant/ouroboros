@@ -277,7 +277,6 @@ export function normalizeConsciousness(raw, { enabled } = {}) {
         dailyUsd: amount(bg.daily_usd),
         unknownUnmetered: count(bg.unknown_unmetered) || 0,
         integrityDegraded: bg.integrity_degraded === true,
-        allowanceResetsAt: text(bg.allowance_resets_at),
         // The current window's own verdict, its rows that can still settle, and when room returns if nothing more
         // is charged (a display forecast; '' when withheld).
         allowanceStatus: text(bg.allowance_status),

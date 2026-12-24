@@ -45,6 +45,7 @@ mid-production makes the next probe differ: one more production, never a stale b
 ``panic_recovery_ready`` whether task startup and saved queue custody were established before the census, and if not why
              (``_panic_queue_state``): an unreadable saved queue is a different publication from an unowned one.
 ``consciousness_stop_here`` the serving clock's local veto, which still changes when saving Stop fails.
+``consciousness_allowance`` the serving clock's last 24 h window, whose read may end behind the body that asked for it.
 
 A component that cannot prove itself unchanged (a registry file written within the clock tick, a
 service file likewise) makes the key unequal to every other, so it is never reused. The same holds when the census
@@ -366,7 +367,7 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
     from ouroboros.cancel_intents import _intents_path_read
     from ouroboros.extension_routing import model_routing_catalog
     from ouroboros.settings_setup_contract import resolve_total_budget_usd
-    from supervisor.consciousness_carriers import observed_stop_here
+    from supervisor.consciousness_carriers import observed_allowance, observed_stop_here
 
     direct_rows, complete = direct if direct is not None else _direct_turns_source()
     return (
@@ -376,6 +377,7 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
         ("bindings", _bindings_revision(str(drive_root))),
         ("files", _file_stamps(_service_files())),
         ("consciousness_stop_here", observed_stop_here(drive_root)),
+        ("consciousness_allowance", observed_allowance()),
         ("places", _file_stamps(_place_files(str(drive_root)))),
         ("checkout", *(checkout if checkout is not None else checkout_identities(builtin_dir))),
         ("live", json.dumps(direct_rows, sort_keys=True, default=str), complete, _post_task_owners(str(drive_root)),

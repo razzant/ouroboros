@@ -422,7 +422,8 @@ def test_state_publication_refreshes_the_local_stop_without_a_saved_write(tmp_pa
 
     monkeypatch.delenv("OUROBOROS_IN_WORKER", raising=False)
     held = False
-    monkeypatch.setattr(panic_choice, "bound_clock", lambda: SimpleNamespace(stopped_here=lambda _root: held))
+    monkeypatch.setattr(panic_choice, "bound_clock", lambda: SimpleNamespace(stopped_here=lambda _root: held,
+                                                                               last_allowance={}))
     # Isolate source observations: the only varying input is the bound clock, not the disk or a queue.
     for name in ("_queue_revision", "_dialogue_revision", "_bindings_revision",
                  "_file_stamps", "_post_task_owners", "_presence_authors"):

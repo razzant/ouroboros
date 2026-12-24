@@ -2816,7 +2816,7 @@ def describe(monkeypatch):
 
     holder = {}
     monkeypatch.setattr(consciousness_view, "time", SimpleNamespace(time=lambda: wake._parse_iso("2027-01-15T12:00:00Z")))
-    monkeypatch.setattr(server, "_consciousness", SimpleNamespace(status_snapshot=lambda: dict(holder)))
+    monkeypatch.setattr(server, "_consciousness", SimpleNamespace(status_snapshot=lambda **_kw: dict(holder)))
     monkeypatch.setattr(server, "_supervisor_ready", SimpleNamespace(is_set=lambda: True))
     return lambda snapshot, enabled=True: (holder.clear(), holder.update(snapshot), server._describe_bg_consciousness_state(enabled))[2]
 

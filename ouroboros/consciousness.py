@@ -75,7 +75,7 @@ from ouroboros.config import (
     get_consciousness_max_tasks,
     runtime_setting,
 )
-from ouroboros.consciousness_allowance import STATUS_EXHAUSTED, STATUS_UNKNOWN, allowance_window
+from ouroboros.consciousness_allowance import STATUS_AVAILABLE, STATUS_EXHAUSTED, STATUS_UNKNOWN, allowance_window
 from ouroboros.consciousness_authority import is_consciousness_origin, is_own_clock_wake
 from ouroboros.consciousness_clock import OWNER_ZONE_STATE_KEY, WAKE_TARGET_STATE_KEY, consumed_by, target_ts
 from ouroboros.consciousness_controls import (
@@ -219,7 +219,8 @@ class BackgroundConsciousness:
         except (TypeError, ValueError):
             bootstrap = persisted_last_wake or self._booted_at
         self._observation_bootstrap_since = bootstrap
-        self._backoff, self._allowance = 1, (0.0, {}, False)
+        self._backoff, self._allowance = 1, (0.0, {}, False)  # (when its read ended, the window, whether a display may show it)
+        self._view_read: threading.Thread | None = None  # a polling display's read behind its answer
         self._last_skip = None  # a skip decided by this clock; an inherited record already lives in the state
         self._skip_basis = _money_skip_basis(state.get(LAST_SKIP_STATE_KEY), persisted)
         self._in_flight = ""  # the id this process is binding, until its admission answers
@@ -232,6 +233,7 @@ class BackgroundConsciousness:
     ceiling = property(lambda self: get_bg_wakeup_max_sec())  # the owner's longest wait; None: they gave none
     enabled = property(lambda self: self._enabled is True)
     next_wake_at = property(lambda self: self._next_wake_at)
+    last_allowance = property(lambda self: self._allowance[1])  # the last window read, whoever asked
 
     def stopped_here(self, drive_root) -> bool:
         """Veto only for this clock's installation; admission may already hold the queue lock."""
@@ -406,7 +408,7 @@ class BackgroundConsciousness:
 
         if not current():
             return PASS_CHANGED
-        window = self._allowance_view(now, fresh=True)
+        window = self._read_allowance(now, admits=True)
         if not current() or (serving is not None and window.get("limit_usd", limit) != limit):
             return PASS_CHANGED  # do not carry an old allowance or defer the new limit's check
         if window.get("status") == STATUS_UNKNOWN:
@@ -1016,11 +1018,11 @@ class BackgroundConsciousness:
             pass
         return self._stop_source
 
-    def status_snapshot(self) -> Dict[str, Any]:
+    def status_snapshot(self, *, behind: bool = False) -> Dict[str, Any]:
         from supervisor.consciousness_carriers import queued_wakes
 
         wake = self.live_wake()
-        window = self._allowance_view(time.time())
+        window = self._allowance_view(time.time(), behind=behind)
         context = self._context_facts(window)
         values = (self.enabled, get_consciousness_autonomy(), _iso(self._due_at()),
                   _iso(self._last_wake_at), self._last_wake_task_id, self._last_wake_outcome, self._last_error,
@@ -1066,21 +1068,36 @@ class BackgroundConsciousness:
         return {"spend_by_cause": cause_views(window.get("spend_by_cause"), places),
                 "counted_roots": root_views(live_consciousness_roots(), places), "places": places}
 
-    def _allowance_view(self, now: float, *, fresh: bool = False) -> Dict[str, Any]:
-        """The status view's window (with its display forecast) or a wake's exact admission read (without one).
-        A view reuses a cached window only while it is still this window: a display read, under the same limit,
-        before its first counted row leaves and inside the TTL; a wake's forecast-less read never stands in."""
-        cached_at, cached, shown = self._allowance
-        changes_at = cached.get("window_changes_at") if cached else None
-        if (not fresh and shown and cached and now - cached_at < ALLOWANCE_VIEW_TTL_SEC
-                and cached.get("limit_usd") == float(get_consciousness_daily_usd())
-                and (changes_at is None or now <= changes_at)):
-            return cached
-        try:  # status shows; a wake admits
-            window = allowance_window(self._drive_root, now=now, allow_stale=not fresh, **({} if fresh else {"forecast": True}))
+    def _allowance_view(self, now: float, *, behind: bool = False) -> Dict[str, Any]:
+        """The window a status shows. It stands under the limit it was read for until its own ``room_after``, the one
+        instant at which rows that leave turn its verdict, and is read again once its read is a TTL old. A reader that
+        polls (``behind``) then takes the last known numbers at once while one thread reads the next."""
+        read_at, window, shown = self._allowance
+        room = parse_deadline_ts(window.get("room_after"))
+        if (shown and window.get("limit_usd") == float(get_consciousness_daily_usd())
+                and (room is None or now <= room.timestamp())):
+            if now - read_at < ALLOWANCE_VIEW_TTL_SEC:
+                return window
+            if behind and window.get("status") != STATUS_UNKNOWN:  # an unread ledger has no last numbers
+                if self._view_read is None or not self._view_read.is_alive():
+                    self._view_read = threading.Thread(target=self._read_allowance, args=(now,),
+                                                       name="consciousness-allowance", daemon=True)
+                    self._view_read.start()
+                return window
+        return self._read_allowance(now)
+
+    def _read_allowance(self, now: float, *, admits: bool = False) -> Dict[str, Any]:
+        """One read of the window, kept for the status from the moment it ENDED, so a long read is reused like a short
+        one. A wake's (``admits``) is exact and carries no display forecast, which only a spent day has: that one is
+        not shown. A status read that began before another landed is not kept: it never covers a wake's later check."""
+        held, started = self._allowance, time.monotonic()
+        try:
+            window = allowance_window(self._drive_root, now=now, allow_stale=not admits, **({} if admits else {"forecast": True}))
         except Exception as exc:  # the reader types every failure; this is the last net
             window = {"status": STATUS_UNKNOWN, "error": f"{type(exc).__name__}: {exc}"}
-        self._allowance = (now, window, not fresh)
+        if admits or self._allowance is held:
+            self._allowance = (now + time.monotonic() - started, window,
+                               not admits or window.get("status") == STATUS_AVAILABLE)
         return window
 
     def _routing_facts(self, chat_id: int) -> Dict[str, Any]:

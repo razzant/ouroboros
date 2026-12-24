@@ -1776,6 +1776,25 @@ def test_a_recorded_stop_and_the_presence_author_census_move_the_revision(servin
     assert publication._presence_authors(str(serving.root)) != gap
 
 
+def test_an_allowance_read_that_ends_behind_an_answer_reaches_a_quiet_page_once(serving, monkeypatch):
+    """Nothing is committed after the answer that began the read: its new numbers alone make one more body, then none."""
+    from supervisor import panic_choice
+
+    clock = types.SimpleNamespace(stopped_here=lambda _root: False, last_allowance={"settled_usd": 1.0})
+    monkeypatch.setattr(panic_choice, "bound_clock", lambda: clock)
+    serving.app.state.describe_bg_consciousness_state = lambda _on: {"spent_24h_usd": clock.last_allowance["settled_usd"]}
+
+    def shown():
+        response = _get(serving.app)
+        return response.headers[publication.GENERATION_HEADER], _payload(response)["bg_consciousness_state"]["spent_24h_usd"]
+
+    assert [shown(), shown()] == [("1", 1.0)] * 2
+    clock.last_allowance = {"settled_usd": 1.0}
+    assert shown() == ("1", 1.0), "a read that found the same numbers makes no body"
+    clock.last_allowance = {"settled_usd": 2.0}
+    assert [shown(), shown()] == [("2", 2.0)] * 2
+
+
 def test_an_unprovable_source_is_never_reused(serving, monkeypatch):
     monkeypatch.setattr("ouroboros.projects_registry.bindings_revision", lambda _root: "")
     assert _key(serving) != _key(serving)
