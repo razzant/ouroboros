@@ -802,10 +802,11 @@ def test_a_change_to_a_stylesheet_and_a_browser_module_gets_the_rows_of_both_lis
 
 
 MODULE_SIZE = "docs/development/03-module-size-and-complexity.md"
+DESIGN_CHAPTER = "docs/development/11-design-system.md"  # names both files of ``SMALL_CHANGE``, so a design change matches it
 SHUTDOWN = "docs/architecture/09-shutdown-and-process-cleanup.md"
 PANIC_PATH = f"{SHUTDOWN}#Panic path"  # the section that names ``panic_source.py``
 SMALL_CHANGE = {"web/ui.css": (1, 1, 2_000), "docs/DESIGN.md": (1, 1, 2_000)}
-ORIGINAL_CHANGE = {**HISTORY[0][0], MODULE_SIZE: (1, 1, 15_916)}  # HISTORY's first, touching that chapter too
+ORIGINAL_CHANGE = {**HISTORY[0][0], DESIGN_CHAPTER: (1, 1, 15_916)}  # HISTORY's first, touching that chapter too
 
 
 def _ladder(monkeypatch) -> dict:
@@ -892,13 +893,13 @@ def test_a_touched_chapter_rides_in_its_full_file_only_while_it_holds_the_instal
     chapter by its whole text under its own heading, the name on the left-out line."""
     from ouroboros.tools.governance_context import PACKET_LEFT_OUT
 
-    installed = (pathlib.Path(__file__).resolve().parents[1] / MODULE_SIZE).read_text(encoding="utf-8")
-    edits = {"rewritten": (installed, _whole_file_marker(MODULE_SIZE) + _lines(200, "proposed")),
+    installed = (pathlib.Path(__file__).resolve().parents[1] / DESIGN_CHAPTER).read_text(encoding="utf-8")
+    edits = {"rewritten": (installed, _whole_file_marker(DESIGN_CHAPTER) + _lines(200, "proposed")),
              "installed": (installed + "An older closing line.\n", installed)}
     state = _ladder(monkeypatch)
     for candidate, window in dict.fromkeys((row[0], row[1]) for row in TOUCHED_CHAPTER):
         (tmp_path / f"{candidate}-{window}").mkdir()
-        repo = _replayed_subject(tmp_path / f"{candidate}-{window}", SMALL_CHANGE, [(MODULE_SIZE, *edits[candidate])])
+        repo = _replayed_subject(tmp_path / f"{candidate}-{window}", SMALL_CHANGE, [(DESIGN_CHAPTER, *edits[candidate])])
         _ctx, frozen = _frozen_index(repo, tmp_path / "drive")
         state["window"] = window
         assert _brief(state, frozen, tmp_path / "drive", 1) is None  # the probe: no rendering fits a limit of 1
@@ -906,9 +907,9 @@ def test_a_touched_chapter_rides_in_its_full_file_only_while_it_holds_the_instal
         for mode, carried in [(row[2], row[3]) for row in TOUCHED_CHAPTER if row[:2] == (candidate, window)]:
             text = _brief(state, frozen, tmp_path / "drive", limits[mode])
             told = "".join(line for line in text.splitlines() if line.startswith(PACKET_LEFT_OUT))
-            places = {place for place, held in (("pack", _whole_file_under_its_heading(text, repo, MODULE_SIZE)),
-                                                ("inline", f"## {MODULE_SIZE}\n\n{installed.strip()}" in text),
-                                                ("named", f"`{MODULE_SIZE}`" in told)) if held}
+            places = {place for place, held in (("pack", _whole_file_under_its_heading(text, repo, DESIGN_CHAPTER)),
+                                                ("inline", f"## {DESIGN_CHAPTER}\n\n{installed.strip()}" in text),
+                                                ("named", f"`{DESIGN_CHAPTER}`" in told)) if held}
             where = (candidate, window, mode, places)
             assert places == carried, where
             assert ("Full post-change snapshots were omitted" in text) == (mode in ("note", "bare")), where
@@ -960,8 +961,8 @@ def test_the_gate_settles_a_riding_chapter_again_when_its_touched_pack_fails(tmp
     from ouroboros.tools.review_file_pack import build_touched_file_pack
     from tests.review_pool_rosters import set_review_pool
 
-    installed = (pathlib.Path(__file__).resolve().parents[1] / MODULE_SIZE).read_text(encoding="utf-8")
-    repo = _replayed_subject(tmp_path, SMALL_CHANGE, [(MODULE_SIZE, installed + "An older closing line.\n", installed)])
+    installed = (pathlib.Path(__file__).resolve().parents[1] / DESIGN_CHAPTER).read_text(encoding="utf-8")
+    repo = _replayed_subject(tmp_path, SMALL_CHANGE, [(DESIGN_CHAPTER, installed + "An older closing line.\n", installed)])
     ctx, frozen = _frozen_index(repo, tmp_path / "drive")
     state, shares, select = _ladder(monkeypatch), [], review_tool._triad_governance_context
 
@@ -985,14 +986,14 @@ def test_the_gate_settles_a_riding_chapter_again_when_its_touched_pack_fails(tmp
         prepared, early, exited = gate(limit)
         assert not exited and prepared, (limit, early)
         share = shares[-1]  # the share's own selection: the chapter rides, neither inline nor left out
-        assert MODULE_SIZE not in share.inline_whole_documents and not any(
-            path.startswith(MODULE_SIZE) for path, _cost in share.left_out), limit
+        assert DESIGN_CHAPTER not in share.inline_whole_documents and not any(
+            path.startswith(DESIGN_CHAPTER) for path, _cost in share.left_out), limit
         text = prepared["prompt"]
         told = "".join(line for line in text.splitlines() if line.startswith(PACKET_LEFT_OUT))
         assert "(touched file pack unavailable: web/ui.css: unreadable)" in text, limit
-        assert not _whole_file_under_its_heading(text, repo, MODULE_SIZE), limit
+        assert not _whole_file_under_its_heading(text, repo, DESIGN_CHAPTER), limit
         got = {(True, False): "named", (False, True): "inline"}.get(
-            (f"`{MODULE_SIZE}`" in told, f"## {MODULE_SIZE}\n\n{installed.strip()}" in text))
+            (f"`{DESIGN_CHAPTER}`" in told, f"## {DESIGN_CHAPTER}\n\n{installed.strip()}" in text))
         assert got == place, (limit, got)
 
 
@@ -1081,7 +1082,7 @@ def test_the_original_change_is_covered_at_every_limit_of_the_gate(tmp_path, mon
     touched document also by the line only its full file holds) or every one is omitted, each optional section is
     there once, whole or in its shorter form, and every matched governance unit is carried with its source text,
     rides in its own full file holding the installed text, or is named as left out (DESIGN's own form is said by its
-    map). The touched module-size chapter, rewritten, is inline or named. At each rendering's own size every unit the
+    map). The touched design chapter, rewritten, is inline or named. At each rendering's own size every unit the
     share admitted is there. Between neighbouring limits a unit the larger packet no longer holds gives way only to a
     unit ranked above it or, beyond the share's own selection, to a fuller form of the change's own evidence
     (``_exchange_faults``). The ladder takes each step once, so a rendering it left behind is not revisited: that is
@@ -1098,7 +1099,7 @@ def test_the_original_change_is_covered_at_every_limit_of_the_gate(tmp_path, mon
     marked = [path for path in ORIGINAL_CHANGE if path.startswith("docs/")]  # the touched governance documents
     repo = _replayed_subject(tmp_path, ORIGINAL_CHANGE, [caption], marked)
     touched, root = [*ORIGINAL_CHANGE, caption[0]], pathlib.Path(__file__).resolve().parents[1]
-    governing = (root / MODULE_SIZE).read_text(encoding="utf-8").strip()
+    governing = (root / DESIGN_CHAPTER).read_text(encoding="utf-8").strip()
     preview = "Browser check: the caption reads green on the settings page. " * 20
     evidence = {"task_id": "t-grid", "selected_count": 1, "unselected_count": 0, "source_complete": True,
                 "gap_count": 0, "source_chars": len(preview), "source_status": "ready", "preview": preview,
@@ -1134,7 +1135,7 @@ def test_the_original_change_is_covered_at_every_limit_of_the_gate(tmp_path, mon
         limits = sorted([*sizes.values(), u0 - 1, bare] if window > 1 else [u0, sizes[False, True, False, False,
                                                                                      False], whole - 1, whole])
         share = {path for path, _cost in selections[-1].share_admitted}  # the share's own selection, its ladder top
-        chapter_inline = MODULE_SIZE in share
+        chapter_inline = DESIGN_CHAPTER in share
         seen = []
         for limit in limits:
             prepared, early, exited = gate(limit)
@@ -1164,7 +1165,7 @@ def test_the_original_change_is_covered_at_every_limit_of_the_gate(tmp_path, mon
                         repo / document).read_text(encoding="utf-8") == (root / document).read_text(encoding="utf-8")
                     assert (document == "docs/DESIGN.md" or document in heads or f"`{row['path']}`" in told
                             or rides), (where, row["path"])  # heads: each read by its text
-            place = {(True, False): "named", (False, True): "inline"}.get((f"`{MODULE_SIZE}`" in told, governing in text))
+            place = {(True, False): "named", (False, True): "inline"}.get((f"`{DESIGN_CHAPTER}`" in told, governing in text))
             exact = limit in sizes.values()  # a rendering's own size: no room beside it, the share's decision stands
             if exact:  # every unit the share admitted, each read by its text under its own heading
                 assert not share - {_unit_path(head) for head in heads}, (where, sorted(
