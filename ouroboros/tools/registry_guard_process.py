@@ -130,7 +130,6 @@ def _run_shell_safety_check(
     work_dir = registry_guards._resolved_shell_cwd(self, args, binding)
     if isinstance(work_dir, ToolResult):
         return work_dir
-    self._ctx._protected_shell_notice_paths = []
     if mode_has_unrestricted_agency(runtime_mode):
         return None
     if direct_block := registry_guards._direct_shell_write_block(self, raw_cmd, work_dir, runtime_mode, binding):
