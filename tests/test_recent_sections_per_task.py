@@ -94,7 +94,7 @@ def test_an_outcome_is_the_calls_own_record_never_a_word_in_what_it_read(tmp_pat
     _write(tmp_path / "logs" / "tools.jsonl", rows)
     tools = _section(build_recent_sections(Memory(drive_root=tmp_path), env=None, task_id="task-a"), "## Recent tools")
     header, lines = tools.splitlines()[0], tools.split("\n\n", 1)[1].splitlines()
-    assert "(10 rendered; of the 8 before them only what still binds: a commit call that did not end well, a refused review, a commit kept with failed tests)" in header
+    assert "(10 rendered; of the 8 before them only: a commit call that did not end well, a refused review, a commit kept with failed tests)" in header
     assert lines == ["review_blocked commit_reviewed commit_message=First Why.",  # one line a call, whatever it said
                      "· commit_reviewed commit_message=Red: ⚠️ TESTS_PREFLIGHT_BLOCKED: two tests fail",
                      "review_blocked review_change",  # the same words once, on the newest call that has them
@@ -273,7 +273,7 @@ def test_tools_header_says_how_many_rows_are_rendered(tmp_path):
             for i in range(30)]
     _write(tmp_path / "logs" / "tools.jsonl", rows)
     tools = _section(build_recent_sections(Memory(drive_root=tmp_path), env=None, task_id="task-a"), "## Recent tools")
-    assert "newest 20 of 30 matching calls in the window (10 rendered; of the 10 before them only what still binds: a commit call that did not end well, a refused review, a commit kept with failed tests)" in tools.splitlines()[0]
+    assert "newest 20 of 30 matching calls in the window (10 rendered; of the 10 before them only: a commit call that did not end well, a refused review, a commit kept with failed tests)" in tools.splitlines()[0]
     assert tools.count("shell cmd=") == 10
 
 
@@ -310,7 +310,7 @@ def test_no_task_headers_do_not_overclaim_what_was_scanned(tmp_path):
     progress = _section(sections, "## Recent progress").splitlines()[0]
     assert "(newest 50 rendered of 200 loaded)" in progress and "before them" not in progress
     tools = _section(sections, "## Recent tools").splitlines()[0]
-    assert "(10 rendered; of the 10 before them only what still binds: a commit call that did not end well, a refused review, a commit kept with failed tests)" in tools and "190 before" not in tools
+    assert "(10 rendered; of the 10 before them only: a commit call that did not end well, a refused review, a commit kept with failed tests)" in tools and "190 before" not in tools
 
 
 def _repo_and_drive(tmp_path):

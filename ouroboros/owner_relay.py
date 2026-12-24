@@ -34,7 +34,7 @@ from ouroboros.owner_held_state import owner_source_row as owner_source_row
 from ouroboros.owner_held_state import persist_held_state as persist_held_state
 from ouroboros.owner_held_state import takes_source as takes_source
 from ouroboros.owner_held_state import uncarried as _uncarried
-from ouroboros.owner_source import SPEECH, recognized_speech
+from ouroboros.owner_source import QUOTED_SPEECH, SPEECH, recognized_speech
 from ouroboros.reply_source import captured_selection as captured_selection
 from ouroboros.safety_evidence import CLOSED_STAMP, UNKINDED_STAMP
 from ouroboros.store import StoreError, acquisition_budget
@@ -477,7 +477,7 @@ def write_relay(root, task_id: str, *, relay_id: str, note: str, quotes: list, c
 def carried_quote_line(quote: dict, *, address: str, fact=None, input_source="") -> str:
     """The one line over an owner row's quoted words, for a relay's quote and a carried row alike: the pinned
     prefix, the time and the room the quote names (a part the host does not have is left out, never invented), for speech
-    in a call that a program recognized it (``SPEECH``), the carriage fact of a carried row (``reached this work`` |
+    in a call that a program recognized it (``QUOTED_SPEECH``), the carriage fact of a carried row (``reached this work`` |
     ``went to <task>`` | ``delivery to <task> unconfirmed`` | ``in the project room; routed by a head``, for
     ``ROUTED_BY_HEAD``) and the row's handle."""
     source = quote.get("source") if isinstance(quote, dict) and isinstance(quote.get("source"), dict) else {}
@@ -487,7 +487,7 @@ def carried_quote_line(quote: dict, *, address: str, fact=None, input_source="")
     kind = input_source or quote.get("input_source") or row_source(quote.get("owner_row") or {}, "")
     heading = {OWNER_PRESS: "Owner card press", OWNER_CARD_INPUT: "Owner card input"}.get(kind, "Owner words quoted verbatim")
     parts = [heading, str(source.get("ts") or ""), str(source.get("label") or ""),
-             SPEECH.get(input_source) or SPEECH.get(recognized_speech(quote.get("owner_row"))) or ""]
+             QUOTED_SPEECH if input_source in SPEECH or recognized_speech(quote.get("owner_row")) else ""]
     if isinstance(fact, dict):
         went = str(fact.get("went_to") or "")
         where = ("the source room handles the answer; context only" if fact.get("handled_by_source_room") else

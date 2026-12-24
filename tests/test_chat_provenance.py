@@ -88,6 +88,16 @@ def test_the_plain_page_signs_every_row_as_the_words_search_does(tmp_path):
     assert expected[1].split("\n", 1)[0] + " · matched text" in found
 
 
+def test_a_damaged_host_fact_costs_the_page_no_other_row(tmp_path):
+    from ouroboros import dialogue_store
+
+    for minute, kind in enumerate((["odd"], "call_open")):
+        dialogue_store.append(tmp_path, "chat", {"chat_id": 1, "direction": "system", "role": "system", "text": f"Fact {minute}.",
+                                                 "ts": f"2026-10-01T00:0{minute}:00Z", "host_fact": {"kind": kind}})
+    page = Memory(tmp_path).chat_history(count=5)
+    assert "Fact 0." in page and "host (call_open)\n  Fact 1." in page
+
+
 @pytest.mark.parametrize("unread", ["epoch", "positions"])
 def test_where_the_lineage_epoch_is_unread_each_task_record_says_whose_an_outgoing_row_is(tmp_path, monkeypatch, unread):
     """A helper's report from before authorship was recorded looks like my own reply in every field but its task. Where

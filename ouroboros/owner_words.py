@@ -571,6 +571,7 @@ def carried_owner_corpus(ctx: Any, source_text: Any = "", *, source: Mapping[str
     their assignment. A rebuilt card reference keeps its note."""
     from ouroboros.review_evidence_sections import _owner_content_projection
     from ouroboros.owner_held_state import post_answer_context
+    from ouroboros.owner_relay import owner_row_identity
 
     metadata = _ctx_metadata(ctx)
     snapshot = _mapping(metadata.get("origin_message_snapshot"))
@@ -616,6 +617,8 @@ def carried_owner_corpus(ctx: Any, source_text: Any = "", *, source: Mapping[str
     kept = {ref: row for row in rows for ref in source_refs(row)}  # each copy, by identity: never words or the run's record
     for held in _mapping(getattr(ctx, "_held_owner_messages", None)).values():
         qualify_reconstructed_card_reference(held, kept)
+        if (spoken := recognized_speech(held)) and (copy := kept.get(f"row-sha256:{owner_row_identity(held)['row_sha256']}")):
+            copy[SPOKEN] = spoken
     return ([row for row in rows if row["content"].strip() or row.get("attachments")]
             + [item for item in schedule_items(ctx) if item.get("supplier") != PRIOR_ASSIGNMENT_SOURCE])
 
@@ -658,7 +661,8 @@ def _selected_rows(ctx: Any, door: Mapping[str, Any] | None, rest: List[Dict[str
     if (recorded_files := item.pop("attachments", None)) and not files:
         files = origin_files({**source, "attachments": recorded_files}, root)
     reply = item.get("reply_to") or selected_reply_target(source_root, source, (row.get("reply_to") for row in prior if selected(row)))
-    rows = [{**item, **ids, **({"reply_to": dict(reply)} if reply else {}), **({"attachments": files} if files else {})}]
+    rows = [{**item, **ids, **({"reply_to": dict(reply)} if reply else {}), **({"attachments": files} if files else {}),
+             **({SPOKEN: spoken} if (spoken := recognized_speech(source)) else {})}]
     origin, record = _mapping(metadata.get("origin_message_ref")), metadata.get("origin_message_text")
     own = _opening_identity(ctx)
     if door is not None and not own and metadata.get("client_message_id"):  # a suppressed origin's turn id
@@ -1264,7 +1268,8 @@ def _message_rows(drive_root: Any, task_id: str, text: Any, ref: Any, carrier: s
     card = answered_card(block, text)
     target = (answered_card_reply(card, asker) if card else {}) or _mapping(row).get("_owner_reply_target") or reply_target(
         source_root, _mapping(row).get("reply_to"), with_source=True)
-    return _words_rows({"source": "origin_message", "content": text, "reply_to": target, "row_sha256": ref.get("row_sha256")}, carrier=carrier,
+    return _words_rows({"source": "origin_message", SPOKEN: recognized_speech(row), "content": text, "reply_to": target,
+                        "row_sha256": ref.get("row_sha256")}, carrier=carrier,
                        task_id=task_id, ts=ref.get("ts") or _mapping(row).get("ts"), ref=reference, attachments=files)
 
 

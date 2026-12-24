@@ -18,17 +18,21 @@ WORD_CLOCK_FIELDS = ("received", "delivered")  # optional evidence beside the ro
 # Its stamp says so in the place where a typed message says ``owner`` (``owner_words.words_stamp``).
 SPEECH = {"live_call": "owner's speech in a live call as a program recognized it, not verbatim",
           "call_transcript_revision": "a program's later recognition of the owner's speech, not a new message"}
+# The same fact in a frame that quotes such a row byte for byte (``owner_relay.carried_quote_line``).
+QUOTED_SPEECH = "as a program recognized their speech in a live call"
 
 
 def recognized_speech(row: Any) -> str:
     """Which recognition of my human's speech in a live call a chat row holds, by its name in ``SPEECH``; ``""`` for any
-    other row. A later one is the host's row beside the first (``live_conversation.caption``): no owner row
-    (``dialogue_provenance.non_owner_author``), yet it corrects one."""
-    if not isinstance(row, Mapping) or row.get("direction") != "in" or row.get("source") != "live_call":
+    other row, a program's note and another fact of the host about a call among them. A later one is the host's row
+    beside the first (``live_conversation.caption``): no owner row (``dialogue_provenance.non_owner_author``), yet it
+    corrects one."""
+    if (not isinstance(row, Mapping) or row.get("direction") != "in" or row.get("source") != "live_call"
+            or row.get("declared_author") or row.get("system_type")):
         return ""
-    fact = row.get("host_fact")
-    later = isinstance(fact, Mapping) and fact.get("kind") == "call_transcript_revision"
-    return "call_transcript_revision" if later else "live_call"
+    if not (fact := row.get("host_fact")):
+        return "live_call"
+    return "call_transcript_revision" if isinstance(fact, Mapping) and fact.get("kind") == "call_transcript_revision" else ""
 
 
 def speech_label(row: Any) -> str:

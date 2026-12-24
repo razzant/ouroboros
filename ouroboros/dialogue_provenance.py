@@ -1074,7 +1074,7 @@ def row_author(row: Mapping[str, Any], *, pos: int | None = None, lineage_epoch:
     """
     if author := declared_author(row):  # a program's note is its declared author's data, whichever role/direction it is stored under
         return {"kind": AGENT_AUTHOR, "label": author_words(author), "basis": author["basis"]}
-    if (kind := _mapping(row.get("host_fact")).get("kind")) in {"call_open", "call_transcript_revision"}:
+    if (kind := _text(_mapping(row.get("host_fact")).get("kind"))) in {"call_open", "call_transcript_revision"}:
         return {"kind": "host", "label": "host", "type": kind}
     if row.get("type") in {"quiz_answer", "quiz_closed"} and (quiz := _mapping(row.get("quiz"))).get("secret_request") and isinstance(quiz.get("secret_outcome"), Mapping):
         return {"kind": "host", "label": _with_transport("host", row), "type": row["type"], "via": "secret_request"}  # its form outcome, never anyone's words

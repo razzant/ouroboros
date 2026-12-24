@@ -56,6 +56,16 @@ def test_repeated_frames_go_before_another_picture_wherever_the_floor_counts(mod
         assert image_positions(rows_for_engine(rows, vision=True, fresh=True, owner_mode=mode)) == own + newest
 
 
+@pytest.mark.parametrize('mode,high,keep', [('nano', 4, 2), ('low', 10, 5), ('max', 25, 10)])
+def test_a_floor_for_readable_pictures_spends_no_cut_on_one_it_may_not_drop(mode, high, keep):
+    """Older pictures no reader can open stand before readable ones: they count, stay, and the readable ones go."""
+    rows = [*images(high, ''), *images(keep, '')]
+    for row in rows[:high]:
+        row['content'][0].pop('_source_path')
+    assert evict_stale_image_blocks(rows, owner_mode=mode, readable_only=True)
+    assert image_positions(rows) == [(index, 0) for index in range(high)]
+
+
 def test_auto_attach_stamps_producer_and_declared_target_never_the_filename(monkeypatch):
     import json
     from types import SimpleNamespace

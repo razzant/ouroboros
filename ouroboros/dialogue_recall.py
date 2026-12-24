@@ -64,7 +64,7 @@ _CHUNK = 500  # SQL variables one statement names
 WORDS_DESCRIPTION = (
     "Each item is one alternative (any may match): word prefixes that must all occur, in any order, in one field "
     "of one row (its text, a card's question, an option, the comment); a quoted part is an exact word or phrase. "
-    "search instead finds a literal piece of the row's own text (an id, part of a word, text written "
+    "search instead finds a literal piece of the row's rendered text (an id, part of a word, text written "
     "without spaces).")
 
 
@@ -488,13 +488,24 @@ class Showing:
         return known
 
 
-def _first_copy(root: pathlib.Path, seq: int, row: Dict[str, Any]) -> int:
-    """Where the address of ``row`` reopens: at the first stored copy of it, whose place says whose the row is."""
+def _first_copies(root: pathlib.Path, pairs: List[Tuple[int, Dict[str, Any]]]) -> Dict[int, int]:
+    """Where the address of each row reopens: at the first stored copy of it, whose place says whose the row is. One
+    read of scalars tells that nothing else is filed at these rooms and times, which is nearly every page."""
     from ouroboros import dialogue_store as ds
-    from ouroboros.chat_chain import row_slot, source_row_id
+    from ouroboros.chat_chain import _slot_seqs, row_slot, source_row_id
 
-    own = source_row_id(row)
-    return next((entry.seq for entry in ds.rows_by_identity(root, *row_slot(row)) if source_row_id(entry.row) == own), seq)
+    slots = {seq: row_slot(row) for seq, row in pairs}
+    if not slots:
+        return {}
+    with ds.transaction(root, write=False) as conn:
+        filed = _slot_seqs(conn, set(slots.values()), 0, max(slots) + 1)
+    if len(filed) == len(set(slots.values())):
+        return {seq: seq for seq in slots}
+    first = {}
+    for seq, row in pairs:
+        own = source_row_id(row)
+        first[seq] = next((entry.seq for entry in ds.rows_by_identity(root, *slots[seq]) if source_row_id(entry.row) == own), seq)
+    return first
 
 
 def _authors(root: pathlib.Path, pairs: List[Tuple[int, Dict[str, Any]]], lineage: Mapping[str, Any]
@@ -510,7 +521,7 @@ def _authors(root: pathlib.Path, pairs: List[Tuple[int, Dict[str, Any]]], lineag
     gap, positions = "", {}
     if (lineage.get("lineage_epoch") or {}).get("pos", sys.maxsize) != sys.maxsize:  # an unread epoch: every row is before it
         try:
-            first = {seq: _first_copy(root, seq, row) for seq, row in pairs if named_by_place(row)}
+            first = _first_copies(root, [pair for pair in pairs if named_by_place(pair[1])])
             found = dp.ordinals_of(root, "chat", first.values())
             positions = {seq: found[copy].pos for seq, copy in first.items() if copy in found}
         except Exception as exc:

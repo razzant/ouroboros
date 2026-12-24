@@ -3769,7 +3769,7 @@ def test_a_relayed_utterance_keeps_its_authority_and_says_everywhere_that_a_prog
     and each reader of its words, the work itself, its helper and a reader of its record, sees under one stamp that a
     program recognized them, never a verbatim message."""
     from ouroboros import owner_words as ow
-    from ouroboros.owner_relay import inject_relay, owner_quote, owner_row_address
+    from ouroboros.owner_relay import inject_relay, owner_quote, owner_row_address, owner_row_source
     from ouroboros.task_results import write_task_result
 
     row = {"chat_id": 1, "direction": "in", "ts": "2026-10-04T06:00:00+00:00", "text": "Leave the prices out.",
@@ -3784,7 +3784,8 @@ def test_a_relayed_utterance_keeps_its_authority_and_says_everywhere_that_a_prog
     messages = []
     inject_relay(ctx, entry, messages)
     said = "owner's speech in a live call as a program recognized it, not verbatim"
-    assert f"[Owner words quoted verbatim; {row['ts']}; Main; {said}; handle {owner_row_address(row)}]" in str(messages)
+    frame = f"[Owner words quoted verbatim; {row['ts']}; Main; as a program recognized their speech in a live call; "
+    assert frame + f"handle {owner_row_address(row)}]" in str(messages)
     basis, error = ow.cited_owner_basis(ctx, "Leave the prices out.")
     assert not error and (basis["source"], basis["content"]) == ("owner_mailbox", row["text"])
     own = [one for one in ow.work_words(ctx)[0] if one["text"] == row["text"]]
@@ -3792,3 +3793,9 @@ def test_a_relayed_utterance_keeps_its_authority_and_says_everywhere_that_a_prog
     record = [one for one in ow.task_owner_words(tmp_path, "receiver")[0] if one["text"] == row["text"]]
     stamp = f"[{row['ts']} · {said} · owner_mailbox of task receiver · chat 1 / call:c1:i1]"
     assert [[ow.words_stamp(one) for one in rows] for rows in (own, helper, record)] == [[stamp]] * 3
+    # Carried on by value into a follow-up, or opening a work itself, it says the same.
+    for corpus in (ow.carried_owner_corpus(ctx), ow.carried_owner_corpus(ctx, source=row)):
+        carried = ow._corpus_carrier(tmp_path, "next", {"metadata": {"owner_corpus": json.loads(json.dumps(corpus))}}, None)
+        assert [said in ow.words_stamp(one) for one in carried if one["text"] == row["text"]] == [True], carried
+    opened = ow._message_rows(tmp_path, "next", row["text"], owner_row_source(row)[0], "origin_message", None)
+    assert [said in ow.words_stamp(one) for one in opened] == [True]

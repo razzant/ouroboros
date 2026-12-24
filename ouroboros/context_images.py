@@ -74,10 +74,9 @@ def evict_stale_image_blocks(messages, *, incoming=0, owner_mode='max', readable
         newest.add(source)
     gone, others = sorted(repeats)[:total - keep], [place for place in positions if place not in repeats]
     if len(others) + inc > high:
-        gone += others[:total - keep - len(gone)]
+        gone += [(mi, bi) for mi, bi in others if not readable_only or messages[mi]['content'][bi].get('_source_path')
+                 ][:total - keep - len(gone)]
     for mi, bi in sorted(gone):
-        if readable_only and not messages[mi]['content'][bi].get('_source_path'):
-            continue
         messages[mi]['content'][bi] = image_placeholder(messages[mi]['content'][bi], reader_available=reader_available)
         if first_changed_mi is None:
             first_changed_mi = mi

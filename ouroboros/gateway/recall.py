@@ -158,6 +158,7 @@ def search(root: pathlib.Path, words: List[str], values: Mapping[str, str]) -> D
     if current is None:  # no continuation of a capture that moved or is still importing
         notes.append(_UNSTABLE_SAID.get(found.get("unstable") or "edit", UNSTABLE_READ))
     labels = RoomLabelResolver(root)
+    labels.warm({chat for hit in hits for chat in hit["rooms"]})
     return {"mode": "search", "words": list(words), "room_id": room_text, "voice": voice, "order": order or "newest",
             "total": found["total"], "observed": found["observed"], "offset": found["offset"], "more": more,
             "snapshot": current, "next": _reader(following) if following else None,
