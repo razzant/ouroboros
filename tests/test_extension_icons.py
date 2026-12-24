@@ -1,6 +1,7 @@
 """A connector supplies geometry, never executable SVG or a mutable asset URL."""
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +26,10 @@ def test_geometry_is_rebuilt_in_house_style():
     assert 'stroke-linecap="round"' in clean and 'stroke="currentColor"' in clean
     assert "<g" in clean and "<polygon" in clean
     assert sanitize_svg(clean) == clean
+    # SVG lets numbers and arc flags run together; such a path and a list of transforms stay as written.
+    compact, moves = "M1-2.5.5a1 1 0 0110 1e-1zm.5+3e2", " translate(1,2), scale(.5) rotate(45 12 12)"
+    packed = sanitize_svg(SVG.replace('<path d="M2 2L22 22"/>', f'<path d="{compact}" transform="{moves}"/>'))
+    assert f'd="{compact}"' in packed and f'transform="{moves}"' in packed
     assert icon_spec("mail") == {"kind": "host", "name": "mail"}
     assert icon_spec("ui/icon.svg", SVG)["svg"] == sanitize_svg(SVG)
 
@@ -32,12 +37,22 @@ def test_geometry_is_rebuilt_in_house_style():
 @pytest.mark.parametrize("body", [
     '<path d="M1 2" href="#a"/>', '<path d="M1 2" fill="#000"/>',
     '<path d="not a path"/>', '<circle cx="NaN"/>',
-    '<g transform="url(x)"/>',
+    '<g transform="url(x)"/>', '<path d=""/>',
 ])
 def test_active_non_geometry_and_colors_refused_with_valid_neighbor(body):
     with pytest.raises(ValueError):
         sanitize_svg(f'<svg viewBox="0 0 24 24">{body}</svg>')
     assert "currentColor" in sanitize_svg(SVG)
+
+
+@pytest.mark.parametrize("body", [f'<path d="M{"12.5 " * 10}NaN"/>', f'<g transform="{"scale(1) " * 25}x"/>'], ids=["path", "transform"])
+def test_a_bad_token_is_refused_where_it_stands(body):
+    """Not after every way to divide the ordinary tokens before it: a pattern that tries them all needs five to ten seconds
+    for each of these values, and twice as long or more with every further token, the whole server standing still."""
+    started = time.monotonic()
+    with pytest.raises(ValueError):
+        sanitize_svg(f'<svg viewBox="0 0 24 24">{body}</svg>')
+    assert time.monotonic() - started < 2
 
 
 @pytest.mark.parametrize("source", [b"<svg>", '<svg viewBox="0 0 0 24"><path d="M1 2"/></svg>',
