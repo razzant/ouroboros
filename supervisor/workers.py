@@ -297,6 +297,7 @@ WORKERS: Dict[int, Worker] = {}
 PENDING: List[Dict[str, Any]] = []
 RUNNING: Dict[str, Dict[str, Any]] = {}
 QUEUE_SEQ_COUNTER_REF: Dict[str, int] = {"value": 0}
+STOP_OWED: set = set()  # queued rows this pass left to their Stop's own custody: no candidates (``_drop_cancelled_pending``)
 
 # Shared queue lock; queue.py owns the canonical definition.
 from supervisor.queue import _queue_lock
@@ -2099,22 +2100,19 @@ def _drop_cancelled_pending() -> bool:
     """Remove pending tasks cancelled/finished between scheduling and assignment
     so a cancelled subagent never actually starts. Caller holds _queue_lock.
 
-    The pre-assignment consult of the durable cancel-intent projection (phase A):
-    a task with an active intent (or a legacy ``cancel_requested`` latch file) is
-    settled as ``cancelled`` with a reconstructed — usually confirmed pre-start
-    zero — cost, never assigned to a worker.  Return ``False`` when the
-    projection cannot be read authoritatively; the caller must then abort the
-    assignment pass before selecting a worker.
+    A task with an active cancel intent (or a legacy ``cancel_requested`` latch file) is
+    never assigned to a worker. One that never ran is settled here as ``cancelled`` with a
+    reconstructed cost. One that may have run stays queued (``STOP_OWED``): its Stop first
+    saves what it left, which cannot run under the lock, so its custody settles it. ``False``:
+    the projection cannot be read authoritatively, and the caller aborts the pass.
 
-    It settles under the SAME rules ``cancel_task_custody`` follows, because it
-    cannot call custody (the caller already holds ``_queue_lock``, which custody
-    takes): the STORED status decides the outcome (a task that completed keeps
-    its result), a durable write that FAILS leaves the intent active for the
-    watchdog instead of publishing a cancellation that was never persisted, and
-    the intent's ``requested_by`` stamps ``parent_decision`` at the OUTCOME — a
-    parent whose reminder is silenced by that field would otherwise keep nagging
-    about a child it cancelled itself.
+    It settles under the SAME rules ``cancel_task_custody`` follows, which takes the
+    lock the caller holds: the STORED status decides the outcome, a durable write that
+    FAILS leaves the intent active for the watchdog, and the intent's ``requested_by``
+    stamps ``parent_decision`` at the OUTCOME, or a parent would keep nagging about a
+    child it cancelled itself.
     """
+    STOP_OWED.clear()
     if not PENDING:
         return True
     try:
@@ -2125,7 +2123,7 @@ def _drop_cancelled_pending() -> bool:
             write_task_result,
         )
         from supervisor.ended_work_helpers import closes_only_parked_row
-        from supervisor.restart_retention import conserve_unreadable_pending
+        from supervisor.restart_retention import conserve_unreadable_pending, never_started
         from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
     except Exception:
         log.error(
@@ -2244,8 +2242,10 @@ def _drop_cancelled_pending() -> bool:
         ):
             survivors.append(t)
             continue
-        if closes_only_parked_row(current_intents.get(tid)):
-            survivors.append(t)  # its settlement rechecks the row and captures off Q (``ended_work_helpers``)
+        if closes_only_parked_row(current_intents.get(tid)) or (
+                tid in current_intents and marker is None and not never_started(t)):
+            survivors.append(t)  # its settlement saves the row's work off Q (``ended_work_helpers``)
+            STOP_OWED.add(tid)
             continue
         if tid and (
             status == STATUS_CANCEL_REQUESTED or tid in current_intents

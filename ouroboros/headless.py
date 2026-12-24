@@ -1310,8 +1310,7 @@ def reopen_capture_at_entry(root, task_id) -> None:
     """The execution's entry (#3248): after its start consumed the continuation and passed every start check, before
     its first model or tool effect (``loop._resume_continuation``). An unfinished row whose capture says done (a withdrawn
     closure's) owes this execution's tree: that capture becomes history beside its bytes and the row's capture is
-    ``pending``, so the finish, a running task's Stop or a closure publishes a version. A Stop of the row queued again
-    (re-parked) captures nothing: it settles ``missing`` (``cancel_publication``), that capture only history. A start
+    ``pending``, so the finish, any Stop or a closure publishes a version. A start
     that never got here ran nothing, so its row keeps that capture. ``root`` is the canonical row's store
     (``preflight_receipts.canonical_data_root``: a split task's budget root, as terminal preparation reads it). Other
     publishers are waited out, attempt after attempt; a first read that fails leaves the decision to the row read under

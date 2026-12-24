@@ -29,11 +29,9 @@ from supervisor.task_admission import (
     restore_terminalization_retry_rows,
     restored_handoff_unproven,
 )
+from supervisor.ended_work_helpers import cancelled_after_look
 from supervisor.queue_transitions import clear_budget_root_fence_for_settled_tree, sweep_orphaned_budget_fences
-from supervisor.task_lifecycle import (
-    _cancel_result_fields,
-    restore_queue_fences, snapshot_acceptance_roots,
-)
+from supervisor.task_lifecycle import restore_queue_fences, snapshot_acceptance_roots
 
 
 def _queue():
@@ -782,11 +780,9 @@ def _refuse_restore_invalid_fences(snapshot_pending: list, *, budget: bool = Fal
         for task in ([] if budget else snapshot_pending):
             task_id = str(task.get("id") or "")
             if task_id and task_id in cancelled:
-                existing = load_task_result(_queue().DRIVE_ROOT, task_id) or {}
                 write_task_result(
-                    _queue().DRIVE_ROOT, task_id, STATUS_CANCELLED,
-                    **_cancel_result_fields(
-                        task, existing=existing,
+                    _queue().DRIVE_ROOT, task_id, STATUS_CANCELLED, **cancelled_after_look(
+                        _queue(), task, task_id,
                         result="Task was not restored because its acceptance-fence snapshot was invalid."),
                 )
     except Exception:
@@ -1442,12 +1438,10 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
         elif fenced:
             skipped_fenced.append(task_id)
             try:
-                existing = load_task_result(_queue().DRIVE_ROOT, task_id) or {}
                 stored = write_task_result(
-                    _queue().DRIVE_ROOT, task_id, STATUS_CANCELLED,
-                    **_cancel_result_fields(task, existing=existing,
-                        result="Task was not restored after restart because its root had entered acceptance review.",
-                    ),
+                    _queue().DRIVE_ROOT, task_id, STATUS_CANCELLED, **cancelled_after_look(
+                        _queue(), task, task_id,
+                        result="Task was not restored after restart because its root had entered acceptance review."),
                 )
                 if not isinstance(stored, dict) or stored.get("status") != STATUS_CANCELLED:
                     raise RuntimeError("Acceptance cancellation was not confirmed")

@@ -196,18 +196,18 @@ def _cancel_result_fields(
     *,
     existing: Optional[Dict[str, Any]] = None,
     result: str,
-    artifact_capture: str = "never_started",
+    artifact_capture: str,
     **fields: Any,
 ) -> Dict[str, Any]:
     """Terminal-cancel result fields, artifact-honest per A4 (owner batch-1 9=A).
 
-    Workspace artifact truth on a cancel comes from the REAL tree: the running
-    kill path runs ``finalize_task_artifacts`` first (``artifact_capture=
-    "attempted"``) and any terminal artifact status it recorded is PRESERVED
-    here, never overwritten with a blanket "missing". Only when no capture
-    evidence exists does the stamp depend on how far the task got: a task that
-    never started honestly has ``missing`` artifacts, while an attempted capture
-    that left nothing terminal is a capture FAILURE. Cancel-path captures of a
+    Workspace artifact truth on a cancel comes from the REAL tree: every writer
+    looks at the folder of a task that may have run before it calls here
+    (``ended_work_helpers.capture_before_stop``) and says what the look came to in
+    ``artifact_capture``, which has no default: a silent writer once lost the edits.
+    Any terminal artifact status the look recorded is PRESERVED here. Without one,
+    a task that never started honestly has ``missing`` artifacts, while an attempted
+    capture that left nothing terminal is a capture FAILURE. Cancel-path captures of a
     shared workspace tree carry ``artifact_attribution: "shared_unproven"`` —
     the tree was not quiesced through the normal patch-capture seam, so the diff
     cannot prove which actor authored it (until the phase-C run isolation).
@@ -1373,6 +1373,11 @@ def _finalize_cancel_intent_on_miss(
             _settle_or_reopen_intent(q, task_id, owed_ok=owed_ok, intent=intent,
                                      outcome=SETTLED_ALREADY, detail=settled)
             return CANCEL_ALREADY_SETTLED
+        from supervisor.ended_work_helpers import capture_before_stop
+
+        captured = capture_before_stop(q, existing, task_id)
+        if captured != "never_started":  # that look wrote what it found on the row the cancelled write keeps it from
+            existing = load_task_result(q.DRIVE_ROOT, task_id, strict=True) or existing
         cost_fields = _reconstructed_cost_fields(q, task_id, existing)
         from ouroboros.store import StoreBusy, acquisition_budget
         from ouroboros.working_checkpoint import adopt_registered_answer, registered_answer
@@ -1419,7 +1424,7 @@ def _finalize_cancel_intent_on_miss(
                             # R2/R4: the audited list AND its envelope ride this single
                             # cancelled write — a clean audit clears a stale stored list.
                             **_custody_disclosure_fields(audit),
-                            result=_miss_lane_cancel_text(active),
+                            result=_miss_lane_cancel_text(active), artifact_capture=captured,
                         ),
                     )
         except StoreBusy:  # Q never waits on the store: the open intent returns to the watchdog

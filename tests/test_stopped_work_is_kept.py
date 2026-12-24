@@ -1,0 +1,130 @@
+"""What a stopped task had changed is saved before its card says "stopped", whichever door the Stop came through (F6).
+
+A running task's Stop and the host's own closure looked at the folder; a Stop of a parked task, of a task whose worker
+was gone, and the queue's own drop before assignment did not, and the edits were in no result. Real queue, real cancel
+intents and a real Git folder; no capture is mocked except the one made to fail.
+"""
+
+from __future__ import annotations
+
+import subprocess
+
+import pytest
+
+from ouroboros import cancel_intents as ci
+from ouroboros.headless import task_artifacts_dir
+from ouroboros.task_results import load_task_result, write_task_result
+from tests._budget_pause_exact_helpers import _parked
+from tests.test_ended_work_helpers import _helper_repository, env as _env
+
+env = _env  # the fixture by its own name: an import that reappears as a parameter is a redefinition to the linter
+TASK = "solo"
+
+
+def _folder(tmp_path_factory):
+    """A task's own folder with one edit nobody handed in, and what its rows say of it."""
+    workspace = _helper_repository(tmp_path_factory)
+    base = subprocess.run(["git", "-C", str(workspace), "rev-parse", "HEAD"], check=True, capture_output=True,
+                          text=True).stdout.strip()
+    (workspace / "note.txt").write_text("base\nsaved by the task\n", encoding="utf-8")
+    return {"workspace_root": str(workspace), "workspace_mode": "external", "metadata": {
+        "workspace_root": str(workspace), "workspace_mode": "external", "workspace_preflight": {"git": {"head": base}}}}
+
+
+def _stop(env, scope="single", **fields):
+    ci.request_cancel(env.root, TASK, **{"source": "http_single", "requested_by": "owner", **fields},
+                      **({"scope": ci.SCOPE_CASCADE} if scope == "tree" else {}))
+
+
+def _patch(env):
+    return "".join(path.read_text(encoding="utf-8") for path in task_artifacts_dir(env.root, TASK).rglob("*.patch"))
+
+
+@pytest.mark.parametrize("door", ["stop", "tree", "assignment_pass"])
+def test_a_parked_tasks_stop_saves_its_edits_first(env, tmp_path_factory, door):
+    fields = _folder(tmp_path_factory)
+    row, _pause = _parked(env.root, env.monkeypatch, task_id=TASK,
+                          extra={**fields, "chat_id": 7, "admitted_dispatch": "possible"})
+    write_task_result(env.root, TASK, "scheduled", root_task_id=TASK, chat_id=7, **fields)
+    _stop(env, door)
+    if door == "assignment_pass":  # a parent's Stop is written first and wakes its custody later: the tick is earlier
+        from supervisor.worker_assignment import _candidate_ineligible
+
+        row.pop("_budget_pause")  # a continuation about to run, not a row a hold keeps out of the choice anyway
+        with env.q._queue_lock:
+            assert env.workers._drop_cancelled_pending() is True
+        assert [task["id"] for task in env.workers.PENDING] == [TASK] and ci.active_intent(env.root, TASK)
+        assert _candidate_ineligible(env.q, row, 5.0, set()) is True
+    env.q.drive_cancel_intent_scope(TASK)
+    ended = load_task_result(env.root, TASK)
+    assert (ended["status"], ended["artifact_status"]) == ("cancelled", "ready_with_changes"), ended
+    assert "saved by the task" in _patch(env)
+    assert not env.workers.PENDING and not ci.active_intent(env.root, TASK)
+    assert ended["artifact_attribution"] == "shared_unproven"  # whose edits they are stays unproven, and said so
+
+
+def test_a_task_that_never_ran_stops_at_once_and_shows_nobodys_edits_as_its_own(env, tmp_path_factory, monkeypatch):
+    import ouroboros.headless as headless
+    from ouroboros.task_store import delete_document
+
+    monkeypatch.setattr(headless, "finalize_task_artifacts", lambda *_a, **_k: pytest.fail("nothing ran here"))
+    fields = _folder(tmp_path_factory)
+    row = {"id": TASK, "type": "task", "chat_id": 7, "root_task_id": TASK, "_attempt": 1, "admitted_dispatch": "none", **fields}
+    for door in ("stop", "assignment_pass", "no_queue_row"):
+        write_task_result(env.root, TASK, "scheduled", root_task_id=TASK, chat_id=7, **fields)
+        env.workers.PENDING[:] = [] if door == "no_queue_row" else [dict(row)]
+        _stop(env)
+        if door == "assignment_pass":
+            with env.q._queue_lock:
+                env.workers._drop_cancelled_pending()
+        else:
+            env.q.drive_cancel_intent_scope(TASK)
+        ended = load_task_result(env.root, TASK)
+        assert ended["status"] == "cancelled" and ended.get("artifact_status") in (None, "", "missing"), (door, ended)
+        assert not env.workers.PENDING and not ci.active_intent(env.root, TASK)
+        delete_document(env.root, TASK)
+
+
+@pytest.mark.parametrize("fields", [{"source": "snapshot_restore", "reason": "server_shutdown"}, {}],
+                         ids=["the-restart-closes-it", "my-human-stops-it"])
+def test_a_running_task_whose_worker_is_gone_keeps_its_edits(env, tmp_path_factory, fields):
+    folder = _folder(tmp_path_factory)
+    write_task_result(env.root, TASK, "running", root_task_id=TASK, chat_id=7, started_at="2026-12-24T10:00:00+00:00",
+                      task_attempt=1, **folder)
+    _stop(env, **fields)
+    env.q.drive_cancel_intent_scope(TASK)
+    ended = load_task_result(env.root, TASK)
+    assert (ended["status"], ended["artifact_status"]) == ("cancelled", "ready_with_changes"), ended
+    assert "saved by the task" in _patch(env)
+
+
+@pytest.mark.parametrize("place", ["parked", "worker_gone"])
+def test_a_stop_lands_when_the_look_fails_and_says_the_files_failed(env, tmp_path_factory, monkeypatch, place):
+    import ouroboros.headless as headless
+
+    def broken(*_args, **_kwargs):
+        raise OSError("fixture: the disk is full")
+
+    monkeypatch.setattr(headless, "finalize_task_artifacts", broken)
+    fields = _folder(tmp_path_factory)
+    if place == "parked":
+        _parked(env.root, env.monkeypatch, task_id=TASK, extra={**fields, "chat_id": 7, "admitted_dispatch": "possible"})
+    write_task_result(env.root, TASK, "scheduled" if place == "parked" else "running", root_task_id=TASK, chat_id=7, **fields)
+    _stop(env)
+    env.q.drive_cancel_intent_scope(TASK)
+    ended = load_task_result(env.root, TASK)
+    assert (ended["status"], ended["artifact_status"]) == ("cancelled", "failed"), ended
+    assert "did not complete" in ended["artifact_error"] and not ci.active_intent(env.root, TASK)
+
+
+def test_a_restore_that_refuses_a_task_that_ran_keeps_its_edits(env, tmp_path_factory):
+    """The queue's restore ends a child of a root that entered acceptance review by itself, with no Stop."""
+    from supervisor.ended_work_helpers import cancelled_after_look
+
+    fields = _folder(tmp_path_factory)
+    write_task_result(env.root, TASK, "scheduled", root_task_id=TASK, chat_id=7, **fields)
+    row = {"id": TASK, "chat_id": 7, "admitted_dispatch": "possible", **fields}
+    write_task_result(env.root, TASK, "cancelled", **cancelled_after_look(env.q, row, TASK, result="Not restored."))
+    ended = load_task_result(env.root, TASK)
+    assert (ended["result"], ended["artifact_status"]) == ("Not restored.", "ready_with_changes")
+    assert "saved by the task" in _patch(env)

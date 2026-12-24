@@ -69,6 +69,7 @@ def _cancelled(records):
     assert claim["request_id"] == requested["request_id"]
     stored = write_task_result(root, "task", "cancelled", **cancel._cancel_result_fields(
         records.task, existing=load_task_result(root, "task"), result="retained intermediate result",
+        artifact_capture="never_started",
         **cancel._intent_outcome_fields(claim),
     ))
     return claim, stored
@@ -270,7 +271,7 @@ def test_pause_notice_ack_preserves_concurrent_cancel_cost_and_new_notice(record
             set_budget_pause(root, "task", {"pause_id": "second", "state": "paused", "reason": "budget"})
             current = load_task_result(root, "task")
             write_task_result(root, "task", "cancelled", **cancel._cancel_result_fields(
-                records.task, existing=current, result="cancelled with retained work",
+                records.task, existing=current, result="cancelled with retained work", artifact_capture="never_started",
                 cancel_origin={"source": "http_single", "reason": "owner stopped this task"},
             ))
             usage.settle_attempt(reservation, {"prompt_tokens": 7}, cost_usd=0.4, cost_final=True)

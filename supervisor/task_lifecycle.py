@@ -1068,12 +1068,13 @@ def _restore_custody(
 def _finish_captured_pending(task_id: str, task: Dict[str, Any], *, intent: Optional[Dict[str, Any]] = None,
                              awaiting: Any = None, may_close: bool = True, exact_park: Any = None,
                              covering_retry_stop: Optional[Dict[str, Any]] = None) -> str:
-    """A queued task (or a lane turn ``awaiting`` its carrier) has no process: persist first, publish second. Under a
-    cascade (``may_close`` False) a closure intent it joined is an ordinary cancel of the row."""
+    """A queued task (or a lane turn ``awaiting`` its carrier) has no process, but a parked one may have run: what it left
+    is saved first (``prepare_stop``), the result persisted second, published third. Under a cascade (``may_close``
+    False) a closure intent it joined is an ordinary cancel of the row, and the cascade stops the tree's runs."""
     q = _queue_module()
     from ouroboros.task_results import STATUS_CANCELLED, load_task_result, write_task_result
     from supervisor.cancel_publication import with_terminal_parent
-    from supervisor.ended_work_helpers import prepare_closure, stop_closed_runs
+    from supervisor.ended_work_helpers import prepare_closure, prepare_stop, stop_closed_runs
 
     answer_waiter = None
     if awaiting is not None:
@@ -1087,7 +1088,11 @@ def _finish_captured_pending(task_id: str, task: Dict[str, Any], *, intent: Opti
     closure = prepare_closure(q, task_id, task, intent, awaiting, cost_fields, exact=exact_park) if may_close else None
     if isinstance(closure, str):
         return closure
-    closing = closure or {}
+    closing, saved = closure or {}, {"note": "", "captured": "never_started", "ran": False}
+    if not closing and awaiting is None:
+        saved = prepare_stop(q, task_id, task, intent, cost_fields, settles=covering_retry_stop is None)
+        if isinstance(saved, str):
+            return saved
     try:
         existing = load_task_result(q.DRIVE_ROOT, task_id) or {}
         publication = ({"_last_word": closing.get("last_word"), "_publication": closing.get("commit_guard")}
@@ -1095,8 +1100,9 @@ def _finish_captured_pending(task_id: str, task: Dict[str, Any], *, intent: Opti
         stored = write_task_result(
             q.DRIVE_ROOT, task_id, STATUS_CANCELLED, _cancel_observed=True,
             **publication, **{**closing.get("lineage", {}), **_cancel_result_fields(
-                task, existing=existing, result=closing.get("result") or "Task cancelled by user/agent request.",
-                **closing.get("cancel_fields", {}), **cost_fields, **_intent_outcome_fields(intent or {}),
+                task, existing=existing, result=closing.get("result") or f"Task cancelled by user/agent request.{saved['note']}",
+                **closing.get("cancel_fields", {"artifact_capture": saved["captured"]}),
+                **cost_fields, **_intent_outcome_fields(intent or {}),
             )},
         )
     except Exception:
@@ -1114,8 +1120,8 @@ def _finish_captured_pending(task_id: str, task: Dict[str, Any], *, intent: Opti
         if covering_retry_stop is None:
             _settle_intent(q, task_id, outcome=SETTLED_ALREADY, detail=str((stored or {}).get("status") or ""), intent=intent)
         return CANCEL_ALREADY_SETTLED
-    if closing:  # the closure won its write; its helper's delegated runs stop only now, before the intent settles
-        stop_closed_runs(q, task_id)
+    if closing or may_close and saved["ran"]:
+        stop_closed_runs(q, task_id)  # behind that durable verdict, before the intent settles
     if not announce(CANCEL_CANCELLED):  # the written verdict stands; the replay delivers, then settles and publishes
         return CANCEL_FAILED
     if covering_retry_stop is None:  # only the logical cascade's postcondition settles its claim
@@ -1258,43 +1264,12 @@ def _finish_captured_running(
     # owner who cancels a task should not lose strictly more than a supervisor
     # timeout would.
     salvage_note, salvage_text, salvage_path = _salvage_cancelled_output(q, task, task_id)
-    # A4: capture the REAL workspace tree BEFORE the settled write — the patch
-    # artifacts come from git facts (commits/dirtiness), never a blanket
-    # "missing" stamp (owner batch-1 9=A). WORKSPACE tasks only: for a plain
-    # task there is no tree to capture, and ``finalize_task_artifacts`` on a
-    # task without a durable result would default-stamp a fabricated
-    # ``completed`` status. A capture that fails persists ``failed`` with its
-    # error; ``_cancel_result_fields`` below preserves any terminal artifact
-    # status this call recorded.
-    # A4/F5 — the honesty fence on the capture. ``finalize_task_artifacts``
-    # DEFAULTS a task with no durable result to ``completed``: a task killed
-    # inside the spawn→RUNNING-write window has no stored result yet, so the
-    # capture used to write a FABRICATED completion, which the monotonic guard
-    # then defended against the real ``cancelled`` write — and the invented
-    # ``completed`` was published AND delivered to the owner. So the capture runs
-    # only when a durable row already exists to carry its own honest status; a
-    # task that never got one has nothing captured and says so (``missing``,
-    # "cancelled before workspace patch finalization"), instead of claiming a
-    # completion that never happened.
-    captured = "never_started"
-    try:
-        from ouroboros.headless import (
-            _workspace_root_from_task, finalize_task_artifacts, task_is_readonly_subagent,
-        )
+    # A4: the REAL workspace tree is captured BEFORE the settled write, never a blanket "missing" stamp (owner
+    # batch-1 9=A). A task killed before its durable row existed has nothing to capture onto and says so: a capture
+    # there once wrote a fabricated ``completed``, which was then delivered (F5).
+    from supervisor.ended_work_helpers import capture_before_stop
 
-        if _workspace_root_from_task(task) is not None and not task_is_readonly_subagent(task):
-            if load_task_result(q.DRIVE_ROOT, task_id):
-                captured = "attempted"
-                finalize_task_artifacts(pathlib.Path(q.DRIVE_ROOT), task)
-            else:
-                # A4 (§8: провал capture = failed, не missing). The capture was
-                # OWED — a RUNNING workspace task was killed — but cannot run,
-                # because with no durable row ``finalize_task_artifacts`` would
-                # fabricate a ``completed`` status (the F5 class). That is a
-                # capture FAILURE, not an honest "nothing was ever due".
-                captured = "owed_no_result"
-    except Exception:
-        log.debug("Cancel-path artifact capture failed for %s", task_id, exc_info=True)
+    captured = capture_before_stop(q, task, task_id)
     # GR3-2 minimal write-fence: the kill/join window above is where a stale
     # takeover could have re-claimed the intent. Re-verify OUR claim (pid +
     # generation) immediately before the durable terminal write; a lost claim

@@ -59,7 +59,7 @@ def test_the_assignment_pass_drop_keeps_the_queued_room_too(qenv, monkeypatch):
 
 
 def test_an_existing_address_wins_and_a_missing_one_is_never_invented():
-    assert "chat_id" not in _cancel_result_fields({"chat_id": 1}, existing={"chat_id": 0}, result="x")
-    assert _cancel_result_fields({"chat_id": 1}, existing={"status": "scheduled"}, result="x")["chat_id"] == 1
-    assert _cancel_result_fields({"chat_id": -1001}, existing=None, result="x")["chat_id"] == -1001
-    assert "chat_id" not in _cancel_result_fields({"id": "t"}, existing={}, result="x")
+    assert "chat_id" not in _cancel_result_fields({"chat_id": 1}, existing={"chat_id": 0}, result="x", artifact_capture="never_started")
+    assert _cancel_result_fields({"chat_id": 1}, existing={"status": "scheduled"}, result="x", artifact_capture="never_started")["chat_id"] == 1
+    assert _cancel_result_fields({"chat_id": -1001}, existing=None, result="x", artifact_capture="never_started")["chat_id"] == -1001
+    assert "chat_id" not in _cancel_result_fields({"id": "t"}, existing={}, result="x", artifact_capture="never_started")
