@@ -153,16 +153,6 @@ def test_a_refused_selection_is_one_typed_hold_beside_the_unchanged_trace_record
     assert "Now informed" not in json.dumps(row) and "Answer predating" not in json.dumps(row)
 
 
-def test_a_refused_acceptance_subject_is_named_without_its_prose(turn):
-    response = finish("The answer", acceptance_subject={"owner_source_sha256": "not-an-observed-source"})
-    text, _usage, trace = turn.run([response, finish("Selected again")])
-    assert text == "Selected again" and len(turn.calls) == 2
-    [refused] = trace["completion_refusals"]
-    [row] = holds(turn.root)
-    assert facts(row) == (1, "selection", "selection_refused", "acceptance_subject", None)
-    assert refused["reason"] not in json.dumps(row), "the refusal's host prose stays in the trace record"
-
-
 # --- After an accepted selection, and before one -------------------------------------------------
 
 @pytest.mark.parametrize("origin", ["selection", "prose"])
@@ -358,12 +348,14 @@ def test_a_refused_stop_reply_waits_for_a_later_model_round(turn, monkeypatch):
     assert [facts(row) for row in holds(turn.root)] == [(1, "selection", "focus_reply_refused", None, sha("Partial"))]
 
 
+@pytest.mark.parametrize("action", ["stop", "finish"])
 @pytest.mark.parametrize("standing", ["addressed", "context"])
-def test_a_completed_stop_is_held_once_for_an_addressed_carried_row_and_stands_for_a_context_row(tmp_path, monkeypatch,
-                                                                                                    standing):
-    """The completed stop reads a carried row of a closing helper: addressed, the selection is cleared, the hold is
-    observed once and the next round reads the row before the same stop is published; context, the stop stands.
-    The owner corpus and its acknowledgement hash are unchanged either way (the row enters no corpus)."""
+def test_a_ready_selection_is_held_once_for_an_addressed_carried_row_and_stands_for_a_context_row(tmp_path, monkeypatch,
+                                                                                                  standing, action):
+    """My human's words reach a helper while the call that finishes it is being written. Addressed to its work, they are
+    read before the selected answer leaves, a stop at its own drain and a finish at the round top: the selection is
+    cleared, the hold is observed once and the next round reads the row. Context lets the selection stand. The owner
+    corpus and its acknowledgement hash are unchanged either way (the row enters no corpus)."""
     from ouroboros.loop_messages import owner_source_sha256
     from tests.test_helper_owner_words_flow import _carried_line, _carried_mail, _late_row
 
@@ -377,21 +369,28 @@ def test_a_completed_stop_is_held_once_for_an_addressed_carried_row_and_stands_f
     row, address = _late_row(tmp_path)
     before = []
 
-    def stop():
+    def select(text):
+        return finish(text, action=action, **({"rationale": "Unfinished"} if action == "stop" else {}))
+
+    def first():
         before.append((owner_source_sha256(turn.registry._ctx), json.dumps(turn.registry._ctx._owner_directives, default=str)))
         _carried_mail(tmp_path, "helper", row, address, went_to="" if standing == "addressed" else "sibling")
-        return finish("Partial", action="stop", rationale="Unfinished")
+        return select("Written before the correction")
 
-    text, _usage, trace = turn.run([stop, finish("Partial", action="stop", rationale="Unfinished")])
+    text, _usage, trace = turn.run([first, select("Written after it")])
 
-    assert text == "Partial" and trace["task_completion"]["action"] == "stop"
     assert (owner_source_sha256(turn.registry._ctx), json.dumps(turn.registry._ctx._owner_directives, default=str)) == before[0]
-    if standing == "addressed":
-        assert len(turn.calls) == 2 and [facts(held) for held in holds(tmp_path)] == [
-            (1, "selection", "owner_carried", None, sha("Partial"))]
-        assert any(_carried_line(row, address) in str(m.get("content")) for m in turn.calls[1])
-    else:
-        assert len(turn.calls) == 1 and holds(tmp_path) == []
+    assert (trace.get("task_completion") or {}).get("action") == (action if action == "stop" else None)
+    if standing == "context":
+        assert text == "Written before the correction" and len(turn.calls) == 1 and holds(tmp_path) == []
+        return
+    assert text == "Written after it" and len(turn.calls) == 2
+    [held] = holds(tmp_path)
+    assert facts(held) == (1, "selection", "owner_followup", "owner_carried", sha("Written before the correction"))
+    said = "\n".join(str(m.get("content")) for m in turn.calls[1])  # the words, why the answer waits, and its hash
+    assert (said.index(_carried_line(row, address))
+            < said.index("Completion held: new words for this work arrived after this answer was prepared")
+            < said.index("The complete answer is retained as " + sha("Written before the correction")))
 
 
 # --- Review answers settled since the mind's last read reach it before delivery (cec586e9) ------

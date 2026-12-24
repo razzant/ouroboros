@@ -178,7 +178,7 @@ class _Turn:
 _SEEN = {  # what the returned author is shown of its own cut attempt, beside the words that came since
     "reaction": "reacted", "half_the_work": "history: nothing earlier",
     "sent_letter": f'delivery delivered for this turn: "{fixture.SENT}"', "before_any_call": fixture.ASKED,
-    "ready_answer": "Completion held: context arrived after this answer was selected",
+    "ready_answer": "Completion held: context arrived after this answer was prepared",
 }
 
 
@@ -359,14 +359,15 @@ def test_a_log_that_does_not_answer_leaves_a_gap_in_the_note_and_never_ends_the_
 
 @pytest.mark.parametrize("action", ["finish", "stop"])
 def test_nothing_a_cut_turn_had_chosen_ends_it_before_it_reads_what_came_since(monkeypatch, action):
-    """The save falls between a batch and the loop reading the end that batch asked for, the author's own stop too."""
+    """The save falls between a batch and the loop reading the end that batch asked for, the author's own stop too: the
+    returning loop takes that end first (``drain_before_completion``) and holds it for one round."""
     from ouroboros import loop_completion_schema as schema
 
     held = []
     monkeypatch.setattr(schema, "hold_selection_for_context", lambda *_a, **kwargs: held.append(kwargs["origin"]))
-    live = SimpleNamespace(_presence_returned=True, _completion_request={"action": action, "answer": "Partial."})
+    live = SimpleNamespace(_presence_returned=True, _completion_selected={"action": action, "answer": "Partial."})
     ctx = SimpleNamespace(messages=[], incoming_messages=None, drive_root=None, task_id="t", event_queue=None,
-                          owner_msg_seen=set())
+                          owner_msg_seen=set(), llm_trace={})
     for _round in range(2):
         schema.drain_before_completion(SimpleNamespace(_ctx=live), ctx, pending_candidate=False, drain=lambda *_a, **_k: {})
     assert held == ["selection"]  # once: the next round is the author's own

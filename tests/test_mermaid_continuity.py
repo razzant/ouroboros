@@ -356,32 +356,33 @@ def test_equal_words_written_again_while_held_are_their_own_offer_and_a_restore_
     assert trace["delivery_candidate"]["revision"] == kept["revision"] + (chosen == "offered")
 
 
-@pytest.mark.parametrize("chosen", ["by_digest", "written_anew", "refused_draft", "refused_draft_alone"])
+def _words_as_it_answers(scripted):
+    """My human writes as a finish is generated: the next drain reads the words and the answer stays the kept one,
+    never shown."""
+    from tests.test_completion_selection import _new_input
+
+    _new_input(scripted.registry, scripted.root, "owner")
+
+
+@pytest.mark.parametrize("chosen", ["by_digest", "written_anew", "held_finish", "held_finish_alone"])
 def test_only_the_shown_offer_chosen_again_keeps_its_check_and_equal_words_of_another_emission_get_their_own(
         turn, world, monkeypatch, chosen):  # noqa: F811
     """The first answer's one repair leaves it as written; shown, it is held. Its digest chooses that very offer again:
-    nothing is checked or asked. The same words written out in a finish, or a finish refused for my human's new words
+    nothing is checked or asked. The same words written out in a finish, or a finish held for my human's new words
     and then chosen by its digest (also with no shown answer beside it), are another emission: unchecked until chosen,
     then checked as first shown and corrected once."""
-    from tests.test_completion_selection import _new_input
+    before, alone = [], chosen.endswith("_alone")
 
-    before, alone = [], chosen == "refused_draft_alone"
-
-    def subject():
-        return {"owner_source_sha256": turn.registry._ctx._acceptance_observation["owner_source_sha256"]}
-
-    def refused():  # my human writes as the finish is generated: the host keeps its words as an unselected draft
-        source = subject()
-        _new_input(turn.registry, turn.root, "owner")
-        return finish(_REJECTED, acceptance_subject=source)
+    def held():
+        _words_as_it_answers(turn)
+        return finish(_REJECTED)
 
     def choose():
         before.append(list(world.checks))
         world.reply = _REPLY
-        return finish(_REJECTED) if chosen == "written_anew" else finish(answer_sha256=sha(_REJECTED),
-                                                                         acceptance_subject=subject())
+        return finish(_REJECTED) if chosen == "written_anew" else finish(answer_sha256=sha(_REJECTED))
 
-    script = [_written(turn, "llm-2", refused)] if "draft" in chosen else []
+    script = [_written(turn, "llm-2", held)] if chosen.startswith("held_finish") else []
     if not alone:
         hold_first_delivery(monkeypatch)
         world.reply, script = "No correction.", [_written(turn, "llm-1", {"content": _REJECTED}), *script]
@@ -392,20 +393,19 @@ def test_only_the_shown_offer_chosen_again_keeps_its_check_and_equal_words_of_an
 
 
 @pytest.mark.parametrize("route", ["its_own", "chosen_on_another_model", "writer_unknown", "stopped_on_another_model"])
-def test_a_refused_draft_chosen_later_is_corrected_only_on_the_send_that_wrote_it(turn, world,  # noqa: F811
-                                                                                  monkeypatch, route):
-    """A finish refused for my human's new words keeps its words as an unselected draft with the send that wrote them
+def test_a_held_finish_chosen_later_is_corrected_only_on_the_send_that_wrote_it(turn, world,  # noqa: F811
+                                                                                monkeypatch, route):
+    """A finish held for my human's new words stays the kept answer with the send that wrote it
     (``mermaid_repair.authoring_route``: the facts that call settled with). Chosen later by its digest, on whatever
     call, it is first checked as any new words are, and its one correction is asked under that call's step as that
     send went, never on the chooser's (the transport refuses it if that send moved: ``test_mermaid_delivery``). With
-    its writer unknown (an offer an earlier build saved, or a restore without that call's facts) it is checked and goes
+    its writer unknown (an answer an earlier build saved, or a restore without that call's facts) it is checked and goes
     as written. A Stop pressed during that check takes its rail before any of it goes."""
     import threading
     import types
 
     from ouroboros import cancel_intents
     from ouroboros.model_wait import ModelWaitInterrupted
-    from tests.test_completion_selection import _new_input
 
     check, stopped = world.check, route.startswith("stopped")
     if stopped:  # a running task's frame and a live agent's admission, as a Stop reaches them
@@ -413,7 +413,7 @@ def test_a_refused_draft_chosen_later_is_corrected_only_on_the_send_that_wrote_i
         turn.registry._ctx.owner_message_admission_agent = types.SimpleNamespace(
             _accepting_owner_messages=True, _busy=False, _current_task_id="")
 
-    def stop_while_checked(text):  # my human presses Stop as the chosen draft's diagram is read
+    def stop_while_checked(text):  # my human presses Stop as the chosen answer's diagram is read
         cancel_intents.request_cancel(turn.root, "author-task",
                                       requested_stop_policy=cancel_intents.STOP_POLICY_IMMEDIATE)
         return check(text)
@@ -423,28 +423,24 @@ def test_a_refused_draft_chosen_later_is_corrected_only_on_the_send_that_wrote_i
             raise ModelWaitInterrupted(reason)
         return world.ask(ctx, rejected, claim, author)
 
-    def subject():
-        return {"owner_source_sha256": turn.registry._ctx._acceptance_observation["owner_source_sha256"]}
-
-    def refused():  # my human writes as the finish is generated: the host keeps its words as an unselected draft
-        source = subject()
-        _new_input(turn.registry, turn.root, "owner")
-        return finish(_REJECTED, acceptance_subject=source)
+    def held():
+        _words_as_it_answers(turn)
+        return finish(_REJECTED)
 
     def choose():
         if route == "writer_unknown":
-            turn.registry._ctx._completion_offered.pop("author")
+            turn.registry._ctx._delivery_author.pop("route")
         elif route == "stopped_on_another_model":
             monkeypatch.setattr(mermaid_check, "check", stop_while_checked)
             monkeypatch.setattr(mermaid_repair, "_ask", refused_at_dispatch)
         world.reply = _REPLY
-        return finish(answer_sha256=sha(_REJECTED), acceptance_subject=subject())
+        return finish(answer_sha256=sha(_REJECTED))
 
     writer = "author/model"
     chooser = _written(turn, "llm-3", choose, model=writer if route in {"its_own", "writer_unknown"} else "other/model")
     with _task_frame(turn) if stopped else contextlib.nullcontext(), \
             pytest.raises(ModelWaitInterrupted) if stopped else contextlib.nullcontext() as ended:
-        result = turn.run([_written(turn, "llm-2", refused), chooser])
+        result = turn.run([_written(turn, "llm-2", held), chooser])
     rows = _rows(turn.root, "author-task")
     if route in {"its_own", "chosen_on_another_model"}:  # asked as its writer's send went, under its writer's step
         assert (result[0], world.checks, world.calls) == (_FIXED, [_REJECTED], [[0]])

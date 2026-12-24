@@ -546,6 +546,8 @@ def _handle_budget_exceeded(
     episode: Optional[TransportWaitEpisode] = None,
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """Apply the physical-attempt dispatch rail without spending a wrap-up call."""
+    from ouroboros.outcomes import selected_final_answer
+
     physical_calls: Optional[int] = None
     try:
         from ouroboros.usage_accounting import usage_breakdown
@@ -640,13 +642,7 @@ def _handle_budget_exceeded(
             candidate_seen.degraded_reason = "budget_exhausted"
             candidate_seen.finalization_control = "budget_stale_rejected"
             _loop()._publish_delivery_candidate(ctx.tools, candidate_seen, ctx.llm_trace)
-    latched = str(ctx.llm_trace.get("best_valid_final_answer") or "").strip()
-    latched_is_current = (
-        latched
-        and len(ctx.llm_trace.get("tool_calls") or [])
-        <= int(ctx.llm_trace.get("best_valid_final_answer_tools") or 0)
-    )
-    if latched_is_current:
+    if latched := selected_final_answer("", ctx.llm_trace).strip():
         ctx.accumulated_usage["_best_effort_extracted"] = True
         if limit_ctx is not None:
             return no_call_answer(limit_ctx, ctx.llm_trace, latched, "budget_exhausted", source="budget_latched_fallback")

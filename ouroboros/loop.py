@@ -779,7 +779,7 @@ def _reset_turn_state(ctx: Any) -> None:
     ctx._restored_owner_revision, ctx._restored_owner_inputs, ctx._restored_held_read_pending = None, None, False
     ctx._presence_completion, ctx._presence_completion_accepted, ctx._update_quiz_post_answer = None, False, None
     ctx._presence_forced_declaration = ctx._presence_forced_pending = ctx._forced_completion = None
-    ctx._completion_request = ctx._completion_selected = ctx._completion_observation = ctx._completion_offered = None
+    ctx._completion_request = ctx._completion_selected = ctx._completion_observation = None
     ctx._completion_conflict, ctx._completion_held_sha256, ctx._acceptance_pending_review_choice = False, "", ""
     ctx._result_review_pending, ctx._result_review_shown, ctx._result_review_refused = "", [], {}  # this turn's result review step
     ctx._result_review_request_asked = []
@@ -963,7 +963,6 @@ def _seal_decision_input(limit: _RoundLimitContext, messages: list, *, opening: 
         from supervisor.update_quiz_turn import append_post_answer_context
 
         append_post_answer_context(ctx, messages)
-    prepare_acceptance_observation(ctx, limit.llm_trace, limit.incoming_messages, messages)
     seal_task_transcript(messages)
     working_checkpoint.save_ready(limit)  # then the content mail it holds is ACKed
 
@@ -1012,6 +1011,7 @@ def run_llm_loop(
     tool_schemas, _enabled_extra_tools = _setup_dynamic_tools(tools, tool_schemas, messages, context_mode=active_context_mode, gateway=True)
     retry_mail_root = drive_root if task_type == "task" and task_id and task_id == getattr(ctx, "task_id", None) else None
     ctx.event_queue, ctx.task_id, ctx.messages = event_queue, task_id, messages
+    ctx._loop_incoming_messages = incoming_messages  # what the root seal and a waiting send peek at
     stateful_executor = StatefulToolExecutor()
     exit_ctx = _LoopExitContext(tools, drive_root, task_id, event_queue, drive_logs, accumulated_usage, llm_trace,
                                 ctx, getattr(ctx, "_execution_trace", None))
@@ -1290,7 +1290,6 @@ from ouroboros.loop_messages import (  # noqa: E402, F401 -- intentional public 
 from ouroboros.loop_messages import (  # noqa: E402, F401 -- intentional public re-exports
     _latch_final_answer_marker,
     _handle_text_response,
-    prepare_acceptance_observation,
 )
 from ouroboros.delivery_seal import (  # noqa: E402, F401 -- intentional public re-exports
     FenceOutcome,

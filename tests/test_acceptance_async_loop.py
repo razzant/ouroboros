@@ -187,14 +187,10 @@ def full_loop(tmp_path, monkeypatch, request):
 
 
 def select_completion(f, answer=None, **options):
-    """Main explicitly selects complete bytes using the source it actually received."""
-    observation = f.ctx._acceptance_observation
-    assert observation["owner_source_sha256"] in str(f.model_inputs[-1])
+    """Main explicitly selects complete bytes; the host acknowledges the input its request carried."""
     selected = ({"answer": answer} if answer is not None else
                 {"answer_sha256": f.ctx._delivery_candidate.content_sha256})
-    arguments = {"action": "finish", **selected, "acceptance_subject": {
-        "owner_source_sha256": observation["owner_source_sha256"],
-    }, **options}
+    arguments = {"action": "finish", **selected, **options}
     return {"content": None, "tool_calls": [call("finish_task", arguments, f"finish-{f.model_step}")]}
 
 

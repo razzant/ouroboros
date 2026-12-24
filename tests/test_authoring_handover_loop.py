@@ -1705,9 +1705,8 @@ def test_owner_followup_holds_selection_until_the_successor_reads_again(episode,
     monkeypatch.setattr(review_result, "result_review_at_delivery", followup_at_delivery)
 
     def informed_final(state, _usage, _kwargs):
-        source = state.tools._ctx._acceptance_observation["owner_source_sha256"]
-        assert source in str(state.calls[-1]["messages"])
-        return finish("Complete after follow-up", acceptance_subject={"owner_source_sha256": source})
+        assert "Read the evidence once more" in str(state.calls[-1]["messages"])
+        return finish("Complete after follow-up")
 
     text, usage, trace = episode.run([
         _read(), None, _text("Initial WIP"), finish("Selected before the follow-up"), _read(), informed_final,

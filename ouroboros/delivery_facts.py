@@ -105,11 +105,9 @@ def show_replaced_answer(prior: Any, was_noted: bool, current: Any, emit_progres
     _loop()._emit_round_progress(text, {"content": text}, emit_progress, llm_trace)
 
 
-def select_answer(tools: Any, ctx: Any, trace: dict, text: str, request: dict, emit_progress: Any, *,
-                  draft: bool = False) -> Any:
-    """Select the offer before reading its writer or display proof. A refused draft supplies its own writer even
-    beside an equal kept answer. Only a kept answer or whole held response can already have been checked. A new
-    literal is this call's own words. The kept unshown answer and the refused draft can name their own send
+def select_answer(tools: Any, ctx: Any, trace: dict, text: str, request: dict, emit_progress: Any) -> Any:
+    """Select the offer before reading its writer or display proof. Only a kept answer or whole held response can
+    already have been checked. A new literal is this call's own words. The kept unshown answer can name its own send
     (``_drafted_by``); other hashes select bytes but name no send, so those words are checked without a paid repair."""
     from ouroboros.mermaid_repair import written_by as is_authoring_route
 
@@ -118,29 +116,27 @@ def select_answer(tools: Any, ctx: Any, trace: dict, text: str, request: dict, e
     was_noted = noted(prior)
     proof, named = getattr(tool_ctx, "_display_checked", None) or {}, request.get("answer_sha256")
     by_hash = not literal and prior is not None and named == prior.content_sha256
-    offered = (getattr(tool_ctx, "_completion_offered", None) or {}) if draft else {}
-    if draft or not literal:
-        author = offered.get("author")
-        if by_hash and not draft:
-            author = _author_record(tool_ctx, prior.content_sha256).get("route")
+    if not literal:
+        author = _author_record(tool_ctx, prior.content_sha256).get("route") if by_hash else None
         request["_drafted_by"] = dict(author) if is_authoring_route(author) else {}
-    again = not draft and not literal and bool(
+    again = not literal and bool(
         offer_checked(tool_ctx, prior) if by_hash  # the resolver takes the kept answer before an equal held response
         else named and named == getattr(tool_ctx, "_completion_held_sha256", "") == proof.get("held"))
     evidence = _loop()._delivery_evidence_state(tools, ctx, trace) if by_hash else None
     if by_hash and prior.finalization_control != evidence_notice_control(*evidence):
         candidate = prior  # selection names the old answer, including its old evidence
+        if prior.evidence_fingerprint and prior.evidence_fingerprint == evidence[1]:
+            prior.evidence_revision = evidence[0]  # only the clock moved: for words this request has read, no fact
         candidate.finalization_control = "selected"
         tool_ctx._delivery_control_required = False
     else:  # full bytes, or a repeated selection after the changed evidence was shown
         candidate = _loop()._replace_delivery_candidate(tools, ctx, trace, text, control="selected")
     candidate.quiet = bool(request.get("wake_silent"))
-    if draft or not by_hash:
+    if not by_hash:
         from ouroboros.loop_completion_schema import written_by
 
-        attempt = offered.get("attempt") if draft else written_by(tool_ctx, request, "answer") if literal else None
-        route = request.get("_drafted_by") if draft else request.get("_answer_route") if literal else None
-        note_author(tool_ctx, candidate.content_sha256, attempt, route=route)
+        note_author(tool_ctx, candidate.content_sha256, written_by(tool_ctx, request, "answer") if literal else None,
+                    route=request.get("_answer_route") if literal else None)
     note_checked(tool_ctx, text, checked=again, kept=True)
     _loop()._publish_delivery_candidate(tools, candidate, trace)
     if emit_progress is not None:
@@ -163,8 +159,7 @@ def forced_selection(tool_ctx: Any, request: dict | None, candidate: Any, *, ret
     ``consume_completion_request``'s does, and its writers are named as ``select_answer`` and ``accepted_completion``
     name a staged one's. The forced call is this attempt's own act (``_staged_by``, though nothing was staged), so a
     literal and a summary it carries are its words unless the ceiling fixed them (``written_by``), even when the
-    kept answer has the same bytes; an offered draft it chose names its offer's writer. Only the kept answer the host
-    returned (``retained``: chosen by its digest, or kept where no request selected) keeps the record its candidate
+    kept answer has the same bytes. Only the kept answer the host returned (``retained``: chosen by its digest, or kept where no request selected) keeps the record its candidate
     left (``loop_delivery._replace_delivery_candidate``). The latest whole held response chosen by its digest names
     no writer, as in ``select_answer``, and neither does fresh forced prose without a request, even with the bytes an
     earlier attempt wrote: equal bytes do not record which send wrote them."""
@@ -179,10 +174,7 @@ def forced_selection(tool_ctx: Any, request: dict | None, candidate: Any, *, ret
         return
     if type(attempt := getattr(tool_ctx, "authoring_attempt", None)) is int:
         request["_staged_by"] = attempt
-    offered = getattr(tool_ctx, "_completion_offered", None) or {}
-    if request.get("_requires_offered_source") and offered.get("answer") == candidate.full_text:
-        note_author(tool_ctx, candidate.content_sha256, offered.get("attempt"))
-    elif "answer" in request:
+    if "answer" in request:
         note_author(tool_ctx, candidate.content_sha256, written_by(tool_ctx, request, "answer"))
     elif not retained:  # the latest whole held response, chosen by its digest: nothing recorded which send wrote it
         note_author(tool_ctx, candidate.content_sha256, None)

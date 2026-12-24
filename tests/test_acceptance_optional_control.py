@@ -141,22 +141,21 @@ def test_a_strict_schema_empty_twin_field_names_nothing(tmp_path, monkeypatch):
         assert getattr(registry._ctx, "_completion_request", None) is None
 
 
-def test_changed_owner_source_still_requires_an_exact_current_acknowledgement(tmp_path, monkeypatch):
+def test_only_a_selection_whose_request_carried_the_new_words_acknowledges_them(tmp_path, monkeypatch):
+    """Arming the control after a reply never reads a new source: until a request carries the words they count as
+    unread, prose stays unselected, and the selection from that request has read them without naming anything."""
+    from ouroboros.loop_messages import owner_source_sha256
+
     registry, ctx, trace, old = _held(tmp_path)
-    stale_source = registry._ctx._acceptance_observation["owner_source_sha256"]
+    registry._ctx._completion_observation = completion_observation(registry._ctx, trace)  # the request that is out
     registry._ctx._owner_directives = [{"content": "Also give the delivery date."}]
-    loop._arm_delivery_control(registry, ctx, trace)  # the re-armed control re-observes the source
+    loop._arm_delivery_control(registry, ctx, trace)
     revised = ANSWER + " Delivery date: Friday."
     assert loop._resolve_delivery_control(revised, registry, ctx, trace) == ("retry", ANSWER)
-    assert old.full_text == ANSWER
-    assert not _select(registry, ctx, trace, answer=revised,
-                       acceptance_subject={"owner_source_sha256": stale_source})
-    assert old.full_text == ANSWER
-    observed = registry._ctx._acceptance_observation
-    assert _select(registry, ctx, trace, answer=revised, acceptance_subject={
-        "owner_source_sha256": observed["owner_source_sha256"],
-    })
-    assert registry._ctx._delivery_candidate.owner_source_sha256 == observed["owner_source_sha256"]
+    assert old.full_text == ANSWER and loop._owner_generation_changed(registry._ctx)
+    assert _select(registry, ctx, trace, answer=revised)  # the next request, after its drain
+    assert registry._ctx._delivery_candidate.owner_source_sha256 == owner_source_sha256(registry._ctx)
+    assert not loop._owner_generation_changed(registry._ctx)
 
 
 def test_explicit_replacement_after_material_change_binds_the_new_evidence(tmp_path, monkeypatch):

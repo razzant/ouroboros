@@ -1,18 +1,14 @@
 """Mailbox wakeups and unread owner authority are separate facts at the root admission seal.
 
-Context-only task mail wakes the mind but never reopens a seal or hides the
-owner-source observation; unread owner or control input keeps finalization open.
+Context-only task mail wakes the mind but never reopens a seal; unread owner or
+control input keeps finalization open.
 """
 from __future__ import annotations
 
 import pytest
 
 from ouroboros.delivery_seal import _end_task_acceptance_fence
-from ouroboros.loop_messages import (
-    acknowledge_acceptance_observation,
-    capture_acceptance_observation,
-    owner_source_sha256,
-)
+from ouroboros.loop_messages import _pending_owner_input_kinds, owner_source_sha256
 from ouroboros.loop_transport import _owner_signal_pending
 from ouroboros.owner_mailbox import (
     OwnerMailboxPeek,
@@ -20,7 +16,7 @@ from ouroboros.owner_mailbox import (
     write_owner_message,
     write_task_message,
 )
-from tests.test_acceptance_source_ack_truth import case as _owner_source_case
+from tests.test_words_an_answer_has_read import case as _owner_source_case
 
 case = _owner_source_case  # noqa: F811 - pytest fixture re-export
 
@@ -59,27 +55,12 @@ def test_context_mail_wakes_without_reopening_acceptance(case, provenance, cache
     assert drain_owner_entries(tool_ctx.drive_root, "root", set(), 1)[0]["msg_id"] == "context"
 
 
-@pytest.mark.parametrize("provenance", ["system", "descendant_task", "independent_task"])
-def test_context_mail_does_not_hide_observation_or_refuse_ack(case, provenance):
-    tool_ctx, _tools, ctx, trace, _candidate = case
-    observed = capture_acceptance_observation(tool_ctx, trace, ctx.incoming_messages)
-    assert write_task_message(tool_ctx.drive_root, "Context only.", "root", source_task_id="source",
-                              provenance=provenance, msg_id="context")
-    assert acknowledge_acceptance_observation(tool_ctx, observed["owner_source_sha256"])
-    assert capture_acceptance_observation(tool_ctx, trace, ctx.incoming_messages) == observed
-    assert tool_ctx._loop_mailbox_seen_ids == set()
-
-
 @pytest.mark.parametrize("kind", ["owner_text", "finalize_now",
                                  "legacy"])
 def test_unread_owner_or_control_keeps_finalization_open(case, kind):
-    tool_ctx, _tools, ctx, trace, _candidate = case
-    observed = capture_acceptance_observation(tool_ctx, trace, ctx.incoming_messages)
+    tool_ctx, _tools, _ctx, _trace, _candidate = case
     calls = _fence(tool_ctx)
-    if kind in {"ancestor_task", "peer_via_ancestor"}:
-        assert write_task_message(tool_ctx.drive_root, "Principal input.", "root",
-                                  source_task_id="principal", provenance=kind, msg_id="authority")
-    elif kind == "legacy":
+    if kind == "legacy":
         from ouroboros.owner_mailbox import _mailbox_path
         from ouroboros.utils import append_jsonl
 
@@ -88,8 +69,7 @@ def test_unread_owner_or_control_keeps_finalization_open(case, kind):
     else:
         assert write_owner_message(tool_ctx.drive_root, "Owner input.", "root",
                                    msg_id="authority", kind=kind)
-    assert not acknowledge_acceptance_observation(tool_ctx, observed["owner_source_sha256"])
-    assert capture_acceptance_observation(tool_ctx, trace, ctx.incoming_messages) == {}
+    assert _pending_owner_input_kinds(tool_ctx) == ["owner_text" if kind == "legacy" else kind]
     assert _end_task_acceptance_fence(tool_ctx, outcome="terminal")
     assert calls[-1]["outcome"] == "revision"
     assert tool_ctx._task_acceptance_fence_generation_mismatch
@@ -110,15 +90,13 @@ def test_note_only_relay_wakes_without_holding_acceptance_while_quoted_relay_hol
     from ouroboros.owner_mailbox import passive_mail
     from ouroboros.owner_relay import owner_quote, write_relay
 
-    tool_ctx, _tools, ctx, trace, _candidate = case
+    tool_ctx, _tools, ctx, _trace, _candidate = case
     calls = _fence(tool_ctx)
-    observed = capture_acceptance_observation(tool_ctx, trace, ctx.incoming_messages)
     plain, written = write_relay(tool_ctx.drive_root, "root", relay_id="r-note", note="Hold merge until review",
                                  quotes=[], chat_id=1, teller_task_id="peer-wake", canonical_root=tool_ctx.drive_root)
     assert written and not passive_mail(plain) and owner_authority_kinds([plain]) == []
     assert _owner_signal_pending(ctx.incoming_messages, tool_ctx.drive_root, "root", set(), 1)
-    assert acknowledge_acceptance_observation(tool_ctx, observed["owner_source_sha256"])
-    assert capture_acceptance_observation(tool_ctx, trace, ctx.incoming_messages) == observed
+    assert _pending_owner_input_kinds(tool_ctx) == []
     assert _end_task_acceptance_fence(tool_ctx, outcome="terminal") and calls[-1]["outcome"] == "terminal"
 
     # Positive counter-direction: a relay carrying an owner quote still holds acceptance open.
@@ -128,9 +106,7 @@ def test_note_only_relay_wakes_without_holding_acceptance_while_quoted_relay_hol
     quoted, _ = write_relay(tool_ctx.drive_root, "root", relay_id="r-quoted", note="Passing owner word",
                             quotes=[owner_quote(tool_ctx.drive_root, row, address="row:1@2026-12-17T20:06:50+00:00#abc")],
                             chat_id=1, teller_task_id="peer-wake", canonical_root=tool_ctx.drive_root)
-    assert owner_authority_kinds([quoted]) == ["relay_entry"]
-    assert not acknowledge_acceptance_observation(tool_ctx, observed["owner_source_sha256"])
-    assert capture_acceptance_observation(tool_ctx, trace, ctx.incoming_messages) == {}
+    assert owner_authority_kinds([quoted]) == ["relay_entry"] == _pending_owner_input_kinds(tool_ctx)
     assert _end_task_acceptance_fence(tool_ctx, outcome="terminal") and calls[-1]["outcome"] == "revision"
 
 
@@ -139,18 +115,17 @@ def test_note_only_relay_wakes_without_holding_acceptance_while_quoted_relay_hol
                                                (None, False), ({"went_to": ""}, False)],
                          ids=["context_only", "handled_by_source_room", "direct_work_reply", "addressed_member_copy"])
 def test_passive_carriage_never_holds_acceptance_but_a_direct_reply_does(case, carriage, passive):
-    """A row another work (or the source room) answers is passive: it neither refuses the source acknowledgement nor
+    """A row another work (or the source room) answers is passive: it is no unread input of this work's and never
     reopens the seal. My human's direct Reply to this work is its input and keeps finalization open, and so does the
     copy of a row that reached this work's tree (a member's copy of a Reply to its root among them): it is no passive
     carriage."""
     from ouroboros.owner_relay import write_relay
 
-    tool_ctx, _tools, ctx, trace, _candidate = case
+    tool_ctx, _tools, ctx, _trace, _candidate = case
     calls = _fence(tool_ctx)
-    observed = capture_acceptance_observation(tool_ctx, trace, ctx.incoming_messages)
     write_relay(tool_ctx.drive_root, "root", relay_id="mail", note="", quotes=[], chat_id=1, teller_task_id="",
                 host_carried=carriage, work_reply=carriage is None)
-    assert bool(acknowledge_acceptance_observation(tool_ctx, observed["owner_source_sha256"])) is passive
+    assert (_pending_owner_input_kinds(tool_ctx) == []) is passive
     assert _end_task_acceptance_fence(tool_ctx, outcome="terminal")
     assert calls[-1]["outcome"] == ("terminal" if passive else "revision")
     assert tool_ctx._loop_mailbox_seen_ids == set()
