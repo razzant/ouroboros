@@ -439,7 +439,7 @@ def test_a_saved_value_that_is_no_list_connects_nothing_and_no_edit_replaces_it(
     saved.write('[{"id": "team",')
     before = config.SETTINGS_PATH.read_bytes()
     body = saved.client.get("/api/skill-sources").json()
-    assert body["sources"] == [] and body["materialized"] and "no source is connected until it is repaired" in body["problem"]
+    assert body["sources"] == [] and body["materialized"] and "none of its sources is connected until it is repaired" in body["problem"]
     assert saved.client.post("/api/skill-sources/builtin", json={"name": "Bundled"}).status_code == 400
     assert config.SETTINGS_PATH.read_bytes() == before
 
