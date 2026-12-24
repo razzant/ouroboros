@@ -81,6 +81,17 @@ def receipt_anchor(root: Any, task_id: str) -> Optional[Tuple[str, bool, Optiona
     return root_id, True, receipt["revision"]
 
 
+def receipt_closed(root: Any, task_id: str) -> bool:
+    """Whether the receipt of this task's tree says ``closed``: addressed as ``receipt_anchor`` is, no body decoded."""
+    anchor = receipt_anchor(root, task_id)
+    if not anchor or not anchor[1]:
+        return False
+    with open_store(root, write=False) as txn:
+        row = txn.conn.execute("SELECT json_extract(body, '$.swarm_receipt.state') FROM task_bodies WHERE task_id = ?",
+                               (anchor[0],)).fetchone()
+    return row is not None and row[0] == "closed"
+
+
 def result_text_at(root: Any, task_id: str, write_seq: int) -> Optional[str]:
     """Fetch just the answer omitted from a display view, only while its source revision still matches."""
     with open_store(root, write=False) as txn:
