@@ -9,7 +9,6 @@ import android.view.*;
 import android.webkit.*;
 import android.widget.*;
 import java.net.HttpURLConnection;
-import java.net.URL;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
@@ -457,7 +456,7 @@ public final class MainActivity extends Activity {
             io.execute(() -> {
                 HttpURLConnection connection = null;
                 try {
-                    connection = (HttpURLConnection) new URL(source).openConnection();
+                    connection = RuntimeClient.open(source);
                     connection.setConnectTimeout(5000); connection.setReadTimeout(30000);
                     String cookies = CookieManager.getInstance().getCookie(source);
                     if (cookies != null) connection.setRequestProperty("Cookie", cookies);

@@ -198,10 +198,6 @@ def _verification(ctx: Any) -> str:
 _SUBJECT_HEAD = "# Task result under review\n\n## What was asked\n\n"
 
 
-def compose_subject(*, ask: str, reply: str, produced: Dict[str, Any], verification: str) -> str:
-    return _SUBJECT_HEAD + ask + "\n\n" + answer_text(reply=reply, produced=produced, verification=verification)
-
-
 def _retained_subject_text(ctx: Any, digest: str) -> str:
     """The exact retained text of this task's result subject ``digest`` (``subject_source``), else ``""``."""
     from ouroboros.artifacts import read_actor_source_bytes, task_artifact_dir_path

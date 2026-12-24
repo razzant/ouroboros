@@ -554,7 +554,7 @@ def reaches_directly(target: Mapping[str, Any], no_proxy: bool = False) -> bool:
     at a loopback address, or with no proxy configured that a client would honor (its mounts need the default
     transport). Only such a client of the person's own server records its connections, so only there can a send be
     cut, and only there does a blank limit queue it (``model_concurrency``)."""
-    from ouroboros.transport_custody import is_loopback_base_url
+    from ouroboros.loopback_http import is_loopback_base_url
 
     url = target.get("base_url")
     if not model_proxy_required():

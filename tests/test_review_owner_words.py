@@ -25,6 +25,7 @@ from ouroboros import owner_words as ow
 from ouroboros.tools.review_helpers import build_goal_section
 from ouroboros.utils import append_jsonl
 from tests._review_substrate_shared import user_text
+from tests._seat_brief import seat_brief
 from tests.test_plan_task_tool import _call, _record, _write
 from tests.test_plan_task_tool import harness as _plan_task_harness
 from tests.review_pool_rosters import set_review_pool
@@ -184,9 +185,8 @@ def test_a_packet_that_cannot_hold_the_plan_says_so_and_still_carries_the_change
 # --- the two-part brief (Part 2 asks the coupling question) ---------------------------------------------
 
 def _two_part_brief(tmp_path, kind: str) -> tuple[str, str]:
-    """One real retrieving seat's two-part brief (``build_two_part_brief``) on a staged repository."""
+    """What the gate sends one retrieving seat on a staged repository, and the words it was to carry."""
     from ouroboros.tools.registry import ToolContext
-    from ouroboros.tools.review_admission import build_two_part_brief
     from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
     from tests.test_review_session_scope_wiring import BRIEF_TASK_ID, _staged_subject
 
@@ -202,8 +202,7 @@ def _two_part_brief(tmp_path, kind: str) -> tuple[str, str]:
                                                    surface="commit_gate", layer="body"))
     seat = {"slot_id": "seat-native", "model": "fixture/model", "route": "api_chat", "retrieves": True}
     words = ow.owner_words_text(ctx)
-    built = build_two_part_brief(frozen, seat, goal="GOAL_SENTINEL", commit_message="fix: login timeout",
-                                 owner_words=words, drive_root=drive, task_id=BRIEF_TASK_ID)
+    built = seat_brief(frozen, seat, ctx=ctx, goal="GOAL_SENTINEL", commit_message="fix: login timeout")
     assert built["parts"] == ["change", "coupling"]
     return built["system"], words
 
