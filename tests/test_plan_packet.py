@@ -2,6 +2,8 @@
 participant receives, in the stated order, and what it is never given."""
 from __future__ import annotations
 
+import pathlib
+
 import pytest
 
 from ouroboros.tools import plan_packet
@@ -35,27 +37,26 @@ def test_the_stable_prompt_scopes_standing_objections_to_plan_revisions_and_tell
 
 
 def test_a_body_plan_carries_the_pack_inline_or_as_mandatory_reads_and_refuses_without_it():
-    inline = plan_packet.build_stable_prompt(checklist_section="x", body=True,
-                                             bible_text="BIBLE BODY", architecture_text="ARCH BODY", design_nav_map="## DESIGN map")
-    assert "## BIBLE.md (constitution" in inline and "BIBLE BODY" in inline and "ARCH BODY" in inline and "## DESIGN map" in inline
-    assert "has no repository tools" in inline
-    retrieving = plan_packet.build_stable_prompt(checklist_section="x", body=True,
-                                                 bible_text="BIBLE BODY", architecture_text="ARCH BODY",
-                                                 bible_locator="/repo/BIBLE.md", architecture_locator="/repo/docs/ARCHITECTURE.md",
-                                                 governance_by_retrieval=True, design_nav_map="## DESIGN map")
-    assert "MANDATORY FULL READS" in retrieving and "/repo/BIBLE.md" in retrieving and "BIBLE BODY" not in retrieving
-    assert "Architecture chapters" not in retrieving  # a single-file book has no chapter list to name
-    chaptered = plan_packet.build_stable_prompt(checklist_section="x", body=True, bible_text="B", architecture_text="A",
-                                                architecture_chapter_locators=("/repo/docs/architecture/01-a.md",
-                                                                               "/repo/docs/architecture/02-b.md"),
-                                                governance_by_retrieval=True)
-    assert "whose text is its entrypoint plus every chapter listed below" in chaptered
-    assert "- `/repo/docs/architecture/01-a.md`\n- `/repo/docs/architecture/02-b.md`\n" in chaptered
+    held = plan_packet.BookSource("docs/architecture/10-a.md", "10. A", "RULES BODY", "holds for every body plan")
+    part = plan_packet.BookSource("docs/architecture/02-b.md", "2. B", "SECTION BODY", "names 1 of the declared files", "Runs")
+    pack = dict(checklist_section="x", body=True, bible_text="BIBLE BODY", books_root="/repo", contracts=(held,), chosen=(part,),
+                gaps=("A NAMED GAP.",), body_map="MAP READ", body_map_unread="MAP NAMED", design_nav_map="## DESIGN map")
+    inline = plan_packet.build_stable_prompt(**pack)
+    for carried in ("## BIBLE.md (constitution", "BIBLE BODY", "RULES BODY", "SECTION BODY", "MAP NAMED", "A NAMED GAP.",
+                    '## `docs/architecture/02-b.md`, section "Runs": names 1 of the declared files', "## DESIGN map"):
+        assert carried in inline, carried
+    assert "has no repository tools" in inline and "MAP READ" not in inline
+    retrieving = plan_packet.build_stable_prompt(**pack, governance_by_retrieval=True)
+    assert "MANDATORY FULL READS" in retrieving and "MAP READ" in retrieving and "A NAMED GAP." in retrieving
+    assert f"- `{pathlib.Path('/repo') / 'BIBLE.md'}`: the constitution\n" in retrieving
+    chapter = pathlib.Path("/repo") / "docs" / "architecture" / "02-b.md"
+    assert f'- `{chapter}`, section "Runs": names 1 of the declared files\n' in retrieving
+    assert not any(text in retrieving for text in ("BIBLE BODY", "RULES BODY", "SECTION BODY"))
     assert "Read relevant original DESIGN sections" in retrieving
     with pytest.raises(plan_packet.PlanPacketError):
-        plan_packet.build_stable_prompt(checklist_section="x", body=True, bible_text="", architecture_text="ARCH")
+        plan_packet.build_stable_prompt(**{**pack, "bible_text": ""})
     with pytest.raises(plan_packet.PlanPacketError):
-        plan_packet.build_stable_prompt(checklist_section="x", body=True, bible_text="B", architecture_text=None)
+        plan_packet.build_stable_prompt(**{**pack, "body_map": ""})
 
 
 def _content(**over):

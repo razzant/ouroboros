@@ -62,13 +62,16 @@ def test_a_managed_session_reads_the_asks_own_books_from_their_copies(monkeypatc
     missing the books stay inline (its transport pages them) and no file of the serving checkout is named for reading.
     Packet and native seats keep their prompts."""
     design = "# DESIGN\n\n## Room\n\nplain\n"
+    needed = plan_packet.BookSource("docs/architecture/01-runtime.md", "1. Runtime", "The needed chapter",
+                                    "owns 1 of the declared files")
     pack = dict(bible_text="Exact constitution", architecture_text="The assembled chapters", design_text=design,
-                design_nav_map=f"Map of {tmp_path / 'docs' / 'DESIGN.md'}", bible_locator=str(tmp_path / "BIBLE.md"),
-                architecture_locator=str(tmp_path / "docs" / "ARCHITECTURE.md"),
-                architecture_chapter_locators=(str(tmp_path / "docs" / "architecture" / "01-runtime.md"),))
+                design_nav_map=f"Map of {tmp_path / 'docs' / 'DESIGN.md'}", books_root=str(tmp_path), contracts=[],
+                chosen=[needed], gaps=[], body_map="Its map, readable here", body_map_unread="Its map, by name")
     monkeypatch.setattr(plan_packet, "body_governance", lambda *_: dict(pack))
-    packet, native, capture = plan_ask.stable_prompts(body=True, system_root=tmp_path, managed_session=True)
-    assert (packet, native) == plan_ask.stable_prompts(body=True, system_root=tmp_path)
+    prompts = plan_ask.stable_prompts(body=True, system_root=tmp_path, managed_session=True)
+    packet, native, capture = prompts.packet, prompts.retrieving, prompts.capture
+    own = plan_ask.stable_prompts(body=True, system_root=tmp_path)
+    assert (packet, native, None) == (own.packet, own.retrieving, own.capture)
     assert "Exact constitution" in packet and "Exact constitution" not in native
     assert f"`{tmp_path / 'BIBLE.md'}`" in native
     books = plan_packet.work_engine_books(capture)
@@ -77,13 +80,14 @@ def test_a_managed_session_reads_the_asks_own_books_from_their_copies(monkeypatc
     placed = {name: f"/staging/scratch/obs-1/w/0123456789abcdef/{name}" for name in books}
     read = plan_packet.work_engine_prompt(capture, placed)
     assert "MANDATORY FULL READS" in read
-    assert f"`{placed['BIBLE.md']}`" in read and f"`{placed['ARCHITECTURE.md']}`" in read
+    assert f"`{placed['BIBLE.md']}`" in read and "Its map, by name" in read
+    assert f"- `{placed['ARCHITECTURE.md']}`, chapter \"1. Runtime\": owns 1 of the declared files\n" in read
     assert f"Source: {placed['DESIGN.md']}." in read and "- Room — lines 3-5" in read  # the map of the copy it opens
-    assert "Exact constitution" not in read and "The assembled chapters" not in read and str(tmp_path) not in read
+    assert not any(text in read for text in ("Exact constitution", "The needed chapter", str(tmp_path)))
     for missing in ("DESIGN.md", "BIBLE.md"):
         inline = plan_packet.work_engine_prompt(capture, {name: path for name, path in placed.items()
                                                           if name != missing})
-        assert "Exact constitution" in inline and "The assembled chapters" in inline and "attached DESIGN" in inline
+        assert "Exact constitution" in inline and "The needed chapter" in inline and "attached DESIGN" in inline
         assert "MANDATORY FULL READS" not in inline and "Navigation only." in inline
         assert str(tmp_path) not in inline and "/staging/" not in inline
 
@@ -461,7 +465,7 @@ def test_a_body_plans_session_reads_its_books_from_the_room_copys_placement(harn
     ctx.task_contract["context_requires_self_body_docs"] = True
     preview = _prepared(harness, ctx, place_copies=False)
     before = preview.delivery["slot_session_tasks"]["sess1"]
-    assert "## BIBLE.md (constitution" in before and "## ARCHITECTURE.md (architecture" in before
+    assert "## BIBLE.md (constitution" in before and "## `docs/ARCHITECTURE.md`: the whole book" in before
     assert work.imports == [] and work.owners == []
     sent = _prepared(harness, ctx)
     [members] = work.imports

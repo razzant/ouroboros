@@ -5,9 +5,11 @@ What one participant receives for one ask, in this order (DESIGN §3):
 1. the STABLE part (``build_stable_prompt``, the system prompt): its role in the
    council, the Plan Review Checklist section verbatim (the one home of what an
    objection is and what may hold), the reply contract, and — for a body plan — the
-   constitutional pack (BIBLE.md and ARCHITECTURE.md inline for a packet seat,
-   mandatory full reads for a retrieving seat, of their copies for a session on a managed
-   work engine: ``work_engine_prompt``) plus the DESIGN navigation map. A
+   constitutional pack: BIBLE.md, the Body Map, the invariants and the frozen contracts
+   whole, then what the Architecture says about the files the plan declares
+   (``plan_sources``), with every absence named. A packet seat gets the texts, a retrieving
+   seat the same list as mandatory full reads (of their copies for a session on a managed
+   work engine: ``work_engine_prompt``), both with the DESIGN navigation map. A
    non-body plan carries no Ouroboros governance and no navigation maps (owner 4.3=A);
 2. the PARTICIPANT part (``participant_layout``, the user content): the task
    objective with its author (``owner_words.objective_author_line``), the owner's
@@ -31,8 +33,10 @@ from __future__ import annotations
 
 import json
 import pathlib
+from collections import Counter
+from dataclasses import dataclass
 from itertools import accumulate
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 
 class PlanPacketError(ValueError):
@@ -99,28 +103,175 @@ _ROLE = (
 _PLAN_MARKER = "## THE PLAN"
 
 
-def body_governance(system_root: Any, read_text: Callable[[pathlib.Path, str], str]) -> dict:
-    """A body plan's pack sources from ONE capture, for packet and retrieving seats alike: BIBLE, the
-    composed Architecture with the paths of the very chapters it composed, and the DESIGN heading map with the
-    text it indexes (``design_text``: a managed work engine's copy, ``work_engine_books``; ``build_stable_prompt``
-    takes the rest). A book that cannot be assembled is a typed ``PlanPacketError``, never an empty or
-    entrypoint-only pack."""
-    from ouroboros.context_layout import design_navigation
-    from ouroboros.reference_books import compose_book, load_reference_book
+# Whatever a body plan changes, its council reads these whole beside BIBLE: a plan can contradict an invariant or a
+# frozen contract without naming it (Plan Review Checklist, "governance").
+CONTRACT_CHAPTERS = ("docs/architecture/10-key-invariants.md", "docs/architecture/11-frozen-contracts-v1.md")
 
-    root = pathlib.Path(system_root)
+
+@dataclass(frozen=True)
+class BookSource:
+    """One piece of the reference books a body plan's council reads: a chapter whole or, with ``section``, a part of it."""
+
+    path: str      # in the repository
+    chapter: str   # the chapter's title: how a composed copy holds it
+    text: str
+    why: str
+    section: str = ""
+    parts: tuple = ()  # a chapter's own sections that name a declared file, for a packet too small for it whole
+
+
+def _body_path(root: pathlib.Path, declared: Any) -> str:
+    """A declared path as the body's repository spells it. A plan may name a file of a candidate or a clone by its full
+    path: the longest tail whose folder the installed body has is that file's place in the body."""
+    from ouroboros.tools.plan_evidence import _split_selector
+
+    parts = [part for part in _split_selector(str(declared or "").strip())[0].replace("\\", "/").split("/")
+             if part not in ("", ".") and not part.endswith(":")]
+    tails = ["/".join(parts[at:]) for at in range(len(parts))]
+    return next((tail for tail in tails if (root / tail).exists() or ("/" in tail and (root / tail).parent.is_dir())),
+                "/".join(parts))
+
+
+def plan_sources(root: pathlib.Path, architecture: Any, handbook: Any, manifest: Any,
+                 affected_paths: Iterable[Any]) -> tuple[list[BookSource], list[BookSource], list[str]]:
+    """``(contracts, chosen, unanswered)``: ``CONTRACT_CHAPTERS``; what the books say about the files a plan declares, in
+    the order a small window keeps it; the declared paths they say nothing about. A file's owning chapter comes first,
+    whole: the first manual ``ouroboros/domains.toml`` ``[references]`` names for it, which the host also names when a
+    mind reads that file. Then the sections of other Architecture chapters that name a declared file, the match a
+    packet reviewer of a change gets (``governance_context._architecture_units``). The declared paths choose, never
+    the plan's prose. A book of one physical file has nothing to choose from: it is the one contract."""
+    from ouroboros.tools.governance_context import _architecture_units, _mentions, _touched_names
+
+    if architecture.legacy:
+        entry = architecture.entrypoint
+        return [BookSource(entry.source_path, "", entry.text, "the whole book: it is one file")], [], []
+    chapters = {chapter.source_path: chapter for book in (architecture, handbook) if book is not None and not book.legacy
+                for chapter in book.chapters}
+    paths = [path for path in dict.fromkeys(_body_path(root, raw) for raw in affected_paths or ()) if path]
+    owners = {path: next((manual for manual in (manifest.manuals_for(path) if manifest else ()) if manual in chapters), "")
+              for path in paths}
+    # A folder's own name is a common word ("gateway"), so only files are looked up by name.
+    names = {path: _touched_names([path]) for path in paths if not (root / path).is_dir()}
+    units, _skipped = _architecture_units(architecture.chapters, [group for found in names.values() for group in found],
+                                          resident_selectable=False)
+
+    def section(unit: tuple) -> BookSource:
+        (is_listing, *_order), address, text, _reason = unit
+        path, title = address.split("#", 1)
+        named = sum(bool(_mentions(text, group)[0]) for group in names.values())
+        said = "its lines name" if is_listing else "names"  # a listing gives only its lines that name a file
+        return BookSource(path, chapters[path].headings[0].title, text, f"{said} {named} of the declared files",
+                          "" if is_listing else title)
+
+    sections = [section(unit) for unit in units]
+    whole = [path for path, _count in Counter(filter(None, owners.values())).most_common() if path not in CONTRACT_CHAPTERS]
+    chosen = [BookSource(path, chapters[path].headings[0].title, chapters[path].text,
+                         f"owns {sum(owner == path for owner in owners.values())} of the declared files",
+                         parts=tuple(part for part in sections if part.path == path)) for path in whole]
+    chosen += [part for part in sections if part.path not in (*whole, *CONTRACT_CHAPTERS)]
+    contracts = [BookSource(path, chapters[path].headings[0].title, chapters[path].text, "holds for every body plan")
+                 for path in CONTRACT_CHAPTERS if path in chapters]
+    return contracts, chosen, [path for path in paths if not owners[path] and not any(
+        _mentions(part.text, names.get(path, ()))[0] for part in sections)]
+
+
+def body_governance(system_root: Any, read_text: Callable[[pathlib.Path, str], str],
+                    affected_paths: Iterable[Any] = ()) -> dict:
+    """A body plan's pack sources from ONE capture, for packet and retrieving seats alike: BIBLE, the Body Map, what
+    the books say about the declared files (``plan_sources``), the composed Architecture (a managed work engine's copy,
+    ``work_engine_books``) and the DESIGN heading map with the text it indexes. An Architecture that cannot be assembled
+    is a typed ``PlanPacketError``, never an empty pack; any other missing source is named in ``gaps``."""
+    from ouroboros.code_intelligence_architecture import load_domain_manifest
+    from ouroboros.context_layout import design_navigation
+    from ouroboros.reference_books import body_map, compose_book, load_reference_book
+
+    root, gaps = pathlib.Path(system_root), []
     try:
         book = load_reference_book(root, "architecture")
     except (OSError, ValueError, KeyError) as exc:
         raise PlanPacketError(f"a body plan's pack requires ARCHITECTURE.md; its book could not be assembled ({exc})"
                               ) from exc
+    handbook = manifest = None
+    if not book.legacy:  # a book of one physical file is carried whole: nothing to choose, no owner to look up
+        try:
+            handbook = load_reference_book(root, "development")
+        except (OSError, ValueError, KeyError) as exc:
+            gaps.append(f"The engineering handbook `docs/DEVELOPMENT.md` could not be assembled ({exc}).")
+        try:
+            manifest = load_domain_manifest(root)
+        except (OSError, ValueError, KeyError) as exc:
+            gaps.append(f"The table of owning chapters could not be read ({exc}): only sections that name a declared "
+                        "file were chosen.")
+        held = {chapter.source_path for chapter in book.chapters}
+        gaps += [f"This body's Architecture holds no `{path}`." for path in CONTRACT_CHAPTERS if path not in held]
+    contracts, chosen, unanswered = plan_sources(root, book, handbook, manifest, affected_paths)
+    if unanswered:
+        gaps.append("No chapter owns or names these declared paths: " + ", ".join(f"`{path}`" for path in unanswered) + ".")
     design = read_text(root, "docs/DESIGN.md") or None
     return {"bible_text": read_text(root, "BIBLE.md") or None, "architecture_text": compose_book(book) or None,
-            "bible_locator": str(root / "BIBLE.md"), "architecture_locator": str(root / "docs" / "ARCHITECTURE.md"),
-            # The reader's own path form: native separators, so a Windows seat is handed a path it can open.
-            "architecture_chapter_locators": tuple(str(root.joinpath(*chapter.source_path.split("/")))
-                                                   for chapter in book.chapters),
+            "books_root": str(root), "contracts": contracts, "chosen": chosen, "gaps": gaps,
+            "body_map": body_map(book, handbook)[0].text, "body_map_unread": body_map(book, handbook, readable=False)[0].text,
             "design_nav_map": design_navigation(design, source=str(root / "docs/DESIGN.md")), "design_text": design}
+
+
+def reading_chars(pack: Mapping[str, Any]) -> int:
+    """What a retrieving seat's prompt orders it to read in full, in characters."""
+    return len(pack.get("bible_text") or "") + sum(
+        len(source.text) for source in (*pack.get("contracts", ()), *pack.get("chosen", ())))
+
+
+def fit_sources(chosen: Sequence[BookSource], tokens: Optional[int]) -> tuple[list[BookSource], list[BookSource]]:
+    """``(inline, left out)`` of the chosen sources within ``tokens`` (``None``: no bound), in their order. A chapter too
+    large for what is left gives its sections that name a declared file, and is itself named as left out."""
+    from ouroboros.utils import estimate_tokens
+
+    inline, left_out, queue = [], [], list(chosen)
+    while queue:
+        source = queue.pop(0)
+        cost = estimate_tokens(source.text)
+        if tokens is None or cost <= tokens:
+            inline.append(source)
+            tokens = None if tokens is None else tokens - cost
+        else:
+            left_out.append(source)
+            queue[:0] = source.parts
+    return inline, left_out
+
+
+def _address(source: BookSource, *, books_root: str = "", composed: str = "") -> str:
+    """Where a reader finds one source: its file (the reader's own separators), or its chapter in a composed copy."""
+    where = f"`{composed}`, chapter \"{source.chapter}\"" if composed and source.chapter else (
+        f"`{composed or (pathlib.Path(books_root).joinpath(*source.path.split('/')) if books_root else source.path)}`")
+    return where + (f", section \"{source.section}\"" if source.section else "")
+
+
+def _pack_reads(*, bible_locator: str, sources: Sequence[BookSource], gaps: Sequence[str], body_map: str,
+                books_root: str, composed: str) -> str:
+    """The pack of a seat with tools: what it reads in full, and the map for everything else."""
+    rows = "".join(f"- {_address(source, books_root=books_root, composed=composed)}: {source.why}\n" for source in sources)
+    beyond = (f"In your copy the whole architecture is one file, `{composed}`: a chapter begins at its title below. The "
+              "other documents the map names are not on this engine; name the one you lack in your answer, and the "
+              "author can attach it to the next ask." if composed else
+              f"Every path below lies under `{books_root}`.")
+    return ("## Governance pack (this plan touches Ouroboros's own body) — MANDATORY FULL READS\n\n"
+            "You are a retrieving participant: before judging, read each of these in full with your own tools. A packet "
+            "participant receives the same texts inline (same pack, same authority).\n\n"
+            f"- `{bible_locator}`: the constitution\n{rows}" + "".join(f"\n{gap}\n" for gap in gaps)
+            + "\nThe rest of the books is one read away. The map says what each chapter is about: open any other chapter "
+            f"your judgment rests on, and say in your answer what you judged unread. {beyond}\n\n{body_map}\n\n---\n")
+
+
+def _pack_texts(*, bible_text: str, inline: Sequence[BookSource], left_out: Sequence[BookSource], gaps: Sequence[str],
+                body_map: str) -> str:
+    """The pack of a seat without repository tools: the texts themselves, and by name everything that is not here."""
+    texts = "".join(f"## {_address(source)}: {source.why}\n\n{source.text}\n\n---\n" for source in inline)
+    absent = ([f"Left out of this packet for room: {'; '.join(_address(source) for source in left_out)}."] if left_out else [])
+    return (f"## BIBLE.md (constitution — this plan touches Ouroboros's own body)\n\n{bible_text}\n\n---\n"
+            "## What Ouroboros's books say about this plan\n\nBelow are the chapters every body plan is held to, then what "
+            "the books say about the files this plan declares, then the map of everything else. A chapter the map names "
+            "and this packet does not carry was not delivered: when your judgment rests on one, leave that judgment "
+            "open and name the chapter in your answer; the author can attach it to the next ask.\n"
+            + "".join(f"\n{line}\n" for line in (*absent, *gaps)) + f"\n---\n{texts}{body_map}\n\n---\n")
 
 
 def build_stable_prompt(
@@ -128,17 +279,23 @@ def build_stable_prompt(
     checklist_section: str,
     body: bool,
     bible_text: Optional[str] = None,
-    architecture_text: Optional[str] = None,
-    bible_locator: str = "BIBLE.md",
-    architecture_locator: str = "docs/ARCHITECTURE.md",
-    architecture_chapter_locators: Sequence[str] = (),
+    bible_locator: str = "",
+    books_root: str = "",
+    composed: str = "",
+    contracts: Sequence[BookSource] = (),
+    chosen: Sequence[BookSource] = (),
+    gaps: Sequence[str] = (),
+    body_map: str = "",
+    body_map_unread: str = "",
+    inline_tokens: Optional[int] = None,
     governance_by_retrieval: bool = False,
     managed_session: bool = False,
     design_nav_map: Optional[str] = None,
 ) -> str:
-    """The byte-stable part of every delivery of one plan (role, checklist, reply
-    contract, the body pack). A body plan without BIBLE.md or ARCHITECTURE.md text is a
-    typed ``PlanPacketError``: the pack is never silently incomplete."""
+    """The byte-stable part of every delivery of one plan revision (role, checklist, reply contract, the body pack).
+    ``inline_tokens`` bounds what a packet carries of the chosen sources; ``composed`` is a managed work engine's one
+    copy of the Architecture. A body plan without BIBLE.md or any Architecture text is a typed ``PlanPacketError``:
+    the pack is never silently incomplete."""
     parts = [
         _ROLE + "\n\n"
         f"## Reply contract\n\n{PLAN_REPLY_CONTRACT}\n---\n",
@@ -150,25 +307,16 @@ def build_stable_prompt(
     if body:
         if not bible_text:
             raise PlanPacketError("a body plan's pack requires BIBLE.md; none supplied")
-        if not architecture_text:
+        if not body_map or not (contracts or chosen or gaps):
             raise PlanPacketError("a body plan's pack requires ARCHITECTURE.md; none supplied")
         if governance_by_retrieval and not managed_session:
-            # The entrypoint of a chaptered book is its map and membership list; the book is its chapters.
-            chapters = "".join(f"- `{locator}`\n" for locator in architecture_chapter_locators)
-            parts.append(
-                "## Governance pack (this plan touches Ouroboros's own body) — MANDATORY FULL READS\n\n"
-                "You are a retrieving participant: before judging, read BOTH documents in full with your own "
-                f"tools — the constitution `{str(bible_locator or 'BIBLE.md').strip()}` and the architecture "
-                f"reference `{str(architecture_locator or 'docs/ARCHITECTURE.md').strip()}`"
-                + (", whose text is its entrypoint plus every chapter listed below" if chapters else "")
-                + ". A packet participant receives them inline; you receive them by retrieval (same pack, same "
-                "authority).\n" + (f"\nArchitecture chapters, in book order:\n{chapters}" if chapters else "")
-                + "\n---\n"
-            )
+            parts.append(_pack_reads(
+                bible_locator=bible_locator or str(pathlib.Path(books_root) / "BIBLE.md"), sources=(*contracts, *chosen),
+                gaps=gaps, body_map=body_map_unread if composed else body_map, books_root=books_root, composed=composed))
         else:
-            parts.append(f"## BIBLE.md (constitution — this plan touches Ouroboros's own body)\n\n{bible_text}\n\n---\n")
-            parts.append("## ARCHITECTURE.md (architecture and data flow — inline, in full, for a plan that changes "
-                         f"Ouroboros's own body)\n\n{architecture_text}\n\n---\n")
+            inline, left_out = fit_sources(chosen, inline_tokens)
+            parts.append(_pack_texts(bible_text=bible_text, inline=(*contracts, *inline), left_out=left_out, gaps=gaps,
+                                     body_map=body_map_unread))
         if design_nav_map:
             parts.append("\n" + design_nav_map + "\n")
             parts.append(
@@ -199,11 +347,10 @@ def work_engine_prompt(capture: Mapping[str, Any], placed: Mapping[str, str]) ->
     from ouroboros.context_layout import design_navigation
 
     design, books = capture.get("design_text"), work_engine_books(capture)
-    fields = {key: value for key, value in capture.items() if key != "design_text"}
+    fields = {key: value for key, value in capture.items() if key not in ("design_text", "architecture_text")}
     if books and all(placed.get(name) for name in books):
         return build_stable_prompt(
-            **{**fields, "bible_locator": placed.get("BIBLE.md"), "architecture_locator": placed.get("ARCHITECTURE.md"),
-               "architecture_chapter_locators": (),
+            **{**fields, "bible_locator": placed["BIBLE.md"], "composed": placed["ARCHITECTURE.md"],
                "design_nav_map": design_navigation(design, source=placed.get("DESIGN.md") or "docs/DESIGN.md")},
             body=True, governance_by_retrieval=True)
     navigation = design_navigation(design, source="docs/DESIGN.md", disclosure="Navigation only.")

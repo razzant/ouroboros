@@ -279,10 +279,21 @@ def _task_objective(ctx: Any) -> str:
     return objective
 
 
-def stable_prompts(*, body: bool, system_root: pathlib.Path, managed_session: bool = False) -> tuple[Any, ...]:
-    """One governance capture: the packet and retrieving prompts and, for a body plan whose session seats run on a
-    managed work engine, that capture itself, whose books those seats read from their copies
-    (``plan_packet.work_engine_books`` and ``work_engine_prompt``)."""
+@dataclass(frozen=True)
+class StablePrompts:
+    """The stable part of one ask's deliveries, from one governance capture."""
+
+    packet: str
+    retrieving: str
+    reading_chars: int = 0  # what the retrieving prompt orders its seat to read in full
+    capture: Optional[Mapping[str, Any]] = None  # a managed work engine's: its books and its prompt come from it
+
+
+def stable_prompts(*, body: bool, system_root: pathlib.Path, managed_session: bool = False,
+                   affected_paths: Any = (), inline_tokens: Optional[int] = None) -> StablePrompts:
+    """The packet and retrieving prompts of one ask and, for a body plan whose session seats run on a managed work
+    engine, the capture those seats read as copies (``plan_packet.work_engine_books`` and ``work_engine_prompt``).
+    ``affected_paths`` choose what the pack holds; ``inline_tokens`` bounds how much of it a packet carries."""
     from ouroboros.tools.review_checklist import load_checklist_section
 
     try:
@@ -290,11 +301,25 @@ def stable_prompts(*, body: bool, system_root: pathlib.Path, managed_session: bo
     except Exception as exc:
         log.warning("Could not load the Plan Review Checklist section: %s", exc)
         checklist = ""
-    pack = dict(plan_packet.body_governance(system_root, _governance_text)) if body else {}
-    design = pack.pop("design_text", None)
-    prompts = tuple(plan_packet.build_stable_prompt(checklist_section=checklist, body=body, governance_by_retrieval=retrieve,
-                                                    **pack) for retrieve in (False, True))
-    return (*prompts, {"checklist_section": checklist, "design_text": design, **pack}) if body and managed_session else prompts
+    if not body:
+        return StablePrompts(*[plan_packet.build_stable_prompt(checklist_section=checklist, body=False)] * 2)
+    pack = dict(plan_packet.body_governance(system_root, _governance_text, affected_paths))
+    fields = {"checklist_section": checklist, **{key: value for key, value in pack.items()
+                                                 if key not in ("design_text", "architecture_text")}}
+    return StablePrompts(
+        plan_packet.build_stable_prompt(**fields, body=True, inline_tokens=inline_tokens),
+        plan_packet.build_stable_prompt(**fields, body=True, governance_by_retrieval=True),
+        plan_packet.reading_chars(pack), {"checklist_section": checklist, **pack} if managed_session else None)
+
+
+def _governance_room(slots: List[Any]) -> Optional[int]:
+    """How much of the books a packet may carry beyond what every body plan is held to: the change review's share of the
+    smallest packet window in this ask, so one text serves its packet seats. ``None`` with no packet seat."""
+    from ouroboros.runtime_limits import REVIEW_GOVERNANCE_INLINE_SHARE
+    from ouroboros.tools.plan_review_runtime import packet_input_limits
+
+    limits = packet_input_limits(slots)
+    return int(min(limits.values()) * REVIEW_GOVERNANCE_INLINE_SHARE) if limits else None
 
 
 def _prior_transcript(state_root: pathlib.Path, task_id: str, participant_row: Mapping[str, Any]) -> Optional[List[Dict[str, Any]]]:
@@ -417,7 +442,9 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
 
         # Managed: a session seat reads copies placed where the work engine runs, once the ask is admitted (below).
         managed = any(slot_is_session(s) for s in slots) and work_domain.managed()
-        system_prompt, session_prompt, *work = stable_prompts(body=body, system_root=system_root, managed_session=managed)
+        prompts = stable_prompts(body=body, system_root=system_root, managed_session=managed,
+                                 affected_paths=(revision or {}).get("affected_paths"),
+                                 inline_tokens=_governance_room(slots) if body else None)
     except plan_packet.PlanPacketError as exc:
         raise PlanAskRefused("TOOL_ERROR", f"ERROR: PLAN_ASK_PACK_INCOMPLETE: {exc}. Nothing was written.") from exc
     contents, seams, session_tasks, slot_messages, session_threads, continued = {}, {}, {}, {}, {}, {}
@@ -439,7 +466,7 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
                 ctx, record, revision, participant, message=message, manifest=manifest, dialogue_section=dialogue_section,
                 legacy=legacy, state_root=state_root, task_id=task_id, objective_author=author,
                 snapshot_section=snapshot_section, managed_preview=managed and admitting)
-            session_tasks[sid] = _session_task_text(frame if slot_is_session(participant.slot) else session_prompt,
+            session_tasks[sid] = _session_task_text(frame if slot_is_session(participant.slot) else prompts.retrieving,
                                                     contents[sid], str(active_root))
             _ask, prior = plan_delivery.last_answer_row(record, sid)
             if prior is not None and slot_is_session(participant.slot) and prior.get("review_thread_id"):
@@ -451,13 +478,13 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
                     # continued from an earlier ask carries the CURRENT one, so the governance pack
                     # reaches it the moment the plan becomes a body plan (DESIGN §3, Q4=A).
                     if transcript and str(transcript[0].get("role") or "") == "system":
-                        transcript = [{"role": "system", "content": system_prompt}, *transcript[1:]]
+                        transcript = [{"role": "system", "content": prompts.packet}, *transcript[1:]]
                     slot_messages[sid] = [*transcript, {"role": "user", "content": contents[sid]}]
                     continued[sid] = True
             one = dialogue_slot_inputs(
-                [participant.slot], system_prompt=system_prompt, user_content=contents[sid], session_task=session_tasks[sid],
+                [participant.slot], system_prompt=prompts.packet, user_content=contents[sid], session_task=session_tasks[sid],
                 manifest=manifest, slot_messages={sid: slot_messages[sid]} if sid in slot_messages else {},
-                native_mandatory_chars=len(system_prompt) + len(contents[sid]), data_root=state_root,
+                native_mandatory_chars=len(prompts.retrieving) + prompts.reading_chars + len(contents[sid]), data_root=state_root,
                 session_root=str(active_root), task_id=task_id, session_limits={sid: limits[sid]} if sid in limits else {},
                 output_contract=plan_packet.PLAN_REPLY_CONTRACT, room=room, seams=seams[sid])
             for key in ("slot_messages", "slot_session_tasks", "slot_prompt_chars", "dialogue_delivery", "continuation_restarted"):
@@ -467,7 +494,7 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
                 merged["request_policy"] = one.get("request_policy") or merged["request_policy"]
 
     room = RoomReading(manifest["own_dialogue"], managed=managed)
-    deliver(participants, manifest, room, plan_packet.work_engine_prompt(work[0], {}) if work else session_prompt)
+    deliver(participants, manifest, room, plan_packet.work_engine_prompt(prompts.capture, {}) if prompts.capture else prompts.retrieving)
     bound = pathlib.Path(body_candidate.descriptor(ctx)["path"]).resolve(strict=False) if body_candidate.is_bound(ctx) else None
     if bound is not None and bound != pathlib.Path(active_root):  # native seats read it from the request, not the live binding
         merged["request_policy"]["native_candidate_root"] = str(bound)
@@ -475,7 +502,7 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
         merged["request_policy"]["plan_attachment_sources"] = {"root": str(state_root), "refs": refs}
     for sid in merged["continuation_restarted"]:
         continued.pop(sid, None)
-    fanout = plan_fanout_inputs(slots, prompt_chars=max([len(system_prompt) + len(c) for c in contents.values()] or [0]),
+    fanout = plan_fanout_inputs(slots, prompt_chars=max([len(prompts.packet) + len(c) for c in contents.values()] or [0]),
                                 slot_prompt_chars=merged["slot_prompt_chars"], packet_sizing=packet_sizing)
     reading = plan_delivery.reading_seats(record, participants)  # a writable seat still reading an earlier ask
     callable_slots = [slot for slot in fanout.get("callable_slots") or [] if str(slot.slot_id) not in reading]
@@ -488,7 +515,7 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
                              + "; ".join(f"{sid}: {why}" for sid, why in not_sendable.items()) + ". Nobody was called.",
                              attempt={"kind": "no_route", "ask": copy.deepcopy(ask), "participants": [p.seat_id for p in participants],
                                       "not_sendable": dict(not_sendable)})
-    admission = plan_wave_budget_gate(ctx, callable_slots, merged["slot_prompt_chars"], len(system_prompt))
+    admission = plan_wave_budget_gate(ctx, callable_slots, merged["slot_prompt_chars"], len(prompts.packet))
     if admission is not None:
         fence, remedy = review_wave_binding_fence(admission)
         auth = admission.get("reason") == "billing_authority_unavailable"
@@ -500,12 +527,13 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
     if managed and place_copies and readers:  # only the seats the admitted ask sends, then fitted to what was placed
         manifest, books = session_copies(state_root, task_id, manifest, str(active_root),
                                          [slot for slot in callable_slots if str(slot.slot_id) in readers],
-                                         plan_packet.work_engine_books(work[0]) if work else {})
+                                         plan_packet.work_engine_books(prompts.capture) if prompts.capture else {})
         deliver([p for p in participants if p.seat_id in readers], manifest, room.located(manifest["own_dialogue"]),
-                plan_packet.work_engine_prompt(work[0], books) if work else session_prompt, admitting=False)
+                plan_packet.work_engine_prompt(prompts.capture, books) if prompts.capture else prompts.retrieving,
+                admitting=False)
     return PreparedAsk(
         ask_id=ask_id, retry_key=retry_key, participants=participants, callable=callable_slots, not_sendable=not_sendable,
-        system_prompt=system_prompt, session_prompt=session_prompt, contents=contents, session_tasks=session_tasks,
+        system_prompt=prompts.packet, session_prompt=prompts.retrieving, contents=contents, session_tasks=session_tasks,
         delivery=merged, session_threads=session_threads, continued=continued, manifest=manifest, message=message,
         attach=list(attach or []), reviewer_effort=str(reviewer_effort or ""), body=body, body_first_ask=body_first,
         system_root=system_root, active_root=active_root, panel=panel)

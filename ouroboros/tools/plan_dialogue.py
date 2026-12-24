@@ -604,7 +604,8 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
     seat's first send, a session seat's prompt plus the instruction room it keeps (a writable
     seat's own checking instructions are written at dispatch).
     """
-    from ouroboros.tools.plan_review_runtime import PLAN_REVIEW_MAX_TOKENS, ROOM_SNAPSHOT_ROLE, slot_retrieves, slot_is_session
+    from ouroboros.tools.plan_review_runtime import (
+        PLAN_REVIEW_MAX_TOKENS, ROOM_SNAPSHOT_ROLE, packet_input_limits, slot_retrieves, slot_is_session)
     from ouroboros.tools.review_brief_coupling import SESSION_INLINE_DIFF_CEILING_CHARS
     from ouroboros.tools.review_synthesis import build_plan_review_messages, per_slot_input_token_limits
     from ouroboros.tools.plan_packet import plan_user_stable_len
@@ -620,9 +621,7 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
     own = manifest.get("own_dialogue") or {}
     room = room or RoomReading(own)
     messages, tasks, lengths, coverage, restarted = dict(slot_messages), {}, {}, {}, {}
-    api = [slot for slot in slots if not slot_retrieves(slot)]
-    limits = per_slot_input_token_limits([s.model for s in api], output_reserve=PLAN_REVIEW_MAX_TOKENS,
-                                       tokenizer_margin=155_000, slots=api)
+    limits = packet_input_limits(slots)
     # What each retrieving reviewer may read of the room: the snapshot declared as an OBSERVED
     # source (never a required manifest, which would order multi-MB reads), so the host's or
     # the harness journal's fold records per-reviewer coverage as a fact.
@@ -714,7 +713,7 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
             coverage[sid]["delivery"] = ("delegated_session" if slot_is_session(slot) else
                                          "native_retrieving" if slot_retrieves(slot) else "packet")
     return {"slot_messages": messages, "slot_session_tasks": tasks, "slot_prompt_chars": lengths,
-            "packet_sizing": {slot.slot_id: (slot, limits[slot.slot_id]) for slot in api},
+            "packet_sizing": {slot.slot_id: (slot, limits[slot.slot_id]) for slot in slots if slot.slot_id in limits},
             "dialogue_delivery": coverage, "continuation_restarted": restarted,
             "native_mandatory_read_chars": native_mandatory_chars,
             "request_policy": {"output_contract": contract,

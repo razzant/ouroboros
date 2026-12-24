@@ -432,7 +432,7 @@ def test_a_declared_new_source_file_is_a_body_plan_before_it_exists(harness):
     revision = _record(harness)["revisions"][0]
     assert revision["body"] is True and "affected_paths" in revision["body_note"] and str(target) in revision["body_note"]
     system_prompt = _user_text(sub.calls[0]["request"].slot_messages["s1"][0]["content"])
-    assert "## BIBLE.md (constitution" in system_prompt and "## ARCHITECTURE.md" in system_prompt
+    assert "## BIBLE.md (constitution" in system_prompt and "## `docs/ARCHITECTURE.md`" in system_prompt
 
 
 def test_reading_a_repository_file_is_not_changing_it(harness):
