@@ -247,7 +247,12 @@ def low_unasked(plan, usage, rows, read=lambda: False) -> bool:
         plan.low_room is None or _low_room(plan, record, ratio, rows if plan.low_start else None) > plan.low_room)
 
 
-NANO_STEP_KEY = "_nano_step"  # the models a round's last step asks in Nano, by decision
+NANO_STEP_KEY = "_nano_step"  # the routes a round's last step asks in Nano, by decision
+
+
+def step_route(plan) -> str:
+    """The name that step keeps a route by: its model on this very account, for one model may have another window on each."""
+    return str(getattr(plan, "route_fp", "") or getattr(plan, "model", ""))
 
 
 def last_step(limit_ctx, tools) -> bool:
@@ -265,7 +270,7 @@ def last_step(limit_ctx, tools) -> bool:
     if renew_after_refusal(limit_ctx, tools, before_nano=True):
         usage.pop(NANO_STEP_KEY, None)  # the other models too are judged anew, by the shorter view
     else:
-        usage[NANO_STEP_KEY] = [*usage.get(NANO_STEP_KEY, ()), limit_ctx.active_model]
+        usage[NANO_STEP_KEY] = [*usage.get(NANO_STEP_KEY, ()), step_route(slot.context_fit_plan)]
         if REQUIRED_BOOK_UNFIT_KEY not in usage:  # a handbook is its owner's to resolve: that round goes again for its cards alone
             loop._rebind_context_fit_plan(slot.context_fit_plan, tools, limit_ctx.messages, model=limit_ctx.active_model, start_mode=slot.active_context_mode,
                                           use_local=limit_ctx.active_use_local, tool_schemas=limit_ctx.tool_schemas)
@@ -274,9 +279,9 @@ def last_step(limit_ctx, tools) -> bool:
     return True
 
 
-def nano_follows(usage, plan, mode, model) -> bool:
+def nano_follows(usage, plan, mode) -> bool:
     """Whether a route its size stopped above Nano still has the round's last step ahead of it: the same request in Nano."""
-    return "nano" not in (mode, getattr(plan, "preferred_mode", "nano")) and model not in usage.get(NANO_STEP_KEY, ())
+    return "nano" not in (mode, getattr(plan, "preferred_mode", "nano")) and step_route(plan) not in usage.get(NANO_STEP_KEY, ())
 
 
 def leave_nano(ctx) -> None:
@@ -286,7 +291,7 @@ def leave_nano(ctx) -> None:
     from ouroboros.capability_evidence import is_known
     from ouroboros.loop_model_call import _route_now
 
-    if ctx.active_context_mode != "nano" or ctx.active_model in ctx.accumulated_usage.get(NANO_STEP_KEY, ()):
+    if ctx.active_context_mode != "nano" or step_route(ctx.context_fit_plan) in ctx.accumulated_usage.get(NANO_STEP_KEY, ()):
         return
     plan = ctx.context_fit_plan
     route = dict(model=ctx.active_model, use_local=ctx.active_use_local, model_role=ctx.model_role or getattr(plan, "model_role", "") or "main")

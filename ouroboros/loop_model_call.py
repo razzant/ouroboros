@@ -49,7 +49,7 @@ from ouroboros.transcript_prefix import (count_processed_send, forget_attempt_pr
                                          rewrite_view, with_attempt_prefix)
 from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed, invalidate_task_cache_splits
 from ouroboros.window_learning import (ASKED, NANO_STEP_KEY, emit_physical_mode as _emit_physical_mode, fit_route_tool_ceiling as _fit_route_tool_ceiling,
-                                       HEARD, holds_low_start, in_nano, leave_nano, nano_follows, note_nano, only_long, past_estimate, route_schema_trials)
+                                       HEARD, holds_low_start, in_nano, leave_nano, nano_follows, note_nano, only_long, past_estimate, route_schema_trials, step_route)
 
 
 log = logging.getLogger("ouroboros.loop")
@@ -236,9 +236,10 @@ def _run_cross_model_fallback_chain(
 
     def in_order():
         yield from rows
-        if long:  # asked in Nano by decision: after the acting route's own last step, or here where another refusal stopped that one
-            accumulated_usage[NANO_STEP_KEY] = [*accumulated_usage.get(NANO_STEP_KEY, ()), *(row[0] for row in long)]
-            yield from () if ahead else long
+        while long:  # asked in Nano by decision: after the acting route's own last step, or here where another refusal stopped that one
+            row, *routes = long.pop(0)
+            accumulated_usage[NANO_STEP_KEY] = [*accumulated_usage.get(NANO_STEP_KEY, ()), *routes]
+            if not ahead: yield row
     for index, (fallback_model, fallback_role, fallback_use_local, is_primary) in enumerate(in_order()):
         binding = route_binding(fallback_model, fallback_use_local, fallback_role, overrides=waiter.overrides if waiter else None)
         if recovering_output and not output_recovery.fallback_untried(accumulated_usage, binding):
@@ -253,10 +254,11 @@ def _run_cross_model_fallback_chain(
         previous = (f" after the request to {skip['route']} was not sent." if skip else
                     fallback_reason_text(accumulated_usage, previous_model, previous_use_local, entry=not tried, fresh=fresh))
         _disclose_unknown(messages, "The previous attempt ended without a usable answer; the host is trying a configured alternative.")
-        rest, last = [*rows, *long][index + 1:], binding[0] in accumulated_usage.get(NANO_STEP_KEY, ())
+        rest = [*rows[index + 1:], *(row for row, *_routes in long)]
         defer = (ahead or recovering_output or task_type == "presence" or _own_wait() or _asks_owner()
                  or _route_follows(sendable_routes(accumulated_usage, rest, waiter, round_idx, recovery)))
         candidate_call = prepare(binding[0], binding[1], fallback_role, is_primary, facts, checked=binding[2], defer=defer, rest=rest)
+        last = (route := step_route(candidate_call.context_fit_plan)) in accumulated_usage.get(NANO_STEP_KEY, ())
         if (recovering_output and not output_recovery.fallback_untried(accumulated_usage, output_recovery.binding(candidate_call))
                 or last and candidate_call.active_context_mode != "nano"):  # Nano makes no room there: nothing new to ask
             restore_acting_view()
@@ -285,8 +287,8 @@ def _run_cross_model_fallback_chain(
                 fresh=fresh, keep_request_refusal=keep_refusal)
             # an unsent end over a sent earlier variant: no "was not sent", and no verdict over the routes that answered
             mixed = bool(not skip and fresh and not candidate_failure and any(map(mixed_call, accumulated_usage.get("llm_call_refs", ())[first_ref:])))
-            if candidate_call.active_context_mode != "nano" and accumulated_usage.get("_last_llm_error_kind") == "context_overflow":
-                long.append((binding[0], *rows[index][1:]))
+            if index < len(rows) and candidate_call.active_context_mode != "nano" and accumulated_usage.get("_last_llm_error_kind") == "context_overflow":
+                long.append((rows[index], route, step_route(candidate_call.context_fit_plan)))  # as it was prepared, and as its answer or a card left it
             if skip:
                 skip = skipped[asked] = {**skip, "route": asked, "model": fallback_model}  # asked again in Nano, a route keeps one row, the last
             elif not mixed:
@@ -349,6 +351,7 @@ def _run_cross_model_fallback_chain(
         local = resumed.get("use_local", override.get("use_local", getattr(failed, "active_use_local", active_use_local)))
         owner_switch(slot, accumulated_usage, role, waiter, held_choices.get(role))  # a Switch asks even a declined model
         slot._deferred_resource_refusal = None  # the answered wait and its refusal cannot describe the new send
+        accumulated_usage.setdefault(NANO_STEP_KEY, ["card"])  # nothing follows that send: the form its window asks of this length, at once
         retry_call = prepare(model, local, role, getattr(failed, "fallback_is_primary", None), getattr(failed, "fallback_predecessor", {}),
             checked=unheld_account(slot, role, (model, local), account, recovery), defer=False)
         slot._pending_handover_reason = "owner_wait"
@@ -424,7 +427,7 @@ def _recover_failed_round(limit_ctx: Any, tools: ToolRegistry, msg: Any, episode
     role = str(getattr(context_fit_plan, "model_role", "") or "")
     rows = _route_candidates(ctx, model, use_local, role, waiter) if msg is None else []
     deferred = getattr(ctx, "_deferred_resource_refusal", None)
-    ahead = (kind == "context_overflow" and not (fenced or pending or usage.get(RESTORED_UNKNOWN_ROUND_KEY)) and nano_follows(usage, context_fit_plan, active_context_mode, model)
+    ahead = (kind == "context_overflow" and not (fenced or pending or usage.get(RESTORED_UNKNOWN_ROUND_KEY)) and nano_follows(usage, context_fit_plan, active_context_mode)
              and not 0 < (usage.get("_context_capacity_deficit_tokens") or 0) <= (usage.get("_context_required_book_tokens") or 0))  # a handbook is its owner's to resolve
     walk = (msg is None and not fenced
             and (rows or (deferred is not None and deferred_owner_wait_allowed(waiter, deferred.fact)))
@@ -606,8 +609,8 @@ def _rebind_context_fit_plan(
         **route_window_kwargs(evidence), window_record=window, window_tokens=window.total_equivalent,  # with its own frame
         window_witness_bound=bound, route_base_url=str(route.get("base_url") or ""), account_pin=str(route.get("account_pin") or ""),
         low_start=None, low_room=None)  # this route's own answer
-    step = (getattr(tools._ctx, "_accumulated_usage", None) or {}).get(NANO_STEP_KEY) or ()  # those of a round's last step go to Nano by decision;
-    to_nano, length = model in step, long_to_nano or bool(step)  # any other model bound in it gets the form its window asks of this length
+    step = (getattr(tools._ctx, "_accumulated_usage", None) or {}).get(NANO_STEP_KEY) or ()  # a round's last step: its routes go to Nano by decision,
+    to_nano, length = step_route(on_route) in step, long_to_nano or bool(step)  # any other bound in it to the fullest form that holds this length
     begin, held = start_mode, None
     if start_mode == "nano" != preferred and not (long_to_nano or to_nano):  # where only its length is in the way: beside this transcript
         length, (trials, fitted, carried) = length or only_long(plan, on_route), terms("low")
@@ -617,22 +620,27 @@ def _rebind_context_fit_plan(
     if not held:
         trials, fitted, carried = terms(start_mode or preferred)
 
-    def fit(start=begin, **memory):  # the shown view kept while this route admits it (``WindowRecord.admitted``), else narrowed
+    def fit(start=begin, length=long_to_nano, **memory):  # the shown view kept while this route admits it (``WindowRecord.admitted``), else narrowed
         return on_route.reproject_for_route(
             window_tokens=window.total_equivalent, known_window=window.usable is not None, admitted=True, start_mode=start,
             measured_input_tokens=carried, input_anchor=anchor if carried is not None else None, current_messages=messages,
-            room_if_narrowed=True, restoring_held=restoring_held, long_to_nano=long_to_nano or bool(step), to_nano=to_nano, anew=bool(held),
+            room_if_narrowed=True, restoring_held=restoring_held, long_to_nano=length, to_nano=to_nano, anew=bool(held),
             choose_level=form_replay(tools._ctx, plan) if route_is_preference or held else None,  # a restore, a return keep my forms
             unsent_start=start_unread(tools._ctx), **fitted, **memory)
 
     rebound = fit(telling_floor=True)
     mode = rebound.initial_mode
-    if rebound.low_start and mode == "low":
+
+    def misses():  # this transcript is too long for that Low on this route
         schemas, note = trials(mode).price() if trials else (tool_schemas, [])
-        if _measure_main_context_view(rebound, [*rebound.reproject_transcript(messages, mode), *note], schemas, mode, shape["reasoning_effort"],
-                                      "", getattr(tools._ctx, "_accumulated_usage", None)).get("predicted_capacity_miss"):
-            rebound = replace(fit(mode, tellings_only=True, books_rung=begin == "max" and map_at_parts(rebound.projection(mode))),
-                              low_start=True)  # too long for this route: its rows pay before my memory goes below a telling
+        return _measure_main_context_view(rebound, [*rebound.reproject_transcript(messages, mode), *note], schemas, mode, shape["reasoning_effort"],
+                                          "", getattr(tools._ctx, "_accumulated_usage", None)).get("predicted_capacity_miss")
+    if rebound.low_start and mode == "low" and misses():
+        rebound = replace(fit(mode, tellings_only=True, books_rung=begin == "max" and map_at_parts(rebound.projection(mode))),
+                          low_start=True)  # its rows pay before my memory goes below a telling
+        if step and misses():  # and in a round's last step no pass follows that would make them
+            rebound = fit(mode, True)
+            mode = rebound.initial_mode
     if mode == "nano" != preferred and (to_nano or window.usable is not None):
         rebound = in_nano(rebound, window, fitted["ratio"], messages if length else None)
     shown = messages[0] if messages else None
@@ -901,7 +909,7 @@ def _dispatch_round_model(
             access_wait = not (restricted or letter or ctx.output_recovery_fallback or round_provider_outcome_unknown(ctx.accumulated_usage))
             held_override = waiter.overrides.get(role)
             defer_allowed = waiter.waits_allowed and (getattr(ctx, "past_estimate", None) and nano_follows(  # what the larger form costs asks nobody yet
-                ctx.accumulated_usage, plan, ctx.active_context_mode, ctx.active_model) or (_fallback_route_follows(ctx) if round_entry else defer_wait))
+                ctx.accumulated_usage, plan, ctx.active_context_mode) or (_fallback_route_follows(ctx) if round_entry else defer_wait))
             deferral = binding.enter_context(waiter.defer_resource_wait(role, defer_allowed=defer_allowed))
             binding.enter_context(waiter.register_reprepare(
                 role, lambda kwargs: _reprepare_waiting_main(ctx, kwargs, max_tokens, hint=hint, held_override=held_override,
@@ -1463,7 +1471,7 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
                 ctx.accumulated_usage, _loop().last_physical_attempt_capture(), fit.measurement, ctx.context_fit_plan)):
             ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow"
         if (retry_msg is None and ctx.accumulated_usage.get("_last_llm_error_kind") in (("request_too_large", "quota_exhausted") if asking else ("request_too_large",))
-                and nano_follows(ctx.accumulated_usage, ctx.context_fit_plan, ctx.active_context_mode, ctx.active_model)):
+                and nano_follows(ctx.accumulated_usage, ctx.context_fit_plan, ctx.active_context_mode)):
             ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow"  # of the reply alone, or of the price of the whole request:
             break  # the miss that opened this recovery stays the round's while its last step still asks for less
         if retry_msg is not None or str(ctx.accumulated_usage.get("_last_llm_error_kind") or "") != "context_overflow":

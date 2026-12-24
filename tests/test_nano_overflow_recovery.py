@@ -1170,6 +1170,57 @@ def test_a_card_after_the_walk_asks_the_last_step_once_more(long_work, cards, mo
     assert cards == ["small"] and [(row.model, row.mode) for row in sent[2:]] == [("small", "nano"), ("narrow", "nano"), ("small", "nano")]
 
 
+@pytest.mark.parametrize("window,form", [(285_000, "nano"), (350_000, "low"), (1_000_000, "max")])
+def test_a_model_chosen_on_the_card_after_the_walk_gets_the_form_that_holds_this_length(long_work, cards, monkeypatch, window, form):
+    """The account of the primary is refused, one wide fallback has no money left and the account of the other is refused too. On
+    the card my human chooses a third model. No pass and no other model follows its request, so it goes out at once in the
+    fullest form its window holds this very work in, and the work goes on there."""
+    monkeypatch.setitem(loop_world.WINDOWS, "far", 1_000_000)
+    monkeypatch.setitem(loop_world.WINDOWS, "chosen", window)
+    work, cards.switch = long_work.begin(1_000_000, fallbacks=("other", "far"), words=168_000), "chosen"
+
+    def turn(size, kwargs):
+        if kwargs["model"] == "other":
+            _no_money()
+        if kwargs["model"] == "far" or len(work.sent) > 1 and kwargs["model"] == "primary":
+            _refuse(401, "invalid_api_key", "This account may not use the model.")
+        if size + (8_192 if work.sent[-1].mode == "nano" else 65_536) > loop_world.WINDOWS[kwargs["model"]]:
+            _too_long()
+
+    sent = work.live(turn, loop_world.call("list_files", {"path": "."}, "list"), loop_world.DONE)
+    assert cards == ["other"] and (sent[-1].model, sent[-1].mode) == ("chosen", form)
+
+
+def test_a_last_step_on_one_account_says_nothing_of_the_same_model_on_another(long_work, cards, monkeypatch):
+    """One model on two accounts: the first has a window of 1,000,000 tokens and no money left, the second one of 300,000, holds
+    the work in Nano alone and is refused. My human pays for the first and presses Retry. The step in Nano was the second
+    account's: the first is asked in Max, as before."""
+    from ouroboros import context, model_slots
+
+    bound, routed = model_slots.route_binding, context._context_fit_route
+    monkeypatch.setattr(model_slots, "route_binding", lambda model, local, role, **kw: (
+        *bound(model, local, role, **kw)[:2], "second" if role == "fallback:0" else "first"))
+    work = long_work.begin(1_000_000, fallbacks=("primary",), words=168_000)
+
+    def resolve(task, **kwargs):
+        route, evidence = routed(task, **kwargs)
+        if task.get("model_role") == "fallback:0":
+            evidence.window_tokens, evidence.route_fp = 300_000, "primary-on-the-second-account"
+        return route, evidence
+
+    monkeypatch.setattr(context, "_context_fit_route", resolve)
+
+    def turn(_size, _kwargs):
+        if work.sent[-1].route == "primary-on-the-second-account":
+            _refuse(401, "invalid_api_key", "This account may not use the model.")
+        if len(work.sent) > 1 and not cards:
+            _no_money()
+
+    sent = work.live(turn, loop_world.call("list_files", {"path": "."}, "list"), loop_world.DONE)
+    assert cards == ["primary"] and [(row.route.removeprefix("primary-"), row.mode) for row in sent] == [
+        ("route", "max"), ("route", "max"), ("on-the-second-account", "nano"), ("route", "max")]
+
+
 def test_no_card_of_a_fallback_comes_before_the_last_step(long_work, cards):
     """My human's message is too long for Low where the work runs, and the one wider model has no money on its key. Nobody asks
     my human about that key: the model the work runs on still has its last step in Nano, and answers."""
