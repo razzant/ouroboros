@@ -440,7 +440,7 @@ def _recover_failed_round(limit_ctx: Any, tools: ToolRegistry, msg: Any, episode
     deferred = getattr(ctx, "_deferred_resource_refusal", None)
     allowed = ((rows or (deferred is not None and deferred_owner_wait_allowed(waiter, deferred.fact)))
                and _loop()._fallback_chain_allowed(ctx, kind, episode, usage, primary_acting=not rows or not rows[0][3]))
-    sized = kind == "context_overflow" and not pending and "nano" not in (active_context_mode, getattr(context_fit_plan, "preferred_mode", "nano")) and (call or limit_ctx)
+    sized = kind == "context_overflow" and not (pending or usage.get(RESTORED_UNKNOWN_ROUND_KEY)) and "nano" not in (active_context_mode, getattr(context_fit_plan, "preferred_mode", "nano")) and (call or limit_ctx)
     walk = msg is None and not fenced and (allowed or sized)  # with nobody else to ask, the acting route's last step is still the walk's
 
     def renew():  # before the last step: the same task in a fresh view, else a word of my human nobody met yet, from the round's top

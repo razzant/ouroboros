@@ -822,6 +822,22 @@ def test_no_word_of_my_human_leaves_the_view_while_nano_still_holds_them_all(lon
     assert [row.mode for row in sent[2:]] == ["nano", "nano"] and all(first in row.text and second in row.text for row in sent[2:])
 
 
+def test_a_round_that_still_holds_a_request_of_unknown_outcome_takes_no_last_step(long_work, monkeypatch):
+    """A restart brought back a round whose request nobody knows the end of, as a record of an older form. Until that is
+    settled nothing new goes out for it: at its wall the round asks nobody in Nano, where it would."""
+    from ouroboros import loop
+    from ouroboros.transport_custody import RESTORED_UNKNOWN_ROUND_KEY
+
+    work, recover = long_work.begin(300_000, words=184_000), loop._recover_failed_round
+
+    def restored(limit_ctx, *args, **kwargs):
+        limit_ctx.accumulated_usage[RESTORED_UNKNOWN_ROUND_KEY] = {"round": limit_ctx.round_idx}
+        return recover(limit_ctx, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "_recover_failed_round", restored)
+    assert "nano" not in {row.mode for row in work.sends(*[loop_world.DONE] * 3)}
+
+
 @pytest.mark.parametrize("spare", [False, True], ids=["alone", "beside-one-spare"])
 @pytest.mark.parametrize("times", [1, 3], ids=["once", "three-times"])
 @pytest.mark.parametrize("fault", ["the-network-is-away", "the-answer-is-lost", "the-server-is-busy", "too-many-requests"])
