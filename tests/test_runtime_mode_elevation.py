@@ -351,6 +351,7 @@ def test_str_replace_blocks_self_authored_marker(tmp_path, monkeypatch):
     ctx = _make_drive_ctx(tmp_path)
     marker = ctx.drive_root / "skills" / "external" / "demo" / ".self_authored.json"
     marker.parent.mkdir(parents=True)
+    (marker.parent / "SKILL.md").write_text("---\nname: demo\n---\n", encoding="utf-8")
     marker.write_text('{"origin":"self_authored"}\n', encoding="utf-8")
 
     result = _edit_text(
@@ -360,7 +361,7 @@ def test_str_replace_blocks_self_authored_marker(tmp_path, monkeypatch):
         "evil",
     )
 
-    assert result.startswith("⚠️ EDIT_TEXT_BLOCKED: skill provenance"), result
+    assert result.startswith("⚠️ EDIT_TEXT_BLOCKED: marketplace provenance, launcher seed and self-authored markers"), result
     assert "self_authored" in marker.read_text(encoding="utf-8")
 
 
@@ -915,8 +916,6 @@ def test_every_settings_writer_routes_through_the_shared_prologue():
             "points the isolated review at the host settings (or the drive's unwritten default path) "
             "and hashes them for the integrity pin; its one write is the drive's isolation record "
             "(contributor-review-isolation.json), never a settings document.",
-        ("ouroboros/tools/core.py", "_data_write"):
-            "names SETTINGS_PATH only to REFUSE agent writes to it.",
         ("ouroboros/session_scratch_allocation.py", "foreground_settings_scratch"):
             "writes the private workspace's custody record, not the Settings document.",
         ("ouroboros/tools/process_facts.py", "_materialize_settings_files"):

@@ -305,7 +305,8 @@ def write_block_reason(ctx: ToolContext, binding: Any, path: str, *, operation: 
 
         if (is_protected_runtime_path(relative) and not mode_allows_protected_write(mode)
                 and not _authorized_managed_update_resolver(ctx)):
-            return protected_write_block_message(path=relative, runtime_mode=mode, action="edit")
+            return protected_write_block_message(
+                path=relative, runtime_mode=mode, action=binding.operation if operation == "write" else operation)
     if reason := peer_state_edit_block(ctx, binding, path):
         return reason
     if not cyber and (owner_path := settings_control_path(target, SETTINGS_PATH)) is not None:
@@ -333,7 +334,7 @@ def write_block_reason(ctx: ToolContext, binding: Any, path: str, *, operation: 
                 or _is_workspace_executor_control_state_path(target, data_root)):
             return ("workspace executor process records are owner/runtime control-plane state; use process and service "
                     "lifecycle tools instead of writing state/workspace_executor_processes directly")
-        if root == "runtime_data" and (
+        if root == "runtime_data" and not binding.skill_name and (  # a skill's own ``projects/`` folder is no store
                 block := project_store_access_block(target.relative_to(binding.base_path).as_posix()
                                                     if target.is_relative_to(binding.base_path) else path)):
             return block
@@ -348,19 +349,31 @@ def new_skill_targets(bindings: Iterable[Any]) -> list[Any]:
                 rel_within_payload=item.target_path.relative_to(item.base_path).as_posix())]
 
 
-def missing_payload_reason(bindings: Iterable[Any]) -> str:
-    """Why a call misses its skill: it writes into a payload that does not exist and that it does not begin itself.
+def missing_payload_answer(ctx: ToolContext, bindings: Iterable[Any]) -> tuple[str, str]:
+    """``(refusal, note)`` of a call that writes into a skill payload nobody has begun and that it does not begin itself.
 
-    Asked once per call, before its first write, in every mode: not a permission but a question about the name, since a
-    misspelled one would quietly become a new folder. "" when every payload stands or its manifest is in this call."""
+    Asked once per call, before its first write. A misspelled name would quietly become a new folder, so the call is
+    asked for the right one; on Cyber Pro the work decides for itself, and its result says what the call began."""
+    from ouroboros.config import get_runtime_mode
+    from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
+
     bindings = list(bindings)
     begun = {item.base_path for item in new_skill_targets(bindings)}
     missing = next((item for item in bindings if item.source in SKILL_PAYLOAD_BUCKETS
                     and item.base_path not in begun and not item.base_path.exists()), None)
-    return "" if missing is None else (
-        f"skill payload not found: skills/{missing.source}/{missing.skill_name}. Use an existing skill; a NEW skill "
-        "begins with its manifest (SKILL.md/skill.json) at the payload root under bucket=external, in this call or an "
-        "earlier one")
+    if missing is None:
+        return "", ""
+    name = f"skills/{missing.source}/{missing.skill_name}"
+    if mode_has_unrestricted_agency(get_runtime_mode()):
+        return "", (f"⚠️ {name} did not exist and has no manifest (SKILL.md/skill.json) at its root: this call began a "
+                    "folder, not yet a skill")
+    return (f"skill payload not found: {name}. Use an existing skill; a NEW skill begins with its manifest "
+            "(SKILL.md/skill.json) at the payload root under bucket=external, in this call or an earlier one"), ""
+
+
+def tagged_refusal(tag: str, reason: str) -> str:
+    """A refusal in the calling tool's own words, unless the rule that gave it already speaks under its own code."""
+    return f"{'' if reason.startswith('⚠️ ') else f'⚠️ {tag}: '}{reason.rstrip('.')}."
 
 
 def is_runtime_secret_target(

@@ -378,7 +378,7 @@ def test_declared_batch_items_keep_write_and_append_on_every_root(tmp_path, monk
             {"path": "b.txt", "content": contents[1]},
         ], root=root, mode=mode, **selectors)
         assert "TOOL_ARG_ERROR" not in result and "PARTIAL_FAILURE" not in result, result
-        assert result.startswith(("✅", "OK: wrote")), result
+        assert result.startswith(("✅", "OK: wrote", "OK: appended")), result
         assert f"file 1.root={root!r} ignored" in result
         assert f"file 1.mode={mode!r} ignored" in result
     assert "hello мир" in _read_file(ctx, "a.txt", root=root, **selectors)

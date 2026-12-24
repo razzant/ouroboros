@@ -14,7 +14,7 @@ import json
 import os
 import pathlib
 import stat
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ouroboros.tools.registry import ToolContext
 from ouroboros.tool_access import ResolvedResourceBinding, binding_targets_system_repo
@@ -174,8 +174,9 @@ def land_bytes(target: pathlib.Path, content: str, *, append: bool = False) -> O
         return None
 
 
-def landed_despite(target: pathlib.Path, before: Optional[str]) -> bool:
-    """Whether a write that raised had already changed ``target`` from the text it held (``None``: no such file)."""
+def landed_despite(target: pathlib.Path, before: Optional[str]) -> Optional[bool]:
+    """Whether a write that raised had already changed ``target`` from the text it held (``None``: no such file);
+    None when its present state cannot be read back."""
     from ouroboros import work_domain
 
     try:
@@ -183,7 +184,24 @@ def landed_despite(target: pathlib.Path, before: Optional[str]) -> bool:
     except FileNotFoundError:
         return False
     except (OSError, ValueError):
-        return True
+        return None
+
+
+def shown_target(binding: ResolvedResourceBinding) -> str:
+    """The address a result gives a file, one that a read takes back: ``root:path``, a skill reached by path under
+    another root by its place in ``runtime_data``, a file outside its root by its absolute path."""
+    root, base = ("runtime_data", binding.state_drive_root) if binding.skill_name and binding.root != "skill_payload" \
+        else (binding.root, binding.base_path)
+    target = binding.target_path
+    return f"{root}:{target.relative_to(base).as_posix()}" if target.is_relative_to(base) else str(target)
+
+
+def resolved_root_line(bindings: Sequence[ResolvedResourceBinding], base: pathlib.Path) -> List[str]:
+    """Where the paths of a result start, with a skill's source; nothing when a file lies outside that folder."""
+    if not all(item.target_path.is_relative_to(base) for item in bindings):
+        return []
+    source = f" (source={bindings[0].source})" if bindings[0].skill_name else ""
+    return [f"Resolved root: {base}{source}"]
 
 
 def register_user_file(ctx: ToolContext, target: pathlib.Path, rel: str, facts: Dict[str, Any]) -> str:
@@ -348,7 +366,7 @@ def _check_shrink_guard(binding: ResolvedResourceBinding, new_content: str, forc
     from ouroboros import work_domain  # its Git runs as the work domain
 
     try:
-        tracked = work_domain.run(["git", "ls-files", "--error-unmatch", _git().safe_relpath(relative)],
+        tracked = work_domain.run(["git", "ls-files", "--error-unmatch", "--", _git().safe_relpath(relative)],
                                   cwd=str(binding.base_path), capture_output=True, text=True)
     except Exception:
         return None
@@ -563,7 +581,7 @@ def _finish_mutation(ctx: ToolContext, changed_paths: List[str], source_tool: st
             facts["versions"] = {**(facts.get("versions") or {}), **captured}
         lines.append(note or "Files are on disk but NOT committed."
                      + (f" {workspace_edit_note(ctx)}" if ctx.is_workspace_mode() else ""))
-    return "\n".join([*lines, f"Resolved root: {binding.base_path}"])
+    return "\n".join([*lines, *resolved_root_line([binding], binding.base_path)])
 
 
 def _system_repo_notes(base: pathlib.Path, changed_paths: List[str]) -> List[str]:
@@ -607,6 +625,7 @@ def _partial_write_failure(
     pending: List[str] = (),
     recovery: List[str] = (),
     facts: Dict[str, Any] | None = None,
+    unread: bool = False,
 ) -> str:
     """Report an I/O failure that landed AFTER some files were already written (``facts``: ``shelf_facts``).
 
@@ -618,7 +637,8 @@ def _partial_write_failure(
     pre-review taken before they existed. The residual is disclosed, not hidden:
     changed and not-attempted files are named, and a caller is never told to
     repeat edits that already landed. With nothing landed it is an I/O failure
-    all the same, never a refusal of the call.
+    all the same, never a refusal of the call. ``unread``: the failed file itself
+    could not be read back, so nobody claims that it stayed as it was.
     """
     skipped = f"\nNot attempted: {', '.join(pending)}." if pending else ""
     copies = ("\nRecovery copies:\n" + "\n".join(recovery)) if recovery else ""
@@ -645,7 +665,8 @@ def _partial_write_failure(
             "Do not repeat this call: read the written files and continue from their current content."
             f"{copies}\n" + footer
         ), binding.base_path, changed_paths, (), **meta_facts)
-    return f"⚠️ EDIT_OPS_WRITE_FAILED ({tag}): {detail}\nNothing was written.{skipped}{copies}"
+    return (f"⚠️ EDIT_OPS_WRITE_FAILED ({tag}): {detail}\n"
+            f"{'No other file was written' if unread else 'Nothing was written'}.{skipped}{copies}")
 
 
 def _syntax_check(rel: str, content: str) -> str:

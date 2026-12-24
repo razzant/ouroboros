@@ -250,7 +250,7 @@ def _fake_resolver(ctx):
             return None, "", None, f"⚠️ {error_tag}: path is required."
         try:
             target = ctx.repo_path(path)
-            binding = SimpleNamespace(target_path=target, base_path=ctx.repo_dir,
+            binding = SimpleNamespace(target_path=target, base_path=ctx.repo_dir, state_drive_root=ctx.repo_dir,
                                       root="active_workspace", source="active_workspace", skill_name="")
             return target, safe_relpath(path), binding, ""
         except ValueError as e:
@@ -708,13 +708,16 @@ def test_every_writer_gives_one_verdict_about_one_target(tmp_path, monkeypatch, 
     registry, _repo = _guard_registry(tmp_path)
     drive = tmp_path / "drive"
     monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", drive / "settings.json")
+    (drive / "skills" / "external" / "demo").mkdir(parents=True)
+    (drive / "skills" / "external" / "demo" / "SKILL.md").write_text("---\nname: demo\n---\n", encoding="utf-8")
     own = {  # Ouroboros's or its owner's record: no file tool writes it below Cyber Pro
         ("runtime_data", "settings.json"), ("runtime_data", "projects/p1/facts.json"),
         ("runtime_data", "skills/external/demo/node_modules/x.js"), ("runtime_data", "skills/external/demo/.clawhub.json"),
         ("runtime_data", "state/skills/demo/grants.json"), ("runtime_data", "state/workspace_executor_processes/p.json"),
     }
     ordinary = {("user_files", "site/node_modules/x.js"), ("runtime_data", "uploads/site/__pycache__/x.js"),
-                ("runtime_data", "skills/external/demo/plugin.py"), ("task_drive", "node_modules/x.js")}
+                ("runtime_data", "skills/external/demo/plugin.py"), ("task_drive", "node_modules/x.js"),
+                ("runtime_data", "skills/external/demo/projects/list.json")}  # a skill's own folder of that name
     from ouroboros.tool_access import resource_root_path
 
     for root, path in sorted(own | ordinary):
@@ -729,6 +732,50 @@ def test_every_writer_gives_one_verdict_about_one_target(tmp_path, monkeypatch, 
             verdicts[tool] = target.read_text(encoding="utf-8") == "P1 loose\n"
             assert verdicts[tool] is ("BLOCKED" not in result and "ACCESS_DENIED" not in result), (tool, path, result)
         assert set(verdicts.values()) == {mode == "cyber_pro" or (root, path) in ordinary}, (path, verdicts)
+
+
+def test_a_result_names_the_file_it_changed_and_no_folder_it_did_not(tmp_path, monkeypatch):
+    """The address in a result is one a read takes back. A skill edited by path from the body read as a file of the
+    repository, and a file outside home came with the home as its resolved root."""
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path / "home"))
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *args, **kwargs: (True, ""))
+    registry, _repo = _guard_registry(tmp_path)
+    skill = tmp_path / "drive" / "skills" / "external" / "demo"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: demo\n---\n", encoding="utf-8")
+    (skill / "plugin.py").write_text("A = 1\n", encoding="utf-8")
+    (tmp_path / "elsewhere").mkdir()
+    outside = tmp_path / "elsewhere" / "x.md"
+
+    edited = registry.execute("edit_text", {"path": "skills/external/demo/plugin.py", "old_str": "A = 1", "new_str": "A = 2"})
+    assert edited.startswith("✅ Replaced in runtime_data:skills/external/demo/plugin.py (line 1)."), edited
+    assert f"Resolved root: {skill.resolve()} (source=external)" in edited
+    assert "A = 2" in registry.execute("read_file", {"root": "runtime_data", "path": "skills/external/demo/plugin.py"})
+
+    for tool, args in (("write_file", {"content": "one\n"}), ("edit_text", {"old_str": "one", "new_str": "two"})):
+        result = registry.execute(tool, {"root": "user_files", "path": str(outside), **args})
+        assert str(outside.resolve()) in result.splitlines()[0] and "Resolved root" not in result, result
+
+
+def test_an_edit_outside_the_repository_leaves_its_early_reviews_fresh(tmp_path, monkeypatch):
+    """Editing a note marked every checkout's early look at a change as stale: the marker had no checkout to name."""
+    from ouroboros.tools import git
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *args, **kwargs: (True, ""))
+    registry, repo = _guard_registry(tmp_path)
+    stale = []
+    monkeypatch.setattr(git, "_invalidate_advisory", lambda _ctx, **kwargs: stale.append(kwargs["source_tool"]))
+    assert registry.execute("write_file", {"root": "task_drive", "path": "n.md", "content": "P1 honest\n"}).startswith("OK")
+    for tool in ("edit_text", "edit_batch", "apply_patch"):
+        (tmp_path / "drive" / "task_drives").mkdir(exist_ok=True)
+        assert registry.execute("write_file", {"root": "task_drive", "path": "n.md", "content": "P1 honest\n"})
+        assert registry.execute(tool, {"root": "task_drive", **_protected_call(tool, "n.md")}).startswith("✅")
+    assert stale == []
+    (repo / "mod.py").write_text("P1 honest\n", encoding="utf-8")
+    assert registry.execute("edit_text", {"root": "system_repo", **_protected_call("edit_text", "mod.py")}).startswith("✅")
+    assert stale == ["edit_text"]
 
 
 @pytest.mark.parametrize("tool", ["write_file", "apply_patch", "edit_batch"])

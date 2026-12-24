@@ -152,7 +152,8 @@ def test_runtime_data_explicit_path_applies_manifest_first_typo_guard(tmp_path, 
 @pytest.mark.parametrize("tool", ["write_file", "apply_patch"])
 def test_one_call_begins_a_skill_and_a_misspelled_name_begins_none(tmp_path, monkeypatch, tool, mode):
     """A patch judges every target before its first write, so the file beside a new manifest looked like a typo into a
-    missing payload and the whole patch was refused. The question belongs to the call: does it begin this skill?"""
+    missing payload and the whole patch was refused. The question belongs to the call: does it begin this skill? On
+    Cyber Pro it is no refusal: the call runs and says that what it began is no skill yet."""
     from ouroboros.skill_loader import is_self_authored_skill_dir
     from ouroboros.tools.registry import ToolContext, ToolRegistry
 
@@ -180,6 +181,8 @@ def test_one_call_begins_a_skill_and_a_misspelled_name_begins_none(tmp_path, mon
     assert is_self_authored_skill_dir(payload, drive_root=drive)
 
     missed = write("brandnwe", {"main.py": "print(2)\n"})
-    assert "skill payload not found" in missed and "Nothing was written" in missed, missed
-    assert not (drive / "skills" / "external" / "brandnwe").exists()
-    assert "print(2)" not in (payload / "main.py").read_text(encoding="utf-8")
+    begun = (drive / "skills" / "external" / "brandnwe" / "main.py").exists()
+    if mode == "cyber_pro":
+        assert begun and "skills/external/brandnwe did not exist and has no manifest" in missed, missed
+    else:
+        assert not begun and "skill payload not found" in missed and "Nothing was written" in missed, missed

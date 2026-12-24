@@ -189,14 +189,9 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "write_text",
     })),
     "ouroboros/tools/git_repo_edit.py": ("ouroboros/tools/git.py", "_git", frozenset({
-        "_CONTENT_OMITTED_PREFIX", "_authorized_managed_update_resolver",
-        "_binding_repo_rel", "_binding_targets_system_repo", "_check_shrink_guard",
-        "_current_runtime_mode", "_invalidate_advisory",
-        "build_resolved_resource_binding", "core_patch_notice",
-        "is_protected_runtime_path",
-        "mode_allows_protected_write", "normalize_repo_path",
-        "protected_paths_in",
-        "protected_write_block_message", "safe_relpath",
+        "_CONTENT_OMITTED_PREFIX", "_binding_repo_rel", "_binding_targets_system_repo",
+        "_check_shrink_guard", "_current_runtime_mode", "_invalidate_advisory",
+        "core_patch_notice", "mode_allows_protected_write", "protected_paths_in", "safe_relpath",
     })),
     "ouroboros/tools/git_review_cycle.py": ("ouroboros/tools/git.py", "_git", frozenset({
         "_acquire_git_lock",

@@ -46,15 +46,16 @@ from ouroboros.tools.core_secret_paths import (  # noqa: F401
     _is_workspace_executor_control_state_path,
     is_restricted_subagent_profile,
     is_skill_control_plane_path,
-    missing_payload_reason,
+    missing_payload_answer,
     new_skill_targets,
+    tagged_refusal,
     write_block_reason,
 )
 from ouroboros.tools.edit_ops import (
     _EDIT_BATCH_ITEM_PROPERTIES, _EDIT_BATCH_ITEM_REQUIRED, _FILE_ROOT_DESCRIPTION, _FILE_ROOT_REF, _edit_batch,
 )
 from ouroboros.tools.git_repo_edit import (
-    NonRepoWriteReceipt, _check_data_shrink_guard, _repo_write, record_self_authored_skill,
+    NonRepoWriteReceipt, _check_data_shrink_guard, _repo_write, record_self_authored_skill, resolved_root_line, shown_target,
 )
 from ouroboros.tools.core_file_tools import (  # noqa: F401
     _ListingFailure,
@@ -127,7 +128,7 @@ def _land_write_item(ctx: ToolContext, tracker: NonRepoWriteReceipt, binding: Re
         return "", True
     if repair:
         advance_repair_expected_hash(binding.state_drive_root, repair, task_id=ctx.task_id)
-    shown = _root_display_path(tracker.normalized, path)
+    shown = shown_target(binding)
     result = f"OK: appended to {shown} (+{len(body)} chars)" if append else f"OK: wrote {shown} ({len(body)} chars)"
     return tracker.capture_user_file(target, path, result) if tracker.normalized == "user_files" else (result, True)
 
@@ -197,11 +198,13 @@ def _write_file(
     except Exception as exc:
         prefix = "SKILL_PAYLOAD_ARG_ERROR" if normalized == "skill_payload" else "WRITE_FILE_ERROR"
         return f"⚠️ {prefix}: {exc}"
-    refused = next((f"{item['path']}: {reason}" if files else reason for item, binding in zip(items, binding_items)
-                    if (reason := write_block_reason(ctx, binding, item["path"]))), "") or missing_payload_reason(binding_items)
+    missing, began = missing_payload_answer(ctx, binding_items)
+    refused = next((f"{reason.rstrip('.')} ({item['path']})" if files else reason for item, binding in zip(items, binding_items)
+                    if (reason := write_block_reason(ctx, binding, item["path"]))), missing)
     if refused:  # a data-plane refusal keeps the code its readers know
         tag = "DATA_WRITE_BLOCKED" if normalized in {"runtime_data", "skill_payload"} else "WRITE_FILE_BLOCKED"
-        return publish_no_effect(ctx, f"⚠️ {tag}: {refused.rstrip('.')}. Nothing was written.", tool_name="write_file")
+        return publish_no_effect(ctx, f"{tagged_refusal(tag, refused)} Nothing was written.", tool_name="write_file")
+    notes += [began] if began else []
     if normalized in {"active_workspace", "system_repo"}:
         result = _repo_write(ctx, items, binding_items, mode=mode, force=force, display_root=normalized)
         return with_argument_notes(ctx, result, notes)
@@ -219,7 +222,9 @@ def _write_file(
             failed = failed or not stands
     except Exception as exc:  # the disk's answer, not a refusal of the call: it keeps the failure's own family
         failed, broken = True, f"⚠️ FILE_WRITE_ERROR on '{item['path']}': {type(exc).__name__}: {exc}"
-    text = "\n".join([*([broken] if broken else []), *results, *([f"Resolved root: {tracker.base}"] if written else [])])
+        if later := [other["path"] for other in items[items.index(item) + 1:]]:
+            broken += f"\nNot attempted: {', '.join(later)}."
+    text = "\n".join([*([broken] if broken else []), *results, *(resolved_root_line(binding_items, tracker.base) if written else [])])
     if files and failed and not broken:
         text = "⚠️ WRITE_FILE_BATCH_PARTIAL_FAILURE: one or more writes failed.\n" + text
     return with_argument_notes(ctx, tracker.publish(text, failed=failed), notes)

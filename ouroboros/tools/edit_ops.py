@@ -65,11 +65,13 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from ouroboros.tools.arg_feedback import payload_item_feedback, with_argument_notes
 from ouroboros.tool_access import ResolvedResourceBinding, build_resolved_resource_binding
 from ouroboros.tools.core_file_tools import _access_or_block
-from ouroboros.tools.core_secret_paths import missing_payload_reason, new_skill_targets, write_block_reason
+from ouroboros.tools.core_secret_paths import (
+    missing_payload_answer, new_skill_targets, tagged_refusal, write_block_reason,
+)
 from ouroboros.tools.git_repo_edit import (
     _check_data_shrink_guard, _check_shrink_guard, _finish_mutation, _holds_exactly, _partial_write_failure,
     _repo_edit_binding, _syntax_check, _unchanged_result, _with_path_facts, land_bytes, landed_despite,
-    record_self_authored_skill, register_user_file, shelf_facts,
+    record_self_authored_skill, register_user_file, shelf_facts, shown_target,
 )
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.tools.tool_result import publish_no_effect
@@ -162,7 +164,7 @@ def _resolve_edit_target(
             return None, "", None, f"⚠️ {error_tag}: selected target escapes its repository root."
         rel = str(target)
     if reason := write_block_reason(ctx, binding, path):
-        return None, "", None, f"⚠️ {error_tag}: {reason}"
+        return None, "", None, tagged_refusal(error_tag, reason)
     return target, rel, binding, ""
 
 
@@ -804,8 +806,10 @@ def _commit_edits(
         return publish_no_effect(ctx, text, tool_name=source_tool)
 
     binding = next(iter(bindings.values()))
-    if missing := missing_payload_reason(bindings.values()):
+    missing, began = missing_payload_answer(ctx, bindings.values())
+    if missing:
         return refuse(f"⚠️ {tag}: {missing}. Nothing was written.")
+    notes += [began] if began else []
     # A target already holding exactly its final bytes is not rewritten: no effect, no new result (owner, 8 Nov 2026).
     unchanged = [rel for rel, text in contents.items()
                  if bindings[rel].root != "user_files" and _holds_exactly(targets[rel], text)]
@@ -858,17 +862,19 @@ def _commit_edits(
     order = [*contents, *deletes]
     facts = shelf_facts(binding, contents, created, deletes)
 
-    def partial(rel: str, detail: str) -> str:
+    def partial(rel: str, detail: str, unread: bool = False) -> str:
         return _partial_write_failure(ctx, changed, source_tool, tag, detail, binding, recovery=recovery,
-                                      pending=order[order.index(rel) + 1:], facts=facts)
+                                      pending=order[order.index(rel) + 1:], facts=facts, unread=unread)
 
     for rel in order:
         try:
             _delete_edit_target(targets[rel]) if rel in deletes else land_bytes(targets[rel], contents[rel])
         except Exception as e:  # noqa: BLE001 - surface the failed path
-            if rel in contents and landed_despite(targets[rel], originals.get(rel)):
-                changed.append(rel)
-            return partial(rel, f"{'delete' if rel in deletes else 'write'} failed for {rel}: {e}")
+            landed = rel in contents and landed_despite(targets[rel], originals.get(rel))
+            changed += [rel] if landed else []
+            unread = "; its present state could not be read back, so read it before repeating this edit"
+            return partial(rel, f"{'delete' if rel in deletes else 'write'} failed for {rel}: {e}"
+                                + (unread if landed is None else ""), landed is None)
         changed.append(rel)
         kept = "user artifact registration" if bindings[rel].root == "user_files" else "authorship record"
         try:
@@ -1032,7 +1038,7 @@ def _apply_patch(
 # ---------------------------------------------------------------------------
 
 def _edited_lines(text: str, offsets: List[int], limit: int = 5) -> str:
-    """The reader lines of the edited places: ``line 4``, ``lines 4, 9`` or ``lines 4, 9, 12, 30, 41 and 3 more``."""
+    """The reader lines of these places: ``line 4``, ``lines 4, 9`` or ``lines 4, 9, 12, 30, 41 and 3 more``."""
     lines = sorted({edit_source_line(text, offset) for offset in offsets})
     more = f" and {len(lines) - limit} more" if len(lines) > limit else ""
     return f"line{'s' if len(lines) > 1 else ''} {', '.join(map(str, lines[:limit]))}{more}"
@@ -1086,6 +1092,7 @@ def _edit_batch(
     binding_iter = iter(supplied_bindings)
     mutation_binding: ResolvedResourceBinding | None = None
     located = 0  # misses diagnosed so far (bounded per call)
+    matched = ""  # where a lone edit found its text, in the lines the file had
     for idx, edit in enumerate(edits, 1):
         item_binding = next(binding_iter, None)
         path = str(edit.get("path", "") or "")
@@ -1129,7 +1136,7 @@ def _edit_batch(
             errors.append((f"edit {idx}: mixed physical bases require separate calls", ""))
             continue
         mutation_binding = mutation_binding or item_binding
-        shown = f"{item_binding.root}:{rel}"
+        shown = shown_target(item_binding)
         if rel not in contents:
             if not work_domain.exists(target):
                 problem(shown, "file not found")
@@ -1152,7 +1159,8 @@ def _edit_batch(
         if occurrences != count:
             problem(shown, f"old_str occurs {occurrences} time(s), expected {count} (at: "
                            f"{', '.join(_line_positions(text, old_str))}). Include more surrounding text so that it matches "
-                           "only what you mean, or state the exact number as count in edits=[{old_str, new_str, count}]")
+                           "only what you mean, or state the exact number as count in "
+                           + ("edits=[{old_str, new_str, count}]" if source_tool == "edit_text" else "its edit"))
             continue
         positions: List[int] = []
         search = 0
@@ -1160,6 +1168,7 @@ def _edit_batch(
             position = text.find(old_str, search)
             positions.append(position)
             search = position + len(old_str)
+        matched = _edited_lines(text, positions)
         delta = len(new_str) - len(old_str)
         def moved_site(site: int) -> int:
             earlier = 0
@@ -1186,9 +1195,9 @@ def _edit_batch(
         if not lone:
             rows = [f"  {row}" for rel, row in applied if rel in changed]
             return [f"✅ {source_tool} applied {len(rows)} edit(s) across {len(changed)} file(s):", *rows]
-        rel, times = changed[0], len(sites[changed[0]])
-        return [f"✅ Replaced in {mutation_binding.root}:{rel}" + (f" {times} times" if times > 1 else "")
-                + f" ({_edited_lines(contents[rel], sites[rel])})."]
+        times = len(sites[changed[0]])
+        return [f"✅ Replaced in {shown_target(bindings[changed[0]])}" + (f" {times} times" if times > 1 else "")
+                + f" ({matched})."]
 
     return _commit_edits(ctx, source_tool, head, contents=contents, targets=targets, bindings=bindings,
                          originals=originals, sites=sites, notes=notes, force=force)

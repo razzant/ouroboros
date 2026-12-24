@@ -888,8 +888,6 @@ def test_numbered_read_maps_head_and_tail_without_crediting_prefixes_or_the_gap(
 
 
 def test_user_file_edit_reports_a_landed_write_when_registration_fails(file_tools, monkeypatch):
-    from ouroboros.tools import core
-
     registry, _, home, *_ = file_tools
     source = home / "notes.txt"
     source.write_text("alpha\n")
@@ -897,7 +895,7 @@ def test_user_file_edit_reports_a_landed_write_when_registration_fails(file_tool
     def failed(*_args, **_kwargs):
         raise OSError("artifact store unavailable")
 
-    monkeypatch.setattr(core, "copy_file_to_task_artifacts", failed)
+    monkeypatch.setattr("ouroboros.artifacts.copy_file_to_task_artifacts", failed)
     result = registry.execute("edit_text", {"path": str(source), "old_str": "alpha", "new_str": "beta"})
     assert "EDIT_OPS_PARTIAL_WRITE_FAILED" in result and "WAS written" in result, result
     assert "Do not repeat this call" in result and source.read_text() == "beta\n"
