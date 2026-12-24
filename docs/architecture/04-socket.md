@@ -6,7 +6,7 @@ I send an open page events over one socket (`/ws`) and replay none.
 
 `/ws` carries live events to a page and messages from it. It has no replay: a page that was away reads `GET /api/state`, the history of its rooms and the state of its tasks through the routes of §4 (CLIENT_CONTRACT §5).
 
-`ouroboros/gateway/ws.py` takes JSON objects of three kinds: `chat` with words or files, `command` with a command, and messages for skills, under the skills' own names.
+`ouroboros/gateway/ws.py` takes JSON objects of three kinds: `chat` with words or files, `command` with a command, and messages for skills, under the skills' own names. A `chat` object may also name `sender_session_id`, `client_message_id`, `chat_id`, `project_id`, `reply_to` (a row, a work or a part of a letter), `reply_excerpt` and `client_surface`.
 
 A page attaches all its listeners before it first opens the socket, and it does not wait for a read of the state. A **frame** is one message on the socket. The server marks each Project frame with `project_thread`, so the page keeps Project rows out of Main even before it knows the Projects. The page hands every frame that it accepts to its own listeners twice, first as `message` and then under the frame's own type. This holds for frames for widgets too.
 
