@@ -120,19 +120,23 @@ def exact_tool_dialect_rejection(refusal: "WireRejection", candidate: "WireCandi
     (Provider Test's one-shot forms, ``llm_probe``). The custom form is refused by its own path whatever the words, by
     ``tools`` or ``tool_choice`` as a whole beside a code or a word of refusal, and by the words that name it. The
     function form gives way to the same tools with reasoning off: its refusal must also speak of the model's effort."""
+    from ouroboros.request_wire_refusal import field_text
+
     if refusal.status not in {400, 422}:
         return False
     param, message = refusal.typed_param, refusal.message
-    dialect = candidate if isinstance(candidate, str) else candidate.accepted_profile.tool_dialect
+    dialect, model = (candidate, "") if isinstance(candidate, str) else (
+        candidate.accepted_profile.tool_dialect, candidate.accepted_profile.model)
+    speaks_of_effort = _NAMES_EFFORT.search(f"{param} {field_text(message, model)}") is not None
     custom, refused = dialect == "openai_chat_custom", any(marker in message for marker in _DIALECT_REJECTION_MARKERS)
     if param.startswith(("tools", "tool_choice")):
         own, whole = _DIALECT_PATH.fullmatch(param), _TOOLS_AS_A_WHOLE.fullmatch(param)
         if custom:
             return own is not None or whole is not None and (refused or refusal.code in _DIALECT_REJECTION_CODES)
-        return (own or whole) is not None and refused and _NAMES_EFFORT.search(message) is not None
+        return (own or whole) is not None and refused and speaks_of_effort
     if (param.startswith("messages") or "tool_call_id" in param or not refused
             or any(marker in message for marker in _HISTORY_ERROR_MARKERS)
-            or not custom and not _NAMES_EFFORT.search(f"{param} {message}")):
+            or not custom and not speaks_of_effort):
         return False
     word = "custom" if custom else "function"
     return bool(re.search(rf"\b{word}\s+(?:tools?|calls?|calling)\b", message)

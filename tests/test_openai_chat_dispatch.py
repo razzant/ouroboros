@@ -440,7 +440,7 @@ def test_a_refused_part_of_a_tool_or_of_the_size_is_not_a_refused_form(monkeypat
 
 @pytest.mark.parametrize(("own", "second", "forms"), [
     (("Invalid value: 'custom'. Expected 'function'.", "tools[0].type", None),
-     ("function tools are not supported with this model", "tools"), ["custom", "function"]),
+     ("function tools are not supported for ft:gpt-4.1:org:fast-reasoning", "tools"), ["custom", "function"]),
     (("Missing required parameter: 'tools[0].function'.", "tools[0].function", "missing_required_parameter"),
      ("'tools' is not supported with 'reasoning_effort' for this model", "tools"), ["custom", "function", "none"]),
 ])

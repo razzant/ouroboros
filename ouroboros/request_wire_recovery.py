@@ -84,7 +84,7 @@ from ouroboros.request_wire_receipts import (
 )
 from ouroboros.request_wire_refusal import (
     _PATH, EFFORT_VALUE_PATHS, UNKNOWN_FIELD, VALUE_REFUSAL_CODES, WireRejection, effort_aliases,
-    effort_resend_withheld, is_effort_repair, read_wire_rejection,
+    effort_resend_withheld, field_text, is_effort_repair, read_wire_rejection,
 )
 from ouroboros.qwencloud import is_qwencloud_target
 from ouroboros.request_wire_resolution import resolve_wire_actions
@@ -117,7 +117,7 @@ _MANDATORY_MARKERS = ("mandatory", "cannot be disabled", "must be enabled")
 # A capability refusal whose object is the model's thinking refuses the standard effort field
 # without naming it (Ollama maps reasoning_effort to think: '"<model>" does not support thinking').
 _THINKING_REFUSAL = re.compile(r"\b(?:does not|doesn't|do not|don't)\s+support\s+(?:thinking|reasoning)\b"
-                               r"|(?<![\w:-])(?:thinking|reasoning)\s+(?:is\s+)?(?:not\s+supported|unsupported)\b")
+                               r"|\b(?:thinking|reasoning)\s+(?:is\s+)?(?:not\s+supported|unsupported)\b")
 _NON_COMPATIBILITY_4XX = frozenset({401, 402, 403, 408, 409, 425, 429})
 _NON_REASONING_OPTIONAL_FIELDS = tuple(
     field for field in OPTIONAL_REQUEST_FIELDS
@@ -821,7 +821,7 @@ def _classify_action(
     if hint:  # before every value guard: a refused part echoes its marker as the refused value
         return PendingWireAction(profile, _field_drop(hint))
     thinking_refused = (profile.reasoning_carrier == "reasoning_effort" and not evidence.param
-                        and bool(_THINKING_REFUSAL.search(low)))
+                        and bool(_THINKING_REFUSAL.search(field_text(low))))
     unknown = _unknown_field_path(low)
     refused = evidence.param or unknown
     unknown_field = bool(unknown) and refused == unknown
@@ -845,7 +845,8 @@ def _classify_action(
     error_tokens = _error_tokens(low)
     value_path = EFFORT_VALUE_PATHS.get(profile.reasoning_carrier, "")
     aliases = effort_aliases(value_path)
-    effort_implicated = refused in aliases if refused else bool(aliases.intersection(_PATH.findall(low)))
+    effort_implicated = refused in aliases if refused else bool(
+        aliases.intersection(_PATH.findall(field_text(low, payload.get("model")))))
     if effort_implicated and (evidence.enum_unread or (
             evidence.rejected_value is not None and evidence.rejected_value != current_effort)):
         return None
@@ -925,22 +926,21 @@ def _optional_field_drops(payload, evidence, refused, value_implicated, *, carri
     if value_implicated:
         return []
     low, named = evidence.message, []
+    fields = field_text(low, payload.get("model"))
     candidates = (_NON_REASONING_OPTIONAL_FIELDS if carrierless else
                   (*OPTIONAL_REQUEST_FIELDS, NESTED_REASONING_FIELD, NESTED_TEMPLATE_FIELD))
     tokens = _error_tokens(low)
     for field in candidates:
         aliases = {field, field.replace(".", "_"), field.split(".")[-1]}
-        if field in ("reasoning", NESTED_REASONING_FIELD):  # a server behind a router names its own field for it
-            aliases |= {"reasoning.effort", "reasoning_effort", "include_reasoning"}
+        if field == "reasoning":
+            aliases.add("reasoning.effort")  # Responses names the tier, not its enclosing object.
         if refused:
             implicated = refused in aliases
         elif field in {"stream", "stream_options", "prompt_cache_key"} or carrierless:
             implicated = field in tokens or (field != "stream" and field.replace("_", ".") != field
                                              and field.replace("_", ".") in low)
         else:
-            # A whole word only: ``grok-4-fast-reasoning`` or ``claude-3.7-sonnet:thinking`` names a model, not a field.
-            implicated = (any(re.search(rf"(?<![\w:-]){re.escape(alias)}(?![\w-])", low) for alias in aliases)
-                          or (field == "reasoning_effort" and thinking_refused))
+            implicated = any(alias in fields for alias in aliases) or (field == "reasoning_effort" and thinking_refused)
         if not (implicated and _field_is_present(payload, field)):
             continue
         if field != NESTED_REASONING_FIELD and _names_exact_scalar_value(low, payload.get(field)):
