@@ -565,7 +565,7 @@ def _review_status_message(projection: Dict[str, Any]) -> str:
 
         # What the row recorded, for every kind of review alike. What may be done next is ``next_step``'s, which knows
         # the kind, its record and what a further call costs; a cause nobody recorded is not guessed here.
-        counted = "Only a PASS/FAIL answer counts; each seat's error is recorded in the attempt"
+        counted = "Only a PASS/FAIL answer counts; a seat that failed left its error in the attempt"
         reason_map = {
             "no_advisory": "Held by the retired advisory gate (history); commits no longer wait for a preflight.",
             "pool_empty": ("Review NOT_PERFORMED (history): no row was marked Reviewer; an empty review pool "
@@ -581,14 +581,16 @@ def _review_status_message(projection: Dict[str, Any]) -> str:
             "result_unanswered": f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['result_unanswered']}. {counted}.",
             "skill_unanswered": (f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['skill_unanswered']}. {counted}, and "
                                  "left the skill pending."),
-            "critical_findings": "Reviewers found critical issues: critical_findings counts them, include_raw=true adds each seat's answer.",
+            "critical_findings": ("Reviewers found critical issues: critical_findings counts them, and include_raw=true adds each "
+                                  "seat's answer while the row still holds it."),
             "review_quorum": "Not enough reviewers answered; the recorded seat causes follow below.",
             "infra_failure": "An infrastructure failure; block_details_preview holds the recorded cause.",
             "scope_blocked": "The former scope reviewer blocked this commit (history); its findings stand in the attempt.",
             "preflight": "A deterministic preflight check failed (release metadata, syntax or staged companions); see block_details_preview.",
             "tests_preflight_blocked": "The tests preflight failed before review; block_details_preview names the failures.",
-            "revalidation_failed": "The staged diff changed after the review, so the review does not cover it.",
-            "fingerprint_unavailable": "The staged diff could not be fingerprinted: git diff failed.",
+            "revalidation_failed": ("The staged candidate, or the working files it was taken from, changed after it was prepared; "
+                                    "block_details_preview says which."),
+            "fingerprint_unavailable": "The prepared candidate could not be verified; block_details_preview holds the recorded cause.",
             "overlap_guard": "Another reviewed attempt was still active.",
             "attempt_cap_reached": "The same staged diff had been review-blocked repeatedly (history).",
             "identical_diff_refused": "This exact staged diff had already been review-blocked (history).",
