@@ -743,8 +743,10 @@ def retain_collected_outcome(root, request, slot, actor, *, transcript="", trans
 
 
 def unvoted_output(actor, message):
-    """#3813: the one owner of which masked words a seat that voted nothing carries to its room, from the message its
-    durable producer receipt kept and never written back into that receipt: a stopped run's partial output
+    """#3813: the one owner of which masked words of its own a seat carries to its room, from the message its
+    durable producer receipt kept and never written back into that receipt. A seat whose verdict the Light model read
+    from a story keeps that story as its answer: the saved outcome is what votes, and a person who opens the answer
+    reads the reviewer, not Light's rendering. A seat that voted nothing carries a stopped run's partial output
     (``stopped_partial``), or both texts of a pair read without a combined verdict (``paired_output``: its final and
     its earlier answer, each masked whole or as its named gap, whatever method left it without one). While the
     earlier answer is still owed, the pair shows nothing yet; a final blocker's pair (``paired_final_blocker``) rides
@@ -754,6 +756,12 @@ def unvoted_output(actor, message):
     stopped_partial(actor, message)
     usage, earlier = actor.usage, message.get("earlier_assistant_output")
     attested = isinstance(earlier, dict) and bool({"text", "unavailable"} & set(earlier)) and earlier.get("retry") != "transient"
+    if usage.get("verdict_method") == "light_model_extraction" and actor.outcome:
+        from ouroboros.review_records import unvoted_words
+
+        story = str(message.get("session_transcript") or message.get("native_transcript") or "")
+        actor.raw_text = redact_projection(unvoted_words({"paired_output": {
+            "final": {"text": story}, "earlier": earlier if attested else {}}})).value or actor.raw_text
     unvoted_pair = actor.status == "empty" or (usage.get("verdict_method") == "paired_final_blocker"
                                                and actor.status not in {"error", "not_dispatched"})
     if unvoted_pair and attested and not usage.get("earlier_answer_read_pending"):

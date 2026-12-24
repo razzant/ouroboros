@@ -378,6 +378,8 @@ def _ledger_seat_actor(seat: Dict[str, Any], record: Dict[str, Any]) -> Dict[str
                                 if status not in _LEDGER_PARSE else ""),
         "executions": executions,
     }
+    if (seat.get("effective") or {}).get("verdict_method") == "light_model_extraction":
+        actor["read_by_light"] = True  # its verdict is the Light model's reading of a story, never the reviewer's own form
     actor.update({key: _sub().redact_projection(seat[key]).value for key in _sub().TYPED_FAILURE_FACT_KEYS if seat.get(key) not in (None, "")})
     # The browser gets a selector, never a filesystem path. The source door
     # re-reads the owning record/seat and verifies the exact saved source.

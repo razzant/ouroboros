@@ -204,6 +204,13 @@ test('rows a reviewer stated beside its verdict that nobody could count are numb
     assert.doesNotMatch(seat(html, panel.actors[1].slot_id), /[0-9] not counted/);
 });
 
+test('a verdict the Light model read from a story says so beside Read', () => {
+    const told = { ...panel.actors[2], read_by_light: true };
+    const html = open(reviewGroupsFromTaskDetail(detail({ actors: [panel.actors[0], told] })));
+    assert.match(seat(html, told.slot_id), /passed it<\/span>[\s\S]*<span class="review-seat-meta">verdict read by the Light model/);
+    assert.doesNotMatch(seat(html, panel.actors[0].slot_id), /Light model/);
+});
+
 test('an owed seat reads with the existing wait owners, never a second definition', () => {
     const settled = { record_state: 'settled' };
     const pending = { record_state: 'pending' };
