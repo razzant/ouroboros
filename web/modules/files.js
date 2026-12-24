@@ -14,6 +14,7 @@ const entryIcon = (type) => `<span class="files-entry-icon" aria-hidden="true">$
 const CHOOSE_A_FILE = 'Choose a file to preview it.';
 // Why a text is only shown (the host's `read_only`), never saved back over the file.
 const READ_ONLY_WHY = { size: 'preview truncated', encoding: 'part of it is not readable as text' };
+const readOnlyWhy = (data) => data.read_only ?? (data.truncated ? ['size'] : []);  // an older host names no reason
 // A hidden (dot) entry follows the folder's own ones, in the meta ink (style.css), and Hidden files off leaves it out.
 const hiddenEntry = (entry) => entry.name.startsWith('.');
 
@@ -319,24 +320,15 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             state.editorValue = mark + keepLineBreaks(state.editorValue.slice(mark.length), textarea.value, state.editorOriginal.slice(mark.length),
                 { cut, undone: event.inputType === 'historyUndo' });
             state.editorDirty = state.editorValue !== state.editorOriginal || state.editorFilename !== state.editorOriginalFilename;
-            words.typed();
+            showStatus('');
             updateEditorActions();
         });
         wrapper.appendChild(textarea);
         return wrapper;
     }
 
-    async function showModal({ title, message, messageParams = null, input = false, initialValue = '', confirmLabel, cancelLabel = 'Cancel', danger = false }) {
-        const result = await openConfirmDialog({
-            title,
-            body: message,
-            bodyParams: messageParams,
-            input,
-            initialValue,
-            confirmLabel,
-            cancelLabel,
-            danger,
-        });
+    async function showModal({ message: body, messageParams: bodyParams = null, danger = false, ...options }) {
+        const result = await openConfirmDialog({ body, bodyParams, danger, ...options });
         return typeof result === 'boolean' ? { confirmed: result, value: '' } : result;
     }
 
@@ -548,16 +540,20 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     if (appState?.activePage === 'files') watchPanes(true);
 
     // Shown again or back in front, Files reads the open file anew: another program may have saved it meanwhile (Open
-    // externally hands over the file itself). Its new text takes the old one's place; a draft kept (owner 2026-11-03), which
-    // began from `editorOriginal`, stays, and the page says that the file changed under it.
+    // externally hands over the file itself). Its new text takes the old one's place, unless another view was asked for
+    // meanwhile; a draft kept (owner 2026-11-03) stays, and the page says that the file changed under it.
     async function noticeChangedElsewhere() {
-        const { editorPath: path, editorOriginal: original } = state;
-        if (state.editorIsNew || state.editorSaving || !path) return;
+        const { editorPath: path, editorOriginal: original } = state, request = viewRequest;
+        if (state.editorIsNew || state.editorSaving || !path || !(await changedElsewhere(state))) return;
+        if (state.editorPath !== path || state.editorOriginal !== original) return;
+        if (!state.editorDirty && request === viewRequest) await loadFile(state.selectedPath, true).catch(showError);
+        if (state.editorDirty && state.editorPath === path) showStatus('This file was changed elsewhere; Save will ask before replacing it.', 'warn');
+    }
+
+    /** Whether the file no longer holds the text the page read from it: another program, or Ouroboros, saved it since. */
+    async function changedElsewhere({ editorPath: path, editorOriginal: original, editorWritable: writable }) {
         const data = await fetchJson(`/api/files/read?${new URLSearchParams({ path })}`).catch(() => null);
-        if (!data || state.editorPath !== path || state.editorOriginal !== original) return;
-        if (data.is_text && (data.content || '') === original && Boolean(data.truncated) !== state.editorWritable) return;
-        if (!state.editorDirty) await loadFile(state.selectedPath, true).catch(showError);
-        if (state.editorDirty && state.editorPath === path) showStatus('This file changed after this draft began; Save replaces those changes.', 'warn');
+        return Boolean(data) && (!data.is_text || (data.content || '') !== original || writable !== !readOnlyWhy(data).length);
     }
 
     // `text` is an English template (or a fact, or several) and `params` its values: names, paths and diagnostics stay as given.
@@ -642,7 +638,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             shown.node = previewNote(`This kind of file has no preview here. Download it ${shellBridgeApi(window) ? 'or open it externally' : 'to open it'}.`);
         } else {
             const content = data.content || '', name = data.name || '';
-            const why = data.read_only ?? (data.truncated ? ['size'] : []);  // an older host names no reason
+            const why = readOnlyWhy(data);
             // Save goes to the file this text was read from, wherever a link pressed leads by then.
             Object.assign(state, { editorPath: data.path || path, editorOriginalFilename: name, editorFilename: name,
                 editorOriginal: content, editorValue: content, editorWritable: !why.length });
@@ -672,8 +668,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             title: 'New folder',
             message: 'Name',
             input: true,
-            confirmLabel: 'Create', danger: false,
-            cancelLabel: 'Cancel',
+            confirmLabel: 'Create',
         });
         const name = (result?.value || '').trim();
         if (!result?.confirmed || !name) return;
@@ -742,7 +737,6 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         const result = await showModal({
             title, message, messageParams: { name },
             confirmLabel: 'Delete', danger: true,
-            cancelLabel: 'Cancel',
         });
         if (!result?.confirmed) return;
         const view = { request: viewRequest, revision: draftRevision };
@@ -801,7 +795,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (!(state.editorIsNew ? relName : state.editorPath)) return;
         const editor = previewContentEl.querySelector('.files-editor');
         const nameInput = previewContentEl.querySelector('.files-editor-name');
-        const content = state.editorValue;
+        const { editorPath: path, editorValue: content } = state;
         state.editorSaving = true;
         if (nameInput) nameInput.disabled = true;
         updateEditorActions();
@@ -812,7 +806,14 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
                 const steps = `${state.path || '.'}/${relName.replace(/\\/g, '/')}`.split('/');
                 const name = steps.pop();
                 data = await putNew(steps.join('/'), new File([content], name));
-            } else data = await jsonPost('/api/files/write', { path: state.editorPath, content });
+            } else {  // what another program saved meanwhile is never replaced unasked
+                const replace = !(await changedElsewhere(state)) || (await showModal({
+                    title: 'Replace what was saved elsewhere?', confirmLabel: 'Replace', danger: true, messageParams: { name: relName },
+                    message: '{name} was changed after it was read here. Your text will take the place of those changes.',
+                })).confirmed;
+                if (!replace) return showStatus('Not saved: {name} was changed elsewhere.', 'warn', { name: relName });
+                data = await jsonPost('/api/files/write', { path, content });
+            }
             if (editor !== previewContentEl.querySelector('.files-editor')) return;
             state.editorPath = data.path || state.editorPath;
             if (state.editorIsNew) Object.assign(state, { selectedPath: state.editorPath, selectedType: 'file' });
@@ -879,10 +880,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         showPane('list', listEl);
     });
 
-    pasteBtn.addEventListener('click', () => {
-        pasteClipboard().catch(showPathError);
-    });
-
+    pasteBtn.addEventListener('click', () => pasteClipboard().catch(showPathError));
     saveBtn.addEventListener('click', () => {
         saveCurrentFile().catch(showUploadError);
     });

@@ -204,7 +204,7 @@ def test_show_file_opens_the_folder_of_an_opened_copy_and_no_other_place(shell, 
     del shell.opened[-2:]
     gone = shell.data / "opened_files" / "gone-0123456789ab" / "gone.docx"
     for elsewhere in (tmp_path / "elsewhere", shell.data / "settings.json", copy.parent / ".." / ".." / "memory" / "x",
-                      copy.parent / ".." / ".." / "x", gone):
+                      shell.data / "opened_files" / ".." / "x", gone):
         assert shell.api.show_file(str(elsewhere))["ok"] is False
     assert len(shell.opened) == 2
 

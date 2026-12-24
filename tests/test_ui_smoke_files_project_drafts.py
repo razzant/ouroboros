@@ -52,7 +52,7 @@ def _files_gateway(page, extra=()):
         "hold_operation": "", "pending_operations": [], "transfers": [], "list_paths": [], "upload_paths": [],
         "created": [],  # each upload's folder, name and text; a new file's Save is one
         "taken": set(),  # names an upload finds in its folder and is refused for
-        "content": {},  # a file's text as another client saved it meanwhile
+        "content": {},  # a file's text as it was saved last, by this page or by another client meanwhile
         "links": {},  # an entry that is a link, and the file it leads to: a read answers with that one
         "sizes": {},  # explicit byte counts for cases that exercise units
         "folders": {"docs": []},
@@ -113,6 +113,7 @@ def _files_gateway(page, extra=()):
             elif fixture["write_error"]:
                 route.fulfill(status=400, json={"error": fixture["write_error"]})
             else:
+                fixture["content"][payload["path"]] = payload["content"]
                 route.fulfill(json={"path": payload["path"], "name": payload["path"].split("/")[-1],
                                     "display_path": f'{root}/{payload["path"]}', "size": len(payload["content"])})
         elif url.path.endswith("/mkdir"):
@@ -473,6 +474,7 @@ def test_files_retains_document_and_submits_one_write(direct_server_with_data, e
             editor.fill("Newer text typed while saving")
             assert len(fixture["pending"]) == 1
             assert fixture["created"][-1] == {"path": ".", "name": "notes.txt", "content": text}
+            fixture["content"]["notes.txt"] = "New file draft"
             fixture["pending"].pop().fulfill(json={"path": "notes.txt", "name": "notes.txt", "size": 14})
             expect(page.locator("#files-preview-status")).to_contain_text("Newer edits are still unsaved")
             _same_draft(page, "Newer text typed while saving")
@@ -3172,7 +3174,7 @@ def test_a_narrow_files_page_shows_the_list_first_and_back_keeps_the_draft(direc
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_a_files_draft_kept_across_pages_says_when_its_file_changed_meanwhile(direct_server_with_data, engine):  # noqa: F811
     """Another page keeps the unsaved draft (owner 2026-11-03); its return reads the file again and says when it changed
-    meanwhile, before a Save would replace that change (Opus review, 6 Nov). Unchanged, the return says nothing."""
+    meanwhile. Unchanged, the return says nothing. Save looks at the file itself, and replaces that change only when told."""
     pytest.importorskip("playwright.sync_api")
     from playwright.sync_api import expect, sync_playwright
 
@@ -3200,14 +3202,26 @@ def test_a_files_draft_kept_across_pages_says_when_its_file_changed_meanwhile(di
 
             away_and_back()
             page.wait_for_timeout(500)  # the return's read of the file has answered
-            expect(status).not_to_contain_text("changed after this draft began")
+            expect(status).not_to_contain_text("changed elsewhere")
             expect(editor).to_have_value("Draft kept across pages")
             fixture["content"]["sample.txt"] = "Saved meanwhile by another client\n"
             away_and_back()
-            expect(status).to_have_text("This file changed after this draft began; Save replaces those changes.")
+            expect(status).to_have_text("This file was changed elsewhere; Save will ask before replacing it.")
             expect(editor).to_have_value("Draft kept across pages")
-            assert fixture["writes"] == [], "said, nothing written"
             _capture(page, f"files-{engine}-changed-elsewhere")
+            save = page.locator("#files-save")
+            save.click()
+            expect(page.locator(".confirm-dialog")).to_contain_text(
+                "sample.txt was changed after it was read here. Your text will take the place of those changes.")
+            _capture(page, f"files-{engine}-replace-question")
+            page.get_by_role("button", name="Cancel", exact=True).click()
+            expect(status).to_have_text("Not saved: sample.txt was changed elsewhere.")
+            expect(editor).to_have_value("Draft kept across pages")
+            assert fixture["writes"] == [], "asked, nothing written"
+            save.click()
+            page.get_by_role("button", name="Replace", exact=True).click()
+            expect(status).to_have_text("Saved.")
+            assert fixture["writes"] == [{"path": "sample.txt", "content": "Draft kept across pages"}]
         finally:
             browser.close()
 

@@ -403,7 +403,7 @@ test('Save of a new file uploads it under its name, which a taken one refuses; o
         const context = vm.createContext({
             state: { editorWritable: true, editorDirty: true, editorSaving: false, ...state }, say, sizeLine, refreshFailed, FormData, File,
             document: { activeElement: null }, previewContentEl: { querySelector: () => null }, words: { path() {}, meta() {} },
-            updateEditorActions() {}, showStatus() {}, loadDirectory: async () => {},
+            updateEditorActions() {}, showStatus() {}, loadDirectory: async () => {}, changedElsewhere: async () => false,
             fetchJson: async (url, { body }) => { sent.push([url, Object.fromEntries(body)]); return {}; },
             jsonPost: async (url, body) => { sent.push([url, { ...body }]); return {}; },
         });

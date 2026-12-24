@@ -139,8 +139,6 @@ export function bindFilesWords({ page = null, statusEl, pathEl = null, metaEl, l
             status = what ? { fact: typeof what === 'string' ? say(what, params) : what, tone } : null;
             paintStatus();
         },
-        /** The next letter clears what was said, except a warning: it is about the file, and stands until that is read or saved. */
-        typed() { if (status?.tone !== 'warn') this.status(''); },
         /** `what`: a file's own path or name as text, never looked up, or a fact (the nameless draft's `New file`). */
         path(what) {
             path = what && typeof what === 'object' ? what : null;

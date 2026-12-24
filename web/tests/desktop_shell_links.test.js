@@ -425,24 +425,28 @@ test('Open is silent, an edited copy is said and leads to its folder; a shell th
 
 test('the notice of earlier changes starts its time when the person is back at the window, and waits under the pointer', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const prior = globalThis.window, heard = [];
-    let over = true, held = true, closed = 0;
-    const notice = { isConnected: true, matches: () => over, parentElement: { hasAttribute: (name) => name === 'data-held' && held }, querySelector: () => ({ click() { closed += 1; notice.isConnected = false; } }) };
-    globalThis.window = { addEventListener: (...args) => heard.push(args),
-        pywebview: { api: { show_file() {}, open_file_with_default_app: async () => ({ ok: true, edited: true, path: '/data/opened_files/r/r.docx' }) } } };
+    const prior = globalThis.window;
     try {
-        await openViaHostBridge('/api/tasks/t/artifacts/r.docx', 'r.docx', { toast: () => notice });
-        t.mock.timers.tick(600000);
-        assert.deepEqual([closed, heard.map(([type, , options]) => [type, options])], [0, [['focus', { once: true }]]], 'the other program is in front');
-        heard[0][1]();
-        t.mock.timers.tick(6000);
-        assert.equal(closed, 0, 'the pointer is on it');
-        over = false;
-        t.mock.timers.tick(6000);
-        assert.equal(closed, 0, 'a dialog covers it');
-        held = false;
-        t.mock.timers.tick(6000);
-        assert.equal(closed, 1);
+        // An app older than the page has only one thing to say, where it saved the document: that waits as well.
+        for (const api of [{ show_file() {}, open_file_with_default_app: async () => ({ ok: true, edited: true, path: '/data/opened_files/r/r.docx' }) },
+            { open_file_with_default_app() {}, download_file_to_downloads: async () => ({ ok: true, path: '/me/Downloads/r.docx' }) }]) {
+            const heard = [];
+            let over = true, held = true, closed = 0;
+            const notice = { isConnected: true, matches: () => over, parentElement: { hasAttribute: (name) => name === 'data-held' && held }, querySelector: () => ({ click() { closed += 1; notice.isConnected = false; } }) };
+            globalThis.window = { addEventListener: (...args) => heard.push(args), pywebview: { api } };
+            await openViaHostBridge('/api/tasks/t/artifacts/r.docx', 'r.docx', { toast: () => notice });
+            t.mock.timers.tick(600000);
+            assert.deepEqual([closed, heard.map(([type, , options]) => [type, options])], [0, [['focus', { once: true }]]], 'the other program is in front');
+            heard[0][1]();
+            t.mock.timers.tick(6000);
+            assert.equal(closed, 0, 'the pointer is on it');
+            over = false;
+            t.mock.timers.tick(6000);
+            assert.equal(closed, 0, 'a dialog covers it');
+            held = false;
+            t.mock.timers.tick(6000);
+            assert.equal(closed, 1);
+        }
     } finally {
         globalThis.window = prior;
     }
