@@ -1079,7 +1079,10 @@ class BackgroundConsciousness:
                 if self._view_read is None or not self._view_read.is_alive():
                     self._view_read = threading.Thread(target=self._read_allowance, args=(now,),
                                                        name="consciousness-allowance", daemon=True)
-                    self._view_read.start()
+                    try:
+                        self._view_read.start()
+                    except RuntimeError:  # no thread to start (a PID-limited container): this answer reads for itself
+                        return self._read_allowance(now)
                 return window
         return self._read_allowance(now)
 

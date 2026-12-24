@@ -1606,6 +1606,23 @@ def test_a_read_begun_for_a_window_that_has_ended_never_costs_a_second_wait(wind
     assert view(T0 + 104, behind=True)["settled_usd"] == 19.0 and len(windows.reads) == 3
 
 
+def test_an_answer_that_can_start_no_thread_reads_for_itself(windows, monkeypatch):
+    """A PID-limited container: the money line costs its answer one read a TTL, never the answer."""
+    import threading
+
+    view = windows.clock._allowance_view
+    view(T0)
+    windows.row = dict(AVAILABLE, settled_usd=3.0)
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", lambda _thread: (_ for _ in ()).throw(RuntimeError("can't start new thread")))
+        assert [view(T0 + at, behind=True)["settled_usd"] for at in (61, 64)] == [3.0, 3.0]
+    assert len(windows.reads) == 2
+    windows.row = dict(AVAILABLE, settled_usd=4.0)
+    assert view(T0 + 130, behind=True)["settled_usd"] == 3.0, "with a thread to be had it reads behind again"
+    _behind(windows.clock)
+    assert view(T0 + 131, behind=True)["settled_usd"] == 4.0
+
+
 def test_an_unread_ledger_has_no_last_numbers_to_show(windows):
     view, windows.row = windows.clock._allowance_view, {"status": "allowance_unknown", "settled_usd": None}
     assert view(T0, behind=True) is view(T0 + 59, behind=True) and len(windows.reads) == 1
