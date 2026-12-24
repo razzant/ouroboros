@@ -188,6 +188,7 @@ def new_memory(tag: str, *, profile: Optional[Dict[str, Any]] = None,
         "glossary_hash": "",
         "entries": {},
         "shadow": {},
+        "cleaned": {"at": utc_now_iso(), "removed": 0},  # nothing from before (i18n_cleanup)
     }
     return doc
 
@@ -858,8 +859,8 @@ def record_missing(drive_root: pathlib.Path, tag: str, items: Iterable[Dict[str,
             if not key or len(key) > MAX_KEY_CHARS or key in _FORBIDDEN_KEYS or key in refused:
                 dropped += 1
                 continue
-            source_text = split_scope(key)[0] if not is_code_key(key) else key
-            if not is_code_key(key) and looks_volatile(source_text):
+            # A code names a row of a closed table; one with a space is a finished sentence (an older page), never bought.
+            if " " in key if is_code_key(key) else looks_volatile(split_scope(key)[0]):
                 dropped += 1
                 continue
             existing = entries.get(key)

@@ -134,6 +134,7 @@ ouroboros/ — agent core and shared runtime (§6)
   project_naming.py — admission/Continue/Light/lazy turn naming (§5; §7)
   ui_translation.py — single translation worker, Light batches, `language_needs_model` (§7)
   ui_language.py, i18n_memory.py — interface-language fact; `state/i18n/<tag>.json` memory: owner > imported > generated (§7; §10.29)
+  i18n_cleanup.py — one cleaning of a dictionary that still holds a person's values, and what its export hands out
   loop_tool_execution.py, tool_call_log.py, late_tool_results.py — tool dispatch, invocation logs, late settlements
   deadline_utils.py — deadline parsing, transport-vs-logical wait seam
   evidence_part_cache.py — read ordering and walk-bounded part reuse for evidence promotion (PERSISTENCE)

@@ -1,0 +1,124 @@
+"""The one cleaning of dictionaries made while names, addresses and amounts still counted as interface labels
+(ouroboros/i18n_cleanup.py). ``ui_dictionary_7_14_8.json`` is what 7.14.8 itself wrote: a dictionary and its queue."""
+from __future__ import annotations
+
+import json
+import pathlib
+
+import pytest
+
+from ouroboros import i18n_cleanup as cleanup, i18n_memory as memory, ui_translation as gen
+
+SAMPLE = json.loads((pathlib.Path(__file__).parent / "fixtures" / "ui_dictionary_7_14_8.json").read_text(encoding="utf-8"))
+STRANGERS = {"alice@private.test", "Use alice@private.test in rotation", "alice{n}@private.test", "openai/gpt-quill",
+             "Fix the calendar of Alice Quill", "code:Sleeping until 14:05 (UTC+03:00).", "code:Wake-up 7f3a9c1e22b4 is running."}
+LABELS = {"Settings", "Out of rotation", "{n} pending", "Built in · Official", "New task in {name}", "code:task.headline.done",
+          "code:places.account.you"}
+OF_THE_OWNER = {"Alice Quill", "Save", "Slack of Bob Reed"}  # two edits (one over an import) and an imported line
+
+
+@pytest.fixture(scope="module")
+def ours():
+    return cleanup.own_words()
+
+
+@pytest.fixture
+def old(tmp_path):
+    path = memory.memory_path(tmp_path, "ru")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(SAMPLE["dictionary"], ensure_ascii=False), encoding="utf-8")
+    memory.pending_path(tmp_path, "ru").write_text(json.dumps(SAMPLE["queue"], ensure_ascii=False), encoding="utf-8")
+    return tmp_path
+
+
+def test_an_entry_stays_when_the_program_itself_says_every_piece_of_it(ours):
+    for label in ("Settings", "Out of rotation", "{n1} of {n2} in rotation", "New task in {name}", "Built in · Official",
+                  "Consciousness per 24 hours", "Consciousness per {n} hours", "code:MyApp.Title", "code:task.headline.done"):
+        assert ours(label, {}), label
+    for stranger in (*STRANGERS, "$38 of $200", "58% used · resets in 1d", "Alice", "Ian", "Work laptop of Alice", "Alice Quill · Official", "code:Private Alice", "Next up: alice{n}"):
+        assert not ours(stranger, {}), stranger
+    # A name that spells a word of the interface cannot be told from it, and says no more than the interface does.
+    assert ours("Main", {}) and ours("Fix the calendar", {"context": memory.HOST_TEMPLATE_CONTEXT})
+
+
+def test_the_cleaning_takes_the_strangers_once_and_leaves_the_owners_and_imported_words(old, ours, monkeypatch):
+    monkeypatch.setattr(cleanup, "own_words", lambda: ours)
+    before = memory.load_memory(old, "ru")
+    told = []
+    cleanup.run(old, lambda tag, revision: told.append((tag, revision)))
+    doc = memory.load_memory(old, "ru")
+    assert set(doc["entries"]) == {key for key in before["entries"] if key not in STRANGERS and key != "$38 of $200"} >= LABELS | OF_THE_OWNER
+    assert all(doc["entries"][key] == before["entries"][key] for key in doc["entries"]) and doc["shadow"] == before["shadow"]
+    assert doc["refused"] == {} and doc["cleaned"]["removed"] == len(before["entries"]) - len(doc["entries"]) + len(before["refused"])
+    queue = json.loads(memory.pending_path(old, "ru").read_text(encoding="utf-8"))["items"]
+    assert set(queue) == {"Close", "code:task.headline.warn"}, "nothing queued before is bought after"
+    assert told == [("ru", doc["revision"])]
+    # Once: what the fixed page asks for from now on is a label, whoever wrote the screen it stands on.
+    memory.update_memory(old, "ru", lambda d: memory.apply_generated(d, {"Kanban of a hub skill": {"text": "Канбан"}}, model="m") and d)
+    monkeypatch.setattr(cleanup, "own_words", lambda: pytest.fail("a cleaned dictionary reads no source file"))
+    cleanup.run(old, lambda *_: pytest.fail("nothing left to clean"))
+    assert "Kanban of a hub skill" in memory.load_memory(old, "ru")["entries"]
+
+
+def test_a_new_dictionary_needs_no_cleaning_and_a_broken_one_is_left_as_it_is(tmp_path, monkeypatch):
+    memory.update_memory(tmp_path, "de", lambda doc: doc, create=True)
+    broken = memory.memory_path(tmp_path, "fr")
+    broken.write_text("{", encoding="utf-8")
+    assert cleanup.waiting(tmp_path) == []
+    monkeypatch.setattr(cleanup, "own_words", lambda: pytest.fail("nothing to clean"))
+    cleanup.run(tmp_path, lambda *_: None)
+    assert broken.read_text(encoding="utf-8") == "{"
+
+
+def test_the_generator_cleans_before_it_buys_a_queue_made_before(old, ours, monkeypatch):
+    """Also a dictionary of a language nobody uses now: its export would hand the names out all the same."""
+    from tests.test_ui_translation import FakeLight
+
+    monkeypatch.setattr(cleanup, "own_words", lambda: ours)
+    monkeypatch.setattr(gen, "_WORKER", gen._Worker())
+    monkeypatch.setattr(gen, "_IN_FLIGHT", {})
+    monkeypatch.setattr(gen, "_light_route", lambda: ("fake/light", False, True))
+    monkeypatch.setattr(gen, "_broadcast", lambda message: True)
+    monkeypatch.setattr(gen, "enqueue_catalog", lambda *_a, **_k: 0)
+    monkeypatch.setattr(memory, "current_language", lambda **_k: "ru")
+    memory.memory_path(old, "de").write_text(json.dumps({**SAMPLE["dictionary"], "language": "de"}, ensure_ascii=False), encoding="utf-8")
+    client = FakeLight([(json.dumps({"translations": [{"id": 0, "text": "Закрыть"}, {"id": 1, "text": "Готово с оговорками"}]}), "stop")])
+    gen.set_client_factory(lambda: client)
+    gen.start_background(old)
+    gen._WORKER.thread.join(timeout=30)
+    asked = json.dumps(client.calls[0], ensure_ascii=False, default=str)
+    assert "Close" in asked and "carol@private.test" not in asked and "15:20" not in asked and len(client.calls) == 1
+    for tag in ("ru", "de"):
+        assert not STRANGERS & set(memory.load_memory(old, tag)["entries"]), tag
+
+
+def test_an_export_hands_out_no_stranger_even_before_the_cleaning_and_writes_nothing(old, ours, monkeypatch):
+    from tests.test_ui_i18n_api import _client
+
+    monkeypatch.setattr(cleanup, "own_words", lambda: ours)
+    path = memory.memory_path(old, "ru")
+    was = path.read_bytes()
+    with _client(old) as client:
+        pack = client.get("/api/ui/i18n/export?language=ru").json()
+        assert path.read_bytes() == was
+        assert set(pack["entries"]) >= LABELS | OF_THE_OWNER and not STRANGERS & set(pack["entries"]) and "refused" not in pack
+        assert client.post("/api/ui/i18n/import", json={**pack, "language": "uk"}).status_code == 200, "the pack still imports"
+
+
+def test_nothing_is_judged_when_the_programs_own_files_cannot_be_read(old, monkeypatch):
+    from tests.test_ui_i18n_api import _client
+
+    monkeypatch.setattr(cleanup, "_REPO", old / "nowhere")
+    was = memory.memory_path(old, "ru").read_bytes()
+    cleanup.run(old, lambda *_: pytest.fail("nothing was cleaned"))
+    assert memory.memory_path(old, "ru").read_bytes() == was and cleanup.waiting(old) == ["ru"], "the next run tries again"
+    with _client(old) as client:
+        refused = client.get("/api/ui/i18n/export?language=ru")
+        assert refused.status_code == 503 and refused.json()["code"] == "memory_busy"
+
+
+def test_the_queue_takes_a_code_and_never_a_sentence_used_as_one(tmp_path):
+    codes = [{"key": key, "context": {}} for key in gen.catalog_entries()]
+    assert memory.record_missing(tmp_path, "ru", codes)["dropped"] == 0, "every host code names a row"
+    assert memory.record_missing(tmp_path, "de", [{"key": "code:MyApp.Title"}, {"key": "code:Sleeping until 14:05."}]) == {
+        "accepted": 1, "dropped": 1, "pending": 1}
