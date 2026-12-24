@@ -192,9 +192,10 @@ def test_the_quotes_of_a_telling_across_conversations_stay_while_hundreds_of_mes
     assert all(row["text"] in text for row in asked)
 
 
-@pytest.mark.parametrize("mode", ["nano", "low", "max"])
-def test_wherever_a_start_was_built_without_this_form_it_sends_the_same_bytes(tmp_path, monkeypatch, mode):
-    """Over a sweep of windows: no frame counts them while a later one, Nano the last, still holds their addresses."""
+@pytest.mark.parametrize("mode, long", [("nano", 0), ("low", 0), ("max", 0), ("nano", 24_000)])
+def test_wherever_a_start_was_built_without_this_form_it_sends_the_same_bytes(tmp_path, monkeypatch, mode, long):
+    """Over a sweep of windows: no frame counts them while a later one, Nano the last, still holds their addresses, nor
+    while a pointer to a long message does."""
     rooms = install(tmp_path)
     said(tmp_path, ["1", rooms["alpha"], rooms["beta"]], 450)
     newest(tmp_path, "1", "And today, please.")
@@ -202,7 +203,7 @@ def test_wherever_a_start_was_built_without_this_form_it_sends_the_same_bytes(tm
 
     def sent(window):
         try:
-            return start(tmp_path, "1", window, mode=mode, captured=captured)[2]
+            return start(tmp_path, "1", window, mode=mode, captured=captured, **({"text": "A line. " * (long // 8)} if long else {}))[2]
         except cf.MinimumViewUnfit:
             return "refused"
     windows = [*range(78_000, 90_000, 3_000), *range(128_000, 146_000, 3_000)]  # where Nano refused, and where Low gave way to it
@@ -211,6 +212,7 @@ def test_wherever_a_start_was_built_without_this_form_it_sends_the_same_bytes(tm
     before = [sent(window) for window in windows]
     assert [window for window, old, new in zip(windows, before, now) if old not in ("refused", new)] == []
     assert before[0] == "refused" != now[0] and before[-1] != "refused"
+    assert any("[Exact task input source]" in text for text in before) is bool(long)
 
 
 def test_a_targets_number_never_counts_them(tmp_path):
@@ -242,12 +244,15 @@ def by_count(text):
     return [int(n) for n in re.findall(r"(\d+) messages of my human's I have not told", text)]
 
 
+def held_note(chars):
+    return HeldNoteSection("held_topic", "## Held note\n\n" + "What this work is about. " * (chars // 25), topic="topic",
+                           revision="r1", window_label="[Held note topic, version r1]", source_chars=chars)
+
+
 def test_a_held_note_steps_to_its_reader_before_any_message_goes_by_count(tmp_path):
     rooms = install(tmp_path)
     said(tmp_path, [rooms["alpha"], rooms["beta"]], 110)
-    head = HeldNoteSection("held_topic", "## Held note\n\n" + "What this work is about. " * 400, topic="topic", revision="r1",
-                           window_label="[Held note topic, version r1]", source_chars=10_000)
-    text = start(tmp_path, "1", notes=(head,))[2]
+    text = start(tmp_path, "1", notes=(held_note(10_000),))[2]
     assert "Head omitted at the physical window's emergency floor" in text and text.count("(words, 500 chars)") == 36 and not by_count(text)
 
 
@@ -275,17 +280,42 @@ def test_a_wake_starts_with_the_most_of_its_observation_that_fits_beside_the_cou
     _own_wake(events)(SimpleNamespace(drive_root=tmp_path), task)
     _snapshot, plan, text = start(tmp_path, "1", mode=mode, **task)
     shown = plan.projection(plan.initial_mode).user_content_json
-    assert by_count(text) == [450] and shown == (None if shown_by == "whole" else json.dumps(
+    assert (plan.initial_mode, by_count(text)) == ("nano", [450]) and shown == (None if shown_by == "whole" else json.dumps(
         task["metadata"]["wake_observation"]["projection_text"], ensure_ascii=False))
 
 
-@pytest.mark.parametrize("many, chars, sent", [(450, 8_000, ("whole", [450])), (450, 60_000, ("pointer", [450])), (40, 60_000, ("pointer", []))])
-def test_a_long_message_becomes_a_pointer_only_where_the_count_left_it_no_room(tmp_path, many, chars, sent):
+@pytest.mark.parametrize("many, chars, sent", [
+    (120, 12_000, ("pointer", [])), (450, 8_000, ("whole", [450])), (450, 60_000, ("pointer", [450]))])
+def test_a_long_message_goes_as_before_beside_the_addresses_and_only_then_beside_the_count(tmp_path, many, chars, sent):
+    """In my human's own Nano: whole, by its pointer, then whole beside the count, then by its pointer beside it."""
     rooms = install(tmp_path)
     said(tmp_path, [rooms["alpha"], rooms["beta"]], many)
     _snapshot, plan, text = start(tmp_path, "1", text="A pasted line of text. " * (chars // 23))
     shown = plan.projection("nano").user_content_json
     assert ("whole" if shown is None else "pointer" if "[Exact task input source]" in shown else shown, by_count(text)) == sent
+
+
+def test_the_groups_go_one_after_another_and_only_until_the_start_fits(tmp_path):
+    """The words I told in the Project pay first, the held note's reader before them; those in another room keep their
+    addresses, and this room's short ones their text."""
+    rooms = install(tmp_path)
+    said(tmp_path, [rooms["alpha"]], 60, month=9, told=True)
+    said(tmp_path, [rooms["alpha"]], 3)
+    said(tmp_path, [rooms["beta"]], 200)
+    head = held_note(15_000)
+    captured = _view(tmp_path, {**MAIN_TASK, "chat_id": int(rooms["alpha"])})[0]
+
+    def text(window):
+        try:
+            return start(tmp_path, rooms["alpha"], window, captured=captured, notes=(head,))[2]
+        except cf.MinimumViewUnfit:
+            return ""
+    windows = range(66_000, 90_000)
+    least = windows[bisect.bisect_left(windows, True, key=lambda window: bool(
+        (shown := text(window)) and "60 messages by count" not in shown))]  # it holds every address
+    shown = text(least - 300)
+    assert "Head omitted" in shown and "60 messages by count" in shown and not by_count(shown)
+    assert shown.count("(words, 500 chars)") >= 66 and "yes, go" in shown.split("## This room", 1)[1]
 
 
 def turn(routes, monkeypatch, root, many, tokens, rows=(), answer=None, **change):  # noqa: F811
@@ -325,6 +355,19 @@ def test_a_work_captured_again_after_a_restart_goes_on_with_the_count(routes, mo
     assert not by_count(planned) and by_count(sent) == [360]
 
 
+def test_nanos_own_frame_pays_a_refusal_before_any_message_goes_by_count(tmp_path):
+    """A work in Low that its server refused steps to Nano in its last step: the shorter tool list saves what was asked."""
+    rooms = install(tmp_path)
+    said(tmp_path, [rooms["alpha"], rooms["beta"]], 450)
+    _snapshot, plan, _text = start(tmp_path, "1", 142_000, mode="low")
+    rows = [*plan.messages_for("low"), {"role": "assistant", "content": "Working."}, {"role": "user", "content": "x" * 230_000}]
+    moved = plan.reproject_for_route(window_tokens=plan.window_tokens, known_window=True, admitted=True, ratio=1.0, start_mode="low",
+        output_reserve=plan.output_reserve_tokens, tool_schemas=scale.tools(), nano_tools=scale.tools()[:1], current_messages=rows,
+        refused_tokens=1_000, last_forms=True)
+    text = _flat(moved.reproject_transcript(rows, moved.initial_mode))
+    assert (plan.initial_mode, moved.initial_mode, by_count(text), text.count("(words, 500 chars)")) == ("low", "nano", [], 150)
+
+
 @pytest.mark.parametrize("asked", [False, True], ids=["an output nobody asked a size for", "a passage I asked for"])
 def test_a_result_the_window_cannot_hold_yields_and_no_message_goes_by_count(routes, monkeypatch, tmp_path, asked):  # noqa: F811
     """An unasked one yields before memory's rest. A passage of my own choice comes after it (owner 2A): no count of messages
@@ -335,6 +378,6 @@ def test_a_result_the_window_cannot_hold_yields_and_no_message_goes_by_count(rou
         return ({"message": {"role": "assistant", "content": None, "tool_calls": [call]}, "finish_reason": "tool_calls"}
                 if len(sent) == 1 else {"message": {"role": "assistant", "content": "Reply."}})
     planned, sent = turn(routes, monkeypatch, tmp_path, 250, _uniform([], 1.0), **(
-        {"answer": answer} if asked else {"rows": _tool(text=LINE * 1_600)}))
+        {"answer": answer} if asked else {"rows": _tool(text=LINE * 500)}))  # the count could have held this one
     assert len(sent) == 1 + asked and LINE[:-1] not in sent[-1] and not by_count(sent[-1])
     assert planned.count("(words, 500 chars)") == sent[-1].count("(words, 500 chars)") == 83

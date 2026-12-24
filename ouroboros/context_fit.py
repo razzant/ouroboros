@@ -1061,13 +1061,13 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
         mode, low_maps = "low", map_parts(low_maps) if running_max_lost else low_maps
         sent, fixed, reserve, window, boundary, allowances, receipts = timed(f"fit.frame_{mode}", frame, mode)
 
-    def render(forms=None, *, level=None, telling_floor=tellings_only):
+    def render(forms=None, *, level=None, telling_floor=tellings_only, by_count=False):
         if not snapshot:
             return floor.NO_VIEW
         forms = section_views(sections[mode], receipts) if forms is None else forms
         price = measure(mode, sent, forms)
         return view(mode, sent, forms, window, boundary, saving=owed(price, window, reserve), fixed=price,
-                    kept=None if kept is None else held, level=level, final=max(0, asked - slack) if last_forms and mode == "nano" else None,
+                    kept=None if kept is None else held, level=level, final=max(0, owed(price, window, reserve) - slack) if by_count else None,
                     start_saving=start_saving, telling_floor=telling_floor, request_limit=running_goal(window, reserve) if running or telling_floor else None)
 
     def spare(fit, forms):
@@ -1117,13 +1117,13 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
         mode, running_shown, low_maps = ("low" if mode == "max" and not running else "nano"), None, shown_maps  # that frame's own Map
         sent, fixed, reserve, window, boundary, allowances, receipts = timed(f"fit.frame_{mode}", frame, mode)
     if held_heads and mode == "nano" and not index_kept() and overflows(shown) and not tellings_only:
-        emergency_level = shown.level
         if head_steps(sections[mode], receipts, form="reader",
-                                  fits=lambda forms: spare(render(forms, level=emergency_level), forms) >= 0):
+                                  fits=lambda forms: spare(render(forms, level=shown.level), forms) >= 0):
             fixed = measure(mode, sent, section_views(sections[mode], receipts))
-            shown = render()
-            if overflows(shown):
-                shown = render(level=emergency_level)
+            walked = render()
+            shown = render(level=shown.level) if overflows(walked) else walked
+    if last_forms and mode == "nano" and shown is not floor.NO_VIEW:  # after everything else, the heads' readers too
+        shown = render(by_count=True)
     compare_wire = held_heads or running or whole_core.development_required or nano_tools is not None or tool_frames is not None
     if last is not None and (stays or compare_wire and wire_room(shown) <= last[-2]):
         sent, fixed, reserve, window, boundary, allowances, receipts, shown, _, mode = last
