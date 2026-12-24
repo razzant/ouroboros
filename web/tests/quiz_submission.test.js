@@ -96,6 +96,7 @@ test('a long unsent draft survives a reload whole, also one saved while closing 
         let fx = fixture({ storage });
         if (saved) storage.rows.set(key, JSON.stringify(saved));
         else edit(fx.decision.buildQuizCard(WS_MSG), words);
+        assert.equal(JSON.parse(storage.rows.get(key)).reason, '', 'a page of the previous version still open here reads it too');
         fx.restore();
         fx = fixture({ storage });
         try {

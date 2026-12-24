@@ -388,6 +388,18 @@ def test_remove_takes_back_exactly_the_pressed_confirmation_and_never_reports_an
     assert confirmed() == [("anton", "home")] and places.get_place(tmp_path, place.place_id).revision == revision
 
 
+def test_a_repeated_removal_without_an_account_never_takes_back_another_one(tmp_path):
+    """A lost answer is repeated. The first removal took back the place's own account; what is left is another
+    decision of my human's, and a caller that names no account learns of it instead of undoing it."""
+    place = places.connect_place(tmp_path, connector="slack", provider="Slack", account_id="home")
+    for account in ("home", "work"):
+        places.edit_place(tmp_path, place.place_id, "confirm_owner_account", author="owner", platform_actor_id="anton", account_id=account)
+    places.edit_place(tmp_path, place.place_id, "revoke_owner_account", author="owner", platform_actor_id="anton")
+    with pytest.raises(places.PlaceError, match="place_account_not_confirmed.*it is for 'work'"):
+        places.edit_place(tmp_path, place.place_id, "revoke_owner_account", author="owner", platform_actor_id="anton")
+    assert [a.account_id for a in places.get_place(tmp_path, place.place_id).owner_accounts] == ["work"]
+
+
 def test_a_null_account_is_an_omitted_one_at_the_door_and_in_a_row_an_older_door_stored(tmp_path):
     """Explicit null used to be stored as it came, and Remove never matched it. ``stored`` is what 7.14.8 wrote for
     one confirmation with null, one with an empty and one with an omitted account in a place of account T1."""

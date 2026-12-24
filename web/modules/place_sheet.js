@@ -223,12 +223,11 @@ function accountsHtml(place, ui) {
     const named = (account) => account.label || seen.get(account.actorId) || account.actorId;
     // One person confirmed for several of the connector's accounts has a row for each: only then a row names its account.
     const scope = ({ actorId, accountId }) => (place.ownerAccounts.filter((other) => other.actorId === actorId).length < 2 ? ''
-        : ` · ${accountId ? fmt('for account {account}', { account: `<span data-i18n-authored>${escapeHtml(accountId)}</span>` })
-            : escapeHtml(tr('places.account.every', 'for every account'))}`);
+        : ` · ${accountId ? fmt('for account {account}', { account: accountId }) : tr('places.account.every', 'for every account')}`);
     const rows = place.ownerAccounts.map((account) => `<div class="harness-account-row place-account">
             <div class="harness-account-main"><strong data-i18n-authored>${escapeHtml(named(account))}</strong></div>
-            <div class="harness-account-meta">${escapeHtml([tr('places.account.you', 'you'), account.confirmedAt ? fmt('confirmed on {date}', { date: shortDate(account.confirmedAt) }) : tr('places.account.confirmed', 'confirmed')].join(' · '))}${named(account) !== account.actorId ? ` · <span data-i18n-authored>${escapeHtml(account.actorId)}</span>` : ''}${scope(account)}</div>
-            <div class="harness-account-actions"><button type="button" class="btn btn-danger btn-sm" data-place-act="revoke" data-actor="${escapeHtml(account.actorId)}" data-account="${escapeHtml(account.accountId)}" aria-label="Not my account: remove ${escapeHtml(named(account))}">Remove</button></div>
+            <div class="harness-account-meta">${escapeHtml([tr('places.account.you', 'you'), account.confirmedAt ? fmt('confirmed on {date}', { date: shortDate(account.confirmedAt) }) : tr('places.account.confirmed', 'confirmed')].join(' · '))}${named(account) !== account.actorId ? ` · <span data-i18n-authored>${escapeHtml(account.actorId)}</span>` : ''}<span data-i18n-authored>${escapeHtml(scope(account))}</span></div>
+            <div class="harness-account-actions"><button type="button" class="btn btn-danger btn-sm" data-place-act="revoke" data-actor="${escapeHtml(account.actorId)}" data-account="${escapeHtml(account.accountId)}" aria-label="${escapeHtml(fmt('Not my account: remove {name}', { name: named(account) + scope(account) }))}">Remove</button></div>
         </div>`).join('');
     // Confirmed in another place of this bot or app: it counts here too, and is removed where it was confirmed.
     const own = new Set(place.ownerAccounts.map((account) => account.actorId));
@@ -477,11 +476,13 @@ const DONE_WORDS = {
     'keep-wakes': () => tr('places.wake.kept', 'Current choice kept.'),
     'add-note': () => 'Note added.', 'remove-note': () => 'Note removed.', confirm: () => 'Confirmed as you.',
     'confirm-typed': () => 'Confirmed as you.',
-    // The person may still be the owner here: for another account of the connector, or by another place's confirmation.
+    // The person may still be the owner here: by another of their confirmations, or by another place's.
     revoke: (place, _circles, { actor }) => {
+        const left = place.ownerAccounts.filter((account) => account.actorId === actor).map((account) => account.accountId);
         const elsewhere = (place.sharedOwnerAccounts || []).find((account) => account.actorId === actor);
-        return place.ownerAccounts.some((account) => account.actorId === actor) ? tr('places.account.removed_one', 'Removed; still yours for another account.')
-            : elsewhere ? fmt('Removed here; still yours, confirmed in {place}.', { place: elsewhere.placeLabel }) : 'Removed from your accounts.';
+        return left.includes('') ? tr('places.account.still_every', 'Removed; still yours for every account.')
+            : left.length ? fmt('Removed; still yours for account {account}.', { account: left.join(', ') })
+                : elsewhere ? fmt('Removed here; still yours, confirmed in {place}.', { place: elsewhere.placeLabel }) : 'Removed from your accounts.';
     },
     'save-folder': () => 'Folder saved.',
     // A cleared field says what the place inherits from now on.

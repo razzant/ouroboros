@@ -27,6 +27,9 @@ function bounded(promise, ms, view) {
     return Promise.race([promise, timeout]).finally(() => { clearTimeout(timer); view.waits.delete(cancel); });
 }
 
+// `reason`: an earlier page still open in this browser refuses a record without it.
+const unsent = (draft = '') => ({ v: 1, draft, reason: '', attempt: null });
+
 function validRecord(value, quiz) {
     if (!value || value.v !== 1 || typeof value.draft !== 'string') return false;
     if (!value.attempt) return true;
@@ -48,11 +51,11 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
         try {
             const store = storage();
             const raw = store?.getItem(attemptKey(quiz)) || store?.getItem(keyOf(quiz));
-            if (!raw) return { record: { v: 1, draft: '', attempt: null }, storageFailed: false };
+            if (!raw) return { record: unsent(), storageFailed: false };
             const record = JSON.parse(raw);
             if (!validRecord(record, quiz)) throw new Error('Invalid local quiz reply');
             return { record, storageFailed: false };
-        } catch { return { record: { v: 1, draft: '', attempt: null }, storageFailed: true }; }
+        } catch { return { record: unsent(), storageFailed: true }; }
     }
     function adopt(view, stored) {
         const changed = JSON.stringify(view.record.attempt) !== JSON.stringify(stored.record.attempt);
@@ -148,7 +151,7 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
     }
     function settle(view, frame) {
         if (!terminal(frame?.state)) return false;
-        view.record = { v: 1, draft: '', attempt: null };
+        view.record = unsent();
         view.phase = ''; view.note = '';
         save(view, 'settled');
         accept(view.card, frame);
@@ -294,7 +297,7 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
                 return;
             }
             if (view.record.attempt) { paint(view); return; }
-            view.record = { v: 1, draft: card.querySelector('.chat-quiz-comment')?.value || '', attempt: null };
+            view.record = unsent(card.querySelector('.chat-quiz-comment')?.value || '');
             // Emptying the unsent words also releases a refusal about them; a frozen attempt never gets here.
             if (!view.record.draft) view.note = '';
             save(view, 'draft'); paint(view);
@@ -323,7 +326,7 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
                 adopt(view, current); paint(view);
                 return;
             }
-            view.record = { v: 1, draft: '', attempt: null }; view.phase = ''; view.note = '';
+            view.record = unsent(); view.phase = ''; view.note = '';
             const field = card.querySelector('.chat-quiz-comment');
             if (field) field.value = '';
             view.sizing?.sync();
@@ -339,7 +342,7 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
         const view = views.get(card);
         if (!view) return;
         if (terminal(card.dataset.state)) {
-            view.record = { v: 1, draft: '', attempt: null }; view.phase = ''; view.note = ''; save(view, 'settled');
+            view.record = unsent(); view.phase = ''; view.note = ''; save(view, 'settled');
             // A settled card has dropped its answer field; its sizing observers go with it.
             view.sizing?.dispose(); view.sizing = null;
         }
