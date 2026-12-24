@@ -147,6 +147,8 @@ def test_sampling_stays_where_endpoints_accept_it_and_other_refusals_are_untouch
     (404, "No endpoints found for example/fast.reasoning:free.", False),
     (404, "No endpoints found for example/my_reasoning_v2.", False),
     (400, "Unsupported parameter: messages[1].reasoning_details", False),  # another field, of the history
+    (400, "Unsupported parameter: messages[1].reasoning", False),
+    (400, "messages.1.assistant.reasoning: Extra inputs are not permitted", False),
     (400, "Image input is not supported for reasoning models", False),
     (400, "include_reasoning is not supported with this model", True),
     (400, "Argument not supported on this model: reasoningEffort", True),
