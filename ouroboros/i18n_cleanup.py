@@ -4,7 +4,8 @@ The page overlay used to ask for every unmarked text, so an older dictionary may
 entries, as refused keys and in its queue, and hand them out with Export. An entry does not say which screen it came
 from, and no rule can tell a person's word by the word. What can be told is whose English it is: a generated entry
 stays when a host catalog owns its key or when every piece of it stands in the interface's own files. The rest leaves,
-and a label among it is asked for again when its screen opens. Owner and imported entries are never touched."""
+and a label among it is asked for again when its screen opens. Owner and imported entries are never touched. Needed as
+long as an install may come from 7.14.8 or an earlier version, by an update or back from a rollback."""
 
 from __future__ import annotations
 
@@ -120,8 +121,9 @@ def run(drive_root: pathlib.Path, announce: Callable[[str, int], Any]) -> None:
         return
     for tag in tags:
         try:
-            rows = (read_json_dict(memory.pending_path(drive_root, tag)) or {}).get("items") or {}
-            strangers = {key: row.get("context") or {} for key, row in rows.items() if not ours(key, row)}
+            rows = (read_json_dict(memory.pending_path(drive_root, tag)) or {}).get("items")
+            strangers = {key: row.get("context") or {} for key, row in (rows if isinstance(rows, dict) else {}).items()
+                         if isinstance(row, dict) and not ours(key, row)}
             if strangers:
                 memory.take_pending(drive_root, tag, len(strangers), strangers)
             doc = memory.update_memory(drive_root, tag, lambda current: clean(current, ours))

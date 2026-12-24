@@ -97,6 +97,26 @@ def test_a_new_dictionary_needs_no_cleaning_and_a_broken_one_is_left_as_it_is(tm
     assert broken.read_text(encoding="utf-8") == "{"
 
 
+def test_a_damaged_queue_stops_neither_the_cleaning_nor_the_generator(old, ours, monkeypatch):
+    monkeypatch.setattr(cleanup, "own_words", lambda: ours)
+    for items in (["Close"], {"Close": "x", "carol@private.test": {"context": {}}}):
+        path = memory.memory_path(old, "ru")
+        path.write_text(json.dumps(SAMPLE["dictionary"], ensure_ascii=False), encoding="utf-8")
+        memory.pending_path(old, "ru").write_text(json.dumps({**SAMPLE["queue"], "items": items}), encoding="utf-8")
+        cleanup.run(old, lambda *_: None)
+        assert not STRANGERS & set(memory.load_memory(old, "ru")["entries"]) and cleanup.waiting(old) == []
+
+
+def test_an_english_interface_cleans_the_dictionary_of_a_language_used_before(old, ours, monkeypatch):
+    monkeypatch.setattr(cleanup, "own_words", lambda: ours)
+    monkeypatch.setattr(gen, "_WORKER", gen._Worker())
+    monkeypatch.setattr(gen, "_broadcast", lambda message: True)
+    monkeypatch.setattr(memory, "current_language", lambda **_k: "")
+    gen.start_background(old)
+    gen._WORKER.thread.join(timeout=30)
+    assert not STRANGERS & set(memory.load_memory(old, "ru")["entries"])
+
+
 def test_the_generator_cleans_before_it_buys_a_queue_made_before(old, ours, monkeypatch):
     """Also a dictionary of a language nobody uses now: its export would hand the names out all the same."""
     from tests.test_ui_translation import FakeLight
