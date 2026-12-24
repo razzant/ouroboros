@@ -1479,7 +1479,8 @@ ws.on('open', ({ offerStateRead } = {}) => {
 });
 ws.on('close', () => {
     activitySocketDisconnected = true;
-    stateSnapshots.retire();
+    // A first connection that fails ended nothing: over HTTP the page still learns its Projects and budget.
+    if (ws.previouslyConnected()) stateSnapshots.retire();
     markProjectActivityUnknown();
 });
 // A backend-created project (e.g. the agent's promote_chat_to_task tool) pushes

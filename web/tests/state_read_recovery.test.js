@@ -291,14 +291,12 @@ const assistantText = () => (globalThis.document.byId.get('chat-messages')?.chil
 
 /** Test the actual registration in app.js alongside chat.js and ws.js. Other shell hooks are irrelevant to census. */
 function attachAppState(t, ws, stateSnapshots) {
-    const source = APP_SOURCE.match(/^ws\.on\('open',[^]*?(?=^ws\.on\('close')/m)?.[0];
-    assert.ok(source, 'the page registers its open listener');
+    const source = APP_SOURCE.match(/^ws\.on\('open',[^]*?^ws\.on\('close',[^]*?^}\);/m)?.[0];
+    assert.ok(source, 'the page registers its open and close listeners');
     new Function('ws', 'stateSnapshots', 'refreshProjectsNav', 'markProjectActivityUnknown', 'projectsNav',
         'pendingBootRead', 'refreshDictionary', 'loadVersion', `let activitySocketDisconnected; ${source}`)(
         ws, stateSnapshots, appRefreshProjectsNav(stateSnapshots), () => {}, { refresh() {} },
         () => Promise.resolve(), () => {}, () => {});
-    const end = ws.on('close', () => stateSnapshots.retire());
-    t.after(end);
 }
 
 function socketFixture(t) {
@@ -363,6 +361,31 @@ test('the real room header, app open listener and WS share one post-retire wire 
     assert.equal(gate.mock.calls.filter((call) => call.arguments[0] === true).length, 3,
         'the mounted room asked on both opens, besides the ordinary force that was promoted');
     assert.equal(tr.calls.length, 4);
+});
+
+test('failed first handshakes never cost the page its state read; a close after an open does', async (t) => {
+    const { ws, open, advance } = socketFixture(t);
+    const tr = transport([{ hang: 'fetch' }]);
+    withFetch(t, tr.fetch);
+    const p = page();
+    attachAppState(t, ws, p.snapshots);
+    void p.read(false);  // the boot read, slower than every refused attempt
+    await flush();
+    ws.connect();
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+        ws.ws.close();
+        await advance(10_000);
+    }
+    assert.equal(tr.calls[0].signal.aborted, false);
+    tr.calls[0].release(FIRST);
+    await flush();
+    assert.deepEqual(p.applied, ['first'], 'Projects and the budget are there although no socket ever opened');
+    open();
+    await flush();
+    const opened = tr.calls.at(-1);
+    ws.ws.close();
+    await flush();
+    assert.equal(opened.signal.aborted, true, 'a body of the ended connection is not published');
 });
 
 for (const [name, reattach, between] of [
