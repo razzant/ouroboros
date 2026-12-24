@@ -462,7 +462,7 @@ def test_module_map_answers_through_the_real_registry_on_this_tree(tmp_path, mon
     assert "ouroboros/review.py — " in d06 and "docs/CHECKLISTS.md" in d06
 
 
-def test_a_files_manuals_are_the_same_in_the_read_line_the_diff_pulse_and_the_module_map():
+def test_a_files_manuals_are_the_same_for_every_reader_of_the_table():
     """One order for every reader: the ``[references]`` row that names the file, else its domain's, else the nearest
     folder's. The line under a body read and the diff pulse ask ``manuals_for``, ``query_code`` asks ``module_map``."""
     from ouroboros.code_intelligence_architecture import DomainManifest
@@ -472,18 +472,21 @@ def test_a_files_manuals_are_the_same_in_the_read_line_the_diff_pulse_and_the_mo
         return module_map_rows(REPO, prefix, manifest, list_prefix=lambda p: (files or [p], []), read_bytes=lambda p: b"")[0]
 
     manifest = DomainManifest(
-        domains={"D01": "Core"}, modules={"ouroboros/a.py": "D01", "ouroboros/b.py": "D01", "ouroboros/c.py": "D01"},
+        domains={"D01": "Core", "D02": "Web"}, modules={"ouroboros/a.py": "D01", "ouroboros/b.py": "D01", "ouroboros/c.py": "D01",
+                                                        "web/host.py": "D01", "web/static.py": "D02", "mixed/a.py": "D01", "mixed/b.py": "D02"},
         graph_allowed=(), lazy_only=(),
         references={"D01": ("core.md",), "ouroboros/b.py": ("b.md",), "ouroboros/c.py": (), "web/": ("web.md",), "web/modules": ("modules.md",)})
     for path, manuals in {"ouroboros/a.py": ("core.md",), "ouroboros/b.py": ("b.md",), "ouroboros/c.py": (), "web/app.js": ("web.md",),
+                          "web/host.py": ("core.md",), "web/static.py": ("web.md",),  # its domain has no row
                           "web/modules/chat.js": ("modules.md",), "website/index.js": (), "notes.md": ()}.items():
         assert manifest.manuals_for(path) == manuals, path
         assert head(manifest, path).endswith(f"| manuals: {', '.join(manuals) or '—'}"), path
     assert head(manifest, "ouroboros", ["ouroboros/a.py", "ouroboros/b.py"]).endswith("| manuals: core.md")  # a folder of one domain
+    assert head(manifest, "mixed", ["mixed/a.py", "mixed/b.py"]).endswith("| manuals: per domain (module_map domains)")
 
     real = load_domain_manifest(REPO)
     named = [key for key in real.references if key in real.modules]
-    assert any(real.references[p] != real.references[real.modules[p]] for p in named)  # the order decides something today
+    assert all(real.manuals_for(p) == real.references[p] for p in named)
     for prefix in (*named, "ouroboros/review.py", "build.sh", "web", "web/modules", "scripts/check_domains.py"):
         assert real.manuals_for(prefix) and head(real, prefix).endswith(f"| manuals: {', '.join(real.manuals_for(prefix))}"), prefix
 

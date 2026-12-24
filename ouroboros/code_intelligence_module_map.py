@@ -164,7 +164,7 @@ def module_map(root: pathlib.Path, arg: str, manifest, *, list_prefix: ListPrefi
         paths = sorted(p for p in listed if _under(p, prefix) and p not in tests)
         domains = sorted({manifest.modules[p] for p in paths if p in manifest.modules})
         named = manifest.manuals_for(prefix)
-        if not named and len(domains) == 1 and not {prefix, f"{prefix}/"} & {*refs, *manifest.modules}:
+        if not named and len(domains) == 1 and not {prefix, f"{prefix}/"} & refs.keys():
             named = refs.get(domains[0], ())  # a folder without a row whose modules share one domain
         manuals = ", ".join(named) or ("per domain (module_map domains)" if len(domains) > 1 else "—")
         head = [f"{prefix} ({len(paths)} file(s)) | manuals: {manuals}"]

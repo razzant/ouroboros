@@ -81,7 +81,7 @@ class DomainManifest:
         rows = [key for key in self.references
                 if key not in self.domains and f"{path}/".startswith(key.rstrip("/") + "/")]
         nearest, domain = max(rows, key=len, default=""), self.modules.get(path)
-        return self.references.get(domain if domain and nearest != path else nearest, ())
+        return self.references.get(domain if domain in self.references and nearest != path else nearest, ())
 
 
 def _read_carrier(repo_root: pathlib.Path, relpath: str) -> str:
