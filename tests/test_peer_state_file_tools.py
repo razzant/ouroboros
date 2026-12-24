@@ -66,7 +66,7 @@ def test_listings_and_search_omit_peer_state_and_keep_ordinary_state(environment
     assert HELD in reg.execute("read_file", {"root": "runtime_data", "path": "state/other.json"})
     wrote = reg.execute("write_file", {"root": "runtime_data", "path": "state/other.json", "content": "\n",
                                        "mode": "append"})
-    assert wrote.startswith("OK: wrote append"), wrote
+    assert wrote.startswith("OK: appended to runtime_data:"), wrote
 
 
 def test_every_spelling_of_peer_state_is_refused(environment):
@@ -104,7 +104,7 @@ def test_cyber_pro_keeps_the_owner_state_exemption(environment, monkeypatch):
     assert "state/peer_links.json" in json.loads(reg.execute("list_files", {"root": "runtime_data", "path": "state"}))
     wrote = reg.execute("write_file", {"root": "runtime_data", "path": "state/win_hosting_stage/op-1/result.json",
                                        "content": "\n", "mode": "append"})
-    assert wrote.startswith("OK: wrote append"), wrote
+    assert wrote.startswith("OK: appended to runtime_data:"), wrote
 
 
 def test_the_runtime_secret_target_check_names_peer_state(environment):

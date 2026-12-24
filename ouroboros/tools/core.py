@@ -17,7 +17,6 @@ import re
 import subprocess
 from typing import Dict, List
 
-from ouroboros.artifacts import artifact_store_path_block_reason, copy_file_to_task_artifacts
 from ouroboros.project_facts import filter_out_project_store as _filter_out_project_store  # noqa: F401
 from ouroboros.project_facts import project_store_access_block as _project_store_access_block
 from ouroboros.protected_artifacts import block_reason_for_path
@@ -25,7 +24,6 @@ from ouroboros.tools.registry import ToolContext, ToolEntry, active_repo_dir_for
 from ouroboros.tool_access import (
     ResolvedResourceBinding,
     build_resolved_resource_binding,  # noqa: F401
-    canonical_data_root,
     decide_tool_access,  # noqa: F401
     active_tool_profile,  # noqa: F401
     normalize_root,  # noqa: F401
@@ -34,44 +32,41 @@ from ouroboros.tool_access import (
     user_files_path_block_reason,
 )
 from ouroboros.utils import atomic_write_json, read_text, safe_relpath, truncate_within_limit, utc_now_iso, write_text_atomic  # noqa: F401
-from ouroboros.contracts.task_constraint import normalize_task_constraint, resolve_payload_path
+from ouroboros.contracts.task_constraint import normalize_task_constraint
 from ouroboros.contracts.skill_payload_policy import (
-    SKILL_PAYLOAD_ALL_BUCKETS,
-    SKILL_PAYLOAD_CONTROL_DIRNAMES,
-    SKILL_PAYLOAD_CONTROL_FILENAMES,
     SKILL_OWNER_STATE_FILENAMES,  # noqa: F401
     SkillPayloadPathError,
     SkillPayloadTarget,
-    cross_skill_redirect_error,
     decide_payload_short_form,
-    is_skill_control_plane_path as _policy_is_skill_control_plane_path,
-    is_skill_owner_state_alias,
     is_skill_owner_state_target as _policy_is_skill_owner_state_target,  # noqa: F401
-    is_skill_create_typo,
     resolve_skill_payload_target,
 )
-from ouroboros.tools.core_secret_paths import is_restricted_subagent_profile, peer_state_refusal  # noqa: F401
+from ouroboros.tools.core_secret_paths import (  # noqa: F401
+    _binding_skill_control_plane_path,
+    _is_workspace_executor_control_state_path,
+    is_restricted_subagent_profile,
+    is_skill_control_plane_path,
+    write_block_reason,
+)
+from ouroboros.tools.edit_ops import (
+    _EDIT_BATCH_ITEM_PROPERTIES, _EDIT_BATCH_ITEM_REQUIRED, _FILE_ROOT_DESCRIPTION, _FILE_ROOT_REF, _edit_batch,
+)
+from ouroboros.tools.git_repo_edit import NonRepoWriteReceipt, _check_data_shrink_guard, _repo_write
 from ouroboros.tools.core_file_tools import (  # noqa: F401
     _ListingFailure,
-    _MEMORY_AT_DRIVE_MEMORY,
     _SKILL_OWNER_STATE_FILENAMES,
     _access_or_block,
     _coerce_line_window,
     _coerce_start_char,
-    _data_list,
-    _data_read,
     _direct_resource_binding,
     _is_cognitive_data_path,
     _is_skill_owner_state_target,
     _list_dir,
     _list_files,
     _list_user_files_dir,
-    _normalize_data_read_path,
     _profile_roots_hint,
     _read_file,
     _render_line_slice,
-    _repo_list,
-    _repo_read,
     _root_display_path,
     _runtime_data_read_check,
 )
@@ -105,403 +100,67 @@ from ouroboros.tools.cards import SHOW_CARD_TOOL_SCHEMA, _show_card
 _SELF_AUTHORED_MARKER = ".self_authored.json"
 
 
-def _binding_skill_control_plane_path(binding: ResolvedResourceBinding) -> bool:
-    """Apply the existing payload-sidecar vocabulary to any physical source."""
-
-    try:
-        relative = binding.target_path.relative_to(binding.base_path)
-    except ValueError:
-        return False
-    lowered = tuple(part.lower() for part in relative.parts)
-    return bool(
-        (lowered and lowered[-1] in SKILL_PAYLOAD_CONTROL_FILENAMES)
-        or any(part in SKILL_PAYLOAD_CONTROL_DIRNAMES for part in lowered)
-    )
-
-
-def _skill_payload_parts(target: pathlib.Path, data_root: pathlib.Path) -> tuple[str, str, pathlib.Path] | None:
-    """Return (bucket, skill, payload_root) for data/skills payload paths."""
-    for candidate in (target, pathlib.Path(target).resolve(strict=False)):
-        try:
-            rel = candidate.relative_to(data_root)
-        except (OSError, ValueError):
-            continue
-        parts = rel.parts
-        if len(parts) < 3 or parts[0].lower() != "skills":
-            continue
-        bucket = parts[1]
-        if bucket.lower() not in SKILL_PAYLOAD_ALL_BUCKETS:
-            continue
-        skill_name = parts[2]
-        if not skill_name or skill_name in {".", ".."}:
-            continue
-        return bucket.lower(), skill_name, data_root / "skills" / bucket / skill_name
-    return None
-
-
-def _native_payload_mutation_block_reason(
-    target: pathlib.Path, data_root: pathlib.Path,
-) -> str:
-    from ouroboros.config import get_runtime_mode
-    from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
-
-    if mode_has_unrestricted_agency(get_runtime_mode()):
-        return ""
-    payload = _skill_payload_parts(target, data_root)
-    if payload is None:
-        return ""
-    bucket, _skill_name, payload_root = payload
-    if bucket != "native":
-        return ""
-    if (payload_root / ".seed-origin").is_file():
-        return (
-            "launcher-seeded data/skills/native/<skill>/ payloads are "
-            "read/review only; edit their seed via root=system_repo"
-        )
-    if not payload_root.is_dir():
-        return (
-            "data/skills/native/<skill>/ is not a user-managed payload yet; "
-            "create new skills under data/skills/external/<skill>/"
-        )
-    return ""
-
-
 def _data_skill_target(path: str, drive_root: pathlib.Path) -> SkillPayloadTarget | None:
-    """Single resolver for an explicit data-plane skills/<bucket>/<skill>/... write target (None when
-    the path is not inside a skill payload). SSOT for both _data_skill_path and the _data_write
-    manifest-first typo guard, so the payload resolution is never duplicated."""
+    """The skill payload an explicit data-plane skills/<bucket>/<skill>/... path names, or None (the Safety
+    routing of an ordinary runtime-data write asks this)."""
     try:
         return resolve_skill_payload_target(pathlib.Path(drive_root), path)
     except SkillPayloadPathError:
         return None
 
 
-def _data_skill_path(path: str, drive_root: pathlib.Path) -> pathlib.Path | None:
-    target = _data_skill_target(path, drive_root)
-    return target.target_path if target is not None else None
+def _land_write_item(ctx: ToolContext, tracker: NonRepoWriteReceipt, binding: ResolvedResourceBinding,
+                     path: str, body: str, *, append: bool, force: bool) -> tuple[str, bool]:
+    """One item of a write outside the repository lanes: its result line and whether it stands. The line is empty
+    when the shelf already held these exact bytes. A skill's payload also keeps an admitted repair's hash chain (an
+    append drifts it exactly like an overwrite) and the authorship record of a skill created here."""
+    tag = "DATA_WRITE" if tracker.normalized in {"runtime_data", "skill_payload"} else "WRITE_FILE"
+    if reason := write_block_reason(ctx, binding, path):
+        return f"⚠️ {tag}_BLOCKED: {reason.rstrip('.')}.", False
+    target = binding.target_path
+    # An overwrite that loses much of the file asks for force=true; an append can only grow it.
+    if not append and (shrink := _check_data_shrink_guard(target, body, force)):
+        return shrink, False
+    from ouroboros.skill_repair_admission import advance_repair_expected_hash, repair_write_cas_error
+
+    constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None)) if binding.skill_name else None
+    repair = constraint if constraint and constraint.has_selected_skill else None
+    if repair and (stale := repair_write_cas_error(binding.state_drive_root, repair, task_id=ctx.task_id, repair_task=True)):
+        return stale, False
+    new_skill = (not append and binding.source == "external" and not binding.base_path.exists()
+                 and target.name.lower() in {"skill.md", "skill.json"})
+    if not tracker.land(target, body, append=append):
+        return "", True
+    if repair:
+        advance_repair_expected_hash(binding.state_drive_root, repair, task_id=ctx.task_id)
+    if new_skill:
+        _record_self_authored_skill(ctx, binding)
+    shown = _root_display_path(tracker.normalized, path)
+    result = f"OK: appended to {shown} (+{len(body)} chars)" if append else f"OK: wrote {shown} ({len(body)} chars)"
+    return tracker.capture_user_file(target, path, result) if tracker.normalized == "user_files" else (result, True)
 
 
-def is_skill_control_plane_path(target: pathlib.Path, data_root: pathlib.Path) -> bool:
-    """Return True for skill owner/provenance files blocked from generic writes."""
-    return _policy_is_skill_control_plane_path(target, data_root)
-
-
-def _is_workspace_executor_control_state_path(target: pathlib.Path, data_root: pathlib.Path) -> bool:
-    try:
-        rel_parts = pathlib.Path(target).resolve(strict=False).relative_to(
-            pathlib.Path(data_root).resolve(strict=False)
-        ).parts
-    except (OSError, ValueError):
-        return False
-    lowered = [str(part).casefold() for part in rel_parts]
-    return "state" in lowered and "workspace_executor_processes" in lowered
-
-
-def _check_data_shrink_guard(
-    target: pathlib.Path, new_content: str, force: bool = False, *, recovery: str = ""
-) -> "str | None":
-    """Block likely accidental truncation of an EXISTING data-plane file on OVERWRITE,
-    unless force=True (deferral 5). Mirrors the repo shrink-guard
-    (``git._check_shrink_guard``) but WITHOUT the ``git ls-files`` tracking check — the
-    data plane is not a git tree. Skips a non-existent target (a fresh create is any
-    size) and appends (the caller only invokes this on overwrite). ``recovery``
-    replaces the full-write next step; exact editors pass
-    ``edit_ops.EXACT_EDIT_SHRINK_RECOVERY``. Never raises."""
-    from ouroboros.config import get_runtime_mode
-    from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
-
-    if force or mode_has_unrestricted_agency(get_runtime_mode()):
-        return None
-    from ouroboros import work_domain  # a work file's previous bytes: the confined intake
+def _record_self_authored_skill(ctx: ToolContext, binding: ResolvedResourceBinding) -> None:
+    """A new external skill whose root manifest this task wrote is its own work, not a marketplace payload."""
+    from ouroboros.skill_loader import compute_content_hash
 
     try:
-        if not work_domain.exists(target):
-            return None
-        old_len = len(work_domain.read_text(target))
-        new_len = len(new_content)
-        if old_len > 0 and new_len < old_len * 0.7:
-            pct = round(new_len / old_len * 100)
-            return (
-                f"⚠️ WRITE_BLOCKED: new content for '{target.name}' is {pct}% of original "
-                f"({old_len} -> {new_len} chars). This looks like accidental truncation. "
-                + (recovery or "Use edit_text for surgical edits, or pass force=true to confirm an "
-                   "intentional rewrite.")
-            )
+        initial_hash = compute_content_hash(binding.base_path)
     except Exception:
-        return None
-    return None
-
-
-def _data_write(
-    ctx: ToolContext,
-    path: str,
-    content: str,
-    mode: str = "overwrite",
-    bucket: str = "",
-    skill_name: str = "",
-    display_root: str = "runtime_data",
-    force: bool = False,
-    _resolved_binding: ResolvedResourceBinding | None = None,
-) -> str:
-    if (
-        (_resolved_binding is None or _resolved_binding.root == "runtime_data")
-        and (b := _project_store_access_block(_normalize_data_read_path(ctx, path)))
-    ):
-        return b
-    # bucket+skill_name synthesize a payload-confined skill_repair constraint.
-    short_form = None if _resolved_binding is not None else decide_payload_short_form(
-        bucket=bucket, skill_name=skill_name, path_text=path,
-        repo_dir=pathlib.Path(ctx.repo_dir), drive_root=pathlib.Path(ctx.drive_root),
-    )
-    if short_form is not None and short_form.error:
-        return f"⚠️ DATA_WRITE_ERROR: {short_form.error}"
-    synth = short_form.constraint if short_form is not None else None
-    existing_tc = normalize_task_constraint(getattr(ctx, "task_constraint", None))
-    redirect_err = cross_skill_redirect_error(existing_tc, synth)
-    if redirect_err:
-        return f"⚠️ SKILL_REDIRECT_BLOCKED: {redirect_err}"
-    # The task's selected resource wins over a synthesized short-form selector.
-    if existing_tc and existing_tc.has_selected_skill:
-        task_constraint = existing_tc
-    else:
-        task_constraint = synth or existing_tc
-    write_path = _normalize_data_read_path(ctx, path)
-    # Resolved skills payload target (None unless this is an explicit skills/<bucket>/<skill> path).
-    # The manifest-first typo guard runs LATER, AFTER the owner-state/control-plane/content blocks, so
-    # those security blocks take precedence over a missing-payload typo.
-    _skill_target = None
-    if _resolved_binding is not None:
-        p = _resolved_binding.target_path
-    elif task_constraint and task_constraint.has_selected_skill and task_constraint.payload_root:
-        try:
-            p = resolve_payload_path(pathlib.Path(ctx.drive_root), task_constraint, path)
-        except ValueError as e:
-            return f"⚠️ DATA_WRITE_ERROR: {e}"
-    else:
-        # Resolve the skills target on the NORMALIZED write_path (the exact path the write uses below)
-        # so the manifest-first typo guard can never be skipped by a redundant drive-root / .tmp-data-*
-        # prefix that _normalize_data_read_path would later strip into a real skills/<bucket>/<skill>.
-        _skill_target = _data_skill_target(write_path, pathlib.Path(ctx.drive_root))
-        explicit_skill_target = _skill_target.target_path if _skill_target is not None else None
-        p = explicit_skill_target if explicit_skill_target is not None else ctx.drive_path(write_path)
-    from ouroboros import config as _cfg
-    from ouroboros.settings_launch_inputs import settings_control_path
-    target_path = pathlib.Path(p)
-    data_root = (
-        _resolved_binding.state_drive_root
-        if _resolved_binding is not None
-        else pathlib.Path(_cfg.DATA_DIR).resolve(strict=False)
-    )
-    ctx_data_root = pathlib.Path(ctx.drive_root).resolve(strict=False)
-    if _resolved_binding is not None or (
-            task_constraint and task_constraint.has_selected_skill and task_constraint.payload_root):
-        lexical_target = pathlib.Path(p).resolve(strict=False)
-    else:
-        lexical_target = pathlib.Path(ctx.drive_root).resolve(strict=False) / safe_relpath(write_path)
-    from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
-    cyber = mode_has_unrestricted_agency(_cfg.get_runtime_mode())
-    native_block = (
-        _native_payload_mutation_block_reason(lexical_target, data_root)
-        or _native_payload_mutation_block_reason(target_path, data_root)
-    )
-    if native_block and not cyber:
-        return f"⚠️ DATA_WRITE_BLOCKED: {native_block}."
-    skill_owner_state_path = (
-        _is_skill_owner_state_target(lexical_target, data_root)
-        or _is_skill_owner_state_target(target_path, data_root)
-        or is_skill_owner_state_alias(target_path, data_root)
-    )
-    if skill_owner_state_path and not cyber:
-        return (
-            "⚠️ DATA_WRITE_BLOCKED: skill review, enablement, grants, and "
-            "marketplace provenance are owner/review controlled state. Edit "
-            "the skill payload under data/skills/ and use skill_review, the "
-            "Skills UI toggle, or the desktop launcher grant flow."
-        )
-    # Block marketplace/launcher sidecars for every data_write path, not only heal mode.
-    if not cyber and (
-        (_resolved_binding is not None and _binding_skill_control_plane_path(_resolved_binding))
-        or is_skill_control_plane_path(lexical_target, data_root)
-        or is_skill_control_plane_path(target_path, data_root)
-    ):
-        return (
-            "⚠️ DATA_WRITE_BLOCKED: marketplace provenance and launcher "
-            "seed markers (.clawhub.json, .ouroboroshub.json, "
-            "SKILL.openclaw.md, .seed-origin) are owner/review controlled. "
-            "Edit the payload's user-authored files instead and rerun skill_review."
-        )
-    if not cyber and (
-        _is_workspace_executor_control_state_path(lexical_target, ctx_data_root)
-        or _is_workspace_executor_control_state_path(target_path, ctx_data_root)
-        or _is_workspace_executor_control_state_path(lexical_target, data_root)
-        or _is_workspace_executor_control_state_path(target_path, data_root)
-    ):
-        return (
-            "⚠️ DATA_WRITE_BLOCKED: workspace executor process records are "
-            "owner/runtime control-plane state. Use process/service lifecycle "
-            "tools instead of writing state/workspace_executor_processes directly."
-        )
-    if not cyber and (peer_state := peer_state_refusal(ctx, write=True)(lexical_target, target_path)):
-        return peer_state
-    if not cyber and (owner_path := settings_control_path(target_path, _cfg.SETTINGS_PATH)) is not None:
-        if owner_path != pathlib.Path(_cfg.SETTINGS_PATH).expanduser():
-            return f"⚠️ DATA_WRITE_BLOCKED: {owner_path.name} is owner-edited control-plane state."
-        return (
-            "⚠️ DATA_WRITE_BLOCKED: settings.json is the canonical owner-edited file. Tool-level writes must route "
-            "through /api/settings, declaring headers X-Ouroboros-Actor: ouroboros and X-Ouroboros-Task-Id: <your "
-            "task id> (it applies key-by-key policy — OUROBOROS_RUNTIME_MODE is owner-only "
-            "and dropped on POST; other keys flow through normally). To change "
-            "owner-only values, stop the agent, edit ~/Ouroboros/data/settings.json "
-            "directly, then restart."
-        )
-    # Manifest-first typo guard (SSOT with the bucket/skill_name short-form via is_skill_create_typo),
-    # applied AFTER the owner-state / control-plane / content DATA_WRITE_BLOCKED guards above so those
-    # take precedence: an explicit runtime_data write into a NON-existent skills/<bucket>/<skill>
-    # payload is a typo unless it is the root manifest of a NEW external skill — never silently mkdir a
-    # bogus payload from a misspelled name (resolution ran on the normalized write_path).
-    if (
-        _resolved_binding is not None
-        and _resolved_binding.source in {"external", "clawhub", "ouroboroshub"}
-        and not _resolved_binding.base_path.exists()
-        and (
-            _resolved_binding.source != "external"
-            or is_skill_create_typo(
-                payload_root=_resolved_binding.base_path,
-                bucket="external",
-                rel_within_payload=_resolved_binding.target_path.relative_to(
-                    _resolved_binding.base_path
-                ).as_posix(),
-            )
-        )
-    ):
-        return (
-            f"⚠️ DATA_WRITE_ERROR: skill payload not found: "
-            f"skills/{_resolved_binding.source}/{_resolved_binding.skill_name}. Use an existing skill; for a "
-            "NEW skill write its manifest (SKILL.md/skill.json) at the payload root under "
-            "bucket=external; this path looks like a typo into a missing payload."
-        )
-    if _skill_target is not None and is_skill_create_typo(
-        payload_root=_skill_target.payload_root,
-        bucket=_skill_target.bucket,
-        rel_within_payload=_skill_target.rel_path,
-    ):
-        return (
-            f"⚠️ DATA_WRITE_ERROR: skill payload not found: "
-            f"skills/{_skill_target.bucket}/{_skill_target.skill}. Use an existing skill; for a "
-            "NEW skill write its manifest (SKILL.md/skill.json) at the payload root under "
-            "bucket=external; this path looks like a typo into a missing payload."
-        )
-    marker_payload = _skill_payload_parts(lexical_target, data_root) or _skill_payload_parts(target_path, data_root)
-    should_mark_self_authored = False
-    marker_path: pathlib.Path | None = None
-    if (
-        mode == "overwrite"
-        # A genuine NEW external skill is self-authored even when reached via the bucket+skill_name
-        # short-form (which synthesizes a skill_repair constraint, so the old `not skill_repair`
-        # guard wrongly suppressed provenance on create). Require BOTH the manifest AND the payload
-        # directory to be new (`not marker_payload[2].exists()`, evaluated before the mkdir below) so
-        # writing a SKILL.md into an ALREADY-EXISTING external skill is never mis-marked self-authored.
-        and marker_payload is not None
-        and marker_payload[0] == "external"
-        and pathlib.PurePosixPath(str(path or "")).name.lower() in {"skill.md", "skill.json"}
-        and not target_path.exists()
-        and not marker_payload[2].exists()
-    ):
-        marker_path = marker_payload[2] / _SELF_AUTHORED_MARKER
-        should_mark_self_authored = not marker_path.exists()
-
-    # X3 hash-bind: the ADMITTED repair task's payload writes CAS-check the
-    # repair's own hash chain (covers overwrite AND append — an append drifts
-    # the payload exactly like an overwrite). Foreign lanes pass through.
-    _repair_cas_constraint = (
-        task_constraint
-        if task_constraint and task_constraint.has_selected_skill
-        and (_resolved_binding is None or _resolved_binding.skill_name)
-        and str(getattr(task_constraint, "skill_name", "") or "")
-        else None
-    )
-    if _repair_cas_constraint is not None:
-        from ouroboros.skill_repair_admission import repair_write_cas_error
-
-        _cas = repair_write_cas_error(
-            canonical_data_root(ctx), _repair_cas_constraint,
-            task_id=str(getattr(ctx, "task_id", "") or ""),
-            # The TASK's own constraint decides whether the binding is mandatory:
-            # a short-form `bucket`+`skill_name` selector synthesizes the same
-            # constraint shape for an ordinary payload edit, and that lane must
-            # not need a repair admission.
-            repair_task=bool(existing_tc and existing_tc.has_selected_skill))
-        if _cas:
-            return _cas
-    from ouroboros import work_domain  # a payload in a work checkout is written as the work domain
-
-    work = work_domain.is_work(p)
-    if not work:
-        p.parent.mkdir(parents=True, exist_ok=True)
-    if mode == "overwrite":
-        # Deferral 5: block likely-accidental truncation of an existing data-plane file
-        # (e.g. settings.json, skill state) unless force=true. Append is exempt.
-        if (shrink := _check_data_shrink_guard(p, content, force)):
-            return shrink
-        if work:
-            work_domain.write_text(p, content)
-        else:
-            write_text_atomic(p, content)  # crash-safe full overwrite (G)
-    elif work:
-        work_domain.write_text(p, content, append=True)
-    else:
-        with p.open("a", encoding="utf-8") as f:
-            f.write(content)  # append is intentionally NOT atomized
-    if _repair_cas_constraint is not None:
-        from ouroboros.skill_repair_admission import advance_repair_expected_hash
-
-        advance_repair_expected_hash(
-            canonical_data_root(ctx), _repair_cas_constraint,
-            task_id=str(getattr(ctx, "task_id", "") or ""))
-    if should_mark_self_authored and marker_path is not None:
-        from ouroboros.skill_loader import compute_content_hash
-
-        marker_payload[2].mkdir(parents=True, exist_ok=True)
-        try:
-            initial_hash = compute_content_hash(marker_payload[2])
-        except Exception:
-            initial_hash = ""
-        marker_payload_data = {
-            "schema_version": 1,
-            "origin": "self_authored",
-            "created_at": utc_now_iso(),
-            "chat_id": int(getattr(ctx, "current_chat_id", 0) or 0),
-            "task_id": str(getattr(ctx, "task_id", "") or ""),
-            "created_by_tool": "data_write",
-            "initial_content_hash": initial_hash,
-        }
-        atomic_write_json(marker_path, marker_payload_data, trailing_newline=True)
-        state_marker_root = (
-            _resolved_binding.state_drive_root
-            if _resolved_binding is not None
-            else pathlib.Path(ctx.drive_root)
-        )
-        state_marker = state_marker_root / "state" / "skills" / marker_payload[1] / "self_authored.json"
-        state_marker.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(state_marker, marker_payload_data, trailing_newline=True)
-    result = f"OK: wrote {mode} {_root_display_path(display_root, write_path)} ({len(content)} chars)"
-    if _resolved_binding is not None:
-        result += (
-            f" (resolved_root={_resolved_binding.base_path}; "
-            f"source={_resolved_binding.source})"
-        )
-    if short_form is not None and short_form.ignored_reason:
-        result += f"\n⚠️ SKILL_SHORT_FORM_IGNORED: {short_form.ignored_reason}."
-    return result
-
-
-def _join_write_results(results: List[str], *, failed: bool | None = None) -> str:
-    rendered = "\n".join(results) if results else "⚠️ TOOL_ARG_ERROR: files must contain {path, content} objects."
-    if failed is None:
-        failed = any(str(line).lstrip().startswith("⚠️") for result in results for line in str(result).splitlines())
-    if failed:
-        return "⚠️ WRITE_FILE_BATCH_PARTIAL_FAILURE: one or more writes failed.\n" + rendered
-    return rendered
+        initial_hash = ""
+    record = {
+        "schema_version": 1,
+        "origin": "self_authored",
+        "created_at": utc_now_iso(),
+        "chat_id": int(getattr(ctx, "current_chat_id", 0) or 0),
+        "task_id": str(getattr(ctx, "task_id", "") or ""),
+        "created_by_tool": "write_file",
+        "initial_content_hash": initial_hash,
+    }
+    state = pathlib.Path(binding.state_drive_root) / "state" / "skills" / binding.skill_name / "self_authored.json"
+    state.parent.mkdir(parents=True, exist_ok=True)
+    for marker in (binding.base_path / _SELF_AUTHORED_MARKER, state):
+        atomic_write_json(marker, record, trailing_newline=True)
 
 
 # Consumed item fields own both schema and pre-write validation. Extras remain
@@ -572,132 +231,33 @@ def _write_file(
         prefix = "SKILL_PAYLOAD_ARG_ERROR" if normalized == "skill_payload" else "WRITE_FILE_ERROR"
         return f"⚠️ {prefix}: {exc}"
     binding_items = bindings if isinstance(bindings, tuple) else (bindings,)
-    protected_block = next((
-        f"⚠️ WRITE_FILE_BLOCKED: protected artifact path blocked: {reason}"
-        for item in binding_items
-        if (reason := block_reason_for_path(ctx, item.target_path, "write", item))
-    ), "")
-    if protected_block:
-        return protected_block
-    if normalized not in {"runtime_data", "skill_payload"}:  # those writes use _data_write's guard
-        from ouroboros.config import SETTINGS_PATH, get_runtime_mode
-        from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
-        from ouroboros.settings_launch_inputs import settings_control_path
-
-        if not mode_has_unrestricted_agency(get_runtime_mode()):
-            for item in binding_items:
-                if (owner_path := settings_control_path(item.target_path, SETTINGS_PATH)) is not None:
-                    return f"⚠️ WRITE_FILE_BLOCKED: {owner_path.name} is owner-edited control-plane state."
+    items = files or [{"path": path, "content": content}]
     if normalized in {"active_workspace", "system_repo"}:
-        from ouroboros.tools.git import _repo_write
-
+        refused = next((reason for item, binding in zip(items, binding_items)
+                        if (reason := write_block_reason(ctx, binding, str(item.get("path") or "")))), "")
+        if refused:
+            return publish_no_effect(ctx, f"⚠️ WRITE_FILE_BLOCKED: {refused.rstrip('.')}. Nothing was written.", tool_name="write_file")
         result = _repo_write(
             ctx, path=path, content=content, files=files or [], mode=mode, force=force,
             display_root=normalized, _resolved_binding=bindings,
         )
         return with_argument_notes(ctx, result, notes)
-    if normalized in {"runtime_data", "skill_payload"}:
-        if files:
-            results = []
-            binding_iter = iter(binding_items)
-            for item in files:
-                rel = str(item.get("path") or "")
-                body = str(item.get("content") or "")
-                item_binding = next(binding_iter, None)
-                if item_binding is None:
-                    results.append("⚠️ TOOL_ARG_ERROR: files must contain {path, content} objects.")
-                    continue
-                results.append(_data_write(
-                    ctx,
-                    rel,
-                    body,
-                    mode=mode,
-                    bucket=bucket,
-                    skill_name=skill_name,
-                    display_root=normalized,
-                    force=force,
-                    _resolved_binding=item_binding,
-                ))
-            return with_argument_notes(ctx, _join_write_results(results), notes)
-        return _data_write(
-            ctx, path=path, content=content, mode=mode, bucket=bucket,
-            skill_name=skill_name, display_root=normalized, force=force,
-            _resolved_binding=binding_items[0],
-        )
-    from ouroboros.tools.git_repo_edit import NonRepoWriteReceipt
-
-    tracker = NonRepoWriteReceipt(ctx, normalized, binding_items, write_atomic=write_text_atomic)
+    tracker = NonRepoWriteReceipt(ctx, normalized, binding_items)
+    results, written, failed = [], 0, False
     try:
-        if files:
-            results = []
-            failed = False
-            binding_iter = iter(binding_items)
-            for item in files:
-                rel_path = str(item.get("path") or "")
-                item_binding = next(binding_iter, None)
-                if item_binding is None:
-                    failed = True
-                    results.append("⚠️ TOOL_ARG_ERROR: files must contain {path, content} objects.")
-                    continue
-                target = item_binding.target_path
-                if normalized == "artifact_store":
-                    block_reason = artifact_store_path_block_reason(
-                        target, base_path=item_binding.base_path,
-                    )
-                    if block_reason:
-                        failed = True
-                        results.append(f"⚠️ WRITE_FILE_BLOCKED: artifact_store path blocked: {block_reason}")
-                        continue
-                body = str(item.get("content") or "")
-                if mode == "append":
-                    # Batch items honor the declared mode like the single-file path below:
-                    # silently overwriting here destroyed every prior chunk of a chunked
-                    # large-file write while reporting success (#447 D2).
-                    if not tracker.land(target, body, append=True):  # append is intentionally NOT atomized
-                        continue
-                else:
-                    # Deferral 5: batch items overwrite too — shrink-guard each (parity with the
-                    # single-file path), force=true bypasses.
-                    if (shrink := _check_data_shrink_guard(target, body, force)):
-                        failed = True
-                        results.append(shrink)
-                        continue
-                    if not tracker.land(target, body):  # crash-safe overwrite (G)
-                        continue
-                result = f"OK: wrote {_root_display_path(normalized, rel_path)} ({len(body)} chars)"
-                if normalized == "user_files":
-                    result, ok = tracker.capture_user_file(
-                        target, rel_path, result, copy_artifact=copy_file_to_task_artifacts,
-                    )
-                    failed = failed or not ok
-                results.append(result)
-            body_text = _join_write_results(results, failed=failed) if results or not tracker.unchanged else ""
-            return with_argument_notes(ctx, tracker.publish(body_text, failed=failed), notes)
-        target = binding_items[0].target_path
-        if normalized == "artifact_store":
-            block_reason = artifact_store_path_block_reason(
-                target, base_path=binding_items[0].base_path,
-            )
-            if block_reason:
-                return f"⚠️ WRITE_FILE_BLOCKED: artifact_store path blocked: {block_reason}"
-        if mode == "append":
-            if not tracker.land(target, content, append=True):  # append is intentionally NOT atomized
-                return tracker.publish("")
-        else:
-            # Deferral 5: shrink-guard the full overwrite (e.g. active_workspace rewrites)
-            # — force=true bypasses, matching the tool-schema `force` description.
-            if (shrink := _check_data_shrink_guard(target, content, force)):
-                return shrink
-            if not tracker.land(target, content):  # crash-safe full overwrite (G)
-                return tracker.publish("")
-        result = f"OK: wrote {_root_display_path(normalized, path)} ({len(content)} chars)"
-        failed = False
-        if normalized == "user_files":
-            result, ok = tracker.capture_user_file(target, path, result, copy_artifact=copy_file_to_task_artifacts)
-            failed = not ok
-        return tracker.publish(result, failed=failed)
+        for item, binding in zip(items, binding_items):
+            line, stands = _land_write_item(ctx, tracker, binding, str(item.get("path") or ""),
+                                            str(item.get("content") or ""), append=mode == "append", force=force)
+            results += [line] if line else []
+            written += bool(line and stands)
+            failed = failed or not stands
     except Exception as exc:
-        return tracker.publish(f"⚠️ WRITE_FILE_ERROR: {type(exc).__name__}: {exc}", failed=True)
+        results.append(f"⚠️ WRITE_FILE_ERROR: {type(exc).__name__}: {exc}")
+        failed = True
+    text = "\n".join([*results, *([f"Resolved root: {tracker.base}"] if written else [])])
+    if files and failed:
+        text = "⚠️ WRITE_FILE_BATCH_PARTIAL_FAILURE: one or more writes failed.\n" + text
+    return with_argument_notes(ctx, tracker.publish(text, failed=failed), notes)
 
 
 def _edit_text(
@@ -738,8 +298,6 @@ def _edit_text(
         return publish_no_effect(ctx, "⚠️ EDIT_TEXT_ERROR: edits must be a non-empty array.", tool_name="edit_text")
     elif any(not isinstance(item, dict) or "path" in item for item in edits):
         return publish_no_effect(ctx, "⚠️ EDIT_TEXT_ERROR: each edit must contain old_str/new_str/count only; path belongs to the call.", tool_name="edit_text")
-    from ouroboros.tools.edit_ops import _edit_batch
-
     result = _edit_batch(
         ctx, [{"path": path, **item} for item in edits], root=root, bucket=bucket, skill_name=skill_name, force=force,
         _resolved_binding=tuple(_resolved_binding for _ in edits) if _resolved_binding else None, source_tool="edit_text",
@@ -1066,10 +624,6 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
 
 
 def get_tools() -> List[ToolEntry]:
-    from ouroboros.tools.edit_ops import (
-        _EDIT_BATCH_ITEM_PROPERTIES, _EDIT_BATCH_ITEM_REQUIRED,
-        _FILE_ROOT_DESCRIPTION, _FILE_ROOT_REF,
-    )
     return [
         ToolEntry("read_file", {
             "name": "read_file",

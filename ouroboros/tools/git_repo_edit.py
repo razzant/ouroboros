@@ -259,25 +259,17 @@ class NonRepoWriteReceipt:
         self.landed.append((rel, self.shelf and before is None, witness))
         return True
 
-    def capture_user_file(self, target: pathlib.Path, rel_path: str, ok_text: str,
-                          *, copy_artifact: object = None) -> Tuple[str, bool]:
+    def capture_user_file(self, target: pathlib.Path, rel_path: str, ok_text: str) -> Tuple[str, bool]:
         """Register a landed ``user_files`` write in the task store; returns ``(result_text, ok)``."""
-        from ouroboros.artifacts import copy_file_to_task_artifacts
-
-        key = self._entry_key(target)
-        copy_fn = copy_artifact or copy_file_to_task_artifacts
+        key, facts = self._entry_key(target), {}
+        self._captured.pop(key, None)
         try:
-            record = copy_fn(self.ctx, target, kind="user_file")
-            if not record:
-                raise OSError("user file recovery copy was not registered")
+            line = register_user_file(self.ctx, target, key, facts)
         except Exception as exc:
-            if key is not None:
-                self._captured.pop(key, None)
             return (f"⚠️ ARTIFACT_OUTPUT_ERROR: {rel_path} WAS written but its user artifact registration failed: {exc}",
                     False)
-        if key is not None and isinstance(record, dict) and record.get("sha256"):
-            self._captured[key] = f"sha256:{record['sha256']}"
-        return f"{ok_text}\nARTIFACT_OUTPUTS: registered user file -> artifact_store:{record.get('name')}", True
+        self._captured.update(facts.get("versions") or {})
+        return f"{ok_text}\n{line}", True
 
     def publish(self, text: str, *, failed: bool = False) -> str:
         """Attach typed path/root/version facts to TEXT (or typed no-op when every target was unchanged)."""
@@ -339,6 +331,37 @@ def _check_shrink_guard(
             )
     except Exception:
         pass
+    return None
+
+
+def _check_data_shrink_guard(
+    target: pathlib.Path, new_content: str, force: bool = False, *, recovery: str = ""
+) -> "str | None":
+    """The shrink guard of every place outside the repository lanes: ``_check_shrink_guard`` without its
+    ``git ls-files`` tracking check, since no Git tree holds the file. Skips a target that does not exist (a fresh
+    create is any size). Never raises."""
+    from ouroboros.config import get_runtime_mode
+    from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
+
+    if force or mode_has_unrestricted_agency(get_runtime_mode()):
+        return None
+    from ouroboros import work_domain  # a work file's previous bytes: the confined intake
+
+    try:
+        if not work_domain.exists(target):
+            return None
+        old_len = len(work_domain.read_text(target))
+        new_len = len(new_content)
+        if old_len > 0 and new_len < old_len * 0.7:
+            pct = round(new_len / old_len * 100)
+            return (
+                f"⚠️ WRITE_BLOCKED: new content for '{target.name}' is {pct}% of original "
+                f"({old_len} -> {new_len} chars). This looks like accidental truncation. "
+                + (recovery or "Use edit_text for surgical edits, or pass force=true to confirm an "
+                   "intentional rewrite.")
+            )
+    except Exception:
+        return None
     return None
 
 

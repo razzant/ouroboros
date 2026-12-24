@@ -23,9 +23,9 @@ snapshot stale. An explicit
 ``Delete File`` first stores the file's exact current bytes as an immutable
 task artifact; a failed capture refuses the patch before any effect.
 
-Both target the seven writable roots of ``edit_text`` and reuse the same physical
-target binding and write policy (``_edit_mutation_block``): a guard that judges
-a different spelling than the write uses is not a guard. Because their paths
+Both target the seven writable roots of ``edit_text`` and ask the one rule of
+where a file tool may write (``core_secret_paths.write_block_reason``) about the
+physical target they bound. Because their paths
 ride inside the payload rather than a ``path`` arg, the dispatch gates in
 ``registry.py`` read them back out through ``_payload_write_paths`` so the
 acting-subagent and protected-write fences apply identically. A final Python or
@@ -64,8 +64,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.tools.arg_feedback import payload_item_feedback, with_argument_notes
 from ouroboros.tool_access import ResolvedResourceBinding, build_resolved_resource_binding
+from ouroboros.tools.core_file_tools import _access_or_block
+from ouroboros.tools.core_secret_paths import write_block_reason
 from ouroboros.tools.git_repo_edit import (
-    _finish_mutation, _holds_exactly, _partial_write_failure, _repo_edit_binding, _syntax_check, _unchanged_result,
+    _check_data_shrink_guard, _check_shrink_guard, _finish_mutation, _holds_exactly, _partial_write_failure, _repo_edit_binding, _syntax_check, _unchanged_result,
     _with_path_facts, land_bytes, landed_despite, register_user_file, shelf_facts,
 )
 from ouroboros.tools.registry import ToolContext, ToolEntry
@@ -113,77 +115,6 @@ _FILE_ROOT_REF = "Resource root (same rules when omitted as read_file.root)."
 # Shared target resolution (mirrors the edit_text guard chain)
 # ---------------------------------------------------------------------------
 
-def _edit_mutation_block(ctx: ToolContext, binding: ResolvedResourceBinding,
-                         path: str, *, operation: str = "write") -> str:
-    """Physical write policy shared by single, batch and patch editors."""
-    from ouroboros.config import SETTINGS_PATH, get_runtime_mode
-    from ouroboros.tools.core import (
-        _native_payload_mutation_block_reason, _binding_skill_control_plane_path,
-        is_skill_control_plane_path, _is_skill_owner_state_target,
-        is_skill_owner_state_alias, _is_workspace_executor_control_state_path,
-        _project_store_access_block, _normalize_data_read_path,
-        artifact_store_path_block_reason, is_skill_create_typo,
-    )
-    from ouroboros.protected_artifacts import block_reason_for_path
-    from ouroboros.settings_launch_inputs import settings_control_path
-    from ouroboros.runtime_mode_policy import (
-        is_protected_runtime_path, mode_allows_protected_write, mode_has_unrestricted_agency,
-        normalize_repo_path, protected_write_block_message,
-    )
-    from ouroboros.tools.core_secret_paths import peer_state_edit_block
-    from ouroboros.tools.tool_resolution import body_relative_path
-    from ouroboros.workspace_copies import is_system_copy
-
-    target = binding.target_path
-    root = binding.root
-    if reason := block_reason_for_path(ctx, target, operation, binding):
-        return f"protected artifact path blocked: {reason}"
-    if (body_path := body_relative_path(ctx, binding, own_body_copy=is_system_copy(ctx))) is not None:
-        relative = normalize_repo_path(body_path)
-        from ouroboros.tools.registry import _authorized_managed_update_resolver
-
-        if (is_protected_runtime_path(relative)
-                and not mode_allows_protected_write(get_runtime_mode())
-                and not _authorized_managed_update_resolver(ctx)):
-            return protected_write_block_message(path=relative, runtime_mode=get_runtime_mode(), action="edit")
-    if reason := peer_state_edit_block(ctx, binding, path):
-        return reason
-    cyber = mode_has_unrestricted_agency(get_runtime_mode())
-    if not cyber and (owner_path := settings_control_path(target, SETTINGS_PATH)) is not None:
-        return f"{owner_path.name} is owner-edited control-plane state"
-    if (root in {"active_workspace", "system_repo"}
-            and binding.source in {"active_workspace", "system_repo", "project_room"}):
-        return ""
-    # The shared reservation applies its own mode rule, exactly as write_file reads it.
-    if root == "artifact_store":
-        if reason := artifact_store_path_block_reason(target, base_path=binding.base_path):
-            return f"artifact_store path blocked: {reason}"
-    if cyber:
-        return ""
-    data_root = binding.state_drive_root
-    if reason := _native_payload_mutation_block_reason(target, data_root):
-        return reason
-    if (_binding_skill_control_plane_path(binding)
-            or is_skill_control_plane_path(target, data_root)):
-        return "skill provenance, launcher seed and marketplace control-plane state"
-    if (_is_skill_owner_state_target(target, data_root)
-            or is_skill_owner_state_alias(target, data_root)):
-        return "skill review, enablement, grants and marketplace owner state"
-    if (_is_workspace_executor_control_state_path(target, binding.base_path)
-            or _is_workspace_executor_control_state_path(target, data_root)):
-        return "workspace executor process control-plane state"
-    if root == "runtime_data":
-        if block := _project_store_access_block(_normalize_data_read_path(ctx, path)):
-            return block
-    if (binding.source in {"external", "clawhub", "ouroboroshub"}
-            and not binding.base_path.exists()
-            and (binding.source != "external" or is_skill_create_typo(
-                payload_root=binding.base_path, bucket="external",
-                rel_within_payload=target.relative_to(binding.base_path).as_posix()))):
-        return "skill payload not found; create an external skill through its manifest first"
-    return ""
-
-
 def _resolve_edit_target(
     ctx: ToolContext,
     path: str,
@@ -205,8 +136,6 @@ def _resolve_edit_target(
     spellings of one file inside a single call collapse to one entry instead of
     two writes where the last silently discards the first.
     """
-    from ouroboros.tools.core import _access_or_block
-
     if not path or not str(path).strip():
         return None, "", None, f"⚠️ {error_tag}: path is required."
     normalized, block = _access_or_block(ctx, root, operation)
@@ -231,7 +160,7 @@ def _resolve_edit_target(
         if binding.root != "user_files" or not target.is_absolute():
             return None, "", None, f"⚠️ {error_tag}: selected target escapes its repository root."
         rel = str(target)
-    if reason := _edit_mutation_block(ctx, binding, path):
+    if reason := write_block_reason(ctx, binding, path):
         return None, "", None, f"⚠️ {error_tag}: {reason}"
     return target, rel, binding, ""
 
@@ -348,9 +277,6 @@ EXACT_EDIT_SHRINK_RECOVERY = (
 
 def _edit_content_block(binding: ResolvedResourceBinding, content: str, force: bool) -> str:
     """The existing shrink policy of the target's lane, before any edit write."""
-    from ouroboros.tools.core import _check_data_shrink_guard
-    from ouroboros.tools.git_repo_edit import _check_shrink_guard
-
     if _repo_edit_binding(binding):
         return _check_shrink_guard(binding, content, force, recovery=EXACT_EDIT_SHRINK_RECOVERY) or ""
     return _check_data_shrink_guard(binding.target_path, content, force, recovery=EXACT_EDIT_SHRINK_RECOVERY) or ""
@@ -938,7 +864,7 @@ def _apply_patch(
             summaries.append(f"✅ Added {rel} ({len(op.add_lines)} lines)")
             continue
         if op.kind == "delete":
-            if reason := _edit_mutation_block(ctx, item_binding, op.path, operation="delete"):
+            if reason := write_block_reason(ctx, item_binding, op.path, operation="delete"):
                 errors.append(f"Delete File {op.path}: {reason}")
                 continue
             from ouroboros.protected_artifacts import block_reason_for_path

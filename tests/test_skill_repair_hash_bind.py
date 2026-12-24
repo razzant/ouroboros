@@ -205,7 +205,7 @@ class TestAdmissionCapture:
 
 class TestDataWriteSeam:
     def test_admitted_repair_write_is_cas_gated_end_to_end(self, tmp_path):
-        from ouroboros.tools.core import _data_write
+        from tests._file_tools import data_write as _data_write
         from ouroboros.tools.registry import ToolContext
 
         payload = _seed_skill(tmp_path)
