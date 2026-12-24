@@ -298,7 +298,7 @@ def test_the_acts_limit_is_the_light_installs_own_answer(tmp_path, monkeypatch):
         ctx.task_metadata = _wake_task(level)["metadata"] if level else {}
         return write_block_reason(ctx, binding, path)
 
-    for root, path in (("runtime_data", "settings.json"), ("runtime_data", "state/skills/demo/grants.json"),
+    for root, path in (("runtime_data", "state/skills/demo/grants.json"),
                        ("runtime_data", "state/peer_links.json"), ("runtime_data", "projects/p1/facts.json"),
                        ("runtime_data", "state/workspace_executor_processes/p.json"),
                        ("runtime_data", "skills/external/demo/.clawhub.json"),
@@ -310,6 +310,11 @@ def test_the_acts_limit_is_the_light_installs_own_answer(tmp_path, monkeypatch):
         light = reason("light", "", binding, path)
         assert light and reason("cyber_pro", "act", binding, path) == light, (root, path, light)
         assert reason("cyber_pro", "full", binding, path) == "" == reason("cyber_pro", "", binding, path), (root, path)
+    binding = build_resolved_resource_binding(ctx, root="runtime_data", operation="write", path="settings.json")
+    assert "/api/settings" in reason("light", "", binding, "settings.json")
+    capped = reason("cyber_pro", "act", binding, "settings.json")
+    assert capped and "/api/settings" not in capped, capped  # that route does not ask this work's limit
+    assert reason("cyber_pro", "full", binding, "settings.json") == ""
 
 
 def test_observe_writes_no_repo_path_through_user_files(tmp_path, monkeypatch):

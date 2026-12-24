@@ -285,7 +285,7 @@ def write_block_reason(ctx: ToolContext, binding: Any, path: str, *, operation: 
     returned files."""
     from ouroboros.artifacts import artifact_store_path_block_reason
     from ouroboros.config import SETTINGS_PATH
-    from ouroboros.consciousness_authority import task_runtime_mode
+    from ouroboros.consciousness_authority import task_mode_capped_light, task_runtime_mode
     from ouroboros.project_facts import project_store_access_block
     from ouroboros.protected_artifacts import block_reason_for_path
     from ouroboros.runtime_mode_policy import (
@@ -313,8 +313,8 @@ def write_block_reason(ctx: ToolContext, binding: Any, path: str, *, operation: 
     if reason := peer_state_edit_block(ctx, binding, path):
         return reason
     if not cyber and (owner_path := settings_control_path(target, SETTINGS_PATH)) is not None:
-        if owner_path != pathlib.Path(SETTINGS_PATH).expanduser():
-            return f"{owner_path.name} is owner-edited control-plane state"
+        if owner_path != pathlib.Path(SETTINGS_PATH).expanduser() or task_mode_capped_light(getattr(ctx, "task_metadata", None)):
+            return f"{owner_path.name} is owner-edited control-plane state"  # a capped work is shown no other way in
         return (f"{owner_path.name} is owner-edited control-plane state. Save a setting through /api/settings, declaring "
                 "headers X-Ouroboros-Actor: ouroboros and X-Ouroboros-Task-Id: <your task id>; its answer names what "
                 "changed and what stays the owner's own choice in Settings")
@@ -356,7 +356,7 @@ def missing_payload_answer(ctx: ToolContext, bindings: Iterable[Any]) -> tuple[s
 
     Asked once per call, before its first write. A misspelled name would quietly become a new folder, so the call is
     asked for the right one; on Cyber Pro the work decides for itself, and its result says what the call began."""
-    from ouroboros.config import get_runtime_mode
+    from ouroboros.consciousness_authority import task_runtime_mode
     from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
 
     bindings = list(bindings)
@@ -366,7 +366,7 @@ def missing_payload_answer(ctx: ToolContext, bindings: Iterable[Any]) -> tuple[s
     if missing is None:
         return "", ""
     name = f"skills/{missing.source}/{missing.skill_name}"
-    if mode_has_unrestricted_agency(get_runtime_mode()):
+    if mode_has_unrestricted_agency(task_runtime_mode(ctx)):
         return "", (f"⚠️ {name} did not exist and has no manifest (SKILL.md/skill.json) at its root: this call began a "
                     "folder, not yet a skill")
     return (f"skill payload not found: {name}. Use an existing skill; a NEW skill begins with its manifest "
