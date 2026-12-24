@@ -965,7 +965,7 @@ def enter_owner_pause(limit_ctx: Any, *, delivery_candidate: bool = False, allow
         if outcome != "control:owner_resume":
             raise ModelWaitInterrupted(outcome.split(":", 1)[-1] or "owner_pause")
         _hold_until(ctx, limit_ctx.accumulated_usage, "owner_pause_resume_unconsumed",
-                    lambda: consume_warm_resume(ctx))
+                    lambda: consume_warm_resume(ctx, limit_ctx.messages))
         waited = True
     # No root argument: ``request_pause`` names the tree the fence above was read from.
     request_pause(limit_ctx, rail=RAIL_OWNER_PAUSE, scope="root", delivery_candidate=delivery_candidate,

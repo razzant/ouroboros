@@ -767,8 +767,8 @@ def park_owner_pause_warm(limit_ctx: Any, ctx: Any, *, fence: dict, detached: li
     return outcome
 
 
-def consume_warm_resume(ctx: Any) -> bool:
-    """Spend this member's explicit Resume where its stack actually continues.
+def consume_warm_resume(ctx: Any, messages: list | None = None) -> bool:
+    """Spend this member's explicit Resume where its stack actually continues; an allowance it lifts is said in ``messages``.
 
     Under the root's launch lock: an open fence carrying the root's warm
     ``resume_grant`` gets ``consumed_at`` (once — a second reader finds it
@@ -809,8 +809,11 @@ def consume_warm_resume(ctx: Any) -> bool:
                                 state=str(fence.get("state") or ""), expected_state=str(fence.get("state") or ""),
                                 resume_grant={**grant, **stamp})
                 if grant.get("producer_allowance_lifted"):  # the owner's own Resume of a moved Presence turn (#2566)
-                    from ouroboros.presence_carrier import lift_live_allowance
+                    from ouroboros.presence_carrier import allowance_lift_line, lift_live_allowance
+                    known = allowance_lift_line(ctx)
                     lift_live_allowance(ctx, grant["producer_allowance_lifted"])
+                    if messages is not None and not known and (line := allowance_lift_line(ctx)):
+                        messages.append({"role": "user", "content": "[SYSTEM NOTICE]" + line})
     held = getattr(ctx, "_cost_ceiling", None)
     if task_id != root_task_id and isinstance(held, CostCeiling):
         ctx._cost_ceiling = restore_cost_ceiling(ctx, asdict(held))
@@ -1011,37 +1014,34 @@ def owner_wait_ended_notice(ctx: Any, checkpoint: dict, reason: str = "timeout",
     """Host frame for a wait that ended without THIS question being answered.
 
     ``reason`` is ``timeout`` (the bound closed) or ``not_answered`` (something
-    else woke the task — task mail, an owner hurry request, unconfirmed input —
-    and ``woke_by`` names it). A host notice, never owner-marked content: the
-    model must not read it as something the owner said. The card stays open,
-    so the honest instruction depends on whether an assumption was recorded —
-    without one, silence is explicitly NOT consent.
+    else woke the task — task mail, an owner hurry request, another model for
+    this work, unconfirmed input — and ``woke_by`` names it). A host notice,
+    never owner-marked content: the model must not read it as something the
+    owner said. Facts only; what to do next is the mind's. The card stays open;
+    the assumption recorded with it is quoted, and without one silence is
+    explicitly NOT consent.
     """
+    still_open = "stays open: a later answer reaches you as an ordinary owner message."
     if reason == "not_answered":
         return {"role": "user", "content": (
             f"[SYSTEM NOTICE]\nThe wait on question {(checkpoint or {}).get('quiz_id')} ended "
-            f"after {woke_by or 'unconfirmed input'}, not a confirmed owner answer. "
-            "The question remains open and answerable. Continue by your judgment; "
-            "ask again only if you must wait.")}
+            f"after {woke_by or 'unconfirmed input'}, not a confirmed owner answer. The question {still_open}")}
     if reason != "timeout":
         raise ValueError(f"unknown owner wait end reason: {reason!r}")
     minutes = int((checkpoint or {}).get("wait_max_minutes") or 0)
     window = f"within {minutes} minutes" if minutes > 0 else "within the requested window"
-    assumption = ""
+    assumption = "No assumption was recorded; no answer is not consent"
     try:
         from ouroboros.owner_quiz import quiz_states
 
         root = pathlib.Path(ctx.budget_drive_root or ctx.drive_root)
         block = quiz_states(root, ctx.task_id).get(str((checkpoint or {}).get("quiz_id") or "")) or {}
-        assumption = str(block.get("assumption") or "").strip()
+        if stated := str(block.get("assumption") or "").strip():
+            assumption = f"The assumption you stated with it: {stated}"
     except Exception:
-        assumption = ""
-    stance = (f"Proceed under your stated assumption: {assumption}" if assumption
-              else "No assumption was recorded; no answer is not consent")
+        assumption = "Whether you stated an assumption with it could not be read; no answer is not consent"
     return {"role": "user", "content": (
-        f"[SYSTEM NOTICE]\nNo owner answer arrived {window}. The question card stays open — "
-        "a later answer reaches you as an ordinary owner message. "
-        f"{stance} — or finish and say what is unresolved.")}
+        f"[SYSTEM NOTICE]\nNo owner answer arrived {window}. The question card {still_open} {assumption}.")}
 
 
 def _wake_description(outcome: str, entries: list[dict]) -> str:
@@ -1049,7 +1049,7 @@ def _wake_description(outcome: str, entries: list[dict]) -> str:
     if outcome == "hurry":
         return "an owner hurry request (a request to finish sooner, not an answer)"
     if outcome == "model":
-        return "my human's change of this work's primary route"
+        return "your human's choice of another model for this work"
     sources = sorted({str(row.get("source_task_id") or row.get("kind") or "mail") for row in entries})
     return f"task mail from {', '.join(sources)}" if sources else "unconfirmed input"
 
@@ -1090,7 +1090,7 @@ def append_wake_notice(ctx: Any, checkpoint: dict, outcome: Any, messages: list)
             messages.append(notice)
         return
     if checkpoint.get("review_binding") or not (
-            outcome in {"timeout", "hurry", "unknown", "question_closed"} or outcome.startswith("mail")):
+            outcome in {"timeout", "hurry", "model", "unknown", "question_closed"} or outcome.startswith("mail")):
         return
     from ouroboros.owner_quiz import quiz_states
 

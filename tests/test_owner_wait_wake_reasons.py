@@ -113,7 +113,7 @@ def test_a_hurry_wakes_the_direct_wait_but_never_reads_as_an_answer(tmp_path, mo
     [notice] = messages
     assert notice["role"] == "user" and notice["content"].startswith("[SYSTEM NOTICE]")
     assert "owner hurry request" in notice["content"] and "not an answer" in notice["content"]
-    assert "not a confirmed owner answer" in notice["content"] and "remains open" in notice["content"]
+    assert "not a confirmed owner answer" in notice["content"] and "The question stays open" in notice["content"]
     # The hurry control stays the loop's to apply; nothing here forged an answer.
     assert [entry["kind"] for entry in drain_owner_entries(tmp_path, ctx.task_id, set())] == [KIND_HURRY]
 
@@ -230,7 +230,7 @@ def test_a_peer_wake_leaves_the_question_open_and_a_new_wait_ends_on_the_answer(
     assert len(_quiz_frames(frames)) == 1  # the answered card was not re-announced as open
 
 
-def test_owner_wait_ended_notice_keeps_timeout_as_its_default(tmp_path):
+def test_owner_wait_ended_notice_keeps_timeout_as_its_default(tmp_path, monkeypatch):
     ctx = native_context(tmp_path)
     record_asked(tmp_path, ctx.task_id, quiz_id="q1", question="?", options=[],
                  wait_for_answer=True, assumption="keep going")
@@ -238,7 +238,10 @@ def test_owner_wait_ended_notice_keeps_timeout_as_its_default(tmp_path):
     timeout = owner_wait_ended_notice(ctx, checkpoint, "timeout")
     assert timeout == owner_wait_ended_notice(ctx, checkpoint)
     assert "No owner answer arrived within 5 minutes" in timeout["content"]
-    assert "Proceed under your stated assumption: keep going" in timeout["content"]
+    assert timeout["content"].endswith("The assumption you stated with it: keep going.")
+    monkeypatch.setattr("ouroboros.owner_quiz.quiz_states", lambda *_: (_ for _ in ()).throw(OSError("store busy")))
+    unread = owner_wait_ended_notice(ctx, checkpoint)["content"]  # an unread record is no missing assumption
+    assert "could not be read; no answer is not consent" in unread and "No assumption was recorded" not in unread
     ended = owner_wait_ended_notice(ctx, checkpoint, "not_answered", woke_by="task mail from peer-1")
     assert ended["role"] == "user" and ended["content"].startswith("[SYSTEM NOTICE]")
     assert "question q1 ended after task mail from peer-1, not a confirmed owner answer" in ended["content"]
@@ -251,6 +254,8 @@ def test_the_notice_yields_to_rendered_owner_authority_and_to_a_landed_answer(tm
     record_asked(tmp_path, ctx.task_id, quiz_id="q1", question="?", options=[], wait_for_answer=True)
     checkpoint = {"quiz_id": "q1"}
     messages = []
+    append_wake_notice(ctx, checkpoint, "model", messages)  # another model is no answer, and nothing else would say so
+    assert "ended after your human's choice of another model for this work, not a confirmed owner answer" in messages.pop()["content"]
     write_task_message(tmp_path, "peer context", task_id=ctx.task_id, source_task_id="peer-1",
                        provenance="independent_task")
     append_wake_notice(ctx, checkpoint, "mail:peer-1", messages)
@@ -265,7 +270,8 @@ def test_the_notice_yields_to_rendered_owner_authority_and_to_a_landed_answer(tm
     assert len(messages) == 1
     assert record_answered(tmp_path, ctx.task_id, quiz_id="q1", option_index=None,
                            request_id="r", comment="a")["ok"]
-    append_wake_notice(ctx, checkpoint, "timeout", messages)
+    for outcome in ("timeout", "model"):
+        append_wake_notice(ctx, checkpoint, outcome, messages)
     assert len(messages) == 1  # an answer landed before this round: never claim silence
 
 

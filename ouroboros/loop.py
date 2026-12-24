@@ -874,8 +874,8 @@ def _load_working_recovery(ctx: Any, messages: List[Dict[str, Any]]) -> Dict[str
         ctx.working_recovery = None  # a lost source still precedes this start
         messages.append({"role": "user", "content": (
             "[SYSTEM NOTICE]\nThis task was interrupted and its saved working state could not be restored "
-            f"({type(exc).__name__}). It starts again from the original request: earlier tool effects may "
-            "already exist. Verify authoritative state before repeating any action.")})
+            f"({type(exc).__name__}). It starts again from the original request. Earlier tool calls may have had "
+            "their effects already: files, git, services or custody may show what happened.")})
         return {}
 
 

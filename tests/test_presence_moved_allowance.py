@@ -346,9 +346,19 @@ def test_the_loops_next_budget_check_and_every_later_record_read_the_owners_warm
     from ouroboros.usage_accounting import usage_scope
 
     tid, built, metadata, meta, args, scope, loop = _warm_parked_turn(root, monkeypatch, lambda: owner_door("api_task_resume"))
+    answer, seen = loop._dispatch_round_model, []
+
+    def dispatch(call, disposition, **kwargs):
+        seen.append([str(row.get("content") or "") for row in call.messages])
+        return answer(call, disposition, **kwargs)
+
+    monkeypatch.setattr(loop, "_dispatch_round_model", dispatch)
     with usage_scope(scope):
         text, _usage, _trace = loop.run_llm_loop(**args)
     assert text == "Finished on the project budget."
+    # The mind reads it once, from its first round after the Resume that lifted it.
+    said = f"[SYSTEM NOTICE]\nThe owner's own Resume moved this turn off its ${CEILING:.2f} producer allowance"
+    assert len(seen) > 1 and all(sum(row.startswith(said) for row in rows) == 1 for rows in seen), seen[0][-3:]
     stored = load_task_result(root, tid)
     decision = stored["metadata"]["producer_allowance_lifted"]
     assert decision["ceiling_usd"] == CEILING and decision["by"]["door"] == "api_task_resume"
