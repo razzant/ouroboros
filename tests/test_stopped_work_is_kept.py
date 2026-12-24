@@ -125,8 +125,9 @@ def test_a_stop_lands_when_the_look_fails_and_says_the_files_failed(env, tmp_pat
     assert "could not be saved when it was stopped" in ended["artifact_error"] and not ci.active_intent(env.root, TASK)
 
 
-def test_a_restore_that_refuses_a_task_that_ran_keeps_its_edits_and_its_last_text(env, tmp_path_factory):
+def test_a_restore_that_refuses_a_task_that_ran_keeps_its_edits_and_its_last_text(env, tmp_path_factory, monkeypatch):
     """The queue's restore ends a child of a root that entered acceptance review by itself, with no Stop."""
+    import ouroboros.headless as headless
     from ouroboros.observability import persist_call
     from supervisor.ended_work_helpers import cancelled_after_look
 
@@ -140,3 +141,8 @@ def test_a_restore_that_refuses_a_task_that_ran_keeps_its_edits_and_its_last_tex
     assert ended["result"].startswith("Not restored.") and "Half of the page is written." in ended["result"]
     assert ended["artifact_status"] == "ready_with_changes"
     assert "saved by the task" in _patch(env)
+    # A stale row of a task that had ended: its result refuses the cancel, and its files are not taken a second time.
+    monkeypatch.setattr(headless, "finalize_task_artifacts", lambda *_a, **_k: pytest.fail("an ended task is not looked at"))
+    write_task_result(env.root, "ended", "completed", root_task_id="ended", chat_id=7, result="Done.", **fields)
+    write_task_result(env.root, "ended", "cancelled", **cancelled_after_look(env.q, {**row, "id": "ended"}, "ended", result="No."))
+    assert load_task_result(env.root, "ended")["result"] == "Done."

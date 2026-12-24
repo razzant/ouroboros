@@ -465,14 +465,16 @@ def capture_before_stop(q: Any, task: Dict[str, Any], task_id: str) -> str:
 
 def cancelled_after_look(q: Any, task: Dict[str, Any], task_id: str, *, result: str) -> Dict[str, Any]:
     """The cancelled write's fields for a queued row its restore refuses: its saved text and its folder first, as a Stop
-    keeps them, then the row they were kept on."""
-    from ouroboros.task_results import load_task_result
+    keeps them, then the row they were kept on. A result that had ended keeps its files and refuses that write."""
+    from ouroboros.task_results import load_task_result, task_result_ended
     from supervisor.cancel_publication import _cancel_result_fields, _salvage_cancelled_output
 
-    note, _text, _path = _salvage_cancelled_output(q, task, task_id)
-    captured = capture_before_stop(q, task, task_id)
-    return _cancel_result_fields(task, existing=load_task_result(q.DRIVE_ROOT, task_id) or {}, result=result + note,
-                                 artifact_capture=captured)
+    note, captured, existing = "", "never_started", load_task_result(q.DRIVE_ROOT, task_id) or {}
+    if not task_result_ended(existing):
+        note, _text, _path = _salvage_cancelled_output(q, task, task_id)
+        captured = capture_before_stop(q, task, task_id)
+        existing = load_task_result(q.DRIVE_ROOT, task_id) or {}
+    return _cancel_result_fields(task, existing=existing, result=result + note, artifact_capture=captured)
 
 
 def _ended_by_itself(q: Any, root: pathlib.Path, task: Dict[str, Any], task_id: str, cost_fields: Dict[str, Any],
