@@ -650,7 +650,7 @@ def test_words_built_as_each_body_is_parsed_are_those_built_from_all_of_them(tmp
         watched.setattr(ds, "_row", parsed)
         watched.setattr(mvc, "_write_lines", lambda *args: writing.append(1) or write(*args))
         view = captured()
-    assert len(alive) > 20 and max(most) <= 2, most
+    assert len(alive) > 20 and max(most) <= 1, most
     words = [word for group in view.conversations for room in group["rooms"] for word in room["words"]]
     lines = "\n".join(word["line"] for word in words)
     assert "the same words as" in lines and "the same row as in room" in lines
@@ -682,13 +682,15 @@ def test_an_addressed_read_is_over_before_its_first_body_is_parsed(tmp_path, mon
 
     by_room = mi.open_rows_by_room(tmp_path)
     addresses = [entry[0] for room in ("1", str(rooms["beta"])) for entry in by_room[room]]
-    addresses += addresses[::7]  # an event room may name one row twice, and one the store no longer has
+    gone = [address for address in addresses if address["hint"].get("client_message_id") == "gone"]
+    addresses += [*addresses[::7], *gone]  # an event room may name one row twice, and one the store no longer has
     monkeypatch.setattr(ds, "transaction", tracked)
     monkeypatch.setattr(ds, "_row", lambda record: pytest.fail("parsed under the lock") if held else row_of(record))
     rows = cc.read_by_address(tmp_path, addresses)
     assert len(opened) == 1, "the coordinates are read before it returns"
     given, reads = dict(rows), len(opened)
-    assert given == _all_bodies(tmp_path, addresses) and len(opened) == 2 * reads and len(addresses) > 10
+    assert given == _all_bodies(tmp_path, addresses) and len(opened) == 2 * reads
+    assert [address["row_sha256"] in given for address in addresses].count(False) == 2, "one lost row, asked for twice"
 
     def torn(record):
         if record["seq"] == max(address["hint"].get("seq", 0) for address in addresses):
@@ -696,10 +698,11 @@ def test_an_addressed_read_is_over_before_its_first_body_is_parsed(tmp_path, mon
         return row_of(record)
 
     monkeypatch.setattr(ds, "_row", torn)
+    opened.clear()
     rows, taken = cc.read_by_address(tmp_path, addresses), []
     with pytest.raises(_Damaged):
         taken.extend(rows)
-    assert taken, "the rows before the damaged one were given"
+    assert taken and len(opened) == 1, "the rows before the damaged one were given, and nothing was read after it"
 
 
 def test_the_first_address_of_a_key_answers_for_it(tmp_path):
