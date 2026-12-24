@@ -487,7 +487,8 @@ def held_run_lines(observation: Dict[str, Any]) -> str:
     for row in (row for row in observation.get("runs") or [] if isinstance(row, dict)):
         state, outcome = str(row.get("state") or ""), str(row.get("stop_outcome") or "")
         ended = state == EXTERNAL_RUNNING and str(row.get("terminal_state") or "")  # its engine terminal was observed
-        owed = outcome == "awaiting_collection" or ended and row.get("terminal_source") and not row.get("output_complete")
+        owed = outcome == "awaiting_collection" or (  # a panel collects its reviewer's own output
+            ended and row.get("terminal_source") and not (row.get("output_complete") or row.get("review_owned")))
         lines += (f"\n- {_name(row)}: " + (f"ended ({ended})" if ended else state)
                   + ("; its output awaits collection" if owed else f" (stop outcome: {outcome})" if outcome else "")
                   + ("; independent review that cannot change this work" if row.get("independent_review") is True else

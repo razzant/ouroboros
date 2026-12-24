@@ -408,11 +408,13 @@ def test_a_terminal_whose_output_custody_still_owes_is_not_reported_as_having_no
     with store.open_store(tmp_path, write=True) as txn:
         txn.put_custody("run-ended", {"run_id": "run-ended", **row}, state=current.HELD)
         txn.put_custody("run-kept", {"run_id": "run-kept", **row, "output_complete": True}, state=current.HELD)
+        txn.put_custody("run-panel", {"run_id": "run-panel", **row, "source": "review_substrate"}, state=current.HELD)
         txn.put_custody("run-live", {"run_id": "run-live", "task_id": "t", "route_id": "codex"}, state=current.HELD)
     said = held_run_lines(observe_task_runs(tmp_path, "t", request_stop=False)).splitlines()
     assert sorted(filter(None, said)) == ["- run run-ended: ended (succeeded); its output awaits collection",
                                           "- run run-kept: ended (succeeded)",
-                                          "- run run-live: running; never start a second writer over it"]
+                                          "- run run-live: running; never start a second writer over it",
+                                          "- run run-panel: ended (succeeded)"]
 
 
 def test_an_unreadable_store_a_record_without_a_list_and_a_long_list_are_disclosed(tmp_path, monkeypatch):
