@@ -588,7 +588,7 @@ def test_serialized_speech_bound_survives_the_real_progress_carrier(tmp_path, un
 
 
 def _followed(ctx, daemon):
-    """The body's follow of ``daemon``'s run, one beat per revealed step (``delegate_feed.Feed.show``): each beat
+    """The body's follow of ``daemon``'s run, one beat per revealed step (``delegate_feed.Feed.speak``): each beat
     publishes what the journal says after the shown cursor (``delegate_progress.emit_stream``); the cursor moves only
     once a frame was handed over, so a beat whose frame failed offers the same range again."""
     gateway = _gateway(daemon)
@@ -684,7 +684,7 @@ def test_a_terminal_replay_after_a_lost_bus_shows_exactly_the_seqs_no_frame_carr
                      for first in range(1, 12, 2)])
     gateway, body = _gateway(daemon), _body(tmp_path)
 
-    def beat(step):  # ``delegate_feed.Feed.show``: publish what follows the shown cursor, move it once handed over
+    def beat(step):  # ``delegate_feed.Feed.speak``: publish what follows the shown cursor, move it once handed over
         daemon.revealed = step
         after = delegate_activity.shown_cursor(body, "child", "run-1")
         read = read_journal(gateway, after=after)

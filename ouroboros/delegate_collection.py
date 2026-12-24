@@ -859,7 +859,7 @@ class _Held(NamedTuple):
 
 class _Jobs:
     """The body's physical jobs, each on a thread of its own: their number is the held runs' own (one read
-    and one collection per run, plus the passes for all of them), never a pool width read from the
+    and one collection per run, plus the passes and the speech for all of them), never a pool width read from the
     worker setting, behind which a quiet run's held read kept the others waiting (R4 D-h). Threads are joined
     at interpreter exit as the old pool's were (``_join_at_exit``). A journal's receiver is no job of these:
     it holds nothing to finish (``delegate_feed.Feed``)."""
@@ -1083,7 +1083,7 @@ class BodyRuntime:
                      or endpoint_generation(getattr(gateway, "_endpoint", None)) is None)):
             self._drop_observer_gateway(gateway)
 
-    _WATCH, _PRIME, _SPEECH = "*watch", "*prime", "*speech"  # the passes for all runs, keyed beside the per-run reads
+    _WATCH, _PRIME = "*watch", "*prime"  # the passes for all runs, keyed beside the per-run reads
 
     def _observation_refusal(self, entry, gateway):
         if refusal := run_store_refusal(gateway, entry):
@@ -1405,11 +1405,7 @@ class BodyRuntime:
                     previous = self.collections.get(entry.run_id)
                     if previous is None or previous.done():
                         self.collections[entry.run_id] = self.observers.submit(self._collect, entry.run_id)
-        self.feed.tend(self)
         with self.lock:
-            speech = self.reads.get(self._SPEECH)
-            if self.feed.due and (speech is None or speech.done()):
-                self.reads[self._SPEECH] = self.observers.submit(self.feed.show, self)
             pass_ = self.reads.get(self._WATCH)
             if watch and (pass_ is None or pass_.done()):
                 self._watched = {entry.run_id for entry in watch}
@@ -1426,17 +1422,17 @@ class BodyRuntime:
     def _drive(self):
         from ouroboros.delegate_feed import _TICK_SEC
         try:
+            self.observers.submit(self.feed.speak, self)
             while not self.stop.is_set() and not (self.external_stop is not None and self.external_stop.is_set()):
                 try:
                     self.tick()
                 except Exception:
                     log.warning("Body run observation unavailable; custody retained", exc_info=True)
-                left = self.feed.beat_at + _TICK_SEC - time.monotonic()  # an early look puts off no beat
-                self.changed.wait(left if left > 0 else _TICK_SEC)  # and one that failed is no busy loop
+                self.changed.wait(_TICK_SEC)
                 self.changed.clear()
         finally:
             self.stop.set()
-            self.feed.close()
+            self.feed.wake.set()
             # Actual jobs remain owned until their physical return; a caller of
             # close(wait=False) neither joins on the control loop nor forgets them.
             # The observer transport closes first; the join below then lasts at most as long as one

@@ -12,7 +12,6 @@ import json
 import queue
 import threading
 import time
-from concurrent.futures import Future
 
 import pytest
 
@@ -189,15 +188,19 @@ def _asleep(world, task_id, chat_id=7, **row):
 
 
 @contextlib.contextmanager
-def _body(world, factory):
-    """The real body with its driver parked in its first tick; the test drives the real tick itself."""
-    release, entered, tick = threading.Event(), threading.Event(), body.BodyRuntime.tick
+def _body(world, factory, *, speaks=False):
+    """The real body with its driver parked in its first tick; the test drives the real tick itself, and the rounds of
+    its speech thread too (``_beat``) unless the body ``speaks`` on its own."""
+    release, entered, tick, speak = (threading.Event(), threading.Event(), body.BodyRuntime.tick,
+                                     delegate_feed.Feed.speak)
     body.BodyRuntime.tick = lambda _runtime: entered.set() or release.wait(30)
+    if not speaks:  # parked until the body stops: what is left of it then cuts the streams
+        delegate_feed.Feed.speak = lambda feed, runtime: release.wait(30) and speak(feed, runtime)
     try:
         runtime = body.start_body_runtime(world.root, gateway_factory=factory)
         assert entered.wait(5)
     finally:
-        body.BodyRuntime.tick = tick
+        body.BodyRuntime.tick, delegate_feed.Feed.speak = tick, speak
     try:
         yield runtime, (lambda: tick(runtime))
     finally:
@@ -215,8 +218,9 @@ def _until(check, timeout=10.0):
     return check()
 
 
-def _beat(runtime, tick):
-    """One beat of the body, its passes and reads finished; the journals' receivers go on."""
+def _beat(runtime, tick, beat=True):
+    """One beat of the body, or one look between beats: its tick with the passes and reads finished, then a round of its
+    speech; the journals' receivers go on."""
     time.sleep(0.07 if delegate_feed._TICK_SEC < 1 else 0)
     tick()
     for _ in range(2):  # a pass hands a due detail to its run's own read
@@ -224,6 +228,9 @@ def _beat(runtime, tick):
             jobs = list(runtime.reads.values())
         for job in jobs:
             job.exception(timeout=30)
+    feed = runtime.feed
+    for run_id, run in {**dict.fromkeys(feed.tails), **feed.held}.items():
+        feed.tend(runtime, run_id, run, beat)
 
 
 def _open(runtime, tick, journal):
@@ -343,37 +350,140 @@ def test_a_run_that_speaks_across_beats_is_opened_once_and_published_once_per_be
 
 
 def test_a_body_that_looks_more_often_than_its_beat_publishes_once_per_beat_and_a_journals_end_at_once(world, monkeypatch):
-    """A request for a run, or my human's words placed, wakes the body between beats: no more records of a speaking
-    run for that, and the next beat comes no later. The journal's end wakes it itself, so the last words are not held
-    back. After a look that failed before its beat the driver rests a whole one, never in a busy loop."""
+    """A request for a run, or my human's words placed, wakes the body between beats: no more records of a speaking run
+    for that. The journal's end wakes the speech thread itself, so the last words are not held back, and the body, which
+    owes the run its read."""
+    from types import SimpleNamespace
+
+    passed, tended, tend = [0.0], [], delegate_feed.Feed.tend
     monkeypatch.setattr(delegate_feed, "_TICK_SEC", 3600)
+    monkeypatch.setattr(delegate_feed, "time", SimpleNamespace(
+        time=time.time, strftime=time.strftime, gmtime=time.gmtime, monotonic=lambda: time.monotonic() + passed[0]))
+    monkeypatch.setattr(delegate_feed.Feed, "tend", lambda *a: tend(*a) or tended.append(a[-1]))
     started(world.root, "run-s", "task-s")
     _asleep(world, "task-s")
     journal = Journal()
     factory = _engine(journal, details={"run-s": [_running("run-s")]})
-    with _body(world, factory) as (runtime, tick):
+    with _body(world, factory, speaks=True) as (runtime, tick):
         _knows_the_journal(runtime, factory)
-        _open(runtime, tick, journal)
-        assert journal.taken("run-s")
+
+        def look():
+            rounds = len(tended)
+            tick()
+            assert _until(lambda: len(tended) > rounds)
+        look()
+        assert journal.taken("run-s"), "a new run is followed at once"
         journal.say("run-s", _speech("run-s", 1, "one"))
         assert journal.taken("run-s")
         for _ in range(5):
-            _beat(runtime, tick)
-        assert world.bus.frames() == []
-        runtime.feed.beat_at -= 3600  # the beat has passed
-        _beat(runtime, tick)
-        assert [activity["through_seq"] for activity in _activities(world)] == [1]
+            look()
+        assert world.bus.frames() == [] and not any(tended)
+        passed[0] = 3600.0  # the beat has passed
+        look()
+        assert [activity["through_seq"] for activity in _activities(world)] == [1] and any(tended)
         runtime.changed.clear()
         journal.say("run-s", _speech("run-s", 2, "two"), end=True)
+        assert _until(lambda: [activity["through_seq"] for activity in _activities(world)] == [1, 2])
         assert runtime.changed.wait(10)
+
+
+def test_a_body_held_up_by_the_queue_delays_no_speech(world):
+    """The tick waits for the queue's lock and two stores; what the runs say goes on to the last known address."""
+    started(world.root, "run-s", "task-s")
+    _asleep(world, "task-s")
+    journal = Journal()
+    factory = _engine(journal)
+    with _body(world, factory, speaks=True) as (runtime, tick):
+        _knows_the_journal(runtime, factory)
+        tick()
+        assert journal.taken("run-s")
+        look = threading.Thread(target=tick)
+        with world.queue._queue_lock:
+            time.sleep(0.07)
+            look.start()
+            for seq, words in ((1, "one"), (2, "two")):
+                journal.say("run-s", _speech("run-s", seq, words))
+                assert _until(lambda: [a["through_seq"] for a in _activities(world)] == list(range(1, seq + 1)))
+            assert look.is_alive(), "the body still waits"
+        look.join(10)
+
+
+@pytest.mark.parametrize("bus", ["takes", "away-at-the-change"])
+def test_words_go_out_under_the_attempt_they_were_received_under(world, monkeypatch, bus):
+    """After a crash the same task goes on as its next attempt and keeps the run: what the run said before it is the
+    first attempt's, also when the bus did not take it at once."""
+    started(world.root, "run-s", "task-s")
+    _asleep(world, "task-s", _attempt=1)
+    journal, put, away = Journal(), world.bus.put, [False]
+
+    def refuse(event):
+        if away[0]:
+            raise BrokenPipeError("the bus went away")
+        put(event)
+
+    monkeypatch.setattr(world.bus, "put", refuse)
+    factory = _engine(journal)
+    with _body(world, factory) as (runtime, tick):
+        _knows_the_journal(runtime, factory)
         _beat(runtime, tick)
-        assert [activity["through_seq"] for activity in _activities(world)] == [1, 2]
-        rested = []  # what the driver, parked in its look until the body closes, then sleeps
-        monkeypatch.setattr(runtime.changed, "wait", rested.append)
-        runtime.feed.beat_at -= 1800  # half a beat ago
-    with _body(world, factory) as (runtime, _tick):
-        monkeypatch.setattr(runtime.changed, "wait", rested.append)
-    assert 0 < rested[0] <= 1800 and rested[1] == 3600
+        assert journal.taken("run-s")
+        journal.say("run-s", _speech("run-s", 1, "before the crash"))
+        assert journal.taken("run-s")
+        world.queue.PENDING[0]["_attempt"] = 2
+        if bus != "takes":
+            away[0] = True
+            _beat(runtime, tick)
+            away[0] = False
+        _beat(runtime, tick)
+        journal.say("run-s", _speech("run-s", 2, "after it"))
+        assert journal.taken("run-s")
+        _beat(runtime, tick)
+        assert len(journal.opens) == 1
+    assert [(frame["task_attempt"], frame["progress_meta"]["delegated_activity"]["through_seq"])
+            for frame in world.bus.frames()] == [(1, 1), (2, 2)]
+
+
+def test_a_task_that_goes_and_returns_while_the_bus_is_slow_shows_each_word_once(world, monkeypatch):
+    started(world.root, "run-a", "task-a")
+    started(world.root, "run-s", "task-s")
+    _asleep(world, "task-a")
+    _asleep(world, "task-s", _attempt=1)
+    journal, put, entered, go = Journal(), world.bus.put, threading.Event(), threading.Event()
+
+    def slow(event):
+        if event["task_id"] == "task-a" and not go.is_set():
+            entered.set()
+            assert go.wait(30)
+        put(event)
+
+    monkeypatch.setattr(world.bus, "put", slow)
+    factory = _engine(journal)
+
+    def looks(count):
+        for _ in range(count):
+            time.sleep(0.07)
+            tick()
+    with _body(world, factory, speaks=True) as (runtime, tick):
+        _knows_the_journal(runtime, factory)
+        tick()
+        assert journal.taken("run-a") and journal.taken("run-s")
+        journal.say("run-a", _speech("run-a", 1, "slowly"))
+        assert _until(lambda: looks(1) or entered.is_set())
+        journal.say("run-s", _speech("run-s", 1, "before"))
+        assert journal.taken("run-s")
+        journal.batches["run-s"] = [_frames([_speech("run-s", 1, "before")])]  # what a second opening would be served
+        row = world.queue.PENDING.pop()
+        looks(2)
+        world.queue.PENDING.append({**row, "_attempt": 2})
+        looks(2)
+        go.set()
+        assert _until(lambda: looks(1) or world.bus.frames("task-s"))
+        assert _until(lambda: journal.taken("run-s"))
+        journal.say("run-s", _speech("run-s", 2, "after"))
+        assert _until(lambda: looks(1) or len(world.bus.frames("task-s")) > 1)
+        looks(3)
+    assert [(frame["task_attempt"], [part["text"] for part in frame["progress_meta"]["delegated_activity"]["parts"]])
+            for frame in world.bus.frames("task-s")] == [(1, ["before"]), (2, ["after"])]
 
 
 def _running(run_id, seq=1):
@@ -391,7 +501,7 @@ def test_an_ended_journal_is_never_reopened_and_its_run_is_asked_by_address_unti
     journal, reads = Journal(), []
     first = [_running("run-s") if what == "running" else _hole("observation_read_timeout") for what in before]
     factory = _engine(journal, details={"run-s": [*first, terminal("run-s")]}, reads=reads,
-                      attention=[_hole("observation_read_timeout") for _ in range(20)] if watch == "deaf" else None)
+                      attention=[None, *(_hole("observation_read_timeout") for _ in range(20))] if watch == "deaf" else None)
     with _body(world, factory) as (runtime, tick):
         runtime.collection_ready = lambda: False
         _knows_the_journal(runtime, factory)
@@ -498,10 +608,10 @@ def test_a_run_whose_engine_cannot_serve_its_journal_opens_nothing(world, monkey
         assert made == [] and journal.opens == [] and runtime.feed.tails == {}
 
 
-@pytest.mark.parametrize("reason", ["task-over", "task-over-mid-pass", "terminal-recorded"])
+@pytest.mark.parametrize("reason", ["task-over", "terminal-recorded"])
 def test_a_stream_nobody_needs_is_shut_down_and_not_only_closed(world, reason):
-    """The task is over: at once, and the words in hand still go to its card, also when a publishing pass is under way.
-    Custody has the run's end though its journal goes on: once a whole beat after that brings nothing."""
+    """The task is over: at once, also between beats, and the words in hand still go to its card. Custody has the run's
+    end though its journal goes on: once a whole beat after that brings nothing."""
     entry = started(world.root, "run-s", "task-s")
     _asleep(world, "task-s")
     journal = Journal({"run-s": [_frames([_speech("run-s", 1, "one")])]})
@@ -524,10 +634,8 @@ def test_a_stream_nobody_needs_is_shut_down_and_not_only_closed(world, reason):
             assert journal.shut == []
         else:
             world.queue.PENDING.clear()
-        if reason == "task-over-mid-pass":
-            runtime.reads[runtime._SPEECH] = under_way = Future()
-            tick()
-            under_way.set_result(None)
+            _beat(runtime, tick, beat=False)
+            assert journal.shut == ["run-s"]
         for _ in range(3):
             _beat(runtime, tick)
         assert [a["through_seq"] for a in _activities(world)] == [1, 2]
@@ -977,13 +1085,13 @@ def test_an_engine_outage_costs_each_followed_run_one_attempt_per_beat_and_none_
     with _body(world, factory) as (runtime, tick):
         _knows_the_journal(runtime, factory)
         runtime._gateway = refusing
-        for beat in range(1, 4):  # the third beat's own watch is the first that goes unanswered
+        for beat in (1, 2):
             _beat(runtime, tick)
             assert settled() and len(attempts) == runs * beat
-        for _ in range(2):
+        for _ in range(3):  # the watch goes unanswered
             _beat(runtime, tick)
         del runtime._gateway
-        assert len(attempts) == runs * 3 and journal.opens == []
+        assert len(attempts) == runs * 2 and journal.opens == []
         for _ in range(3):  # answered again at the first of them
             _beat(runtime, tick)
         assert _until(lambda: journal.open_now == runs) and len(journal.opens) == runs
