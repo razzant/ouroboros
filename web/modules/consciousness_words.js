@@ -330,15 +330,11 @@ export function deadlineWords(snapshot, now = Date.now()) {
     if (snapshot.liveWakeTaskId || snapshot.liveWakeHeld || snapshot.enabled === false || snapshot.enabled === null) {
         return '';
     }
-    // An exhausted allowance is checked at its reset, or sooner once a changed daily limit moved the next attempt.
-    const wake = Date.parse(snapshot.nextWakeAt);
-    const nextAt = snapshot.status === 'allowance_exhausted' && snapshot.allowanceResetsAt
-        && !(wake > now && wake < Date.parse(snapshot.allowanceResetsAt)) ? snapshot.allowanceResetsAt : snapshot.nextWakeAt;
-    const next = Date.parse(nextAt);
+    const next = Date.parse(snapshot.nextWakeAt);
     if (!Number.isFinite(next)) return '';
     const due = next <= now;
     if (due && snapshot.status !== 'due') return '';
-    const value = due ? snapshot.appointmentAt : nextAt;
+    const value = due ? snapshot.appointmentAt : snapshot.nextWakeAt;
     const at = new Date(value);
     if (!Number.isFinite(at.getTime())) return due ? tr('consciousness.due', 'due') : '';
     const date = at.toDateString() === new Date(now).toDateString() ? ''
