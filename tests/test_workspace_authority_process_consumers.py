@@ -183,10 +183,17 @@ def test_a_command_folder_and_a_file_tool_read_one_spelling_alike(tmp_path, monk
     for spelling in ("~/proj", "~someone/proj"):
         binding = build_resolved_resource_binding(ctx, operation="shell", process_cwd=spelling)
         assert binding.target_path == (home / "proj").resolve() == resolve_user_file_path(ctx, spelling), spelling
-    for spelling in () if os.name == "nt" else ("C:\\Users\\x\\a.txt", "\\\\server\\share\\a.txt"):
-        with pytest.raises(ValueError, match="another operating system"):
+    if os.name == "nt":
+        return
+    monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT")  # without a jail another account has a home of its own
+    app = pathlib.Path(os.path.expanduser("~root/app")).resolve()
+    binding = build_resolved_resource_binding(ctx, operation="shell", process_cwd="~root/app")
+    assert binding.target_path == app == resolve_user_file_path(ctx, "~root/app")
+    for spelling, why in (("~ouroboros_no_such_account/x", "names no account"), ("C:\\Users\\x\\a.txt", "another operating system"),
+                          ("\\\\server\\share\\a.txt", "another operating system")):
+        with pytest.raises(ValueError, match=why):
             build_resolved_resource_binding(ctx, operation="shell", process_cwd=spelling)
-        with pytest.raises(ValueError, match="another operating system"):
+        with pytest.raises(ValueError, match=why):
             resolve_user_file_path(ctx, spelling, operation="write")
 
 

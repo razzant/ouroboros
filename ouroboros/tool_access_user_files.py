@@ -260,10 +260,15 @@ def deliverables_process_roots(ctx: Any) -> list[pathlib.Path]:
 
 
 def expand_user_home(text: str, home: pathlib.Path) -> pathlib.Path:
-    """What ``~`` and ``~user`` name, for a file tool and for a command's folder alike: the CONFIGURED user_files home
-    (the jail), NOT the operating system's, or OUROBOROS_USER_FILES_ROOT isolation would end at a ``~/...`` path. The
-    jail has a single home, so ``~user/sub`` is ``<home>/sub``."""
-    rest = text[1:].replace("\\", "/").partition("/")[2]
+    """What ``~`` names, for a file tool and for a command's folder alike: the CONFIGURED user_files home (the jail),
+    NOT the operating system's, or OUROBOROS_USER_FILES_ROOT isolation would end at a ``~/...`` path. A jail has a
+    single home, so ``~name/sub`` is ``<home>/sub`` there; without one ``~name`` is that account's own home."""
+    name, _slash, rest = text[1:].replace("\\", "/").partition("/")
+    if name and home == pathlib.Path.home().resolve(strict=False):
+        try:
+            return pathlib.Path(text).expanduser().resolve(strict=False)
+        except RuntimeError:
+            raise UserFilesPathBlockedError(f"~{name} names no account here: use ~/ for the home, or an absolute path") from None
     return (home / _tool_access().safe_relpath(rest)).resolve(strict=False) if rest else home.resolve(strict=False)
 
 
@@ -317,6 +322,8 @@ def resolve_user_file_path(
     if reason := foreign_path_reason(raw_text):
         raise UserFilesPathBlockedError(f"user_files path blocked: {reason}")
     home = _tool_access()._user_files_root()
+    if raw_text.startswith("~"):
+        raw_text = str(expand_user_home(raw_text, home))
     # is_absolute_path_text gives consistent cross-platform absolute detection
     # (drive-less "/x" roots and "C:\\x"/"\\\\unc" are all absolute) so Windows
     # does not silently treat a rooted path as home-relative.
@@ -360,8 +367,6 @@ def resolve_user_file_path(
                     "Use root='active_workspace' for workspace paths, or a "
                     "home-relative path (e.g. 'Desktop/file.txt') for user files."
                 )
-    elif raw_text.startswith("~"):
-        candidate = expand_user_home(raw_text, home)
     else:
         # safe_relpath has already normalized any Windows backslash to a POSIX '/', so the
         # directory test below is separator-correct on every platform.
