@@ -191,10 +191,10 @@ def test_a_message_another_record_let_go_a_moment_ago_is_not_sealed_in_silence(t
     assert sha(his) in open_in(tmp_path) and sha(mine) not in open_in(tmp_path)
 
 
-def in_a_messenger(root, minute, words):
+def in_a_messenger(root, minute, words, *, sender="17", **more):
     return say(root, minute, words, room=777, source="presence:telegram", place_id="p", transport={
-        "provider": "telegram", "account_id": "post", "conversation_id": "c7",
-        "actor": {"platform_actor_id": "17", "display_name": "Sender"}})
+        "provider": "telegram", "account_id": "post", "conversation_id": "c7", "identity": {"sends_as": {"id": "99", "kind": "user"}},
+        "actor": {"platform_actor_id": sender, "display_name": "Sender"}}, **more)
 
 
 def confirmed(monkeypatch):
@@ -792,13 +792,16 @@ def test_a_room_whose_replies_are_all_told_still_starts_on_a_small_window(tmp_pa
     assert short and not short & {_addr(news), _addr(more)}
 
 
-def test_only_a_reply_of_my_own_in_this_room_is_my_last_one_whether_open_or_told(tmp_path):
+def test_only_a_reply_of_my_own_in_this_room_is_my_last_one_whether_open_or_told(tmp_path, monkeypatch):
     elsewhere = _install(tmp_path)[0]["alpha"]
+    confirmed(monkeypatch)
     answered, mine = say(tmp_path, 30, "Which hall?"), say(tmp_path, 31, "The north one.", direction="out")
     waits = say(tmp_path, 32, "And from what time?")
     kid = say(tmp_path, 33, "The hall opens at nine.", direction="out", task_id="kid00001", subagent_task_id="kid00001",
               parent_task_id="close001", delegation_role="subagent")
     say(tmp_path, 34, "On my way.", direction="out", room=elsewhere)
+    gate = in_a_messenger(tmp_path, 35, "The gate is open.", direction="out")
+    in_a_messenger(tmp_path, 36, "Written from the account I send as, by no work of mine.", sender="99")
 
     def newer():
         return {row["address"] for row in _view(tmp_path, MAIN_TASK)[0].room["lane1"]
@@ -808,7 +811,9 @@ def test_only_a_reply_of_my_own_in_this_room_is_my_last_one_whether_open_or_told
     read_rows(ctx, 1, answered, kid)
     told = write(ctx, "telling", over=[span(answered, kid)])
     assert told["ok"] and {sha(answered), sha(waits)} <= open_in(tmp_path) and not {sha(mine), sha(kid)} & open_in(tmp_path)
-    assert newer() == {_addr(waits)}  # the reply I told answered the first; a helper's report and another room do not count
+    assert newer() == {_addr(waits)}  # the reply I told answered the first; a helper's report and other rooms do not count
+    assert [last_reply_position(tmp_path, room, row_lineage(tmp_path)) for room in ("1", "777")] == [
+        stream_position_of(tmp_path, row_address(row)) for row in (mine, gate)]  # nor what my account sent without me
 
 
 @pytest.mark.parametrize("after", [0, 3, 11])  # in the last stretch the search reads, the one before it, the first of all
