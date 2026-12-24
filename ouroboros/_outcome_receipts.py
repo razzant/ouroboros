@@ -424,7 +424,8 @@ def receipt_check_scope(receipt: Dict[str, Any]) -> tuple[str, ...]:
     if base and f"{folder}/".startswith(f"{base}/"):  # a copy of the work moved elsewhere keeps its checks
         folder = folder[len(base):].strip("/")
     pair = receipt.get("compared_paths") if isinstance(receipt.get("compared_paths"), list) else []
-    return (str(binding.get("root") or ""), str(binding.get("skill_name") or ""), folder, *(str(path) for path in pair))
+    scope = (str(binding.get("root") or ""), str(binding.get("skill_name") or ""), folder, *(str(path) for path in pair))
+    return scope if any(scope) else ()
 
 
 def receipt_check_rendering(receipt: Dict[str, Any]) -> str:
