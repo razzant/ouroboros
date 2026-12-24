@@ -1373,7 +1373,9 @@ def test_model_switch_strips_native_envelope_but_not_tool_results():
     assert messages == original
 
 
-def test_caller_control_interrupts_pending_operation_without_false_success(setup):
+def test_caller_control_interrupts_pending_operation_without_false_success(setup, monkeypatch):
+    from ouroboros.route_inspection import inspect_route
+
     root, gateway, client = setup
     gateway.pending = True
     with pytest.raises(transport.ClaudexorModelError) as raised:
@@ -1382,6 +1384,10 @@ def test_caller_control_interrupts_pending_operation_without_false_success(setup
     assert raised.value.control_reason == "deadline_exceeded"
     assert gateway.cancels == [("op-0", "host_cancelled")]
     assert ledger(root)[-1]["state"] == "unresolved" and not gateway.acks and gateway.closed == 1
+    monkeypatch.setattr(transport, "metadata_gateway", lambda *a, **kw: None)
+    stats = inspect_route(drive_root=root, route=MODEL)["empirical"]
+    assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"],
+            stats["duration_samples"]) == (0, 0, 1, 0)
 
 
 OVERLOADED = dict(result(outcome="failed", problem={

@@ -153,22 +153,33 @@ def test_money_contention_yields_to_presend_owner_before_retry(root, monkeypatch
 
 def test_first_generation_binding_waits_out_a_real_writer_and_keeps_the_answer(root, monkeypatch):
     """Another writer takes the money store between a stream's first frame and the binding of its generation: the
-    binding meets it, waits for it and is written once, on the one attempt whose answer settles."""
+    binding meets it, waits for it and is written once, on the one attempt whose answer settles. The writer lets go
+    only after the binding's own acquisition was refused under that hold; the binding takes the store's whole wait."""
     from ouroboros.llm_stream import consume_stream
     from ouroboros.openrouter_cost import binding_for_target
     from tests._openrouter_wire import WireResponse, chunk, sse, target
 
     wire = WireResponse(sse(chunk({"content": "answer"}, "stop", id="gen-fixture", usage={"cost": 0.25})))
     wire.headers["x-generation-id"] = "gen-fixture"
-    original, bindings, sends = ua.bind_provider_generation, [], []
+    original, acquire, bindings, refusals, sends = ua.bind_provider_generation, ua._locked, [], [], []
     with contextlib.ExitStack() as stack:
         def bind(generation, **kwargs):
             bindings.append(generation)
             release = stack.enter_context(held_lock(root))
-            with pytest.raises(ledger.UsageLockUnavailable), usage_store.hold(root, timeout_sec=.025, migrate=False):
-                pytest.fail("the contender acquired the held store")
-            threading.Timer(.12, release.set).start()
-            original(generation, **kwargs)
+
+            @contextlib.contextmanager
+            def own_acquisition(*args, **options):  # what the binder itself asks for: its first slice, then all of it
+                first_slice = {**options, "timeout_sec": .025}
+                with pytest.raises(ledger.UsageLockUnavailable) as refused, acquire(*args, **first_slice):
+                    pytest.fail("the binding acquired the held store")
+                refusals.append((refused.value.reason, options))
+                release.set()
+                with acquire(*args, **options) as view:
+                    yield view
+
+            with monkeypatch.context() as binding:
+                binding.setattr(ua, "_locked", own_acquisition)
+                original(generation, **kwargs)
 
         monkeypatch.setattr(ua, "bind_provider_generation", bind)
         answer = ua.execute_physical_attempt(
@@ -176,9 +187,10 @@ def test_first_generation_binding_waits_out_a_real_writer_and_keeps_the_answer(r
                               provider_receipt_binding=binding_for_target(target())),
             lambda: sends.append(1) or consume_stream(wire))
     assert answer.model_dump()["choices"][0]["message"]["content"] == "answer" and wire.closed
-    assert sends == [1] and bindings == ["gen-fixture"]
+    assert sends == [1] and bindings == ["gen-fixture"] and refusals == [("contention", {})]
     [row] = rows(root)
     assert row["state"] == "settled" and row["provider_receipt_binding"]["generation_id"] == "gen-fixture"
+    assert ua.last_physical_attempt_capture().attempt_id == row["attempt_id"]
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -402,11 +414,11 @@ def test_same_chain_preparation_stamp_claim_and_one_send(root, short_acquisition
         response = {"usage": {}}
         assert ua.execute_physical_attempt(request(root), lambda: calls.append(1) or response,
                                            before_dispatch=before) is response
-        assert ua._PHYSICAL_LIMIT.get().used == 1
+        capture = ua.last_physical_attempt_capture()
+        assert ua._PHYSICAL_LIMIT.get().used == 1 and ua._PHYSICAL_LIMIT.get().claimed_ids == {capture.attempt_id}
     assert released_by == ["contention"], "the hold must end at the attempt's real contended slice"
     assert len(calls) == len(prepared) == len(stamps) == 1
-    assert [row["state"] for row in rows(root)] == ["settled"]
-    assert len({row["attempt_id"] for row in rows(root)}) == 1
+    assert [(row["attempt_id"], row["state"]) for row in rows(root)] == [(capture.attempt_id, "settled")]
     waits = [item["data"] for item in list(events.queue)
              if item.get("data", {}).get("checkpoint_kind") == "usage_lock_wait"]
     assert [row["phase"] for row in waits] == ["entered", "ended"]

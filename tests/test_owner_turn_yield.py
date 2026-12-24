@@ -426,7 +426,7 @@ def test_a_call_of_the_owners_goes_first_on_the_built_in_model_too(host_world, m
 
 @pytest.mark.parametrize(("ended", "asynchronous"), [
     ("", False), ("", True), ("repeat in line", False), ("repeat in line", True), ("first send in line", False),
-    ("sending", False)])
+    ("sending", False), ("sending, reply lost", False)])
 def test_a_built_in_send_that_gave_way_is_not_sent_again_once_its_async_caller_left(tmp_path, monkeypatch, scope,
                                                                                     ended, asynchronous):
     """Through the public call of the built-in model: a background call's first send is cut by its real ``SendCut`` for
@@ -434,9 +434,11 @@ def test_a_built_in_send_that_gave_way_is_not_sent_again_once_its_async_caller_l
     call. Stopped there, or while its first send waits there, it sends nothing more: once the owner's call lets go there
     is no further POST, its row is released, never settled or left unresolved, its claim comes back and no ticket stays.
     So it is for ``chat_async`` (its sync send in a worker thread) whose caller is cancelled. Not stopped, the repeat
-    goes and is answered; Stop does not cut a send that began."""
+    goes and is answered; Stop does not cut a send that began, and if its reply is lost then, the attempt stays
+    unresolved with its claim spent: the send may have reached the engine."""
     from ouroboros import local_model
     from ouroboros.llm import LLMClient
+    from ouroboros.transport_custody import _capture_on_chain
     from tests._ollama import MESSAGES, _chat_completion
 
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")  # the built-in model: one request at a time
@@ -457,7 +459,9 @@ def test_a_built_in_send_that_gave_way_is_not_sent_again_once_its_async_caller_l
     def wire(_transport, request):
         posts.append(request.url.path)
         if len(posts) > 1:
-            stop.extend([True] if ended == "sending" else [])
+            stop.extend([True] if ended.startswith("sending") else [])
+            if ended == "sending, reply lost":
+                raise httpx.ReadError("the reply was lost", request=request)
             return _chat_completion("served after the owner")
         host, peer = socket.socketpair()  # the first send computes until its own connection is shut
         try:
@@ -503,9 +507,13 @@ def test_a_built_in_send_that_gave_way_is_not_sent_again_once_its_async_caller_l
                     await work
         finally:
             owner.close()
-        reply = None if in_line else await work
+        if ended == "sending, reply lost":
+            with pytest.raises(Exception) as lost:
+                await work
+            assert _capture_on_chain(lost.value).state == "unresolved"
+        reply = await work if ended in ("", "sending") else None
         await until(worker_ended.is_set)
-        assert not any(owner.directory.glob("*.ticket"))
+        assert [path.name for path in owner.directory.iterdir() if path.suffix in (".ticket", ".slot", ".held")] == []
         return reply
 
     with ua.usage_scope(scope), ua.physical_attempt_limit(1), model_wait.task_model_wait_scope(
@@ -515,18 +523,20 @@ def test_a_built_in_send_that_gave_way_is_not_sent_again_once_its_async_caller_l
         assert ua._PHYSICAL_LIMIT.get().used == (0 if in_line else 1)
     rows = attempt_rows_in_start_order(tmp_path)
     if in_line:  # it ended in line, nothing sent
-        assert (rows[-1]["state"], rows[-1]["reason"]) == ("released", "before_dispatch_failed:" + (
-            "ModelSlotCancelled" if asynchronous else "_PhysicalSendNotStarted"))
-        assert len(posts) == len(rows) - 1, "the worker sent again after its caller left"
-        if len(rows) == 1:
+        earlier = 1 if ended == "repeat in line" else 0
+        assert posts == ["/v1/chat/completions"] * earlier, "the worker sent again after its caller left"
+        assert [(row["state"], row["reason"]) for row in rows[earlier:]] == [("released", "before_dispatch_failed:" + (
+            "ModelSlotCancelled" if asynchronous else "_PhysicalSendNotStarted"))]
+        if not earlier:
             return
     assert (rows[0]["state"], rows[0]["settle_reason"]) == ("settled", "yielded_to_owner_turn")
     [cut] = [event for event in _events(tmp_path) if event["type"] == "llm_call_yielded"]
     assert cut["physical_attempt_id"] == rows[0]["attempt_id"]  # #5181 item 5: the cut send's own time, as its row's
     assert cut["duration_ms"] >= 0 and rows[0]["duration_ms"] == cut["duration_ms"]
     if not in_line:
-        assert reply[0]["content"] == "served after the owner" and len(posts) == 2
-        assert [row["state"] for row in rows] == ["settled", "settled"]
+        lost = ended == "sending, reply lost"
+        assert posts == ["/v1/chat/completions"] * 2 and (lost or reply[0]["content"] == "served after the owner")
+        assert [row["state"] for row in rows] == ["settled", "unresolved" if lost else "settled"]
 
 
 @pytest.mark.parametrize("where", ["in line", "first send in line", "sending"])

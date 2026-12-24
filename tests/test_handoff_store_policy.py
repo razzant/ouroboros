@@ -221,17 +221,22 @@ def test_launch_lock_outcome_keeps_proven_unsent_distinct_from_contention(
         return "answer"
     async def send_async():
         return send()
+    submit, submitted = owner_pause.submit_model, []
+    monkeypatch.setattr(owner_pause, "submit_model", lambda *args, **kw: submitted.append(True) or submit(*args, **kw))
     def run():
         if asynchronous:
             return asyncio.run(usage.execute_physical_attempt_async(
                 request, send_async, extractor=lambda _r: ({}, 0.1, True)))
         return usage.execute_physical_attempt(request, send, extractor=lambda _r: ({}, 0.1, True))
-    if reason == "contention":
-        assert run() == "answer" and sends == [True]
-    else:
-        with pytest.raises(_PhysicalSendNotStarted) as failure:
-            run()
-        assert isinstance(failure.value.__cause__, owner_pause.LaunchBusy)
-        assert failure.value.__cause__.reason == reason and not sends and not waits
+    with usage.physical_attempt_limit(1):
+        if reason == "contention":  # submitted twice, sent once, one claim
+            assert run() == "answer" and sends == [True] and submitted == [True, True]
+        else:
+            with pytest.raises(_PhysicalSendNotStarted) as failure:
+                run()
+            assert isinstance(failure.value.__cause__, owner_pause.LaunchBusy)
+            assert failure.value.__cause__.reason == reason and not sends and not waits
+            assert submitted == ([True] if stage == "submit" else [])
+        assert usage._PHYSICAL_LIMIT.get().used == (1 if reason == "contention" else 0)
     (row,) = usage.read_usage_records(source.drive_root, final_only=True)
     assert row["state"] == ("settled" if reason == "contention" else "released")

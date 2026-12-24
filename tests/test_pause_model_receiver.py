@@ -416,13 +416,20 @@ def test_async_cancellation_still_joins_received_answer_during_abandonable_poll(
     assert row["state"] == "settled" and row["cost_usd"] == pytest.approx(.1)
 
 
-@pytest.mark.parametrize(("retention_fails", "asynchronous"), [(False, True), (False, False), (True, False)])
+@pytest.mark.parametrize(("late", "retention_fails", "asynchronous"), [
+    ("answer", False, True), ("answer", False, False), ("answer", True, False),
+    ("refusal", False, True), ("refusal", False, False)])
 def test_subscription_chat_pause_preserves_late_receipt_without_adopting_it(
-        subscription_setup, monkeypatch, asynchronous, retention_fails):  # noqa: F811 - the imported fixture
+        subscription_setup, monkeypatch, late, asynchronous, retention_fails):  # noqa: F811 - the imported fixture
+    """The receiver is gone while the operation's result is still being read, an answer or a refusal (HTTP 503): the
+    sender keeps the exact bytes, acknowledges what it kept, bills nothing it was not told, and nobody adopts it."""
     from ouroboros import llm_claudexor
-    from tests.test_llm_claudexor import MODEL, result, retained
+    from ouroboros.route_inspection import inspect_route
+    from tests.test_llm_claudexor import MODEL, OVERLOADED, result, retained
 
     root, gateway, client = subscription_setup
+    received = OVERLOADED if late == "refusal" else result()
+    gateway.results = [received]
     monkeypatch.setattr("ouroboros._usage_wait.ABANDON_POLL_SEC", .01)
     write_task_result(root, "task-one", "running", root_task_id="task-one")
     sent, release = threading.Event(), threading.Event()
@@ -447,14 +454,14 @@ def test_subscription_chat_pause_preserves_late_receipt_without_adopting_it(
             owner_pause.install_fence(root, "task-one", request_id="pause")
             try:
                 with pytest.raises(model_wait.ModelWaitInterrupted) as caught:
-                    await asyncio.wait_for(receiver, 5)
+                    await asyncio.wait_for(receiver, 60)
                 assert caught.value.receiver_abandoned
                 assert gateway.closed == 0 and gateway.acks == []
                 assert attempt_rows_in_start_order(root)[0]["state"] == "dispatched"
             finally:
                 release.set()
             sender = caught.value.model_sender_future
-            await asyncio.wait_for(sender if asynchronous else asyncio.wrap_future(sender), 5)
+            await asyncio.wait_for(sender if asynchronous else asyncio.wrap_future(sender), 60)
     try:
         asyncio.run(run())
     finally:
@@ -468,9 +475,16 @@ def test_subscription_chat_pause_preserves_late_receipt_without_adopting_it(
         from ouroboros.observability import read_call_payload
         _manifest, payload, _ = read_call_payload(root, task_id="task-one",
             call_id=f"physical_{row['attempt_id']}_response")
-        assert payload["response"] == result(), "generic receipt remains, exact engine bytes stay unacknowledged"
+        assert payload["response"] == received, "generic receipt remains, exact engine bytes stay unacknowledged"
     else:
-        assert retained(root) == result()
+        assert retained(root) == received
+    monkeypatch.setattr(llm_claudexor, "metadata_gateway", lambda *_a, **_kw: None)
+    stats = inspect_route(drive_root=root, route=MODEL)["empirical"]
+    assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"]) == (
+        (0, 1, 0) if late == "refusal" else (1, 0, 0))
+    if late == "refusal":
+        assert row["model_response"] == {"outcome": "failed", "cause": "overload", "status": 503}
+        assert stats["failure_causes"] == [{"status": 503, "words": "overload", "count": 1}]
 
 
 @pytest.mark.parametrize(("terminal", "asynchronous"), [
@@ -482,9 +496,10 @@ def test_temporary_api_client_stays_with_its_abandoned_sender(tmp_path, scope, m
     from ouroboros.observability import read_call_payload
     from tests.test_physical_candidate_capture import _Response, _target
 
-    client, response = LLMClient(api_key="unused"), _Response(text="late API answer")
+    client, response, sends = LLMClient(api_key="unused"), _Response(text="late API answer 🐍\r\n"), []
     entered, release, closed = threading.Event(), threading.Event(), threading.Event()
     def send(**_kwargs):
+        sends.append(True)
         entered.set()
         assert release.wait(60)
         assert not closed.is_set(), "caller closed the sender's transport"
@@ -515,13 +530,13 @@ def test_temporary_api_client_stays_with_its_abandoned_sender(tmp_path, scope, m
             owner_pause.install_fence(tmp_path, "root", request_id="pause")
             try:
                 with pytest.raises(model_wait.ModelWaitInterrupted) as caught:
-                    await asyncio.wait_for(receiver, 5)
+                    await asyncio.wait_for(receiver, 60)
                 assert not closed.is_set()
             finally:
                 release.set()
             sender = caught.value.model_sender_future
-            await asyncio.wait_for(sender if asynchronous else asyncio.wrap_future(sender), 5)
-            assert await asyncio.to_thread(closed.wait, 5)
+            await asyncio.wait_for(sender if asynchronous else asyncio.wrap_future(sender), 60)
+            assert await asyncio.to_thread(closed.wait, 60)
             assert ua._PHYSICAL_LIMIT.get().used == 1
     try:
         asyncio.run(run())
@@ -529,10 +544,12 @@ def test_temporary_api_client_stays_with_its_abandoned_sender(tmp_path, scope, m
         release.set()
     row, = attempt_rows_in_start_order(tmp_path)
     assert (row["state"], row.get("cost_usd")) == (terminal, 0 if terminal == "settled" else None)
-    assert ua.usage_projection(tmp_path)["unresolved_upper_bound_usd"] == (0 if terminal == "settled" else .2)
+    money = ua.usage_projection(tmp_path)
+    assert money["unresolved_upper_bound_usd"] == money["accounted_usd"] == (0 if terminal == "settled" else .2)
     manifest, payload, _ = read_call_payload(tmp_path, task_id="root", call_id=f"physical_{row['attempt_id']}_response")
-    assert manifest["control_reason"] == "owner_pause_abandoned"
+    assert manifest["control_reason"] == "owner_pause_abandoned" and manifest["full_payload_redacted"] is False
     assert payload["response"] == response.model_dump() and payload["physical_attempt_capture"]["state"] == terminal
+    assert payload["response"]["choices"][0]["message"]["content"] == "late API answer 🐍\r\n" and sends == [True]
 
 
 @pytest.mark.parametrize(("held", "asynchronous"), [
