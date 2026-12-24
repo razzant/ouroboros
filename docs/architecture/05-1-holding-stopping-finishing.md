@@ -1,8 +1,8 @@
 # 5.1 Holding, Stopping & Finishing Work
 
-How my work waits, ends and is stopped (`cancel_task`).
+How my work waits, ends and is stopped (`cancel_task`). A saved Stop proves neither that the work has ended nor what it cost.
 
-A saved Stop proves neither that the work has ended nor what it cost. The words used here are explained in §10 "Words used here"; Presence, consciousness, Evolution, the loop, its ticks and the lock `Q` in §5. The host is my program without the model, and the engine is the program that carries delegated runs. **Warm** means that a waiting task keeps its process, **cold** that it gives it up. I choose this for a sleep; a Pause is warm only while reviewers of the task are still at work. A task passes through these states:
+The words used here are explained in §10 "Words used here"; Presence, consciousness, Evolution, the loop, its ticks and the lock `Q` in §5. The host is my program without the model, and the engine is the program that carries delegated runs. **Warm** means that a waiting task keeps its process, **cold** that it gives it up. I choose this for a sleep; a Pause is warm only while reviewers of the task are still at work. A task passes through these states:
 
 | State | Where the task is | What moves it on |
 |---|---|---|
