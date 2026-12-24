@@ -101,6 +101,19 @@ def _changed_since(root: pathlib.Path, started_at: Any) -> Callable[[str], bool]
     return changed
 
 
+def _publish_manifest(manifest: Dict[str, Any], path: pathlib.Path, root: pathlib.Path, task: Dict[str, Any]) -> Dict[str, Any]:
+    """The written manifest's artifact row: successful and failed manifests both carry the measured identity of the
+    bytes we publish, and for the person's card the files of this task that its result does not hold (``left_out``)."""
+    from ouroboros.artifacts import stream_artifact_file
+
+    atomic_write_json(path, manifest, trailing_newline=True)
+    left_out = left_out_rows(manifest, (row.get("path") for row in manifest.get("file_output_changes") or ()),
+                             made=_changed_since(root, task.get("started_at")))
+    return {"kind": "workspace_patch_manifest", "name": path.name, "path": str(path),
+            **stream_artifact_file(path), "workspace_root": str(root),
+            **({"left_out": left_out[:_LEFT_OUT_SHOWN], "left_out_total": len(left_out)} if left_out else {})}
+
+
 def write_workspace_patch_artifacts(
     workspace_root: pathlib.Path,
     artifact_dir: pathlib.Path,
@@ -121,16 +134,6 @@ def write_workspace_patch_artifacts(
     patch_path = artifact_dir / "workspace.patch"
     manifest_path = artifact_dir / "workspace_patch.json"
 
-    def publish_manifest(manifest):
-        # Successful and failed manifests both carry the measured identity of the bytes we publish.
-        atomic_write_json(manifest_path, manifest, trailing_newline=True)
-        left_out = left_out_rows(manifest, (row.get("path") for row in manifest.get("file_output_changes") or ()),
-                                 made=_changed_since(root, task.get("started_at")))
-        return {"kind": "workspace_patch_manifest", "name": manifest_path.name, "path": str(manifest_path),
-                **stream_artifact_file(manifest_path), "workspace_root": str(root),
-                # What a person's card names: files of this task that its result does not hold.
-                **({"left_out": left_out[:_LEFT_OUT_SHOWN], "left_out_total": len(left_out)} if left_out else {})}
-
     errors: List[Dict[str, Any]] = []
     diagnostics: List[Dict[str, Any]] = []
     excluded: List[Dict[str, str]] = []
@@ -150,7 +153,7 @@ def write_workspace_patch_artifacts(
         }])
         manifest.update(base_provenance="unknown", note=manifest["errors"][0]["message"])
         patch_path.unlink(missing_ok=True)
-        return [publish_manifest(manifest)], manifest
+        return [_publish_manifest(manifest, manifest_path, root, task)], manifest
     base_ref, base_head, base_is_empty_tree = _workspace_patch_base(
         root,
         errors,
@@ -401,7 +404,7 @@ def write_workspace_patch_artifacts(
         # Where this capture retained the evidence folder, or why not; absent when a run owns it or nothing is new.
         **({"named_evidence": _evidence_summary(named_evidence)} if named_evidence is not None else {}),
     }
-    artifacts = [publish_manifest(manifest)]
+    artifacts = [_publish_manifest(manifest, manifest_path, root, task)]
     if total_size:  # Failure and file-only results have no text patch.
         artifacts.insert(0, {"kind": "workspace_patch", "name": patch_path.name, "path": str(patch_path),
                              "size": total_size, "sha256": digest, "workspace_root": str(root)})
