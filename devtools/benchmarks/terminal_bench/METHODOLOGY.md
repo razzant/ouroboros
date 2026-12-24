@@ -225,36 +225,42 @@ assumed in two places that used to hardcode TB2.1:
   The container roster is DERIVED from the host roster (`common/model_slots.py`,
   `container_subagents_setting`; the host roster is read operator-environment first, else the
   `--settings-path` file — the one precedence shared by `run_tb.py` and the container adapter's
-  `_container_env`): a host roster that already IS the fixed-model contract for the measured
-  model (the `--all-model` launcher wrote it) is forwarded verbatim, seat count and effort
-  included; otherwise the container gets the canonical one-model actor plus the host pool's
-  API seats as they are (their own model id, effort and delivery), and one packet seat on the
-  measured model when the host pool has no API seat at all. The shipped cross-model review
+  `_container_env`): the container gets the one-model actor and the enabled API reviewers
+  (their own model id, effort and delivery). The launcher controls delegation in the
+  container (`--allow-subagents` or the methodology preset), independently of the host switch.
+  The container gets one seat on the measured
+  model when the host pool has no enabled API seat. The default follows the product
+  (today `native`: the reviewer opens files itself). With `--model`, each enabled API
+  reviewer keeps its own delivery. `--all-model` rebuilds the panel on the measured
+  model: to repeat an excerpt-only series, set `"delivery": "packet"` on **every enabled
+  API reviewer** of a nonempty host pool (`OUROBOROS_SUBAGENTS` in the environment,
+  otherwise the settings file). A mixed panel gives `--all-model` the product default.
+  Packet reviewers see only the beginnings of files, 16,000 characters in all.
+  Where `review_pool` is absent, check the original version and settings before comparing.
+  The shipped cross-model review
   defaults are never substituted, and a malformed host roster is a typed refusal recorded on
   the manifest, never a declared-but-never-run default. An agent-session row structurally
   cannot run inside a Terminal-Bench task container: the image has no harness CLI/daemon, the
   forwarded-env allowlist carries no harness credentials, and the container secret policy
   forbids them. It is therefore NOT forwarded and never declared as a used model (a
-  declared-but-never-run model would misrepresent the submission); it is carried as the typed
+  declared-but-never-run model would misrepresent the submission). With plain `--model`,
+  omitted session reviewers appear in the typed
   disclosure `extra.triad_rows_not_executable_in_container` (the rows' `harness[=model]`
   targets, in row order) in `run_manifest.json`, as the same list in a comment line of
-  `metadata.yaml`, and admission prints ONE loud warning naming the seats (owner R40) — so
-  configure api seats for a TB run. Runs before 2026-09-02 ran and declared only the panel's
+  `metadata.yaml`, and admission prints one warning naming the seats. With `--all-model`
+  these disclosures cover the rebuilt panel, not the original host list.
+  Runs before 2026-09-02 ran and declared only the panel's
   non-retrieving api rows, with the shipped defaults substituted when none existed; runs whose
   pool carries retrieving rows are not comparable on the acceptance axis with those, and a
   submission must be read against its own `metadata.yaml` and manifest. `metadata.yaml` cannot
   distinguish an api packet row from a native inspection row: both are declared under the
   historical label `commit_review_triad` by model id, and a seat on the measured model dedupes
-  onto it (`agent+commit_review_triad`). The per-delivery record is the run manifest: on a
-  fixed-model run `harness.fixed_model_actor.review_pool` carries each marked row's
-  `subagent_id`, `route{kind, target_id[, profile_id]}`, `effort` and `delivery`
-  (`packet`/`native`; `session` for an agent-session row) — the `--all-model` panel is packet
-  seats on the measured model — beside `available_subagents` (the whole roster) and
-  `mismatches`. A plain `--model` run records only `extra.triad_rows_not_executable_in_container`;
-  the forwarded API seats' api-vs-native split is recoverable from the host roster they were
-  derived from (operator environment, else `--settings-path`) and is durable only when that
-  roster is persisted in the settings file — a pool supplied only through the operator's
-  environment leaves no durable per-delivery record on a plain `--model` run.
+  onto it (`agent+commit_review_triad`). The forwarded configuration, irrespective of whether a
+  review ran or a reviewer opened any particular file, is `review_pool` in each trial's
+  agent metadata: every seat's `subagent_id`, `route{kind, target_id[, profile_id]}`, `effort` and
+  `delivery` (`packet`/`native`; `session` for an agent-session row). A fixed-model run's manifest
+  carries the same record as `harness.fixed_model_actor.review_pool`, beside `mismatches`; every
+  launched run's manifest carries the container's whole roster as `available_subagents`.
 - **Harbor version:** the pinned TB2.1 bench venv is harbor **0.18.0** (`~/ouro/venv-tb`). 0.20.0
   is the current latest and is installed in a SEPARATE venv (`~/ouro/venv-fb`), reachable via
   `--harbor-bin` and leaving `venv-tb` frozen at 0.18.0 so published TB2.1 numbers keep their
@@ -309,18 +315,16 @@ this launcher, all verified on this host rather than assumed:
 
 ## Review-mode disclosure
 
-The recorded best configuration used BLOCKING task-review. Campaign runs may
-deliberately use `advisory` review (e.g. the v6.56.0 gpt/gemini rows) to trade
-review latency for wall-clock throughput — that is a DISCLOSED deviation from
-the record configuration and the run manifest carries the actual review mode;
-numbers from advisory rows must not be presented as the blocking-config record.
+The historical record used blocking task review; the v6.56.0 GPT/Gemini rows used
+advisory review. Keep those series separate. Today `--task-review-mode` selects
+`auto` (default), `required` or `off`. Required review calls the panel; the author
+decides how to act on its findings. Blocking is no longer selectable.
 
-Acceptance improvement passes are bounded by the owner's shared `OUROBOROS_REVIEW_MAX_CYCLES`
-(default 2, `unlimited` available) since 2026-08-15 — including under `required`+`blocking`,
-which had no local count cap before. This template carries no explicit value: the adapter
-forwards an operator's value (environment, else the host settings file) and otherwise the
-default applies; each trial's agent metadata records the value it forwarded
-(`forwarded_settings`). Once the cap is spent, the next review wave is refused with the typed
+Since 2026-08-15 `OUROBOROS_REVIEW_MAX_CYCLES` bounds paid review waves. Each trial
+records `review_max_cycles` and `review_max_cycles_source` (agent environment override,
+launch environment, host settings or product default). See the [trial metadata field
+map](README.md) for the separate `forwarded_settings` effort fields.
+Once the cap is spent, the next review wave is refused with the typed
 `review_cycles_exhausted` reason (on that review, and as an escalation event); the agent then
 decides whether to deliver, so an exhausted cap does not by itself end the task. Runs from
 before 2026-08-15 are not comparable on this axis, nor are adapter runs from 2026-08-21 to
@@ -343,16 +347,11 @@ leaderboard" for the verified mechanics. Methodology-relevant consequences:
   can never match against the trial-side agent name — the submission is
   permanently invalid and the uploaded job config cannot be fixed post hoc
   (terminal-bench-2-1#121). `run_tb.py` generates such a job config (the file
-  the saved `--config` names); `OUROBOROS_EFFORT_TASK` is recorded as the declared
-  `reasoning_effort` of the submission key and forwarded into the container as the task's
-  effort and the helpers' ceiling (`OUROBOROS_EFFORT_MAX`), so subagents and the `--all-model`
-  reviewer run at it (since 2026-11-29 that reviewer carries no effort pin unless
-  `--review-effort` sets one; it was pinned `low` before). At a declared `high` or above the
-  container's ceiling already followed the declaration (a container without a settings file
-  widens the shipped `high` to it), so the forward changes nothing there; below `high` it lowers
-  an unpinned reviewer and the helpers' ceiling from `high` to the declared level. The floor stays
-  the product's (`OUROBOROS_EFFORT_MIN`, `low`), so a call the agent itself orders at a lower
-  level still runs lower.
+  the saved `--config` names). A declared `reasoning_effort` sets `OUROBOROS_EFFORT_TASK`
+  and both helper bounds (`OUROBOROS_EFFORT_MIN`, `OUROBOROS_EFFORT_MAX`) to the same level.
+  Since 2026-11-29 the `--all-model` reviewer uses Auto unless `--review-effort` pins
+  it explicitly; earlier the launcher pinned `low`. For Auto without a declared level,
+  restore the original bounds on resume (see [README.md](README.md)).
 - CI requires an **ATIF trajectory for every rewarded trial** (the direct
   `trajectory.json` upload; the trial row must carry `trajectory_path`). The
   adapter emits it in-container at the end of each trial; pre-existing runs
