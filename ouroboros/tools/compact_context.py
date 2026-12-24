@@ -1204,7 +1204,7 @@ def _compact_context(ctx, keep_last_n: object = _UNSET, *, inspect: bool = False
                 f"these are not: {unknown}.") + " Current context is unchanged."))
     if keep_last_n is not None and keep_unit_ids is not None and fold_last_n is None:
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
-            "keep_last_n and keep_unit_ids both say what stays raw (keep_unit_ids=[] keeps no step); use one. "
+            "keep_last_n and keep_unit_ids both say what stays raw (keep_unit_ids=[] names no step); use one. "
             "Current context is unchanged.")))
     if fold_last_n is not None and (isinstance(fold_last_n, bool) or not isinstance(fold_last_n, int)
                                     or fold_last_n < 1 or keep_unit_ids is not None or keep_last_n is not None):

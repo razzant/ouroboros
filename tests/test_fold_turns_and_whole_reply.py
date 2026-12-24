@@ -142,7 +142,7 @@ def test_keep_last_n_bounds_zero_short_history_and_never_beside_keep_unit_ids(tm
     both_ctx = SimpleNamespace(active_context_mode="low", _active_builtin_tool_result=None)
     record_context_view(both_ctx, view, [])
     for listed in ([], [note.unit_id]):
-        assert "keep_last_n and keep_unit_ids both say what stays raw (keep_unit_ids=[] keeps no step)" in _compact_context(
+        assert "keep_last_n and keep_unit_ids both say what stays raw (keep_unit_ids=[] names no step)" in _compact_context(
             both_ctx, working_note="Keep note.", keep_last_n=2, keep_unit_ids=listed)
         assert both_ctx._active_builtin_tool_result.code == "TOOL_ARG_ERROR"
         assert getattr(both_ctx, "_pending_compaction", None) is None
