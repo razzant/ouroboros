@@ -564,6 +564,38 @@ def test_an_engine_that_refuses_the_owed_details_is_asked_for_one_a_pass_in_turn
     assert Engine.detail_reads == [*ids, *ids[:2]] and len(Engine.requests) == 5
 
 
+def test_a_question_the_engine_keeps_refusing_leaves_the_other_runs_their_detail(tmp_path, runtime, monkeypatch):
+    """Its read, asked again by every pass and longer than a beat each time, is not one of the owed ones in turn."""
+    monkeypatch.setattr(delegate_feed, "_TICK_SEC", 0.05)
+    instance, step = runtime
+    step.newborn()
+    (asks, quiet), go, checked = _held(tmp_path, 2), threading.Event(), []
+
+    def before(rid):
+        if rid == asks:
+            assert go.wait(30)
+            raise _retryable()
+
+    def wait(self, targets, **kwargs):
+        if targets[0]["runId"] != obs.PROBE_RUN_ID:
+            index = [row["runId"] for row in targets].index(asks)
+            rows = [_summary(pending=at == index) for at in range(len(targets))]
+            Engine.wakes.append(_wake("attention", rows, attention=[index]))
+        return answers(self, targets, **kwargs)
+
+    _details(monkeypatch, before)
+    answers = Engine.wait_run_attention
+    monkeypatch.setattr(Engine, "wait_run_attention", wait)
+    monkeypatch.setattr(body, "hold_to_grant", lambda _root, _gateway, entry, _detail: checked.append(entry.run_id))
+    for _ in range(3):
+        go.clear()
+        step.tick()
+        instance.reads[instance._WATCH].result(timeout=10)
+        go.set()
+        assert instance.reads[asks].exception(timeout=5)
+    assert checked == [quiet]
+
+
 def test_while_the_first_question_is_out_a_later_run_waits_for_the_next_pass_with_the_others(tmp_path, runtime, monkeypatch):
     """The first reply is lost. Answered meanwhile, a pass for one later run would have spoken for the engine, and the
     runs of the lost one were never held to their grants."""

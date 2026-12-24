@@ -921,6 +921,7 @@ class BodyRuntime:
         self.seen: dict[str, str] = {}
         self._watched: set[str] = set()
         self._ungranted: dict[str, None] = {}  # runs found before the wait was known, owing their grant one detail
+        self._holding: tuple = ()  # the last such detail begun (``hold_found_runs``)
         # The held set as this tick last listed it (run id -> ``_Held``), and the instant and this process's custody
         # writes at that listing (``_held``).
         self._held_entries: dict[str, _Held] = {}

@@ -243,7 +243,7 @@ def hold_found_runs(body: Any) -> None:
     from ouroboros.delegate_feed import _TICK_SEC
 
     until, due = time.monotonic() + _TICK_SEC, body._ungranted if body._compact_wait else {}
-    wait([read for run_id in list(due) if (read := body.reads.get(run_id))], _TICK_SEC)  # one still out comes first
+    wait(body._holding, _TICK_SEC)  # the last one begun, if it is still out, comes first
     for run_id in list(due):
         entry = run(body.root, run_id)
         if entry is None or entry.settled or entry.terminal_source:
@@ -252,7 +252,8 @@ def hold_found_runs(body: Any) -> None:
             return
         elif not body.unobservable(entry):
             due[run_id] = due.pop(run_id, None)  # to the end of the line, until its detail was held to its grant
-            if wait([body._read(entry)], _TICK_SEC).not_done or run_id in due:
+            body._holding = (body._read(entry),)
+            if wait(body._holding, _TICK_SEC).not_done or run_id in due:
                 return
 
 
