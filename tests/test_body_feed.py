@@ -764,6 +764,21 @@ def test_an_ended_run_is_asked_once_more_by_an_engine_slower_than_a_beat(world, 
     assert [activity["through_seq"] for activity in _activities(world)] == [1] * (answer != "gone")
 
 
+def test_closing_the_body_cuts_the_streams_while_one_of_its_looks_stands_still(world, monkeypatch):
+    monkeypatch.setattr(delegate_feed, "_TICK_SEC", 3600)
+    started(world.root, "run-s", "task-s")
+    _asleep(world, "task-s")
+    journal = Journal()
+    factory = _engine(journal)
+    with _body(world, factory, speaks=True) as (runtime, tick):
+        _knows_the_journal(runtime, factory)
+        tick()
+        assert journal.taken("run-s")
+        time.sleep(0.2)  # the speech thread waits for its next beat
+        runtime.close(wait=False)
+        assert _until(lambda: journal.shut == ["run-s"], 5) and runtime.thread.is_alive()
+
+
 def test_a_new_body_resumes_at_the_last_retained_range_and_a_task_nobody_holds_is_not_read(world):
     started(world.root, "run-r", "task-r")
     _asleep(world, "task-r")

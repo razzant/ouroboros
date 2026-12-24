@@ -1447,6 +1447,7 @@ class BodyRuntime:
     def close(self, *, wait=False):
         self.stop.set()
         self.changed.set()
+        self.feed.wake.set()  # the streams are cut now, also while a look of the body stands still
         if wait and threading.current_thread() is not self.thread:
             self.thread.join()
 
