@@ -562,7 +562,7 @@ def storage_fact(data_root: Any, *, observed_at: Optional[str] = None) -> Option
     data folder's disk, read fresh with or without a count, in bytes and the Storage page's decimal GB with
     when it was read (``disk_view``) and the preceding dated reading (``previous_free``); what every retirer holds and why
     (``holds``: by remover, each class with its count, one example and since when, from the job rows the
-    server's five retirer passes and the copy-retirement pass's engine record keep; never an engine call while a
+    five retirer passes and the copy-retirement pass's engine record keep; never an engine call while a
     turn is prepared) and what the last pass of each released; the last finished storage count when there
     is one (when it was counted, what Ouroboros owns and how many items it could not read, the growth since
     the count before, flagged when either count had unreadable items, and the task containers' write amplification
