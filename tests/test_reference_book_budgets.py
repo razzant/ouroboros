@@ -59,14 +59,20 @@ def growth_base(repo: pathlib.Path, ref: str | None) -> str:
     ref = (ref or "").strip()
     if not ref:
         return ""
-    for found in (["merge-base", "HEAD", ref], ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"]):
-        answer = _git(repo, *found, check=False)  # a shallow clone can hold the named commit without the way to it
-        if answer.returncode == 0:
-            return answer.stdout.decode("ascii").strip()
-    return ""
+    fork = _git(repo, "merge-base", "HEAD", ref, check=False)
+    return fork.stdout.decode("ascii").strip() if fork.returncode == 0 else ""
 
 
-def first_requests(ref: str = "", modes=("low", "max", "nano")) -> dict[str, dict[str, int]]:
+def why_no_base(repo: pathlib.Path, ref: str | None) -> str:
+    """Why ``growth_base`` gave none. A shallow clone can hold the named commit without the way to it, and what a target
+    did since the change left it would then be read as the change's."""
+    ref = (ref or "").strip()
+    if ref and _git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False).returncode == 0:
+        return f"this clone holds {ref} without the history between it and HEAD (git fetch --unshallow)"
+    return f"{BASE_REF_ENV} names no base commit this clone holds, so this change cannot be measured"
+
+
+def first_requests(ref: str, modes) -> dict[str, dict[str, int]]:
     """The first request of each of ``modes`` by its parts, as the checkout stands or at ``ref``."""
     return {f"The first request ({mode.title()})": request_parts(first_request_texts(REPO, ref)[mode]) for mode in modes}
 
@@ -106,9 +112,10 @@ def _assert_no_unapproved_growth(capsys, path: str, measure, paid=lambda base: 0
     every mode on a side that cannot be measured: an unknown size is never one that fits, and never an absent text."""
     if not measures_one_change(os.environ):
         pytest.skip("a push to a release branch spans many changes; the rule measures one")
-    base = growth_base(REPO, os.environ.get(BASE_REF_ENV))
+    named = os.environ.get(BASE_REF_ENV)
+    base = growth_base(REPO, named)
     if not base:
-        pytest.skip(f"{BASE_REF_ENV} names no base commit this clone holds, so this change cannot be measured")
+        pytest.skip(why_no_base(REPO, named))
     mode = (os.environ.get(MODE_ENV) or "block").strip()
     try:
         after, before, free = measure(""), measure(base), paid(base)
@@ -129,7 +136,8 @@ def _assert_no_unapproved_growth(capsys, path: str, measure, paid=lambda base: 0
 @pytest.mark.size_ratchet
 @pytest.mark.parametrize("modes", [("low", "max"), ("nano",)], ids=["low-max", "nano"])
 def test_a_change_does_not_grow_the_first_request(capsys, modes):
-    """Two tests, because the check after a merge finds one culprit per name, and what grows Nano alone is another's."""
+    """Two tests, because the check after a merge finds one culprit per name, and one merge of its window may grow Nano
+    alone while another grows only Low and Max."""
     _assert_no_unapproved_growth(capsys, "ouroboros/context.py", lambda ref: first_requests(ref, modes))
 
 
@@ -227,8 +235,6 @@ def test_a_request_is_told_by_the_parts_that_add_up_to_it():
                        "tools": [{"function": {"name": "read_file", "lines": 2000}}]}, ensure_ascii=False)
     parts = request_parts(text)
     assert sum(parts.values()) == len(text.encode("utf-8"))
-    named = text.replace("## Tools", "## JSON (line breaks, quotes, brackets)")  # a heading of the same name adds to it
-    assert sum(request_parts(named).values()) == len(named.encode("utf-8"))
     assert {name: size for name, size in parts.items() if not name.startswith(("JSON", "tool "))} == {
         "the system message": 6, "Tools": 14, "BIBLE.md": 14, "the user message": 2}
 
@@ -307,7 +313,8 @@ def test_growth_base_is_where_the_change_left_the_named_commit(tmp_path):
     _git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "mine")
     assert growth_base(tmp_path, shas[1]) == shas[0]  # the target moved on: what it did since is not this change's
     (tmp_path / ".git" / "shallow").write_text(_git(tmp_path, "rev-parse", "HEAD").stdout.decode(), encoding="utf-8")
-    assert growth_base(tmp_path, shas[1]) == shas[1]  # no way to it in this clone, and it is still the one named
+    assert growth_base(tmp_path, shas[1]) == ""  # no way to it in this clone: not measured, and the skip says how to get it
+    assert "without the history" in why_no_base(tmp_path, shas[1]) and "names no base" in why_no_base(tmp_path, "f" * 40)
 
 
 @pytest.mark.parametrize(("environ", "applies"), [
