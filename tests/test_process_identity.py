@@ -403,7 +403,8 @@ def test_the_wait_reader_gives_the_status_waitpid_reaps_for_a_negative_exit_a_no
 
 # --- one living process, asked from other languages and time zones, and recorded by the release before this one ---
 
-_TERMINALS = {"dock": {}, "russian": {"LANG": "ru_RU.UTF-8"}, "utc": {"TZ": "UTC"}, "tokyo": {"TZ": "Asia/Tokyo"}}
+# ``LC_ALL`` and not ``LANG``: a test's child without one is given ``C`` (``conftest._isolated_child_env``).
+_TERMINALS = {"dock": {}, "russian": {"LC_ALL": "ru_RU.UTF-8"}, "utc": {"TZ": "UTC"}, "tokyo": {"TZ": "Asia/Tokyo"}}
 _NMINUS1_ROWS = REPO_ROOT / "tests" / "fixtures" / "nminus1" / "process_rows_e210776aa4a.py"
 _posix = pytest.mark.skipif(sys.platform == "win32", reason="ps dates are the POSIX record; Windows keeps FILETIME")
 
@@ -438,6 +439,9 @@ def test_a_living_process_stays_the_recorded_one_from_every_language_and_zone(su
             assert _in_terminal(writer, [str(_NMINUS1_ROWS), str(child.pid), asked]) == {"new": True}
         sent = json.dumps({key: {"pid": child.pid, "fingerprint": row} for key, row in rows.items()})
         plain = rows["old/dock"]["start_time"]
+        if sys.platform == "darwin":  # the scene itself: one process, two texts
+            assert rows["old/russian"]["start_time"] != plain, rows
+            assert rows["old/tokyo"]["start_time"] != rows["old/utc"]["start_time"], rows
         for reader in _TERMINALS:
             own_date = rows[f"old/{reader}"]["start_time"]
             for key, (spared, proven, struck_off) in _in_terminal(reader, ["-c", judge], input=sent).items():
