@@ -840,9 +840,9 @@ class OwnedClaudexorDaemon:
             self.panic_stop(request_only=True)
 
     def _wait_for_start(self, generation: int, startup_wait_sec: Optional[float]) -> Any:
-        """Wait for the engine's authenticated address while a start of this installation lives, within the caller's
-        allowance. A model call brings its whole transport time, so past the shared startup window (the time in which a
-        loser of the writer election still meets the winner) the wait ends as soon as no live start is left."""
+        """Wait for the engine's authenticated address within the caller's allowance, a model call's whole transport
+        time, while a start of this installation lives: our own child, or a peer's in the process ledger, where the
+        winner of an election our child lost stands. Two looks in a row that find neither end the wait."""
         from ouroboros.gateways.claudexor import _OBSERVATION_READ_TIMEOUT, SHORT_POLL_TIMEOUT_SEC, ClaudexorUnavailable
 
         wait = _SPAWN_WAIT_SEC if startup_wait_sec is None else max(0.0, float(startup_wait_sec))
@@ -851,7 +851,7 @@ class OwnedClaudexorDaemon:
         caller = getattr(self._attach, "deadline", None)  # the attaching caller's own allowance ends it sooner
         if caller is not None and caller < deadline:
             deadline = caller
-        census_at = started + _SPAWN_WAIT_SEC
+        census_at, absent = started, 0
         while True:
             self._check_start_generation(generation)
             remaining = deadline - time.monotonic()
@@ -862,9 +862,14 @@ class OwnedClaudexorDaemon:
                 return self._accept_endpoint(endpoint, generation)
             now, own = time.monotonic(), self._proc
             if now >= census_at and (own is None or own.poll() is not None):  # our own child does not run
-                if not self._startup_pids():
+                try:
+                    alive = bool(self._startup_pids())
+                except ClaudexorUnavailable:  # a ledger that cannot be read names no dead start
+                    alive = True
+                if alive:  # a peer's start: the ledger is read once a window
+                    census_at, absent = now + _SPAWN_WAIT_SEC, 0
+                elif (absent := absent + 1) > 1:  # the second look: a peer writes its row just after its spawn
                     break
-                census_at = now + _SPAWN_WAIT_SEC  # a peer's start lives: its custody is read once a window
             if deadline > now:
                 time.sleep(min(_SPAWN_POLL_SEC, deadline - now))
         self._check_start_generation(generation)

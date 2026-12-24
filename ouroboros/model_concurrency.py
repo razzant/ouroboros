@@ -60,7 +60,7 @@ import os
 from pathlib import Path
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 import uuid
 
 from ouroboros.config import runtime_setting
@@ -281,6 +281,30 @@ def slot_wait_notes(note: Callable[[float, bool], None] | None):
         _NOTE.reset(token)
 
 
+def note_wait(started: float, noted: float | None, *said: Any) -> float | None:
+    """Give the bound work its note of a wait before a send, unless the last one (``noted``) is younger than the note
+    interval; returns when it was last given."""
+    from ouroboros.config import NETWORK_WAIT_NOTE_INTERVAL_SEC
+
+    note, now = _NOTE.get(), time.monotonic()
+    if note is None or (noted is not None and now - noted < NETWORK_WAIT_NOTE_INTERVAL_SEC):
+        return noted
+    with contextlib.suppress(Exception):  # a note never ends a wait or a send
+        note(now - started, *said)
+    return now
+
+
+def note_engine_wait(started: float, noted: float | None, code: str, server_engine: str = "") -> float | None:
+    """The same for a call whose own Claudexor engine did not answer yet: a live process at work on it is said at once,
+    any other silence once it has lasted a note interval. Another computer's engine is not this one's to report."""
+    if server_engine:
+        return noted
+    work = {"runtime_install_in_progress": "being installed", "daemon_starting": "still starting",
+            "daemon_recovery_only": "still starting"}.get(code)
+    return note_wait(started, noted if work else noted or started, False,
+                     f"The local Claudexor engine is {work or 'not answering'}; this request waits for it")
+
+
 @contextlib.contextmanager
 def model_call_scope(model: str, use_local: bool = False, deadline_ts: float | None = None, *,
                      test_timeout: float | None = None):
@@ -425,17 +449,8 @@ class _Waiter:
     def note(self, admitted=False):
         """Tell the bound work that this send waits in line (at once, then at the note interval), and how long it
         waited when it gets its slot."""
-        from ouroboros.config import NETWORK_WAIT_NOTE_INTERVAL_SEC
-
-        note, now = _NOTE.get(), time.monotonic()
-        if note is None or not self.queued or (
-                not admitted and self.noted is not None and now - self.noted < NETWORK_WAIT_NOTE_INTERVAL_SEC):
-            return
-        self.noted = now
-        try:
-            note(now - self.started, admitted)
-        except Exception:  # a note never ends a wait or a send
-            pass
+        if self.queued:
+            self.noted = note_wait(self.started, None if admitted else self.noted, admitted)
 
     def _subject(self):
         return f": model {self.model}" if self.model else ""

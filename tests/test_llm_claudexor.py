@@ -300,19 +300,29 @@ def test_lost_create_reply_rejoins_without_second_physical_attempt(setup):
     assert [row["state"] for row in ledger(root)] == ["settled"]
 
 
-@pytest.mark.parametrize("fault", ["stall_then_ready", "install_then_ready", "deadline", "forbidden"])
+@pytest.mark.parametrize("fault", ["stall_then_ready", "install_then_ready", "start_then_ready", "recovery_then_ready",
+                                   "deadline", "forbidden"])
 def test_precreate_handshake_waits_only_for_unanswered_transport(setup, monkeypatch, fault):
+    from ouroboros import loop_transport, model_concurrency
+
     root, gateway, client = setup
-    clock, calls = [0.0], []
-    monkeypatch.setattr(transport, "time", SimpleNamespace(
-        monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+    clock, calls, said = [0.0], [], []
+    for module in (transport, model_concurrency):
+        monkeypatch.setattr(module, "time", SimpleNamespace(
+            monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
 
     def ensure(**bounds):
         calls.append(bounds)
         if fault == "forbidden":
             raise ClaudexorUnavailable("forbidden", "refused", status_code=403)
         if len(calls) == 1 and fault == "install_then_ready":
-            raise ClaudexorUnavailable("runtime_install_in_progress", "another process is installing the managed runtime")
+            raise ClaudexorUnavailable("runtime_install_in_progress", "another process installs the managed runtime")
+        if len(calls) == 1 and fault == "start_then_ready":
+            clock[0] += bounds["startup_wait_sec"]
+            raise ClaudexorUnavailable("daemon_starting", "still starting", status_code=503)
+        if len(calls) == 1 and fault == "recovery_then_ready":
+            clock[0] += bounds["admission_wait_sec"]
+            raise ClaudexorUnavailable("daemon_recovery_only", "admits only recovery work")
         if len(calls) == 1 or fault == "deadline":
             clock[0] += 0.1
             raise ClaudexorUnavailable("daemon_unreachable", "handshake unanswered", observation_timeout=True)
@@ -320,7 +330,14 @@ def test_precreate_handshake_waits_only_for_unanswered_transport(setup, monkeypa
 
     monkeypatch.setattr(transport, "ensure_owned_gateway", ensure)
     if fault.endswith("then_ready"):
-        answer, _usage = client.chat([], MODEL, timeout=0.3)
+        with model_concurrency.slot_wait_notes(loop_transport.slot_wait_note(said.append)):
+            answer, _usage = client.chat([], MODEL, timeout=60)
+        assert calls[0] == {"admission_wait_sec": 20.0, "startup_wait_sec": 20.0}  # one turn, not the whole call
+        # The chat reads at once that a live process is at work; a silence of a moment is not worth a line.
+        work = {"install_then_ready": "being installed", "start_then_ready": "still starting",
+                "recovery_then_ready": "still starting"}.get(fault)
+        assert said == ([f"🌐 The local Claudexor engine is {work}; this request waits for it (nothing sent, $0) and "
+                         "keeps its model."] if work else [])
         assert answer["content"] == "Ответ 🐍"
         assert len(calls) == 2 and len(gateway.creates) == 1
         assert [row["state"] for row in ledger(root)] == ["settled"]
@@ -330,6 +347,25 @@ def test_precreate_handshake_waits_only_for_unanswered_transport(setup, monkeypa
         assert not gateway.creates and not gateway.uploads
         assert len(calls) == (1 if fault == "forbidden" else 3)
         assert all(row["state"] == "released" for row in ledger(root))
+
+
+@pytest.mark.parametrize(("code", "bound"), [("daemon_starting", "startup_wait_sec"),
+                                             ("daemon_recovery_only", "admission_wait_sec")])
+def test_stop_ends_the_wait_for_a_starting_engine_after_its_turn(setup, monkeypatch, code, bound):
+    """A start or a recovery may take minutes while the call has forty-five: Stop is asked between its turns."""
+    _root, gateway, client = setup
+    clock = [0.0]
+    monkeypatch.setattr(transport, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+
+    def still_starting(**bounds):
+        clock[0] += bounds[bound]
+        raise ClaudexorUnavailable(code, "still starting", status_code=503)
+
+    monkeypatch.setattr(transport, "ensure_owned_gateway", still_starting)
+    with pytest.raises(transport.ClaudexorModelNotDispatched) as stopped:
+        client.chat([], MODEL, timeout=2700, model_poll_control=lambda: "owner_stop" if clock[0] >= 1 else None)
+    assert stopped.value.code == "model_operation_interrupted" and clock[0] < 21 and not gateway.creates
 
 
 @pytest.mark.parametrize(("content", "asynchronous"), [
