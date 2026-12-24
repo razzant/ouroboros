@@ -49,7 +49,7 @@ from ouroboros.transcript_prefix import (count_processed_send, forget_attempt_pr
                                          rewrite_view, with_attempt_prefix)
 from ouroboros.usage_accounting import PhysicalAttemptContext, PhysicalAttemptPreconditionFailed, invalidate_task_cache_splits
 from ouroboros.window_learning import (ASKED, emit_physical_mode as _emit_physical_mode, fit_route_tool_ceiling as _fit_route_tool_ceiling,
-                                       holds_low_start, in_nano, leave_nano, note_nano, only_long, past_estimate, route_schema_trials)
+                                       HEARD, holds_low_start, in_nano, leave_nano, note_nano, only_long, past_estimate, route_schema_trials)
 
 
 log = logging.getLogger("ouroboros.loop")
@@ -709,7 +709,7 @@ class _RoundModelCallContext:
     refusal_policy: Optional[Dict[str, int]] = None  # current pass's memory bound and source-view permissions
     unsent_max: Any = None  # my human's Max I asked back, prepared for this call and not yet sent (``loop_routes.UnsentMax``)
     refusal_view: Optional[tuple] = None  # baseline after any unsent local start steps, not the first offer
-    past_estimate: Optional[bool] = None  # True while the one send past this host's own size estimate goes, False after it
+    past_estimate: Optional[bool] = None  # True once the provider was asked past this host's own size estimate: its word sizes the rest of the round
 
 
 def _context_fit_round_id(ctx: _RoundModelCallContext) -> str:
@@ -786,7 +786,7 @@ def _presend_context_fit(ctx: _RoundModelCallContext | None = None, admitted: Op
         nonlocal refused, admitted_any
         refused = main_context_fit_refusal(request)
         if refused is not None and getattr(ctx, "past_estimate", None) and refused.get("cause") == "known_window_prediction":
-            refused = None  # the one send past this host's own estimate (``window_learning.past_estimate``)
+            refused = None  # the send past this host's own estimate (``window_learning.past_estimate``) and the retries its refusal sized
         if refused is None:
             admitted_any = True
             if ctx is not None:
@@ -1439,9 +1439,12 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
     # A change known now is priced once in the refused line (#4207).
     if hold_round_change(ctx) and (told := _loop()._measure_round_main_fit(ctx, automatic_pass_used=False)):
         target, fit = None if target is None else target + told.measurement.estimated_input_tokens - fit.measurement.estimated_input_tokens, told
-    provider_started = getattr(failed_capture, "predicted_free_tokens", None) is None
+    provider_started, opened = getattr(failed_capture, "predicted_free_tokens", None) is None, failed_capture
     pending, passes = prepared, iter((("runtime_refresh",),) + REFUSAL_PASSES + BOOK_YIELD_PASSES)
-    while steps := (pending,) if pending else next(passes, ()) or past_estimate(ctx, failed_capture, fit, done, changed):
+    while steps := (pending,) if pending else next(passes, ()) or past_estimate(ctx, failed_capture, fit, opened, done, changed):
+        if steps == HEARD:
+            provider_started, opened, passes = True, failed_capture, iter(REFUSAL_PASSES)
+            continue
         ready, pending = bool(pending) or steps == ASKED, ""
         if steps == ("runtime_refresh",):
             from ouroboros.context_input_selection import project_start_input
@@ -1474,8 +1477,6 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
             _emit_overflow_retry_skipped(ctx, "context_candidate_not_strictly_smaller", rung="+".join(steps))
             target, slack = measured_units(density, fit.measurement, target, slack)
             continue
-        finally:
-            ctx.past_estimate = ctx.past_estimate and False  # that one send only
         cost = float(cost or 0.0) + float(retry_cost or 0.0)
         if retry_msg is None and (sized and ctx.accumulated_usage.get("_last_llm_error_kind") == "request_too_large" or cited_limit_refusal(
                 ctx.accumulated_usage, _loop().last_physical_attempt_capture(), fit.measurement, ctx.context_fit_plan)):
@@ -1493,8 +1494,8 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
             return _skipped("failed_candidate_not_comparable")
         if refused or getattr(failed_capture, "state", None) == "settled":
             pending = withhold_media_for_fit(ctx.accumulated_usage, refused)
-        if asking:  # the provider refused what only this host's estimate had: its word opens the passes again
-            provider_started, passes = not refused, iter(REFUSAL_PASSES)
+        if asking:  # the provider refused what only this host's estimate had: its word opens the passes again, and judges their retries
+            provider_started, opened, passes = not refused, failed_capture, iter(REFUSAL_PASSES)
         fit = _loop()._measure_round_main_fit(ctx, automatic_pass_used=True) or fit
         target, slack = _refusal_target(ctx, fit, failed_capture)
         fit = (_loop()._measure_round_main_fit(ctx, automatic_pass_used=True) or fit) if ctx.refused_density else fit
@@ -1509,7 +1510,7 @@ def _apply_refusal_pass(ctx: _RoundModelCallContext, steps: Tuple[str, ...], fit
     Each step is sized by what the earlier ones left: host copies that freed the room leave every body in place,
     bodies that paid the measured excess leave memory the slack (the owner's gradual order); an unknown target lets
     each step take its whole category, memory its slack first beside a known window. After a further refusal memory
-    pays the rest before a just-chosen body, which goes last, only in a round a provider's refusal started
+    pays the rest before a just-chosen body, which goes last, only once the provider itself refused
     (``refused``): for the measured target left, or against an unknown one when nothing in the round changed
     (``earlier_change``, owner 2A). No step pays for a directly required handbook (owner 1.11): an excess it alone
     explains, or an unknown one beside it, stops the pass; an unread start yields one map for it (owner 23.11, 1).

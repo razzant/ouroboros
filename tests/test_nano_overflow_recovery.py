@@ -408,10 +408,10 @@ def long_work(work, monkeypatch):
                          *([{"role": "user", "content": "word " * words}] if words else [])]
         return work
 
-    def readings(count, chosen=True):
+    def readings(count, chosen=True, size=READ):
         for n in range(count):
             line = f"part {n}: one ordinary measured line of a long module\n"
-            (work.ctx.repo_dir / f"part{n}.txt").write_text(line * (READ // len(line)), encoding="utf-8")
+            (work.ctx.repo_dir / f"part{n}.txt").write_text(line * (size // len(line)), encoding="utf-8")
         scope = {"start_line": 1, "max_lines": 9_000} if chosen else {}
         return [loop_world.call("read_file", {"path": f"part{n}.txt", **scope}, f"read-{n}") for n in range(count)]
 
@@ -483,6 +483,58 @@ def test_a_long_work_lives_past_the_wall_of_its_window_in_low(long_work, reads, 
     else:
         assert past and all(len(whole[at - 1]) > len(whole[at]) for at in past)  # the very next request is the smaller one
         assert [len(row) for row in whole[:past[0]]] == list(range(past[0]))  # and none had gone before the first refusal
+
+
+def _whole(row, count):
+    """Which of the first ``count`` readings a request carries whole."""
+    return [n for n in range(count) if row.text.count(f"part {n}: one ordinary measured line") > 300]
+
+
+def test_a_refusal_the_passes_meet_lets_the_reads_i_chose_yield_in_that_very_round(long_work):
+    """This host stops a request at the wall, my Map steps to its parts, and the request goes out well inside the estimate;
+    the provider refuses it all the same. Nothing else is left to give, and nobody need be asked: that refusal is the fact
+    the reads I chose wait for (owner 2A). The shown one goes to its address, the one that just came stays whole, and the
+    work goes on in Low in that very round (before, such a round was over: Nano for a work in Low, the end for one in Nano)."""
+    refused = []
+
+    def turn(_size, _kwargs):
+        if work.refused and _whole(work.sent[-1], 2) == [0, 1]:
+            refused.append(len(work.sent))
+            _too_long()
+
+    work = long_work.begin(210_000)
+    sent = work.live(turn, *work.readings(3, size=102_000), loop_world.DONE)
+    assert "nano" not in {row.mode for row in sent} and work.lines == []
+    assert refused and _whole(sent[refused[-1]], 2) == [1]
+
+
+@pytest.mark.parametrize("again", [False, True], ids=["once", "and-the-smaller-request-too"])
+def test_a_round_goes_by_the_providers_word_once_it_was_asked_and_until_nothing_i_chose_can_yield(long_work, again):
+    """200,000 tokens, 87,500 of them my human's words. This host stops at 134,464; this provider takes all that leaves the
+    least reply, 191,808, so every reading of 24,000 goes out past the estimate, asked once a round. Then one is refused. The
+    passes make the room this very provider was seen to take, and the smaller request goes out past the estimate too: judged
+    by the estimate again it never would, and the work would leave Low for its length. Where the provider counts that one too
+    long as well, the passes open once more, on the newer refusal, while a reading can still yield: it pays before my human's
+    words, which stand whole in every request."""
+    from ouroboros.context_measurement import estimate_context_prompt_tokens
+
+    sizes, limits = [], [200_000 - 8_192]
+
+    def turn(size, _kwargs):
+        sizes.append(size)
+        if size > limits[-1]:
+            limits.append(130_000 if again and len(limits) == 1 else 200_000 - 8_192)
+            _too_long()
+
+    work = long_work.begin(200_000, words=70_000)
+    work.tokens = lambda kwargs: estimate_context_prompt_tokens(kwargs["messages"], kwargs["tools"], provider="openrouter",
+                                                                reasoning_effort="medium")
+    sent = work.live(turn, *work.readings(4, size=80_000), loop_world.DONE)
+    assert {row.mode for row in sent} == {"low"} and work.lines == [] and len(limits) == (3 if again else 2)
+    assert all("word " * 70_000 in row.text for row in sent)
+    first = next(n for n, size in enumerate(sizes) if size > 200_000 - 8_192)
+    assert _whole(sent[first], 3) == [0, 1, 2] and _whole(sent[first + 1], 3)[-1:] == [2]  # the reading that just came goes last
+    assert 134_464 < sizes[first + 1] < sizes[first]  # past this host's line, inside what this provider took before
 
 
 @pytest.mark.parametrize("second", ["narrow", "wide"])

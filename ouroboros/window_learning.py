@@ -259,29 +259,33 @@ def leave_nano(ctx) -> None:
         drawn_again(ctx, publish=ctx.fallback_source is None)
 
 
-ASKED = ("past_estimate",)
+ASKED, HEARD = ("past_estimate",), ("provider_refusal",)
 
 
-def past_estimate(ctx, failed, fit, *rounds) -> tuple:
-    """The last step of a round only this host's size estimate stopped, its passes spent, while reads I chose still stand,
-    which an estimate never cuts (BIBLE P1; owner 2A): the request as it is, sent once. An answer says the number was wrong; a
-    refusal is the fact 2A asks for, of a request that already carried all this round changed, so ``rounds`` (its passes walked,
-    its changes) forget it. A single server nobody saw refuse a size is not asked (``openai-compatible`` without a native
-    load): one that cuts its history in silence would answer a request it never read whole. An exact local count is that
-    server's own refusal: it never comes here, and the ask does not pass it (``loop_model_call._presend_context_fit``)."""
+def past_estimate(ctx, failed, fit, opened, *rounds) -> tuple:
+    """The last step of a round whose passes are spent while reads I chose still stand, which this host's size estimate never
+    cuts (BIBLE P1; owner 2A): the provider's own word. Where the estimate refused last, the request as it is, sent once
+    (``ASKED``). An answer says the number was wrong; a refusal, that one's or one the passes met after the refusal they
+    ``opened`` on (``HEARD``: nothing to ask), is the fact 2A asks for, of a request that carried all this round changed, so
+    ``rounds`` (its passes walked, its changes) forget it and they open again: each time on a strictly smaller request. A
+    single server nobody saw refuse a size is not asked (``openai-compatible`` without a native load): one that cuts its
+    history in silence would answer a request it never read whole. An exact local count is that server's own refusal, which
+    the ask does not pass (``loop_model_call._presend_context_fit``)."""
     from ouroboros.context_compaction import context_units
     from ouroboros.context_source_view import chosen_read_units
 
-    plan, measurement = ctx.context_fit_plan, fit.measurement
-    record = getattr(plan, "window_record", None)
-    if (ctx.past_estimate is not None or getattr(failed, "predicted_free_tokens", None) is None
-            or getattr(plan, "provider", "") == "openai-compatible" and getattr(record, "load", None) is None
-            and getattr(getattr(record, "limiting", None), "source", "") != "refusal"
-            or not chosen_read_units(ctx.messages, context_units(ctx.messages, scope="tool"), density=measurement.measurement_density,
-                                     usable_input=measurement.capacity_total_tokens - measurement.response_reserve_tokens)):
+    plan, measurement, refused = ctx.context_fit_plan, fit.measurement, getattr(failed, "predicted_free_tokens", None) is None
+    record, window = getattr(plan, "window_record", None), measurement.capacity_total_tokens
+    silent = (getattr(plan, "provider", "") == "openai-compatible" and getattr(record, "load", None) is None
+              and getattr(getattr(record, "limiting", None), "source", "") != "refusal")
+    if (failed is opened if refused else silent or ctx.past_estimate is not None) or not chosen_read_units(
+            ctx.messages, context_units(ctx.messages, scope="tool"), density=measurement.measurement_density,
+            usable_input=None if window is None else window - measurement.response_reserve_tokens):
         return ()
     for kept in rounds:
         kept.difference_update({key for key in kept if measurement.round_id in (key, key[0])})
+    if refused:
+        return HEARD
     ctx.past_estimate = True
     return ASKED
 
