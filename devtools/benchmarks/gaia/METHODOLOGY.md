@@ -9,9 +9,9 @@ does not rewrite the scorer or normalize Ouroboros's core `final_answer`.
 - **Fixed-model Track A.** `settings_base.json` is the committed base template;
   `run_gaia.py` renders a per-run settings file that pins Ouroboros runtime,
   review, and vision model slots to the solve model and disables post-task
-  evolution. It also serializes exactly one canonical Available-subagent API row
-  on that solve model. This prevents install defaults from adding a Light scout,
-  a second provider family, or an agent-session substrate to a fixed-model run.
+  evolution. The Available-subagent roster contains one canonical API actor on
+  the solve model plus separately marked review seats. This prevents install
+  defaults from adding a Light scout, another model, or an agent-session substrate.
   The default validation model is `google/gemini-2.5-pro`; Sonnet 4.5
   is documented as the later headline comparator against HAL Generalist, not run
   by default here. GAIA permits web browsing; the fixed-model purity boundary is
@@ -50,19 +50,21 @@ does not rewrite the scorer or normalize Ouroboros's core `final_answer`.
   root delivery with produced material) runs no API-only projection of the reviewer
   panel: every review-pool row (the review-eligible rows of `OUROBOROS_SUBAGENTS`) runs on its own
   delivery (API packet, native inspection episode, or agent session), with per-row
-  effort and credential pin. Runs here write three API packet seats on the solve model
-  into the roster (`--review-models` substitutes an explicit panel, one packet seat per
-  model), so their review axis is unchanged and comparable with earlier
-  comma-list runs; a run whose pool has a retrieving row is NOT comparable on the
-  review axis (different evidence view, cost class and — for a session — an
-  unobserved read set). Declare the pool rows in the run manifest and never overlay
-  such a run with API-panel runs.
+  effort and credential pin. The launcher writes three API seats on the solve model
+  by default. `--review-models` replaces only those seats, one per supplied model;
+  those enabled rows are also selectable for delegation when it is on. If any model
+  differs from the solve model, disclose a mixed-model run, including that worker
+  choice. `settings_base.json` keeps the seats packet for comparison
+  with earlier runs. For a new series, drop `"delivery": "packet"` from those
+  rows: the reviewer then opens files itself, as in an ordinary install. A run whose pool has
+  such a retrieving row is NOT comparable on the review axis (different evidence view, cost
+  class and — for a session — an unobserved read set): never overlay it with packet runs.
 - **Result review is required.** GAIA Track A measures the full Ouroboros
   scaffold chosen for this sprint: `OUROBOROS_TASK_REVIEW_MODE=required`, empty
   memory, and no post-task evolution. Since v6.55.0 the default worker pool is
   `OUROBOROS_MAX_WORKERS=4` — a DISCLOSED scaffold parameter (recorded per run as
-  `worker_scaffold_disclosure` in the manifest). The workers are same-model
-  subagent slots for decomposition WITHIN one task; they are never independent
+  `worker_scaffold_disclosure` in the manifest). Workers use the solve model by
+  default and decompose work WITHIN one task; they are never independent
   attempts with selection, so the run stays pass@1. Pass `--max-workers 1` for a
   strict-baseline ablation (the pre-v6.55.0 default, which starved subagent
   decomposition).

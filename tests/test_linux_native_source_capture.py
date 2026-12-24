@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tarfile
 
 import pytest
@@ -110,6 +111,46 @@ def test_production_and_diagnostic_use_capture_and_ci_retains_partial_failure_in
     inputs = ci.split('- name: Install Linux GTK closure build inputs (Ubuntu 22.04)')[1].split('- name:')[0]
     assert inputs.index('sudo apt-get update') < inputs.index(
         'sudo apt-get -y --no-install-recommends dist-upgrade') < inputs.index('sudo apt-get install')
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Linux build scripts require POSIX shell execution')
+@pytest.mark.parametrize('capture_exit', [0, 7])
+def test_diagnostic_stages_an_appimage_only_beside_its_captured_sources(tmp_path, capture_exit):
+    """The real staging block under the script's own shell options; the fake tree also stands in for /etc/apt."""
+    script = (ROOT / 'scripts/build_linux_native_experiment.sh').read_text()
+    options = next(line for line in script.splitlines() if line.startswith('set -'))
+    staging = script.split('--replace-playwright dist/Ouroboros\n')[1].replace('/etc/apt/', 'etc/apt/')
+    evidence = tmp_path / 'evidence'
+    evidence.mkdir()
+    for name, text in {
+        'dist/Ouroboros/_internal/linux-gtk/manifest.json': '{}',
+        'repo_bundle_manifest.json': '{}',
+        'etc/apt/sources.list': '',
+        'scripts/capture_linux_sources.py': f"import sys\nopen(sys.argv[2], 'w').close()\nsys.exit({capture_exit})\n",
+        'scripts/build_appimage.sh': 'echo fixture > dist/fixture.AppImage\n',
+        'bin/dpkg-query': '#!/bin/sh\n',
+        'bin/sha256sum': '#!/bin/sh\nexec "$PY" -I -S - "$1" <<\'PY\'\nimport hashlib, sys\n'
+                         "print(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest() + '  ' + sys.argv[1])\nPY\n",
+        'build-venv/bin/python': '#!/bin/sh\nprintf "%s\\n" "$@" > pytest-args\n',
+    }.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        path.chmod(0o755)
+    result = subprocess.run(['bash', '-c', options + '\n' + staging], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        env={**os.environ, 'PATH': str(tmp_path / 'bin') + os.pathsep + os.environ['PATH'],
+             'PY': sys.executable, 'BUILD_ENV': str(tmp_path / 'build-venv'), 'EVIDENCE': str(evidence)})
+    assert result.returncode == capture_exit, result.stderr
+    if capture_exit:
+        assert not list(evidence.glob('*.AppImage'))
+        return
+    appimage = evidence / 'fixture.AppImage'
+    assert (evidence / 'native-sources-linux.tar.gz').is_file()
+    assert (evidence / 'appimage.sha256').read_text() == (
+        f'{hashlib.sha256(appimage.read_bytes()).hexdigest()}  {appimage}\n')
+    args = (tmp_path / 'pytest-args').read_text().splitlines()
+    assert args[:2] == ['-m', 'pytest'] and f'--ci-evidence-dir={evidence}/focused-tests' in args
+    assert not any(arg.startswith('--junit') for arg in args)  # --junitxml and its alias --junit-xml
 
 
 def test_source_companion_does_not_change_release_archive_selection(tmp_path):

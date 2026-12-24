@@ -575,7 +575,7 @@ def setting_tokens(document: dict, keys: Sequence[str], *, raw: dict | None = No
     from hmac import digest
     from ouroboros.config import normalize_settings_raw, retained_tier_fact, tier_edit_facts
     from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, MODEL_ROLE_OPTION_KEYS, _parse_model_list
-    from ouroboros.server_runtime import SAVED_MODEL_ROLE_KEYS, apply_runtime_provider_defaults
+    from ouroboros.server_runtime import SAVED_MODEL_ROLE_KEYS, apply_runtime_provider_defaults, settings_read_catalog
     from ouroboros.settings_defaults import explicit_blank_choices
     from ouroboros.settings_launch_inputs import LAUNCH_LIST_KEYS, has_role_map_layer, list_layer_key
     from ouroboros.settings_scales import LOCAL_FALLBACK_ONLY_KEY as only
@@ -604,6 +604,11 @@ def setting_tokens(document: dict, keys: Sequence[str], *, raw: dict | None = No
             if effective is None:
                 effective = settings_in_place_of(source)
             facts.extend((has_role_map_layer(canonical, key), effective.get(key)))
+        elif key == "OUROBOROS_SUBAGENTS" and not str(facts[1] or "").strip():
+            # No roster is saved: an edit stands on the one the read shows, which moves with Main and access.
+            if effective is None:
+                effective = settings_in_place_of(source)
+            facts.append(settings_read_catalog(effective))
         elif key.startswith("USE_LOCAL_") or key in (
             *SAVED_MODEL_ROLE_KEYS, "OUROBOROS_WEBSEARCH_BACKEND", "OUROBOROS_WEBSEARCH_MODEL",
         ):

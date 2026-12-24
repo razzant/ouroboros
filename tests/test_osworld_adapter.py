@@ -311,9 +311,19 @@ def test_preflight_verifies_server_scaffold_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(rsa, "_http_json", fake_http_ok)
     assert rsa._preflight(cfg)["ok"]
 
-    monkeypatch.setattr(rsa, "_http_json", fake_http)
+    # Same model, same number of reviewers, different access to the submitted files.
     import dataclasses as _dc
     relaxed = _dc.replace(cfg, allow_scaffold_mismatch=True)
+    matching["OUROBOROS_SUBAGENTS"] = rsa.single_model_subagents_setting(cfg.model, review_delivery="packet")
+    mismatch = rsa._preflight(cfg)
+    assert not mismatch["ok"] and "delivery" in " ".join(mismatch["failures"])
+    allowed = rsa._preflight(relaxed)
+    assert allowed["ok"] and "delivery" in " ".join(allowed["details"]["scaffold_mismatch_allowed"])
+    declared["OUROBOROS_SUBAGENTS"] = matching["OUROBOROS_SUBAGENTS"]
+    settings_path.write_text(json.dumps(declared), encoding="utf-8")
+    assert rsa._preflight(cfg)["ok"]
+
+    monkeypatch.setattr(rsa, "_http_json", fake_http)
     result3 = rsa._preflight(relaxed)
     assert result3["ok"]
     assert result3["details"]["scaffold_mismatch_allowed"]

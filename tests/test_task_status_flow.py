@@ -3036,8 +3036,10 @@ def test_handle_schedule_task_queues_when_active_subagent_cap_is_full(tmp_path, 
     ev_module._handle_task_done({"task_id": "childfail", "worker_id": 8, "task_type": "task",
                                 "_files_prepared_attempt": 1}, ctx)
 
+    # The line says the outcome: nobody checked and rejected this work, it was cut off. The event and the record keep
+    # the lifecycle that every card and Telegram key on.
     assert load_task_result(tmp_path, "childfail")["status"] == STATUS_FAILED
-    assert sent and "failed" in sent[-1][1]
+    assert sent and sent[-1][1] == "Subagent stopped (reviewer)."
     assert sent[-1][2]["progress_meta"]["subagent_event"] == "failed"
 
 
