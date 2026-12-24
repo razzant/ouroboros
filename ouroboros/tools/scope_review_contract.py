@@ -1,8 +1,8 @@
-"""Pure output-contract helpers for the commit scope reviewer.
+"""The coupling questions' answer contract, for every seat of the panel that is asked them.
 
-This module owns no reviewer routing, retry, authority, or persistence.  It
-validates the one-pass actor's JSON checklist response and projects FAIL rows
-into the two finding buckets consumed by ``scope_review``.
+This module owns no reviewer routing, retry, authority, or persistence. It
+checks one matrix of answers and projects FAIL rows into the gate's two finding
+buckets; ``pasted_checklist`` finds such a matrix in a page somebody wrote.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ _RETIRED_ITEM_SURVIVORS = {
 
 
 def normalize_scope_items(items: list) -> tuple[list[dict], str]:
-    """Validate and normalize the scope-review checklist coverage contract."""
+    """Validate and normalize the coupling matrix: every question is answered, none of them both ways."""
     if not isinstance(items, list):
         return [], "reviewer output is not a JSON array"
 
