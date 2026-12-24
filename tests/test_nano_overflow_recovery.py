@@ -963,6 +963,24 @@ def test_a_wait_on_the_primary_i_chose_holds_in_the_last_step(long_work, no_slee
     assert met and [(row.model, row.mode) for row in sent[2:]] == [("primary", "nano")] * 2 and work.ctx.route_wait_on_primary
 
 
+@pytest.mark.parametrize("weight", [8_000, 6_000])
+def test_a_renewal_of_a_view_that_never_left_costs_no_round(long_work, monkeypatch, no_sleep, weight):
+    """Five rounds are allowed, four go to my long turns, and this host stops the fourth request before it is sent. The view is
+    renewed and goes out in that very round: so the fifth is still there for the answer, and a connection that fails once is
+    redialled in it, instead of a wrap-up that has no second try."""
+    monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "5")
+    work, met = long_work.begin(300_000), []
+    prose = [{**loop_world.call("list_files", {"path": "."}, f"list-{n}"), "content": "I weigh one more case of my own. " * weight} for n in range(4)]
+
+    def turn(_size, _kwargs):
+        if f"list-{len(prose) - 1}" in work.sent[-1].text and not met:
+            met.append(len(work.sent))
+            _cut_off(httpx.ConnectError("All connection attempts failed"), "released")
+
+    sent = work.live(turn, *prose, loop_world.DONE)
+    assert met and "nano" not in {row.mode for row in sent} and "[ROUND_LIMIT]" not in sent[-1].text
+
+
 def test_a_renewed_work_waits_for_no_spare_the_network_could_not_reach(long_work, monkeypatch, no_sleep):
     """My own prose fills the window of the model the work runs on, and its fallback is out of reach. The renewal moves my prose
     aside, so nothing is left to wait for: the model the work runs on was never away, and is asked at once, whatever end the
