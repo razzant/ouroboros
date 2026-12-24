@@ -523,11 +523,13 @@ def test_a_limit_on_the_number_of_images_does_not_hide_each_newest_one(root):
 
 def test_a_route_that_takes_no_images_any_more_is_answered_without_each_of_them(root):
     """A router's endpoints change in mid-task: its 404 is about the route, not about the image that came last."""
-    provider, ctx = _answered_with(root, IMAGE_A)
+    progress: list = []
+    provider, ctx = _answered_with(root, IMAGE_A, progress=progress)
     provider.answer = _refuse_images(lambda: _ProviderError(404, "No endpoints found that support image input", "404"))
     ctx.messages = _messages(IMAGE_A, IMAGE_C)
     assert loop._call_round_model(ctx)[0] is not None
     assert provider.sent == [{DIGEST_A, DIGEST_C}, frozenset()] and _left_out(ctx) == {DIGEST_A, DIGEST_C}
+    assert "refused a request with 2 images (HTTP 404" in progress[0]
     # The route answered for each of them, so one alone is not asked there either.
     assert provider.texts[-1].count("this route refused this image earlier in the task (HTTP 404") == 2
     assert vr.refusal_check(ctx.accumulated_usage, [DIGEST_A], alone=True)(MAIN)

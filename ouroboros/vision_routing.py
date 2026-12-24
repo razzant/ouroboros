@@ -670,13 +670,16 @@ def _refusal_answer(facts: Mapping[str, Any]) -> str:
     return f"{head or 'no status'}{said}"
 
 
+def _images(facts: Mapping[str, Any]) -> str:
+    return "an image" if (count := facts.get("images") or 1) == 1 else f"{count} images"
+
+
 def _unattributed_failure(facts: Mapping[str, Any]) -> str:
     """What the route did with a request, where that is not certainly about one image; "" for an image's own refusal."""
-    images = facts.get("images") or 1
-    carried = "a request with an image" if images == 1 else f"a request with {images} images"
     if (facts.get("status") or 0) >= 500:
-        return f"hit a server error on {carried}, not known to be the cause"
-    return f"refused {carried}" if images > 1 and facts.get("status") != 404 else ""  # a 404 takes no image at all
+        return f"hit a server error on a request with {_images(facts)}, not known to be the cause"
+    several = (facts.get("images") or 1) > 1 and facts.get("status") != 404  # a 404 takes no image at all
+    return f"refused a request with {_images(facts)}" if several else ""
 
 
 def refusal_words(facts: Mapping[str, Any]) -> str:
@@ -1129,7 +1132,7 @@ def _disclose_refusal_retry(ctx: Any, facts: Mapping[str, Any], mode: str, outco
     })
     emit = getattr(ctx, "emit_progress", None)
     if callable(emit) and outcome != "not_sent":
-        said = _unattributed_failure(facts) or "refused a request with an image"
+        said = _unattributed_failure(facts) or f"refused a request with {_images(facts)}"
         head = f"🖼 {facts.get('model')} {said} ({_refusal_answer(facts)})"
         new = {True: " (new since its last answer)", False: " (none new since its last answer)"}.get(facts["new"], "")
         some = "" if facts["images"] == 1 else f"{len(pending)} of them{new}"
