@@ -13,9 +13,10 @@ import time
 import pytest
 
 from ouroboros import model_concurrency as mc
+from tests._platform_locks import refuse_creates, refuse_evictions
 
-# Spawned processes race real file locks: run them outside xdist so host load cannot
-# starve a child past its bounded wait.
+# Spawned processes race real file locks inside CI's parallel xdist pass: owned children under a private root take no
+# `serial` mark (DEVELOPMENT "Parallel CI and the `serial` marker"). Host load may delay a child: bounds stay generous.
 
 ROUTE = {"provider": "test", "base_url": "https://provider.invalid/v1", "api_key": "fake-secret"}
 
@@ -106,24 +107,52 @@ def test_processes_share_default_three_slots(isolated_queue, processes):
     assert not _records(isolated_queue, "ticket") + _records(isolated_queue, "slot")
 
 
+def _all_running(children):
+    """True while every child the test still needs runs; one that ended fails here, with the exit codes."""
+    ended = {number: child.exitcode for number, child in children.items() if child.exitcode is not None}
+    assert not ended, f"children ended early, exit codes {ended}"
+    return True
+
+
+def _next_report(entered, owing, timeout=30):
+    """The next child's report. A child may end only after its report and release, so one that ended earlier failed."""
+    until = time.monotonic() + timeout
+    while True:
+        try:
+            return entered.get(timeout=0.1)
+        except queue.Empty:
+            assert _all_running(owing) and time.monotonic() < until, "no child reported in time"
+
+
 def test_fifo_across_processes_and_dead_waiter(isolated_queue, processes):
     ctx, start = processes
     entered = ctx.Queue()
     releases = [ctx.Event() for _ in range(5)]
-    holder = start(isolated_queue, 1, 0, entered, releases[0])
-    assert entered.get(timeout=30) == (0, "entered")
-    waiting = []
+    children = {0: start(isolated_queue, 1, 0, entered, releases[0])}
+    assert _next_report(entered, children) == (0, "entered")
     for index in range(1, 5):
-        waiting.append(start(isolated_queue, 1, index, entered, releases[index]))
-        _until(lambda: len(_records(isolated_queue, "ticket")) == index)
-    waiting[1].kill()
-    waiting[1].join(5)
+        children[index] = start(isolated_queue, 1, index, entered, releases[index])
+        _until(lambda: _all_running(children) and len(_records(isolated_queue, "ticket")) == index)
+    # Kill a waiter that has its ticket and, while this process holds the queue's lock, no lock file of its own: one
+    # killed between creating that file and stamping it leaves it empty, which nobody may evict for 90 s.
+    ticket, = [path for path in _records(isolated_queue, "ticket") if f"-{children[2].pid}-" in path.name]
+    lock = ticket.with_name("queue.lock")
+    held = mc.platform_layer.acquire_exclusive_file_lock(lock, timeout_sec=30, owner_aware_stale=True)
+    try:
+        assert held is not None and _all_running(children)  # the waiter to be killed included
+        killed = children.pop(2)
+        killed.kill()
+        killed.join(5)
+        assert not killed.is_alive() and killed.exitcode < 0  # ended, and by the kill: its own exit is never negative
+        assert ticket.exists()  # the dead waiter still stands in line; only the living can pass it over
+    finally:
+        mc.platform_layer.release_exclusive_file_lock(lock, held)
     releases[0].set()
     for index in [1, 3, 4]:
-        assert entered.get(timeout=30) == (index, "entered")
+        owing = {number: child for number, child in children.items() if number >= index}
+        assert _next_report(entered, owing) == (index, "entered")
         releases[index].set()
-    holder.join(5)
-    for child in (waiting[0], waiting[2], waiting[3]):
+    for child in children.values():  # the first holder included
         child.join(5)
         assert child.exitcode == 0
     assert not _records(isolated_queue, "ticket") + _records(isolated_queue, "slot")
@@ -514,15 +543,68 @@ def test_scope_and_backoff_hold_no_slot_and_each_physical_attempt_does(monkeypat
     assert not _records(isolated_queue, "slot")
 
 
-def test_queue_lock_failure_refuses_but_recovery_runs(monkeypatch, isolated_queue):
+@pytest.mark.parametrize(("facts", "told"), [
+    ({"reason": "permission", "errno": 13}, ("permission", "errno 13")),
+    ({}, ("unknown", "errno None")),
+], ids=["reason and errno", "no facts"])
+def test_queue_lock_failure_refuses_but_recovery_runs(monkeypatch, isolated_queue, facts, told):
     acquire = mc.platform_layer.acquire_exclusive_file_lock
-    monkeypatch.setattr(mc.platform_layer, "acquire_exclusive_file_lock", lambda *a, **k: None)
-    with pytest.raises(mc.ModelSlotUnavailable):
+    monkeypatch.setattr(mc.platform_layer, "acquire_exclusive_file_lock",
+                        lambda *a, outcome, **k: outcome.update(facts))
+    with pytest.raises(mc.ModelSlotUnavailable) as refused:
         with mc.model_call_slot("model", route=ROUTE):
             pytest.fail("unlocked queue sent")
+    assert all(fact in str(refused.value) for fact in told), refused.value
     monkeypatch.setattr(mc.platform_layer, "acquire_exclusive_file_lock", acquire)
     with mc.model_call_slot("model", route=ROUTE):
         assert len(_records(isolated_queue, "slot")) == 1
+
+
+@pytest.mark.parametrize("left", [None, b""], ids=["deleted", "next holder"])
+def test_a_waiter_keeps_its_place_when_its_lock_create_meets_a_deletion(monkeypatch, isolated_queue, left):
+    """#5385: Windows refuses a waiter's lock create while the previous holder's name is being deleted; by the probe
+    the name is gone, or the next holder's and still empty. The waiter asks again at once and never gives up its
+    ticket over it."""
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
+    holder, waiter = [mc._Waiter("model", False, None, ROUTE, None, None) for _ in range(2)]
+    try:
+        assert holder.step() and not waiter.step()
+        ticket, lock = waiter.path, waiter.directory / "queue.lock"
+        holder.close()
+        with monkeypatch.context() as patch:
+            seen = refuse_creates(patch, lock, 1, left)
+            assert waiter.step() is (left is None) and seen.count("create") == 2
+            if left is not None:  # the lock is held, so the wait goes on with the same ticket
+                assert waiter.path == ticket and ticket.exists()
+                lock.unlink()
+                assert waiter.step()
+    finally:
+        holder.close()
+        waiter.close()
+    assert not _records(isolated_queue, "ticket") + _records(isolated_queue, "slot")
+
+
+@pytest.mark.parametrize("refusal", [(13, 32), (2, 2)], ids=["open elsewhere", "deleted first"])
+def test_a_waiter_keeps_its_place_when_another_evicts_a_dead_owners_lock(monkeypatch, isolated_queue, refusal):
+    """#5385: two waiters judge the dead owner of the queue's lock at once. The other still has the file open, so
+    Windows refuses to delete it, or has deleted it first. The waiter asks again at its next poll, with the same
+    ticket."""
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
+    holder, waiter = [mc._Waiter("model", False, None, ROUTE, None, None) for _ in range(2)]
+    try:
+        assert holder.step() and not waiter.step()
+        ticket, lock = waiter.path, waiter.directory / "queue.lock"
+        holder.close()
+        lock.write_bytes(b"pid=424242\n")
+        with monkeypatch.context() as patch:
+            refuse_creates(patch, lock, 0)
+            refuse_evictions(patch, lock, [refusal])
+            assert not waiter.step() and waiter.path == ticket and ticket.exists()
+            assert waiter.step()
+    finally:
+        holder.close()
+        waiter.close()
+    assert not _records(isolated_queue, "ticket") + _records(isolated_queue, "slot")
 
 
 def test_a_saved_cap_reaches_work_started_under_the_old_one_and_the_save_says_so(isolated_queue):
