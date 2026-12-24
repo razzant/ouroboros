@@ -67,6 +67,7 @@ from ouroboros.transport_custody import legacy_resume_held, legacy_transport_rou
 from ouroboros.primary_route_observation import ROUND_REFUSALS_KEY, round_failure_words, terminal_display_cause
 from ouroboros.preflight_receipts import canonical_data_root
 from ouroboros.context_renewal import notes_as_input
+from ouroboros.window_learning import NANO_STEP_KEY, last_step
 from ouroboros.openai_chat_dispatch import CUSTOM_RECEIPTS_USAGE_KEY
 from ouroboros.transcript_prefix import count_history_change, observe_send as _observe_transcript_send
 from ouroboros.transcript_prefix import retire_main_reasoning as _retire_main_reasoning  # noqa: F401 -- shared send boundary
@@ -1035,7 +1036,7 @@ def run_llm_loop(
                           if pending_candidate else None)
         while True:
             if not (free_redial or pending_tool_budget or pending_candidate):
-                accumulated_usage.pop("_quota_round", None)
+                for key in ("_quota_round", NANO_STEP_KEY): accumulated_usage.pop(key, None)
                 round_idx += 1  # Only a new round counts; a transport wait or retained tail does not.
             free_redial = False
             prepare_legacy_round(accumulated_usage, round_idx)
@@ -1174,7 +1175,7 @@ def run_llm_loop(
                 with round_window(), receiver_abandonable(), working_checkpoint.model_call_scope(limit_ctx):
                     (msg, active_model, active_use_local, context_fit_plan, active_context_mode,
                      transport_wait) = _recover_failed_round(
-                        limit_ctx, tools, msg, transport_wait, context_fit_plan=context_fit_plan, call=model_call,
+                        limit_ctx, tools, msg, transport_wait, context_fit_plan=context_fit_plan,
                         active_context_mode=active_context_mode, emit_progress=emit_progress)
             except ModelWaitInterrupted as error:
                 transport_wait = _wait_to_park(limit_ctx, error, transport_wait)
@@ -1207,10 +1208,10 @@ def run_llm_loop(
                 return _end_round_with_provider_failure(limit_ctx, transport_wait)
             from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
             from ouroboros.context_renewal import renew_after_refusal
-            if msg is None and (getattr(limit_ctx, "renewed", False) or renew_after_refusal(limit_ctx, tools) or (
+            if msg is None and (last_step(limit_ctx, tools) or renew_after_refusal(limit_ctx, tools) or (
                     free_redial := model_call is not None and project_start_input(model_call, last=True))):  # owner Q1=A: the same task in a fresh view
-                context_fit_plan = ctx.context_fit_plan  # or, last and redialled in this same round, an unread start's exact pointer: the view walked for it (a renewal keeps its plan)
-                free_redial = free_redial or CONTEXT_REFUSAL_ROUND_KEY not in accumulated_usage  # a renewal spent the latch on an unread Nano start's cut: this very round
+                context_fit_plan, active_context_mode = ctx.context_fit_plan, ctx.active_context_mode  # or, last and redialled in this same round, an unread start's exact pointer: the view walked for it (a renewal keeps its plan)
+                free_redial = free_redial or CONTEXT_REFUSAL_ROUND_KEY not in accumulated_usage  # a renewal spent the latch on an unread Nano start's cut, or the round's last step: this very round
                 continue
             if msg is None:
                 return _end_round_with_provider_failure(limit_ctx, transport_wait)

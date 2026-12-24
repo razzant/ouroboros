@@ -148,8 +148,7 @@ def test_a_turn_that_sent_its_one_notice_keeps_it_in_its_later_rounds(tmp_path, 
 
 def test_a_request_nothing_can_shorten_enough_is_never_sent_twice_unchanged(tmp_path, monkeypatch):
     """The neighbour: no memory to fold and a provider that holds nothing. Each send is smaller than the one it follows,
-    only the two refusal passes earn retries, once in the form the work runs in and once in Nano, the round's last step, and
-    the work ends by itself."""
+    only the two refusal passes earn retries, the round's last step asks once in Nano, and the work ends by itself."""
     from ouroboros import loop_model_call
 
     recover, apply_pass = loop_model_call._recover_context_overflow, loop_model_call._apply_refusal_pass
@@ -174,12 +173,12 @@ def test_a_request_nothing_can_shorten_enough_is_never_sent_twice_unchanged(tmp_
     server, usage = _live(tmp_path, monkeypatch, pages=0, accepted=1, holds=holds)
     main = server.main
     refused = [row["raw"] for row in main[1:]]
-    assert [row["status"] for row in main] == [200, 400, 400, 400, 400, 400], main
+    assert [row["status"] for row in main] == [200, 400, 400, 400, 400], main
     assert refused == sorted(set(refused), reverse=True), refused
-    # On this fixed route, no prepared step earns a send before these two passes. After the second one stands the last step's
-    # own request, less than half as large, and the one pass that still makes it smaller.
-    shorter, map_parts = ("host_copies", "bodies", "floor"), ("books", "unseen_bodies")
-    assert retries == [shorter, map_parts, map_parts, shorter] and refused[3] * 2 < refused[2], (retries, main)
+    # On this fixed route, no prepared step earns a send before these two passes. The request after them is the last step's
+    # own (no pass of its own shortened it), less than half as large.
+    passes = [("host_copies", "bodies", "floor"), ("books", "unseen_bodies")]
+    assert retries == [*passes, passes[1]] and refused[3] * 2 < refused[2], (retries, main)
     assert main[2]["map"] and main[3]["parts"] and not main[3]["map"], main
     assert all(row["owner"] for row in main)
     assert len(server.calls) == 1, server.kinds()  # only the initial tool call was answered, no tool-less final send

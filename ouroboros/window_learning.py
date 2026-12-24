@@ -247,6 +247,36 @@ def low_unasked(plan, usage, rows, read=lambda: False) -> bool:
         plan.low_room is None or _low_room(plan, record, ratio, rows if plan.low_start else None) > plan.low_room)
 
 
+NANO_STEP_KEY = "_nano_step"  # the models a round's last step asks in Nano, by decision
+
+
+def last_step(limit_ctx, tools) -> bool:
+    """After a round nobody answered and whose own size stood in the way above Nano (``limit_ctx.step_ahead``): this very round
+    again, as any request of it. In a fresh Low view that leaves my human's rows whole, else in Nano, by decision and not by an
+    estimate (owner, 23.12.2026: no work ends or waits because Nano was passed over)."""
+    from ouroboros import loop
+    from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
+    from ouroboros.context_budget import REQUIRED_BOOK_UNFIT_KEY
+    from ouroboros.context_renewal import renew_after_refusal
+
+    usage, slot = limit_ctx.accumulated_usage, tools._ctx
+    if not getattr(limit_ctx, "step_ahead", False):
+        return False
+    if not renew_after_refusal(limit_ctx, tools, before_nano=True):
+        usage[NANO_STEP_KEY] = [*usage.get(NANO_STEP_KEY, ()), limit_ctx.active_model]
+        if REQUIRED_BOOK_UNFIT_KEY not in usage:  # a handbook is its owner's to resolve: that round goes again for its cards alone
+            loop._rebind_context_fit_plan(slot.context_fit_plan, tools, limit_ctx.messages, model=limit_ctx.active_model, start_mode=slot.active_context_mode,
+                                          use_local=limit_ctx.active_use_local, tool_schemas=limit_ctx.tool_schemas)
+        usage.pop(CONTEXT_REFUSAL_ROUND_KEY, None)  # only the new request's own refusal counts from here on
+    slot._context_overflow_retries, slot._context_overflow_changed = set(), set()  # a pass belongs to the view it walked
+    return True
+
+
+def nano_follows(usage, plan, mode, model) -> bool:
+    """Whether a route its size stopped above Nano still has the round's last step ahead of it: the same request in Nano."""
+    return "nano" not in (mode, getattr(plan, "preferred_mode", "nano")) and model not in usage.get(NANO_STEP_KEY, ())
+
+
 def leave_nano(ctx) -> None:
     """The way out of a Nano my human did not choose, asked on the very request about to go, after this round's fold, on the
     route the work already acts on (another route's rebind asks it by itself), but never of a round's last step."""
@@ -254,7 +284,7 @@ def leave_nano(ctx) -> None:
     from ouroboros.capability_evidence import is_known
     from ouroboros.loop_model_call import _route_now
 
-    if ctx.active_context_mode != "nano" or getattr(ctx, "last_step", ""):
+    if ctx.active_context_mode != "nano" or ctx.active_model in ctx.accumulated_usage.get(NANO_STEP_KEY, ()):
         return
     plan = ctx.context_fit_plan
     route = dict(model=ctx.active_model, use_local=ctx.active_use_local, model_role=ctx.model_role or getattr(plan, "model_role", "") or "main")
@@ -442,6 +472,6 @@ def learn_window_from_refusal(ctx: Any, loop: Any, candidate=None, round_id: str
         return False
     shown, mode = (ctx.messages[0] if ctx.messages else None), ctx.active_context_mode
     ctx.context_fit_plan, ctx.active_context_mode = loop._rebind_context_fit_plan(
-        plan, ctx.tools, ctx.messages, model=ctx.active_model, use_local=ctx.active_use_local, start_mode=mode, last_step=getattr(ctx, "last_step", ""),
+        plan, ctx.tools, ctx.messages, model=ctx.active_model, use_local=ctx.active_use_local, start_mode=mode,
         tool_schemas=ctx.tool_schemas, model_role=ctx.model_role or getattr(plan, "model_role", "") or "main")
     return ctx.active_context_mode != mode or (bool(ctx.messages) and ctx.messages[0] != shown)

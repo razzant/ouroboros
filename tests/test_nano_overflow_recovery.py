@@ -475,6 +475,52 @@ def _cut_off(error, state):
     raise error
 
 
+class _Asked(list):
+    """The models a card asked my human about; ``switch`` is the one they choose there instead (none: Retry)."""
+    switch = ""
+
+
+@pytest.fixture
+def cards(long_work, monkeypatch):
+    """The task's real wait context around the loop. Every card it would show my human is answered at once (``_Asked``)."""
+    from ouroboros import loop, model_wait, owner_pause
+    from ouroboros.model_slots import apply_wait_rebind
+
+    for name in ("wait_member_fence", "_control_projection", "member_fence"):
+        monkeypatch.setattr(owner_pause, name, lambda *_args, **_kw: {})
+    run, ctx, asked = loop.run_llm_loop, long_work.ctx, _Asked()
+
+    def waiting(**kwargs):
+        inner, ctx.task_lifecycle_bound = kwargs["llm"], False
+
+        class Waitable:
+            def default_model(self):
+                return inner.default_model()
+
+            @model_wait.model_waitable
+            def chat(self, **request):
+                request.pop("model_poll_control", None)
+                return inner.chat(**request)
+
+        with model_wait.task_model_wait_scope(task={"id": loop_world.TASK, "type": "task", "chat_id": 1}, drive_root=ctx.drive_root,
+                                              event_queue=long_work.events, worker_slot_held=False) as context:
+            context.control_reason, context.pre_dispatch_pause = (lambda **_kw: None), (lambda: None)
+
+            def answered(_llm, _error, request, *_args, **_kw):
+                asked.append(request["model"])
+                if not asked.switch:
+                    return request
+                context.overrides[request["model_role"]] = {"model": asked.switch, "use_local": False, "model_account_override": ""}
+                return apply_wait_rebind(request, (asked.switch, False, ""), explicit=True)
+
+            context.wait = answered
+            ctx.model_wait_context = context
+            return run(**{**kwargs, "llm": Waitable()})
+
+    monkeypatch.setattr(loop, "run_llm_loop", waiting)
+    return asked
+
+
 @pytest.fixture
 def no_sleep(monkeypatch):
     """The pauses between a call's attempts and a round's own wait pass at once, and the provider is there again after them."""
@@ -755,17 +801,18 @@ def test_no_work_ends_at_its_own_wall_where_nothing_can_yield_nor_renew(long_wor
 
 
 @pytest.mark.parametrize("spare", [False, True], ids=["alone", "beside-one-spare"])
-def test_the_hosts_rows_name_the_acting_model_in_nano_no_fallback(long_work, monkeypatch, spare):
-    """The model the work runs on is asked again, in Nano. My human reads that, without a warning, and no word of a fallback:
-    there is none, or it was not asked."""
+def test_no_row_of_the_host_calls_the_acting_model_in_nano_a_fallback(long_work, monkeypatch, spare):
+    """The model the work runs on is asked again, in Nano, as in any request of the round. My human reads no row about a
+    fallback but the one of the model that is one, and could not be sent."""
     from ouroboros import loop
 
     said, run = [], loop.run_llm_loop
-    monkeypatch.setattr(loop, "run_llm_loop", lambda **kw: run(**{**kw, "emit_progress": lambda text="", **meta: said.append((text, meta))}))
+    monkeypatch.setattr(loop, "run_llm_loop", lambda **kw: run(**{**kw, "emit_progress": lambda text="", **_meta: said.append(text)}))
     work = long_work.begin(300_000, words=184_000, fallbacks=("small",) if spare else ())
-    work.live(lambda size, _kwargs: size <= 300_000 - 8_192 or _too_long(), loop_world.DONE)
-    [(text, meta)] = [(text, meta) for text, meta in said if text.startswith("⚡")]
-    assert text.startswith("⚡ Asking primary again, in Nano after ") and meta == {}
+    sent = work.live(lambda size, _kwargs: size <= 300_000 - 8_192 or _too_long(), loop_world.DONE)
+    assert [(row.model, row.mode) for row in sent] == [("primary", "nano")]
+    assert [text for text in said if text.startswith("⚡")] == (
+        ["⚡ Fallback: the request to small was not sent because it did not fit that context window."] if spare else [])
 
 
 def test_the_last_step_goes_by_decision_where_the_estimate_still_says_low_fits(long_work):
@@ -818,6 +865,20 @@ def test_a_fallback_whose_window_nobody_read_gets_the_form_the_work_has_until_so
     look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(3)]
     work.live(turn, *look, loop_world.DONE)
     assert answered == forms
+
+
+def test_the_last_step_costs_no_round(long_work, monkeypatch):
+    """Two rounds are allowed. My human's long message comes with the first, and the second cannot hold it in Low: the request in
+    Nano is that same round's, and what it answers is the work's own answer, not a wrap-up at the limit."""
+    monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "2")
+    work = long_work.begin(300_000)
+
+    def turn(_size, _kwargs):
+        if len(work.sent) == 1:
+            work.incoming.put({"text": "word " * 184_000, "msg_id": "long"})
+
+    sent = work.live(turn, loop_world.call("list_files", {"path": "."}, "list"), loop_world.DONE)
+    assert [row.mode for row in sent] == ["max", "nano"] and "[ROUND_LIMIT]" not in sent[-1].text
 
 
 def test_no_word_of_my_human_leaves_the_view_while_nano_still_holds_them_all(long_work):
@@ -878,6 +939,28 @@ def test_the_last_steps_request_waits_and_repeats_like_any_request_of_the_round(
     look = [{**loop_world.call("list_files", {"path": "."}, f"list-{n}"), "content": f"Step {n}: I look further."} for n in range(2)]
     sent = work.live(turn, *look, loop_world.DONE)
     assert met and {row.mode for row in sent[2:]} == {"nano"} and all(first in row.text and second in row.text for row in sent[2:])
+    assert not any("[ATTEMPT FACTS]" in row.text for row in sent if row.model == "primary")  # a row for another model that takes over
+    if (fault, times) == ("the-answer-is-lost", 1):
+        assert {row.model for row in sent} == {"primary"}  # its first loss is waited out ahead of any other model
+
+
+@pytest.mark.parametrize("fault", ["the-network-is-away", "the-answer-is-lost"])
+def test_a_wait_on_the_primary_i_chose_holds_in_the_last_step(long_work, no_sleep, fault):
+    """I asked to stay with the primary (``switch_model``: wait). The round's last step meets the network's own failure, and a
+    fallback stands ready in Nano. The primary is waited for, answers, and my choice stands."""
+    work, met = long_work.begin(300_000, fallbacks=("small",)), []
+    failure = (httpx.ConnectError("All connection attempts failed"), "released") if fault == "the-network-is-away" else (
+        httpx.ReadError("the socket died after dispatch"), "unresolved")
+
+    def turn(_size, _kwargs):
+        if len(work.sent) in (1, 2):
+            work.incoming.put({"text": ("alpha " if len(work.sent) == 1 else "bravo ") * 80_000, "msg_id": f"m{len(work.sent)}"})
+        if work.sent[-1].mode == "nano" and not met:
+            met.append(len(work.sent))
+            _cut_off(*failure)
+
+    sent = work.live(turn, loop_world.call("list_files", {"path": "."}, "list"), loop_world.call("switch_model", {"primary": "wait"}, "wait"), loop_world.DONE)
+    assert met and [(row.model, row.mode) for row in sent[2:]] == [("primary", "nano")] * 2 and work.ctx.route_wait_on_primary
 
 
 def test_a_renewed_work_waits_for_no_spare_the_network_could_not_reach(long_work, monkeypatch, no_sleep):
@@ -891,7 +974,7 @@ def test_a_renewed_work_waits_for_no_spare_the_network_could_not_reach(long_work
 
     def walked(**kwargs):
         ended = walk(**kwargs)
-        renewed.append(kwargs["sized"] and ended[0] is None)
+        renewed.append(ended[0] is None)
         kwargs["accumulated_usage"]["_last_llm_error_kind"] = "transport_unavailable"
         return ended
 
@@ -972,7 +1055,7 @@ def test_a_card_answered_inside_the_last_step_keeps_the_work_alive_on_whatever_m
             _refuse(401, "invalid_api_key", "This account may not use the model.")
         if kwargs["model"] == "small" and not answered:
             step = calls[-1]
-            answered.append((step.last_step, work.sent[-1].mode))
+            answered.append((step.active_model, work.sent[-1].mode))
             loop_model_call._reprepare_waiting_main(step, {"model": chosen, "use_local": False, "model_role": step.model_role})
             answered.append((step.active_model, step.active_context_mode))
         assert size <= loop_world.WINDOWS[kwargs["model"]] - 8_192
@@ -980,52 +1063,6 @@ def test_a_card_answered_inside_the_last_step_keeps_the_work_alive_on_whatever_m
     look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(2)]
     sent = work.live(turn, *look, loop_world.DONE)
     assert answered == [("small", "nano"), (chosen, form)] and (sent[-1].model, sent[-1].mode) == (chosen, form)
-
-
-class _Asked(list):
-    """The models a card asked my human about; ``switch`` is the one they choose there instead (none: Retry)."""
-    switch = ""
-
-
-@pytest.fixture
-def cards(long_work, monkeypatch):
-    """The task's real wait context around the loop. Every card it would show my human is answered at once (``_Asked``)."""
-    from ouroboros import loop, model_wait, owner_pause
-    from ouroboros.model_slots import apply_wait_rebind
-
-    for name in ("wait_member_fence", "_control_projection", "member_fence"):
-        monkeypatch.setattr(owner_pause, name, lambda *_args, **_kw: {})
-    run, ctx, asked = loop.run_llm_loop, long_work.ctx, _Asked()
-
-    def waiting(**kwargs):
-        inner, ctx.task_lifecycle_bound = kwargs["llm"], False
-
-        class Waitable:
-            def default_model(self):
-                return inner.default_model()
-
-            @model_wait.model_waitable
-            def chat(self, **request):
-                request.pop("model_poll_control", None)
-                return inner.chat(**request)
-
-        with model_wait.task_model_wait_scope(task={"id": loop_world.TASK, "type": "task", "chat_id": 1}, drive_root=ctx.drive_root,
-                                              event_queue=long_work.events, worker_slot_held=False) as context:
-            context.control_reason, context.pre_dispatch_pause = (lambda **_kw: None), (lambda: None)
-
-            def answered(_llm, _error, request, *_args, **_kw):
-                asked.append(request["model"])
-                if not asked.switch:
-                    return request
-                context.overrides[request["model_role"]] = {"model": asked.switch, "use_local": False, "model_account_override": ""}
-                return apply_wait_rebind(request, (asked.switch, False, ""), explicit=True)
-
-            context.wait = answered
-            ctx.model_wait_context = context
-            return run(**{**kwargs, "llm": Waitable()})
-
-    monkeypatch.setattr(loop, "run_llm_loop", waiting)
-    return asked
 
 
 def test_a_card_after_the_walk_asks_the_last_step_once_more(long_work, cards, monkeypatch):
@@ -1043,6 +1080,14 @@ def test_a_card_after_the_walk_asks_the_last_step_once_more(long_work, cards, mo
 
     sent = work.live(turn, loop_world.call("list_files", {"path": "."}, "list"), loop_world.DONE)
     assert cards == ["small"] and [(row.model, row.mode) for row in sent[2:]] == [("small", "nano"), ("narrow", "nano"), ("small", "nano")]
+
+
+def test_no_card_of_a_fallback_comes_before_the_last_step(long_work, cards):
+    """My human's message is too long for Low where the work runs, and the one wider model has no money on its key. Nobody asks
+    my human about that key: the model the work runs on still has its last step in Nano, and answers."""
+    work = long_work.begin(300_000, words=184_000, fallbacks=("other",))
+    sent = work.live(lambda _size, kwargs: kwargs["model"] == "other" and _no_money(), loop_world.call("list_files", {"path": "."}, "list"), loop_world.DONE)
+    assert cards == [] and [(row.model, row.mode) for row in sent] == [("other", "low"), ("primary", "nano"), ("primary", "nano")]
 
 
 def test_a_retry_of_the_acting_models_own_last_step_is_no_change_of_route(long_work, cards, monkeypatch):
