@@ -147,7 +147,7 @@ def test_requests_proxy_error_without_connect_evidence_stays_untyped(data_root):
     ("http://example.com./v1", False),
 ])
 def test_is_loopback_base_url(url, expected):
-    from ouroboros.transport_custody import is_loopback_base_url
+    from ouroboros.loopback_http import is_loopback_base_url
 
     assert is_loopback_base_url(url) is expected
 
