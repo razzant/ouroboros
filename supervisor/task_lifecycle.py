@@ -1474,8 +1474,8 @@ def _cancel_subtree_sweep(
         if task_id not in already:
             cancel_order.append(task_id)
         # What runs ends first: a parked task waits unharmed while its folder is saved, a running one works and spends.
-        parked = {live_id for live_id in cancel_order if live_id not in q.RUNNING}
-        cancel_order.sort(key=parked.__contains__)
+        cancel_order.sort(key=lambda live_id: live_id not in q.RUNNING)
+        parked = {live_id for live_id in cancel_order if live_id in live and live_id not in q.RUNNING}
         # Fence EVERY id captured in this snapshot before the lock is released:
         # once custody removes them from PENDING/RUNNING, a
         # still-draining schedule event names a parent that no longer exists in the
