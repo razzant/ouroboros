@@ -10,7 +10,7 @@ const FORMS = [
     ['/status', /^\/status$/i],
     ['/review', /^\/review(?:\s+\S+)?$/i],
     ['/bg', /^\/bg(?:\s+(?:on|start|1|off|stop|0|status))?$/i],
-    ['/evolve', /^\/evolve(?:\s+(?:off|stop|0|(?:on|start|1)(?:\s[^]*)?))?$/i],
+    ['/evolve', /^\/evolve(?:\s+(?:off|stop|pause|0|(?:on|start|1)(?:\s[^]*)?))?$/i],
 ];
 
 export function ownerCommand(text) {

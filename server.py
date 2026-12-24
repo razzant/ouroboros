@@ -331,13 +331,13 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
             client_message_id = f"host-{uuid.uuid5(uuid.NAMESPACE_URL, identity).hex}"
 
         # Words that arrived as something else than a typed message are no command: an agent's note (its accepted row's
-        # recorded author), a card's label its author wrote, a late answer to a question. A typed answer that is Panic stops.
-        accepted = msg.get("accepted_source_row") or {}
+        # recorded author), a card's label its author wrote, a late answer to a question. Panic typed as one here stops;
+        # a skill's answer names no phone, so it could only register one that is not there.
+        is_external_transport = source != "web"
         command = DIALOGUE if declared or is_card_press(client_message_id) else read_command(text)
         panic = command.name == "/panic"
-        if accepted.get("late_answer") and not panic:
-            command = DIALOGUE
-        is_external_transport = source != "web"
+        if (msg.get("accepted_source_row") or {}).get("late_answer") and (is_external_transport or not panic):
+            command, panic = DIALOGUE, False
         external_identity_present = (not is_external_transport) or (chat_id > 0 and user_id > 0)
         # Emergency Stop Invariant (#1307): the local door stops before any state read,
         # chat record, state update or reply; an external transport's Panic goes to its door

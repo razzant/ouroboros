@@ -454,7 +454,7 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
             } finally {
                 setSendBusy(false);
             }
-            // Model sees file names; /restart stays exact, bubbles use server views.
+            // Model sees file names; a host command stays exact, bubbles use server views.
             text = composerText(text, uploadedAttachments.map((item) => item.view?.name || item.display_name));
         }
         if (!text) return;

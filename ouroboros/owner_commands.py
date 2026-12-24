@@ -14,7 +14,8 @@ from typing import NamedTuple
 # ``/panic-report.txt``, makes it another word.
 _PANIC = re.compile(r"/panic(?![\w/\\-]|\.\w)", re.IGNORECASE)
 _SWITCH = {"on": "on", "start": "on", "1": "on", "off": "off", "stop": "off", "0": "off"}
-_ACTIONS = {"/bg": {"": "status", "status": "status", **_SWITCH}, "/evolve": {"": "on", **_SWITCH}}
+_ACTIONS = {"/bg": {"": "status", "status": "status", **_SWITCH},
+            "/evolve": {"": "on", "pause": "off", **_SWITCH}}  # its button in the app says Pause
 
 
 class OwnerCommand(NamedTuple):
@@ -28,7 +29,7 @@ DIALOGUE = OwnerCommand()
 
 def read_command(text: object) -> OwnerCommand:
     """The command these words are, else ``DIALOGUE``."""
-    said = str(text or "").strip()
+    said = str(text or "").strip().strip("\ufeff").strip()  # a pasted byte order mark is a blank, as in the page
     if _PANIC.match(said):
         return OwnerCommand("/panic")
     name, first, rest = (said.split(None, 2) + ["", "", ""])[:3]
