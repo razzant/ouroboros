@@ -227,6 +227,376 @@ def test_a_cron_note_collapses_missed_points_into_one_and_moves_on(host):
     assert row["enabled"] is True and not row.get("completed_at") and row["next_run_at"] > "2026"
 
 
+@pytest.mark.parametrize(("shift", "can_show"), [
+    ("successor", False), ("publish", False), ("refused_rename", False), ("deliver", True)])
+def test_bounded_reminder_checks_end_at_its_first_table_publication(host, monkeypatch, shift, can_show):
+    import datetime
+
+    from ouroboros import utils
+    from supervisor import queue_schedules as schedules, schedule_notes, schedule_time
+
+    end = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=3)).replace(
+        hour=12, minute=1, second=0, microsecond=1)
+    due = end.replace(minute=0, microsecond=0)
+    before = end - datetime.timedelta(microseconds=1)
+    _note(host.queue, timezone="UTC", trigger={"type": "cron", "expr": "* * * * *"}, until=end.isoformat())
+    _note(host.queue, "unrelated", text="Unrelated", trigger={"type": "once", "run_at": due.isoformat()})
+    data = schedules.load_schedule_store(host.root)
+    data["tasks"][0].update(next_run_at=due.isoformat(), last_run_at="2026-01-01T12:00:00+00:00",
+                            last_error="delivery not confirmed")
+    schedules._write_scheduled_tasks(data, host.root)
+    clock = _sweep_clock(monkeypatch, before)
+    advance, replace, deliver = schedule_time.advanced, utils.replace_atomic, schedule_notes.deliver
+    crossed = []
+    prior_run = data["tasks"][0]["last_run_at"]
+
+    def cross_end(*, already_consumed=False):
+        if crossed:
+            return
+        # Inspect the real persisted version before advancing, independent of the in-memory edits.
+        assert (_row(host.queue, host.root)["last_run_at"] != prior_run) is already_consumed
+        clock[0] = end
+        crossed.append(shift)
+
+    def compute_successor(*args, **kwargs):
+        cross_end()
+        return advance(*args, **kwargs)
+
+    def publish_after_preparation(src, dst, **kwargs):
+        if dst == schedules._scheduled_tasks_path(host.root):
+            # A complete successor was staged, but it has not reached the canonical name.
+            if json.loads(src.read_bytes())["tasks"][0]["last_run_at"] != prior_run:
+                cross_end()
+        return replace(src, dst, **kwargs)
+
+    def deliver_later(*args, **kwargs):
+        cross_end(already_consumed=True)
+        return deliver(*args, **kwargs)
+
+    renames, sleep = [], utils.time.sleep
+
+    def refuse_first_rename(src, dst, **kwargs):
+        if dst == schedules._scheduled_tasks_path(host.root) and not crossed:
+            assert json.loads(src.read_bytes())["tasks"][0]["last_run_at"] != prior_run
+            renames.append(clock[0])
+            raise PermissionError("fixture: a reader holds the table open")
+        return rename(src, dst, **kwargs)
+
+    def back_off(seconds):
+        if renames and not crossed:
+            cross_end()  # the end comes while the refused rename waits for its next attempt
+        return sleep(seconds)
+
+    rename = utils.os.replace
+    if shift == "successor":
+        monkeypatch.setattr(schedule_time, "advanced", compute_successor)
+    elif shift == "refused_rename":
+        monkeypatch.setattr(utils.os, "replace", refuse_first_rename)
+        monkeypatch.setattr(utils.time, "sleep", back_off)
+    elif shift == "publish":
+        monkeypatch.setattr(utils, "replace_atomic", publish_after_preparation)
+    else:
+        monkeypatch.setattr(schedule_notes, "deliver", deliver_later)
+    host.queue.check_scheduled_tasks()
+    host.queue.check_scheduled_tasks()
+
+    saved = _row(host.queue, host.root)
+    assert renames == ([before] if shift == "refused_rename" else [])
+    assert crossed == [shift] and saved["enabled"] is False and saved["next_run_at"] == ""
+    assert bool(saved["completed_at"]) and host.pending == []
+    assert saved["last_run_at"] == (before.isoformat() if can_show else prior_run)
+    assert saved["last_error"] == ("" if can_show else "delivery not confirmed")
+    assert [row["text"].rsplit("\n", 1)[-1] for row in _chat_rows(host.root)] == (
+        ["Call mother", "Unrelated"] if can_show else ["Unrelated"])
+    assert [topic for topic, _ in host.published] == ["chat.outbound"] * (2 if can_show else 1)
+    assert _row(host.queue, host.root, "unrelated")["completed_at"]
+
+
+def _soon():
+    """Minutes and seconds past a noon three days ahead: a new bounded row needs an end still to come."""
+    import datetime
+
+    noon = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=3)).replace(
+        hour=12, minute=0, second=0, microsecond=0)
+    return lambda minute, second=0: noon + datetime.timedelta(minutes=minute, seconds=second)
+
+
+def _bounded_notes(host, end, due, rows):
+    """Bounded cron notes already due at ``due``: ``{id: (cron, extra row facts)}``."""
+    from supervisor import queue_schedules as schedules
+
+    for sid, (expr, _facts) in rows.items():
+        _note(host.queue, sid, text=sid, timezone="UTC", trigger={"type": "cron", "expr": expr}, until=end.isoformat())
+    data = schedules.load_schedule_store(host.root)
+    for row in data["tasks"]:
+        row.update(next_run_at=due.isoformat(), **rows[row["id"]][1])
+    schedules._write_scheduled_tasks(data, host.root)
+
+
+def _before_table_publication(monkeypatch, root, act):
+    """Run ``act`` once, with the consumptions staged beside the table and not yet in it."""
+    from ouroboros import utils
+    from supervisor import queue_schedules as schedules
+
+    replace, acted = utils.replace_atomic, []
+
+    def staged(src, dst, **kwargs):
+        if dst == schedules._scheduled_tasks_path(root) and not acted:
+            acted.append(json.loads(src.read_bytes()))
+            act()
+        return replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(utils, "replace_atomic", staged)
+    return acted
+
+
+def _shown(host):
+    return [(row["text"].rsplit("\n", 1)[-1], frame["scheduled_for"]) for row, frame in zip(
+        _chat_rows(host.root), [f for f in host.frames if f.get("system_type") == "reminder"], strict=True)]
+
+
+@pytest.mark.parametrize("cross_end", [True, False], ids=["cutoff-during-validation", "accepted-control"])
+def test_successor_validation_cannot_age_the_clock_at_rename(host, monkeypatch, cross_end):
+    from ouroboros import utils
+    from supervisor import queue_schedules as schedules, schedule_time
+
+    at = _soon()
+    due, prepared_at, end = at(0), at(0, 30), at(2, 30)
+    _bounded_notes(host, end, due, {"bounded": ("* * * * *", {})})
+    _note(host.queue, "ordinary", text="ordinary", trigger={"type": "once", "run_at": due.isoformat()})
+    clock = _sweep_clock(monkeypatch, prepared_at)
+    parse, replace = schedule_time.parse_schedule_time, utils.os.replace
+    parsed_successor, first_acceptances = [], []
+
+    def validate(raw, tz):
+        # This draft's successor is not in the original table. Stall when the proposed successor
+        # is first validated, before any rename can consume the original due point.
+        if raw == at(1).isoformat() and not parsed_successor:
+            assert not _row(host.queue, host.root, "bounded").get("last_run_at")
+            parsed_successor.append(clock[0])
+            if cross_end:
+                clock[0] = end
+        return parse(raw, tz)
+
+    def observe_replace(src, dst):
+        before, after = {}, {}
+        if dst == schedules._scheduled_tasks_path(host.root):
+            before = {r["id"]: r for r in json.loads(dst.read_bytes())["tasks"]}
+            after = {r["id"]: r for r in json.loads(src.read_bytes())["tasks"]}
+        landed_at = clock[0]
+        replace(src, dst)
+        first_acceptances.extend((sid, landed_at) for sid, row in after.items()
+                                 if row.get("last_run_at") and not before[sid].get("last_run_at"))
+
+    monkeypatch.setattr(schedule_time, "parse_schedule_time", validate)
+    monkeypatch.setattr(utils.os, "replace", observe_replace)
+    host.queue.check_scheduled_tasks()
+    host.queue.check_scheduled_tasks()
+    assert parsed_successor == [prepared_at]
+    if cross_end:
+        assert first_acceptances == [("ordinary", end)]
+        assert _shown(host) == [("ordinary", due.isoformat())]
+        assert _row(host.queue, host.root, "bounded")["enabled"] is False
+    else:
+        assert first_acceptances == [("bounded", prepared_at), ("ordinary", prepared_at)]
+        assert _shown(host) == [(sid, due.isoformat()) for sid in ("bounded", "ordinary")]
+
+
+@pytest.mark.parametrize("fail_final", [True, False], ids=["failed-final-write", "accepted-control"])
+def test_due_one_shot_is_not_consumed_by_a_later_real_policy_write(host, monkeypatch, fail_final):
+    from ouroboros import utils
+    from supervisor import followup_policy, queue_schedules as schedules
+
+    _note(host.queue, "ordinary", text="ordinary")
+    _note(host.queue, "later", text="later")
+    policy, replace = followup_policy.policy_view, utils.os.replace
+    protection_reads, publications = [], []
+
+    def late_wait(root, data, row, **kwargs):
+        view = policy(root, data, row, **kwargs)
+        if row["id"] == "later":
+            protection_reads.append(1)
+            if len(protection_reads) > 1:  # the initial scan saw both due; refresh persists this real change
+                return {**view, "wait": "owner_restart_in_progress"}
+        return view
+
+    def selectively_refuse(src, dst):
+        if dst != schedules._scheduled_tasks_path(host.root):
+            return replace(src, dst)
+        rows = {row["id"]: row for row in json.loads(src.read_bytes())["tasks"]}
+        if publications and fail_final:
+            raise OSError("fixture: final reminder publication failed")
+        replace(src, dst)
+        publications.append(rows)
+
+    monkeypatch.setattr(followup_policy, "policy_view", late_wait)
+    with monkeypatch.context() as writer:
+        writer.setattr(utils.os, "replace", selectively_refuse)
+        if fail_final:
+            with pytest.raises(OSError, match="final reminder publication failed"):
+                host.queue.check_scheduled_tasks()
+        else:
+            host.queue.check_scheduled_tasks()
+    assert publications[0]["later"]["followup_wait"] == "owner_restart_in_progress"
+    assert publications[0]["ordinary"]["enabled"] is True and not publications[0]["ordinary"].get("last_run_at")
+    assert _shown(host) == ([] if fail_final else [("ordinary", ONCE_PAST["run_at"])])
+    assert _row(host.queue, host.root, "ordinary")["enabled"] is fail_final
+    host.queue.check_scheduled_tasks()
+    host.queue.check_scheduled_tasks()
+    assert _shown(host) == [("ordinary", ONCE_PAST["run_at"])]
+
+
+def test_old_rollback_is_serviced_after_live_admission(host, monkeypatch):
+    from supervisor import queue_schedules as schedules, schedule_occurrence as occurrences
+
+    host.queue.upsert_scheduled_task({
+        "id": "report", "name": "Report", "timezone": "UTC", "trigger": ONCE_PAST,
+        "task": {"type": "task", "text": "Write a report", "chat_id": 1,
+                 "metadata": {"resource_intent": {"kind": "system_repo"}}},
+    }, writer_kind="owner")
+    data = schedules.load_schedule_store(host.root)
+    key = occurrences._DISCARDED_PREPARATIONS
+    data[key] = {"a" * 16: "b" * 16}
+    schedules._write_scheduled_tasks(data, host.root)
+    order = []
+
+    def observe_rollback(_root, table, **_kwargs):
+        if table.get(key):
+            assert table[key] == data[key]
+            order.append([task["metadata"]["schedule_id"] for task in host.pending])
+
+    monkeypatch.setattr(occurrences, "release_discarded_preparations", observe_rollback)
+    host.queue.check_scheduled_tasks()
+    assert order == [["report"]]
+
+
+@pytest.mark.parametrize("step", ["forward", "backward"])
+def test_a_clock_step_while_the_table_is_staged_moves_only_the_drafts_it_outdated(host, monkeypatch, step):
+    """Forward past the staged next point, one note covers the gap; backward, the last run is not taken for the end."""
+    at = _soon()
+    staged_at, landed_at, following = {"forward": (at(0, 30), at(3, 10), at(4)),
+                                       "backward": (at(9, 30), at(2, 10), at(3))}[step]
+    _bounded_notes(host, at(10), at(0), {"minute": ("* * * * *", {}), "third": ("*/5 * * * *", {})})
+    clock = _sweep_clock(monkeypatch, staged_at)
+    acted = _before_table_publication(monkeypatch, host.root, lambda: clock.__setitem__(0, landed_at))
+    host.queue.check_scheduled_tasks()
+    [draft] = acted
+    first = {row["id"]: row for row in draft["tasks"]}
+    assert first["minute"]["last_run_at"] == staged_at.isoformat()
+    assert first["minute"]["enabled"] is (step == "forward")  # backward: the staged row had used up its window
+    host.queue.check_scheduled_tasks()  # the landed point is future: nothing more is due at this clock
+    assert _shown(host) == [("minute", at(0).isoformat()), ("third", at(0).isoformat())]
+    minute, third = _row(host.queue, host.root, "minute"), _row(host.queue, host.root, "third")
+    assert minute["enabled"] is True and not minute.get("completed_at") and not minute["last_error"]
+    assert (minute["next_run_at"], minute["last_run_at"]) == (following.isoformat(), landed_at.isoformat())
+    # The neighbour's draft still held after the forward step and keeps its own consumption time.
+    assert third["enabled"] is True and third["next_run_at"] == at(5).isoformat()
+    assert third["last_run_at"] == (staged_at if step == "forward" else landed_at).isoformat()
+    clock[0] = following
+    host.queue.check_scheduled_tasks()
+    assert _shown(host)[2:] == [("minute", following.isoformat())]
+
+
+@pytest.mark.parametrize("off_at", ["publish", "deliver"])
+def test_own_time_off_defers_only_the_minds_unpublished_bounded_notes(host, monkeypatch, off_at):
+    from supervisor import consciousness_carriers, schedule_notes
+
+    at = _soon()
+    own = {"assignment_writer_recorded": True, "writer_kind": "consciousness",
+           "writer_origin": {"work_kind": "consciousness", "initiator": "consciousness"}}
+    owner = {"assignment_writer_recorded": True, "writer_kind": "owner", "writer_origin": {"work_kind": "owner"}}
+    _bounded_notes(host, at(10), at(0), {"own-1": ("* * * * *", own), "owners": ("* * * * *", owner),
+                                         "own-2": ("* * * * *", own)})
+    stored = {sid: _row(host.queue, host.root, sid) for sid in ("own-1", "own-2")}
+    clock, switch, reads = _sweep_clock(monkeypatch, at(0, 30)), {"on": True}, []
+
+    def own_time(_root):
+        if acted:  # an attempt to publish asks here; the clock it then reads is later than the answer
+            reads.append(switch["on"])
+            clock[0] = at(1, 5)
+        return switch["on"]
+
+    monkeypatch.setattr(consciousness_carriers, "own_time_enabled", own_time)
+    deliver = schedule_notes.deliver
+    acted = _before_table_publication(monkeypatch, host.root, lambda: switch.update(on=off_at != "publish"))
+
+    def off_before_delivery(notes, root):
+        switch["on"] = False
+        return deliver(notes, root)
+
+    if off_at == "deliver":
+        monkeypatch.setattr(schedule_notes, "deliver", off_before_delivery)
+    host.queue.check_scheduled_tasks()
+    # One reading per attempt, however many own notes wait; an attempt without one does not ask.
+    assert reads == ([False] if off_at == "publish" else [True, True])
+    due = at(0).isoformat()
+    assert _row(host.queue, host.root, "owners")["last_run_at"] == at(1, 5).isoformat()
+    assert _row(host.queue, host.root, "owners")["next_run_at"] == at(2).isoformat()
+    if off_at == "deliver":  # consumed while it was on: accepted, so it is shown
+        assert _shown(host) == [("own-1", due), ("owners", due), ("own-2", due)]
+        return
+    assert _shown(host) == [("owners", due)]
+    assert {sid: _row(host.queue, host.root, sid) for sid in stored} == stored, "still due, as it was stored"
+    switch["on"] = True
+    host.queue.check_scheduled_tasks()
+    host.queue.check_scheduled_tasks()
+    assert _shown(host) == [("owners", due), ("own-1", due), ("own-2", due)]
+
+
+@pytest.mark.parametrize("fail_write", [False, True])
+def test_bounded_note_draft_is_not_in_an_intervening_table_write(host, monkeypatch, fail_write):
+    import datetime
+
+    from ouroboros import utils
+    from supervisor import followup_policy, queue_schedules as schedules
+
+    end = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=3)).replace(
+        hour=12, minute=1, second=0, microsecond=1)
+    due = end.replace(minute=0, microsecond=0)
+    _note(host.queue, timezone="UTC", trigger={"type": "cron", "expr": "* * * * *"}, until=end.isoformat())
+    _note(host.queue, "unrelated", text="Unrelated", trigger=ONCE_PAST)
+    host.queue.upsert_scheduled_task({
+        "id": "report", "name": "Report", "timezone": "UTC", "trigger": ONCE_PAST,
+        "task": {"type": "task", "text": "Write a report", "chat_id": 1,
+                 "metadata": {"resource_intent": {"kind": "system_repo"}}},
+    }, writer_kind="owner")
+    data = schedules.load_schedule_store(host.root)
+    data["tasks"][0]["next_run_at"] = due.isoformat()
+    schedules._write_scheduled_tasks(data, host.root)
+    clock = _sweep_clock(monkeypatch, end - datetime.timedelta(microseconds=1))
+    refresh, replace = followup_policy.refresh_policy, utils.replace_atomic
+
+    def refresh_and_write(root, data, record, **kwargs):
+        view = refresh(root, data, record, **kwargs)
+        # The unrelated note runs its second policy read after preparing note-1.
+        if record["id"] == "unrelated" and clock[0] < end:
+            schedules._write_scheduled_tasks(data, root)
+            assert not _row(host.queue, host.root).get("last_run_at")
+            clock[0] = end
+        return view
+
+    def fail_final_publish(src, dst, **kwargs):
+        if dst == schedules._scheduled_tasks_path(host.root) and clock[0] == end:
+            raise OSError("fixture: no final table publication")
+        return replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(followup_policy, "refresh_policy", refresh_and_write)
+    if fail_write:
+        with monkeypatch.context() as writer:
+            writer.setattr(utils, "replace_atomic", fail_final_publish)
+            with pytest.raises(OSError, match="no final table publication"):
+                host.queue.check_scheduled_tasks()
+        assert _row(host.queue, host.root)["enabled"] is True
+        assert not _chat_rows(host.root) and not host.published and host.pending == []
+    host.queue.check_scheduled_tasks()
+    host.queue.check_scheduled_tasks()
+    assert not _row(host.queue, host.root).get("last_run_at")
+    assert _row(host.queue, host.root)["enabled"] is False
+    assert [f["scheduled_for"] for f in host.frames if f.get("system_type") == "reminder"] == [ONCE_PAST["run_at"]]
+    [task] = host.pending
+    assert task["metadata"]["schedule_id"] == "report"
+
+
 @pytest.mark.parametrize(("zone", "shift_at", "due", "scan", "applied", "next_run"), [
     ("UTC", "q", "2026-12-13T12:00:00+00:00", "2026-12-13T12:00:59+00:00", "2026-12-13T12:01:02+00:00",
      "2026-12-13T12:02:00+00:00"),

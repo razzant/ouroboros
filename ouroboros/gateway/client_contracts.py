@@ -1094,6 +1094,7 @@ class ScheduleUpsertRequest(TypedDict, total=False):
     description: str
     enabled: bool  # default true
     timezone: str  # an IANA name
+    until: str  # cron: the exclusive end, an ISO 8601 instant with its UTC offset; omitted keeps it, "" is no end
     trigger: Required[ScheduleTriggerRequest]
     task: ScheduleTaskTemplate
     reason: str
@@ -1108,6 +1109,7 @@ class ScheduleActionRequest(TypedDict):
     expected_hold_id: NotRequired[str]
     relation: NotRequired[str]
     expected_assignment_revision: NotRequired[str]  # required for make_owner; echo the listed definition's revision
+    history_only: NotRequired[bool]  # Restore to Finished or release the exact hold on ended history
 
 
 # `accept_unknown` returns the opaque IDs of the refusal's `acceptable_unknown`, never reconstructed ones;

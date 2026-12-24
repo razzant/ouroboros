@@ -793,7 +793,11 @@ def _track_sweep_threads(monkeypatch) -> list:
 
     from ouroboros import dialogue_retry, server_maintenance as sm
     from supervisor import active_activity, queue
+    from tests._budget_pause_exact_helpers import _install_fresh_supervisor_memory
 
+    # An owner Pause an earlier test left marked or fenced would start its own settlement thread on this tick.
+    _install_fresh_supervisor_memory(monkeypatch)
+    monkeypatch.setattr(queue, "BUDGET_ROOT_FENCES", {})
     # This fixture owns only the daemon-retry duty, with no cold actors, no maintenance child
     # (whose own thread would outlive the test; it has its own tests) and no finished-copy pass.
     monkeypatch.setattr(sm, "_tick_maintenance_child", lambda: None)

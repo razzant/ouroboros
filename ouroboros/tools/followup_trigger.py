@@ -1,7 +1,8 @@
 """What starts a scheduled task: the triggers ``tools/followup.py`` accepts, and the only maker of a watch's read.
 
-``run_at`` and ``cron`` are times. ``watch`` repeats one ordinary read my human asked me to follow and starts the work
-when its answer changes (``supervisor/schedule_watch.py``). Later reads run with no model and no task around them, so
+``run_at`` and ``cron`` are times; ``until`` ends a cron series, and the receipt says when it has no end. ``watch``
+repeats one ordinary read my human asked me to follow and starts the work when its answer changes
+(``supervisor/schedule_watch.py``). Later reads run with no model and no task around them, so
 their right is fixed here, by the root task that holds it: the host verifies the cited owner words
 (``owner_words.cited_owner_basis``) and ``ouroboros.watch_reader.bind_watch`` binds that exact tool and those arguments
 to the access this task has. A delegated task, a Presence conversation, work acting for a place and work a linked
@@ -147,8 +148,15 @@ def _door(ctx: Any) -> str:
     return ""
 
 
+def end_argument(value: Any) -> str:
+    """A schedule tool's ``until`` as the row stores it; blank and ``NO_END`` are no end. ValueError says what to fix."""
+    from ouroboros.schedule_contract import NO_END, normalize_until
+
+    return "" if isinstance(value, str) and value.strip().lower() == NO_END else normalize_until(value)
+
+
 def creation_trigger(ctx: Any, params: Dict[str, Any], *, notify: bool) -> Tuple[Dict[str, Any], str]:
-    """``({"trigger", "timezone", "note", "watch"}, "")`` from exactly one of run_at, cron or watch, else
+    """``({"trigger", "timezone", "until", "note", "watch"}, "")`` from exactly one of run_at, cron or watch, else
     ``({}, refusal)``. ``watch``: the checked definition whose read ``bind_read`` still has to bind, or None."""
     run_at_raw = str(params.get("run_at") or "").strip()
     cron, watch = str(params.get("cron") or "").strip(), params.get("watch")
@@ -158,6 +166,14 @@ def creation_trigger(ctx: Any, params: Dict[str, Any], *, notify: bool) -> Tuple
             "(when a read's answer changes)."))
     timezone = str(params.get("timezone") or "").strip()
     note = ""
+    try:
+        until = end_argument(params.get("until"))
+    except ValueError as exc:
+        return {}, _refused(ctx, "TOOL_ARG_ERROR", f"ERROR: FOLLOWUP_UNTIL_INVALID: {exc}. Nothing was scheduled.")
+    if until and not cron:
+        return {}, _refused(ctx, "TOOL_ARG_ERROR", (
+            "ERROR: FOLLOWUP_UNTIL_NOT_RECURRING: until ends a recurring cron series; run_at starts once, and a watch "
+            "ends at watch.max_runs. Omit until. Nothing was scheduled."))
     if watch is not None:
         from ouroboros.schedule_contract import normalize_watch
 
@@ -173,7 +189,7 @@ def creation_trigger(ctx: Any, params: Dict[str, Any], *, notify: bool) -> Tuple
             return {}, _refused(ctx, "TOOL_ARG_ERROR", f"ERROR: FOLLOWUP_WATCH_INVALID: {exc}. Nothing was scheduled.")
         if timezone:
             note = " " + ignored_argument_note("timezone", timezone, "a watch fires on a change, not at a local time") + "."
-        return {"trigger": wanted["trigger"], "timezone": "", "note": note, "watch": wanted}, ""
+        return {"trigger": wanted["trigger"], "timezone": "", "until": "", "note": note, "watch": wanted}, ""
     if cron:
         from ouroboros.schedule_contract import cron_error, timezone_error
 
@@ -181,7 +197,16 @@ def creation_trigger(ctx: Any, params: Dict[str, Any], *, notify: bool) -> Tuple
             return {}, _refused(ctx, "TOOL_ARG_ERROR", f"ERROR: FOLLOWUP_CRON_INVALID: {error}")
         if error := timezone_error(timezone):
             return {}, _refused(ctx, "TOOL_ARG_ERROR", f"ERROR: FOLLOWUP_TIMEZONE_INVALID: {error}")
-        return {"trigger": {"type": "cron", "expr": cron}, "timezone": timezone, "note": "", "watch": None}, ""
+        trigger = {"type": "cron", "expr": cron}
+        if until:
+            from supervisor.queue_schedules import ScheduleRefused
+            from supervisor.schedule_time import edited_next_run
+
+            try:  # the writer's own rule, asked before anything is prepared
+                edited_next_run({}, {"trigger": trigger, "timezone": timezone, "until": until})
+            except ScheduleRefused as exc:
+                return {}, _refused(ctx, "TOOL_ARG_ERROR", f"ERROR: FOLLOWUP_UNTIL_INVALID: {exc}. Nothing was scheduled.")
+        return {"trigger": trigger, "timezone": timezone, "until": until, "note": "", "watch": None}, ""
     instant = parse_deadline_ts(run_at_raw)
     if timezone and instant is not None:
         if naive_instant(run_at_raw):
@@ -199,7 +224,8 @@ def creation_trigger(ctx: Any, params: Dict[str, Any], *, notify: bool) -> Tuple
         return {}, _refused(ctx, "TOOL_ARG_ERROR", (
             f"ERROR: FOLLOWUP_RUN_AT_INVALID: {run_at_raw!r} is not a parseable ISO 8601 instant. "
             "Example: 2026-08-19T12:20:00+03:00 (naive times read as UTC)."))
-    return {"trigger": {"type": "once", "run_at": instant.isoformat()}, "timezone": timezone, "note": note, "watch": None}, ""
+    return {"trigger": {"type": "once", "run_at": instant.isoformat()}, "timezone": timezone, "until": "", "note": note,
+            "watch": None}, ""
 
 
 def bind_read(ctx: Any, wanted: Dict[str, Any], owner_basis: Any, *, nothing: str) -> Tuple[Optional[Dict[str, Any]], str]:
@@ -310,8 +336,9 @@ def awake_words(stored: Dict[str, Any], *, off: bool = False) -> str:
         return (" Once it is on:" if off else "") + (UNTIL_THEN if kind == "once" else
             " While this schedule is on, this computer on mains power is asked never to fall asleep by itself: tell your "
             "human so. A closed lid still puts it to sleep; keep_awake=false lets it sleep.")
-    return (" If this computer has fallen asleep by then, the run starts when it wakes; keep_awake=true keeps it awake for "
-            "this hour on mains power.")
+    return (" If this computer has fallen asleep by then, the run starts when it wakes"
+            + (", unless its end has come" if stored.get("until") else "")
+            + "; keep_awake=true keeps it awake for this hour on mains power.")
 
 
 def receipt_words(stored: Dict[str, Any], trigger: Dict[str, Any], timezone: str) -> Tuple[str, str, str]:
@@ -329,5 +356,11 @@ def receipt_words(stored: Dict[str, Any], trigger: Dict[str, Any], timezone: str
     if trigger["type"] == "once":
         return (f"once at/after {trigger['run_at']}", str(stored.get("next_run_at") or trigger["run_at"]),
                 "fires exactly once")
-    return (f"recurring cron {trigger['expr']} ({timezone or 'system local time'})",
-            str(stored.get("next_run_at") or "not determined"), "remains active after each run")
+    from supervisor.schedule_view import told_end
+
+    end = told_end(stored)["until"] if stored.get("until") else ""
+    return (f"recurring cron {trigger['expr']} ({timezone or 'system local time'})"
+            + (f" until {end}; nothing new starts then or later" if end else " with no end (until sets one)"),
+            str(stored.get("next_run_at") or "not determined"),
+            "remains active after each run until its end, then finishes" if end else
+            "remains active after each run until someone stops it")
